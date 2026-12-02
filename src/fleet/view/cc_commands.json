@@ -1,395 +1,410 @@
 {
- "claude_code": "2.1.333",
- "commands": [
-  {
-   "name": "add-dir",
-   "kind": "command",
-   "description": "Add a working directory"
-  },
-  {
-   "name": "autocompact",
-   "kind": "command",
-   "description": "Set how full the context gets before auto-summarizing"
-  },
-  {
-   "name": "background",
-   "kind": "command",
-   "description": "Send this session to the background and free the terminal"
-  },
-  {
-   "name": "batch",
-   "kind": "skill",
-   "description": "Plan a large change; background agents each open a PR"
-  },
-  {
-   "name": "branch",
-   "kind": "command",
-   "description": "Create a branch of the current conversation at this point"
-  },
-  {
-   "name": "btw",
-   "kind": "command",
-   "description": "Ask a side question without interrupting Claude"
-  },
-  {
-   "name": "bug",
-   "kind": "command",
-   "description": "Report a bug or share your session"
-  },
-  {
-   "name": "cd",
-   "kind": "command",
-   "description": "Move this session to a new working directory"
-  },
-  {
-   "name": "claude-api",
-   "kind": "skill",
-   "description": "Build and debug apps that use the Claude API"
-  },
-  {
-   "name": "clear",
-   "kind": "command",
-   "description": "Start a new session with empty context; loops carry over, and the old one stays in /resume"
-  },
-  {
-   "name": "code-review",
-   "kind": "skill",
-   "description": "Review the current diff or a PR for bugs"
-  },
-  {
-   "name": "color",
-   "kind": "command",
-   "description": "Set the prompt bar color for this session"
-  },
-  {
-   "name": "compact",
-   "kind": "command",
-   "description": "Free up context by summarizing the conversation so far"
-  },
-  {
-   "name": "config",
-   "kind": "command",
-   "description": "Open settings"
-  },
-  {
-   "name": "context",
-   "kind": "command",
-   "description": "Show what fills the context"
-  },
-  {
-   "name": "copy",
-   "kind": "command",
-   "description": "Copy the last response to clipboard (/copy 2 for the one before)"
-  },
-  {
-   "name": "dataviz",
-   "kind": "skill",
-   "description": "Chart and dashboard design guidance"
-  },
-  {
-   "name": "debug",
-   "kind": "skill",
-   "description": "Turn on debug logging and investigate problems"
-  },
-  {
-   "name": "design",
-   "kind": "skill",
-   "description": "Grant or revoke Claude agent access to your Design projects"
-  },
-  {
-   "name": "design-login",
-   "kind": "command",
-   "description": "Authorize design-system access for /design-sync with your claude.ai account"
-  },
-  {
-   "name": "design-sync",
-   "kind": "skill",
-   "description": "Sync your design system to Claude Design"
-  },
-  {
-   "name": "diff",
-   "kind": "command",
-   "description": "View uncommitted changes and per-turn diffs"
-  },
-  {
-   "name": "doctor",
-   "kind": "skill",
-   "description": "Health-check your setup and fix issues: installation, unused extensions, duplicated or bloated memory …"
-  },
-  {
-   "name": "effort",
-   "kind": "command",
-   "description": "Set effort for new sessions from this window (not saved)"
-  },
-  {
-   "name": "exit",
-   "kind": "command",
-   "description": "Exit the CLI"
-  },
-  {
-   "name": "export",
-   "kind": "command",
-   "description": "Export this session to a file or clipboard"
-  },
-  {
-   "name": "fast",
-   "kind": "command",
-   "description": "Turn fast mode on or off for new sessions from this window (not saved)"
-  },
-  {
-   "name": "feedback",
-   "kind": "command",
-   "description": "Send feedback to Anthropic or report a bug"
-  },
-  {
-   "name": "fewer-permission-prompts",
-   "kind": "skill",
-   "description": "Pre-approve safe read-only commands based on your usage"
-  },
-  {
-   "name": "focus",
-   "kind": "command",
-   "description": "Toggle focus view: just your prompt, summary, and response"
-  },
-  {
-   "name": "fork",
-   "kind": "command",
-   "description": "Copy this conversation into a new background session and keep working here"
-  },
-  {
-   "name": "goal",
-   "kind": "command",
-   "description": "Set a goal Claude checks before stopping"
-  },
-  {
-   "name": "help",
-   "kind": "command",
-   "description": "Show help and available commands"
-  },
-  {
-   "name": "hooks",
-   "kind": "command",
-   "description": "View hook configurations for tool events"
-  },
-  {
-   "name": "ide",
-   "kind": "command",
-   "description": "Manage IDE integrations and show status"
-  },
-  {
-   "name": "init",
-   "kind": "skill",
-   "description": "Initialize a new CLAUDE.md file with codebase documentation"
-  },
-  {
-   "name": "insights",
-   "kind": "skill",
-   "description": "Generate a report analyzing your Claude Code sessions"
-  },
-  {
-   "name": "keybindings",
-   "kind": "command",
-   "description": "Open your keyboard shortcuts file"
-  },
-  {
-   "name": "list-agents",
-   "kind": "command",
-   "description": "List subagents, teammates, and other Claude sessions you can message"
-  },
-  {
-   "name": "login",
-   "kind": "command",
-   "description": "Sign in with your Anthropic account"
-  },
-  {
-   "name": "logout",
-   "kind": "command",
-   "description": "Sign out from your Anthropic account"
-  },
-  {
-   "name": "loop",
-   "kind": "skill",
-   "description": "Repeat a prompt or command on an interval (e.g. /loop 5m /foo)"
-  },
-  {
-   "name": "mcp",
-   "kind": "command",
-   "description": "Manage MCP servers"
-  },
-  {
-   "name": "memory",
-   "kind": "command",
-   "description": "Edit CLAUDE.md files and memory settings"
-  },
-  {
-   "name": "mobile",
-   "kind": "command",
-   "description": "Show QR code to download the Claude mobile app"
-  },
-  {
-   "name": "model",
-   "kind": "command",
-   "description": "Switch model (currently Opus 5.5)"
-  },
-  {
-   "name": "output-style",
-   "kind": "command",
-   "description": "List output styles or switch to one"
-  },
-  {
-   "name": "permissions",
-   "kind": "command",
-   "description": "Manage allow and deny tool permission rules"
-  },
-  {
-   "name": "plan",
-   "kind": "command",
-   "description": "Turn on plan mode or view the plan"
-  },
-  {
-   "name": "plugin",
-   "kind": "command",
-   "description": "Manage Claude Code plugins"
-  },
-  {
-   "name": "plugin-authoring",
-   "kind": "skill",
-   "description": "Write a mod: a live pane, view or behaviour change in Claude Code"
-  },
-  {
-   "name": "powerup",
-   "kind": "command",
-   "description": "Learn Claude Code features in short lessons"
-  },
-  {
-   "name": "recap",
-   "kind": "command",
-   "description": "Generate a one-line session recap now"
-  },
-  {
-   "name": "release-notes",
-   "kind": "command",
-   "description": "View release notes"
-  },
-  {
-   "name": "reload-plugins",
-   "kind": "command",
-   "description": "Activate pending plugin changes in the current session"
-  },
-  {
-   "name": "reload-skills",
-   "kind": "command",
-   "description": "Pick up skills added or changed on disk during this session"
-  },
-  {
-   "name": "rename",
-   "kind": "command",
-   "description": "Rename the current conversation"
-  },
-  {
-   "name": "resume",
-   "kind": "command",
-   "description": "Resume a past session"
-  },
-  {
-   "name": "rewind",
-   "kind": "command",
-   "description": "Restore earlier code, conversation, or both"
-  },
-  {
-   "name": "run",
-   "kind": "skill",
-   "description": "Launch this project’s app to see your change working"
-  },
-  {
-   "name": "run-skill-generator",
-   "kind": "skill",
-   "description": "Create a skill that knows how to run this project’s app"
-  },
-  {
-   "name": "sandbox",
-   "kind": "command",
-   "description": "◯ sandbox disabled (⏎ to configure)"
-  },
-  {
-   "name": "security-review",
-   "kind": "skill",
-   "description": "Complete a security review of the pending changes on the current branch"
-  },
-  {
-   "name": "simplify",
-   "kind": "skill",
-   "description": "Clean up the changed code without changing behavior"
-  },
-  {
-   "name": "skills",
-   "kind": "command",
-   "description": "List available skills"
-  },
-  {
-   "name": "status",
-   "kind": "command",
-   "description": "Show version, account, model, MCP servers, and setup warnings"
-  },
-  {
-   "name": "statusline",
-   "kind": "skill",
-   "description": "Set up the status line"
-  },
-  {
-   "name": "subtask",
-   "kind": "command",
-   "description": "Send a subagent off with your full context; its result comes back here"
-  },
-  {
-   "name": "tasks",
-   "kind": "command",
-   "description": "View and manage this session's background work"
-  },
-  {
-   "name": "team-onboarding",
-   "kind": "skill",
-   "description": "Help teammates ramp on Claude Code with a guide from your usage"
-  },
-  {
-   "name": "terminal-setup",
-   "kind": "command",
-   "description": "Set up Shift+Enter for newlines"
-  },
-  {
-   "name": "theme",
-   "kind": "command",
-   "description": "Change the theme"
-  },
-  {
-   "name": "tui",
-   "kind": "command",
-   "description": "Set the terminal UI renderer (classic | fullscreen)"
-  },
-  {
-   "name": "update-config",
-   "kind": "skill",
-   "description": "Change settings: hooks, permissions, environment variables"
-  },
-  {
-   "name": "usage",
-   "kind": "command",
-   "description": "Show session cost, plan usage, and activity stats"
-  },
-  {
-   "name": "verify",
-   "kind": "skill",
-   "description": "Try your change and report if it works"
-  },
-  {
-   "name": "workflow-authoring",
-   "kind": "skill",
-   "description": "Load the reference for writing Workflow tool scripts"
-  },
-  {
-   "name": "workflows",
-   "kind": "command",
-   "description": "Browse running and completed workflows"
-  }
- ]
+  "claude_code": "2.1.334",
+  "commands": [
+    {
+      "name": "add-dir",
+      "kind": "command",
+      "description": "Add a working directory"
+    },
+    {
+      "name": "autocompact",
+      "kind": "command",
+      "description": "Set how full the context gets before auto-summarizing"
+    },
+    {
+      "name": "background",
+      "kind": "command",
+      "description": "Send this session to the background and free the terminal"
+    },
+    {
+      "name": "batch",
+      "kind": "skill",
+      "description": "Plan a large change; background agents each open a PR"
+    },
+    {
+      "name": "branch",
+      "kind": "command",
+      "description": "Create a branch of the current conversation at this point"
+    },
+    {
+      "name": "btw",
+      "kind": "command",
+      "description": "Ask a side question without interrupting Claude"
+    },
+    {
+      "name": "bug",
+      "kind": "command",
+      "description": "Report a bug or share your session"
+    },
+    {
+      "name": "cd",
+      "kind": "command",
+      "description": "Move this session to a new working directory"
+    },
+    {
+      "name": "claude-api",
+      "kind": "skill",
+      "description": "Build and debug apps that use the Claude API"
+    },
+    {
+      "name": "clear",
+      "kind": "command",
+      "description": "Start a new session with empty context; loops carry over, and the old one stays in /resume"
+    },
+    {
+      "name": "code-review",
+      "kind": "skill",
+      "description": "Review the current diff or a PR for bugs"
+    },
+    {
+      "name": "color",
+      "kind": "command",
+      "description": "Set the prompt bar color for this session"
+    },
+    {
+      "name": "compact",
+      "kind": "command",
+      "description": "Free up context by summarizing the conversation so far"
+    },
+    {
+      "name": "config",
+      "kind": "command",
+      "description": "Open settings"
+    },
+    {
+      "name": "context",
+      "kind": "command",
+      "description": "Show what fills the context"
+    },
+    {
+      "name": "copy",
+      "kind": "command",
+      "description": "Copy the last response to clipboard (/copy 2 for the one before)"
+    },
+    {
+      "name": "dataviz",
+      "kind": "skill",
+      "description": "Chart and dashboard design guidance"
+    },
+    {
+      "name": "debug",
+      "kind": "skill",
+      "description": "Turn on debug logging and investigate problems"
+    },
+    {
+      "name": "deep-research",
+      "kind": "skill",
+      "description": "Deep research: fan-out web searches, verified claims, a cited summary"
+    },
+    {
+      "name": "design",
+      "kind": "skill",
+      "description": "Grant or revoke Claude agent access to your Design projects"
+    },
+    {
+      "name": "design-login",
+      "kind": "command",
+      "description": "Authorize design-system access for /design-sync with your claude.ai account"
+    },
+    {
+      "name": "design-sync",
+      "kind": "skill",
+      "description": "Sync your design system to Claude Design"
+    },
+    {
+      "name": "diff",
+      "kind": "command",
+      "description": "View uncommitted changes and per-turn diffs"
+    },
+    {
+      "name": "doctor",
+      "kind": "skill",
+      "description": "Health-check your setup and fix issues: installation, unused extensions, duplicated or bloated memory …"
+    },
+    {
+      "name": "effort",
+      "kind": "command",
+      "description": "Set effort for new sessions from this window (not saved)"
+    },
+    {
+      "name": "exit",
+      "kind": "command",
+      "description": "Exit the CLI"
+    },
+    {
+      "name": "export",
+      "kind": "command",
+      "description": "Export this session to a file or clipboard"
+    },
+    {
+      "name": "fast",
+      "kind": "command",
+      "description": "Turn fast mode on or off for new sessions from this window (not saved)"
+    },
+    {
+      "name": "feedback",
+      "kind": "command",
+      "description": "Send feedback to Anthropic or report a bug"
+    },
+    {
+      "name": "fewer-permission-prompts",
+      "kind": "skill",
+      "description": "Pre-approve safe read-only commands based on your usage"
+    },
+    {
+      "name": "focus",
+      "kind": "command",
+      "description": "Toggle focus view: just your prompt, summary, and response"
+    },
+    {
+      "name": "fork",
+      "kind": "command",
+      "description": "Copy this conversation into a new background session and keep working here"
+    },
+    {
+      "name": "goal",
+      "kind": "command",
+      "description": "Set a goal Claude checks before stopping"
+    },
+    {
+      "name": "help",
+      "kind": "command",
+      "description": "Show help and available commands"
+    },
+    {
+      "name": "hooks",
+      "kind": "command",
+      "description": "View hook configurations for tool events"
+    },
+    {
+      "name": "ide",
+      "kind": "command",
+      "description": "Manage IDE integrations and show status"
+    },
+    {
+      "name": "init",
+      "kind": "skill",
+      "description": "Initialize a new CLAUDE.md file with codebase documentation"
+    },
+    {
+      "name": "insights",
+      "kind": "skill",
+      "description": "Generate a report analyzing your Claude Code sessions"
+    },
+    {
+      "name": "keybindings",
+      "kind": "command",
+      "description": "Open your keyboard shortcuts file"
+    },
+    {
+      "name": "list-agents",
+      "kind": "command",
+      "description": "List subagents, teammates, and other Claude sessions you can message"
+    },
+    {
+      "name": "login",
+      "kind": "command",
+      "description": "Sign in with your Anthropic account"
+    },
+    {
+      "name": "logout",
+      "kind": "command",
+      "description": "Sign out from your Anthropic account"
+    },
+    {
+      "name": "loop",
+      "kind": "skill",
+      "description": "Repeat a prompt or command on an interval (e.g. /loop 5m /foo)"
+    },
+    {
+      "name": "mcp",
+      "kind": "command",
+      "description": "Manage MCP servers"
+    },
+    {
+      "name": "memory",
+      "kind": "command",
+      "description": "Edit CLAUDE.md files and memory settings"
+    },
+    {
+      "name": "mobile",
+      "kind": "command",
+      "description": "Show QR code to download the Claude mobile app"
+    },
+    {
+      "name": "model",
+      "kind": "command",
+      "description": "Switch model (currently Opus 5.5)"
+    },
+    {
+      "name": "output-style",
+      "kind": "command",
+      "description": "List output styles or switch to one"
+    },
+    {
+      "name": "permissions",
+      "kind": "command",
+      "description": "Manage allow and deny tool permission rules"
+    },
+    {
+      "name": "plan",
+      "kind": "command",
+      "description": "Turn on plan mode or view the plan"
+    },
+    {
+      "name": "plugin",
+      "kind": "command",
+      "description": "Manage Claude Code plugins"
+    },
+    {
+      "name": "plugin-authoring",
+      "kind": "skill",
+      "description": "Write a mod: a live pane, view or behaviour change in Claude Code"
+    },
+    {
+      "name": "powerup",
+      "kind": "command",
+      "description": "Learn Claude Code features in short lessons"
+    },
+    {
+      "name": "radio",
+      "kind": "command",
+      "description": "Listen to Claude FM lo-fi radio"
+    },
+    {
+      "name": "recap",
+      "kind": "command",
+      "description": "Generate a one-line session recap now"
+    },
+    {
+      "name": "release-notes",
+      "kind": "command",
+      "description": "View release notes"
+    },
+    {
+      "name": "reload-plugins",
+      "kind": "command",
+      "description": "Activate pending plugin changes in the current session"
+    },
+    {
+      "name": "reload-skills",
+      "kind": "command",
+      "description": "Pick up skills added or changed on disk during this session"
+    },
+    {
+      "name": "rename",
+      "kind": "command",
+      "description": "Rename the current conversation"
+    },
+    {
+      "name": "resume",
+      "kind": "command",
+      "description": "Resume a past session"
+    },
+    {
+      "name": "rewind",
+      "kind": "command",
+      "description": "Restore earlier code, conversation, or both"
+    },
+    {
+      "name": "run",
+      "kind": "skill",
+      "description": "Launch this project’s app to see your change working"
+    },
+    {
+      "name": "run-skill-generator",
+      "kind": "skill",
+      "description": "Create a skill that knows how to run this project’s app"
+    },
+    {
+      "name": "sandbox",
+      "kind": "command",
+      "description": "◯ sandbox disabled (⏎ to configure)"
+    },
+    {
+      "name": "security-review",
+      "kind": "skill",
+      "description": "Complete a security review of the pending changes on the current branch"
+    },
+    {
+      "name": "simplify",
+      "kind": "skill",
+      "description": "Clean up the changed code without changing behavior"
+    },
+    {
+      "name": "skills",
+      "kind": "command",
+      "description": "List available skills"
+    },
+    {
+      "name": "status",
+      "kind": "command",
+      "description": "Show version, account, model, MCP servers, and setup warnings"
+    },
+    {
+      "name": "statusline",
+      "kind": "skill",
+      "description": "Set up the status line"
+    },
+    {
+      "name": "stickers",
+      "kind": "command",
+      "description": "Check Claude Code sticker availability"
+    },
+    {
+      "name": "subtask",
+      "kind": "command",
+      "description": "Send a subagent off with your full context; its result comes back here"
+    },
+    {
+      "name": "tasks",
+      "kind": "command",
+      "description": "View and manage this session's background work"
+    },
+    {
+      "name": "team-onboarding",
+      "kind": "skill",
+      "description": "Help teammates ramp on Claude Code with a guide from your usage"
+    },
+    {
+      "name": "terminal-setup",
+      "kind": "command",
+      "description": "Set up Shift+Enter for newlines"
+    },
+    {
+      "name": "theme",
+      "kind": "command",
+      "description": "Change the theme"
+    },
+    {
+      "name": "tui",
+      "kind": "command",
+      "description": "Set the terminal UI renderer (classic | fullscreen)"
+    },
+    {
+      "name": "update-config",
+      "kind": "skill",
+      "description": "Change settings: hooks, permissions, environment variables"
+    },
+    {
+      "name": "usage",
+      "kind": "command",
+      "description": "Show session cost, plan usage, and activity stats"
+    },
+    {
+      "name": "verify",
+      "kind": "skill",
+      "description": "Try your change and report if it works"
+    },
+    {
+      "name": "workflow-authoring",
+      "kind": "skill",
+      "description": "Load the reference for writing Workflow tool scripts"
+    },
+    {
+      "name": "workflows",
+      "kind": "command",
+      "description": "Browse running and completed workflows"
+    }
+  ]
 }

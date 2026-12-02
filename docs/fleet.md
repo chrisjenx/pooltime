@@ -336,8 +336,12 @@ belong to Claude Code. Agents built from source (`cargo install`, a `target/` bu
 themselves, and neither does any agent before the first release with fleet mode. `auto_update =
 false` in `agent.toml` turns it off.
 
-A daily CI job (`.github/workflows/claude-compat.yml`) runs the latest Claude Code release against
-what the agent reads, with a fake model upstream, and opens an issue when it breaks.
+A daily CI job (`.github/workflows/claude-compat.yml`) runs the latest Claude Code release, with a
+fake model upstream, against what fleet mode depends on: what the agent reads (`claude agents
+--json`, `--bg` sessions, `state.json`, stop and remove), `←` leaving `claude attach` through the
+view's relay, the text of `claude agents` the view copies, and the built-in `/` commands the view
+offers. When it breaks it opens an issue; when only the `/` commands changed, the run's
+`cc_commands` artifact is the new `src/fleet/view/cc_commands.json`.
 
 A view says so in its status line when a newer release is out; it never replaces itself, because
 `pooltime update` also moves the pool service on that machine.
@@ -538,9 +542,6 @@ come back when it restarts).
 ## Known limits
 
 - **Not yet done:**
-  - the compat CI covers listing, `--bg` sessions, `state.json`, stop and remove; not yet the
-    attach relay, the screen fidelity check, or refreshing the built-in `/` command list;
-  - installing the server or agent as a service; run them in the foreground;
   - simulators and emulators: a remote build cannot yet install onto your device or launch on
     the emulator or simulator where you sit (it needs tunnels or remote commands, likely through
     an MCP);

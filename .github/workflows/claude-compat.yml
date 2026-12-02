@@ -1,7 +1,8 @@
 name: Claude Code compat
 
-# The latest Claude Code release against the internals the fleet agent reads (tests/it/claude_compat.rs):
-# daily, on demand, and on PRs that touch the Claude Code adapter.
+# The latest Claude Code release against what fleet mode depends on (tests/it/claude_compat.rs): the
+# internals the agent reads, `claude attach` and `claude agents` through the view's relay, and the
+# slash command list the view ships. Daily, on demand, and on PRs that touch those parts.
 on:
   schedule:
     - cron: "17 6 * * *"
@@ -9,6 +10,8 @@ on:
   pull_request:
     paths:
       - "src/fleet/claude/**"
+      - "src/fleet/view/relay.rs"
+      - "src/fleet/view/cc_commands.json"
       - "tests/it/claude_compat.rs"
       - ".github/workflows/claude-compat.yml"
 
@@ -43,6 +46,14 @@ jobs:
         run: cargo test --test it claude_compat -- --nocapture
         env:
           POOLTIME_CLAUDE_COMPAT: "1"
+          POOLTIME_CC_COMMANDS_OUT: ${{ runner.temp }}/cc_commands.json
+      - name: upload the slash commands found
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cc_commands-${{ matrix.os }}
+          path: ${{ runner.temp }}/cc_commands.json
+          if-no-files-found: ignore
       - name: open an issue
         if: failure() && github.event_name == 'schedule'
         env:
@@ -50,7 +61,7 @@ jobs:
           CLAUDE_VERSION: ${{ steps.version.outputs.claude }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          title="Claude Code ${CLAUDE_VERSION:-latest} breaks the fleet agent (${{ matrix.os }})"
+          title="Claude Code ${CLAUDE_VERSION:-latest} breaks fleet mode (${{ matrix.os }})"
           if ! gh issue list --state open --search "in:title \"$title\"" --json number -q '.[0].number' | grep -q .; then
-            gh issue create --title "$title" --body "The compat test failed: $RUN_URL"
+            gh issue create --title "$title" --body "The compat test failed: $RUN_URL. When only the slash commands changed, the run's cc_commands artifact is the new src/fleet/view/cc_commands.json."
           fi
