@@ -504,9 +504,6 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     // A fresh terminal forces a full redraw; `Terminal::clear` would ask the terminal for the
     // cursor position, which times out when keys typed during the attach are still queued.
     *term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    while event::poll(Duration::ZERO)? {
-        let _ = event::read()?;
-    }
     if let Err(e) = res {
         app.set_status(format!("attach failed: {e}"), true, Instant::now());
     } else if quick_exit {
@@ -526,6 +523,11 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     let mut out = io::stdout();
     out.write_all(relay::SYNC_END)?;
     out.flush()?;
+    // The list is up; now drop the session's late terminal replies (and keys typed meanwhile).
+    relay::settle_input();
+    while event::poll(Duration::ZERO)? {
+        let _ = event::read()?;
+    }
     Ok(())
 }
 

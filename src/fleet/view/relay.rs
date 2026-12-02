@@ -732,8 +732,18 @@ extern "C" fn on_winch(_: libc::c_int) {
     WINCH.store(true, Ordering::Relaxed);
 }
 
+/// Drop what the terminal still sends for the session that just ended (replies to its last
+/// queries) so it doesn't arrive as keys. Call after the caller's screen is back up, so leaving
+/// a session never waits on it.
+pub fn settle_input() {
+    // SAFETY: isatty has no preconditions.
+    if unsafe { libc::isatty(0) } == 1 {
+        discard_input(0, SETTLE);
+    }
+}
+
 /// Attach on the real terminal: raw mode and window-size sync around `run_pty`, everything
-/// restored afterwards.
+/// restored afterwards. The caller runs [`settle_input`] once it has redrawn.
 pub fn attach(argv: &[String], cwd: Option<&Path>, links: Option<String>) -> io::Result<End> {
     *LINK_BASE.lock().unwrap_or_else(|e| e.into_inner()) = links;
     // SAFETY: plain termios/sigaction calls on fd 0 with zeroed, then filled, structs.
@@ -757,9 +767,6 @@ pub fn attach(argv: &[String], cwd: Option<&Path>, links: Option<String>) -> io:
         "attach {argv:?} cwd={cwd:?} -> {res:?} after {:?}",
         started.elapsed()
     ));
-    if saved.is_some() {
-        discard_input(0, SETTLE);
-    }
     // SAFETY: restoring what was saved above.
     unsafe {
         libc::sigaction(libc::SIGWINCH, &old_winch, std::ptr::null_mut());
