@@ -20,7 +20,6 @@ use crate::fleet::proto::{
 };
 use crate::fleet::tls;
 
-const REPORT_EVERY: Duration = Duration::from_secs(2);
 const POLL_WAIT_SECS: u64 = 25;
 const POLL_TIMEOUT: Duration = Duration::from_secs(40);
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -177,7 +176,7 @@ async fn report_loop(
             Err(e) => tracing::warn!("claude agents failed: {e:#}"),
         }
         tokio::select! {
-            _ = tokio::time::sleep(REPORT_EVERY) => {}
+            _ = tokio::time::sleep(cfg.report_every) => {}
             _ = resend.notified() => last = None,
         }
     }
@@ -362,7 +361,7 @@ async fn post_report(link: &Link, report: &MachineReport) -> anyhow::Result<()> 
     .map(drop)
 }
 
-async fn command_loop(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, resend: &Notify) {
+async fn command_loop(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, resend: &Arc<Notify>) {
     let mut backoff = Backoff::new();
     let mut running = JoinSet::new();
     loop {
@@ -386,7 +385,16 @@ async fn command_loop(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, resend: &
                         server: link.server.clone(),
                         token: link.token.clone(),
                     };
-                    running.spawn(async move { execute(&cfg, &cli, &link, queued).await });
+                    let resend = resend.clone();
+                    running.spawn(async move {
+                        let changes = changes_sessions(&queued.command);
+                        execute(&cfg, &cli, &link, queued).await;
+                        // The view waits for the change (a new session to open, say) in a
+                        // report; send one now instead of on the next tick.
+                        if changes {
+                            resend.notify_one();
+                        }
+                    });
                 }
             }
             Err(e) => {
@@ -504,6 +512,11 @@ async fn handle(
             "this agent does not know that command; update pooltime on this machine",
         )),
     }
+}
+
+/// Whether the command changes what the next report says about sessions.
+fn changes_sessions(command: &Command) -> bool {
+    !matches!(command, Command::ReadFile { .. } | Command::Unsupported)
 }
 
 fn kind_of(command: &Command) -> &'static str {

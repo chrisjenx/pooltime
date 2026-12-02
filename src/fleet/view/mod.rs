@@ -395,6 +395,16 @@ fn drain(app: &mut App, rx: &Receiver<Msg>, now: Instant) {
         match m {
             Msg::Snapshot(Some(s)) => {
                 app.connected = true;
+                let here = app.local_machine().map(str::to_owned);
+                for m in s.machines.iter().filter(|m| m.online) {
+                    if let Some(ssh) = m
+                        .ssh
+                        .as_deref()
+                        .filter(|_| here.as_deref() != Some(&m.name))
+                    {
+                        relay::warm_ssh(ssh);
+                    }
+                }
                 app.set_snapshot(s);
             }
             Msg::Snapshot(None) => app.connected = false,
@@ -448,7 +458,13 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     let (argv, cwd) = match (&m.ssh, local) {
         (_, true) => (relay::local_argv(claude, &s.info.job_id), Some(&s.info.cwd)),
         (Some(ssh), false) => (
-            relay::ssh_argv(ssh, &s.info.cwd, claude, &s.info.job_id),
+            relay::ssh_argv(
+                &relay::ssh_mux_opts(),
+                ssh,
+                &s.info.cwd,
+                claude,
+                &s.info.job_id,
+            ),
             None,
         ),
         (None, false) => {

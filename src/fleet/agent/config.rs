@@ -43,6 +43,13 @@ pub struct AgentConfig {
     /// Claude Code files shared with the other machines through a mounted folder.
     #[serde(default)]
     pub share: super::share::ShareConfig,
+    /// How often the agent looks for changes to report; not configurable (tests slow it down).
+    #[serde(skip, default = "default_report_every")]
+    pub report_every: std::time::Duration,
+}
+
+pub fn default_report_every() -> std::time::Duration {
+    std::time::Duration::from_secs(2)
 }
 
 /// `[cleanup]`: what the agent may delete on its own (only work that is safe elsewhere).
@@ -116,6 +123,7 @@ impl AgentConfig {
             auto_update: default_auto_update(),
             cleanup: CleanupConfig::default(),
             share: Default::default(),
+            report_every: default_report_every(),
         }
     }
 

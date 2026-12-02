@@ -59,6 +59,16 @@ impl ClaudeCli {
 
     /// Run the CLI with `args`; stdout on success.
     pub(crate) async fn run(&self, args: &[&str], cwd: Option<&Path>) -> Result<String> {
+        self.run_for(args, cwd, CLI_TIMEOUT).await
+    }
+
+    /// [`Self::run`], killed after `timeout`.
+    pub(crate) async fn run_for(
+        &self,
+        args: &[&str],
+        cwd: Option<&Path>,
+        timeout: Duration,
+    ) -> Result<String> {
         let (program, base) = self
             .argv
             .split_first()
@@ -72,7 +82,7 @@ impl ClaudeCli {
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
-        let out = tokio::time::timeout(CLI_TIMEOUT, cmd.output())
+        let out = tokio::time::timeout(timeout, cmd.output())
             .await
             .map_err(|_| anyhow!("claude {} timed out", args.first().copied().unwrap_or("")))?
             .with_context(|| format!("running {program}"))?;

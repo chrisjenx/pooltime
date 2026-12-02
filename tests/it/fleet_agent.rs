@@ -294,6 +294,9 @@ async fn joined_agent_reports_and_serves_dispatch_and_stop() {
         0o600
     );
 
+    // Ticks too slow to matter here: only a report sent because of a command shows it.
+    let mut cfg = cfg;
+    cfg.report_every = Duration::from_secs(30);
     let agent = spawn_agent(cfg, &fake);
     let view = View::new(&server).await;
     eventually("agent report", || async {
@@ -354,10 +357,16 @@ async fn joined_agent_reports_and_serves_dispatch_and_stop() {
         fake.calls()
     );
 
-    eventually("new session in the fleet", || async {
-        has_session(&view, "bbbb2222-0000-0000-0000-000000000002").await
-    })
-    .await;
+    // The agent reports right after the dispatch, not on its next tick, so a view opening the
+    // new session isn't kept waiting.
+    let reported = async {
+        while !has_session(&view, "bbbb2222-0000-0000-0000-000000000002").await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), reported)
+        .await
+        .expect("the new session is reported at once");
     let out = view
         .post(
             "/fleet/v1/sessions/bbbb2222-0000-0000-0000-000000000002/stop",

@@ -8,6 +8,15 @@ use anyhow::{bail, Result};
 use super::reply::Delivery;
 use super::ClaudeCli;
 
+/// How long a quick reply waits for a stopped session to restart before answering.
+const RESTART_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(300)
+} else {
+    std::time::Duration::from_secs(10)
+};
+/// How long a restart may take before it is given up (the reply stays queued).
+const RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dispatched {
     pub job_id: String,
@@ -108,17 +117,46 @@ impl ClaudeCli {
         match super::reply::reply(&dir, &job_id, text).await {
             Delivery::Sent => Ok(()),
             Delivery::Failed(e) => bail!("could not send the reply: {e}"),
-            Delivery::NotRunning | Delivery::Unreachable(_) => {
+            missed @ (Delivery::NotRunning | Delivery::Unreachable(_)) => {
                 let (d, j, t) = (dir.clone(), job_id.clone(), text.to_owned());
                 tokio::task::spawn_blocking(move || super::jobfiles::queue_prompt(&d, &j, &t))
                     .await??;
-                self.job_command("respawn", &job_id).await.map_err(|e| {
-                    anyhow::anyhow!(
-                        "the reply is queued but the session did not restart ({e:#}); it is sent \
-                         when the session next starts"
-                    )
-                })
+                self.restart_to_deliver(&job_id, &format!("{missed:?}"))
+                    .await
             }
+        }
+    }
+
+    /// Restart a session so it sends its queued prompt. A session with a long conversation can
+    /// take a while to come back, so after [`RESTART_WAIT`] the restart carries on in the
+    /// background (up to [`RESTART_TIMEOUT`]) and the reply counts as sent.
+    async fn restart_to_deliver(&self, job_id: &str, why: &str) -> Result<()> {
+        let (cli, job, why) = (self.clone(), job_id.to_owned(), why.to_owned());
+        let started = std::time::Instant::now();
+        let restart = tokio::spawn(async move {
+            let res = cli
+                .run_for(&["respawn", &job], None, RESTART_TIMEOUT)
+                .await
+                .map(drop);
+            match &res {
+                Ok(()) => {
+                    tracing::info!(job = %job, reason = %why, took = ?started.elapsed(), "restarted a session to deliver a reply")
+                }
+                Err(e) => {
+                    tracing::warn!(job = %job, reason = %why, took = ?started.elapsed(), error = %format!("{e:#}"), "a session did not restart; its reply is sent when it next starts")
+                }
+            }
+            res
+        });
+        match tokio::time::timeout(RESTART_WAIT, restart).await {
+            Ok(done) => done?.map_err(|e| {
+                anyhow::anyhow!(
+                    "the reply is queued but the session did not restart ({e:#}); it is sent \
+                     when the session next starts"
+                )
+            }),
+            // Still restarting; it delivers the reply when it is up.
+            Err(_) => Ok(()),
         }
     }
 
@@ -189,6 +227,7 @@ case "$1" in
   agents) cat "$FAKE_DIR/agents.json" ;;
   --bg) printf 'backgrounded · e32fa35d · placed-by-server\n  claude agents ...\n' ;;
   stop|rm) [ "$2" = "boom" ] && { echo "no such job" >&2; exit 3; }; true ;;
+  respawn) [ -n "$SLOW_RESPAWN" ] && sleep "$SLOW_RESPAWN"; echo "$2" >> "$FAKE_DIR/respawned" ;;
 esac
 "#,
             )
@@ -317,6 +356,21 @@ esac
         assert_eq!(state()["queuedPrompt"], "carry on");
         assert!(fake.calls().last().unwrap().ends_with("|respawn e32fa35d"));
         assert!(cli.reply_session(sid, " \n").await.is_err());
+
+        // A restart slower than the reply waits keeps going after the reply has answered.
+        let mut slow = cli.clone();
+        slow.env.insert("SLOW_RESPAWN".into(), "1".into());
+        let respawned = fake.dir.path().join("respawned");
+        let _ = std::fs::remove_file(&respawned);
+        let t0 = std::time::Instant::now();
+        slow.reply_session(sid, "and more").await.unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(900));
+        assert!(!respawned.exists(), "answered before the restart finished");
+        let deadline = t0 + std::time::Duration::from_secs(5);
+        while !respawned.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(respawned.exists(), "the restart was cut short");
     }
 
     #[tokio::test]

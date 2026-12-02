@@ -162,6 +162,30 @@ async fn real_claude_code_matches_what_the_agent_reads() {
         Some("Bearer compat"),
         "the gateway env was not used"
     );
+    // A quick reply to a stopped session restarts it with the reply as its next prompt.
+    cli.stop_session(&d.session_id).await.expect("stop");
+    until("the session to stop", async || {
+        let rows = cli.list().await.ok()?;
+        rows.into_iter()
+            .find(|s| s.session_id == d.session_id && s.status != Some(SessionStatus::Idle))
+    })
+    .await;
+    let asked = fake.requests_to("/v1/messages").len();
+    let t0 = Instant::now();
+    cli.reply_session(&d.session_id, "say ok again")
+        .await
+        .expect("reply to a stopped session");
+    until("the stopped session to answer the reply", async || {
+        let answered = fake
+            .requests_to("/v1/messages")
+            .iter()
+            .skip(asked)
+            .any(|r| r.json()["messages"].to_string().contains("say ok again"));
+        answered.then_some(())
+    })
+    .await;
+    eprintln!("reply woke a stopped session in {:?}", t0.elapsed());
+
     attach_leaves_on_left_arrow(&config, &repo, &d.job_id);
     agent_view_shows_what_the_view_mirrors(&config, &repo);
     slash_commands_match_cc_commands_json(&config, &repo);

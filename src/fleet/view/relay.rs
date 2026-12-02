@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::num::NonZeroU16;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -40,6 +40,8 @@ const REDRAW_AGAIN: Duration = Duration::from_millis(1500);
 const NUDGE_HOLD: Duration = Duration::from_millis(60);
 /// How long after the real size returns the nudge's redraw stays inside one synchronized frame.
 const NUDGE_SETTLE: Duration = Duration::from_millis(200);
+/// How often [`warm_ssh`] re-opens a machine's shared connection (it lasts 10 idle minutes).
+const WARM_EVERY: Duration = Duration::from_secs(5 * 60);
 const RESET_MODES: &[u8] = b"\x1b[<9u\x1b[>4;0m\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1l\x1b[?25h\x1b[0m";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,15 +55,94 @@ pub enum End {
     Exited,
 }
 
-/// `ssh -t TARGET 'cd CWD 2>/dev/null; CLAUDE attach ID'`: the session's own directory first,
-/// since agent view opened in an untrusted directory asks for workspace trust.
-pub fn ssh_argv(ssh: &str, cwd: &str, claude_cmd: &str, job_id: &str) -> Vec<String> {
+/// `ssh [MUX] -t TARGET 'cd CWD 2>/dev/null; CLAUDE attach ID'`: the session's own directory
+/// first, since agent view opened in an untrusted directory asks for workspace trust. `mux` is
+/// [`ssh_mux_opts`].
+pub fn ssh_argv(
+    mux: &[String],
+    ssh: &str,
+    cwd: &str,
+    claude_cmd: &str,
+    job_id: &str,
+) -> Vec<String> {
     let cwd = if cwd.is_empty() { "." } else { cwd };
     let remote = format!(
         "cd {} 2>/dev/null; {claude_cmd} attach {job_id}",
         shell_quote(cwd)
     );
-    ["ssh", "-t", ssh, &remote].map(String::from).to_vec()
+    let mut argv = vec!["ssh".to_string()];
+    argv.extend(mux.iter().cloned());
+    argv.extend(["-t".into(), ssh.into(), remote]);
+    argv
+}
+
+/// ssh options that keep one connection per machine open between attaches (`ControlMaster`),
+/// so opening a session skips the ssh handshake. Empty when the socket folder can't be made
+/// private, which falls back to a fresh connection each time.
+pub fn ssh_mux_opts() -> Vec<String> {
+    static OPTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    OPTS.get_or_init(|| {
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        // Short and fixed: a control socket's path must fit in 104 bytes.
+        let dir = PathBuf::from(format!("/tmp/pooltime-ssh-{uid}"));
+        if !private_dir(&dir, uid) {
+            return Vec::new();
+        }
+        [
+            "ControlMaster=auto".to_string(),
+            format!("ControlPath={}/%C", dir.display()),
+            "ControlPersist=10m".into(),
+        ]
+        .into_iter()
+        .flat_map(|o| ["-o".to_string(), o])
+        .collect()
+    })
+    .clone()
+}
+
+/// `dir` exists, is a real directory owned by `uid`, and only they can use it.
+fn private_dir(dir: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
+    std::fs::symlink_metadata(dir)
+        .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
+}
+
+/// Open the shared ssh connection to `target` in the background, so the first attach there is
+/// as quick as the rest. At most once every few minutes per target; failures are ignored (the
+/// attach makes its own connection and shows any error).
+pub fn warm_ssh(target: &str) {
+    static WARMED: std::sync::Mutex<Vec<(String, Instant)>> = std::sync::Mutex::new(Vec::new());
+    let mux = ssh_mux_opts();
+    if mux.is_empty() {
+        return;
+    }
+    {
+        let mut warmed = WARMED.lock().unwrap_or_else(|e| e.into_inner());
+        warmed.retain(|(_, at)| at.elapsed() < WARM_EVERY);
+        if warmed.iter().any(|(t, _)| t == target) {
+            return;
+        }
+        warmed.push((target.to_owned(), Instant::now()));
+    }
+    let target = target.to_owned();
+    std::thread::spawn(move || {
+        let _ = Command::new("ssh")
+            .args(&mux)
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                &target,
+                "true",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
 }
 
 pub fn local_argv(claude_cmd: &str, job_id: &str) -> Vec<String> {
@@ -1010,7 +1091,7 @@ mod tests {
             ["env", "A=1", "claude", "attach", "ab12"]
         );
         assert_eq!(
-            ssh_argv("me@mini", "/r/it's here", "claude", "ab12"),
+            ssh_argv(&[], "me@mini", "/r/it's here", "claude", "ab12"),
             [
                 "ssh",
                 "-t",
@@ -1018,6 +1099,27 @@ mod tests {
                 "cd '/r/it'\\''s here' 2>/dev/null; claude attach ab12"
             ]
         );
-        assert!(ssh_argv("h", "", "c", "j")[3].starts_with("cd '.' "));
+        assert!(ssh_argv(&[], "h", "", "c", "j")[3].starts_with("cd '.' "));
+        let mux = vec!["-o".to_string(), "ControlMaster=auto".into()];
+        assert_eq!(
+            ssh_argv(&mux, "h", "/r", "c", "j")[..5],
+            ["ssh", "-o", "ControlMaster=auto", "-t", "h"]
+        );
+    }
+
+    #[test]
+    fn the_mux_folder_must_be_private_and_ours() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("mux");
+        assert!(private_dir(&dir, uid), "made 0700");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!private_dir(&dir, uid), "others can read it");
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(t.path(), &link).unwrap();
+        assert!(!private_dir(&link, uid), "a symlink");
+        assert!(!private_dir(&t.path().join("x"), uid + 1), "someone else's");
     }
 }
