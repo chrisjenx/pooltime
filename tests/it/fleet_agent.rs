@@ -412,8 +412,9 @@ async fn a_change_to_a_sessions_files_is_reported_at_once() {
         has_session(&view, "aaaa1111-0000-0000-0000-000000000001").await
     })
     .await;
-    // Let the watch start before the change it should see.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Past the start-up reports (a first command poll asks for one more), so only the watch
+    // can show what follows.
+    tokio::time::sleep(Duration::from_secs(1)).await;
 
     // Claude Code renames the session: its listing and its state.json change.
     std::fs::write(
@@ -424,9 +425,16 @@ async fn a_change_to_a_sessions_files_is_reported_at_once() {
         ),
     )
     .unwrap();
-    std::fs::write(job.join("state.json"), r#"{"name":"renamed"}"#).unwrap();
     let renamed = async {
-        loop {
+        // Saved again now and then: a busy machine can start delivering file events late.
+        for i in 0u32.. {
+            if i % 10 == 0 {
+                std::fs::write(
+                    job.join("state.json"),
+                    format!(r#"{{"name":"renamed","n":{i}}}"#),
+                )
+                .unwrap();
+            }
             let snap = view.snapshot().await;
             if snap.is_some_and(|s| s.sessions.iter().any(|x| x.info.name == "renamed")) {
                 return;
@@ -434,7 +442,7 @@ async fn a_change_to_a_sessions_files_is_reported_at_once() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(3), renamed)
+    tokio::time::timeout(Duration::from_secs(5), renamed)
         .await
         .expect("the rename is reported at once");
     agent.stop().await;

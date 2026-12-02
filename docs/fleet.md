@@ -200,7 +200,7 @@ machine tag. The line above the input says where the next new session runs
 | `Space` | peek: summary, the question a waiting session asks, PRs, and a reply box |
 | type, then `Enter` | start a new session with that prompt |
 | type, then `Opt+Enter` | start it and open it |
-| `Ctrl+J` | new line in the prompt |
+| `Shift+Enter`, `Ctrl+J`, or `\` then `Enter` | new line in the prompt or a quick reply (Shift+Enter needs a terminal that reports it, as in Claude Code) |
 | `@` | mention a repo, folder or machine (completions appear) |
 | `/` | slash command or skill (completions appear) |
 | `Ctrl+O` | choose the machine for new sessions: automatic, then each machine, then automatic again; remembered for the next run |

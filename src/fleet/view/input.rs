@@ -36,6 +36,17 @@ impl Input {
             .map_or(self.text.len(), |(b, _)| b)
     }
 
+    /// Claude Code's `\` then Enter: when a `\` is just before the cursor, it becomes a new
+    /// line. Whether it did.
+    pub fn continue_line(&mut self) -> bool {
+        if self.cursor == 0 || self.text.chars().nth(self.cursor - 1) != Some('\\') {
+            return false;
+        }
+        let at = self.byte(self.cursor - 1);
+        self.text.replace_range(at..at + 1, "\n");
+        true
+    }
+
     pub fn insert(&mut self, c: char) {
         let at = self.byte(self.cursor);
         self.text.insert(at, c);

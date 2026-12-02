@@ -10,11 +10,15 @@ pub mod ui;
 
 use std::io::{self, Stdout, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{
+    self, Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -58,11 +62,33 @@ enum Msg {
 /// Puts the terminal back however the loop ends.
 struct Screen;
 
+/// Whether the terminal takes the kitty keyboard protocol, so Shift+Enter can be told from Enter.
+static KEYS_ENHANCED: AtomicBool = AtomicBool::new(false);
+
+/// Ask the terminal to tell Shift+Enter from Enter (when it can), as Claude Code does.
+fn enhance_keys(on: bool) {
+    if !KEYS_ENHANCED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut out = io::stdout();
+    let _ = if on {
+        execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+    } else {
+        execute!(out, PopKeyboardEnhancementFlags)
+    };
+}
+
 impl Screen {
     fn enter() -> anyhow::Result<(Screen, Term)> {
         enable_raw_mode()?;
         let mut out = io::stdout();
         execute!(out, EnterAlternateScreen)?;
+        let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+        KEYS_ENHANCED.store(enhanced, Ordering::Relaxed);
+        enhance_keys(true);
         let term = Terminal::new(CrosstermBackend::new(out))?;
         Ok((Screen, term))
     }
@@ -70,6 +96,7 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        enhance_keys(false);
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
     }
@@ -488,6 +515,8 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     app.opening = Some((s.info.name.clone(), s.machine.clone()));
     term.draw(|f| ui::render(f, app, Instant::now(), now_ms()))?;
     app.opening = None;
+    // The session sets its own keyboard modes.
+    enhance_keys(false);
     disable_raw_mode()?;
     // The list stays on screen until the session has drawn (the relay ends this update).
     io::stdout().write_all(relay::SYNC_BEGIN)?;
@@ -501,6 +530,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     let exit_text = relay::take_exit_text();
     execute!(io::stdout(), EnterAlternateScreen, Clear(ClearType::All))?;
     enable_raw_mode()?;
+    enhance_keys(true);
     // A fresh terminal forces a full redraw; `Terminal::clear` would ask the terminal for the
     // cursor position, which times out when keys typed during the attach are still queued.
     *term = Terminal::new(CrosstermBackend::new(io::stdout()))?;

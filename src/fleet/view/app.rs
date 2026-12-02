@@ -713,6 +713,12 @@ impl App {
     fn peek_key(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if is_newline(key) || (key.code == KeyCode::Enter && self.reply.continue_line()) {
+            if is_newline(key) {
+                self.reply.insert('\n');
+            }
+            return Some(Action::None);
+        }
         Some(match key.code {
             KeyCode::Esc => {
                 self.peek = false;
@@ -855,6 +861,14 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let has_text = !self.editing().is_empty();
+        if !self.finding
+            && (is_newline(key) || (key.code == KeyCode::Enter && self.input.continue_line()))
+        {
+            if is_newline(key) {
+                self.input.insert('\n');
+            }
+            return Action::None;
+        }
         if self.mode == ViewMode::Machines {
             return self.machines_key(key, now, esc_armed);
         }
@@ -882,10 +896,6 @@ impl App {
             KeyCode::Char('f') if ctrl => {
                 self.finding = true;
                 self.help = false;
-                Action::None
-            }
-            KeyCode::Char('j') if ctrl && !self.finding => {
-                self.input.insert('\n');
                 Action::None
             }
             KeyCode::Up | KeyCode::Down if shift && !ctrl && !alt => {
@@ -1242,7 +1252,6 @@ impl App {
                 return Action::Quit
             }
             KeyCode::Enter if !self.input.text.trim().is_empty() => return self.dispatch(alt, now),
-            KeyCode::Char('j') if ctrl => self.input.insert('\n'),
             _ => return self.edit_key(key).unwrap_or(Action::None),
         }
         Action::None
@@ -1322,6 +1331,16 @@ impl App {
     /// Whether the placement comes from an `@machine` in the typed text.
     pub fn placement_from_mention(&self) -> bool {
         self.new_session().machine.is_some()
+    }
+}
+
+/// Keys that add a line to what is being typed, as in Claude Code: Shift+Enter (in terminals
+/// that report it) and Ctrl+J. A `\\` before Enter does too ([`Input::continue_line`]).
+fn is_newline(key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Enter => key.modifiers.contains(KeyModifiers::SHIFT),
+        KeyCode::Char('j') => key.modifiers.contains(KeyModifiers::CONTROL),
+        _ => false,
     }
 }
 
@@ -1741,6 +1760,41 @@ mod tests {
         a.select("1");
         let act = a.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT), now);
         assert_eq!(act, Action::None);
+    }
+
+    #[test]
+    fn shift_enter_ctrl_j_and_backslash_enter_add_lines() {
+        let (mut a, now) = (app(), Instant::now());
+        let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        let ctrl_j = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL);
+        // The new-session input.
+        type_text(&mut a, "one", now);
+        assert_eq!(a.handle_key(shift_enter, now), Action::None);
+        type_text(&mut a, "two\\", now);
+        assert_eq!(a.handle_key(key(KeyCode::Enter), now), Action::None);
+        type_text(&mut a, "three", now);
+        a.handle_key(ctrl_j, now);
+        type_text(&mut a, "four", now);
+        assert_eq!(a.input.text, "one\ntwo\nthree\nfour");
+        assert!(matches!(
+            a.handle_key(key(KeyCode::Enter), now),
+            Action::Dispatch { .. }
+        ));
+
+        // The quick reply box.
+        a.handle_key(key(KeyCode::Char(' ')), now);
+        assert!(a.peek);
+        type_text(&mut a, "go", now);
+        assert_eq!(a.handle_key(shift_enter, now), Action::None);
+        type_text(&mut a, "on\\", now);
+        assert_eq!(a.handle_key(key(KeyCode::Enter), now), Action::None);
+        a.handle_key(ctrl_j, now);
+        type_text(&mut a, "now", now);
+        let act = a.handle_key(key(KeyCode::Enter), now);
+        assert!(
+            matches!(&act, Action::Reply(_, t) if t == "go\non\n\nnow"),
+            "{act:?}"
+        );
     }
 
     #[test]
