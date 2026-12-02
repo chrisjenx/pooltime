@@ -21,6 +21,10 @@ use crate::fleet::proto::{
 use crate::fleet::tls;
 
 const POLL_WAIT_SECS: u64 = 25;
+/// How long a changed session file waits for the rest of its save before the agent reports.
+const WAKE_SETTLE: Duration = Duration::from_millis(50);
+/// The shortest time between two reports a changed session file asks for.
+const WAKE_GAP: Duration = Duration::from_millis(300);
 const POLL_TIMEOUT: Duration = Duration::from_secs(40);
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const VERSION_REFRESH: Duration = Duration::from_secs(600);
@@ -138,7 +142,14 @@ async fn report_loop(
     let mut last: Option<Sent> = None;
     let mut backoff = Backoff::new();
     let mut failing = false;
+    let jobs = cli.resolved_config_dir().join("jobs");
+    let wake = Arc::new(Notify::new());
+    let mut watch = None;
     loop {
+        let pass = Instant::now();
+        if watch.is_none() {
+            watch = super::watch::start(&jobs, wake.clone());
+        }
         if version
             .as_ref()
             .is_none_or(|(_, at)| at.elapsed() >= VERSION_REFRESH)
@@ -178,6 +189,12 @@ async fn report_loop(
         tokio::select! {
             _ = tokio::time::sleep(cfg.report_every) => {}
             _ = resend.notified() => last = None,
+            _ = wake.notified() => {
+                // One save is often several file events; take them as one change, and a busy
+                // session saving all the time costs at most a few listings a second.
+                let gap = WAKE_GAP.saturating_sub(pass.elapsed());
+                tokio::time::sleep(WAKE_SETTLE.max(gap)).await;
+            }
         }
     }
 }

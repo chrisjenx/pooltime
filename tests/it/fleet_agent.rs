@@ -396,6 +396,51 @@ async fn joined_agent_reports_and_serves_dispatch_and_stop() {
 }
 
 #[tokio::test]
+async fn a_change_to_a_sessions_files_is_reported_at_once() {
+    let server = Server::new();
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let job = fake.dir.path().join("config/jobs/aaaa1111");
+    std::fs::create_dir_all(&job).unwrap();
+    let mut cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    // Ticks too slow to matter: only the watch on the session files can show the change.
+    cfg.report_every = Duration::from_secs(30);
+    let agent = spawn_agent(cfg, &fake);
+    let view = View::new(&server).await;
+    eventually("agent report", || async {
+        has_session(&view, "aaaa1111-0000-0000-0000-000000000001").await
+    })
+    .await;
+    // Let the watch start before the change it should see.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Claude Code renames the session: its listing and its state.json change.
+    std::fs::write(
+        fake.dir.path().join("agents.json"),
+        format!(
+            "[{}]",
+            SESSION_A.replace(r#""name":"first""#, r#""name":"renamed""#)
+        ),
+    )
+    .unwrap();
+    std::fs::write(job.join("state.json"), r#"{"name":"renamed"}"#).unwrap();
+    let renamed = async {
+        loop {
+            let snap = view.snapshot().await;
+            if snap.is_some_and(|s| s.sessions.iter().any(|x| x.info.name == "renamed")) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), renamed)
+        .await
+        .expect("the rename is reported at once");
+    agent.stop().await;
+}
+
+#[tokio::test]
 async fn agent_reports_pins_prs_and_creation_time_and_serves_pin() {
     let server = Server::new();
     let fleet = tempfile::tempdir().unwrap();
