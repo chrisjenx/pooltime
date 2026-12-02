@@ -550,10 +550,9 @@ mod tests {
 
     #[tokio::test]
     async fn connect_refused_classified() {
-        let addr = {
-            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            l.local_addr().unwrap()
-        };
+        // Port 1 needs root to listen on, so nothing answers there; a port freed by this test
+        // could be taken by a parallel one before the connect.
+        let addr = "127.0.0.1:1";
         let up = Upstream::new();
         let lim = limits(Duration::from_secs(2), IDLE, Duration::from_secs(5));
         let err = up

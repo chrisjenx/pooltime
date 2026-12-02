@@ -1,7 +1,7 @@
 use anyhow::{bail, Context};
 use rusqlite::Connection;
 
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// Schema v1. Timestamps are unix seconds. `utilization` is a 0-1 fraction.
 /// `usage_samples.granularity` is `hourly` (raw) | `daily` | `weekly`.
@@ -119,6 +119,10 @@ CREATE TABLE cwd_projects (
 );
 ";
 
+const V6: &str = "
+ALTER TABLE journal_requests ADD COLUMN client TEXT;
+";
+
 /// Bring the database to [`SCHEMA_VERSION`]. Each step runs in one transaction
 /// together with its `user_version` bump.
 pub(super) fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
@@ -154,6 +158,12 @@ pub(super) fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
         let tx = conn.transaction()?;
         tx.execute_batch(V5).context("apply schema v5")?;
         tx.pragma_update(None, "user_version", 5)?;
+        tx.commit()?;
+    }
+    if current < 6 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(V6).context("apply schema v6")?;
+        tx.pragma_update(None, "user_version", 6)?;
         tx.commit()?;
     }
     Ok(())

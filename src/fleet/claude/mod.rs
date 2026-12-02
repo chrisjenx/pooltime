@@ -1,0 +1,140 @@
+//! Read-only adapter over the local Claude Code CLI plus the actions the fleet can ask of it.
+//!
+//! `claude agents --json --all` is the documented source of truth. The per-job `state.json` is an
+//! internal file that may change, so it only enriches rows and a missing or unreadable one sets
+//! `degraded` instead of failing.
+
+pub mod actions;
+pub mod commands;
+pub mod jobfiles;
+pub mod list;
+pub mod load;
+pub mod pins;
+pub mod prs;
+pub mod reply;
+pub mod state;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use tokio::process::Command;
+
+pub use actions::Dispatched;
+pub use load::{sample_load, LoadSampler};
+
+const CLI_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Debug)]
+pub struct ClaudeCli {
+    /// Command to run, e.g. `["claude"]` or a wrapper script that sets `CLAUDE_CONFIG_DIR`.
+    pub argv: Vec<String>,
+    /// Explicit Claude Code config dir; wins over the environment.
+    pub config_dir: Option<PathBuf>,
+    /// Extra environment for every child process (also consulted for `CLAUDE_CONFIG_DIR`).
+    pub env: HashMap<String, String>,
+    /// Transcript scans, shared by every clone so each tick only reads what was appended.
+    pub(crate) prs: Arc<prs::PrScanner>,
+}
+
+impl ClaudeCli {
+    pub fn new(argv: Vec<String>) -> Self {
+        ClaudeCli {
+            argv,
+            config_dir: None,
+            env: HashMap::new(),
+            prs: Arc::default(),
+        }
+    }
+
+    /// Explicit override, else `CLAUDE_CONFIG_DIR` (from `env`, then the agent's own environment),
+    /// else `~/.claude`.
+    pub fn resolved_config_dir(&self) -> PathBuf {
+        resolve_config_dir(self.config_dir.as_deref(), |k| {
+            self.env.get(k).cloned().or_else(|| std::env::var(k).ok())
+        })
+    }
+
+    /// Run the CLI with `args`; stdout on success.
+    pub(crate) async fn run(&self, args: &[&str], cwd: Option<&Path>) -> Result<String> {
+        let (program, base) = self
+            .argv
+            .split_first()
+            .ok_or_else(|| anyhow!("empty claude command"))?;
+        let mut cmd = Command::new(program);
+        cmd.args(base)
+            .args(args)
+            .envs(&self.env)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if let Some(cwd) = cwd {
+            cmd.current_dir(cwd);
+        }
+        let out = tokio::time::timeout(CLI_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| anyhow!("claude {} timed out", args.first().copied().unwrap_or("")))?
+            .with_context(|| format!("running {program}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("").trim();
+            bail!("claude {} failed ({}): {first}", args.join(" "), out.status);
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+}
+
+pub fn resolve_config_dir(
+    explicit: Option<&Path>,
+    get: impl Fn(&str) -> Option<String>,
+) -> PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    if let Some(d) = get("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    PathBuf::from(
+        get("HOME")
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| ".".into()),
+    )
+    .join(".claude")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_dir_precedence() {
+        let env = |k: &str| match k {
+            "CLAUDE_CONFIG_DIR" => Some("/env/claude".to_string()),
+            "HOME" => Some("/home/x".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_config_dir(Some(Path::new("/explicit")), env),
+            PathBuf::from("/explicit")
+        );
+        assert_eq!(resolve_config_dir(None, env), PathBuf::from("/env/claude"));
+        let home_only = |k: &str| (k == "HOME").then(|| "/home/x".to_string());
+        assert_eq!(
+            resolve_config_dir(None, home_only),
+            PathBuf::from("/home/x/.claude")
+        );
+        let empty = |k: &str| (k == "CLAUDE_CONFIG_DIR").then(String::new);
+        assert_eq!(resolve_config_dir(None, empty), PathBuf::from("./.claude"));
+    }
+
+    #[test]
+    fn cli_env_wins_over_process_env() {
+        let mut cli = ClaudeCli::new(vec!["claude".into()]);
+        cli.env
+            .insert("CLAUDE_CONFIG_DIR".into(), "/wrapped".into());
+        assert_eq!(cli.resolved_config_dir(), PathBuf::from("/wrapped"));
+        cli.config_dir = Some("/explicit".into());
+        assert_eq!(cli.resolved_config_dir(), PathBuf::from("/explicit"));
+    }
+}

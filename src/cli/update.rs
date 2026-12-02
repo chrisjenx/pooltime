@@ -124,7 +124,7 @@ pub fn detect(exe: &Path, cargo_bin: Option<&Path>, writable: &dyn Fn(&Path) -> 
 }
 
 /// The binary an upgrade with `method` replaces (the path the service should name).
-fn installed_bin(method: &Method, exe: &Path) -> PathBuf {
+pub fn installed_bin(method: &Method, exe: &Path) -> PathBuf {
     match method {
         Method::Script { dir } => dir.join("pooltime"),
         _ => crate::service::stable_bin(exe),
@@ -430,8 +430,8 @@ fn service_line(sup: Option<&SupervisorState>, supervised: Option<bool>) -> Stri
 }
 
 /// `pooltime update`.
-pub async fn run(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
-    use std::io::IsTerminal;
+/// This binary (canonical path) and how it was installed.
+pub fn this_install() -> anyhow::Result<(PathBuf, Method)> {
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .context("locating the pooltime binary")?;
@@ -445,6 +445,37 @@ pub async fn run(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
         })
         .map(|c| c.join("bin"));
     let method = detect(&exe, cargo_bin.as_deref(), &dir_writable);
+    Ok((exe, method))
+}
+
+/// The latest release's tag (`v1.2.3`), from `POOLTIME_RELEASES_API` or GitHub.
+pub async fn latest_release_tag() -> anyhow::Result<String> {
+    let api = super::doctor::Options::from_env(false).releases_api;
+    let resp = http()?
+        .get(&api)
+        .header(http::header::ACCEPT, "application/vnd.github+json")
+        .header(http::header::USER_AGENT, USER_AGENT)
+        .send()
+        .await
+        .map_err(|e| anyhow!("the release server is unreachable ({})", e.without_url()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(anyhow!(
+            "the release server answered HTTP {}",
+            status.as_u16()
+        ));
+    }
+    let body = resp.bytes().await.context("reading the release")?;
+    let v: serde_json::Value = serde_json::from_slice(&body).context("reading the release")?;
+    v["tag_name"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("the latest release has no tag"))
+}
+
+pub async fn run(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
+    use std::io::IsTerminal;
+    let (exe, method) = this_install()?;
     let ctx = Ctx {
         current: env!("CARGO_PKG_VERSION").into(),
         exe,
@@ -453,7 +484,6 @@ pub async fn run(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
     };
     let sys = RealSys {
         paths: paths.clone(),
-        releases_api: super::doctor::Options::from_env(false).releases_api,
         live: SystemLive {
             paths: paths.clone(),
             timing: crate::service::Timing::default(),
@@ -474,7 +504,6 @@ fn dir_writable(dir: &Path) -> bool {
 
 struct RealSys {
     paths: Paths,
-    releases_api: String,
     live: SystemLive,
 }
 
@@ -505,26 +534,7 @@ const USER_AGENT: &str = concat!("pooltime/", env!("CARGO_PKG_VERSION"));
 #[async_trait]
 impl Sys for RealSys {
     async fn latest_tag(&self) -> anyhow::Result<String> {
-        let resp = http()?
-            .get(&self.releases_api)
-            .header(http::header::ACCEPT, "application/vnd.github+json")
-            .header(http::header::USER_AGENT, USER_AGENT)
-            .send()
-            .await
-            .map_err(|e| anyhow!("the release server is unreachable ({})", e.without_url()))?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(anyhow!(
-                "the release server answered HTTP {}",
-                status.as_u16()
-            ));
-        }
-        let body = resp.bytes().await.context("reading the release")?;
-        let v: serde_json::Value = serde_json::from_slice(&body).context("reading the release")?;
-        v["tag_name"]
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| anyhow!("the latest release has no tag"))
+        latest_release_tag().await
     }
 
     async fn brew_upgrade(&self, brew: &Path) -> anyhow::Result<()> {

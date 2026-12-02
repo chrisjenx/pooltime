@@ -1,0 +1,638 @@
+//! Wire types shared by the fleet server, agents and views (JSON, snake_case).
+
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Header every fleet request carries, with the protocol version as value.
+pub const VERSION_HEADER: &str = "x-pooltime-fleet";
+
+/// Capability name an agent lists for each command kind it can run.
+pub mod capability {
+    pub const DISPATCH: &str = "dispatch";
+    pub const STOP: &str = "stop";
+    pub const REMOVE: &str = "remove";
+    pub const PIN: &str = "pin";
+    pub const RENAME: &str = "rename";
+    pub const ORDER: &str = "order";
+    pub const REPLY: &str = "reply";
+    pub const FILES: &str = "files";
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Repo {
+    pub name: String,
+    pub path: String,
+    /// `owner/repo` of its GitHub origin: the same project wherever it is cloned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Load {
+    pub cores: u32,
+    pub load1: Option<f64>,
+    /// Free memory as a 0-1 fraction.
+    pub mem_free: Option<f64>,
+    pub swap_used_mb: Option<f64>,
+    /// Output of the operator's custom probe command.
+    pub custom: Option<f64>,
+}
+
+/// Disk, memory and worktree state of a machine, plus what the agent's cleanup removed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Resources {
+    /// Volume holding the agent's home.
+    pub disk_free_bytes: Option<u64>,
+    pub disk_total_bytes: Option<u64>,
+    pub mem_total_bytes: Option<u64>,
+    pub worktrees: Vec<WorktreeInfo>,
+    /// Most recent first, at most 20.
+    pub cleaned: Vec<Cleanup>,
+    /// Sum of the sizes of the worktrees the cleanup policy would remove.
+    pub reclaimable_bytes: Option<u64>,
+    /// Slash commands and skills installed here (user, plugin, and per repo).
+    pub commands: Vec<CommandInfo>,
+    /// Claude Code files shared with the other machines; `None` when sharing is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share: Option<ShareStatus>,
+}
+
+/// How this machine's side of the shared Claude Code files stands.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShareStatus {
+    pub dir: String,
+    pub seed: bool,
+    /// The shared folder is mounted.
+    pub online: bool,
+    /// Folders linked into the share.
+    pub linked: u32,
+    /// Files copied either way on the last pass.
+    pub synced: u32,
+    /// Files changed on two machines at once; the other copy is kept in the share.
+    pub conflicts: Vec<String>,
+    pub problems: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// A `/command` or skill a new session on this machine could be started with.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandInfo {
+    pub name: String,
+    /// `command` or `skill`.
+    pub kind: String,
+    pub description: String,
+    /// The repo it belongs to; `None` for user and plugin ones.
+    pub repo: Option<String>,
+}
+
+/// A linked git worktree of one of the agent's repos.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorktreeInfo {
+    pub repo: String,
+    pub path: String,
+    pub branch: Option<String>,
+    pub bytes: Option<u64>,
+    pub merged: bool,
+    pub dirty: bool,
+    pub unpushed: bool,
+    pub in_use: bool,
+    pub idle_secs: Option<u64>,
+    pub removable: bool,
+}
+
+/// Something the agent's cleanup removed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cleanup {
+    /// Unix milliseconds.
+    pub at: u64,
+    pub path: String,
+    pub bytes: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Working,
+    Blocked,
+    Done,
+    Failed,
+    Stopped,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Busy,
+    Waiting,
+    Idle,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrBadge {
+    pub number: u64,
+    pub url: String,
+    pub state: String,
+}
+
+/// A pull request linked from a session's transcript, with status from the machine's PR cache.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrInfo {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    /// `open`, `merged`, `closed`, `draft`, or empty when unknown.
+    pub state: String,
+    pub checks_passed: u32,
+    pub checks_failed: u32,
+    pub checks_pending: u32,
+}
+
+/// One Claude Code session on one machine. `session_id` is the identity; `job_id` is only valid
+/// on the machine that reports it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionInfo {
+    pub session_id: String,
+    pub job_id: String,
+    pub name: String,
+    /// Where the session runs now (a worktree, say).
+    pub cwd: String,
+    /// The folder the session was started in, which the folder view groups by.
+    pub project_dir: String,
+    /// The same project on every machine: `owner/repo[/subfolder]` of a GitHub checkout, else
+    /// `project_dir` under the home directory as `~/…`. Empty from older agents.
+    pub project: String,
+    pub kind: String,
+    pub state: SessionState,
+    pub status: Option<SessionStatus>,
+    pub waiting_for: Option<String>,
+    /// Unix milliseconds.
+    pub started_at: Option<u64>,
+    pub detail: Option<String>,
+    pub needs: Option<String>,
+    pub pr: Option<PrBadge>,
+    /// Newest first.
+    pub prs: Vec<PrInfo>,
+    /// Unix milliseconds the session was created (survives respawns, unlike `started_at`).
+    pub created_at: Option<u64>,
+    pub pinned: bool,
+    /// Position in Claude Code's pin list (0 = first); only set for pinned sessions.
+    pub pin_order: Option<u32>,
+    /// Claude Code's `stateOrder` stamp: higher lists first inside a group, none lists first.
+    pub order: Option<u64>,
+    /// Unix milliseconds the session last finished (done, failed or stopped); only set then.
+    pub finished_at: Option<u64>,
+    pub color: Option<String>,
+    pub worktree_branch: Option<String>,
+    /// Claude Code's internal job file was missing or unreadable; only documented fields are set.
+    pub degraded: bool,
+    /// Fields from a newer agent this build doesn't know; kept so a server passes them through.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for SessionInfo {
+    fn default() -> Self {
+        SessionInfo {
+            session_id: String::new(),
+            job_id: String::new(),
+            name: String::new(),
+            cwd: String::new(),
+            project_dir: String::new(),
+            project: String::new(),
+            kind: String::new(),
+            state: SessionState::Unknown,
+            status: None,
+            waiting_for: None,
+            started_at: None,
+            detail: None,
+            needs: None,
+            pr: None,
+            prs: Vec::new(),
+            created_at: None,
+            pinned: false,
+            pin_order: None,
+            order: None,
+            finished_at: None,
+            color: None,
+            worktree_branch: None,
+            degraded: false,
+            extra: serde_json::Map::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachineReport {
+    pub protocol: u32,
+    pub machine: String,
+    pub host: String,
+    pub user: String,
+    pub cc_version: Option<String>,
+    /// `[user@]host` a view uses to `ssh` to this machine; none means it is the viewer's own.
+    pub ssh: Option<String>,
+    /// Command that runs Claude Code on this machine (a wrapper that sets `CLAUDE_CONFIG_DIR`).
+    pub claude_cmd: Option<String>,
+    pub capabilities: Vec<String>,
+    pub repos: Vec<Repo>,
+    pub load: Load,
+    pub sessions: Vec<SessionInfo>,
+    pub resources: Resources,
+    pub pooltime_version: Option<String>,
+    /// Active sessions at which the machine counts as full (`max_sessions` in `agent.toml`).
+    pub max_sessions: Option<u32>,
+}
+
+/// Server view of a session: the machine currently holding it plus its info.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FleetSession {
+    pub machine: String,
+    #[serde(flatten)]
+    pub info: SessionInfo,
+}
+
+/// One machine as a view sees it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MachineInfo {
+    pub name: String,
+    pub host: String,
+    pub user: String,
+    pub ssh: Option<String>,
+    pub claude_cmd: Option<String>,
+    pub cc_version: Option<String>,
+    pub online: bool,
+    pub repos: Vec<Repo>,
+    pub load: Load,
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub resources: Resources,
+    #[serde(default)]
+    pub pooltime_version: Option<String>,
+}
+
+/// Everything a view shows: machines (offline ones included) and the sessions of online ones.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub machines: Vec<MachineInfo>,
+    pub sessions: Vec<FleetSession>,
+}
+
+/// A command for one agent. Unknown kinds decode to `Unsupported` so an older agent can answer
+/// with an error instead of failing to parse.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Command {
+    Dispatch {
+        repo: String,
+        name: String,
+        prompt: String,
+        #[serde(default)]
+        attach: bool,
+        /// A folder inside the repo to start in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subdir: Option<String>,
+    },
+    Stop {
+        session_id: String,
+    },
+    Remove {
+        session_id: String,
+    },
+    Pin {
+        session_id: String,
+        pinned: bool,
+    },
+    Rename {
+        session_id: String,
+        name: String,
+    },
+    /// Set Claude Code's `stateOrder` stamp, which orders sessions inside a group.
+    SetOrder {
+        session_id: String,
+        order: u64,
+    },
+    /// Send `text` to the session as the user's next message.
+    Reply {
+        session_id: String,
+        text: String,
+    },
+    /// Move a pinned session to position `to` of Claude Code's pin list.
+    MovePin {
+        session_id: String,
+        to: u32,
+    },
+    /// Send the file at `path` back (base64 in the result's `data`): only under the agent's
+    /// repos, repo roots and temp dirs.
+    ReadFile {
+        path: String,
+    },
+    #[serde(other)]
+    Unsupported,
+}
+
+impl Command {
+    /// Capability an agent must list to receive this command; `None` for `Unsupported`.
+    pub fn capability(&self) -> Option<&'static str> {
+        match self {
+            Command::Dispatch { .. } => Some(capability::DISPATCH),
+            Command::Stop { .. } => Some(capability::STOP),
+            Command::Remove { .. } => Some(capability::REMOVE),
+            Command::Pin { .. } => Some(capability::PIN),
+            Command::Rename { .. } => Some(capability::RENAME),
+            Command::SetOrder { .. } => Some(capability::ORDER),
+            Command::Reply { .. } => Some(capability::REPLY),
+            Command::MovePin { .. } => Some(capability::PIN),
+            Command::ReadFile { .. } => Some(capability::FILES),
+            Command::Unsupported => None,
+        }
+    }
+}
+
+/// A command with its server-assigned id, as handed to an agent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueuedCommand {
+    pub id: String,
+    pub command: Command,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandResult {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub job_id: Option<String>,
+    pub session_id: Option<String>,
+    /// A file's content, base64 (`ReadFile`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+}
+
+impl CommandResult {
+    pub fn err(message: impl Into<String>) -> Self {
+        CommandResult {
+            ok: false,
+            error: Some(message.into()),
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unknown_session_fields_pass_through_a_round_trip() {
+        let mut v = serde_json::to_value(sample_session()).unwrap();
+        v["future_field"] = json!({"x": 1});
+        let s: SessionInfo = serde_json::from_value(v).unwrap();
+        let back = serde_json::to_value(&s).unwrap();
+        assert_eq!(back["future_field"], json!({"x": 1}));
+        assert_eq!(back["name"], "fleet-test");
+    }
+
+    fn sample_session() -> SessionInfo {
+        SessionInfo {
+            session_id: "37278fab-6544-44f4-a1e2-d4f49131c001".into(),
+            job_id: "37278fab".into(),
+            name: "fleet-test".into(),
+            cwd: "/Users/x/repo".into(),
+            kind: "background".into(),
+            state: SessionState::Blocked,
+            status: Some(SessionStatus::Waiting),
+            waiting_for: Some("input".into()),
+            started_at: Some(1796073776760),
+            detail: Some("editing".into()),
+            needs: Some("which file?".into()),
+            pr: Some(PrBadge {
+                number: 7,
+                url: "https://example.test/pr/7".into(),
+                state: "open".into(),
+            }),
+            color: Some("blue".into()),
+            worktree_branch: Some("feat/x".into()),
+            degraded: false,
+            ..SessionInfo::default()
+        }
+    }
+
+    #[test]
+    fn report_round_trips() {
+        let report = MachineReport {
+            protocol: PROTOCOL_VERSION,
+            machine: "mini-1".into(),
+            host: "mini-1.local".into(),
+            user: "x".into(),
+            cc_version: Some("2.1.33".into()),
+            ssh: Some("x@mini-1.local".into()),
+            claude_cmd: Some("claude".into()),
+            capabilities: vec!["dispatch".into(), "stop".into()],
+            repos: vec![Repo {
+                name: "app".into(),
+                path: "/Users/x/app".into(),
+                project: None,
+            }],
+            load: Load {
+                cores: 8,
+                load1: Some(1.5),
+                mem_free: Some(0.9),
+                swap_used_mb: Some(0.0),
+                custom: Some(3.0),
+            },
+            sessions: vec![sample_session()],
+            resources: Resources {
+                disk_free_bytes: Some(50 << 30),
+                disk_total_bytes: Some(500 << 30),
+                mem_total_bytes: Some(16 << 30),
+                worktrees: vec![WorktreeInfo {
+                    repo: "app".into(),
+                    path: "/Users/x/app/.wt/a".into(),
+                    branch: Some("feat/a".into()),
+                    bytes: Some(1 << 20),
+                    merged: true,
+                    idle_secs: Some(90_000),
+                    removable: true,
+                    ..Default::default()
+                }],
+                cleaned: vec![Cleanup {
+                    at: 1_796_073_776_760,
+                    path: "/Users/x/app/.wt/b".into(),
+                    bytes: 4096,
+                    reason: "merged, clean, idle 2d".into(),
+                }],
+                reclaimable_bytes: Some(1 << 20),
+                commands: vec![CommandInfo {
+                    name: "deploy".into(),
+                    kind: "skill".into(),
+                    description: "Ship it".into(),
+                    repo: Some("app".into()),
+                }],
+                share: Some(ShareStatus {
+                    dir: "/mnt/claude".into(),
+                    online: true,
+                    linked: 4,
+                    ..Default::default()
+                }),
+            },
+            pooltime_version: Some("1.4.0".into()),
+            max_sessions: Some(4),
+        };
+        let text = serde_json::to_string(&report).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MachineReport>(&text).unwrap(),
+            report
+        );
+    }
+
+    #[test]
+    fn wire_names_are_snake_case() {
+        let v = serde_json::to_value(sample_session()).unwrap();
+        assert_eq!(v["session_id"], "37278fab-6544-44f4-a1e2-d4f49131c001");
+        assert_eq!(v["state"], "blocked");
+        assert_eq!(v["status"], "waiting");
+        assert_eq!(v["worktree_branch"], "feat/x");
+    }
+
+    #[test]
+    fn fleet_session_flattens_info() {
+        let fs = FleetSession {
+            machine: "m".into(),
+            info: sample_session(),
+        };
+        let v = serde_json::to_value(&fs).unwrap();
+        assert_eq!(v["machine"], "m");
+        assert_eq!(v["job_id"], "37278fab");
+        assert_eq!(serde_json::from_value::<FleetSession>(v).unwrap(), fs);
+    }
+
+    #[test]
+    fn commands_round_trip_with_kind_tag() {
+        for cmd in [
+            Command::Dispatch {
+                repo: "app".into(),
+                name: "n".into(),
+                prompt: "p".into(),
+                attach: true,
+                subdir: Some("backend".into()),
+            },
+            Command::Stop {
+                session_id: "s".into(),
+            },
+            Command::Remove {
+                session_id: "s".into(),
+            },
+            Command::Rename {
+                session_id: "s".into(),
+                name: "n".into(),
+            },
+            Command::SetOrder {
+                session_id: "s".into(),
+                order: 1_796_109_369_097,
+            },
+            Command::Reply {
+                session_id: "s".into(),
+                text: "t".into(),
+            },
+        ] {
+            let v = serde_json::to_value(&cmd).unwrap();
+            assert!(v["kind"].is_string());
+            assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
+        }
+    }
+
+    #[test]
+    fn new_session_commands_have_wire_kinds_and_capabilities() {
+        let cmd = Command::SetOrder {
+            session_id: "s".into(),
+            order: 5,
+        };
+        assert_eq!(serde_json::to_value(&cmd).unwrap()["kind"], "set_order");
+        assert_eq!(cmd.capability(), Some("order"));
+        let rename = Command::Rename {
+            session_id: "s".into(),
+            name: "n".into(),
+        };
+        assert_eq!(rename.capability(), Some("rename"));
+        let reply = Command::Reply {
+            session_id: "s".into(),
+            text: "t".into(),
+        };
+        assert_eq!(reply.capability(), Some("reply"));
+    }
+
+    #[test]
+    fn unknown_command_kind_is_unsupported() {
+        let cmd: Command =
+            serde_json::from_value(json!({"kind": "move_out", "session_id": "s", "bundle": 1}))
+                .unwrap();
+        assert_eq!(cmd, Command::Unsupported);
+        assert_eq!(cmd.capability(), None);
+    }
+
+    #[test]
+    fn unknown_fields_and_values_are_tolerated() {
+        let report: MachineReport = serde_json::from_value(json!({
+            "machine": "m",
+            "future_field": [1, 2],
+            "sessions": [{
+                "session_id": "s", "state": "hibernating", "status": "dozing", "extra": true
+            }],
+            "load": {"cores": 4, "gpu": 0.5}
+        }))
+        .unwrap();
+        assert_eq!(report.sessions[0].state, SessionState::Unknown);
+        assert_eq!(report.sessions[0].status, Some(SessionStatus::Unknown));
+        assert_eq!(report.load.cores, 4);
+        assert!(report.capabilities.is_empty());
+    }
+
+    #[test]
+    fn machine_info_from_an_older_server_parses_without_resources() {
+        let m: MachineInfo = serde_json::from_value(json!({
+            "name": "m", "host": "h", "user": "u", "ssh": null, "claude_cmd": null,
+            "cc_version": null, "online": true, "repos": [], "load": {}, "capabilities": []
+        }))
+        .unwrap();
+        assert_eq!(m.resources, Resources::default());
+        assert_eq!(m.pooltime_version, None);
+    }
+
+    #[test]
+    fn dispatch_attach_defaults_false() {
+        let cmd: Command = serde_json::from_value(
+            json!({"kind": "dispatch", "repo": "r", "name": "n", "prompt": "p"}),
+        )
+        .unwrap();
+        assert!(matches!(cmd, Command::Dispatch { attach: false, .. }));
+    }
+
+    #[test]
+    fn queued_command_and_result_round_trip() {
+        let q = QueuedCommand {
+            id: "c1".into(),
+            command: Command::Stop {
+                session_id: "s".into(),
+            },
+        };
+        let v = serde_json::to_value(&q).unwrap();
+        assert_eq!(serde_json::from_value::<QueuedCommand>(v).unwrap(), q);
+        let r = CommandResult::err("boom");
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(serde_json::from_value::<CommandResult>(v).unwrap(), r);
+    }
+}

@@ -1,0 +1,11 @@
+//! Fleet mode: one server, many machines running Claude Code background sessions.
+//! Nothing here runs unless a fleet command is used.
+
+pub mod agent;
+pub mod claude;
+pub mod join;
+pub mod proto;
+pub mod server;
+pub mod service;
+pub mod tls;
+pub mod view;

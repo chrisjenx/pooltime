@@ -1,0 +1,1335 @@
+//! What the list shows: grouping, ordering, filters, glyphs, ages and the new-session input.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::fleet::proto::{CommandInfo, FleetSession, PrInfo, SessionInfo, SessionState, Snapshot};
+
+const NAME_WORDS: usize = 5;
+pub const SCROLL_PAD: usize = 2;
+const SPINNER: [char; 6] = ['✻', '✽', '✶', '✳', '✢', '·'];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    Pinned,
+    NeedsInput,
+    Working,
+    Completed,
+}
+
+impl Group {
+    pub fn title(self) -> &'static str {
+        match self {
+            Group::Pinned => "Pinned",
+            Group::NeedsInput => "Needs input",
+            Group::Working => "Working",
+            Group::Completed => "Completed",
+        }
+    }
+}
+
+/// The group a session is listed in: pinned ones first whatever their state.
+pub fn group_of(info: &SessionInfo) -> Group {
+    if info.pinned {
+        Group::Pinned
+    } else {
+        state_group(info.state)
+    }
+}
+
+pub fn state_group(state: SessionState) -> Group {
+    match state {
+        SessionState::Blocked => Group::NeedsInput,
+        SessionState::Done | SessionState::Failed | SessionState::Stopped => Group::Completed,
+        SessionState::Working | SessionState::Unknown => Group::Working,
+    }
+}
+
+/// How the list is grouped (ctrl+s switches): by state, or by the folder a session runs in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewMode {
+    #[default]
+    State,
+    Folder,
+    /// The machines themselves: load, disk, worktrees, cleanups.
+    Machines,
+}
+
+/// A group header in the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Head {
+    /// Stable identity, for collapsing and the cursor.
+    pub key: String,
+    pub title: String,
+    /// Sessions in the group (shown next to the title while collapsed).
+    pub count: usize,
+    pub collapsed: bool,
+    /// Whether removing the whole group is offered (state groups only, as in Claude Code).
+    pub removable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Header(Head),
+    /// Index into `Snapshot::sessions`.
+    Session(usize),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub blocked: usize,
+    pub working: usize,
+    pub completed: usize,
+}
+
+pub fn counts(snap: &Snapshot) -> Counts {
+    let mut c = Counts::default();
+    for s in &snap.sessions {
+        match state_group(s.info.state) {
+            Group::NeedsInput => c.blocked += 1,
+            Group::Working | Group::Pinned => c.working += 1,
+            Group::Completed => c.completed += 1,
+        }
+    }
+    c
+}
+
+/// Search terms from the find box: plain words match name or summary; `s:<state>` and `n:<text>`
+/// narrow by state and name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub text: String,
+    pub state: Option<String>,
+    pub name: Option<String>,
+}
+
+impl Filter {
+    pub fn parse(input: &str) -> Filter {
+        let mut f = Filter::default();
+        let mut words = Vec::new();
+        for tok in input.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("s:").filter(|v| !v.is_empty()) {
+                f.state = Some(v.to_lowercase());
+            } else if let Some(v) = tok.strip_prefix("n:").filter(|v| !v.is_empty()) {
+                f.name = Some(v.to_lowercase());
+            } else {
+                words.push(tok.to_lowercase());
+            }
+        }
+        f.text = words.join(" ");
+        f
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.state.is_none() && self.name.is_none()
+    }
+
+    pub fn matches(&self, s: &FleetSession) -> bool {
+        let name = s.info.name.to_lowercase();
+        if let Some(n) = &self.name {
+            if !name.contains(n) {
+                return false;
+            }
+        }
+        if let Some(want) = &self.state {
+            let ok = match want.as_str() {
+                "needs" | "input" | "waiting" => s.info.state == SessionState::Blocked,
+                w => state_word(s.info.state).starts_with(w),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        self.text.is_empty()
+            || name.contains(&self.text)
+            || summary(s).to_lowercase().contains(&self.text)
+    }
+}
+
+fn state_word(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Working => "working",
+        SessionState::Blocked => "blocked",
+        SessionState::Done => "done",
+        SessionState::Failed => "failed",
+        SessionState::Stopped => "stopped",
+        SessionState::Unknown => "unknown",
+    }
+}
+
+pub fn summary(s: &FleetSession) -> String {
+    let text = if s.info.state == SessionState::Blocked {
+        s.info.needs.as_deref().or(s.info.detail.as_deref())
+    } else {
+        s.info.detail.as_deref()
+    };
+    text.unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// When the session was created; the start time stands in for older reports.
+pub fn created(info: &SessionInfo) -> Option<u64> {
+    info.created_at.or(info.started_at)
+}
+
+/// A project's header: the folder most of its sessions started in (machines may clone it in
+/// different places), the first alphabetically on a tie.
+fn common_title(snap: &Snapshot, idx: &[usize]) -> String {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for &i in idx {
+        let t = tilde(start_dir(&snap.sessions[i].info));
+        match counts.iter_mut().find(|(c, _)| *c == t) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((t, 1)),
+        }
+    }
+    counts.sort_by(|(ta, na), (tb, nb)| nb.cmp(na).then_with(|| ta.cmp(tb)));
+    counts
+        .into_iter()
+        .next()
+        .map(|(t, _)| t)
+        .unwrap_or_default()
+}
+
+/// Order inside a group: pinned ones follow the pin list; the rest follow Claude Code's
+/// `stateOrder` stamp, highest first with unstamped (new) sessions on top, then newest created.
+fn list_order(a: &SessionInfo, b: &SessionInfo) -> std::cmp::Ordering {
+    let by_created = || {
+        created(b)
+            .cmp(&created(a))
+            .then_with(|| a.name.cmp(&b.name))
+    };
+    if a.pinned && b.pinned {
+        let pin = |i: &SessionInfo| i.pin_order.unwrap_or(u32::MAX);
+        return pin(a).cmp(&pin(b)).then_with(by_created);
+    }
+    let stamp = |i: &SessionInfo| i.order.unwrap_or(u64::MAX);
+    stamp(b).cmp(&stamp(a)).then_with(by_created)
+}
+
+/// A session's folder as Claude Code shows it: under the home directory as `~/…`.
+pub fn tilde(path: &str) -> String {
+    let parts: Vec<&str> = path.splitn(4, '/').collect();
+    match parts.as_slice() {
+        ["", "Users" | "home", _user, rest] => format!("~/{rest}"),
+        ["", "Users" | "home", _user] => "~".to_owned(),
+        _ => path.to_owned(),
+    }
+}
+
+/// The list: group headers and the sessions under them, in display order (see `list_order`).
+/// Sessions in `hidden` are left out; a collapsed group keeps only its header.
+pub fn entries(
+    snap: &Snapshot,
+    filter: &Filter,
+    mode: ViewMode,
+    collapsed: &HashSet<String>,
+    hidden: &HashSet<String>,
+) -> Vec<Entry> {
+    let mut sections: Vec<(String, String, bool, Vec<usize>)> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let shown = snap
+        .sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| filter.matches(s) && !hidden.contains(&s.info.session_id));
+    for (i, s) in shown {
+        let (key, title, removable) = section_of(s, mode);
+        let n = *at.entry(key.clone()).or_insert_with(|| {
+            sections.push((key, title, removable, Vec::new()));
+            sections.len() - 1
+        });
+        sections[n].3.push(i);
+    }
+    let pinned_key = group_key(Group::Pinned);
+    for sec in &mut sections {
+        let order = if mode == ViewMode::Folder && sec.0 != pinned_key {
+            folder_order
+        } else {
+            list_order
+        };
+        sec.3
+            .sort_by(|&a, &b| order(&snap.sessions[a].info, &snap.sessions[b].info));
+        if mode == ViewMode::Folder && sec.0.starts_with("project:") {
+            sec.1 = common_title(snap, &sec.3);
+        }
+    }
+    match mode {
+        ViewMode::State | ViewMode::Machines => sections.sort_by_key(|(key, ..)| {
+            [
+                Group::Pinned,
+                Group::NeedsInput,
+                Group::Working,
+                Group::Completed,
+            ]
+            .iter()
+            .position(|g| group_key(*g) == *key)
+        }),
+        ViewMode::Folder => {
+            // Pinned first, then folders by path.
+            sections.sort_by(|a, b| {
+                let pinned = |k: &str| *k != pinned_key;
+                pinned(&a.0)
+                    .cmp(&pinned(&b.0))
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            // A path on more than one machine names the machine.
+            let mut seen: HashMap<String, usize> = HashMap::new();
+            for (_, title, ..) in &sections {
+                *seen.entry(title.clone()).or_default() += 1;
+            }
+            for (_, title, _, idx) in &mut sections {
+                if seen[title.as_str()] > 1 {
+                    let machine = &snap.sessions[idx[0]].machine;
+                    *title = format!("{title} · {machine}");
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (key, title, removable, idx) in sections {
+        let folded = collapsed.contains(&key);
+        out.push(Entry::Header(Head {
+            key,
+            title,
+            count: idx.len(),
+            collapsed: folded,
+            removable,
+        }));
+        if !folded {
+            out.extend(idx.into_iter().map(Entry::Session));
+        }
+    }
+    out
+}
+
+pub fn group_key(g: Group) -> String {
+    format!("group:{}", g.title())
+}
+
+/// The key of the group `s` lists under.
+pub fn section_key(s: &FleetSession, mode: ViewMode) -> String {
+    section_of(s, mode).0
+}
+
+fn section_of(s: &FleetSession, mode: ViewMode) -> (String, String, bool) {
+    let g = group_of(&s.info);
+    if mode != ViewMode::Folder || g == Group::Pinned {
+        return (group_key(g), g.title().to_owned(), mode != ViewMode::Folder);
+    }
+    let i = &s.info;
+    let key = if i.project.is_empty() {
+        format!("folder:{}:{}", s.machine, start_dir(i))
+    } else {
+        format!("project:{}", i.project)
+    };
+    (key, tilde(start_dir(i)), false)
+}
+
+/// The folder a session was started in (older agents report only where it runs).
+fn start_dir(i: &SessionInfo) -> &str {
+    if i.project_dir.is_empty() {
+        &i.cwd
+    } else {
+        &i.project_dir
+    }
+}
+
+/// Folder view order inside a project: oldest created first, as Claude Code lists it.
+fn folder_order(a: &SessionInfo, b: &SessionInfo) -> std::cmp::Ordering {
+    created(a)
+        .cmp(&created(b))
+        .then_with(|| a.name.cmp(&b.name))
+}
+
+/// The state word the folder view puts before a session's summary.
+pub fn state_label(info: &SessionInfo) -> &'static str {
+    match info.state {
+        SessionState::Blocked => "Needs input",
+        SessionState::Working => "Working",
+        SessionState::Done => "Done",
+        SessionState::Failed => "Failed",
+        SessionState::Stopped => "Stopped",
+        SessionState::Unknown => "Idle",
+    }
+}
+
+pub fn spinner(tick: u64) -> char {
+    SPINNER[(tick % SPINNER.len() as u64) as usize]
+}
+
+/// Whether the session's Claude Code process is still running (`claude agents` reports a
+/// status only for live ones).
+pub fn process_alive(info: &SessionInfo) -> bool {
+    info.status.is_some()
+}
+
+/// Glyph for a session: the shape follows the process (`✻` alive, `∙` exited), running ones
+/// cycle with `tick` (one tick per animation frame). Colour, which follows the state, is the
+/// caller's.
+pub fn glyph(info: &SessionInfo, tick: u64) -> char {
+    if !process_alive(info) && info.state != SessionState::Blocked {
+        return '∙';
+    }
+    match info.state {
+        SessionState::Working | SessionState::Unknown => spinner(tick),
+        _ => '✻',
+    }
+}
+
+/// The age a row shows: since creation while the session works or waits, since it finished once
+/// done, failed or stopped.
+pub fn row_age(info: &SessionInfo) -> Option<u64> {
+    match info.state {
+        SessionState::Done | SessionState::Failed | SessionState::Stopped => {
+            info.finished_at.or_else(|| created(info))
+        }
+        _ => created(info),
+    }
+}
+
+pub fn age(now_ms: u64, since: Option<u64>) -> String {
+    let Some(start) = since else {
+        return String::new();
+    };
+    let secs = now_ms.saturating_sub(start) / 1000;
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86399 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86400),
+    }
+}
+
+/// Colour family of a PR in the list and the peek box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrTone {
+    Merged,
+    /// Open with failed or pending checks.
+    Attention,
+    /// Open and passing.
+    Passing,
+    /// Draft, closed or unknown.
+    Muted,
+}
+
+pub fn pr_tone(pr: &PrInfo) -> PrTone {
+    match pr.state.as_str() {
+        "merged" => PrTone::Merged,
+        "open" if pr.checks_failed > 0 || pr.checks_pending > 0 => PrTone::Attention,
+        "open" => PrTone::Passing,
+        _ => PrTone::Muted,
+    }
+}
+
+/// The PR cell of a row: `#N` for one PR, `N PRs` for several, empty for none.
+pub fn pr_cell(prs: &[PrInfo]) -> String {
+    match prs {
+        [] => String::new(),
+        [one] => format!("#{}", one.number),
+        many => format!("{} PRs", many.len()),
+    }
+}
+
+/// Background of a coloured session name (Claude Code's agent colours), by colour name.
+pub fn badge_rgb(name: &str) -> Option<(u8, u8, u8)> {
+    Some(match name.to_lowercase().as_str() {
+        "green" => (0x16, 0xa3, 0x4a),
+        "yellow" => (0xca, 0x8a, 0x04),
+        "pink" => (0xc4, 0x66, 0x86),
+        "blue" => (0x6a, 0x9b, 0xcc),
+        "red" => (0xdc, 0x26, 0x26),
+        "purple" => (0x93, 0x33, 0xea),
+        "orange" => (0xea, 0x58, 0x0c),
+        "cyan" => (0x08, 0x91, 0xb2),
+        _ => return None,
+    })
+}
+
+/// First row of the list window: the selected line sits mid-screen once the list outgrows the
+/// screen, and the end of the list scrolls up `SCROLL_PAD` lines clear of the input.
+pub fn scroll_offset(selected: usize, total: usize, height: usize) -> usize {
+    if total <= height {
+        return 0;
+    }
+    let max = total + SCROLL_PAD - height;
+    selected.saturating_sub(height / 2).min(max)
+}
+
+pub fn truncate(s: &str, width: usize) -> String {
+    let n = s.chars().count();
+    if n <= width {
+        return s.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut out: String = s.chars().take(width - 1).collect();
+    out.push('…');
+    out
+}
+
+pub fn pad(s: &str, width: usize) -> String {
+    let n = s.chars().count();
+    format!("{s}{}", " ".repeat(width.saturating_sub(n)))
+}
+
+/// A new-session request typed into the bottom input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewSession {
+    pub machine: Option<String>,
+    /// A repo name, or the GitHub project (`owner/repo`) when it has one.
+    pub repo: Option<String>,
+    /// A folder inside the repo (`@repo/sub/folder`).
+    pub subdir: Option<String>,
+    pub prompt: String,
+}
+
+/// What `@words` can name: machines, and repos by folder name or GitHub project (`repo` or
+/// `owner/repo`), each with what placement goes by (the project when there is one).
+pub struct Targets {
+    pub machines: Vec<String>,
+    repos: Vec<(String, String)>,
+}
+
+impl Targets {
+    pub fn of(snap: &Snapshot) -> Targets {
+        let mut repos = Vec::new();
+        for r in snap
+            .machines
+            .iter()
+            .filter(|m| m.online)
+            .flat_map(|m| &m.repos)
+        {
+            let target = r.project.clone().unwrap_or_else(|| r.name.clone());
+            repos.push((r.name.clone(), target.clone()));
+            if let Some(p) = &r.project {
+                repos.push((p.clone(), target.clone()));
+                if let Some((_, short)) = p.split_once('/') {
+                    repos.push((short.to_owned(), target.clone()));
+                }
+            }
+        }
+        Targets {
+            machines: snap.machines.iter().map(|m| m.name.clone()).collect(),
+            repos,
+        }
+    }
+
+    /// `repo`, `owner/repo` or either followed by `/sub/folder`: the longest leading part that
+    /// names a repo wins, the rest is the folder.
+    pub fn repo(&self, word: &str) -> Option<(String, Option<String>)> {
+        let w = word.trim_end_matches('/');
+        let mut end = Some(w.len());
+        while let Some(e) = end {
+            let head = &w[..e];
+            if let Some((_, t)) = self
+                .repos
+                .iter()
+                .find(|(a, _)| a.eq_ignore_ascii_case(head))
+            {
+                let sub = w[e..].trim_matches('/');
+                return Some((t.clone(), (!sub.is_empty()).then(|| sub.to_owned())));
+            }
+            end = head.rfind('/');
+        }
+        None
+    }
+}
+
+impl NewSession {
+    /// Pull `@machine` and `@repo` tokens out of `text`; other `@words` stay in the prompt.
+    pub fn parse(text: &str, t: &Targets) -> NewSession {
+        let (mut machine, mut repo, mut subdir) = (None, None, None);
+        let mut words = Vec::new();
+        for tok in text.split_whitespace() {
+            if let Some(w) = tok.strip_prefix('@') {
+                if machine.is_none() {
+                    if let Some(m) = t.machines.iter().find(|x| x.eq_ignore_ascii_case(w)) {
+                        machine = Some(m.clone());
+                        continue;
+                    }
+                }
+                if repo.is_none() {
+                    if let Some((r, sub)) = t.repo(w) {
+                        (repo, subdir) = (Some(r), sub);
+                        continue;
+                    }
+                }
+            }
+            words.push(tok);
+        }
+        NewSession {
+            machine,
+            repo,
+            subdir,
+            prompt: words.join(" "),
+        }
+    }
+
+    /// The session name: the first few words of the prompt.
+    pub fn name(&self) -> String {
+        self.prompt
+            .split_whitespace()
+            .take(NAME_WORDS)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Repo names offered by the online machines (all of them, or one machine's).
+pub fn repo_names(snap: &Snapshot, machine: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = snap
+        .machines
+        .iter()
+        .filter(|m| m.online && machine.is_none_or(|n| m.name == n))
+        .flat_map(|m| m.repos.iter().map(|r| r.name.clone()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The repo (and folder in it) a request goes to: the one named; else `here`, the project the
+/// view was started in, when a machine has it; else the only one there is.
+pub fn pick_repo(
+    req: &NewSession,
+    snap: &Snapshot,
+    here: Option<&(String, Option<String>)>,
+) -> Result<(String, Option<String>), String> {
+    if let Some(r) = &req.repo {
+        return Ok((r.clone(), req.subdir.clone()));
+    }
+    if let Some((project, sub)) = here {
+        let has = snap
+            .machines
+            .iter()
+            .filter(|m| m.online && req.machine.as_deref().is_none_or(|n| m.name == n))
+            .flat_map(|m| &m.repos)
+            .any(|r| r.project.as_deref() == Some(project.as_str()));
+        if has {
+            return Ok((project.clone(), sub.clone()));
+        }
+    }
+    let names = repo_names(snap, req.machine.as_deref());
+    match names.as_slice() {
+        [one] => Ok((one.clone(), None)),
+        [] => Err("no machine reports a repo to start a session in".into()),
+        many => Err(format!("add @repo: {}", many.join(", "))),
+    }
+}
+
+/// One completion offered under the prompt: what it inserts and what it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suggestion {
+    pub text: String,
+    pub detail: String,
+}
+
+/// The word being typed at `cursor` (characters), and where it starts.
+pub fn word_at(text: &str, cursor: usize) -> (usize, String) {
+    let chars: Vec<char> = text.chars().collect();
+    let end = cursor.min(chars.len());
+    let mut start = end;
+    while start > 0 && !chars[start - 1].is_whitespace() {
+        start -= 1;
+    }
+    (start, chars[start..end].iter().collect())
+}
+
+/// `@` completions: repos (with the machines that have them) and machines, those whose name
+/// starts with `prefix` first, then those containing it.
+pub fn mention_suggestions(snap: &Snapshot, prefix: &str) -> Vec<Suggestion> {
+    let p = prefix.to_lowercase();
+    let mut repos: Vec<(String, Vec<String>, String)> = Vec::new();
+    for m in snap.machines.iter().filter(|m| m.online) {
+        for r in &m.repos {
+            match repos.iter_mut().find(|(n, ..)| *n == r.name) {
+                Some((_, ms, _)) => ms.push(m.name.clone()),
+                None => repos.push((r.name.clone(), vec![m.name.clone()], r.path.clone())),
+            }
+        }
+    }
+    let mut all: Vec<Suggestion> = repos
+        .into_iter()
+        .map(|(name, machines, path)| Suggestion {
+            text: format!("@{name}"),
+            detail: if machines.len() == 1 {
+                format!("repo · {}:{}", machines[0], tilde(&path))
+            } else {
+                format!("repo · {}", machines.join(", "))
+            },
+        })
+        .collect();
+    all.extend(snap.machines.iter().filter(|m| m.online).map(|m| {
+        let n = snap.sessions.iter().filter(|s| s.machine == m.name).count();
+        Suggestion {
+            text: format!("@{}", m.name),
+            detail: format!("machine · {n} session{}", if n == 1 { "" } else { "s" }),
+        }
+    }));
+    let key = |s: &Suggestion| s.text[1..].to_lowercase();
+    let mut out: Vec<Suggestion> = all
+        .iter()
+        .filter(|s| key(s).starts_with(&p))
+        .cloned()
+        .collect();
+    out.extend(
+        all.into_iter()
+            .filter(|s| !key(s).starts_with(&p) && key(s).contains(&p)),
+    );
+    out
+}
+
+/// Claude Code's own slash commands, regenerated with each supported Claude Code release.
+fn builtin_commands() -> &'static [CommandInfo] {
+    #[derive(serde::Deserialize)]
+    struct Builtins {
+        commands: Vec<CommandInfo>,
+    }
+    static BUILTINS: std::sync::OnceLock<Vec<CommandInfo>> = std::sync::OnceLock::new();
+    BUILTINS.get_or_init(|| {
+        serde_json::from_str::<Builtins>(include_str!("cc_commands.json"))
+            .map(|b| b.commands)
+            .unwrap_or_default()
+    })
+}
+
+/// `/` completions for a new session on `machine` (any online one when unset) in `repo`: that
+/// repo's commands and skills, the machine's own, then Claude Code's. Names starting with
+/// `prefix` come first, then those containing it, then those holding its letters in order within
+/// twice its length (the earliest and tightest such match first).
+pub fn command_suggestions(
+    snap: &Snapshot,
+    machine: Option<&str>,
+    repo: Option<&str>,
+    prefix: &str,
+) -> Vec<Suggestion> {
+    let machines = snap
+        .machines
+        .iter()
+        .filter(|m| m.online && machine.is_none_or(|n| m.name == n));
+    let mut all: Vec<&CommandInfo> = Vec::new();
+    for m in machines {
+        // `repo` may be a GitHub project; commands name the machine's repo folder.
+        let is_target = |name: &str| {
+            repo.is_some_and(|t| {
+                name == t
+                    || m.repos
+                        .iter()
+                        .any(|r| r.name == name && r.project.as_deref() == Some(t))
+            })
+        };
+        all.extend(m.resources.commands.iter().filter(|c| match &c.repo {
+            Some(r) => is_target(r),
+            None => true,
+        }));
+    }
+    all.sort_by_key(|c| c.repo.is_none());
+    all.extend(builtin_commands());
+    let p = prefix.to_lowercase();
+    let mut ranked: Vec<((u8, usize, usize), &CommandInfo)> = Vec::new();
+    for c in all {
+        if ranked.iter().any(|(_, k)| k.name == c.name) {
+            continue;
+        }
+        let name = c.name.to_lowercase();
+        let rank = if name.starts_with(&p) {
+            (0, 0, 0)
+        } else if let Some(at) = name.find(&p) {
+            (1, at, 0)
+        } else if let Some((at, span)) =
+            subsequence(&p, &name).filter(|&(_, span)| span <= 2 * p.chars().count())
+        {
+            (2, at, span)
+        } else {
+            continue;
+        };
+        ranked.push((rank, c));
+    }
+    ranked.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.name.cmp(&b.name)));
+    ranked
+        .into_iter()
+        .map(|(_, c)| Suggestion {
+            text: format!("/{}", c.name),
+            detail: if c.description.is_empty() {
+                c.kind.clone()
+            } else {
+                format!("{} · {}", c.kind, c.description)
+            },
+        })
+        .collect()
+}
+
+/// Where `needle`'s characters first appear in order in `hay`: start index and span.
+fn subsequence(needle: &str, hay: &str) -> Option<(usize, usize)> {
+    let mut it = hay.chars().enumerate();
+    let mut first = None;
+    let mut last = 0;
+    for c in needle.chars() {
+        let (i, _) = it.find(|&(_, h)| h == c)?;
+        first.get_or_insert(i);
+        last = i;
+    }
+    let first = first.unwrap_or(0);
+    Some((first, last + 1 - first))
+}
+
+/// Characters of ANSI escape sequences (CSI, OSC, charset selects) removed.
+pub fn strip_ansi(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match bytes.get(i) {
+            Some(b'[') => {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                i += 1;
+            }
+            Some(b']') => {
+                while i < bytes.len() && bytes[i] != 0x07 {
+                    i += 1;
+                }
+                i += 1;
+            }
+            Some(b'(' | b')') => i += 2,
+            Some(_) => i += 1,
+            None => {}
+        }
+    }
+    out
+}
+
+/// Agent view on screen: its `enter to return` footer, or its `New sessions:` header line (the
+/// first-run screen shows the header before any footer). Spacing from the redraw is ignored.
+pub fn shows_agent_view(plain: &[u8]) -> bool {
+    let squeezed: String = String::from_utf8_lossy(plain)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    squeezed.contains("entertoreturn") || squeezed.contains("newsessions:")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::proto::{SessionInfo, SessionStatus};
+
+    fn sess(name: &str, state: SessionState, started: u64) -> FleetSession {
+        FleetSession {
+            machine: "m".into(),
+            info: SessionInfo {
+                session_id: name.into(),
+                name: name.into(),
+                state,
+                started_at: Some(started),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn snap(sessions: Vec<FleetSession>) -> Snapshot {
+        Snapshot {
+            machines: vec![],
+            sessions,
+        }
+    }
+
+    fn names(s: &Snapshot, e: &[Entry]) -> Vec<String> {
+        e.iter()
+            .map(|e| match e {
+                Entry::Header(h) if h.collapsed => format!("# {} {}", h.title, h.count),
+                Entry::Header(h) => format!("# {}", h.title),
+                Entry::Session(i) => s.sessions[*i].info.name.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn groups_are_ordered_and_newest_first() {
+        let mut pinned = sess("pin", SessionState::Done, 0);
+        pinned.info.pinned = true;
+        let s = snap(vec![
+            sess("old-work", SessionState::Working, 1),
+            sess("fin", SessionState::Done, 5),
+            sess("ask", SessionState::Blocked, 2),
+            sess("new-work", SessionState::Working, 9),
+            sess("odd", SessionState::Unknown, 3),
+            pinned,
+        ]);
+        let e = all(&s);
+        assert_eq!(
+            names(&s, &e),
+            [
+                "# Pinned",
+                "pin",
+                "# Needs input",
+                "ask",
+                "# Working",
+                "new-work",
+                "odd",
+                "old-work",
+                "# Completed",
+                "fin"
+            ]
+        );
+        assert_eq!(
+            counts(&s),
+            Counts {
+                blocked: 1,
+                working: 3,
+                completed: 2
+            }
+        );
+    }
+
+    #[test]
+    fn created_at_orders_ahead_of_the_start_time() {
+        let mut old = sess("old", SessionState::Working, 100);
+        old.info.created_at = Some(1);
+        let new = sess("new", SessionState::Working, 50);
+        let s = snap(vec![old, new]);
+        let n = names(&s, &all(&s));
+        assert_eq!(n, ["# Working", "new", "old"]);
+    }
+
+    fn all(s: &Snapshot) -> Vec<Entry> {
+        entries(
+            s,
+            &Filter::default(),
+            ViewMode::State,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+    }
+
+    #[test]
+    fn every_session_is_listed_and_collapsed_groups_keep_their_header() {
+        let s = snap(
+            (0..8)
+                .map(|i| sess(&format!("c{i}"), SessionState::Done, i))
+                .chain([sess("w", SessionState::Working, 1)])
+                .collect(),
+        );
+        let n = names(&s, &all(&s));
+        assert_eq!(n.len(), 2 + 9);
+        assert_eq!(n[3], "c7");
+        let folded = HashSet::from([group_key(Group::Completed)]);
+        let hidden = HashSet::from(["c7".to_owned()]);
+        let e = entries(&s, &Filter::default(), ViewMode::State, &folded, &hidden);
+        assert_eq!(names(&s, &e), ["# Working", "w", "# Completed 7"]);
+    }
+
+    #[test]
+    fn folder_view_groups_by_folder_after_pinned() {
+        let mut a = sess("a", SessionState::Done, 1);
+        a.info.cwd = "/Users/me/git/app".into();
+        let mut b = sess("b", SessionState::Working, 2);
+        b.info.cwd = "/srv/tool".into();
+        let mut c = sess("c", SessionState::Blocked, 3);
+        c.info.cwd = "/Users/me/git/app".into();
+        c.machine = "other".into();
+        let mut p = sess("p", SessionState::Done, 4);
+        p.info.pinned = true;
+        let s = snap(vec![a, b, c, p]);
+        let e = entries(
+            &s,
+            &Filter::default(),
+            ViewMode::Folder,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(
+            names(&s, &e),
+            [
+                "# Pinned",
+                "p",
+                "# /srv/tool",
+                "b",
+                "# ~/git/app · m",
+                "a",
+                "# ~/git/app · other",
+                "c",
+            ]
+        );
+        assert!(e
+            .iter()
+            .all(|e| !matches!(e, Entry::Header(h) if h.removable)));
+    }
+
+    #[test]
+    fn folder_view_groups_one_project_across_machines_and_worktrees() {
+        let at = |name: &str, machine: &str, dir: &str, project: &str, created: u64| {
+            let mut s = sess(name, SessionState::Working, 0);
+            s.machine = machine.into();
+            s.info.created_at = Some(created);
+            s.info.project_dir = dir.into();
+            s.info.cwd = format!("{dir}/.claude/worktrees/{name}");
+            s.info.project = project.into();
+            s
+        };
+        let s = snap(vec![
+            at("new", "laptop", "/Users/me/git/app", "acme/app", 30),
+            at("old", "mini", "/Users/ci/work/app", "acme/app", 10),
+            at("mid", "laptop", "/Users/me/git/app", "acme/app", 20),
+            at("scout", "laptop", "/Users/me/git", "~/git", 5),
+            at(
+                "api",
+                "mini",
+                "/Users/ci/work/app/backend",
+                "acme/app/backend",
+                1,
+            ),
+        ]);
+        let e = entries(
+            &s,
+            &Filter::default(),
+            ViewMode::Folder,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(
+            names(&s, &e),
+            [
+                "# ~/git",
+                "scout",
+                "# ~/git/app",
+                "old",
+                "mid",
+                "new",
+                "# ~/work/app/backend",
+                "api",
+            ]
+        );
+    }
+
+    #[test]
+    fn filter_parses_prefixes_and_matches() {
+        let f = Filter::parse("s:blocked n:Ask   rest of");
+        assert_eq!(f.state.as_deref(), Some("blocked"));
+        assert_eq!(f.name.as_deref(), Some("ask"));
+        assert_eq!(f.text, "rest of");
+        assert!(Filter::parse("  ").is_empty());
+        assert_eq!(Filter::parse("s:").text, "s:");
+
+        let mut a = sess("Ask the user", SessionState::Blocked, 1);
+        a.info.needs = Some("which file?".into());
+        let w = sess("asker", SessionState::Working, 1);
+        assert!(Filter::parse("s:blocked n:ask").matches(&a));
+        assert!(!Filter::parse("s:blocked").matches(&w));
+        assert!(Filter::parse("s:needs").matches(&a));
+        assert!(Filter::parse("which").matches(&a));
+        assert!(!Filter::parse("nothing").matches(&a));
+        assert!(Filter::parse("s:work").matches(&w));
+    }
+
+    #[test]
+    fn summary_prefers_needs_only_when_blocked() {
+        let mut s = sess("x", SessionState::Working, 1);
+        s.info.needs = Some("question".into());
+        s.info.detail = Some("doing\nthings".into());
+        assert_eq!(summary(&s), "doing things");
+        s.info.state = SessionState::Blocked;
+        assert_eq!(summary(&s), "question");
+    }
+
+    fn live(state: SessionState, alive: bool) -> SessionInfo {
+        SessionInfo {
+            state,
+            status: alive.then_some(SessionStatus::Busy),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn glyph_shape_follows_the_process_and_only_live_work_animates() {
+        use SessionState::*;
+        assert_eq!(glyph(&live(Done, false), 3), '∙');
+        assert_eq!(
+            glyph(&live(Blocked, false), 3),
+            '✻',
+            "needs input always shows the star"
+        );
+        assert_eq!(glyph(&live(Working, false), 1), '∙');
+        assert_eq!(glyph(&live(Done, true), 3), '✻');
+        assert_eq!(glyph(&live(Blocked, true), 3), '✻');
+        assert_eq!(glyph(&live(Working, true), 0), '✻');
+        assert_eq!(glyph(&live(Working, true), 1), '✽');
+        assert_eq!(glyph(&live(Working, true), 6), '✻');
+    }
+
+    #[test]
+    fn ages_run_from_creation_until_finished_then_from_the_finish() {
+        use SessionState::*;
+        let mut i = live(Working, true);
+        i.created_at = Some(100);
+        i.finished_at = Some(900);
+        assert_eq!(row_age(&i), Some(100));
+        i.state = Blocked;
+        assert_eq!(row_age(&i), Some(100));
+        for done in [Done, Failed, Stopped] {
+            i.state = done;
+            assert_eq!(row_age(&i), Some(900));
+        }
+        i.finished_at = None;
+        assert_eq!(row_age(&i), Some(100));
+    }
+
+    #[test]
+    fn ages_format() {
+        let now = 10_000_000_000;
+        assert_eq!(age(now, Some(now - 5_000)), "5s");
+        assert_eq!(age(now, Some(now - 125_000)), "2m");
+        assert_eq!(age(now, Some(now - 7_300_000)), "2h");
+        assert_eq!(age(now, Some(now - 3 * 86_400_000)), "3d");
+        assert_eq!(age(now, None), "");
+        assert_eq!(age(1, Some(5)), "0s");
+    }
+
+    fn pr(state: &str, failed: u32, pending: u32) -> PrInfo {
+        PrInfo {
+            number: 7,
+            state: state.into(),
+            checks_failed: failed,
+            checks_pending: pending,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pr_tones_follow_state_and_checks() {
+        assert_eq!(pr_tone(&pr("merged", 0, 0)), PrTone::Merged);
+        assert_eq!(pr_tone(&pr("open", 1, 0)), PrTone::Attention);
+        assert_eq!(pr_tone(&pr("open", 0, 2)), PrTone::Attention);
+        assert_eq!(pr_tone(&pr("open", 0, 0)), PrTone::Passing);
+        assert_eq!(pr_tone(&pr("draft", 0, 0)), PrTone::Muted);
+        assert_eq!(pr_tone(&pr("closed", 0, 0)), PrTone::Muted);
+        assert_eq!(pr_tone(&pr("", 0, 0)), PrTone::Muted);
+    }
+
+    #[test]
+    fn pr_cell_counts() {
+        assert_eq!(pr_cell(&[]), "");
+        assert_eq!(pr_cell(&[pr("open", 0, 0)]), "#7");
+        assert_eq!(pr_cell(&[pr("open", 0, 0), pr("merged", 0, 0)]), "2 PRs");
+    }
+
+    #[test]
+    fn colour_names_map_to_badge_backgrounds() {
+        assert_eq!(badge_rgb("green"), Some((0x16, 0xa3, 0x4a)));
+        assert_eq!(badge_rgb("Pink"), Some((0xc4, 0x66, 0x86)));
+        assert_eq!(badge_rgb("cyan"), Some((0x08, 0x91, 0xb2)));
+        for n in ["yellow", "blue", "red", "purple", "orange"] {
+            assert!(badge_rgb(n).is_some(), "{n}");
+        }
+        assert_eq!(badge_rgb("mauve"), None);
+    }
+
+    #[test]
+    fn the_list_window_centres_the_selection_and_pads_the_end() {
+        assert_eq!(scroll_offset(5, 10, 20), 0);
+        assert_eq!(scroll_offset(0, 100, 20), 0);
+        assert_eq!(scroll_offset(9, 100, 20), 0);
+        assert_eq!(scroll_offset(50, 100, 20), 40);
+        // The last line stays SCROLL_PAD rows above the bottom of the window.
+        let off = scroll_offset(99, 100, 20);
+        assert_eq!(off, 100 + SCROLL_PAD - 20);
+        assert_eq!(20 - (99 - off) - 1, SCROLL_PAD);
+    }
+
+    #[test]
+    fn truncate_and_pad_count_characters() {
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        assert_eq!(truncate("abc", 3), "abc");
+        assert_eq!(truncate("ab", 0), "");
+        assert_eq!(pad("ab", 4), "ab  ");
+        assert_eq!(pad("abcd", 2), "abcd");
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn input_tokens_are_pulled_out() {
+        let t = Targets {
+            machines: strs(&["mini-1", "laptop"]),
+            repos: [("app", "app"), ("web", "web")]
+                .map(|(a, b)| (a.to_owned(), b.to_owned()))
+                .to_vec(),
+        };
+        let r = NewSession::parse("fix the @app login bug on @mini-1 now please @bob", &t);
+        assert_eq!(r.machine.as_deref(), Some("mini-1"));
+        assert_eq!(r.repo.as_deref(), Some("app"));
+        assert_eq!(r.prompt, "fix the login bug on now please @bob");
+        assert_eq!(r.name(), "fix the login bug on");
+        let r = NewSession::parse("@WEB   hello", &t);
+        assert_eq!((r.repo.as_deref(), r.machine), (Some("web"), None));
+        assert_eq!(r.prompt, "hello");
+    }
+
+    #[test]
+    fn a_repo_is_named_by_folder_or_project_with_an_optional_subfolder() {
+        use crate::fleet::proto::{MachineInfo, Repo};
+        let repo = |name: &str, project: Option<&str>| Repo {
+            name: name.into(),
+            path: String::new(),
+            project: project.map(Into::into),
+        };
+        let mut s = snap(vec![]);
+        s.machines = vec![
+            MachineInfo {
+                name: "laptop".into(),
+                online: true,
+                repos: vec![repo("web-app", Some("acme/app")), repo("notes", None)],
+                ..Default::default()
+            },
+            MachineInfo {
+                name: "mini".into(),
+                online: true,
+                // The same project, cloned under another folder name.
+                repos: vec![repo("app", Some("acme/app"))],
+                ..Default::default()
+            },
+        ];
+        let t = Targets::of(&s);
+        let project = || Some("acme/app".to_owned());
+        for word in ["web-app", "app", "Acme/App", "web-app/"] {
+            assert_eq!(t.repo(word), Some((project().unwrap(), None)), "{word}");
+        }
+        assert_eq!(
+            t.repo("web-app/backend/src"),
+            Some((project().unwrap(), Some("backend/src".into())))
+        );
+        assert_eq!(
+            t.repo("acme/app/backend"),
+            Some((project().unwrap(), Some("backend".into())))
+        );
+        assert_eq!(t.repo("notes/x"), Some(("notes".into(), Some("x".into()))));
+        assert_eq!(t.repo("nope/backend"), None);
+        let r = NewSession::parse("@app/backend fix the slow test", &t);
+        assert_eq!((r.repo, r.subdir), (project(), Some("backend".into())));
+
+        // No @repo: the project the view was started in, when a machine has it.
+        let req = NewSession::parse("fix it", &t);
+        let here = ("acme/app".to_owned(), Some("shared".to_owned()));
+        assert_eq!(
+            pick_repo(&req, &s, Some(&here)),
+            Ok((here.0.clone(), here.1.clone()))
+        );
+        let elsewhere = ("acme/other".to_owned(), None);
+        assert!(pick_repo(&req, &s, Some(&elsewhere)).is_err());
+    }
+
+    #[test]
+    fn repo_is_picked_or_explained() {
+        use crate::fleet::proto::{MachineInfo, Repo};
+        let machine = |name: &str, online: bool, repos: &[&str]| MachineInfo {
+            name: name.into(),
+            host: String::new(),
+            user: String::new(),
+            ssh: None,
+            claude_cmd: None,
+            cc_version: None,
+            online,
+            repos: repos
+                .iter()
+                .map(|r| Repo {
+                    name: r.to_string(),
+                    path: String::new(),
+                    project: None,
+                })
+                .collect(),
+            load: Default::default(),
+            capabilities: vec![],
+            resources: Default::default(),
+            pooltime_version: None,
+        };
+        let mut s = snap(vec![]);
+        s.machines = vec![
+            machine("a", true, &["app"]),
+            machine("b", true, &["app", "web"]),
+            machine("c", false, &["gone"]),
+        ];
+        let req = |machine: Option<&str>, repo: Option<&str>| NewSession {
+            machine: machine.map(Into::into),
+            repo: repo.map(Into::into),
+            subdir: None,
+            prompt: "p".into(),
+        };
+        let picked = |r: &str| Ok((r.to_owned(), None));
+        assert_eq!(pick_repo(&req(None, Some("web")), &s, None), picked("web"));
+        assert_eq!(pick_repo(&req(Some("a"), None), &s, None), picked("app"));
+        assert_eq!(
+            pick_repo(&req(None, None), &s, None),
+            Err("add @repo: app, web".into())
+        );
+        assert!(pick_repo(&req(None, None), &snap(vec![]), None).is_err());
+    }
+
+    #[test]
+    fn ansi_is_stripped_and_agent_view_found() {
+        let raw =
+            b"\x1b[2J\x1b[1;1H\x1b[38;5;244menter\x1b[0m \x1b[2mto\x1b[0m   return\x1b]0;t\x07x";
+        let plain = strip_ansi(raw);
+        assert_eq!(plain, b"enter to   returnx");
+        assert!(shows_agent_view(&plain));
+        assert!(shows_agent_view(b"ENTER  TO\nRETURN"));
+        assert!(!shows_agent_view(b"press enter to open"));
+        assert!(shows_agent_view(b"enterto return"));
+        assert!(shows_agent_view(
+            b"New sessions: Opus 5.5 \xc2\xb7 medium effort \xc2\xb7 ~/demo"
+        ));
+        assert!(!shows_agent_view(b"new session started"));
+        assert_eq!(strip_ansi(b"a\x1b(Bb\x1b="), b"ab");
+    }
+
+    #[test]
+    fn groups_follow_state_order_with_unstamped_on_top_and_pins_in_pin_order() {
+        let mut v: Vec<FleetSession> = [
+            ("stamped-low", 5, 100),
+            ("stamped-high", 9, 100),
+            ("fresh-old", 0, 1),
+            ("fresh-new", 0, 2),
+        ]
+        .into_iter()
+        .map(|(n, order, started)| {
+            let mut s = sess(n, SessionState::Working, started);
+            s.info.order = (order > 0).then_some(order);
+            s
+        })
+        .collect();
+        for (n, pin) in [("pin-b", 1), ("pin-a", 0), ("pin-none", 9)] {
+            let mut s = sess(n, SessionState::Done, 1);
+            s.info.pinned = true;
+            s.info.pin_order = (pin != 9).then_some(pin);
+            v.push(s);
+        }
+        let s = snap(v);
+        assert_eq!(
+            names(&s, &all(&s)),
+            [
+                "# Pinned",
+                "pin-a",
+                "pin-b",
+                "pin-none",
+                "# Working",
+                "fresh-new",
+                "fresh-old",
+                "stamped-high",
+                "stamped-low",
+            ]
+        );
+    }
+}

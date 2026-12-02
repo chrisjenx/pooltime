@@ -1,0 +1,1023 @@
+//! The attach relay: a PTY between the user's terminal and `claude attach` (local or over ssh),
+//! bytes passed through unchanged except for two keys of ours.
+
+use std::io::{self, Write};
+use std::num::NonZeroU16;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use super::model::{shows_agent_view, strip_ansi};
+
+pub const DETACH_KEY: u8 = 0x1d;
+const LEFT_KEYS: [&[u8]; 2] = [b"\x1b[D", b"\x1bOD"];
+const LEFT_WINDOW: Duration = Duration::from_secs(8);
+const TAIL_MAX: usize = 4000;
+/// After we return, how long `claude attach` gets to leave by itself before it is hung up
+/// (being killed mid-session can make Claude Code restart the session).
+const LEAVE_WAIT: Duration = Duration::from_secs(5);
+/// Between the `←` that opens agent view and the Esc that leaves it.
+const LEAVE_STEP: Duration = Duration::from_millis(400);
+const KILL_AFTER: Duration = Duration::from_millis(1500);
+/// Replies to terminal queries the child sent land after the relay ends; they are dropped for
+/// this long instead of being read as typed keys.
+const SETTLE: Duration = Duration::from_millis(150);
+/// Modes Claude Code may have set that our own screen does not want: kitty keyboard flags,
+/// modifyOtherKeys, bracketed paste, focus reports, mouse reporting, app cursor keys, cursor.
+/// Synchronized output (DEC mode 2026): the terminal keeps showing the last frame until the
+/// end marker, so switching between the list and a session never shows a blank screen.
+pub const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+pub const SYNC_END: &[u8] = b"\x1b[?2026l";
+/// How long a session may take to draw its prompt box before its output is shown anyway.
+const HOLD_MAX: Duration = Duration::from_secs(2);
+/// A session woken from a stop draws its first frames at its old size; a one-column resize and
+/// back, when its prompt box first shows and again this long after, makes it redraw at ours.
+const REDRAW_AGAIN: Duration = Duration::from_millis(1500);
+/// How long the one-column-narrower size is held before the real one is put back.
+const NUDGE_HOLD: Duration = Duration::from_millis(60);
+/// How long after the real size returns the nudge's redraw stays inside one synchronized frame.
+const NUDGE_SETTLE: Duration = Duration::from_millis(200);
+const RESET_MODES: &[u8] = b"\x1b[<9u\x1b[>4;0m\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1l\x1b[?25h\x1b[0m";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// Ctrl+] (or the input closed).
+    Detached,
+    /// `←` left the session: at an empty prompt at once, else once agent view showed (and Esc
+    /// was sent to leave `claude attach`).
+    Returned,
+    /// The child ended.
+    Exited,
+}
+
+/// `ssh -t TARGET 'cd CWD 2>/dev/null; CLAUDE attach ID'`: the session's own directory first,
+/// since agent view opened in an untrusted directory asks for workspace trust.
+pub fn ssh_argv(ssh: &str, cwd: &str, claude_cmd: &str, job_id: &str) -> Vec<String> {
+    let cwd = if cwd.is_empty() { "." } else { cwd };
+    let remote = format!(
+        "cd {} 2>/dev/null; {claude_cmd} attach {job_id}",
+        shell_quote(cwd)
+    );
+    ["ssh", "-t", ssh, &remote].map(String::from).to_vec()
+}
+
+pub fn local_argv(claude_cmd: &str, job_id: &str) -> Vec<String> {
+    let mut argv: Vec<String> = claude_cmd.split_whitespace().map(String::from).collect();
+    argv.extend(["attach".into(), job_id.into()]);
+    argv
+}
+
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+fn winsize(fd: RawFd) -> Option<libc::winsize> {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    (unsafe { libc::ioctl(fd, libc::TIOCGWINSZ as _, &mut ws) } == 0).then_some(ws)
+}
+
+fn open_pty(size: Option<libc::winsize>) -> io::Result<(OwnedFd, OwnedFd)> {
+    let (mut master, mut slave) = (0, 0);
+    let ws = size.as_ref().map_or(std::ptr::null(), |w| w as *const _);
+    // SAFETY: both out-pointers are valid; the winsize is only read.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            ws as *mut _,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openpty returned two fresh descriptors that nothing else owns.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    Ok((master, slave))
+}
+
+fn spawn(argv: &[String], cwd: Option<&Path>, slave: OwnedFd) -> io::Result<Child> {
+    let (prog, args) = argv
+        .split_first()
+        .ok_or_else(|| io::Error::other("empty command"))?;
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
+        .stdin(Stdio::from(slave.try_clone()?))
+        .stdout(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::from(slave));
+    if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+            Ok(())
+        });
+    }
+    cmd.spawn()
+}
+
+fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        // SAFETY: `data` is a valid buffer of the length passed.
+        let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            match e.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                _ => return Err(e),
+            }
+        }
+        data = &data[n as usize..];
+    }
+    Ok(())
+}
+
+fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        // SAFETY: `buf` is a valid writable buffer of the length passed.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+fn wait_readable(fds: &mut [libc::pollfd], timeout_ms: i32) {
+    // SAFETY: `fds` is a valid array of the length passed. Errors (EINTR) just retry the loop.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
+}
+
+/// Run `argv` in a fresh PTY, copying `input` to it and its output to `output` until the user
+/// detaches, `←` returns to agent view, or the child ends. `size_from` is the terminal whose size
+/// the PTY follows (re-read when `winch` is set).
+pub fn run_pty(
+    argv: &[String],
+    cwd: Option<&Path>,
+    input: RawFd,
+    output: RawFd,
+    size_from: Option<RawFd>,
+    winch: Option<&AtomicBool>,
+    hold: bool,
+) -> io::Result<End> {
+    let (master, slave) = open_pty(size_from.and_then(winsize))?;
+    let mut child = spawn(argv, cwd, slave)?;
+    let hold_until = hold.then(|| Instant::now() + HOLD_MAX);
+    let (end, leave) = match pump(
+        master.as_raw_fd(),
+        input,
+        output,
+        size_from,
+        winch,
+        hold_until,
+    ) {
+        Ok((end, leave)) => (Ok(end), leave),
+        Err(e) => (Err(e), None),
+    };
+    // Leaving must not hold up the screen: the child is shown out of the session in the
+    // background, its output drained, and hung up only if it lingers.
+    std::thread::spawn(move || {
+        if let Some(keys) = leave {
+            let deadline = Instant::now() + LEAVE_WAIT;
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    drain_until(master.as_raw_fd(), &mut child, Instant::now() + LEAVE_STEP);
+                }
+                let _ = write_all_fd(master.as_raw_fd(), k);
+            }
+            drain_until(master.as_raw_fd(), &mut child, deadline);
+        }
+        drop(master);
+        reap(&mut child);
+    });
+    end
+}
+
+/// Read and drop the child's output until it exits or `deadline` passes.
+fn drain_until(m: RawFd, child: &mut Child, deadline: Instant) {
+    let mut buf = [0u8; 4096];
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let mut p = [libc::pollfd {
+            fd: m,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        wait_readable(&mut p, left.as_millis().clamp(1, 100) as i32);
+        if p[0].revents != 0 && !matches!(read_fd(m, &mut buf), Ok(n) if n > 0) {
+            return;
+        }
+    }
+}
+
+/// Keys that take `claude attach` out of a session the way a person would: what to write, in
+/// order, after the relay has returned. `None` hangs up at once.
+type Leave = Option<Vec<&'static [u8]>>;
+
+fn pump(
+    m: RawFd,
+    input: RawFd,
+    output: RawFd,
+    size_from: Option<RawFd>,
+    winch: Option<&AtomicBool>,
+    mut hold_until: Option<Instant>,
+) -> io::Result<(End, Leave)> {
+    let (rows, cols) = size_from
+        .and_then(winsize)
+        .map_or((24, 80), |w| (w.ws_row, w.ws_col));
+    let mut screen = vt100::Parser::new(dim(rows, 24), dim(cols, 80), 0);
+    let mut left_at: Option<Instant> = None;
+    let mut tail: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; 65536];
+    let mut carry: Vec<u8> = Vec::new();
+    let mut cap = Capture::open();
+    let links = LINK_BASE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let point = |b: &[u8]| match &links {
+        Some(base) => super::links::rewrite(b, base),
+        None => b.to_vec(),
+    };
+    // Redraw nudges still to do, and when the real size goes back after a narrowing.
+    let mut nudges: Vec<Instant> = Vec::new();
+    let mut seen_box = false;
+    let mut restore_at: Option<Instant> = None;
+    // While set, output is inside one synchronized frame so the narrowed redraw never shows.
+    let mut nudge_until: Option<Instant> = None;
+    let mut holding = hold_until.is_some();
+    loop {
+        let now = Instant::now();
+        if restore_at.is_some_and(|t| now >= t) {
+            restore_at = None;
+            if let Some(ws) = size_from.and_then(winsize) {
+                // SAFETY: `ws` is a valid winsize for the ioctl.
+                unsafe { libc::ioctl(m, libc::TIOCSWINSZ as _, &ws) };
+            }
+        } else if restore_at.is_none() && nudges.first().is_some_and(|t| now >= *t) {
+            nudges.remove(0);
+            if let Some(mut ws) = size_from.and_then(winsize).filter(|w| w.ws_col > 2) {
+                ws.ws_col -= 1;
+                if !holding {
+                    holding = true;
+                    write_all_fd(output, SYNC_BEGIN)?;
+                }
+                nudge_until = Some(now + NUDGE_HOLD + NUDGE_SETTLE);
+                // SAFETY: as above.
+                unsafe { libc::ioctl(m, libc::TIOCSWINSZ as _, &ws) };
+                restore_at = Some(now + NUDGE_HOLD);
+            }
+        }
+        if winch.is_some_and(|w| w.swap(false, Ordering::Relaxed)) {
+            if let Some(ws) = size_from.and_then(winsize) {
+                // SAFETY: `ws` is a valid winsize for the ioctl.
+                unsafe { libc::ioctl(m, libc::TIOCSWINSZ as _, &ws) };
+                screen.set_size(dim(ws.ws_row, 24), dim(ws.ws_col, 80));
+            }
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: input,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: m,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let busy = hold_until.is_some()
+            || nudge_until.is_some()
+            || restore_at.is_some()
+            || !nudges.is_empty();
+        wait_readable(&mut fds, if busy { 20 } else { 200 });
+        let now = Instant::now();
+        if hold_until.is_some_and(|t| now >= t) {
+            hold_until = None;
+        }
+        if nudge_until.is_some_and(|t| now >= t) {
+            nudge_until = None;
+        }
+        if hold_ended(&mut holding, hold_until.or(nudge_until)) {
+            // A partial sequence held back stays for the next read, after our marker.
+            write_all_fd(output, SYNC_END)?;
+        }
+        if fds[0].revents != 0 {
+            let n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
+            if n == 0 || buf[..n].contains(&DETACH_KEY) {
+                return Ok((End::Detached, None));
+            }
+            let data = &buf[..n];
+            let cleaned;
+            let data = if left_at.is_some() {
+                cleaned = strip_terminal_responses(data);
+                &cleaned[..]
+            } else {
+                data
+            };
+            if data.is_empty() {
+                continue;
+            }
+            if LEFT_KEYS.contains(&data) && prompt_is_empty(screen.screen()) {
+                // Our `←` never reached it: open agent view, then leave it.
+                return Ok((End::Returned, Some(vec![LEFT_KEYS[0], b"\x1b"])));
+            }
+            if LEFT_KEYS
+                .iter()
+                .any(|k| data.windows(k.len()).any(|w| w == *k))
+            {
+                left_at = Some(Instant::now());
+                tail.clear();
+            }
+            write_all_fd(m, data)?;
+        }
+        if fds[1].revents != 0 {
+            let n = match read_fd(m, &mut buf) {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    *EXIT_TEXT.lock().unwrap_or_else(|e| e.into_inner()) =
+                        last_line(screen.screen());
+                    return Ok((End::Exited, None));
+                }
+            };
+            let out = &buf[..n];
+            cap.child(out);
+            screen.process(out);
+            if left_at.is_some_and(|t| t.elapsed() < LEFT_WINDOW) {
+                tail.extend(strip_ansi(out));
+                if tail.len() > TAIL_MAX {
+                    tail.drain(..tail.len() - TAIL_MAX);
+                }
+                if shows_agent_view(&tail) {
+                    write_all_fd(m, b"\x1b")?;
+                    return Ok((End::Returned, Some(vec![])));
+                }
+            }
+            if !seen_box && shows_prompt_box(screen.screen()) {
+                seen_box = true;
+                let t = Instant::now();
+                nudges = vec![t, t + REDRAW_AGAIN];
+            }
+            if holding {
+                // The child's own frame markers would end our hold early.
+                let shown = point(&strip_split(&mut carry, out, &[SYNC_BEGIN, SYNC_END]));
+                cap.term(&shown);
+                write_all_fd(output, &shown)?;
+                if hold_until.is_some() && shows_prompt_box(screen.screen()) {
+                    hold_until = None;
+                    if hold_ended(&mut holding, nudge_until) {
+                        write_all_fd(output, SYNC_END)?;
+                    }
+                }
+            } else {
+                let held = std::mem::take(&mut carry);
+                let out = point(out);
+                cap.term(&held);
+                cap.term(&out);
+                write_all_fd(output, &held)?;
+                write_all_fd(output, &out)?;
+            }
+        }
+    }
+}
+
+/// Whether a synchronized frame was open and `until` no longer keeps it open; records the close.
+fn hold_ended(holding: &mut bool, until: Option<Instant>) -> bool {
+    let ended = *holding && until.is_none();
+    *holding &= !ended;
+    ended
+}
+
+/// `carry` then `data` with every `seqs` occurrence removed; a trailing partial match stays in
+/// `carry` for the next call.
+fn strip_split(carry: &mut Vec<u8>, data: &[u8], seqs: &[&[u8]]) -> Vec<u8> {
+    let mut buf = std::mem::take(carry);
+    buf.extend_from_slice(data);
+    let mut out = Vec::with_capacity(buf.len());
+    let mut i = 0;
+    'outer: while i < buf.len() {
+        if buf[i] == 0x1b {
+            for seq in seqs {
+                if buf[i..].starts_with(seq) {
+                    i += seq.len();
+                    continue 'outer;
+                }
+                if seq.starts_with(&buf[i..]) {
+                    carry.extend_from_slice(&buf[i..]);
+                    break 'outer;
+                }
+            }
+        }
+        out.push(buf[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The rows of Claude Code's prompt box: (upper rule, prompt line, lower rule).
+fn prompt_box(rows: &[String]) -> Option<(usize, usize)> {
+    let lower = rows.iter().rposition(|r| is_rule(r))?;
+    let upper = rows[..lower].iter().rposition(|r| is_rule(r))?;
+    let prompt = upper + 1;
+    (prompt < lower && rows[prompt].trim_start().starts_with('❯')).then_some((prompt, lower))
+}
+
+/// Whether the session has drawn its prompt box (it is ready to be shown).
+fn shows_prompt_box(screen: &vt100::Screen) -> bool {
+    let (_, cols) = screen.size();
+    let rows: Vec<String> = screen.rows(0, cols.into()).collect();
+    prompt_box(&rows).is_some()
+}
+
+fn dim(n: u16, default: u16) -> NonZeroU16 {
+    NonZeroU16::new(n)
+        .or(NonZeroU16::new(default))
+        .unwrap_or(NonZeroU16::MIN)
+}
+
+/// A horizontal rule of `─`, possibly carrying a label such as the session name
+/// (`──── Docs ─`).
+fn is_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("───") && t.ends_with('─')
+}
+
+/// True when the session's screen shows Claude Code's prompt box with nothing typed in it and
+/// the cursor on it: a `❯` line directly under a rule of `─`, a lower rule after it, only blank
+/// lines between the `❯` line's text and that rule. Anything else (a dialog, a menu, an
+/// overlay, agent view, no box at all) is not confident, so the caller falls back to asking
+/// Claude Code to leave.
+pub fn prompt_is_empty(screen: &vt100::Screen) -> bool {
+    let (_, cols) = screen.size();
+    let rows: Vec<String> = screen.rows(0, cols.into()).collect();
+    if shows_agent_view(screen.contents().as_bytes()) {
+        return false;
+    }
+    let Some((prompt, lower)) = prompt_box(&rows) else {
+        return false;
+    };
+    // Claude Code hides the terminal cursor and draws its own, so where the real one sits says
+    // nothing. Faint text is a placeholder or suggestion, not typed input.
+    let typed = |row: usize, from: u16| {
+        (from..u16::from(cols)).any(|c| {
+            screen
+                .cell(row as u16, c)
+                .is_some_and(|cell| !cell.contents().trim().is_empty() && !cell.dim())
+        })
+    };
+    let Some(mark) = rows[prompt].find('❯') else {
+        return false;
+    };
+    let after_mark = rows[prompt][..mark].chars().count() as u16 + 1;
+    !typed(prompt, after_mark) && (prompt + 1..lower).all(|r| !typed(r, 0))
+}
+
+/// `bytes` without terminal replies: DCS and OSC strings (XTVERSION, colour queries), device
+/// attributes (`CSI ? .. c`, `CSI > .. c`), cursor reports (`CSI r;c R`), mode reports
+/// (`CSI ? .. $ y`) and kitty keyboard flags (`CSI ? .. u`). Keys, including arrows and
+/// modified keys, pass through.
+pub fn strip_terminal_responses(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        match bytes.get(i + 1) {
+            Some(b'P' | b']') => {
+                // A string ends at ST (`ESC \`) or BEL; one cut short drops the rest.
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j] != 0x07 && !bytes[j..].starts_with(b"\x1b\\") {
+                    j += 1;
+                }
+                i = if bytes.get(j) == Some(&0x07) {
+                    j + 1
+                } else {
+                    j + 2
+                };
+            }
+            Some(b'[') => {
+                let start = i + 2;
+                let mut j = start;
+                while j < bytes.len() && (0x20..=0x3f).contains(&bytes[j]) {
+                    j += 1;
+                }
+                let Some(&fin) = bytes.get(j) else {
+                    out.extend_from_slice(&bytes[i..]);
+                    break;
+                };
+                let params = &bytes[start..j];
+                let private = matches!(params.first(), Some(b'?' | b'>'));
+                let reply = match fin {
+                    b'c' | b'u' => private,
+                    b'y' => private && params.ends_with(b"$"),
+                    b'R' => params.iter().all(|c| c.is_ascii_digit() || *c == b';'),
+                    _ => false,
+                };
+                if !reply {
+                    out.extend_from_slice(&bytes[i..=j]);
+                }
+                i = j + 1;
+            }
+            _ => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Read and drop whatever arrives on `fd` for `window`.
+fn discard_input(fd: RawFd, window: Duration) {
+    let end = Instant::now() + window;
+    let mut buf = [0u8; 1024];
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        let mut p = [libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        wait_readable(&mut p, left.as_millis().max(1) as i32);
+        if p[0].revents & libc::POLLIN != 0 && !matches!(read_fd(fd, &mut buf), Ok(n) if n > 0) {
+            return;
+        }
+    }
+}
+
+/// The master is already closed (the child got a hangup); ssh ignores SIGTERM, so kill if it
+/// lingers.
+fn reap(child: &mut Child) {
+    let deadline = Instant::now() + KILL_AFTER;
+    while let Ok(None) = child.try_wait() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Append a line to the file named by `POOLTIME_VIEW_LOG`, when it is set (attach debugging).
+/// `POOLTIME_VIEW_CAPTURE=<path>`: everything an open session sends (`<path>.child`) and what
+/// the view passes to the terminal (`<path>.term`), appended, for tracking down display faults.
+struct Capture(Option<(std::fs::File, std::fs::File)>);
+
+impl Capture {
+    fn open() -> Capture {
+        let Some(base) = std::env::var_os("POOLTIME_VIEW_CAPTURE") else {
+            return Capture(None);
+        };
+        let file = |ext: &str| {
+            let mut p = base.clone();
+            p.push(ext);
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+        };
+        Capture(file(".child").and_then(|c| Ok((c, file(".term")?))).ok())
+    }
+
+    fn child(&mut self, b: &[u8]) {
+        if let Some((c, _)) = &mut self.0 {
+            let _ = c.write_all(b);
+        }
+    }
+
+    fn term(&mut self, b: &[u8]) {
+        if let Some((_, t)) = &mut self.0 {
+            let _ = t.write_all(b);
+        }
+    }
+}
+
+pub fn debug_log(line: &str) {
+    let Some(path) = std::env::var_os("POOLTIME_VIEW_LOG") else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// The last line the child left on screen when it exited, for explaining an attach that ended
+/// at once ("No session matching …").
+static EXIT_TEXT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// While a remote session is open: where its file paths should point ([`super::links`]).
+static LINK_BASE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn last_line(screen: &vt100::Screen) -> String {
+    let (_, cols) = screen.size();
+    screen
+        .rows(0, cols.into())
+        .map(|r| r.trim().to_owned())
+        .filter(|r| !r.is_empty())
+        .last()
+        .unwrap_or_default()
+}
+
+/// What the child last printed before it exited (empty if it did not exit by itself).
+pub fn take_exit_text() -> String {
+    std::mem::take(&mut *EXIT_TEXT.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+static WINCH: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_winch(_: libc::c_int) {
+    WINCH.store(true, Ordering::Relaxed);
+}
+
+/// Attach on the real terminal: raw mode and window-size sync around `run_pty`, everything
+/// restored afterwards.
+pub fn attach(argv: &[String], cwd: Option<&Path>, links: Option<String>) -> io::Result<End> {
+    *LINK_BASE.lock().unwrap_or_else(|e| e.into_inner()) = links;
+    // SAFETY: plain termios/sigaction calls on fd 0 with zeroed, then filled, structs.
+    let (saved, old_winch) = unsafe {
+        let mut saved: libc::termios = std::mem::zeroed();
+        let have_tty = libc::tcgetattr(0, &mut saved) == 0;
+        if have_tty {
+            let mut raw = saved;
+            libc::cfmakeraw(&mut raw);
+            libc::tcsetattr(0, libc::TCSADRAIN, &raw);
+        }
+        let mut new: libc::sigaction = std::mem::zeroed();
+        new.sa_sigaction = on_winch as extern "C" fn(libc::c_int) as usize;
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGWINCH, &new, &mut old);
+        (have_tty.then_some(saved), old)
+    };
+    let started = Instant::now();
+    let res = run_pty(argv, cwd, 0, 1, Some(0), Some(&WINCH), true);
+    debug_log(&format!(
+        "attach {argv:?} cwd={cwd:?} -> {res:?} after {:?}",
+        started.elapsed()
+    ));
+    if saved.is_some() {
+        discard_input(0, SETTLE);
+    }
+    // SAFETY: restoring what was saved above.
+    unsafe {
+        libc::sigaction(libc::SIGWINCH, &old_winch, std::ptr::null_mut());
+        if let Some(t) = saved {
+            libc::tcsetattr(0, libc::TCSADRAIN, &t);
+        }
+    }
+    let mut out = io::stdout();
+    // The caller redraws its own screen and ends this synchronized update.
+    let _ = out.write_all(SYNC_BEGIN);
+    let _ = out.write_all(b"\x1b[?1049l");
+    let _ = out.write_all(RESET_MODES);
+    let _ = out.flush();
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    struct Pipe {
+        r: OwnedFd,
+        w: OwnedFd,
+    }
+
+    fn pipe() -> Pipe {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe {
+            Pipe {
+                r: OwnedFd::from_raw_fd(fds[0]),
+                w: OwnedFd::from_raw_fd(fds[1]),
+            }
+        }
+    }
+
+    fn sh(script: &str) -> Vec<String> {
+        ["sh", "-c", script].map(String::from).to_vec()
+    }
+
+    fn read_until(fd: RawFd, needle: &str) -> String {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end && !String::from_utf8_lossy(&got).contains(needle) {
+            let mut p = [libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            wait_readable(&mut p, 100);
+            if p[0].revents != 0 {
+                match read_fd(fd, &mut buf) {
+                    Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+        }
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    fn run_in_thread(
+        argv: Vec<String>,
+        input: RawFd,
+        output: RawFd,
+    ) -> std::thread::JoinHandle<io::Result<End>> {
+        std::thread::spawn(move || run_pty(&argv, None, input, output, None, None, false))
+    }
+
+    #[test]
+    fn strip_split_removes_markers_even_across_reads() {
+        let mut carry = Vec::new();
+        let seqs: &[&[u8]] = &[SYNC_BEGIN, SYNC_END];
+        let a = strip_split(&mut carry, b"ab\x1b[?2026hcd\x1b[?20", seqs);
+        assert_eq!(a, b"abcd");
+        assert_eq!(carry, b"\x1b[?20");
+        let b = strip_split(&mut carry, b"26lef\x1b[1m", seqs);
+        assert_eq!(b, b"ef\x1b[1m");
+        assert!(carry.is_empty());
+    }
+
+    #[test]
+    fn the_session_is_shown_once_its_prompt_box_is_drawn() {
+        // The child draws in frames of its own; ours ends only when the box is there.
+        let script = format!(
+            "printf 'loading\\033[?2026l'; sleep 0.3; printf '\\r\\n{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n'; sleep 0.3; echo DONE; cat",
+            rule = "─".repeat(10).replace('─', "\\342\\224\\200")
+        );
+        let (input, output) = (pipe(), pipe());
+        let h = std::thread::spawn({
+            let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+            move || run_pty(&sh(&script), None, i, o, None, None, true)
+        });
+        let got = read_until(output.r.as_raw_fd(), "DONE");
+        write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
+        h.join().unwrap().unwrap();
+        let end = got.find("\x1b[?2026l").expect("hold ended");
+        assert!(got.find("loading").unwrap() < end);
+        assert!(got.find('❯').unwrap() < end, "ended after the box: {got:?}");
+        assert_eq!(
+            got.matches("\x1b[?2026l").count(),
+            1,
+            "the child's marker was dropped"
+        );
+    }
+
+    #[test]
+    fn a_sequence_cut_where_the_hold_ends_stays_whole() {
+        let rule = "─".repeat(10).replace('─', "\\342\\224\\200");
+        let script = format!(
+            "printf '{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n\\033['; sleep 0.3; printf '1mX'; sleep 0.3; echo DONE; cat"
+        );
+        let (input, output) = (pipe(), pipe());
+        let h = std::thread::spawn({
+            let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+            move || run_pty(&sh(&script), None, i, o, None, None, true)
+        });
+        let got = read_until(output.r.as_raw_fd(), "DONE");
+        write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
+        h.join().unwrap().unwrap();
+        let end = got.find("\x1b[?2026l").expect("hold ended");
+        let bold = got.find("\x1b[1mX").expect("sequence kept whole");
+        assert!(end < bold, "{got:?}");
+    }
+
+    #[test]
+    fn ctrl_close_bracket_detaches_and_kills_the_child() {
+        let (input, output) = (pipe(), pipe());
+        let h = run_in_thread(
+            sh("echo UP; cat"),
+            input.r.as_raw_fd(),
+            output.w.as_raw_fd(),
+        );
+        assert!(read_until(output.r.as_raw_fd(), "UP").contains("UP"));
+        write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
+        assert_eq!(h.join().unwrap().unwrap(), End::Detached);
+    }
+
+    #[test]
+    fn input_reaches_the_child_and_exit_ends_the_relay() {
+        let (input, output) = (pipe(), pipe());
+        let h = run_in_thread(
+            sh("read x; echo got:$x"),
+            input.r.as_raw_fd(),
+            output.w.as_raw_fd(),
+        );
+        write_all_fd(input.w.as_raw_fd(), b"hi\n").unwrap();
+        assert!(read_until(output.r.as_raw_fd(), "got:hi").contains("got:hi"));
+        assert_eq!(h.join().unwrap().unwrap(), End::Exited);
+    }
+
+    #[test]
+    fn left_arrow_into_agent_view_sends_escape_and_hides_the_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let script = format!(
+            "stty raw -echo; echo READY; dd bs=3 count=1 >/dev/null 2>&1; \
+             printf '\\033[2Jenter \\033[2mto\\033[0m   return'; \
+             dd bs=1 count=1 2>/dev/null | od -An -tx1 > {}",
+            got.display()
+        );
+        let (input, output) = (pipe(), pipe());
+        let h = run_in_thread(sh(&script), input.r.as_raw_fd(), output.w.as_raw_fd());
+        read_until(output.r.as_raw_fd(), "READY");
+        write_all_fd(input.w.as_raw_fd(), b"\x1b[D").unwrap();
+        assert_eq!(h.join().unwrap().unwrap(), End::Returned);
+        drop(output.w);
+        let mut rest = String::new();
+        std::fs::File::from(output.r)
+            .read_to_string(&mut rest)
+            .unwrap();
+        assert!(!rest.contains("return"), "frame leaked: {rest:?}");
+        for _ in 0..50 {
+            if std::fs::read_to_string(&got).is_ok_and(|s| s.contains("1b")) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!(
+            "the child never saw Esc: {:?}",
+            std::fs::read_to_string(&got)
+        );
+    }
+
+    #[test]
+    fn returning_does_not_wait_for_the_child() {
+        let script = "stty raw -echo; echo READY; dd bs=3 count=1 >/dev/null 2>&1; \
+                      printf 'enter to return'; dd bs=1 count=1 >/dev/null 2>&1; sleep 5";
+        let (input, output) = (pipe(), pipe());
+        let h = run_in_thread(sh(script), input.r.as_raw_fd(), output.w.as_raw_fd());
+        read_until(output.r.as_raw_fd(), "READY");
+        let t = Instant::now();
+        write_all_fd(input.w.as_raw_fd(), b"\x1b[D").unwrap();
+        assert_eq!(h.join().unwrap().unwrap(), End::Returned);
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    fn screen_of(bytes: &str) -> vt100::Parser {
+        let mut p = vt100::Parser::new(dim(12, 12), dim(40, 40), 0);
+        p.process(bytes.as_bytes());
+        p
+    }
+
+    const RULE: &str = "────────────────────────────────────────";
+
+    /// A Claude Code screen: output, prompt box with `inside` lines, status line; the cursor is
+    /// left on the box's `row`-th line.
+    fn session(inside: &[&str], cursor_line: usize) -> String {
+        let mut s = format!("\x1b[2J\x1b[Hsome output\r\n\r\n{RULE}\r\n");
+        for (i, l) in inside.iter().enumerate() {
+            let lead = if i == 0 { "❯ " } else { "  " };
+            s.push_str(&format!("{lead}{l}\r\n"));
+        }
+        s.push_str(&format!("{RULE}\r\n  ? for shortcuts"));
+        // The prompt line is row 4 (1-based).
+        s.push_str(&format!("\x1b[{};3H", 4 + cursor_line));
+        s
+    }
+
+    #[test]
+    fn empty_prompt_is_detected_wherever_the_cursor_was_left() {
+        assert!(prompt_is_empty(screen_of(&session(&[""], 0)).screen()));
+        assert!(prompt_is_empty(
+            screen_of(&session(&["  ", ""], 0)).screen()
+        ));
+        // Claude Code parks the hidden cursor elsewhere after redrawing its status line.
+        assert!(prompt_is_empty(screen_of(&session(&[""], 3)).screen()));
+    }
+
+    #[test]
+    fn a_faint_suggestion_is_still_an_empty_prompt() {
+        let s = session(&["\x1b[2mtry: run the tests\x1b[22m"], 0);
+        assert!(prompt_is_empty(screen_of(&s).screen()), "{s:?}");
+    }
+
+    #[test]
+    fn a_rule_labelled_with_the_session_name_still_frames_the_prompt() {
+        let labelled = format!("{} Docs: tidy README ─", &RULE[..20 * '─'.len_utf8()]);
+        let s = session(&[""], 0).replacen(RULE, &labelled, 1);
+        assert!(prompt_is_empty(screen_of(&s).screen()), "{s}");
+    }
+
+    #[test]
+    fn typed_text_is_not_an_empty_prompt() {
+        assert!(!prompt_is_empty(
+            screen_of(&session(&["fix the bug"], 0)).screen()
+        ));
+        assert!(!prompt_is_empty(
+            screen_of(&session(&["first line", "second line"], 1)).screen()
+        ));
+        assert!(!prompt_is_empty(
+            screen_of(&session(&["", "second line"], 0)).screen()
+        ));
+    }
+
+    #[test]
+    fn dialogs_and_agent_view_are_not_an_empty_prompt() {
+        let dialog = format!(
+            "\x1b[2J\x1b[HBash command\r\n  ls\r\n{RULE}\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No"
+        );
+        assert!(!prompt_is_empty(screen_of(&dialog).screen()));
+        let agent =
+            format!("\x1b[2J\x1b[H  Sessions\r\n{RULE}\r\n❯ \r\n{RULE}\r\n  enter to return");
+        assert!(!prompt_is_empty(screen_of(&agent).screen()));
+        assert!(!prompt_is_empty(screen_of("plain text").screen()));
+    }
+
+    #[test]
+    fn left_arrow_at_an_empty_prompt_returns_at_once_then_leaves_the_session_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let draw = session(&[""], 0)
+            .replace('\x1b', "\\033")
+            .replace("\r\n", "\\r\\n");
+        let script = format!(
+            "stty raw -echo; printf '{draw}'; printf '\\033%s\\033[10;1HREADY\\033%s' 7 8; \
+             dd bs=1 count=4 2>/dev/null | od -An -tx1 > {}; sleep 5",
+            got.display()
+        );
+        let (input, output) = (pipe(), pipe());
+        let h = run_in_thread(sh(&script), input.r.as_raw_fd(), output.w.as_raw_fd());
+        read_until(output.r.as_raw_fd(), "READY");
+        let t = Instant::now();
+        write_all_fd(input.w.as_raw_fd(), b"\x1b[D").unwrap();
+        assert_eq!(h.join().unwrap().unwrap(), End::Returned);
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+        // Afterwards the child gets ← and then Esc, as if the person left it themselves.
+        for _ in 0..30 {
+            if std::fs::read_to_string(&got).is_ok_and(|s| s.split_whitespace().count() == 4) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let bytes = std::fs::read_to_string(&got).unwrap();
+        assert_eq!(
+            bytes.split_whitespace().collect::<Vec<_>>(),
+            ["1b", "5b", "44", "1b"]
+        );
+    }
+
+    #[test]
+    fn terminal_replies_are_dropped_and_keys_kept() {
+        let strip = |b: &[u8]| String::from_utf8(strip_terminal_responses(b)).unwrap();
+        assert_eq!(strip(b"\x1bP>|iTerm2 3.7.97501\x1b\\"), "");
+        assert_eq!(strip(b"a\x1b[?62;4;22cb"), "ab");
+        assert_eq!(strip(b"\x1b[>0;95;0c"), "");
+        assert_eq!(strip(b"\x1b[24;80R"), "");
+        assert_eq!(strip(b"\x1b[?0u"), "");
+        assert_eq!(strip(b"\x1b[?2026;2$y"), "");
+        assert_eq!(strip(b"\x1b]11;rgb:0000/0000/0000\x07x"), "x");
+        assert_eq!(strip(b"\x1b]11;rgb:0/0/0\x1b\\x"), "x");
+        assert_eq!(strip(b"\x1bP>|cut off"), "");
+        // Keys survive: arrows, modified arrows, Alt+letter, plain text.
+        for keys in ["\x1b[D", "\x1b[1;3A", "\x1bb", "hello", "\x1bOD", "\x1b[3~"] {
+            assert_eq!(strip(keys.as_bytes()), keys);
+        }
+        assert_eq!(strip(b"\x1b[?25"), "\x1b[?25");
+    }
+
+    #[test]
+    fn commands_are_built_for_local_and_ssh() {
+        assert_eq!(
+            local_argv("env A=1 claude", "ab12"),
+            ["env", "A=1", "claude", "attach", "ab12"]
+        );
+        assert_eq!(
+            ssh_argv("me@mini", "/r/it's here", "claude", "ab12"),
+            [
+                "ssh",
+                "-t",
+                "me@mini",
+                "cd '/r/it'\\''s here' 2>/dev/null; claude attach ab12"
+            ]
+        );
+        assert!(ssh_argv("h", "", "c", "j")[3].starts_with("cd '.' "));
+    }
+}

@@ -340,16 +340,18 @@ mod tests {
     }
 
     #[test]
-    fn v4_database_upgrades_to_v5_cwd_projects() {
+    fn v4_database_upgrades_to_current() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pooltime.db");
         {
-            // A current database rolled back to v4: no `cwd_projects` or `cwd_hash`, one request.
+            // A current database rolled back to v4: no `cwd_projects`, `cwd_hash` or `client`,
+            // one request.
             drop(Store::open(&path).unwrap());
             let c = rusqlite::Connection::open(&path).unwrap();
             c.execute_batch(
                 "DROP TABLE cwd_projects;
                  ALTER TABLE journal_requests DROP COLUMN cwd_hash;
+                 ALTER TABLE journal_requests DROP COLUMN client;
                  INSERT INTO journal_requests(id, ts, outcome, session_hash)
                      VALUES ('old', 1, 'completed', 'aaaaaaaaaaaaaaaa');",
             )
@@ -370,10 +372,12 @@ mod tests {
             })
             .unwrap();
         assert_eq!((requests, projects), (1, 0));
-        let cwd: Option<String> = store
-            .read(|c| Ok(c.query_row("SELECT cwd_hash FROM journal_requests", [], |r| r.get(0))?))
-            .unwrap();
-        assert_eq!(cwd, None);
+        let row = store
+            .read(|c| super::super::journal::get(c, "old"))
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!((row.cwd_hash, row.client), (None, None));
     }
 
     #[test]

@@ -1,0 +1,615 @@
+//! The agent's two loops: report this machine to the server, and run the commands it queues.
+//! Server and network errors only back off; nothing here returns on them.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{anyhow, bail, Context};
+use serde::Serialize;
+use tokio::sync::Notify;
+use tokio::task::JoinSet;
+
+use super::cleanup::{self, Tracker};
+use super::config::AgentConfig;
+use super::report::{self, Identity, Sent};
+use crate::fleet::claude::{ClaudeCli, LoadSampler};
+use crate::fleet::proto::{
+    Command, CommandResult, MachineReport, QueuedCommand, PROTOCOL_VERSION, VERSION_HEADER,
+};
+use crate::fleet::tls;
+
+const REPORT_EVERY: Duration = Duration::from_secs(2);
+const POLL_WAIT_SECS: u64 = 25;
+const POLL_TIMEOUT: Duration = Duration::from_secs(40);
+const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+const VERSION_REFRESH: Duration = Duration::from_secs(600);
+const BACKOFF_START: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Worktree state (git status per worktree) refresh; new worktrees are sized on discovery.
+const WORKTREE_SCAN_EVERY: Duration = Duration::from_secs(120);
+/// Full re-measure of every worktree's size (a disk walk).
+const SIZE_EVERY: Duration = Duration::from_secs(30 * 60);
+/// First automatic cleanup after the agent starts, so restarts don't postpone it forever.
+const FIRST_CLEANUP_AFTER: Duration = Duration::from_secs(120);
+const RESOURCE_TICK: Duration = Duration::from_secs(15);
+/// How often shared Claude Code files are linked and synced (and the setting re-read).
+pub const SHARE_EVERY: Duration = Duration::from_secs(3);
+
+struct Backoff(Duration);
+
+impl Backoff {
+    fn new() -> Backoff {
+        Backoff(BACKOFF_START)
+    }
+
+    fn reset(&mut self) {
+        self.0 = BACKOFF_START;
+    }
+
+    async fn wait(&mut self) {
+        tokio::time::sleep(self.0).await;
+        self.0 = (self.0 * 2).min(BACKOFF_MAX);
+    }
+}
+
+struct Link {
+    http: reqwest::Client,
+    server: String,
+    token: String,
+}
+
+impl Link {
+    fn new(cfg: &AgentConfig) -> anyhow::Result<Link> {
+        let pem = std::fs::read_to_string(&cfg.cert)
+            .with_context(|| format!("read {}", cfg.cert.display()))?;
+        Ok(Link {
+            http: tls::pinned_client(&pem)?,
+            server: cfg.server.trim_end_matches('/').to_owned(),
+            token: cfg.token.clone(),
+        })
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.http
+            .request(method, format!("{}{path}", self.server))
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .bearer_auth(&self.token)
+    }
+
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+        timeout: Duration,
+    ) -> anyhow::Result<reqwest::Response> {
+        let mut req = self.request(method, path).timeout(timeout);
+        if let Some(body) = body {
+            req = req
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(body)?);
+        }
+        let resp = req.send().await?;
+        if resp.status().is_success() {
+            return Ok(resp);
+        }
+        bail!("server answered {}", resp.status())
+    }
+}
+
+/// Run until `shutdown` completes.
+pub async fn run(
+    cfg: AgentConfig,
+    cli: ClaudeCli,
+    shutdown: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    let link = Arc::new(Link::new(&cfg)?);
+    let resend = Arc::new(Notify::new());
+    let tracker = Mutex::new(Tracker::default());
+    tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
+    tokio::select! {
+        _ = shutdown => {}
+        _ = report_loop(&cfg, &cli, &link, &resend, &tracker) => {}
+        _ = command_loop(&cfg, &cli, &link, &resend) => {}
+        _ = resource_loop(&cfg, &cli, &tracker) => {}
+        _ = share_loop(&cfg, &cli, &tracker) => {}
+        _ = super::update::update_loop(cfg.auto_update) => {}
+    }
+    tracing::info!("agent stopped");
+    Ok(())
+}
+
+async fn report_loop(
+    cfg: &AgentConfig,
+    cli: &ClaudeCli,
+    link: &Link,
+    resend: &Notify,
+    tracker: &Mutex<Tracker>,
+) {
+    let identity = Identity {
+        host: hostname(&cfg.machine).await,
+        user: std::env::var("USER").unwrap_or_default(),
+    };
+    let sampler = LoadSampler {
+        custom_probe: cfg.custom_probe.clone(),
+    };
+    let mut version: Option<(Option<String>, Instant)> = None;
+    let mut last: Option<Sent> = None;
+    let mut backoff = Backoff::new();
+    let mut failing = false;
+    loop {
+        if version
+            .as_ref()
+            .is_none_or(|(_, at)| at.elapsed() >= VERSION_REFRESH)
+        {
+            version = Some((claude_version(cli).await, Instant::now()));
+        }
+        let cc_version = version.as_ref().and_then(|(v, _)| v.clone());
+        match cli.list().await {
+            Ok(sessions) => {
+                let resources = lock(tracker).resources(&sessions, &cfg.cleanup, SystemTime::now());
+                let load = sampler.sample().await;
+                let report = report::build(cfg, &identity, cc_version, load, sessions, resources);
+                if report::due(last.as_ref(), &report, Instant::now()) {
+                    match post_report(link, &report).await {
+                        Ok(()) => {
+                            if failing {
+                                tracing::info!("server reachable again");
+                            }
+                            failing = false;
+                            backoff.reset();
+                            last = Some(Sent::new(report, Instant::now()));
+                        }
+                        Err(e) => {
+                            if !failing {
+                                tracing::warn!("report failed: {e:#}");
+                            }
+                            failing = true;
+                            last = None;
+                            backoff.wait().await;
+                            continue;
+                        }
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("claude agents failed: {e:#}"),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(REPORT_EVERY) => {}
+            _ = resend.notified() => last = None,
+        }
+    }
+}
+
+/// Keep the shared Claude Code files linked and in step. Never returns.
+async fn share_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Tracker>) {
+    let home = std::env::var("HOME").unwrap_or_default();
+    // The fleet dir, where the pinned certificate lives.
+    let state_dir = cfg
+        .cert
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let make = |share: super::share::ShareConfig| {
+        Arc::new(Mutex::new(super::share::Sharer::new(
+            share,
+            cli.resolved_config_dir(),
+            home.clone(),
+            cfg.machine.clone(),
+            &state_dir,
+        )))
+    };
+    let mut current = cfg.share.clone();
+    let mut sharer = make(current.clone());
+    let mut reported: Option<(usize, usize, bool)> = None;
+    let mut tried: std::collections::HashMap<String, Instant> = Default::default();
+    loop {
+        // `pooltime agent share` takes effect without a restart (`--off` stops linking at once).
+        if let Ok(c) = AgentConfig::load(&state_dir) {
+            if c.share != current {
+                current = c.share;
+                sharer = make(current.clone());
+            }
+        }
+        if !current.enabled() {
+            tokio::time::sleep(SHARE_EVERY).await;
+            continue;
+        }
+        let repos: Vec<super::share::SharedRepo> = cfg
+            .all_repos()
+            .into_values()
+            .filter_map(|p| {
+                let project = crate::fleet::claude::prs::origin_cached(&p)?;
+                Some(super::share::SharedRepo {
+                    path: PathBuf::from(p),
+                    project,
+                })
+            })
+            .collect();
+        let s = sharer.clone();
+        if let Ok(st) = tokio::task::spawn_blocking(move || {
+            s.lock().unwrap_or_else(|p| p.into_inner()).tick(&repos)
+        })
+        .await
+        {
+            let now = (st.conflicts.len(), st.problems.len(), st.online);
+            if reported != Some(now) {
+                for p in st.problems.iter().chain(&st.conflicts) {
+                    tracing::warn!("share: {p}");
+                }
+                if let Some(e) = &st.error {
+                    tracing::warn!("share: {e}");
+                }
+                reported = Some(now);
+            }
+            let online = st.online;
+            lock(tracker).set_share(st);
+            if online {
+                install_missing_plugins(cli, &mut tried).await;
+            }
+        }
+        tokio::time::sleep(SHARE_EVERY).await;
+    }
+}
+
+/// Install plugins the shared settings enable but this machine lacks, each at most hourly.
+async fn install_missing_plugins(
+    cli: &ClaudeCli,
+    tried: &mut std::collections::HashMap<String, Instant>,
+) {
+    let dir = cli.resolved_config_dir();
+    let missing = tokio::task::spawn_blocking(move || super::share::missing_plugins(&dir))
+        .await
+        .unwrap_or_default();
+    for id in missing {
+        if tried
+            .get(&id)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(3600))
+        {
+            continue;
+        }
+        tried.insert(id.clone(), Instant::now());
+        match cli.run(&["plugin", "install", &id], None).await {
+            Ok(_) => tracing::info!("share: installed plugin {id}"),
+            Err(e) => tracing::warn!("share: installing plugin {id}: {e:#}"),
+        }
+    }
+}
+
+fn lock(tracker: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {
+    tracker.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Keep the tracker's worktree list and sizes current and run the automatic cleanup. Scans run
+/// on blocking threads so a slow disk never delays a report.
+async fn resource_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Tracker>) {
+    let start = Instant::now();
+    let mut next_scan = start;
+    let mut next_size = start + SIZE_EVERY;
+    let mut next_clean = start + FIRST_CLEANUP_AFTER;
+    let clean_every = Duration::from_secs(cfg.cleanup.interval_minutes.max(1) * 60);
+    loop {
+        if Instant::now() >= next_scan {
+            let (config_dir, all) = (cli.resolved_config_dir(), cfg.all_repos());
+            if let Ok(c) = tokio::task::spawn_blocking(move || {
+                crate::fleet::claude::commands::scan(&config_dir, &all)
+            })
+            .await
+            {
+                lock(tracker).set_commands(c);
+            }
+            let repos = cfg.repos.clone();
+            if let Ok(wts) = tokio::task::spawn_blocking(move || cleanup::scan(&repos)).await {
+                lock(tracker).set_worktrees(wts);
+            }
+            let full = Instant::now() >= next_size;
+            let todo: Vec<_> = lock(tracker)
+                .paths()
+                .into_iter()
+                .filter(|(_, sized)| full || !sized)
+                .map(|(p, _)| p)
+                .collect();
+            if !todo.is_empty() {
+                let measured = tokio::task::spawn_blocking(move || {
+                    todo.into_iter()
+                        .map(|p| {
+                            let n = super::resources::dir_size(&p);
+                            (p, n)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+                if let Ok(sizes) = measured {
+                    lock(tracker).set_sizes(sizes);
+                }
+            }
+            if full {
+                next_size = Instant::now() + SIZE_EVERY;
+            }
+            next_scan = Instant::now() + WORKTREE_SCAN_EVERY;
+        }
+        if cfg.cleanup.enabled && Instant::now() >= next_clean {
+            let sizes = lock(tracker).sizes();
+            let pass =
+                cleanup::run_once(cfg.repos.clone(), cfg.cleanup.clone(), cli, sizes, false).await;
+            for e in &pass.errors {
+                tracing::warn!("cleanup: {e}");
+            }
+            if !pass.removed.is_empty() {
+                let mut t = lock(tracker);
+                for c in pass.removed {
+                    t.record(c);
+                }
+                // Rescan now so removed worktrees leave the report with the cleanup log.
+                next_scan = Instant::now();
+            }
+            next_clean = Instant::now() + clean_every;
+            continue;
+        }
+        tokio::time::sleep(RESOURCE_TICK).await;
+    }
+}
+
+async fn post_report(link: &Link, report: &MachineReport) -> anyhow::Result<()> {
+    link.send(
+        reqwest::Method::POST,
+        "/fleet/v1/report",
+        Some(report),
+        CALL_TIMEOUT,
+    )
+    .await
+    .map(drop)
+}
+
+async fn command_loop(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, resend: &Notify) {
+    let mut backoff = Backoff::new();
+    let mut running = JoinSet::new();
+    loop {
+        while running.try_join_next().is_some() {}
+        let path = format!("/fleet/v1/commands?wait={POLL_WAIT_SECS}");
+        let polled = async {
+            let resp = link
+                .send(reqwest::Method::GET, &path, None::<&()>, POLL_TIMEOUT)
+                .await?;
+            let bytes = resp.bytes().await?;
+            serde_json::from_slice::<Vec<QueuedCommand>>(&bytes).context("decode commands")
+        }
+        .await;
+        match polled {
+            Ok(cmds) => {
+                backoff.reset();
+                for queued in cmds {
+                    let (cli, cfg) = (cli.clone(), cfg.clone());
+                    let link = Link {
+                        http: link.http.clone(),
+                        server: link.server.clone(),
+                        token: link.token.clone(),
+                    };
+                    running.spawn(async move { execute(&cfg, &cli, &link, queued).await });
+                }
+            }
+            Err(e) => {
+                // 409 means the server has no report of ours (it restarted): send one now.
+                if e.to_string().contains("409") {
+                    resend.notify_one();
+                } else {
+                    tracing::warn!("command poll failed: {e:#}");
+                }
+                backoff.wait().await;
+            }
+        }
+    }
+}
+
+async fn execute(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, queued: QueuedCommand) {
+    let result = match handle(cfg, cli, &queued.command).await {
+        Ok(r) => r,
+        Err(e) => CommandResult::err(format!("{e:#}")),
+    };
+    tracing::info!(
+        command = %queued.id,
+        kind = kind_of(&queued.command),
+        target = %target_of(&queued.command),
+        ok = result.ok,
+        error = result.error.as_deref().unwrap_or(""),
+        "command done"
+    );
+    let path = format!("/fleet/v1/commands/{}/result", queued.id);
+    if let Err(e) = link
+        .send(reqwest::Method::POST, &path, Some(&result), CALL_TIMEOUT)
+        .await
+    {
+        tracing::warn!("could not return result of {}: {e:#}", queued.id);
+    }
+}
+
+async fn handle(
+    cfg: &AgentConfig,
+    cli: &ClaudeCli,
+    command: &Command,
+) -> anyhow::Result<CommandResult> {
+    match command {
+        Command::Dispatch {
+            repo,
+            name,
+            prompt,
+            subdir,
+            ..
+        } => {
+            let repos = cfg.all_repos();
+            let dir = repos
+                .get(repo)
+                .ok_or_else(|| anyhow!("unknown repo {repo} on {}", cfg.machine))?;
+            if !Path::new(dir).is_dir() {
+                bail!("repo {repo} is not at {dir} on {}", cfg.machine);
+            }
+            let dir = start_dir(Path::new(dir), subdir.as_deref()).ok_or_else(|| {
+                anyhow!(
+                    "no folder {repo}/{} on {}",
+                    subdir.as_deref().unwrap_or(""),
+                    cfg.machine
+                )
+            })?;
+            let d = cli.dispatch(&dir, name, prompt).await?;
+            Ok(CommandResult {
+                ok: true,
+                job_id: Some(d.job_id),
+                session_id: Some(d.session_id),
+                ..Default::default()
+            })
+        }
+        Command::Stop { session_id } => {
+            cli.stop_session(session_id).await?;
+            Ok(done(session_id))
+        }
+        Command::Remove { session_id } => {
+            cli.remove_session(session_id).await?;
+            Ok(done(session_id))
+        }
+        Command::Pin { session_id, pinned } => {
+            cli.pin_session(session_id, *pinned).await?;
+            Ok(done(session_id))
+        }
+        Command::Rename { session_id, name } => {
+            cli.rename_session(session_id, name).await?;
+            Ok(done(session_id))
+        }
+        Command::SetOrder { session_id, order } => {
+            cli.set_session_order(session_id, *order).await?;
+            Ok(done(session_id))
+        }
+        Command::Reply { session_id, text } => {
+            cli.reply_session(session_id, text).await?;
+            Ok(done(session_id))
+        }
+        Command::MovePin { session_id, to } => {
+            cli.move_pin(session_id, *to).await?;
+            Ok(done(session_id))
+        }
+        Command::ReadFile { path } => {
+            let roots = super::files::roots(cfg);
+            let path = path.clone();
+            let bytes = tokio::task::spawn_blocking(move || super::files::read(&roots, &path))
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            use base64::Engine;
+            Ok(CommandResult {
+                ok: true,
+                data: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                ..Default::default()
+            })
+        }
+        Command::Unsupported => Ok(CommandResult::err(
+            "this agent does not know that command; update pooltime on this machine",
+        )),
+    }
+}
+
+fn kind_of(command: &Command) -> &'static str {
+    match command {
+        Command::Dispatch { .. } => "dispatch",
+        Command::Stop { .. } => "stop",
+        Command::Remove { .. } => "remove",
+        Command::Pin { .. } => "pin",
+        Command::Rename { .. } => "rename",
+        Command::SetOrder { .. } => "set_order",
+        Command::Reply { .. } => "reply",
+        Command::MovePin { .. } => "move_pin",
+        Command::ReadFile { .. } => "read_file",
+        Command::Unsupported => "unsupported",
+    }
+}
+
+/// The repo folder, or the folder `subdir` inside it when that exists and stays inside.
+fn start_dir(repo: &Path, subdir: Option<&str>) -> Option<std::path::PathBuf> {
+    let Some(sub) = subdir.filter(|s| !s.is_empty()) else {
+        return Some(repo.to_path_buf());
+    };
+    let rel = Path::new(sub);
+    let plain = rel
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    let dir = repo.join(rel);
+    (plain && dir.is_dir()).then_some(dir)
+}
+
+/// The session id, the repo for a dispatch, or the file.
+fn target_of(command: &Command) -> &str {
+    match command {
+        Command::Dispatch { repo, .. } => repo,
+        Command::ReadFile { path } => path,
+        Command::Stop { session_id }
+        | Command::Remove { session_id }
+        | Command::Pin { session_id, .. }
+        | Command::Rename { session_id, .. }
+        | Command::SetOrder { session_id, .. }
+        | Command::Reply { session_id, .. }
+        | Command::MovePin { session_id, .. } => session_id,
+        Command::Unsupported => "",
+    }
+}
+
+fn done(session_id: &str) -> CommandResult {
+    CommandResult {
+        ok: true,
+        session_id: Some(session_id.to_owned()),
+        ..Default::default()
+    }
+}
+
+async fn claude_version(cli: &ClaudeCli) -> Option<String> {
+    let out = cli.run(&["--version"], None).await.ok()?;
+    parse_version(&out)
+}
+
+/// `2.1.333 (Claude Code)` → `2.1.333`.
+fn parse_version(out: &str) -> Option<String> {
+    let first = out.lines().next()?.trim();
+    let first = first.strip_suffix(" (Claude Code)").unwrap_or(first).trim();
+    (!first.is_empty()).then(|| first.to_owned())
+}
+
+async fn hostname(fallback: &str) -> String {
+    match tokio::process::Command::new("hostname").output().await {
+        Ok(o) if o.status.success() => {
+            let h = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+            if h.is_empty() {
+                fallback.to_owned()
+            } else {
+                h
+            }
+        }
+        _ => fallback.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_version, start_dir};
+
+    #[test]
+    fn a_dispatch_starts_in_a_subfolder_only_inside_the_repo() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("backend/src")).unwrap();
+        let r = repo.path();
+        assert_eq!(start_dir(r, None).unwrap(), r);
+        assert_eq!(start_dir(r, Some("")).unwrap(), r);
+        assert_eq!(
+            start_dir(r, Some("backend/src")).unwrap(),
+            r.join("backend/src")
+        );
+        for bad in ["missing", "../", "backend/../..", "/etc"] {
+            assert_eq!(start_dir(r, Some(bad)), None, "{bad}");
+        }
+    }
+    #[test]
+    fn version_drops_the_product_suffix() {
+        assert_eq!(
+            parse_version("2.1.333 (Claude Code)\n").as_deref(),
+            Some("2.1.333")
+        );
+        assert_eq!(parse_version("2.1.333").as_deref(), Some("2.1.333"));
+        assert_eq!(parse_version(" \n"), None);
+    }
+}

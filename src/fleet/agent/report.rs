@@ -1,0 +1,258 @@
+//! Building and diffing machine reports.
+
+use std::time::{Duration, Instant};
+
+use super::config::AgentConfig;
+use crate::fleet::proto::{
+    capability, Load, MachineReport, Repo, Resources, SessionInfo, WorktreeInfo, PROTOCOL_VERSION,
+};
+
+/// Resend an unchanged report at least this often so the server sees a heartbeat.
+pub const HEARTBEAT: Duration = Duration::from_secs(10);
+
+pub struct Identity {
+    pub host: String,
+    pub user: String,
+}
+
+pub fn build(
+    cfg: &AgentConfig,
+    id: &Identity,
+    cc_version: Option<String>,
+    load: Load,
+    sessions: Vec<SessionInfo>,
+    resources: Resources,
+) -> MachineReport {
+    MachineReport {
+        protocol: PROTOCOL_VERSION,
+        machine: cfg.machine.clone(),
+        host: id.host.clone(),
+        user: id.user.clone(),
+        cc_version,
+        ssh: cfg.ssh.clone(),
+        claude_cmd: Some(cfg.attach_cmd()),
+        capabilities: [
+            capability::DISPATCH,
+            capability::STOP,
+            capability::REMOVE,
+            capability::PIN,
+            capability::RENAME,
+            capability::ORDER,
+            capability::REPLY,
+            capability::FILES,
+        ]
+        .map(String::from)
+        .to_vec(),
+        repos: cfg
+            .all_repos()
+            .iter()
+            .filter(|(_, path)| std::path::Path::new(path).is_dir())
+            .map(|(name, path)| Repo {
+                name: name.clone(),
+                path: path.clone(),
+                project: crate::fleet::claude::prs::origin_cached(path),
+            })
+            .collect(),
+        load,
+        sessions,
+        resources,
+        pooltime_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        max_sessions: Some(cfg.max_sessions),
+    }
+}
+
+/// The parts of a report that do not on their own make it due: the load, and resources except
+/// the cleanup log and which worktrees exist.
+fn without_jitter(mut report: MachineReport) -> MachineReport {
+    report.load = Load::default();
+    let r = std::mem::take(&mut report.resources);
+    report.resources = Resources {
+        worktrees: r
+            .worktrees
+            .into_iter()
+            .map(|w| WorktreeInfo {
+                repo: w.repo,
+                path: w.path,
+                branch: w.branch,
+                ..Default::default()
+            })
+            .collect(),
+        cleaned: r.cleaned,
+        ..Default::default()
+    };
+    report
+}
+
+/// What the server last heard.
+pub struct Sent {
+    report: MachineReport,
+    at: Instant,
+}
+
+impl Sent {
+    pub fn new(report: MachineReport, at: Instant) -> Sent {
+        Sent {
+            report: without_jitter(report),
+            at,
+        }
+    }
+}
+
+/// A report is due when anything but the load and resource readings changed, or the heartbeat
+/// interval has passed.
+pub fn due(last: Option<&Sent>, report: &MachineReport, now: Instant) -> bool {
+    let Some(last) = last else { return true };
+    if now.duration_since(last.at) >= HEARTBEAT {
+        return true;
+    }
+    without_jitter(report.clone()) != last.report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::proto::SessionState;
+
+    fn cfg() -> AgentConfig {
+        let mut c = AgentConfig::new("s".into(), "t".into(), "mini".into(), "/c".into());
+        c.claude = vec!["env".into(), "X=1".into(), "claude".into()];
+        c
+    }
+
+    fn id() -> Identity {
+        Identity {
+            host: "h".into(),
+            user: "u".into(),
+        }
+    }
+
+    #[test]
+    fn report_carries_identity_capabilities_and_joined_command() {
+        let r = build(
+            &cfg(),
+            &id(),
+            Some("2.1.0".into()),
+            Load::default(),
+            vec![],
+            Resources::default(),
+        );
+        assert_eq!(r.machine, "mini");
+        // The agent's environment may add its config dir and resolve `env` to a full path.
+        assert!(r
+            .claude_cmd
+            .as_deref()
+            .is_some_and(|c| c.ends_with("env X=1 claude")));
+        assert_eq!(
+            r.capabilities,
+            ["dispatch", "stop", "remove", "pin", "rename", "order", "reply", "files"]
+        );
+        assert_eq!(r.protocol, PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn only_existing_repo_paths_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        c.repos
+            .insert("here".into(), dir.path().to_string_lossy().into());
+        c.repos.insert("gone".into(), "/nonexistent/zz".into());
+        let r = build(
+            &c,
+            &id(),
+            None,
+            Load::default(),
+            vec![],
+            Resources::default(),
+        );
+        assert_eq!(r.repos.len(), 1);
+        assert_eq!(r.repos[0].name, "here");
+    }
+
+    #[test]
+    fn load_jitter_does_not_trigger_a_send_but_sessions_and_time_do() {
+        let t0 = Instant::now();
+        let base = build(
+            &cfg(),
+            &id(),
+            None,
+            Load::default(),
+            vec![],
+            Resources::default(),
+        );
+        let sent = Sent::new(base.clone(), t0);
+        assert!(due(None, &base, t0));
+
+        let mut jitter = base.clone();
+        jitter.load.load1 = Some(3.0);
+        assert!(!due(Some(&sent), &jitter, t0 + Duration::from_secs(2)));
+
+        let mut changed = base.clone();
+        changed.sessions.push(SessionInfo {
+            session_id: "s".into(),
+            state: SessionState::Working,
+            ..Default::default()
+        });
+        assert!(due(Some(&sent), &changed, t0 + Duration::from_secs(2)));
+        assert!(due(Some(&sent), &base, t0 + HEARTBEAT));
+    }
+
+    #[test]
+    fn resource_readings_wait_for_the_heartbeat_but_cleanups_and_new_worktrees_do_not() {
+        use crate::fleet::proto::Cleanup;
+        let t0 = Instant::now();
+        let soon = t0 + Duration::from_secs(2);
+        let mut base = build(
+            &cfg(),
+            &id(),
+            None,
+            Load::default(),
+            vec![],
+            Resources::default(),
+        );
+        base.resources.worktrees.push(WorktreeInfo {
+            repo: "app".into(),
+            path: "/r/a".into(),
+            idle_secs: Some(10),
+            ..Default::default()
+        });
+        let sent = Sent::new(base.clone(), t0);
+
+        let mut jitter = base.clone();
+        jitter.resources.disk_free_bytes = Some(1 << 30);
+        jitter.resources.reclaimable_bytes = Some(5);
+        jitter.resources.worktrees[0].idle_secs = Some(12);
+        jitter.resources.worktrees[0].bytes = Some(4096);
+        jitter.resources.worktrees[0].removable = true;
+        assert!(!due(Some(&sent), &jitter, soon));
+
+        let mut cleaned = base.clone();
+        cleaned.resources.cleaned.push(Cleanup {
+            path: "/r/b".into(),
+            ..Default::default()
+        });
+        assert!(due(Some(&sent), &cleaned, soon));
+
+        let mut added = base.clone();
+        added.resources.worktrees.push(WorktreeInfo {
+            path: "/r/c".into(),
+            ..Default::default()
+        });
+        assert!(due(Some(&sent), &added, soon));
+    }
+
+    #[test]
+    fn report_names_the_pooltime_version() {
+        let r = build(
+            &cfg(),
+            &id(),
+            None,
+            Load::default(),
+            vec![],
+            Resources::default(),
+        );
+        assert_eq!(
+            r.pooltime_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+    }
+}
