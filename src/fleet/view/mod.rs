@@ -17,8 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
@@ -90,7 +91,7 @@ impl Screen {
         let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
         KEYS_ENHANCED.store(enhanced, Ordering::Relaxed);
         enhance_keys(true);
-        execute!(out, EnableBracketedPaste)?;
+        execute!(out, EnableBracketedPaste, EnableMouseCapture)?;
         let term = Terminal::new(CrosstermBackend::new(out))?;
         Ok((Screen, term))
     }
@@ -99,7 +100,7 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         enhance_keys(false);
-        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
     }
@@ -229,6 +230,10 @@ fn ui_loop(
             action = match event::read()? {
                 Event::Key(k) if k.kind != KeyEventKind::Release => app.handle_key(k, now),
                 Event::Paste(text) => app.paste(&text, now),
+                Event::Mouse(m) => {
+                    let at = ui::pointer_at(&app, size, m.column, m.row);
+                    app.handle_mouse(m.kind, at, now)
+                }
                 _ => Action::None,
             };
         }
@@ -318,6 +323,11 @@ fn ui_loop(
                 spawn_change(&rt, &tx, s, "reply", Some(sent), async move {
                     c.reply(&id, &text, &clipboard::load(&images)?).await
                 });
+            }
+            Action::OpenUrl(url) => {
+                if !crate::cli::client::open_browser(&url) {
+                    app.set_status(format!("could not open {url}"), true, now);
+                }
             }
             Action::PasteImage => match clipboard::read_image(&clipboard::dir()) {
                 Some(path) => app.add_image(path, now),
@@ -534,7 +544,12 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     disable_raw_mode()?;
     // The list stays on screen until the session has drawn (the relay ends this update).
     io::stdout().write_all(relay::SYNC_BEGIN)?;
-    execute!(io::stdout(), LeaveAlternateScreen, cursor::Show)?;
+    execute!(
+        io::stdout(),
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        cursor::Show
+    )?;
     let started = Instant::now();
     relay::take_exit_text();
     let res = relay::attach(&argv, cwd.map(Path::new), links);
@@ -545,8 +560,8 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     execute!(io::stdout(), EnterAlternateScreen, Clear(ClearType::All))?;
     enable_raw_mode()?;
     enhance_keys(true);
-    // The session turned bracketed paste off on its way out.
-    execute!(io::stdout(), EnableBracketedPaste)?;
+    // The session turned bracketed paste and mouse reporting off on its way out.
+    execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
     // A fresh terminal forces a full redraw; `Terminal::clear` would ask the terminal for the
     // cursor position, which times out when keys typed during the attach are still queued.
     *term = Terminal::new(CrosstermBackend::new(io::stdout()))?;

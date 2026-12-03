@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 
 use super::input::Input;
 use super::model::{
@@ -92,6 +92,18 @@ pub enum Action {
     Reply(FleetSession, String, Vec<(u32, PathBuf)>),
     /// Ctrl+V: read an image from the clipboard into what is being typed ([`App::add_image`]).
     PasteImage,
+    /// A clicked PR number: open it in the browser.
+    OpenUrl(String),
+}
+
+/// What is under the mouse pointer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    /// A list row: a session id or a group header's id.
+    Row(String),
+    /// A PR number, with its link.
+    Link(String),
+    Nothing,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +145,8 @@ pub struct App {
     pub peek: bool,
     /// The reply typed in the peek box.
     pub reply: Input,
+    /// The list row under the mouse pointer.
+    pub hover: Option<String>,
     /// Images pasted into the new-session prompt and into the reply, by id.
     input_images: Vec<(u32, PathBuf)>,
     reply_images: Vec<(u32, PathBuf)>,
@@ -194,6 +208,7 @@ impl App {
             filter_text: Input::default(),
             peek: false,
             reply: Input::default(),
+            hover: None,
             input_images: Vec::new(),
             reply_images: Vec::new(),
             renaming: None,
@@ -700,6 +715,44 @@ impl App {
             self.fix_selection();
         }
         Action::None
+    }
+
+    /// The mouse, as in Claude Code's agent view: hovering marks a row, the wheel moves the cursor, a
+    /// click selects a row and a click on the selected row opens it (or folds its group).
+    pub fn handle_mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
+        match kind {
+            MouseEventKind::Moved => {
+                self.hover = match at {
+                    Pointer::Row(id) => Some(id),
+                    _ => None,
+                };
+                Action::None
+            }
+            MouseEventKind::ScrollDown => {
+                self.step(1);
+                Action::None
+            }
+            MouseEventKind::ScrollUp => {
+                self.step(-1);
+                Action::None
+            }
+            MouseEventKind::Down(MouseButton::Left) => match at {
+                Pointer::Link(url) => Action::OpenUrl(url),
+                Pointer::Row(id) if self.renaming.is_none() => {
+                    if self.selected.as_deref() != Some(id.as_str()) {
+                        self.select(&id);
+                        self.peek &= self.selected_session().is_some();
+                        Action::None
+                    } else if self.selected_head().is_some() {
+                        self.toggle_collapse()
+                    } else {
+                        self.attach_selected(now)
+                    }
+                }
+                _ => Action::None,
+            },
+            _ => Action::None,
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {

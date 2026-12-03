@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 use ratatui::Frame;
 
-use super::app::App;
+use super::app::{App, Pointer};
 use super::model::{
     age, badge_rgb, counts, glyph, pad, pr_cell, pr_tone, row_age, scroll_offset, state_label,
     summary, truncate, Entry, Head, PrTone, ViewMode,
@@ -19,6 +19,8 @@ pub const ORANGE: Color = Color::Rgb(215, 119, 87);
 pub const GREY: Color = Color::Rgb(0x99, 0x99, 0x99);
 pub const DARK_GREY: Color = Color::Rgb(0x66, 0x66, 0x66);
 pub const LAVENDER: Color = Color::Rgb(0xb1, 0xb9, 0xf9);
+/// The background of the row under the mouse pointer.
+const HOVER: Color = Color::Rgb(0x30, 0x30, 0x30);
 pub const AMBER: Color = Color::Rgb(0xff, 0xc1, 0x07);
 pub const GREEN: Color = Color::Rgb(0x4e, 0xba, 0x65);
 pub const RED: Color = Color::Rgb(0xe5, 0x53, 0x4b);
@@ -311,7 +313,11 @@ fn list_view(app: &App, width: usize, now_ms: u64) -> ListView {
                 if selected {
                     view.selected_line = view.lines.len();
                 }
-                view.push(header_line(h, selected, selected && focus), Some(id));
+                let mut line = header_line(h, selected, selected && focus);
+                if !selected && app.hover.as_deref() == Some(id.as_str()) {
+                    line.style = Style::new().bg(HOVER);
+                }
+                view.push(line, Some(id));
             }
             Entry::Session(i) => {
                 let s = &app.snap.sessions[*i];
@@ -336,7 +342,10 @@ fn list_view(app: &App, width: usize, now_ms: u64) -> ListView {
                     armed: armed.contains(id),
                     renaming: renaming.map(|n| n.text.as_str()),
                 };
-                let line = row(s, &st, &cols, app, now_ms);
+                let mut line = row(s, &st, &cols, app, now_ms);
+                if !selected && app.hover.as_deref() == Some(id.as_str()) {
+                    line.style = Style::new().bg(HOVER);
+                }
                 if let [pr] = s.info.prs.as_slice() {
                     if let Some((col, fg)) =
                         find_number(&line, pr.number).filter(|_| !pr.url.is_empty())
@@ -739,23 +748,19 @@ fn suggestion_lines(
     lines
 }
 
-/// Where the next new session runs, just above the prompt where it is seen.
-fn place_line(app: &App) -> Line<'static> {
-    let hint = if app.place.is_some() || app.placement_from_mention() {
-        "ctrl+o to change"
-    } else {
-        "ctrl+o to choose"
-    };
-    let (target, how) = match app.placement() {
-        Some(m) if app.placement_from_mention() => (m, " (from @mention)"),
-        Some(m) => (m, ""),
-        None => ("any machine".to_owned(), " (placed automatically)"),
+/// Where the next new session runs, for the right of the hint row: full, or without the project
+/// when that does not fit.
+fn place_spans(app: &App, with_project: bool) -> Vec<Span<'static>> {
+    let target = match app.placement() {
+        Some(m) if app.placement_from_mention() => format!("{m} (@mention)"),
+        Some(m) => m,
+        None => "any machine".to_owned(),
     };
     let mut spans = vec![
-        Span::styled("  New session runs on ", grey()),
+        Span::styled("on ", grey()),
         Span::styled(target, Style::new().fg(LAVENDER)),
     ];
-    if let Some((repo, sub)) = app.target() {
+    if let Some((repo, sub)) = app.target().filter(|_| with_project) {
         let short = repo.rsplit_once('/').map_or(repo.as_str(), |(_, r)| r);
         let place = match sub {
             Some(s) => format!("{short}/{s}"),
@@ -764,8 +769,27 @@ fn place_line(app: &App) -> Line<'static> {
         spans.push(Span::styled(" in ", grey()));
         spans.push(Span::styled(place, Style::new().fg(LAVENDER)));
     }
-    spans.push(Span::styled(format!("{how} · {hint}"), grey()));
-    Line::from(spans)
+    spans.push(Span::styled(" · ctrl+o  ", grey()));
+    spans
+}
+
+/// The hint row, with where a new session runs on its right while the bottom input shows.
+fn hint_row(app: &App, now: Instant, width: usize) -> Line<'static> {
+    let mut line = footer(app, now);
+    if app.peek || app.opening.is_some() {
+        return line;
+    }
+    let used = line.width();
+    for with_project in [true, false] {
+        let right = place_spans(app, with_project);
+        let w: usize = right.iter().map(Span::width).sum();
+        if used + 2 + w <= width {
+            line.spans.push(Span::raw(" ".repeat(width - used - w)));
+            line.spans.extend(right);
+            break;
+        }
+    }
+    line
 }
 
 /// A machine's shared Claude files in a line, and whether it needs a look.
@@ -954,7 +978,6 @@ struct Areas {
     head: Rect,
     list: Rect,
     peek: Rect,
-    place: Rect,
     rule1: Rect,
     input: Rect,
     rule2: Rect,
@@ -978,11 +1001,10 @@ fn layout(area: Rect, app: &App) -> Areas {
             (0, lines, 1)
         }
     };
-    let [head, list, peek, place, rule1, input, rule2, foot] = Layout::vertical([
+    let [head, list, peek, rule1, input, rule2, foot] = Layout::vertical([
         Constraint::Length(HEAD_HEIGHT),
         Constraint::Min(1),
         Constraint::Length(peek),
-        Constraint::Length(rules),
         Constraint::Length(rules),
         Constraint::Length(input),
         Constraint::Length(rules),
@@ -993,7 +1015,6 @@ fn layout(area: Rect, app: &App) -> Areas {
         head,
         list,
         peek,
-        place,
         rule1,
         input,
         rule2,
@@ -1050,6 +1071,38 @@ pub fn links(app: &App, size: Rect) -> Vec<Link> {
     out
 }
 
+/// What is at column `x`, row `y`: a PR number, a list row, or nothing.
+pub fn pointer_at(app: &App, size: Rect, x: u16, y: u16) -> Pointer {
+    let on = |l: &Link| y == l.y && x >= l.x && x < l.x + l.text.chars().count() as u16;
+    if let Some(l) = links(app, size).into_iter().find(on) {
+        return Pointer::Link(l.url);
+    }
+    if app.mode == ViewMode::Machines {
+        return Pointer::Nothing;
+    }
+    let mut list = layout(size, app).list;
+    list.height -= suggestion_rows(app, list.height);
+    if y < list.y || y >= list.bottom() {
+        return Pointer::Nothing;
+    }
+    let view = list_view(app, size.width as usize, 0);
+    let offset = scroll_offset(view.selected_line, view.lines.len(), list.height as usize);
+    match view.ids.get(offset + (y - list.y) as usize) {
+        Some(Some(id)) => Pointer::Row(id.clone()),
+        _ => Pointer::Nothing,
+    }
+}
+
+/// Rows the @-suggestions take from the bottom of the list.
+fn suggestion_rows(app: &App, list_height: u16) -> u16 {
+    if app.peek {
+        return 0;
+    }
+    let n = app.suggestions().len();
+    let shown = n.min(SUGGESTIONS_SHOWN);
+    ((shown + usize::from(n > shown)) as u16).min(list_height)
+}
+
 /// How many list rows fit above the input, for page keys.
 pub fn list_height(app: &App, size: Rect) -> usize {
     layout(size, app).list.height as usize
@@ -1070,10 +1123,8 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) {
         app.suggestions()
     };
     if !suggestions.is_empty() {
-        let shown = suggestions.len().min(SUGGESTIONS_SHOWN);
-        let more = suggestions.len() - shown;
-        let rows = (shown + usize::from(more > 0)) as u16;
-        let rows = rows.min(a.list.height);
+        let more = suggestions.len() - suggestions.len().min(SUGGESTIONS_SHOWN);
+        let rows = suggestion_rows(app, a.list.height);
         let area = Rect::new(a.list.x, a.list.bottom() - rows, a.list.width, rows);
         a.list.height -= rows;
         frame.render_widget(
@@ -1096,7 +1147,6 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) {
     if let Some(s) = app.selected_session().filter(|_| app.peek) {
         render_peek(frame, a.peek, s, app);
     } else {
-        frame.render_widget(Paragraph::new(place_line(app)), a.place);
         frame.render_widget(Paragraph::new(rule(area.width)), a.rule1);
         let (lines, (cl, cc)) = input_lines(app, area.width);
         let skip = (cl + 1).saturating_sub(a.input.height as usize);
@@ -1117,7 +1167,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) {
     if app.help {
         frame.render_widget(Paragraph::new(help_lines(app, width)), a.foot);
     } else {
-        frame.render_widget(Paragraph::new(footer(app, now)), a.foot);
+        frame.render_widget(Paragraph::new(hint_row(app, now, width)), a.foot);
     }
 }
 

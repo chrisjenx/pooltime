@@ -170,11 +170,11 @@ fn list_screen_at_120x30() {
   ∙ old-5                                                                                             laptop         10d
 
 
-  New session runs on any machine in app (placed automatically) · ctrl+o to choose
+
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ❯ describe a task for a new session
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  enter to open · space to reply · ctrl+x to remove · ? for shortcuts"#
+  enter to open · space to reply · ctrl+x to remove · ? for shortcuts                   on any machine in app · ctrl+o"#
         .replace("VERSION", env!("CARGO_PKG_VERSION"));
     assert_eq!(screen(&app(), 120, 30), expected);
 }
@@ -423,4 +423,53 @@ fn a_long_quick_reply_wraps_inside_the_peek_box() {
         text.contains("still fail today"),
         "the end wraps onto its own line:\n{text}"
     );
+}
+
+#[test]
+fn the_mouse_hovers_selects_opens_and_scrolls() {
+    use super::app::{Action, Pointer};
+    use super::ui::pointer_at;
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let size = ratatui::layout::Rect::new(0, 0, 120, 30);
+    let mut a = app();
+    let now = Instant::now();
+    let buf = rendered(&a, 120, 30);
+    let (_, y) = find(&buf, "api refactor");
+    let row = pointer_at(&a, size, 10, y);
+    assert_eq!(row, Pointer::Row("laptop-api refactor".into()));
+
+    // Hovering shades the row; leaving the list clears it.
+    a.handle_mouse(MouseEventKind::Moved, row.clone(), now);
+    assert_eq!(
+        rendered(&a, 120, 30)[(10, y)].bg,
+        Color::Rgb(0x30, 0x30, 0x30)
+    );
+    a.handle_mouse(MouseEventKind::Moved, pointer_at(&a, size, 10, 0), now);
+    assert_eq!(a.hover, None);
+
+    // A click selects; a click on the selected row opens it.
+    let down = MouseEventKind::Down(MouseButton::Left);
+    assert_eq!(a.handle_mouse(down, row.clone(), now), Action::None);
+    assert_eq!(a.selected.as_deref(), Some("laptop-api refactor"));
+    assert!(
+        matches!(a.handle_mouse(down, row, now), Action::Attach(s) if s.info.name == "api refactor")
+    );
+
+    // The wheel moves the cursor.
+    a.handle_mouse(MouseEventKind::ScrollDown, Pointer::Nothing, now);
+    assert_eq!(a.selected.as_deref(), Some("mini-1-mac studio speedup"));
+
+    // A click on a PR number opens its link.
+    let buf = rendered(&a, 120, 30);
+    let (x, y) = find(&buf, "#3771");
+    let mut with_url = fleet();
+    with_url.sessions[0].info.prs[0].url = "https://example.com/pr/3771".into();
+    a.set_snapshot(with_url);
+    assert_eq!(
+        a.handle_mouse(down, pointer_at(&a, size, x + 1, y), now),
+        Action::OpenUrl("https://example.com/pr/3771".into())
+    );
+    // Blank lines between groups are not rows.
+    let (_, working) = find(&buf, "Working");
+    assert_eq!(pointer_at(&a, size, 10, working - 1), Pointer::Nothing);
 }

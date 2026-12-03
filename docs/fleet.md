@@ -170,8 +170,8 @@ otherwise (see [Targeting](#targeting-and-grouping)).
 
 The screen copies Claude Code's agent view: a header, the session list, a
 `❯ describe a task for a new session` input and a hint line. Sessions from other machines carry a dim
-machine tag. The line above the input says where the next new session runs
-(`New session runs on any machine (placed automatically)`, or a machine and project).
+machine tag. The right of the hint line says where the next new session runs
+(`on any machine · ctrl+o`, or a machine and project).
 
 ### List modes
 
@@ -214,8 +214,9 @@ machine tag. The line above the input says where the next new session runs
 | `Ctrl+Z`, `/exit`, `/quit` | quit |
 
 Readline editing works in the input (`Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Opt+B`,
-`Opt+F`). The mouse wheel moves the cursor; click a row to select it, click it again to open it;
-click a PR number to open it in the browser.
+`Opt+F`). The mouse wheel moves the cursor; the row under the pointer is shaded; click a row to
+select it, click it again to open it (or fold its group); click a PR number to open it in the
+browser. While the view has the mouse, select text with Shift-drag (Option-drag in iTerm2).
 
 A session's PRs are the ones its transcript links (Claude Code notes each PR it sees opened or
 pushed), plus any PR whose head is the session's own worktree branch, found with `gh pr list` on
