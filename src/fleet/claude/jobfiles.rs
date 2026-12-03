@@ -1,0 +1,203 @@
+//! Edits to Claude Code's per-job files under `jobs/<id>/`. Internal and unstable, and the
+//! session's own process rewrites them, so each edit is a guarded read-modify-write that keeps
+//! every field it does not own and refuses a file it cannot understand.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde_json::{Map, Value};
+
+use crate::fsutil::{guarded_patch, Patch, WriteOutcome};
+
+const RETRIES: u8 = 5;
+/// Mode for a sidecar that does not exist yet; an existing file keeps its own.
+const NEW_FILE_MODE: u32 = 0o644;
+
+/// The job's directory, which must already exist: nothing here creates a job.
+fn job_dir(config_dir: &Path, job_id: &str) -> Result<PathBuf> {
+    let valid = job_id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && job_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid {
+        bail!("invalid job id");
+    }
+    let dir = config_dir.join("jobs").join(job_id);
+    if !dir.is_dir() {
+        bail!(
+            "job {job_id} has no directory under {}",
+            config_dir.display()
+        );
+    }
+    Ok(dir)
+}
+
+fn finish(outcome: WriteOutcome, file: &Path) -> Result<()> {
+    match outcome {
+        WriteOutcome::GaveUp => bail!("{} kept changing; try again", file.display()),
+        WriteOutcome::Written | WriteOutcome::Unchanged => Ok(()),
+    }
+}
+
+/// Apply `edit` to `state.json`'s top-level object. A missing file or one that is not a JSON
+/// object is an error and is left as it is.
+fn patch_state(
+    config_dir: &Path,
+    job_id: &str,
+    mut edit: impl FnMut(&mut Map<String, Value>),
+) -> Result<()> {
+    let file = job_dir(config_dir, job_id)?.join("state.json");
+    let outcome = guarded_patch(&file, NEW_FILE_MODE, RETRIES, |current| {
+        let Some(bytes) = current else {
+            bail!("{} does not exist", file.display());
+        };
+        let mut v: Value = serde_json::from_slice(bytes)
+            .with_context(|| format!("{} is not JSON", file.display()))?;
+        let Some(obj) = v.as_object_mut() else {
+            bail!("{} is not a JSON object", file.display());
+        };
+        edit(obj);
+        let mut out = serde_json::to_vec_pretty(&v)?;
+        out.push(b'\n');
+        Ok(Patch::Write(out))
+    })?;
+    finish(outcome, &file)
+}
+
+/// Rename the session the way Claude Code's own rename does: `name`, with `nameSource: "user"`.
+pub fn rename(config_dir: &Path, job_id: &str, name: &str) -> Result<()> {
+    patch_state(config_dir, job_id, |obj| {
+        obj.insert("name".into(), Value::String(name.to_owned()));
+        obj.insert("nameSource".into(), Value::String("user".into()));
+    })
+}
+
+/// Queue `text` as the session's next prompt (`queuedPrompt`), which Claude Code sends when the
+/// session next starts. Text already queued is kept, with `text` on a new line after it.
+pub fn queue_prompt(config_dir: &Path, job_id: &str, text: &str) -> Result<()> {
+    patch_state(config_dir, job_id, |obj| {
+        let queued = match obj.get("queuedPrompt").and_then(Value::as_str) {
+            Some(old) if old == text || old.ends_with(&format!("\n{text}")) => old.to_owned(),
+            Some(old) if !old.is_empty() => format!("{old}\n{text}"),
+            _ => text.to_owned(),
+        };
+        obj.insert("queuedPrompt".into(), Value::String(queued));
+    })
+}
+
+/// Write `stateOrder`, the millisecond stamp Claude Code sorts a session by (highest first).
+pub fn set_order(config_dir: &Path, job_id: &str, order: u64) -> Result<()> {
+    let file = job_dir(config_dir, job_id)?.join("stateOrder");
+    let outcome = guarded_patch(&file, NEW_FILE_MODE, RETRIES, |_| {
+        Ok(Patch::Write(order.to_string().into_bytes()))
+    })?;
+    finish(outcome, &file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn config_with_state(body: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let job = dir.path().join("jobs/abc");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("state.json"), body).unwrap();
+        dir
+    }
+
+    fn state(dir: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("jobs/abc/state.json")).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn rename_sets_name_and_source_and_keeps_every_other_field() {
+        let body = json!({
+            "name": "old", "nameSource": "auto", "state": "working",
+            "updatedAt": "2026-12-01T07:16:09.091Z", "nested": {"a": [1, 2]}, "big": 12345678901234567890u64
+        });
+        let dir = config_with_state(&body.to_string());
+        rename(dir.path(), "abc", "new name").unwrap();
+        let mut want = body;
+        want["name"] = json!("new name");
+        want["nameSource"] = json!("user");
+        assert_eq!(state(dir.path()), want);
+        // Field order is kept too.
+        let keys: Vec<String> = state(dir.path())
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(keys[..3], ["name", "nameSource", "state"]);
+    }
+
+    #[test]
+    fn rename_keeps_the_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = config_with_state(r#"{"name":"a"}"#);
+        let file = dir.path().join("jobs/abc/state.json");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        rename(dir.path(), "abc", "b").unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+    }
+
+    #[test]
+    fn rename_refuses_what_it_cannot_understand_and_leaves_it_alone() {
+        for body in ["[1,2]", "{not json", "\"text\""] {
+            let dir = config_with_state(body);
+            assert!(rename(dir.path(), "abc", "x").is_err(), "{body}");
+            let after = std::fs::read_to_string(dir.path().join("jobs/abc/state.json")).unwrap();
+            assert_eq!(after, body);
+        }
+        let dir = config_with_state("{}");
+        std::fs::remove_file(dir.path().join("jobs/abc/state.json")).unwrap();
+        assert!(rename(dir.path(), "abc", "x").is_err());
+        assert!(!dir.path().join("jobs/abc/state.json").exists());
+    }
+
+    #[test]
+    fn bad_or_unknown_job_ids_are_refused() {
+        let dir = config_with_state("{}");
+        for id in ["", "../abc", "a/b", "-x", "missing"] {
+            assert!(rename(dir.path(), id, "x").is_err(), "{id}");
+            assert!(set_order(dir.path(), id, 1).is_err(), "{id}");
+        }
+        assert!(!dir.path().join("jobs/missing").exists());
+    }
+
+    #[test]
+    fn set_order_writes_a_plain_integer() {
+        let dir = config_with_state("{}");
+        let file = dir.path().join("jobs/abc/stateOrder");
+        set_order(dir.path(), "abc", 1_796_109_369_097).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "1796109369097");
+        assert_eq!(
+            crate::fleet::claude::state::read_order(dir.path(), "abc"),
+            Some(1_796_109_369_097)
+        );
+        std::fs::write(&file, "17\n").unwrap();
+        set_order(dir.path(), "abc", 42).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "42");
+        // Atomic: no temp files left behind.
+        let names: Vec<_> = std::fs::read_dir(dir.path().join("jobs/abc"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    #[test]
+    fn queue_prompt_appends_once() {
+        let dir = config_with_state(r#"{"name":"a"}"#);
+        queue_prompt(dir.path(), "abc", "first").unwrap();
+        assert_eq!(state(dir.path())["queuedPrompt"], "first");
+        queue_prompt(dir.path(), "abc", "second").unwrap();
+        queue_prompt(dir.path(), "abc", "second").unwrap();
+        assert_eq!(state(dir.path())["queuedPrompt"], "first\nsecond");
+        assert_eq!(state(dir.path())["name"], "a");
+    }
+}

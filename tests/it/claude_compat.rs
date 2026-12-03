@@ -1,0 +1,521 @@
+//! Real Claude Code against what fleet mode depends on, answered by the fake upstream so no model
+//! is called: the internals the agent reads (`claude agents --json`, a `--bg` session's
+//! `state.json`, stop and remove), `←` leaving `claude attach` through the view's relay, the parts
+//! of `claude agents` the view mirrors, and Claude Code's own slash commands (`cc_commands.json`).
+//! Runs only with `POOLTIME_CLAUDE_COMPAT=1` (the compat CI job): it needs `claude` on `PATH` and
+//! starts Claude Code's background supervisor for a temporary config dir.
+//! `POOLTIME_COMPAT_DUMP=1` prints each screen it reads; `POOLTIME_CC_COMMANDS_OUT=FILE` writes
+//! the slash commands it found as a new `cc_commands.json`.
+
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use pooltime::fleet::view::relay::{self, End};
+
+use pooltime::fleet::claude::ClaudeCli;
+use pooltime::fleet::proto::SessionStatus;
+use serde_json::json;
+
+use crate::support::fake_anthropic::{FakeAnthropic, Reply};
+
+fn event(name: &str, data: serde_json::Value) -> (Duration, String) {
+    (Duration::ZERO, format!("event: {name}\ndata: {data}\n\n"))
+}
+
+/// A one-word answer, streamed or not as asked.
+fn answer(stream: bool) -> Reply {
+    let usage = json!({"input_tokens": 1, "output_tokens": 1});
+    if !stream {
+        return Reply::json(
+            200,
+            &json!({"id": "msg_c", "type": "message", "role": "assistant", "model": "claude",
+                    "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+                    "usage": usage}),
+        );
+    }
+    Reply::sse(vec![
+        event(
+            "message_start",
+            json!({"type": "message_start", "message": {"id": "msg_c", "type": "message",
+                   "role": "assistant", "model": "claude", "content": [], "usage": usage}}),
+        ),
+        event(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "text", "text": ""}}),
+        ),
+        event(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "ok"}}),
+        ),
+        event(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        event(
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                   "usage": {"output_tokens": 1}}),
+        ),
+        event("message_stop", json!({"type": "message_stop"})),
+    ])
+}
+
+async fn until<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Stops the background supervisor the config dir started, also when an assertion fails.
+struct StopSupervisor(PathBuf);
+
+impl Drop for StopSupervisor {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("claude")
+            .args(["daemon", "stop", "--any"])
+            .env("CLAUDE_CONFIG_DIR", &self.0)
+            .status();
+    }
+}
+
+#[tokio::test]
+async fn real_claude_code_matches_what_the_agent_reads() {
+    if std::env::var_os("POOLTIME_CLAUDE_COMPAT").is_none() {
+        return;
+    }
+    let fake = FakeAnthropic::start().await;
+    fake.route("/v1/messages", |r, _| {
+        answer(r.json()["stream"].as_bool().unwrap_or(false))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("claude");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo = repo.canonicalize().unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(
+        config.join("settings.json"),
+        json!({"env": {"ANTHROPIC_BASE_URL": fake.url(), "ANTHROPIC_AUTH_TOKEN": "compat"}})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        config.join(".claude.json"),
+        json!({"hasCompletedOnboarding": true,
+               "projects": {repo.to_string_lossy(): {"hasTrustDialogAccepted": true}}})
+        .to_string(),
+    )
+    .unwrap();
+    let _supervisor = StopSupervisor(config.clone());
+    let mut cli = ClaudeCli::new(vec!["claude".into()]);
+    cli.config_dir = Some(config.clone());
+    cli.env
+        .insert("CLAUDE_CONFIG_DIR".into(), config.to_string_lossy().into());
+
+    assert!(cli.list().await.expect("claude agents --json").is_empty());
+    let d = cli
+        .dispatch(&repo, "compat", "say ok")
+        .await
+        .expect("claude --bg");
+    let row = until("the session in claude agents --json", async || {
+        cli.list()
+            .await
+            .ok()?
+            .into_iter()
+            .find(|s| s.session_id == d.session_id)
+    })
+    .await;
+    assert!(!row.degraded, "state.json no longer parses: {row:?}");
+    // The turn reaches the gateway and ends; state.json carries the answer and the idle status.
+    let row = until("the session to answer and wait", async || {
+        let rows = cli.list().await.ok()?;
+        rows.into_iter().find(|s| {
+            s.session_id == d.session_id
+                && s.status == Some(SessionStatus::Idle)
+                && s.detail.as_deref() == Some("ok")
+        })
+    })
+    .await;
+    assert!(!row.degraded, "state.json no longer parses: {row:?}");
+    assert!(row.created_at.is_some(), "no createdAt: {row:?}");
+    let auth = fake.requests_to("/v1/messages")[0]
+        .header("authorization")
+        .map(str::to_owned);
+    assert_eq!(
+        auth.as_deref(),
+        Some("Bearer compat"),
+        "the gateway env was not used"
+    );
+    // A quick reply to a stopped session restarts it with the reply as its next prompt.
+    cli.stop_session(&d.session_id).await.expect("stop");
+    until("the session to stop", async || {
+        let rows = cli.list().await.ok()?;
+        rows.into_iter()
+            .find(|s| s.session_id == d.session_id && s.status != Some(SessionStatus::Idle))
+    })
+    .await;
+    let asked = fake.requests_to("/v1/messages").len();
+    let t0 = Instant::now();
+    cli.reply_session(&d.session_id, "say ok again")
+        .await
+        .expect("reply to a stopped session");
+    until("the stopped session to answer the reply", async || {
+        let answered = fake
+            .requests_to("/v1/messages")
+            .iter()
+            .skip(asked)
+            .any(|r| r.json()["messages"].to_string().contains("say ok again"));
+        answered.then_some(())
+    })
+    .await;
+    eprintln!("reply woke a stopped session in {:?}", t0.elapsed());
+
+    attach_leaves_on_left_arrow(&config, &repo, &d.job_id);
+    agent_view_shows_what_the_view_mirrors(&config, &repo);
+    slash_commands_match_cc_commands_json(&config, &repo);
+
+    cli.stop_session(&d.session_id).await.expect("stop");
+    cli.remove_session(&d.session_id).await.expect("remove");
+    until("the session to go", async || {
+        let rows = cli.list().await.ok()?;
+        (!rows.iter().any(|s| s.session_id == d.session_id)).then_some(())
+    })
+    .await;
+}
+
+fn dump() -> bool {
+    std::env::var_os("POOLTIME_COMPAT_DUMP").is_some()
+}
+
+fn pipe() -> (OwnedFd, OwnedFd) {
+    let mut fds = [0; 2];
+    // SAFETY: `fds` holds two ints for pipe(2) to fill.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: pipe(2) just opened both and nothing else owns them.
+    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+}
+
+const ROWS: u16 = 45;
+const COLS: u16 = 160;
+
+/// A pty of the screen's size, only for the relay to read its size from.
+fn sized() -> (OwnedFd, OwnedFd) {
+    let (mut m, mut s) = (0, 0);
+    let ws = libc::winsize {
+        ws_row: ROWS,
+        ws_col: COLS,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: valid out-pointers; the winsize is only read.
+    let rc = unsafe {
+        libc::openpty(
+            &mut m,
+            &mut s,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &ws as *const _ as *mut _,
+        )
+    };
+    assert_eq!(rc, 0);
+    // SAFETY: openpty just opened both.
+    unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) }
+}
+
+/// Claude Code in a pty through the view's relay, its output on a `vt100` screen.
+struct Term {
+    keys: Option<OwnedFd>,
+    screen: Arc<Mutex<vt100::Parser>>,
+    relay: Option<JoinHandle<std::io::Result<End>>>,
+    _size: (OwnedFd, OwnedFd),
+}
+
+impl Term {
+    fn start(config: &Path, repo: &Path, args: &[&str]) -> Term {
+        let mut argv = vec![
+            "env".to_string(),
+            format!("CLAUDE_CONFIG_DIR={}", config.display()),
+            "claude".into(),
+        ];
+        argv.extend(args.iter().map(|a| a.to_string()));
+        let (in_r, in_w) = pipe();
+        let (out_r, out_w) = pipe();
+        let size = sized();
+        let size_fd = size.1.as_raw_fd();
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(
+            ROWS.try_into().unwrap(),
+            COLS.try_into().unwrap(),
+            0,
+        )));
+        let feed = screen.clone();
+        std::thread::spawn(move || {
+            let mut f = std::fs::File::from(out_r);
+            let mut buf = [0u8; 65536];
+            while let Ok(n) = std::io::Read::read(&mut f, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                feed.lock().unwrap().process(&buf[..n]);
+            }
+        });
+        let repo = repo.to_path_buf();
+        let relay = std::thread::spawn(move || {
+            let end = relay::run_pty(
+                &argv,
+                Some(&repo),
+                in_r.as_raw_fd(),
+                out_w.as_raw_fd(),
+                Some(size_fd as RawFd),
+                None,
+                false,
+            );
+            drop((in_r, out_w));
+            end
+        });
+        Term {
+            keys: Some(in_w),
+            screen,
+            relay: Some(relay),
+            _size: size,
+        }
+    }
+
+    fn send(&self, keys: &[u8]) {
+        let fd = self.keys.as_ref().unwrap().as_raw_fd();
+        // SAFETY: a valid buffer of the length passed.
+        let n = unsafe { libc::write(fd, keys.as_ptr().cast(), keys.len()) };
+        assert_eq!(n, keys.len() as isize);
+    }
+
+    fn text(&self) -> String {
+        self.screen.lock().unwrap().screen().contents()
+    }
+
+    /// Wait up to `secs` for `ok` to hold on the screen; panics with the screen when it doesn't.
+    fn wait(&self, what: &str, secs: u64, ok: impl Fn(&vt100::Screen) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            if ok(self.screen.lock().unwrap().screen()) {
+                if dump() {
+                    eprintln!("== {what}\n{}", self.text());
+                }
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; the screen:\n{}",
+                self.text()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn settle(&self) {
+        std::thread::sleep(Duration::from_millis(700));
+    }
+
+    /// How the relay ended, if it has within `secs`.
+    fn ended(&mut self, secs: u64) -> Option<End> {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            if self.relay.as_ref().is_some_and(|r| r.is_finished()) {
+                return Some(self.relay.take().unwrap().join().unwrap().expect("relay"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    /// Leave with Ctrl+] (the relay's detach key).
+    fn close(mut self) {
+        if self.relay.is_some() {
+            self.send(b"\x1d");
+            let _ = self.ended(10);
+        }
+        self.keys.take();
+    }
+}
+
+fn prompt_shown(s: &vt100::Screen) -> bool {
+    s.contents()
+        .lines()
+        .any(|l| l.trim_start().starts_with('❯'))
+}
+
+/// `←` at an empty prompt leaves at once; with text typed it stays in the session (it moves
+/// the cursor), and leaves again once the prompt is cleared.
+fn attach_leaves_on_left_arrow(config: &Path, repo: &Path, job: &str) {
+    let mut t = Term::start(config, repo, &["attach", job]);
+    t.wait("the attached session's prompt", 60, relay::prompt_is_empty);
+    t.settle();
+    t.send(b"\x1b[D");
+    assert!(
+        matches!(t.ended(5), Some(End::Returned)),
+        "← at an empty prompt did not leave; the screen:\n{}",
+        t.text()
+    );
+
+    let mut t = Term::start(config, repo, &["attach", job]);
+    t.wait("the attached session's prompt", 60, relay::prompt_is_empty);
+    t.settle();
+    t.send(b"compat words");
+    t.wait("the typed text", 10, |s| {
+        s.contents().contains("compat words") && !relay::prompt_is_empty(s)
+    });
+    t.send(b"\x1b[D");
+    assert!(
+        t.ended(2).is_none(),
+        "← with text typed left the session; the screen:\n{}",
+        t.text()
+    );
+    // Ctrl+U clears to the start of the line; the cursor moved one left, so End first.
+    t.send(b"\x05\x15");
+    t.wait("the cleared prompt", 10, relay::prompt_is_empty);
+    t.settle();
+    t.send(b"\x1b[D");
+    assert!(
+        matches!(t.ended(5), Some(End::Returned)),
+        "← at a cleared prompt did not leave; the screen:\n{}",
+        t.text()
+    );
+}
+
+/// Text from `claude agents` the view copies (`src/fleet/view/ui.rs`); when Claude Code rewords
+/// it, the view should follow.
+const AGENT_VIEW_TEXT: &[&str] = &["describe a task for a new session", "? for shortcuts"];
+
+fn agent_view_shows_what_the_view_mirrors(config: &Path, repo: &Path) {
+    let t = Term::start(config, repo, &["agents"]);
+    t.wait("agent view", 60, |s| {
+        AGENT_VIEW_TEXT.iter().all(|w| s.contents().contains(w))
+    });
+    let text = t.text();
+    assert!(
+        text.contains("compat"),
+        "the session is not listed:\n{text}"
+    );
+    t.close();
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone)]
+struct Command {
+    name: String,
+    kind: String,
+    description: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Commands {
+    claude_code: String,
+    commands: Vec<Command>,
+}
+
+/// `/name  description` rows of the `/` menu on screen.
+fn menu_rows(s: &vt100::Screen) -> Vec<(String, String)> {
+    s.contents()
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim_start().trim_start_matches('❯').trim_start();
+            let rest = l.strip_prefix('/')?;
+            let (name, desc) = rest.split_once("  ").unwrap_or((rest, ""));
+            let name = name.trim();
+            (!name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c)))
+            .then(|| (name.to_owned(), desc.trim().to_owned()))
+        })
+        .collect()
+}
+
+/// Every command in the `/` menu of a config dir with no skills or plugins of its own: Claude
+/// Code's built-in commands and bundled skills, the list `cc_commands.json` carries.
+fn slash_commands_match_cc_commands_json(config: &Path, repo: &Path) {
+    let t = Term::start(config, repo, &[]);
+    t.wait("the prompt", 60, prompt_shown);
+    t.settle();
+    t.send(b"/");
+    t.wait("the / menu", 10, |s| menu_rows(s).len() > 3);
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut quiet = 0;
+    while quiet < 12 && seen.len() < 400 {
+        let before = seen.len();
+        for (name, desc) in menu_rows(t.screen.lock().unwrap().screen()) {
+            if !seen.iter().any(|(n, _)| *n == name) {
+                seen.push((name, desc));
+            }
+        }
+        quiet = if seen.len() == before { quiet + 1 } else { 0 };
+        t.send(b"\x1b[B");
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    t.send(b"\x1b\x15");
+    t.close();
+
+    let shipped: Commands =
+        serde_json::from_str(include_str!("../../src/fleet/view/cc_commands.json")).unwrap();
+    let version = std::process::Command::new("claude")
+        .arg("--version")
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_owned()
+        })
+        .unwrap_or_default();
+    let found: Vec<Command> = seen
+        .iter()
+        .map(|(name, desc)| {
+            let old = shipped.commands.iter().find(|c| c.name == *name);
+            Command {
+                name: name.clone(),
+                kind: old.map_or("command".into(), |c| c.kind.clone()),
+                description: old.map_or(desc.clone(), |c| c.description.clone()),
+            }
+        })
+        .collect();
+    if let Some(out) = std::env::var_os("POOLTIME_CC_COMMANDS_OUT") {
+        let mut sorted = found.clone();
+        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        let file = Commands {
+            claude_code: version.clone(),
+            commands: sorted,
+        };
+        std::fs::write(
+            PathBuf::from(out),
+            serde_json::to_string_pretty(&file).unwrap() + "\n",
+        )
+        .unwrap();
+    }
+    let names = |cs: &[Command]| {
+        let mut v: Vec<String> = cs.iter().map(|c| c.name.clone()).collect();
+        v.sort();
+        v
+    };
+    let (have, want) = (names(&shipped.commands), names(&found));
+    let new: Vec<&String> = want.iter().filter(|n| !have.contains(n)).collect();
+    let gone: Vec<&String> = have.iter().filter(|n| !want.contains(n)).collect();
+    assert!(
+        new.is_empty() && gone.is_empty(),
+        "Claude Code {version}'s slash commands changed: new {new:?}, gone {gone:?}. Regenerate \
+         src/fleet/view/cc_commands.json with POOLTIME_CC_COMMANDS_OUT."
+    );
+}

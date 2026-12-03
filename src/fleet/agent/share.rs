@@ -1,0 +1,1060 @@
+//! Claude Code's own files shared between machines through a shared folder (CephFS or similar,
+//! mounted on each machine). Claude Code is never told: shared folders are symlinks into the
+//! share, and files that also hold per-machine values (`settings.json`) are kept in step by the
+//! agent, with this machine's values kept out of the share and home paths swapped for a marker.
+//! While the share is unreachable nothing is touched.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::fleet::proto::ShareStatus;
+
+/// A rule for every Claude Code session on every machine (rules are shared): persisted paths
+/// that fit any machine, so nothing needs rewriting.
+const PATHS_RULE: &str = "portable-paths.md";
+const PATHS_RULE_TEXT: &str = "# Paths in files you write
+
+When you write a path into anything that lasts (settings, hooks, scripts, memory, CLAUDE.md,
+docs, configs), write it relative to the repository root, or with `~` or `$HOME` for anything
+outside the repository. Never write an absolute path containing a home directory, such as
+`/Users/<name>/...` or `/home/<name>/...`.
+";
+
+/// Stands for the home directory in shared copies, so paths fit every machine.
+pub const HOME_MARK: &str = "@@POOLTIME_HOME@@";
+
+/// `[share]` in the agent config.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShareConfig {
+    /// The mounted shared folder; empty leaves sharing off.
+    pub dir: PathBuf,
+    /// This machine's copies win the first time (the machine the fleet was set up from).
+    pub seed: bool,
+    /// Folders of the Claude config dir linked into the share.
+    pub dirs: Vec<String>,
+    /// Files of the Claude config dir kept in step with the share.
+    pub files: Vec<String>,
+    /// Files of each repo kept in step (git-ignored, machine-local by Claude Code's convention).
+    pub repo_files: Vec<String>,
+    /// Dotted JSON keys that stay this machine's own (`env.ANTHROPIC_BASE_URL`).
+    pub machine_keys: Vec<String>,
+}
+
+impl Default for ShareConfig {
+    fn default() -> Self {
+        let v = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect();
+        ShareConfig {
+            dir: PathBuf::new(),
+            seed: false,
+            dirs: v(&[
+                "skills",
+                "rules",
+                "hooks",
+                "commands",
+                "agents",
+                "output-styles",
+            ]),
+            files: v(&[
+                "settings.json",
+                "CLAUDE.md",
+                "CLAUDE.local.md",
+                "keybindings.json",
+            ]),
+            repo_files: v(&[".claude/settings.local.json", "CLAUDE.local.md"]),
+            machine_keys: v(&[
+                "env.ANTHROPIC_BASE_URL",
+                "env.ANTHROPIC_AUTH_TOKEN",
+                "env.ANTHROPIC_API_KEY",
+                "apiKeyHelper",
+            ]),
+        }
+    }
+}
+
+impl ShareConfig {
+    pub fn enabled(&self) -> bool {
+        !self.dir.as_os_str().is_empty()
+    }
+}
+
+/// One machine's side of the share. `state` keeps, per shared file, the content both sides last
+/// agreed on: the base a three-way merge needs.
+pub struct Sharer {
+    cfg: ShareConfig,
+    config_dir: PathBuf,
+    home: String,
+    machine: String,
+    state_file: PathBuf,
+    backup_dir: PathBuf,
+    state: BTreeMap<String, String>,
+}
+
+/// A repo whose machine-local files and Claude memory are shared, by project.
+pub struct SharedRepo {
+    pub path: PathBuf,
+    /// `owner/repo`: the same on every machine.
+    pub project: String,
+}
+
+impl Sharer {
+    /// `pooltime_dir` keeps the sync state and backups of what sharing replaced.
+    pub fn new(
+        cfg: ShareConfig,
+        config_dir: PathBuf,
+        home: String,
+        machine: String,
+        pooltime_dir: &Path,
+    ) -> Sharer {
+        let state_file = pooltime_dir.join("share-base.json");
+        let state = std::fs::read_to_string(&state_file)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        Sharer {
+            cfg,
+            config_dir,
+            home,
+            machine,
+            state_file,
+            backup_dir: pooltime_dir.join("share-backup"),
+            state,
+        }
+    }
+
+    /// Link and sync everything once.
+    pub fn tick(&mut self, repos: &[SharedRepo]) -> ShareStatus {
+        let mut st = ShareStatus {
+            dir: self.cfg.dir.to_string_lossy().into_owned(),
+            seed: self.cfg.seed,
+            ..Default::default()
+        };
+        if !self.cfg.dir.is_dir() {
+            st.error = Some("share not mounted".into());
+            return st;
+        }
+        st.online = true;
+        let share = self.cfg.dir.clone();
+        let note = |st: &mut ShareStatus, r: Result<bool>, what: &str| match r {
+            Ok(linked) => st.linked += u32::from(linked),
+            Err(e) => st.problems.push(format!("{what}: {e:#}")),
+        };
+        for d in self.cfg.dirs.clone() {
+            let r = self.link_dir(&self.config_dir.join(&d), &share.join("config").join(&d));
+            note(&mut st, r, &d);
+        }
+        for r in repos {
+            let local = self
+                .config_dir
+                .join("projects")
+                .join(project_dir_name(&r.path))
+                .join("memory");
+            let shared = share.join("memory").join(project_key(&r.project));
+            // Only projects with a memory here or in the share: no empty folders elsewhere.
+            if !local.exists() && !shared.is_dir() {
+                continue;
+            }
+            let res = self.link_dir(&local, &shared);
+            note(&mut st, res, &format!("{} memory", r.project));
+        }
+        if let Err(e) = self.add_paths_rule() {
+            st.problems.push(format!("paths rule: {e:#}"));
+        }
+        for f in self.cfg.files.clone() {
+            let res = self.sync_file(&self.config_dir.join(&f), &format!("config/{f}"));
+            Self::count(&mut st, res, &f);
+        }
+        for r in repos {
+            for f in self.cfg.repo_files.clone() {
+                let rel = format!("repos/{}/{f}", project_key(&r.project));
+                let res = self.sync_file(&r.path.join(&f), &rel);
+                Self::count(&mut st, res, &format!("{} {f}", r.project));
+            }
+        }
+        if let Err(e) = self.save() {
+            st.problems.push(format!("saving share state: {e:#}"));
+        }
+        st
+    }
+
+    /// Add the paths rule once; edits or a deletion of its text afterwards are left alone.
+    fn add_paths_rule(&mut self) -> Result<()> {
+        let mark = "rules/portable-paths";
+        if self.state.contains_key(mark) {
+            return Ok(());
+        }
+        let rules = self.config_dir.join("rules");
+        if rules.is_dir() && !rules.join(PATHS_RULE).exists() {
+            std::fs::write(rules.join(PATHS_RULE), PATHS_RULE_TEXT)?;
+        }
+        self.state.insert(mark.to_owned(), String::new());
+        Ok(())
+    }
+
+    /// Undo the links: each linked folder becomes a real folder again holding what the share
+    /// has now (so nothing written while shared is lost). Files were never links.
+    pub fn restore(&self, repos: &[SharedRepo]) -> Result<Vec<PathBuf>> {
+        let mut dirs: Vec<PathBuf> = self
+            .cfg
+            .dirs
+            .iter()
+            .map(|d| self.config_dir.join(d))
+            .collect();
+        dirs.extend(repos.iter().map(|r| {
+            self.config_dir
+                .join("projects")
+                .join(project_dir_name(&r.path))
+                .join("memory")
+        }));
+        let mut done = Vec::new();
+        for local in dirs {
+            let Ok(target) = std::fs::read_link(&local) else {
+                continue;
+            };
+            if !target.starts_with(&self.cfg.dir) {
+                continue;
+            }
+            let tmp = local.with_extension("pooltime-restore");
+            if tmp.exists() {
+                std::fs::remove_dir_all(&tmp)?;
+            }
+            copy_missing(&target, &tmp)?;
+            std::fs::remove_file(&local)?;
+            let created = self
+                .state
+                .contains_key(&format!("created:{}", local.display()));
+            let empty = std::fs::read_dir(&tmp).is_ok_and(|mut d| d.next().is_none());
+            if created && empty {
+                std::fs::remove_dir(&tmp)?;
+            } else {
+                std::fs::rename(&tmp, &local)?;
+            }
+            done.push(local);
+        }
+        Ok(done)
+    }
+
+    fn count(st: &mut ShareStatus, r: Result<Sync>, what: &str) {
+        match r {
+            Ok(Sync::Same | Sync::Absent | Sync::Retry) => {}
+            Ok(Sync::Pushed | Sync::Pulled | Sync::Merged) => st.synced += 1,
+            Ok(Sync::Conflict(kept)) => st.conflicts.push(format!("{what} (other copy: {kept})")),
+            Err(e) => st.problems.push(format!("{what}: {e:#}")),
+        }
+    }
+
+    fn save(&self) -> Result<()> {
+        if let Some(p) = self.state_file.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        write_atomic(
+            &self.state_file,
+            &serde_json::to_vec_pretty(&self.state)?,
+            None,
+        )
+    }
+
+    /// Make `local` a symlink to `shared`. What `local` held is copied in first (never over
+    /// what the share already has) and kept in the backup folder. Returns whether it is linked.
+    fn link_dir(&mut self, local: &Path, shared: &Path) -> Result<bool> {
+        if let Ok(target) = std::fs::read_link(local) {
+            if target == shared {
+                return Ok(true);
+            }
+            // Someone else's link: leave it.
+            return Ok(false);
+        }
+        std::fs::create_dir_all(shared)
+            .with_context(|| format!("creating {}", shared.display()))?;
+        if local.is_dir() {
+            copy_missing(local, shared)?;
+            self.back_up(local)?;
+        } else if local.exists() {
+            return Ok(false);
+        } else {
+            // Nothing was here: restore takes the folder away again if it is still empty.
+            self.state
+                .insert(format!("created:{}", local.display()), String::new());
+        }
+        if let Some(p) = local.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::os::unix::fs::symlink(shared, local)
+            .with_context(|| format!("linking {}", local.display()))?;
+        Ok(true)
+    }
+
+    /// Move `path` under the backup folder (its place relative to home kept).
+    fn back_up(&self, path: &Path) -> Result<()> {
+        let rel = path
+            .strip_prefix(&self.home)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .trim_start_matches('/')
+            .to_owned();
+        let to = self.backup_dir.join(now_ms().to_string()).join(rel);
+        std::fs::create_dir_all(to.parent().unwrap_or(&self.backup_dir))?;
+        if std::fs::rename(path, &to).is_err() {
+            if path.is_dir() {
+                copy_missing(path, &to)?;
+                std::fs::remove_dir_all(path)?;
+            } else {
+                std::fs::copy(path, &to)?;
+                std::fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bring `local` and `<share>/<rel>` in step, holding the share's lock on `rel` so two
+    /// machines never interleave. Each side is compared with the copy both last agreed on: a
+    /// change on one side is copied over, changes on both are merged three ways, and only
+    /// changes to the same key or lines are a conflict.
+    fn sync_file(&mut self, local: &Path, rel: &str) -> Result<Sync> {
+        let shared = self.cfg.dir.join(rel);
+        let _lock = ShareLock::take(&self.cfg.dir, rel)?;
+        let json = local.extension().is_some_and(|e| e == "json");
+        let local_text = read_opt(local)?;
+        let shared_text = read_opt(&shared)?;
+        let mine = match &local_text {
+            Some(t) => Some(self.local_to_shared(t, json)?),
+            None => None,
+        };
+        let base = self.state.get(rel).cloned();
+        if mine == shared_text {
+            match &mine {
+                Some(m) => self.state.insert(rel.to_owned(), m.clone()),
+                None => self.state.remove(rel),
+            };
+            return Ok(if mine.is_none() {
+                Sync::Absent
+            } else {
+                Sync::Same
+            });
+        }
+        let ctx = FileSync {
+            local,
+            shared: &shared,
+            rel,
+            json,
+            read_local: local_text.as_deref(),
+        };
+        match (base.as_deref(), mine.as_deref(), shared_text.as_deref()) {
+            // Missing on one side: copy it over (a deletion is undone rather than spread).
+            (_, Some(m), None) => self.push(&ctx, m),
+            (_, None, Some(t)) => self.pull(&ctx, t),
+            (None, Some(m), Some(t)) => {
+                if self.cfg.seed {
+                    self.keep_conflict(rel, t)?;
+                    self.push(&ctx, m)
+                } else {
+                    if let Some(text) = &local_text {
+                        self.keep_copy(local, text)?;
+                    }
+                    self.pull(&ctx, t)
+                }
+            }
+            (Some(b), Some(m), Some(t)) if m == b => self.pull(&ctx, t),
+            (Some(b), Some(m), Some(t)) if t == b => self.push(&ctx, m),
+            (Some(b), Some(m), Some(t)) => match merge3(b, m, t, json) {
+                Some(merged) => {
+                    self.write_shared(&ctx, &merged)?;
+                    match self.write_local(&ctx, &merged)? {
+                        true => {
+                            self.state.insert(rel.to_owned(), merged);
+                            Ok(Sync::Merged)
+                        }
+                        false => Ok(Sync::Retry),
+                    }
+                }
+                None => {
+                    // The same key or lines changed both ways: the newer edit wins and the
+                    // other is kept next to it in the share.
+                    if mtime(local) >= mtime(&shared) {
+                        let kept = self.keep_conflict(rel, t)?;
+                        self.push(&ctx, m)?;
+                        Ok(Sync::Conflict(kept))
+                    } else {
+                        let kept = self.keep_conflict(rel, m)?;
+                        self.pull(&ctx, t)?;
+                        Ok(Sync::Conflict(kept))
+                    }
+                }
+            },
+            (_, None, None) => Ok(Sync::Absent),
+        }
+    }
+
+    fn push(&mut self, ctx: &FileSync<'_>, mine: &str) -> Result<Sync> {
+        self.write_shared(ctx, mine)?;
+        self.state.insert(ctx.rel.to_owned(), mine.to_owned());
+        Ok(Sync::Pushed)
+    }
+
+    fn pull(&mut self, ctx: &FileSync<'_>, shared: &str) -> Result<Sync> {
+        if !self.write_local(ctx, shared)? {
+            return Ok(Sync::Retry);
+        }
+        self.state.insert(ctx.rel.to_owned(), shared.to_owned());
+        Ok(Sync::Pulled)
+    }
+
+    fn write_shared(&self, ctx: &FileSync<'_>, text: &str) -> Result<()> {
+        if let Some(p) = ctx.shared.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        write_atomic(ctx.shared, text.as_bytes(), None)?;
+        // Keep the edit's time, so a later conflict compares when each side was edited.
+        if let Some(t) = mtime(ctx.local) {
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(ctx.shared)
+                .and_then(|f| f.set_modified(t));
+        }
+        Ok(())
+    }
+
+    /// Write the shared copy here unless Claude Code changed the file since it was read (then
+    /// the next pass picks that change up): false when skipped.
+    fn write_local(&self, ctx: &FileSync<'_>, shared: &str) -> Result<bool> {
+        let current = read_opt(ctx.local)?;
+        if current.as_deref() != ctx.read_local {
+            return Ok(false);
+        }
+        let text = self.shared_to_local(shared, current.as_deref(), ctx.json)?;
+        if let Some(p) = ctx.local.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let mode = std::fs::metadata(ctx.local).ok().map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode()
+        });
+        write_atomic(ctx.local, text.as_bytes(), mode)?;
+        Ok(true)
+    }
+
+    /// Keep a copy that lost to the other side under `conflicts/` in the share.
+    fn keep_conflict(&self, rel: &str, text: &str) -> Result<String> {
+        let kept = format!("conflicts/{rel}.{}.{}", self.machine, now_ms());
+        let at = self.cfg.dir.join(&kept);
+        std::fs::create_dir_all(at.parent().unwrap_or(&self.cfg.dir))?;
+        write_atomic(&at, text.as_bytes(), None)?;
+        Ok(kept)
+    }
+
+    fn keep_copy(&self, local: &Path, text: &str) -> Result<()> {
+        let rel = local
+            .strip_prefix(&self.home)
+            .unwrap_or(local)
+            .to_string_lossy()
+            .trim_start_matches('/')
+            .to_owned();
+        let to = self.backup_dir.join(now_ms().to_string()).join(rel);
+        std::fs::create_dir_all(to.parent().unwrap_or(&self.backup_dir))?;
+        std::fs::write(to, text)?;
+        Ok(())
+    }
+
+    /// This machine's copy as the share holds it: home paths marked, machine keys left out.
+    fn local_to_shared(&self, text: &str, json: bool) -> Result<String> {
+        if !json {
+            return Ok(text.replace(&self.home, HOME_MARK));
+        }
+        let mut v: Value = serde_json::from_str(text).context("not valid JSON")?;
+        for key in &self.cfg.machine_keys {
+            remove_key(&mut v, key);
+        }
+        let out = serde_json::to_string_pretty(&v)? + "\n";
+        Ok(out.replace(&self.home, HOME_MARK))
+    }
+
+    /// The shared copy as this machine keeps it: home paths filled in, this machine's own keys
+    /// (from `current`) put back.
+    fn shared_to_local(&self, shared: &str, current: Option<&str>, json: bool) -> Result<String> {
+        let text = shared.replace(HOME_MARK, &self.home);
+        if !json {
+            return Ok(text);
+        }
+        let mut v: Value = serde_json::from_str(&text).context("shared copy is not valid JSON")?;
+        if let Some(cur) = current.and_then(|c| serde_json::from_str::<Value>(c).ok()) {
+            for key in &self.cfg.machine_keys {
+                if let Some(x) = get_key(&cur, key) {
+                    set_key(&mut v, key, x.clone());
+                }
+            }
+        }
+        Ok(serde_json::to_string_pretty(&v)? + "\n")
+    }
+}
+
+/// One file's sync: both paths and what was read here before deciding.
+struct FileSync<'a> {
+    local: &'a Path,
+    shared: &'a Path,
+    rel: &'a str,
+    json: bool,
+    read_local: Option<&'a str>,
+}
+
+/// An exclusive `flock` on `<share>/.locks/<rel>`: honoured across machines by CephFS (and by
+/// any one machine's own filesystem). Released when dropped.
+struct ShareLock(std::fs::File);
+
+impl ShareLock {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn take(share: &Path, rel: &str) -> Result<ShareLock> {
+        use std::os::fd::AsRawFd;
+        let dir = share.join(".locks");
+        std::fs::create_dir_all(&dir)?;
+        let f = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(format!("{}.lock", rel.replace('/', "__"))))?;
+        let start = std::time::Instant::now();
+        loop {
+            // SAFETY: flock on a descriptor this function owns.
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(ShareLock(f));
+            }
+            if start.elapsed() > Self::WAIT {
+                anyhow::bail!("{rel} is locked by another machine");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for ShareLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: as in `take`.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// Three-way merge of `ours` and `theirs` against `base`; `None` when both changed the same
+/// key or lines differently.
+fn merge3(base: &str, ours: &str, theirs: &str, json: bool) -> Option<String> {
+    if json {
+        let p = |t: &str| serde_json::from_str::<Value>(t).ok();
+        let merged = merge_json(&p(base)?, &p(ours)?, &p(theirs)?)?;
+        return serde_json::to_string_pretty(&merged).ok().map(|t| t + "\n");
+    }
+    merge_text(base, ours, theirs)
+}
+
+/// Objects merge key by key; lists of plain values take both sides' additions and removals;
+/// anything else changed both ways differently is a conflict.
+fn merge_json(base: &Value, ours: &Value, theirs: &Value) -> Option<Value> {
+    if ours == theirs {
+        return Some(ours.clone());
+    }
+    if ours == base {
+        return Some(theirs.clone());
+    }
+    if theirs == base {
+        return Some(ours.clone());
+    }
+    match (base, ours, theirs) {
+        (_, Value::Object(o), Value::Object(t)) => {
+            let empty = serde_json::Map::new();
+            let b = base.as_object().unwrap_or(&empty);
+            let mut out = serde_json::Map::new();
+            let keys = t.keys().chain(o.keys().filter(|k| !t.contains_key(*k)));
+            for k in keys {
+                let (bv, ov, tv) = (b.get(k), o.get(k), t.get(k));
+                let v = match (bv, ov, tv) {
+                    (_, Some(ov), Some(tv)) => merge_json(bv.unwrap_or(&Value::Null), ov, tv)?,
+                    // Removed on one side and untouched on the other: stays removed.
+                    (Some(bv), None, Some(tv)) if tv == bv => continue,
+                    (Some(bv), Some(ov), None) if ov == bv => continue,
+                    (None, None, Some(v)) | (None, Some(v), None) => v.clone(),
+                    _ => return None,
+                };
+                out.insert(k.clone(), v);
+            }
+            Some(Value::Object(out))
+        }
+        (_, Value::Array(o), Value::Array(t))
+            if o.iter().chain(t).all(|v| !v.is_object() && !v.is_array()) =>
+        {
+            let b = base.as_array().cloned().unwrap_or_default();
+            let mut out: Vec<Value> = t
+                .iter()
+                .filter(|v| !(b.contains(v) && !o.contains(v)))
+                .cloned()
+                .collect();
+            for v in o {
+                if !b.contains(v) && !out.contains(v) {
+                    out.push(v.clone());
+                }
+            }
+            Some(Value::Array(out))
+        }
+        _ => None,
+    }
+}
+
+/// `git merge-file`: the line merge git itself uses.
+fn merge_text(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    let dir = tempfile::tempdir().ok()?;
+    let write = |n: &str, t: &str| {
+        let p = dir.path().join(n);
+        std::fs::write(&p, t).ok().map(|()| p)
+    };
+    let (o, b, t) = (
+        write("ours", ours)?,
+        write("base", base)?,
+        write("theirs", theirs)?,
+    );
+    let out = std::process::Command::new("git")
+        .arg("merge-file")
+        .arg("-p")
+        .args([&o, &b, &t])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    (out.status.code() == Some(0)).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[derive(Debug, PartialEq)]
+enum Sync {
+    Same,
+    Absent,
+    Pushed,
+    Pulled,
+    /// Both sides changed different parts; both are in the result.
+    Merged,
+    /// Claude Code wrote the file meanwhile; the next pass takes that in.
+    Retry,
+    /// Where the losing copy was kept, relative to the share.
+    Conflict(String),
+}
+
+/// Plugins the (shared) settings enable that aren't installed here for the user, as
+/// `name@marketplace`: installing them is how plugins reach every machine, since installs record
+/// machine paths.
+pub fn missing_plugins(config_dir: &Path) -> Vec<String> {
+    let read = |p: PathBuf| -> Value {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null)
+    };
+    let settings = read(config_dir.join("settings.json"));
+    let installed = read(config_dir.join("plugins/installed_plugins.json"));
+    let has = |id: &str| {
+        installed["plugins"][id]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|i| i["scope"] == "user"))
+    };
+    settings["enabledPlugins"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(id, on)| on.as_bool() == Some(true) && !has(id))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Claude Code's folder name for a project: its path with `/` and `.` as `-`.
+pub fn project_dir_name(path: &Path) -> String {
+    path.to_string_lossy().replace(['/', '.'], "-")
+}
+
+/// A project as a single folder name in the share.
+fn project_key(project: &str) -> String {
+    project.replace('/', "__")
+}
+
+fn read_opt(p: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(p) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
+    }
+}
+
+fn mtime(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+/// Write via a temporary file in the same folder, so readers never see half a file.
+fn write_atomic(p: &Path, body: &[u8], mode: Option<u32>) -> Result<()> {
+    use std::io::Write;
+    let dir = p.parent().unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(body)?;
+    if let Some(m) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(m))?;
+    }
+    tmp.persist(p)
+        .map_err(|e| e.error)
+        .with_context(|| format!("writing {}", p.display()))?;
+    Ok(())
+}
+
+/// Copy files of `from` that `to` lacks (never overwriting), keeping the layout.
+fn copy_missing(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)?.flatten() {
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        let ft = e.file_type()?;
+        if ft.is_dir() {
+            copy_missing(&src, &dst)?;
+        } else if ft.is_symlink() {
+            if dst.symlink_metadata().is_err() {
+                std::os::unix::fs::symlink(std::fs::read_link(&src)?, &dst)?;
+            }
+        } else if !dst.exists() {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn get_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    key.split('.').try_fold(v, |v, k| v.get(k))
+}
+
+fn remove_key(v: &mut Value, key: &str) {
+    let (parent, last) = match key.rsplit_once('.') {
+        Some((p, l)) => (p.split('.').try_fold(&mut *v, |v, k| v.get_mut(k)), l),
+        None => (Some(v), key),
+    };
+    if let Some(Value::Object(m)) = parent {
+        m.shift_remove(last);
+    }
+}
+
+fn set_key(v: &mut Value, key: &str, x: Value) {
+    let mut cur = v;
+    let parts: Vec<&str> = key.split('.').collect();
+    for k in &parts[..parts.len() - 1] {
+        if !cur.get(*k).is_some_and(Value::is_object) {
+            if let Value::Object(m) = cur {
+                m.insert((*k).to_owned(), Value::Object(Default::default()));
+            } else {
+                return;
+            }
+        }
+        cur = cur.get_mut(*k).expect("just made");
+    }
+    if let Value::Object(m) = cur {
+        m.insert(parts[parts.len() - 1].to_owned(), x);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fx {
+        _tmp: tempfile::TempDir,
+        share: PathBuf,
+        homes: [PathBuf; 2],
+    }
+
+    fn fx() -> Fx {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let share = root.join("share");
+        std::fs::create_dir_all(&share).unwrap();
+        let homes = [root.join("home/laptop"), root.join("home/mini")];
+        for h in &homes {
+            std::fs::create_dir_all(h.join(".claude")).unwrap();
+        }
+        Fx {
+            _tmp: tmp,
+            share,
+            homes,
+        }
+    }
+
+    fn sharer(f: &Fx, i: usize, seed: bool) -> Sharer {
+        let home = &f.homes[i];
+        Sharer::new(
+            ShareConfig {
+                dir: f.share.clone(),
+                seed,
+                ..Default::default()
+            },
+            home.join(".claude"),
+            home.to_string_lossy().into_owned(),
+            ["laptop", "mini"][i].into(),
+            &home.join(".pooltime"),
+        )
+    }
+
+    fn write(p: &Path, t: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, t).unwrap();
+    }
+
+    fn json(p: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn settings_are_shared_but_each_machine_keeps_its_own_keys_and_home() {
+        let f = fx();
+        let [lap, mini] = &f.homes;
+        let lh = lap.to_string_lossy();
+        write(
+            &lap.join(".claude/settings.json"),
+            &format!(
+                r#"{{"theme":"dark","env":{{"ANTHROPIC_AUTH_TOKEN":"lap-key","X":"1"}},"statusLine":{{"command":"{lh}/.claude/s.sh"}}}}"#
+            ),
+        );
+        write(
+            &mini.join(".claude/settings.json"),
+            r#"{"theme":"light","env":{"ANTHROPIC_AUTH_TOKEN":"mini-key"}}"#,
+        );
+        let (mut a, mut b) = (sharer(&f, 0, true), sharer(&f, 1, false));
+        let st = a.tick(&[]);
+        assert!(st.online && st.problems.is_empty(), "{st:?}");
+        let shared = std::fs::read_to_string(f.share.join("config/settings.json")).unwrap();
+        assert!(
+            !shared.contains("lap-key") && shared.contains(HOME_MARK),
+            "{shared}"
+        );
+
+        // The joining machine takes the seed's settings but keeps its own key and home.
+        b.tick(&[]);
+        let m = json(&mini.join(".claude/settings.json"));
+        assert_eq!(m["theme"], "dark");
+        assert_eq!(m["env"]["ANTHROPIC_AUTH_TOKEN"], "mini-key");
+        assert_eq!(m["env"]["X"], "1");
+        assert_eq!(
+            m["statusLine"]["command"],
+            format!("{}/.claude/s.sh", mini.display())
+        );
+
+        // A change on the mini (Claude rewriting the file) reaches the laptop, key untouched.
+        let mut m2 = m.clone();
+        m2["theme"] = "light".into();
+        write(&mini.join(".claude/settings.json"), &m2.to_string());
+        assert_eq!(b.tick(&[]).synced, 1);
+        a.tick(&[]);
+        let l = json(&lap.join(".claude/settings.json"));
+        assert_eq!(l["theme"], "light");
+        assert_eq!(l["env"]["ANTHROPIC_AUTH_TOKEN"], "lap-key");
+
+        // Steady state: nothing moves.
+        assert_eq!(a.tick(&[]).synced, 0);
+        assert_eq!(b.tick(&[]).synced, 0);
+    }
+
+    #[test]
+    fn folders_and_project_memory_are_linked_and_nothing_is_lost() {
+        let f = fx();
+        let [lap, mini] = &f.homes;
+        write(&lap.join(".claude/skills/tidy/SKILL.md"), "tidy");
+        write(&mini.join(".claude/skills/local/SKILL.md"), "mini only");
+        write(&mini.join(".claude/skills/tidy/SKILL.md"), "older tidy");
+        let (lap_repo, mini_repo) = (lap.join("git/app"), mini.join("work/app"));
+        let mem = |home: &Path, repo: &Path| {
+            home.join(".claude/projects")
+                .join(project_dir_name(repo))
+                .join("memory")
+        };
+        write(&mem(lap, &lap_repo).join("MEMORY.md"), "laptop memory");
+        let repos = |p: &Path| {
+            [SharedRepo {
+                path: p.to_path_buf(),
+                project: "acme/app".into(),
+            }]
+        };
+        let (mut a, mut b) = (sharer(&f, 0, true), sharer(&f, 1, false));
+        a.tick(&repos(&lap_repo));
+        b.tick(&repos(&mini_repo));
+        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+        // Both see one skills folder: the seed's tidy, the mini's own skill kept.
+        for h in [lap, mini] {
+            assert!(h.join(".claude/skills").is_symlink());
+            assert_eq!(read(h.join(".claude/skills/tidy/SKILL.md")), "tidy");
+            assert_eq!(read(h.join(".claude/skills/local/SKILL.md")), "mini only");
+        }
+        // Memory follows the project, wherever each machine cloned it.
+        assert_eq!(
+            read(mem(mini, &mini_repo).join("MEMORY.md")),
+            "laptop memory"
+        );
+        write(&mem(mini, &mini_repo).join("new.md"), "learned on mini");
+        assert_eq!(read(mem(lap, &lap_repo).join("new.md")), "learned on mini");
+        // What the link replaced is backed up, not deleted.
+        let backups = mini.join(".pooltime/share-backup");
+        assert!(std::fs::read_dir(backups).unwrap().count() > 0);
+    }
+
+    #[test]
+    fn a_change_on_both_sides_keeps_the_older_copy_in_the_share() {
+        let f = fx();
+        let [lap, mini] = &f.homes;
+        write(&lap.join(".claude/CLAUDE.md"), "v1");
+        let (mut a, mut b) = (sharer(&f, 0, true), sharer(&f, 1, false));
+        a.tick(&[]);
+        b.tick(&[]);
+        write(&mini.join(".claude/CLAUDE.md"), "mini edit");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(&lap.join(".claude/CLAUDE.md"), "laptop edit");
+        b.tick(&[]);
+        let st = a.tick(&[]);
+        assert_eq!(st.conflicts.len(), 1, "{st:?}");
+        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+        assert_eq!(read(f.share.join("config/CLAUDE.md")), "laptop edit");
+        let kept = std::fs::read_dir(f.share.join("conflicts/config")).unwrap();
+        let kept: Vec<String> = kept.flatten().map(|e| read(e.path())).collect();
+        assert_eq!(kept, ["mini edit"]);
+        b.tick(&[]);
+        assert_eq!(read(mini.join(".claude/CLAUDE.md")), "laptop edit");
+    }
+
+    #[test]
+    fn changes_to_different_parts_on_two_machines_merge() {
+        let f = fx();
+        let [lap, mini] = &f.homes;
+        let set = |h: &Path, v: Value| write(&h.join(".claude/settings.json"), &v.to_string());
+        set(
+            lap,
+            serde_json::json!({"theme": "dark", "model": "opus", "permissions": {"allow": ["A", "B"]}}),
+        );
+        write(&lap.join(".claude/CLAUDE.md"), "one\ntwo\nthree\n");
+        let (mut a, mut b) = (sharer(&f, 0, true), sharer(&f, 1, false));
+        a.tick(&[]);
+        b.tick(&[]);
+        // Each machine changes something else before either syncs again.
+        set(
+            lap,
+            serde_json::json!({"theme": "light", "model": "opus", "permissions": {"allow": ["A", "B", "C"]}}),
+        );
+        set(
+            mini,
+            serde_json::json!({"theme": "dark", "model": "sonnet", "permissions": {"allow": ["B", "D"]}}),
+        );
+        write(&lap.join(".claude/CLAUDE.md"), "ONE\ntwo\nthree\n");
+        write(&mini.join(".claude/CLAUDE.md"), "one\ntwo\nTHREE\n");
+        b.tick(&[]);
+        let st = a.tick(&[]);
+        assert!(st.conflicts.is_empty(), "{st:?}");
+        b.tick(&[]);
+        for h in [lap, mini] {
+            let v = json(&h.join(".claude/settings.json"));
+            assert_eq!(v["theme"], "light");
+            assert_eq!(v["model"], "sonnet");
+            // A removed by the mini, C added by the laptop, D by the mini.
+            assert_eq!(
+                v["permissions"]["allow"],
+                serde_json::json!(["B", "D", "C"])
+            );
+            assert_eq!(
+                std::fs::read_to_string(h.join(".claude/CLAUDE.md")).unwrap(),
+                "ONE\ntwo\nTHREE\n"
+            );
+        }
+    }
+
+    #[test]
+    fn a_write_by_claude_mid_sync_is_never_overwritten() {
+        let f = fx();
+        let lap = &f.homes[0];
+        let local = lap.join(".claude/CLAUDE.md");
+        write(&local, "v1");
+        let mut a = sharer(&f, 0, true);
+        let ctx = FileSync {
+            local: &local,
+            shared: &f.share.join("config/CLAUDE.md"),
+            rel: "config/CLAUDE.md",
+            json: false,
+            read_local: Some("what was read before"),
+        };
+        assert_eq!(a.pull(&ctx, "shared").unwrap(), Sync::Retry);
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "v1");
+    }
+
+    #[test]
+    fn restore_turns_links_back_into_folders_keeping_what_was_written() {
+        let f = fx();
+        let lap = &f.homes[0];
+        write(&lap.join(".claude/skills/tidy/SKILL.md"), "tidy");
+        write(&lap.join(".claude/rules/mine.md"), "mine");
+        let mut a = sharer(&f, 0, true);
+        a.tick(&[]);
+        assert!(lap.join(".claude/rules").is_symlink());
+        // The rule reached the share; written once.
+        assert!(f.share.join("config/rules/portable-paths.md").exists());
+        write(
+            &lap.join(".claude/skills/new/SKILL.md"),
+            "written while shared",
+        );
+        let back = a.restore(&[]).unwrap();
+        assert!(back.contains(&lap.join(".claude/skills")));
+        for d in ["skills", "rules"] {
+            assert!(!lap.join(".claude").join(d).is_symlink(), "{d}");
+        }
+        // Folders sharing made where there were none are gone again.
+        assert!(!lap.join(".claude/agents").exists());
+        let read = |p: &str| std::fs::read_to_string(lap.join(".claude").join(p)).unwrap();
+        assert_eq!(read("skills/tidy/SKILL.md"), "tidy");
+        assert_eq!(read("skills/new/SKILL.md"), "written while shared");
+        assert_eq!(read("rules/mine.md"), "mine");
+    }
+
+    #[test]
+    fn an_unmounted_share_touches_nothing() {
+        let f = fx();
+        let lap = &f.homes[0];
+        write(&lap.join(".claude/skills/a/SKILL.md"), "a");
+        std::fs::remove_dir(&f.share).unwrap();
+        let st = sharer(&f, 0, true).tick(&[]);
+        assert!(!st.online);
+        assert!(!lap.join(".claude/skills").is_symlink());
+    }
+
+    #[test]
+    fn enabled_plugins_not_installed_for_the_user_are_missing() {
+        let f = fx();
+        let c = f.homes[1].join(".claude");
+        write(
+            &c.join("settings.json"),
+            r#"{"enabledPlugins":{"a@m":true,"b@m":true,"c@m":false,"d@m":true}}"#,
+        );
+        write(
+            &c.join("plugins/installed_plugins.json"),
+            r#"{"version":2,"plugins":{"a@m":[{"scope":"user"}],"d@m":[{"scope":"project"}]}}"#,
+        );
+        assert_eq!(missing_plugins(&c), ["b@m", "d@m"]);
+    }
+
+    #[test]
+    fn json_keys_are_removed_and_restored_by_path() {
+        let mut v: Value = serde_json::json!({"env": {"A": 1, "B": 2}, "k": 3});
+        remove_key(&mut v, "env.A");
+        remove_key(&mut v, "k");
+        remove_key(&mut v, "nope.x");
+        assert_eq!(v, serde_json::json!({"env": {"B": 2}}));
+        set_key(&mut v, "env.A", 1.into());
+        set_key(&mut v, "new.deep.x", 4.into());
+        assert_eq!(get_key(&v, "env.A"), Some(&Value::from(1)));
+        assert_eq!(get_key(&v, "new.deep.x"), Some(&Value::from(4)));
+        assert_eq!(
+            project_dir_name(Path::new("/Users/me/.claude-x/a.b")),
+            "-Users-me--claude-x-a-b"
+        );
+    }
+}

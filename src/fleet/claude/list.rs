@@ -1,0 +1,267 @@
+//! `claude agents --json --all` → `SessionInfo`.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use super::{pins, state, ClaudeCli};
+use crate::fleet::proto::{SessionInfo, SessionState, SessionStatus};
+
+impl ClaudeCli {
+    /// Every session Claude Code knows about, newest information first-class: documented fields
+    /// from the CLI, enriched from `state.json` where readable.
+    pub async fn list(&self) -> Result<Vec<SessionInfo>> {
+        let out = self.run(&["agents", "--json", "--all"], None).await?;
+        let config_dir = self.resolved_config_dir();
+        let mut rows = parse_rows(&out, &config_dir)?;
+        let scanner = self.prs.clone();
+        // A transcript's first scan can read tens of MB: keep it off the async workers.
+        let rows = tokio::task::spawn_blocking(move || {
+            scanner.apply(&config_dir, &mut rows);
+            rows
+        })
+        .await
+        .context("scanning transcripts")?;
+        Ok(rows.into_iter().map(|(info, _)| info).collect())
+    }
+
+    /// Job id for a session id, per `claude agents` on this machine.
+    pub async fn job_id_for_session(&self, session_id: &str) -> Result<String> {
+        self.list()
+            .await?
+            .into_iter()
+            .find(|s| s.session_id == session_id)
+            .map(|s| s.job_id)
+            .with_context(|| format!("no session {session_id} on this machine"))
+    }
+}
+
+/// Entries without a session id are skipped: they cannot be keyed. PRs are not filled in here
+/// (they need the transcript scan in [`ClaudeCli::list`]).
+pub fn parse_agents(json: &str, config_dir: &Path) -> Result<Vec<SessionInfo>> {
+    Ok(parse_rows(json, config_dir)?
+        .into_iter()
+        .map(|(info, _)| info)
+        .collect())
+}
+
+/// Each session with the transcript path its job file names.
+fn parse_rows(json: &str, config_dir: &Path) -> Result<Vec<(SessionInfo, Option<PathBuf>)>> {
+    let pinned = pins::read(config_dir);
+    let v: Value = serde_json::from_str(json).context("claude agents output is not JSON")?;
+    let items = v
+        .as_array()
+        .context("claude agents output is not an array")?;
+    Ok(items
+        .iter()
+        .filter_map(|item| entry(item, config_dir, &pinned))
+        .collect())
+}
+
+fn entry(
+    item: &Value,
+    config_dir: &Path,
+    pinned: &[String],
+) -> Option<(SessionInfo, Option<PathBuf>)> {
+    let obj = item.as_object()?;
+    let text = |k: &str| obj.get(k).and_then(Value::as_str).map(str::to_owned);
+    let session_id = text("sessionId").filter(|s| !s.is_empty())?;
+    let job_id = text("id").unwrap_or_default();
+    let job = state::read(config_dir, &job_id);
+
+    let state = text("state")
+        .or_else(|| job.as_ref().and_then(|j| j.state.clone()))
+        .map(|s| state_of(&s))
+        .unwrap_or(SessionState::Unknown);
+    let job_field =
+        |f: fn(&state::JobState) -> &Option<String>| job.as_ref().and_then(|j| f(j).clone());
+
+    let transcript = job.as_ref().and_then(|j| j.transcript.clone());
+    let pin_order = pinned.iter().position(|p| *p == job_id);
+    let finished = matches!(
+        state,
+        SessionState::Done | SessionState::Failed | SessionState::Stopped
+    );
+    let finished_at = finished
+        .then(|| {
+            state::read_finished_at(config_dir, &job_id)
+                .or_else(|| job.as_ref().and_then(|j| j.updated_at))
+        })
+        .flatten();
+    let name = job_field(|j| &j.name)
+        .or_else(|| text("name"))
+        .unwrap_or_default();
+    let info = SessionInfo {
+        session_id,
+        pinned: pin_order.is_some(),
+        pin_order: pin_order.map(|i| i as u32),
+        order: state::read_order(config_dir, &job_id),
+        finished_at,
+        job_id,
+        name,
+        project_dir: job_field(|j| &j.cwd)
+            .or_else(|| text("cwd"))
+            .unwrap_or_default(),
+        project: String::new(),
+        cwd: text("cwd").unwrap_or_default(),
+        kind: text("kind").unwrap_or_default(),
+        state,
+        status: text("status").map(|s| status_of(&s)),
+        waiting_for: text("waitingFor"),
+        started_at: obj.get("startedAt").and_then(Value::as_u64),
+        detail: job_field(|j| &j.detail),
+        needs: job_field(|j| &j.needs),
+        pr: None,
+        prs: Vec::new(),
+        created_at: job.as_ref().and_then(|j| j.created_at),
+        color: job_field(|j| &j.color),
+        worktree_branch: job_field(|j| &j.worktree_branch),
+        degraded: job.is_none(),
+        extra: serde_json::Map::new(),
+    };
+    Some((info, transcript))
+}
+
+fn state_of(s: &str) -> SessionState {
+    serde_json::from_value(Value::String(s.to_owned())).unwrap_or(SessionState::Unknown)
+}
+
+fn status_of(s: &str) -> SessionStatus {
+    serde_json::from_value(Value::String(s.to_owned())).unwrap_or(SessionStatus::Unknown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REAL: &str = r#"[
+      {"pid":65667,"id":"37278fab","cwd":"/Users/x/repo","kind":"background","startedAt":1796073776760,
+       "sessionId":"37278fab-6544-44f4-a1e2-d4f49131c001","name":"fleet-test","status":"idle","state":"done"},
+      {"id":"aaaa1111","cwd":"/Users/x/other","kind":"background","startedAt":1796073776999,
+       "sessionId":"aaaa1111-0000-0000-0000-000000000002","name":"waiter","state":"blocked",
+       "status":"waiting","waitingFor":"approval","extra":1}
+    ]"#;
+
+    fn config_with_job(id: &str, body: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let job = dir.path().join("jobs").join(id);
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("state.json"), body).unwrap();
+        dir
+    }
+
+    #[test]
+    fn maps_documented_fields_and_marks_missing_state_degraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = parse_agents(REAL, dir.path()).unwrap();
+        assert_eq!(list.len(), 2);
+        let a = &list[0];
+        assert_eq!(a.job_id, "37278fab");
+        assert_eq!(a.session_id, "37278fab-6544-44f4-a1e2-d4f49131c001");
+        assert_eq!(a.state, SessionState::Done);
+        assert_eq!(a.status, Some(SessionStatus::Idle));
+        assert_eq!(a.started_at, Some(1796073776760));
+        assert_eq!(a.waiting_for, None);
+        assert!(a.degraded);
+        assert!(a.pr.is_none());
+        let b = &list[1];
+        assert_eq!(b.state, SessionState::Blocked);
+        assert_eq!(b.waiting_for.as_deref(), Some("approval"));
+    }
+
+    #[test]
+    fn enriches_from_state_json() {
+        let dir = config_with_job(
+            "37278fab",
+            r#"{"detail":"Running tests","needs":"ok?","color":"red","worktreeBranch":"b"}"#,
+        );
+        let list = parse_agents(REAL, dir.path()).unwrap();
+        let a = &list[0];
+        assert!(!a.degraded);
+        assert_eq!(a.detail.as_deref(), Some("Running tests"));
+        assert_eq!(a.needs.as_deref(), Some("ok?"));
+        assert_eq!(a.color.as_deref(), Some("red"));
+        assert_eq!(a.worktree_branch.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn created_at_and_pins_come_from_the_config_dir() {
+        let dir = config_with_job("37278fab", r#"{"createdAt":"2026-11-30T21:42:11.123Z"}"#);
+        std::fs::write(dir.path().join("jobs/pins.json"), r#"["other","37278fab"]"#).unwrap();
+        let list = parse_agents(REAL, dir.path()).unwrap();
+        assert_eq!(list[0].created_at, Some(1_796_074_931_123));
+        assert!(list[0].pinned);
+        assert!(!list[1].pinned);
+        assert_eq!(list[1].created_at, None);
+    }
+
+    #[test]
+    fn garbage_state_json_degrades_without_failing() {
+        let dir = config_with_job("37278fab", "}{");
+        let list = parse_agents(REAL, dir.path()).unwrap();
+        assert!(list[0].degraded);
+        assert_eq!(list[0].detail, None);
+        assert_eq!(list[0].name, "fleet-test");
+    }
+
+    #[test]
+    fn state_falls_back_to_job_file_and_unknown_values_are_tolerated() {
+        let dir = config_with_job("x1", r#"{"state":"working"}"#);
+        let json = r#"[{"id":"x1","sessionId":"s1"},{"id":"x2","sessionId":"s2","state":"napping","status":"zzz"}]"#;
+        let list = parse_agents(json, dir.path()).unwrap();
+        assert_eq!(list[0].state, SessionState::Working);
+        assert_eq!(list[1].state, SessionState::Unknown);
+        assert_eq!(list[1].status, Some(SessionStatus::Unknown));
+    }
+
+    #[test]
+    fn entries_without_session_id_or_non_objects_are_skipped() {
+        let json = r#"[{"id":"a"},{"id":"b","sessionId":""},7,{"id":"c","sessionId":"s"}]"#;
+        let list = parse_agents(json, Path::new("/nonexistent")).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].session_id, "s");
+    }
+
+    #[test]
+    fn non_array_output_is_an_error() {
+        assert!(parse_agents("{}", Path::new("/x")).is_err());
+        assert!(parse_agents("nope", Path::new("/x")).is_err());
+        assert!(parse_agents("[]", Path::new("/x")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn state_json_name_wins_and_order_and_pin_position_are_read() {
+        let dir = config_with_job("37278fab", r#"{"name":"renamed"}"#);
+        std::fs::write(dir.path().join("jobs/37278fab/stateOrder"), "42").unwrap();
+        std::fs::write(
+            dir.path().join("jobs/pins.json"),
+            r#"["x","aaaa1111","37278fab"]"#,
+        )
+        .unwrap();
+        let list = parse_agents(REAL, dir.path()).unwrap();
+        assert_eq!(list[0].name, "renamed");
+        assert_eq!(list[0].order, Some(42));
+        assert_eq!(list[0].pin_order, Some(2));
+        assert_eq!(list[1].name, "waiter");
+        assert_eq!(list[1].pin_order, Some(1));
+        assert_eq!(list[1].order, None);
+    }
+
+    #[test]
+    fn finished_sessions_get_their_finish_time_with_updated_at_as_fallback() {
+        let dir = config_with_job("37278fab", r#"{"updatedAt":"1970-01-01T00:00:09Z"}"#);
+        let job = dir.path().join("jobs/37278fab");
+        let list = parse_agents(REAL, dir.path()).unwrap();
+        assert_eq!(list[0].finished_at, Some(9000));
+        std::fs::write(
+            job.join("timeline.jsonl"),
+            "{\"at\":\"1970-01-01T00:00:04Z\",\"state\":\"done\"}\n",
+        )
+        .unwrap();
+        let list = parse_agents(REAL, dir.path()).unwrap();
+        assert_eq!(list[0].finished_at, Some(4000));
+        // A blocked session has not finished.
+        assert_eq!(list[1].finished_at, None);
+    }
+}

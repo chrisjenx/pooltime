@@ -1,0 +1,864 @@
+//! Pull requests a session linked, found by scanning its transcript for the `pr-link` entries
+//! Claude Code writes when a session opens or pushes a PR, with status from Claude Code's PR
+//! status cache. Only PRs of the session's own repository count (`git remote get-url origin` of
+//! its cwd), which is what the agent view's badge shows. Both are internal files: anything missing or unreadable only means
+//! fewer details, never an error.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::Value;
+
+use crate::fleet::proto::{PrBadge, PrInfo, SessionInfo};
+
+/// PRs reported per session.
+pub const MAX_PRS: usize = 50;
+/// PR urls remembered per transcript (the oldest drop first).
+const MAX_REMEMBERED: usize = 200;
+const CACHE_FILE: &str = "gh-pr-status-cache.json";
+const PREFIX: &str = "https://github.com/";
+const PR_LINK_MARK: &[u8] = br#""type":"pr-link""#;
+
+/// Remembers, per transcript, the PR urls seen so far and how far the file was read, so each
+/// scan only reads what was appended since the last one.
+pub struct PrScanner {
+    files: Mutex<HashMap<PathBuf, FileScan>>,
+    /// PRs whose head is a session's branch, per `(owner/repo, branch)`: they count even when
+    /// the transcript has no `pr-link` (a PR opened by a tool rather than `gh pr create`).
+    branches: Arc<Mutex<HashMap<(String, String), BranchScan>>>,
+    /// One branch lookup at a time.
+    looking: Arc<AtomicBool>,
+    lookup: BranchLookup,
+    /// `owner/repo` (lower case) of each cwd's origin remote; none when it has no GitHub origin.
+    repos: Mutex<HashMap<String, Option<String>>>,
+    /// `SessionInfo::project` of each folder sessions were started in.
+    projects: Mutex<HashMap<String, String>>,
+}
+
+impl Default for PrScanner {
+    fn default() -> Self {
+        Self::with_lookup(gh_branch_prs)
+    }
+}
+
+impl std::fmt::Debug for PrScanner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrScanner").finish_non_exhaustive()
+    }
+}
+
+/// A PR found by its head branch.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BranchPr {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    /// GitHub's `OPEN`, `MERGED`, `CLOSED` or `DRAFT`.
+    pub state: String,
+}
+
+/// The PRs of `owner/repo` whose head is `branch`, newest first; `None` when GitHub could not
+/// be asked.
+pub type BranchLookup = fn(repo: &str, branch: &str) -> Option<Vec<BranchPr>>;
+
+struct BranchScan {
+    checked: Instant,
+    failed: bool,
+    prs: Vec<BranchPr>,
+}
+
+impl BranchScan {
+    /// Open PRs (or none yet) change soon; merged or closed ones, and failures, rarely.
+    fn stale(&self) -> bool {
+        let live = self.prs.is_empty()
+            || self
+                .prs
+                .iter()
+                .any(|p| p.state == "OPEN" || p.state == "DRAFT");
+        let every = if live && !self.failed {
+            BRANCH_RECHECK
+        } else {
+            BRANCH_RECHECK_SETTLED
+        };
+        self.checked.elapsed() >= every
+    }
+}
+
+const BRANCH_RECHECK: Duration = Duration::from_secs(120);
+const BRANCH_RECHECK_SETTLED: Duration = Duration::from_secs(600);
+const GH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// `gh pr list --head BRANCH` on `repo`.
+fn gh_branch_prs(repo: &str, branch: &str) -> Option<Vec<BranchPr>> {
+    let mut child = std::process::Command::new("gh")
+        .args([
+            "pr",
+            "list",
+            "--repo",
+            repo,
+            "--head",
+            branch,
+            "--state",
+            "all",
+            "--limit",
+            "5",
+            "--json",
+            "number,url,title,state,isDraft",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + GH_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(child.stdout.as_mut()?, &mut out).ok()?;
+    let rows: Vec<Value> = serde_json::from_str(&out).ok()?;
+    Some(
+        rows.iter()
+            .filter_map(|r| {
+                let draft = r["isDraft"].as_bool().unwrap_or(false);
+                let state = r["state"].as_str()?;
+                Some(BranchPr {
+                    number: r["number"].as_u64()?,
+                    url: r["url"].as_str()?.to_owned(),
+                    title: r["title"].as_str().unwrap_or("").to_owned(),
+                    state: if draft && state == "OPEN" {
+                        "DRAFT".into()
+                    } else {
+                        state.to_owned()
+                    },
+                })
+            })
+            .collect(),
+    )
+}
+
+#[derive(Debug, Default)]
+struct FileScan {
+    /// Bytes consumed: always the end of a complete line.
+    offset: u64,
+    len: u64,
+    mtime: Option<SystemTime>,
+    /// Oldest mention first.
+    urls: Vec<String>,
+}
+
+impl PrScanner {
+    pub fn with_lookup(lookup: BranchLookup) -> PrScanner {
+        PrScanner {
+            files: Mutex::default(),
+            branches: Arc::default(),
+            looking: Arc::default(),
+            lookup,
+            repos: Mutex::default(),
+            projects: Mutex::default(),
+        }
+    }
+
+    /// What is known of `branch`'s PRs on `repo`, asking GitHub again in the background when
+    /// that is out of date.
+    fn branch_prs(&self, repo: &str, branch: &str) -> Vec<BranchPr> {
+        let key = (repo.to_owned(), branch.to_owned());
+        let map = self.branches.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = map.get(&key).is_none_or(BranchScan::stale);
+        if stale && !self.looking.swap(true, Ordering::AcqRel) {
+            let (branches, looking, lookup) =
+                (self.branches.clone(), self.looking.clone(), self.lookup);
+            let key = key.clone();
+            std::thread::spawn(move || {
+                let found = lookup(&key.0, &key.1);
+                branches.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    key,
+                    BranchScan {
+                        checked: Instant::now(),
+                        failed: found.is_none(),
+                        prs: found.unwrap_or_default(),
+                    },
+                );
+                looking.store(false, Ordering::Release);
+            });
+        }
+        map.get(&key).map(|b| b.prs.clone()).unwrap_or_default()
+    }
+
+    /// Put the PRs of each session's own branch first.
+    fn add_branch_prs(
+        &self,
+        sessions: &mut [(SessionInfo, Option<PathBuf>)],
+        cache: &mut Option<HashMap<String, CacheEntry>>,
+        config_dir: &Path,
+    ) {
+        for (info, _) in sessions.iter_mut() {
+            let Some(branch) = info
+                .worktree_branch
+                .clone()
+                .filter(|b| !matches!(b.as_str(), "" | "main" | "master"))
+            else {
+                continue;
+            };
+            let Some(repo) = self.own_repo(&info.cwd) else {
+                continue;
+            };
+            let found = self.branch_prs(&repo, &branch);
+            let cache = cache.get_or_insert_with(|| read_cache(config_dir));
+            let mut prs: Vec<PrInfo> = found
+                .iter()
+                .filter(|b| !info.prs.iter().any(|p| p.url == b.url))
+                .map(|b| {
+                    let mut p = pr_info(&b.url, cache);
+                    if p.state.is_empty() {
+                        p.state = map_state(&b.state);
+                    }
+                    if p.title.is_empty() {
+                        p.title = b.title.clone();
+                    }
+                    p
+                })
+                .collect();
+            if prs.is_empty() {
+                continue;
+            }
+            prs.append(&mut info.prs);
+            prs.truncate(MAX_PRS);
+            info.prs = prs;
+            info.pr = info.prs.first().map(|p| PrBadge {
+                number: p.number,
+                url: p.url.clone(),
+                state: p.state.clone(),
+            });
+        }
+    }
+
+    /// Fill `prs` and `pr` of each session from its transcript (when its job names one) and the
+    /// status cache in `config_dir`. Transcripts no session names any more are forgotten.
+    pub fn apply(&self, config_dir: &Path, sessions: &mut [(SessionInfo, Option<PathBuf>)]) {
+        for (info, _) in sessions.iter_mut() {
+            info.project = self.project_of(&info.project_dir);
+        }
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        files.retain(|p, _| sessions.iter().any(|(_, s)| s.as_deref() == Some(p)));
+        let mut cache: Option<HashMap<String, CacheEntry>> = None;
+        for (info, transcript) in sessions.iter_mut() {
+            let Some(path) = transcript else { continue };
+            let scan = files.entry(path.clone()).or_default();
+            scan.refresh(path);
+            if scan.urls.is_empty() {
+                continue;
+            }
+            let own = self.own_repo(&info.cwd);
+            let cache = cache.get_or_insert_with(|| read_cache(config_dir));
+            let urls: Vec<&String> = scan
+                .urls
+                .iter()
+                .rev()
+                .filter(|u| {
+                    own.as_deref()
+                        .is_none_or(|o| repo_of(u).as_deref() == Some(o))
+                })
+                .take(MAX_PRS)
+                .collect();
+            if urls.is_empty() {
+                continue;
+            }
+            info.prs = urls.iter().map(|u| pr_info(u, cache)).collect();
+            info.pr = info.prs.first().map(|p| PrBadge {
+                number: p.number,
+                url: p.url.clone(),
+                state: p.state.clone(),
+            });
+        }
+        drop(files);
+        self.add_branch_prs(sessions, &mut cache, config_dir);
+    }
+}
+
+impl PrScanner {
+    /// `owner/repo` plus the folder inside the checkout for a GitHub checkout, so the same
+    /// project matches on every machine wherever it is cloned; else the folder as `~/…`.
+    fn project_of(&self, dir: &str) -> String {
+        if dir.is_empty() {
+            return String::new();
+        }
+        if let Some(p) = self
+            .projects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dir)
+        {
+            return p.clone();
+        }
+        let project = match self.own_repo(dir) {
+            Some(repo) => match git_prefix(dir) {
+                Some(sub) if !sub.is_empty() => format!("{repo}/{sub}"),
+                _ => repo,
+            },
+            None => crate::fleet::view::model::tilde(dir),
+        };
+        self.projects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dir.to_owned(), project.clone());
+        project
+    }
+
+    fn own_repo(&self, cwd: &str) -> Option<String> {
+        if cwd.is_empty() {
+            return None;
+        }
+        let mut repos = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+        repos
+            .entry(cwd.to_owned())
+            .or_insert_with(|| origin_repo(cwd))
+            .clone()
+    }
+}
+
+/// `dir` relative to the top of its checkout, without the trailing `/`.
+fn git_prefix(dir: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["-C", dir, "rev-parse", "--show-prefix"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .trim_end_matches('/')
+            .to_owned()
+    })
+}
+
+/// `origin_repo`, remembered per folder for the life of the process (remotes rarely change).
+pub fn origin_cached(dir: &str) -> Option<String> {
+    static SEEN: std::sync::OnceLock<Mutex<HashMap<String, Option<String>>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(r) = seen.lock().unwrap_or_else(|e| e.into_inner()).get(dir) {
+        return r.clone();
+    }
+    let r = origin_repo(dir);
+    seen.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(dir.to_owned(), r.clone());
+    r
+}
+
+/// The GitHub project `dir` is in (`owner/repo`) and the folder inside it, if any.
+pub fn project_at(dir: &Path) -> Option<(String, Option<String>)> {
+    let dir = dir.to_string_lossy();
+    let repo = origin_repo(&dir)?;
+    let sub = git_prefix(&dir).filter(|s| !s.is_empty());
+    Some((repo, sub))
+}
+
+fn origin_repo(cwd: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["-C", cwd, "remote", "get-url", "origin"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| parse_remote(&String::from_utf8_lossy(&out.stdout)))
+        .flatten()
+}
+
+/// `git@github.com:Owner/Repo.git`, `https://github.com/Owner/Repo` and the like → `owner/repo`.
+pub fn parse_remote(url: &str) -> Option<String> {
+    let rest = url.trim().split_once("github.com")?.1;
+    let rest = rest.strip_prefix([':', '/'])?;
+    let (owner, rest) = take_name(rest)?;
+    let (repo, _) = take_name(rest.strip_prefix('/')?)?;
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    Some(format!("{owner}/{repo}").to_ascii_lowercase())
+}
+
+/// `owner/repo` (lower case) of a PR url.
+fn repo_of(url: &str) -> Option<String> {
+    let rest = url.strip_prefix(PREFIX)?;
+    let mut parts = rest.split('/');
+    Some(format!("{}/{}", parts.next()?, parts.next()?).to_ascii_lowercase())
+}
+
+impl FileScan {
+    fn refresh(&mut self, path: &Path) {
+        let Ok(meta) = std::fs::metadata(path) else {
+            *self = FileScan::default();
+            return;
+        };
+        let (len, mtime) = (meta.len(), meta.modified().ok());
+        if len == self.len && mtime == self.mtime && self.len != 0 {
+            return;
+        }
+        if len < self.offset {
+            *self = FileScan::default();
+        }
+        self.len = len;
+        self.mtime = mtime;
+        let Ok(mut file) = File::open(path) else {
+            return;
+        };
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if line.last() != Some(&b'\n') {
+                        // A line still being written: read it whole next time.
+                        return;
+                    }
+                    self.offset += n as u64;
+                    if let Some(url) = pr_link(&line) {
+                        self.mention(url);
+                    }
+                }
+            }
+        }
+    }
+
+    fn mention(&mut self, url: String) {
+        if let Some(i) = self.urls.iter().position(|u| *u == url) {
+            self.urls.remove(i);
+        }
+        self.urls.push(url);
+        if self.urls.len() > MAX_REMEMBERED {
+            self.urls.remove(0);
+        }
+    }
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
+}
+
+/// The PR a transcript line links, when it is a `pr-link` entry for a github.com pull request.
+pub fn pr_link(line: &[u8]) -> Option<String> {
+    if !line.windows(PR_LINK_MARK.len()).any(|w| w == PR_LINK_MARK) {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(line).ok()?;
+    if v.get("type")?.as_str()? != "pr-link" {
+        return None;
+    }
+    let url = v.get("prUrl")?.as_str()?;
+    let rest = url.strip_prefix(PREFIX)?;
+    let (owner, rest) = take_name(rest)?;
+    let (repo, rest) = take_name(rest.strip_prefix('/')?)?;
+    let digits = rest
+        .strip_prefix("/pull/")?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>();
+    (!digits.is_empty()).then(|| format!("{PREFIX}{owner}/{repo}/pull/{digits}"))
+}
+
+fn take_name(s: &str) -> Option<(&str, &str)> {
+    let end = s.find(|c| !is_name_char(c)).unwrap_or(s.len());
+    (end > 0).then(|| s.split_at(end))
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct CacheEntry {
+    pub title: String,
+    pub state: String,
+    pub passed: u32,
+    pub failed: u32,
+    pub pending: u32,
+}
+
+pub fn read_cache(config_dir: &Path) -> HashMap<String, CacheEntry> {
+    std::fs::read_to_string(config_dir.join(CACHE_FILE))
+        .ok()
+        .map(|t| parse_cache(&t))
+        .unwrap_or_default()
+}
+
+pub fn parse_cache(text: &str) -> HashMap<String, CacheEntry> {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) else {
+        return HashMap::new();
+    };
+    let count = |checks: &Value, k: &str| {
+        checks
+            .get(k)
+            .and_then(Value::as_u64)
+            .map_or(0, |n| n.min(u32::MAX as u64) as u32)
+    };
+    map.into_iter()
+        .map(|(url, v)| {
+            let checks = v.get("checks").cloned().unwrap_or(Value::Null);
+            let entry = CacheEntry {
+                title: v
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                state: v
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                passed: count(&checks, "passed"),
+                failed: count(&checks, "failed"),
+                pending: count(&checks, "pending"),
+            };
+            (url, entry)
+        })
+        .collect()
+}
+
+/// Cache states are `OPEN`, `MERGED`, `CLOSED` and `DRAFT` (a draft is a state there, not a
+/// flag); anything else is reported as unknown (empty).
+pub fn map_state(raw: &str) -> String {
+    match raw.to_ascii_lowercase().as_str() {
+        s @ ("open" | "merged" | "closed" | "draft") => s.to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn pr_info(url: &str, cache: &HashMap<String, CacheEntry>) -> PrInfo {
+    let number = url
+        .rsplit('/')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let mut info = PrInfo {
+        number,
+        url: url.to_owned(),
+        ..PrInfo::default()
+    };
+    if let Some(c) = cache.get(url) {
+        info.title = c.title.clone();
+        info.state = map_state(&c.state);
+        info.checks_passed = c.passed;
+        info.checks_failed = c.failed;
+        info.checks_pending = c.pending;
+    }
+    info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    const A: &str = "https://github.com/acme/app/pull/1";
+    const B: &str = "https://github.com/acme/app/pull/22";
+    const C: &str = "https://github.com/o.w-n/re_po.x/pull/3";
+
+    fn sessions(path: &Path) -> Vec<(SessionInfo, Option<PathBuf>)> {
+        vec![(SessionInfo::default(), Some(path.to_path_buf()))]
+    }
+
+    fn append(path: &Path, text: &str) {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn link(url: &str) -> String {
+        format!(r#"{{"type":"pr-link","sessionId":"s","prNumber":1,"prUrl":"{url}"}}"#)
+    }
+
+    fn urls_of(s: &[(SessionInfo, Option<PathBuf>)]) -> Vec<String> {
+        s[0].0.prs.iter().map(|p| p.url.clone()).collect()
+    }
+
+    #[test]
+    fn only_pr_link_entries_count_and_lookalikes_do_not() {
+        assert_eq!(pr_link(link(A).as_bytes()).as_deref(), Some(A));
+        assert_eq!(pr_link(link(C).as_bytes()).as_deref(), Some(C));
+        // A PR url merely mentioned in a message, tool result or attachment is not a link.
+        let mention = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"see {A}"}}]}}}}"#
+        );
+        assert_eq!(pr_link(mention.as_bytes()), None);
+        let quoted = format!(r#"{{"type":"user","text":"\"type\":\"pr-link\" {A}"}}"#);
+        assert_eq!(pr_link(quoted.as_bytes()), None);
+        for bad in [
+            link("https://github.com/acme/app/issues/5"),
+            link("https://github.com/acme/app/pull/"),
+            link("https://example.com/a/b/pull/9"),
+            r#"{"type":"pr-link"}"#.to_owned(),
+            "{\"type\":\"pr-link\" broken".to_owned(),
+        ] {
+            assert_eq!(pr_link(bad.as_bytes()), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn remotes_parse_to_lower_case_owner_repo() {
+        for (url, want) in [
+            ("git@github.com:Acme/App.git\n", Some("acme/app")),
+            ("https://github.com/Acme/App", Some("acme/app")),
+            ("https://x:tok@github.com/o.w/re_po.git", Some("o.w/re_po")),
+            ("ssh://git@github.com/a/b.git", Some("a/b")),
+            ("git@gitlab.com:a/b.git", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_remote(url).as_deref(), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_project_is_its_github_repo_and_subfolder_wherever_it_is_cloned() {
+        let dir = tempfile::tempdir().unwrap();
+        let clone = dir.path().join("some/where/app");
+        std::fs::create_dir_all(clone.join("backend")).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&clone)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "git@github.com:Acme/App.git"]);
+        let scanner = PrScanner::default();
+        let at = |p: &Path| scanner.project_of(&p.to_string_lossy());
+        assert_eq!(at(&clone), "acme/app");
+        assert_eq!(at(&clone.join("backend")), "acme/app/backend");
+        // Not a GitHub checkout: the folder itself, home-relative.
+        assert_eq!(
+            scanner.project_of("/Users/x/git/personal"),
+            "~/git/personal"
+        );
+        assert_eq!(scanner.project_of(""), "");
+    }
+
+    fn stub_lookup(repo: &str, branch: &str) -> Option<Vec<BranchPr>> {
+        (repo == "acme/app" && branch == "feat/x").then(|| {
+            vec![BranchPr {
+                number: 7,
+                url: "https://github.com/acme/app/pull/7".into(),
+                title: "Bump deps".into(),
+                state: "OPEN".into(),
+            }]
+        })
+    }
+
+    #[test]
+    fn a_pr_from_the_sessions_branch_counts_without_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("t.jsonl");
+        append(&t, &format!("{}\n", link(A)));
+        let scanner = PrScanner::with_lookup(stub_lookup);
+        scanner
+            .repos
+            .lock()
+            .unwrap()
+            .insert("/work/app".into(), Some("acme/app".into()));
+        let run = |branch: &str| {
+            let mut s = sessions(&t);
+            s[0].0.cwd = "/work/app".into();
+            s[0].0.worktree_branch = Some(branch.into());
+            scanner.apply(dir.path(), &mut s);
+            s
+        };
+        // The lookup runs in the background; a later report has its answer.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let s = loop {
+            let s = run("feat/x");
+            if s[0].0.prs.len() > 1 || std::time::Instant::now() > deadline {
+                break s;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(urls_of(&s), ["https://github.com/acme/app/pull/7", A]);
+        let pr = &s[0].0.prs[0];
+        assert_eq!(
+            (pr.number, pr.state.as_str(), pr.title.as_str()),
+            (7, "open", "Bump deps")
+        );
+        assert_eq!(s[0].0.pr.as_ref().map(|b| b.number), Some(7));
+        // The main branch is never looked up.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(urls_of(&run("main")), [A]);
+    }
+
+    #[test]
+    fn only_the_sessions_own_repo_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("t.jsonl");
+        append(
+            &t,
+            &format!(
+                "{}\n{}\n{}\n",
+                link(A),
+                link("https://github.com/other/lib/pull/7"),
+                link(B)
+            ),
+        );
+        let scanner = PrScanner::default();
+        scanner
+            .repos
+            .lock()
+            .unwrap()
+            .insert("/work/app".into(), Some("acme/app".into()));
+        let mut s = sessions(&t);
+        s[0].0.cwd = "/work/app".into();
+        scanner.apply(dir.path(), &mut s);
+        assert_eq!(urls_of(&s), [B, A]);
+
+        // A cwd with no GitHub origin keeps every link.
+        let mut s = sessions(&t);
+        s[0].0.cwd = "/nowhere/at/all".into();
+        scanner.apply(dir.path(), &mut s);
+        assert_eq!(s[0].0.prs.len(), 3);
+    }
+
+    #[test]
+    fn rescans_only_the_appended_tail_newest_mention_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("t.jsonl");
+        append(&t, &format!("{}\n{}\n", link(A), link(B)));
+        let scanner = PrScanner::default();
+        let mut s = sessions(&t);
+        scanner.apply(dir.path(), &mut s);
+        assert_eq!(urls_of(&s), [B, A]);
+        assert_eq!(s[0].0.pr.as_ref().unwrap().number, 22);
+        let offset_after_first = scanner.files.lock().unwrap()[&t].offset;
+        assert_eq!(offset_after_first, std::fs::metadata(&t).unwrap().len());
+
+        // A mention of the older PR moves it to the front; a partial last line waits.
+        let c = link(C);
+        append(&t, &format!("{}\n{}", link(A), &c[..c.len() - 2]));
+        scanner.apply(dir.path(), &mut s);
+        assert_eq!(urls_of(&s), [A, B]);
+        let offset = scanner.files.lock().unwrap()[&t].offset;
+        assert!(offset > offset_after_first && offset < std::fs::metadata(&t).unwrap().len());
+
+        append(&t, &format!("{}\n", &c[c.len() - 2..]));
+        scanner.apply(dir.path(), &mut s);
+        assert_eq!(urls_of(&s), [C, A, B]);
+    }
+
+    #[test]
+    fn unchanged_file_is_not_read_again_and_a_truncated_one_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("t.jsonl");
+        append(&t, &format!("{}\n", link(A)));
+        let scanner = PrScanner::default();
+        let mut s = sessions(&t);
+        scanner.apply(dir.path(), &mut s);
+        // Poison the remembered state: an unchanged (len, mtime) must trust it.
+        scanner.files.lock().unwrap().get_mut(&t).unwrap().urls = vec![B.into()];
+        scanner.apply(dir.path(), &mut s);
+        assert_eq!(urls_of(&s), [B]);
+
+        std::fs::write(&t, format!("{}\n", link("https://github.com/a/b/pull/3"))).unwrap();
+        scanner.apply(dir.path(), &mut s);
+        assert_eq!(urls_of(&s), ["https://github.com/a/b/pull/3"]);
+    }
+
+    #[test]
+    fn missing_transcript_and_forgotten_sessions_are_harmless() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = PrScanner::default();
+        let mut s = sessions(&dir.path().join("gone.jsonl"));
+        scanner.apply(dir.path(), &mut s);
+        assert!(s[0].0.prs.is_empty() && s[0].0.pr.is_none());
+        scanner.apply(dir.path(), &mut []);
+        assert!(scanner.files.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn caps_at_fifty_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("t.jsonl");
+        for n in 1..=60 {
+            append(
+                &t,
+                &format!("{}\n", link(&format!("https://github.com/a/b/pull/{n}"))),
+            );
+        }
+        let scanner = PrScanner::default();
+        let mut s = sessions(&t);
+        scanner.apply(dir.path(), &mut s);
+        assert_eq!(s[0].0.prs.len(), MAX_PRS);
+        assert_eq!(s[0].0.prs[0].number, 60);
+        assert_eq!(s[0].0.prs[MAX_PRS - 1].number, 11);
+    }
+
+    #[test]
+    fn enriches_from_the_status_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = format!(
+            r#"{{"{A}":{{"number":1,"title":"Fix it","state":"DRAFT","checks":{{"passed":3,"failed":1,"pending":2}},"review":null}},
+                "{B}":{{"number":22,"title":"Ship","state":"MERGED","checks":{{"passed":9,"failed":0,"pending":0}}}}}}"#
+        );
+        std::fs::write(dir.path().join(CACHE_FILE), cache).unwrap();
+        let t = dir.path().join("t.jsonl");
+        append(&t, &format!("{}\n{}\n{}\n", link(A), link(B), link(C)));
+        let mut s = sessions(&t);
+        PrScanner::default().apply(dir.path(), &mut s);
+        let prs = &s[0].0.prs;
+        assert_eq!(prs[0].url, C);
+        assert_eq!((prs[0].title.as_str(), prs[0].state.as_str()), ("", ""));
+        assert_eq!(prs[0].number, 3);
+        assert_eq!(prs[1].state, "merged");
+        assert_eq!(prs[1].checks_passed, 9);
+        assert_eq!(prs[2].state, "draft");
+        assert_eq!(prs[2].title, "Fix it");
+        assert_eq!(
+            (
+                prs[2].checks_passed,
+                prs[2].checks_failed,
+                prs[2].checks_pending
+            ),
+            (3, 1, 2)
+        );
+        let badge = s[0].0.pr.as_ref().unwrap();
+        assert_eq!((badge.number, badge.url.as_str()), (3, C));
+    }
+
+    #[test]
+    fn state_mapping_and_bad_cache() {
+        for (raw, want) in [
+            ("OPEN", "open"),
+            ("MERGED", "merged"),
+            ("CLOSED", "closed"),
+            ("DRAFT", "draft"),
+            ("closed", "closed"),
+            ("WEIRD", ""),
+            ("", ""),
+        ] {
+            assert_eq!(map_state(raw), want, "{raw}");
+        }
+        assert!(parse_cache("nope").is_empty());
+        assert!(parse_cache("[1]").is_empty());
+        let odd = parse_cache(r#"{"u":{"checks":"x","title":5}}"#);
+        assert_eq!(odd["u"], CacheEntry::default());
+    }
+}

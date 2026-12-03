@@ -1,0 +1,596 @@
+//! The fleet view: a terminal copy of Claude Code's agent view over every machine's sessions.
+
+pub mod app;
+pub mod client;
+pub mod clipboard;
+pub mod input;
+pub mod links;
+pub mod model;
+pub mod relay;
+pub mod ui;
+
+use std::io::{self, Stdout, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use crossterm::{cursor, execute};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
+use ratatui::Terminal;
+
+use self::app::{Action, App};
+use self::client::{Client, ViewConfig};
+use crate::fleet::agent::AgentConfig;
+use crate::fleet::proto::{CommandResult, FleetSession, Snapshot};
+
+pub use client::join;
+
+const FRAME: Duration = Duration::from_millis(150);
+
+type Term = Terminal<CrosstermBackend<Stdout>>;
+
+enum Msg {
+    Snapshot(Option<Snapshot>),
+    /// `claude --version` on this machine.
+    CcVersion(String),
+    /// A newer pooltime release is out.
+    Release(String),
+    /// A change to this session was refused.
+    Failed {
+        session_id: String,
+        text: String,
+    },
+    Done {
+        text: String,
+        error: bool,
+        /// Machine and job of a new session to select once it is listed, and whether to open it.
+        open: Option<(String, String, bool)>,
+    },
+    /// A new session's answer: `Done` for the session the starting row stands for.
+    Started(Box<Msg>),
+}
+
+/// Puts the terminal back however the loop ends.
+struct Screen;
+
+/// Whether the terminal takes the kitty keyboard protocol, so Shift+Enter can be told from Enter.
+static KEYS_ENHANCED: AtomicBool = AtomicBool::new(false);
+
+/// Ask the terminal to tell Shift+Enter from Enter (when it can), as Claude Code does.
+fn enhance_keys(on: bool) {
+    if !KEYS_ENHANCED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut out = io::stdout();
+    let _ = if on {
+        execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+    } else {
+        execute!(out, PopKeyboardEnhancementFlags)
+    };
+}
+
+impl Screen {
+    fn enter() -> anyhow::Result<(Screen, Term)> {
+        enable_raw_mode()?;
+        let mut out = io::stdout();
+        execute!(out, EnterAlternateScreen)?;
+        let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+        KEYS_ENHANCED.store(enhanced, Ordering::Relaxed);
+        enhance_keys(true);
+        execute!(out, EnableBracketedPaste, EnableMouseCapture)?;
+        let term = Terminal::new(CrosstermBackend::new(out))?;
+        Ok((Screen, term))
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        enhance_keys(false);
+        let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
+    }
+}
+
+fn hostname() -> String {
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Run the interactive view until the user quits.
+pub async fn run(cfg: ViewConfig, fleet_dir: &Path) -> anyhow::Result<()> {
+    let client = Client::new(&cfg)?;
+    let (tx, rx) = channel::<Msg>();
+    let follower = {
+        let (client, tx) = (client.clone(), tx.clone());
+        tokio::spawn(async move {
+            client
+                .follow(|snap| {
+                    let _ = tx.send(Msg::Snapshot(snap));
+                })
+                .await
+        })
+    };
+    {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            if let Some(v) = local_cc_version() {
+                let _ = tx.send(Msg::CcVersion(v));
+            }
+        });
+    }
+    {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(v)) = crate::fleet::agent::update::newer_release().await {
+                let _ = tx.send(Msg::Release(v.to_string()));
+            }
+        });
+    }
+    let mut app = App::new(
+        AgentConfig::load(fleet_dir).ok().map(|c| c.machine),
+        hostname(),
+    );
+    app.links = links::serve(client.clone()).await.ok();
+    let state = ViewState::load(fleet_dir);
+    app.place = state.place;
+    app.here = std::env::current_dir()
+        .ok()
+        .and_then(|d| crate::fleet::claude::prs::project_at(&d));
+    let handle = tokio::runtime::Handle::current();
+    let res = tokio::task::spawn_blocking(move || ui_loop(app, client, handle, tx, rx))
+        .await
+        .context("view task")?;
+    follower.abort();
+    ViewState { place: res? }.save(fleet_dir);
+    Ok(())
+}
+
+/// What the view remembers between runs (`view-state.json`): where new sessions go.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ViewState {
+    place: Option<String>,
+}
+
+impl ViewState {
+    fn path(fleet_dir: &Path) -> std::path::PathBuf {
+        fleet_dir.join("view-state.json")
+    }
+
+    fn load(fleet_dir: &Path) -> ViewState {
+        std::fs::read(Self::path(fleet_dir))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, fleet_dir: &Path) {
+        if let Ok(text) = serde_json::to_vec(self) {
+            let _ = crate::fsutil::atomic_write(&Self::path(fleet_dir), &text, 0o600);
+        }
+    }
+}
+
+/// The version `claude --version` prints (`2.1.333 (Claude Code)` gives `2.1.333`).
+fn local_cc_version() -> Option<String> {
+    let out = std::process::Command::new("claude")
+        .arg("--version")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace().next().map(str::to_owned)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn ui_loop(
+    mut app: App,
+    client: Client,
+    rt: tokio::runtime::Handle,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+) -> anyhow::Result<Option<String>> {
+    let (_screen, mut term) = Screen::enter()?;
+    let start = Instant::now();
+    loop {
+        let now = Instant::now();
+        app.tick = (now.duration_since(start).as_millis() / FRAME.as_millis()) as u64;
+        term.draw(|f| ui::render(f, &app, now, now_ms()))?;
+        paint_links(&ui::links(&app, term.get_frame().area()))?;
+
+        let size = term.size()?;
+        let size = Rect::new(0, 0, size.width, size.height);
+        app.page = ui::list_height(&app, size).saturating_sub(1).max(1);
+        let mut action = Action::None;
+        let mut wait = FRAME;
+        while action == Action::None && event::poll(wait)? {
+            wait = Duration::ZERO;
+            let now = Instant::now();
+            action = match event::read()? {
+                Event::Key(k) if k.kind != KeyEventKind::Release => app.handle_key(k, now),
+                Event::Paste(text) => app.paste(&text, now),
+                Event::Mouse(m) => {
+                    let at = ui::pointer_at(&app, size, m.column, m.row);
+                    app.handle_mouse(m.kind, at, now)
+                }
+                _ => Action::None,
+            };
+        }
+        let now = Instant::now();
+        drain(&mut app, &rx, now);
+
+        let mut attach = app.take_pending_attach(now);
+        match action {
+            Action::None => {}
+            Action::Quit => return Ok(app.place),
+            Action::Attach(s) => attach = Some(s),
+            Action::Dispatch {
+                repo,
+                subdir,
+                name,
+                prompt,
+                machine,
+                attach,
+                images,
+            } => {
+                let (c, tx) = (client.clone(), tx.clone());
+                rt.spawn(async move {
+                    let r = match clipboard::load(&images) {
+                        Ok(images) => {
+                            c.dispatch(&client::NewSession {
+                                repo: &repo,
+                                subdir: subdir.as_deref(),
+                                name: &name,
+                                prompt: &prompt,
+                                machine: machine.as_deref(),
+                                attach,
+                                images: &images,
+                            })
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    let _ = tx.send(Msg::Started(Box::new(finished(
+                        "start a session",
+                        r,
+                        |m, r| {
+                            let new = r.job_id.clone().map(|j| (m.to_owned(), j, attach));
+                            (format!("started on {m}"), new)
+                        },
+                    ))));
+                });
+            }
+            Action::Pin(s, pinned) => {
+                let c = client.clone();
+                let id = s.info.session_id.clone();
+                spawn_change(
+                    &rt,
+                    &tx,
+                    s,
+                    "pin",
+                    None,
+                    async move { c.pin(&id, pinned).await },
+                );
+            }
+            Action::Rename(s, name) => {
+                let c = client.clone();
+                let id = s.info.session_id.clone();
+                spawn_change(&rt, &tx, s, "rename", None, async move {
+                    c.rename(&id, &name).await
+                });
+            }
+            Action::Reorder(changes) => {
+                for (s, order) in changes {
+                    let c = client.clone();
+                    let id = s.info.session_id.clone();
+                    spawn_change(&rt, &tx, s, "reorder", None, async move {
+                        c.set_order(&id, order).await
+                    });
+                }
+            }
+            Action::MovePin(s, to) => {
+                let c = client.clone();
+                let id = s.info.session_id.clone();
+                spawn_change(&rt, &tx, s, "reorder", None, async move {
+                    c.move_pin(&id, to).await
+                });
+            }
+            Action::Reply(s, text, images) => {
+                let c = client.clone();
+                let id = s.info.session_id.clone();
+                let sent = format!("sent to {}", s.info.name);
+                spawn_change(&rt, &tx, s, "reply", Some(sent), async move {
+                    c.reply(&id, &text, &clipboard::load(&images)?).await
+                });
+            }
+            Action::OpenUrl(url) => {
+                if !crate::cli::client::open_browser(&url) {
+                    app.set_status(format!("could not open {url}"), true, now);
+                }
+            }
+            Action::PasteImage => match clipboard::read_image(&clipboard::dir()) {
+                Some(path) => app.add_image(path, now),
+                None => app.set_status("no image on the clipboard", true, now),
+            },
+            Action::Stop(s) => {
+                let c = client.clone();
+                let id = s.info.session_id.clone();
+                spawn_change(&rt, &tx, s, "stop", None, async move {
+                    c.session_action(&id, "stop").await
+                });
+            }
+            Action::Remove(sessions) => {
+                for s in sessions {
+                    let c = client.clone();
+                    let id = s.info.session_id.clone();
+                    spawn_change(&rt, &tx, s, "remove", None, async move {
+                        c.session_action(&id, "remove").await
+                    });
+                }
+            }
+        }
+        if let Some(s) = attach {
+            attach_session(&mut term, &mut app, &s)?;
+        }
+    }
+}
+
+fn finished(
+    what: &str,
+    r: anyhow::Result<(String, CommandResult)>,
+    ok: impl FnOnce(&str, &CommandResult) -> (String, Option<(String, String, bool)>),
+) -> Msg {
+    match r {
+        Ok((m, res)) if res.ok => {
+            let (text, open) = ok(&m, &res);
+            Msg::Done {
+                text,
+                error: false,
+                open,
+            }
+        }
+        Ok((m, res)) => Msg::Done {
+            text: format!(
+                "could not {what} on {m}: {}",
+                res.error.unwrap_or_else(|| "refused".into())
+            ),
+            error: true,
+            open: None,
+        },
+        Err(e) => Msg::Done {
+            text: format!("could not {what}: {e:#}"),
+            error: true,
+            open: None,
+        },
+    }
+}
+
+/// Send one session change; a refusal puts the session back as the fleet has it. Success is
+/// silent (the list already shows it) unless `done` says what to report.
+fn spawn_change(
+    rt: &tokio::runtime::Handle,
+    tx: &Sender<Msg>,
+    s: FleetSession,
+    what: &'static str,
+    done: Option<String>,
+    call: impl std::future::Future<Output = anyhow::Result<(String, CommandResult)>> + Send + 'static,
+) {
+    let tx = tx.clone();
+    rt.spawn(async move {
+        let r = call.await;
+        let msg = finished(what, r, |_, _| (done.clone().unwrap_or_default(), None));
+        let msg = match msg {
+            Msg::Done {
+                text, error: true, ..
+            } => Msg::Failed {
+                session_id: s.info.session_id,
+                text,
+            },
+            Msg::Done { .. } if done.is_none() => return,
+            ok => ok,
+        };
+        let _ = tx.send(msg);
+    });
+}
+
+/// Make each PR number on screen an OSC 8 hyperlink by writing it again over itself (ratatui
+/// has no hyperlinks of its own); the cursor is left where the frame put it.
+fn paint_links(links: &[ui::Link]) -> io::Result<()> {
+    use crossterm::style::{Print, ResetColor, SetForegroundColor};
+    if links.is_empty() {
+        return Ok(());
+    }
+    let mut out = io::stdout();
+    crossterm::queue!(out, cursor::SavePosition)?;
+    for l in links {
+        crossterm::queue!(out, cursor::MoveTo(l.x, l.y))?;
+        if let Some(ratatui::style::Color::Rgb(r, g, b)) = l.fg {
+            crossterm::queue!(
+                out,
+                SetForegroundColor(crossterm::style::Color::Rgb { r, g, b })
+            )?;
+        }
+        crossterm::queue!(
+            out,
+            Print(format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", l.url, l.text)),
+            ResetColor
+        )?;
+    }
+    crossterm::queue!(out, cursor::RestorePosition)?;
+    out.flush()
+}
+
+fn drain(app: &mut App, rx: &Receiver<Msg>, now: Instant) {
+    while let Ok(m) = rx.try_recv() {
+        match m {
+            Msg::Snapshot(Some(s)) => {
+                app.connected = true;
+                let here = app.local_machine().map(str::to_owned);
+                for m in s.machines.iter().filter(|m| m.online) {
+                    if let Some(ssh) = m
+                        .ssh
+                        .as_deref()
+                        .filter(|_| here.as_deref() != Some(&m.name))
+                    {
+                        relay::warm_ssh(ssh);
+                    }
+                }
+                app.set_snapshot(s);
+            }
+            Msg::Snapshot(None) => app.connected = false,
+            Msg::CcVersion(v) => app.local_cc = Some(v),
+            Msg::Release(v) => app.set_status(
+                format!("pooltime {v} is out: run `pooltime update`"),
+                false,
+                Instant::now(),
+            ),
+            Msg::Failed { session_id, text } => {
+                app.change_failed(&session_id);
+                app.set_status(text, true, now);
+            }
+            Msg::Done { text, error, open } => {
+                app.set_status(text, error, now);
+                match open {
+                    Some((machine, job, true)) => app.attach_when_listed(machine, job, now),
+                    Some((machine, job, false)) => app.select_when_listed(machine, job, now),
+                    None => {}
+                }
+            }
+            Msg::Started(done) => {
+                if let Msg::Done { text, error, open } = *done {
+                    app.set_status(text, error, now);
+                    app.started(open, now);
+                }
+            }
+        }
+    }
+}
+
+/// Hand the terminal to `claude attach` and take it back when that ends.
+fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::Result<()> {
+    let now = Instant::now();
+    relay::debug_log(&format!("attach requested {} ({})", s.info.name, s.machine));
+    let Some(m) = app.snap.machines.iter().find(|m| m.name == s.machine) else {
+        app.set_status(format!("{} is not in the fleet", s.machine), true, now);
+        return Ok(());
+    };
+    let claude = m.claude_cmd.as_deref().unwrap_or("claude");
+    let local = app.local_machine() == Some(m.name.as_str());
+    let links = app
+        .links
+        .as_ref()
+        .filter(|_| !local)
+        .map(|base| format!("{base}/{}", m.name));
+    relay::debug_log(&format!(
+        "open {} on {} local={local}",
+        s.info.job_id, m.name
+    ));
+    let (argv, cwd) = match (&m.ssh, local) {
+        (_, true) => (relay::local_argv(claude, &s.info.job_id), Some(&s.info.cwd)),
+        (Some(ssh), false) => (
+            relay::ssh_argv(
+                &relay::ssh_mux_opts(),
+                ssh,
+                &s.info.cwd,
+                claude,
+                &s.info.job_id,
+            ),
+            None,
+        ),
+        (None, false) => {
+            app.set_status(
+                format!(
+                    "can't open sessions on {}: it reports no ssh target (pooltime agent set --ssh)",
+                    m.name
+                ),
+                true,
+                now,
+            );
+            return Ok(());
+        }
+    };
+    if !m.online {
+        app.set_status(format!("{} is offline", m.name), true, now);
+        return Ok(());
+    }
+    app.select(&s.info.session_id);
+    // Say what is happening; the terminal keeps this frame up until the session has drawn.
+    app.opening = Some((s.info.name.clone(), s.machine.clone()));
+    term.draw(|f| ui::render(f, app, Instant::now(), now_ms()))?;
+    app.opening = None;
+    // The session sets its own keyboard modes.
+    enhance_keys(false);
+    disable_raw_mode()?;
+    // The list stays on screen until the session has drawn (the relay ends this update).
+    io::stdout().write_all(relay::SYNC_BEGIN)?;
+    execute!(
+        io::stdout(),
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        cursor::Show
+    )?;
+    let started = Instant::now();
+    relay::take_exit_text();
+    let res = relay::attach(&argv, cwd.map(Path::new), links);
+    // A session that ends at once could not be opened: say why instead of flashing back.
+    let quick_exit =
+        matches!(res, Ok(relay::End::Exited)) && started.elapsed() < Duration::from_secs(5);
+    let exit_text = relay::take_exit_text();
+    execute!(io::stdout(), EnterAlternateScreen, Clear(ClearType::All))?;
+    enable_raw_mode()?;
+    enhance_keys(true);
+    // The session turned bracketed paste and mouse reporting off on its way out.
+    execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+    // A fresh terminal forces a full redraw; `Terminal::clear` would ask the terminal for the
+    // cursor position, which times out when keys typed during the attach are still queued.
+    *term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    if let Err(e) = res {
+        app.set_status(format!("attach failed: {e}"), true, Instant::now());
+    } else if quick_exit {
+        let why = if exit_text.is_empty() {
+            "it exited at once".to_owned()
+        } else {
+            exit_text
+        };
+        app.set_status(
+            format!("could not open {}: {why}", s.info.name),
+            true,
+            Instant::now(),
+        );
+    }
+    // Draw the list inside the update the relay began, so the session gives way to it at once.
+    term.draw(|f| ui::render(f, app, Instant::now(), now_ms()))?;
+    let mut out = io::stdout();
+    out.write_all(relay::SYNC_END)?;
+    out.flush()?;
+    // The list is up; now drop the session's late terminal replies (and keys typed meanwhile).
+    relay::settle_input();
+    while event::poll(Duration::ZERO)? {
+        let _ = event::read()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

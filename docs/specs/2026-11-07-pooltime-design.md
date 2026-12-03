@@ -60,12 +60,14 @@ Claude Code profiles. No launcher wanted.
 
 ### Non-goals
 - Windows.
-- A `claude` launcher (no `pooltime` wrapper around `claude`; no permission-mode handling).
+- A `claude` launcher (no `pooltime` wrapper around `claude`; no permission-mode handling). Opt-in fleet
+  mode dispatches background sessions through the `claude` CLI; see `2026-11-30-fleet.md`.
 - The legacy CLI-subprocess backend and the OpenAI-format `/v1/chat/completions` endpoint (it only worked through
   that legacy path). The architecture should allow an OpenAI-format *inbound* adapter later.
 - Alternative routing strategies (`expiring`, `headroom`) — only the default weighted strategy is ported.
 - Long-lived (`setup-token`-style, 1-year, inference-only) tokens — **parked**, see §13.
-- Any telemetry leaving the machine.
+- Any telemetry leaving the machine, except opt-in fleet mode reporting to the user's own server
+  (`2026-11-30-fleet.md`).
 
 ### Anti-goals (would be failure even if it "works")
 - An account dies and nothing tells the user.

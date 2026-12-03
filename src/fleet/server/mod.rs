@@ -1,0 +1,189 @@
+//! The fleet server: JSON over HTTPS under `/fleet/v1`, an in-memory registry of what the agents
+//! report, and the TLS accept loop.
+
+pub mod auth;
+pub mod placement;
+pub mod registry;
+pub mod routes;
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder;
+use hyper_util::service::TowerToHyperService;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
+
+use self::auth::FleetAuth;
+use self::registry::Registry;
+use crate::config::FleetCfg;
+use crate::fleet::proto::Snapshot;
+use crate::fleet::tls;
+
+pub use routes::router;
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// A machine unheard of for this long is offline.
+    pub stale_after: Duration,
+    /// How long a dispatch, stop or remove waits for the agent's result.
+    pub command_wait: Duration,
+    /// The pool's inference URL as machines reach it: when set, a joining machine also gets its
+    /// own proxy key (the daemon's `[fleet] inference_url`).
+    pub inference_url: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            stale_after: Duration::from_secs(15),
+            command_wait: Duration::from_secs(60),
+            inference_url: None,
+        }
+    }
+}
+
+pub struct FleetState {
+    pub auth: FleetAuth,
+    pub settings: Settings,
+    /// The pool this server runs in (admins' pool calls).
+    pub pool: Arc<std::sync::OnceLock<Pool>>,
+    registry: Mutex<Registry>,
+    changed: watch::Sender<u64>,
+}
+
+impl FleetState {
+    pub fn new(auth: FleetAuth, settings: Settings) -> Arc<FleetState> {
+        Self::in_pool(auth, settings, Arc::default())
+    }
+
+    fn in_pool(
+        auth: FleetAuth,
+        settings: Settings,
+        pool: Arc<std::sync::OnceLock<Pool>>,
+    ) -> Arc<FleetState> {
+        Arc::new(FleetState {
+            auth,
+            pool,
+            registry: Mutex::new(Registry::new(settings.stale_after)),
+            settings,
+            changed: watch::channel(0).0,
+        })
+    }
+
+    fn registry(&self) -> MutexGuard<'_, Registry> {
+        self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn bump(&self) {
+        self.changed.send_modify(|v| *v += 1);
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.registry().snapshot(Instant::now())
+    }
+}
+
+/// The daemon's management API as the fleet server calls it.
+pub struct Pool {
+    pub router: axum::Router,
+    pub mgmt_key: String,
+    /// The `Host` its guard expects.
+    pub host: String,
+}
+
+/// A fleet server ready to run: its tokens and keys, certificate and address.
+#[derive(Clone)]
+pub struct Hosted {
+    pub auth: FleetAuth,
+    pub addr: SocketAddr,
+    pub fingerprint: String,
+    tls: Arc<rustls::ServerConfig>,
+    settings: Settings,
+    pool: Arc<std::sync::OnceLock<Pool>>,
+}
+
+impl Hosted {
+    /// Open `fleet.db` and the certificate under `fleet_dir` (made on first use).
+    pub fn open(fleet_dir: &Path, cfg: &FleetCfg) -> anyhow::Result<Hosted> {
+        let advertise = (!cfg.advertise.is_empty()).then_some(cfg.advertise.as_slice());
+        let material = tls::load_or_create(&fleet_dir.join("tls"), advertise)?;
+        Ok(Hosted {
+            auth: FleetAuth::open(&fleet_dir.join("fleet.db"))?,
+            addr: SocketAddr::new(cfg.bind, cfg.port),
+            fingerprint: material.fingerprint.clone(),
+            tls: tls::server_config(&material)?,
+            settings: Settings {
+                inference_url: cfg.inference_url.clone(),
+                ..Settings::default()
+            },
+            pool: Arc::default(),
+        })
+    }
+
+    /// The pool this server runs in: admins' pool calls go to `router` with `mgmt_key`, as if
+    /// sent to the pool's own `port` on loopback.
+    pub fn set_pool(&self, router: axum::Router, mgmt_key: String, port: u16) {
+        let _ = self.pool.set(Pool {
+            router,
+            mgmt_key,
+            host: format!("127.0.0.1:{port}"),
+        });
+    }
+
+    /// Serve on `listener` until the task is dropped.
+    pub async fn serve_on(self, listener: TcpListener) -> std::io::Result<()> {
+        let state = FleetState::in_pool(self.auth, self.settings, self.pool);
+        serve(listener, self.tls, router(state)).await
+    }
+
+    /// Bind, retrying while the port is taken (the generation before this one may still hold
+    /// it), then serve until the task is dropped.
+    pub async fn run(self) {
+        let mut warned = false;
+        let listener = loop {
+            match TcpListener::bind(self.addr).await {
+                Ok(l) => break l,
+                Err(e) => {
+                    if !warned {
+                        tracing::warn!(addr = %self.addr, error = %e, "fleet server cannot bind yet; retrying");
+                        warned = true;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        };
+        tracing::info!(addr = %self.addr, "fleet server listening");
+        if let Err(e) = self.serve_on(listener).await {
+            tracing::warn!(error = %e, "fleet server stopped");
+        }
+    }
+}
+
+/// Serve `router` over TLS on `listener` until the task is dropped.
+pub async fn serve(
+    listener: TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    router: axum::Router,
+) -> std::io::Result<()> {
+    let acceptor = TlsAcceptor::from(tls);
+    loop {
+        let (tcp, _) = listener.accept().await?;
+        let acceptor = acceptor.clone();
+        let service = TowerToHyperService::new(router.clone());
+        tokio::spawn(async move {
+            let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await
+            else {
+                return;
+            };
+            let _ = Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}

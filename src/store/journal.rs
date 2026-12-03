@@ -77,6 +77,9 @@ pub struct RequestRow {
     /// Hash of the working directory the body named (usage attribution; not in API answers).
     #[serde(skip)]
     pub cwd_hash: Option<String>,
+    /// The fleet machine that sent it (by its own proxy key); none for other clients.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
 }
 
 /// One `journal_attempts` row.
@@ -140,8 +143,8 @@ pub fn insert(
     )?;
     tx.execute(
         "INSERT OR REPLACE INTO journal_requests(id, ts, path, model, provider, status, outcome, reason,
-            ttfb_ms, total_ms, input_tokens, output_tokens, cache_read, cache_write, session_hash, cwd_hash)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            ttfb_ms, total_ms, input_tokens, output_tokens, cache_read, cache_write, session_hash, cwd_hash, client)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         params![
             r.id,
             r.ts,
@@ -158,7 +161,8 @@ pub fn insert(
             r.cache_read,
             r.cache_write,
             r.session_hash,
-            r.cwd_hash
+            r.cwd_hash,
+            r.client
         ],
     )?;
     for a in attempts {
@@ -184,7 +188,7 @@ pub fn insert(
 
 const REQUEST_COLS: &str = "r.id, r.ts, r.path, r.model, r.provider, r.status, r.outcome, r.reason,
     r.ttfb_ms, r.total_ms, r.input_tokens, r.output_tokens, r.cache_read, r.cache_write,
-    r.session_hash, r.cwd_hash";
+    r.session_hash, r.cwd_hash, r.client";
 
 fn request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
     Ok(RequestRow {
@@ -204,6 +208,7 @@ fn request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
         cache_write: row.get(13)?,
         session_hash: row.get(14)?,
         cwd_hash: row.get(15)?,
+        client: row.get(16)?,
     })
 }
 
@@ -228,8 +233,8 @@ pub fn list(
     let rows = st.query_map([limit], |row| {
         Ok(RequestSummary {
             request: request_row(row)?,
-            attempts: row.get(16)?,
-            account: row.get(17)?,
+            attempts: row.get(17)?,
+            account: row.get(18)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -551,6 +556,11 @@ impl Journal {
     /// The hash of the working directory the request body named (usage attribution).
     pub fn set_cwd_hash(&self, hash: String) {
         self.with(|d, _| d.row.cwd_hash = Some(hash));
+    }
+
+    /// The fleet machine that sent the request.
+    pub fn set_client(&self, machine: &str) {
+        self.with(|d, _| d.row.client = Some(machine.to_string()));
     }
 
     /// An attempt on `account` starts.

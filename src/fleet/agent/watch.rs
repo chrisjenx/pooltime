@@ -1,0 +1,98 @@
+//! Wakes the report loop as soon as Claude Code changes what a report shows (a session's name,
+//! colour, state, order or pins), instead of on the next tick, the way `claude agents` follows
+//! its own files.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use tokio::sync::Notify;
+
+/// Watch `<config>/jobs` and call `wake` on each change to a session's `state.json` or
+/// `stateOrder`, the pins, or a session folder coming or going. `None` while the folder doesn't
+/// exist yet (no session has run) or can't be watched; the report loop's tick still runs.
+pub fn start(jobs: &Path, wake: Arc<Notify>) -> Option<RecommendedWatcher> {
+    if !jobs.is_dir() {
+        return None;
+    }
+    let root = jobs.to_path_buf();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if res.is_ok_and(|e| e.paths.iter().any(|p| relevant(&root, p))) {
+            wake.notify_one();
+        }
+    })
+    .map_err(|e| tracing::warn!("can't watch the session files: {e}"))
+    .ok()?;
+    watcher
+        .watch(jobs, RecursiveMode::Recursive)
+        .map_err(|e| tracing::warn!("can't watch {}: {e}", jobs.display()))
+        .ok()?;
+    Some(watcher)
+}
+
+/// Whether a change at `path` can change a report: `<jobs>/<id>` itself, its `state.json` or
+/// `stateOrder`, or `<jobs>/pins.json`. Transcripts and temporary files are ignored, since they
+/// change all the time while a session works.
+fn relevant(jobs: &Path, path: &Path) -> bool {
+    // FSEvents reports `/private/var/...` for `/var/...`; compare from `jobs/` on.
+    let rel: PathBuf = match path.strip_prefix(jobs) {
+        Ok(r) => r.to_path_buf(),
+        Err(_) => match path
+            .to_string_lossy()
+            .rfind("/jobs/")
+            .map(|i| PathBuf::from(&path.to_string_lossy()[i + 6..]))
+        {
+            Some(r) => r,
+            None => return false,
+        },
+    };
+    let parts: Vec<_> = rel.components().map(|c| c.as_os_str()).collect();
+    match parts.as_slice() {
+        [one] => *one == "pins.json" || !one.to_string_lossy().contains('.'),
+        [_, file] => *file == "state.json" || *file == "stateOrder",
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_report_changes_count() {
+        let jobs = Path::new("/c/jobs");
+        for p in [
+            "/c/jobs/ab12cd34",
+            "/c/jobs/ab12cd34/state.json",
+            "/c/jobs/ab12cd34/stateOrder",
+            "/c/jobs/pins.json",
+            "/private/c/jobs/ab12cd34/state.json",
+        ] {
+            assert!(relevant(jobs, Path::new(p)), "{p}");
+        }
+        for p in [
+            "/c/jobs/ab12cd34/timeline.jsonl",
+            "/c/jobs/ab12cd34/state.json.tmp.1",
+            "/c/jobs/ab12cd34/tmp/x",
+            "/c/jobs/pins.json.tmp",
+            "/c/other/state.json",
+        ] {
+            assert!(!relevant(jobs, Path::new(p)), "{p}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_state_change_wakes_the_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = dir.path().join("jobs");
+        std::fs::create_dir_all(jobs.join("ab12cd34")).unwrap();
+        let wake = Arc::new(Notify::new());
+        let _w = start(&jobs, wake.clone()).expect("watching");
+        // Let the watcher settle before the change it should see.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        std::fs::write(jobs.join("ab12cd34/state.json"), "{}").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), wake.notified())
+            .await
+            .expect("woken by the change");
+    }
+}

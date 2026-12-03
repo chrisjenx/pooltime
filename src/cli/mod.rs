@@ -3,6 +3,7 @@
 //! `accounts login` (both fall back to working in-process when no daemon is running).
 
 pub mod accounts;
+pub mod agent;
 pub mod client;
 pub mod connect;
 pub mod doctor;
@@ -10,6 +11,7 @@ pub mod import;
 pub mod logs;
 pub mod models;
 pub mod open;
+pub mod server;
 pub mod service;
 pub mod setup;
 pub mod status;
@@ -17,6 +19,7 @@ pub mod statusline;
 pub mod transfer;
 pub mod unlock;
 pub mod update;
+pub mod view;
 
 use std::ffi::OsString;
 use std::net::IpAddr;
@@ -97,6 +100,14 @@ pub enum Command {
         #[arg(long, value_name = "PROFILE_ID")]
         wrap: Option<String>,
     },
+    /// Fleet server: run it and manage which machines and views may join.
+    #[command(subcommand)]
+    Server(server::ServerCmd),
+    /// Fleet agent: join a server and run this machine's Claude Code sessions for it.
+    #[command(subcommand)]
+    Agent(agent::AgentCmd),
+    /// Fleet view: every machine's Claude Code sessions in one terminal screen.
+    View(view::ViewArgs),
     /// Install the latest release (Homebrew or the install script) and move the running service
     /// onto it without closing the port.
     Update(update::UpdateArgs),
@@ -208,6 +219,9 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
             Command::Doctor { no_version_check } => {
                 doctor::run(&paths, &doctor::Options::from_env(no_version_check)).await
             }
+            Command::Server(cmd) => server::run(&paths, cmd).await,
+            Command::Agent(cmd) => agent::run(&paths, cmd).await,
+            Command::View(args) => view::run(&paths, args).await,
             Command::Update(args) => update::run(&paths, args).await,
             Command::Statusline { .. } => unreachable!("handled before the runtime starts"),
         }

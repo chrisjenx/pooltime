@@ -79,6 +79,7 @@ pooltime update                       # latest release, service moved onto it wi
 | [Claude Code profiles](docs/profiles.md) | connect/disconnect, status line, MCP |
 | [Debugging](docs/debugging.md) | find and explain a failed request, debug mode, doctor |
 | [Configuration](docs/configuration.md) | every `config.toml` key and `POOLTIME_*` variable |
+| [Fleet](docs/fleet.md) | preview: sessions on several machines in one terminal (server, agents, view) |
 | [Retention](docs/retention.md) | what is kept on disk and for how long |
 | [Migrating from bro](docs/migrating-from-bro.md) | import and cutover |
 | [Architecture](docs/architecture.md) · [Adding a provider](docs/adding-a-provider.md) · [AGENTS.md](AGENTS.md) | for contributors |

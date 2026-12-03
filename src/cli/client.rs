@@ -13,6 +13,7 @@ use anyhow::{anyhow, bail, Context};
 use serde_json::Value;
 
 use crate::config::{Config, Paths};
+use crate::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
 use crate::server::health::{probe, probe_addr, Probe};
 use crate::server::mgmt::mgmt_key_path;
 
@@ -26,8 +27,12 @@ pub const START_HINT: &str =
 /// The running daemon's address and management API.
 pub struct Client {
     pub addr: SocketAddr,
-    paths: Paths,
+    /// The local home (for the management key); none for a pool reached through the fleet.
+    paths: Option<Paths>,
     http: reqwest::Client,
+    /// A pool reached through its fleet server: the base URL and the admin token sent instead of
+    /// the management key.
+    fleet: Option<(String, String)>,
 }
 
 /// The daemon answering on the configured address, `None` when nothing listens there. Anything
@@ -78,17 +83,59 @@ impl Client {
             .timeout(Duration::from_secs(120))
             .build()
             .context("building the HTTP client")?;
-        Ok(Client { addr, paths, http })
+        Ok(Client {
+            addr,
+            paths: Some(paths),
+            http,
+            fleet: None,
+        })
     }
 
-    /// `http://<addr>`.
+    /// The management API of the pool whose daemon runs the fleet server at `server`, over
+    /// `http` (pinned to its certificate), authorized by an admin `token`.
+    pub fn via_fleet(server: &str, http: reqwest::Client, token: String) -> Client {
+        Client {
+            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            paths: None,
+            http,
+            fleet: Some((
+                format!("{}/fleet/v1/pool", server.trim_end_matches('/')),
+                token,
+            )),
+        }
+    }
+
+    /// `http://<addr>`, or the fleet server's pool URL.
     pub fn base(&self) -> String {
-        format!("http://{}", self.addr)
+        match &self.fleet {
+            Some((base, _)) => base.clone(),
+            None => format!("http://{}", self.addr),
+        }
+    }
+
+    /// Where the pool is, as shown to the user.
+    pub fn label(&self) -> String {
+        match &self.fleet {
+            Some((base, _)) => base.clone(),
+            None => self.addr.to_string(),
+        }
+    }
+
+    /// What requests authenticate with: the management key, or the fleet admin token.
+    fn credential(&self) -> anyhow::Result<String> {
+        match &self.fleet {
+            Some((_, token)) => Ok(token.clone()),
+            None => self.mgmt_key(),
+        }
     }
 
     /// The management key the daemon wrote at start (`run/mgmt.key`).
     pub fn mgmt_key(&self) -> anyhow::Result<String> {
-        let path = mgmt_key_path(&self.paths);
+        let paths = self
+            .paths
+            .as_ref()
+            .context("a pool reached through the fleet has no local management key")?;
+        let path = mgmt_key_path(paths);
         let key = std::fs::read_to_string(&path).with_context(|| {
             format!(
                 "reading the management key at {} (is the daemon using this POOLTIME_HOME?)",
@@ -118,10 +165,11 @@ impl Client {
         let resp = self
             .http
             .get(format!("{}{path}", self.base()))
-            .bearer_auth(self.mgmt_key()?)
+            .bearer_auth(self.credential()?)
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
             .send()
             .await
-            .with_context(|| format!("calling pooltime at {}", self.addr))?;
+            .with_context(|| format!("calling pooltime at {}", self.base()))?;
         let status = resp.status();
         let bytes = resp
             .bytes()
@@ -148,8 +196,11 @@ impl Client {
         auth: bool,
     ) -> anyhow::Result<Value> {
         let mut req = self.http.request(method, format!("{}{path}", self.base()));
-        if auth {
-            req = req.bearer_auth(self.mgmt_key()?);
+        if auth || self.fleet.is_some() {
+            req = req.bearer_auth(self.credential()?);
+        }
+        if self.fleet.is_some() {
+            req = req.header(VERSION_HEADER, PROTOCOL_VERSION.to_string());
         }
         if let Some(b) = body {
             req = req
@@ -159,7 +210,7 @@ impl Client {
         let resp = req
             .send()
             .await
-            .with_context(|| format!("calling pooltime at {}", self.addr))?;
+            .with_context(|| format!("calling pooltime at {}", self.base()))?;
         let status = resp.status();
         let bytes = resp
             .bytes()

@@ -13,13 +13,26 @@ use sha2::{Digest, Sha256};
 use super::AppState;
 use crate::providers::anthropic::anthropic_error;
 
+/// The fleet machine an inference request came from (its own proxy key).
+#[derive(Clone, Debug)]
+pub struct FleetClient(pub String);
+
 /// Inference auth (INV §1): when `proxy_key` is configured, `Authorization: Bearer <key>` or
 /// `x-api-key: <key>` must match, else 401 `authentication_error`. No key configured = open.
+/// A fleet machine's own key is accepted too, and names the machine ([`FleetClient`]).
 pub async fn require_proxy_key(
     State(app): State<Arc<AppState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
+    let machine = app
+        .fleet
+        .as_ref()
+        .and_then(|f| presented_keys(req.headers()).find_map(|k| f.auth.proxy_key_owner(k)));
+    if let Some(name) = machine {
+        req.extensions_mut().insert(FleetClient(name));
+        return next.run(req).await;
+    }
     // An empty key (`proxy_key = ""`, `POOLTIME_PROXY_KEY=`) means "not set", never "match empty".
     // Read per request: `connect` may have just generated the key (no restart needed).
     if let Some(key) = app.proxy_key() {
