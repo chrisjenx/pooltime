@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::fleet::join::redeem;
-use crate::fleet::proto::{CommandResult, Snapshot, PROTOCOL_VERSION, VERSION_HEADER};
+use crate::fleet::proto::{CommandResult, PastedImage, Snapshot, PROTOCOL_VERSION, VERSION_HEADER};
 use crate::fleet::tls;
 use crate::fsutil::atomic_write;
 use crate::sse::SseParser;
@@ -85,6 +85,18 @@ pub async fn join(fleet_dir: &Path, code: &str) -> anyhow::Result<ViewConfig> {
 struct Outcome {
     machine: String,
     result: CommandResult,
+}
+
+/// A new session to start ([`Client::dispatch`]).
+pub struct NewSession<'a> {
+    pub repo: &'a str,
+    pub subdir: Option<&'a str>,
+    pub name: &'a str,
+    pub prompt: &'a str,
+    /// A machine to start it on; else the server places it.
+    pub machine: Option<&'a str>,
+    pub attach: bool,
+    pub images: &'a [PastedImage],
 }
 
 #[derive(Clone)]
@@ -174,18 +186,10 @@ impl Client {
     }
 
     /// Start a session; returns the machine it was placed on and the agent's answer.
-    pub async fn dispatch(
-        &self,
-        repo: &str,
-        subdir: Option<&str>,
-        name: &str,
-        prompt: &str,
-        machine: Option<&str>,
-        attach: bool,
-    ) -> anyhow::Result<(String, CommandResult)> {
+    pub async fn dispatch(&self, new: &NewSession<'_>) -> anyhow::Result<(String, CommandResult)> {
         let body = json!({
-            "repo": repo, "subdir": subdir, "name": name, "prompt": prompt, "machine": machine,
-            "attach": attach
+            "repo": new.repo, "subdir": new.subdir, "name": new.name, "prompt": new.prompt,
+            "machine": new.machine, "attach": new.attach, "images": new.images
         });
         let o = self.command("/dispatch", Some(body)).await?;
         Ok((o.machine, o.result))
@@ -271,6 +275,7 @@ impl Client {
         &self,
         session_id: &str,
         text: &str,
+        images: &[PastedImage],
     ) -> anyhow::Result<(String, CommandResult)> {
         if text.trim().is_empty() {
             bail!("a reply cannot be empty");
@@ -278,7 +283,7 @@ impl Client {
         let o = self
             .command(
                 &format!("/sessions/{session_id}/reply"),
-                Some(json!({ "text": text })),
+                Some(json!({ "text": text, "images": images })),
             )
             .await?;
         Ok((o.machine, o.result))

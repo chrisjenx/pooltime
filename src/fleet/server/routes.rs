@@ -20,8 +20,8 @@ use super::auth::{Principal, Role};
 use super::placement::PlacementError;
 use super::FleetState;
 use crate::fleet::proto::{
-    Command, CommandResult, MachineReport, QueuedCommand, Snapshot, PROTOCOL_VERSION,
-    VERSION_HEADER,
+    capability, Command, CommandResult, MachineReport, PastedImage, QueuedCommand, Snapshot,
+    PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::server::auth::bearer_of;
 
@@ -59,6 +59,8 @@ impl From<super::registry::EnqueueError> for ApiError {
 
 /// A command result can carry a file (base64 of up to the agent's 25 MiB).
 const RESULT_LIMIT: usize = 40 << 20;
+/// A new session or reply can carry pasted images (base64 of a few screenshots).
+const PASTE_LIMIT: usize = 64 << 20;
 
 pub fn router(state: Shared) -> Router {
     Router::new()
@@ -72,10 +74,13 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/files/{machine}", get(file))
         .route("/fleet/v1/sessions", get(sessions))
         .route("/fleet/v1/events", get(events))
-        .route("/fleet/v1/dispatch", post(dispatch))
+        .route(
+            "/fleet/v1/dispatch",
+            post(dispatch).layer(axum::extract::DefaultBodyLimit::max(PASTE_LIMIT)),
+        )
         .route(
             "/fleet/v1/sessions/{session_id}/{action}",
-            post(session_action),
+            post(session_action).layer(axum::extract::DefaultBodyLimit::max(PASTE_LIMIT)),
         )
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
@@ -346,6 +351,8 @@ struct DispatchRequest {
     attach: bool,
     #[serde(default)]
     subdir: Option<String>,
+    #[serde(default)]
+    images: Vec<PastedImage>,
 }
 
 async fn dispatch(
@@ -356,7 +363,12 @@ async fn dispatch(
     authorize(&state, &headers, Role::View)?;
     let (machine, repo) = {
         let mut reg = state.registry();
-        let machine = reg.place(&req.repo, req.machine.as_deref(), Instant::now())?;
+        let needs = if req.images.is_empty() {
+            capability::DISPATCH
+        } else {
+            capability::IMAGES
+        };
+        let machine = reg.place(&req.repo, req.machine.as_deref(), needs, Instant::now())?;
         let repo = reg.repo_name(&machine, &req.repo).unwrap_or(req.repo);
         (machine, repo)
     };
@@ -366,6 +378,7 @@ async fn dispatch(
         prompt: req.prompt,
         attach: req.attach,
         subdir: req.subdir,
+        images: req.images,
     };
     run_command(&state, machine, command).await
 }
@@ -393,6 +406,8 @@ struct PinOrderRequest {
 #[derive(Deserialize)]
 struct ReplyRequest {
     text: String,
+    #[serde(default)]
+    images: Vec<PastedImage>,
 }
 
 /// `body` as `T`, or a 400 naming the expected shape.
@@ -464,6 +479,7 @@ async fn session_action(
             Command::Reply {
                 session_id: session_id.clone(),
                 text: req.text,
+                images: req.images,
             }
         }
         _ => {

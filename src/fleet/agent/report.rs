@@ -40,6 +40,7 @@ pub fn build(
             capability::ORDER,
             capability::REPLY,
             capability::FILES,
+            capability::IMAGES,
         ]
         .map(String::from)
         .to_vec(),
@@ -144,7 +145,7 @@ mod tests {
             .is_some_and(|c| c.ends_with("env X=1 claude")));
         assert_eq!(
             r.capabilities,
-            ["dispatch", "stop", "remove", "pin", "rename", "order", "reply", "files"]
+            ["dispatch", "stop", "remove", "pin", "rename", "order", "reply", "files", "images"]
         );
         assert_eq!(r.protocol, PROTOCOL_VERSION);
     }

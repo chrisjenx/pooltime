@@ -460,6 +460,7 @@ async fn handle(
             name,
             prompt,
             subdir,
+            images,
             ..
         } => {
             let repos = cfg.all_repos();
@@ -476,7 +477,8 @@ async fn handle(
                     cfg.machine
                 )
             })?;
-            let d = cli.dispatch(&dir, name, prompt).await?;
+            let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
+            let d = cli.dispatch(&dir, name, &prompt).await?;
             Ok(CommandResult {
                 ok: true,
                 job_id: Some(d.job_id),
@@ -504,8 +506,13 @@ async fn handle(
             cli.set_session_order(session_id, *order).await?;
             Ok(done(session_id))
         }
-        Command::Reply { session_id, text } => {
-            cli.reply_session(session_id, text).await?;
+        Command::Reply {
+            session_id,
+            text,
+            images,
+        } => {
+            let text = super::images::attach(&super::images::dir(), text, images)?;
+            cli.reply_session(session_id, &text).await?;
             Ok(done(session_id))
         }
         Command::MovePin { session_id, to } => {

@@ -396,6 +396,52 @@ async fn joined_agent_reports_and_serves_dispatch_and_stop() {
 }
 
 #[tokio::test]
+async fn a_pasted_image_reaches_the_session_as_a_file() {
+    let server = Server::new();
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    let agent = spawn_agent(cfg, &fake);
+    let view = View::new(&server).await;
+    eventually("agent report", || async {
+        has_session(&view, "aaaa1111-0000-0000-0000-000000000001").await
+    })
+    .await;
+    let snap = view.snapshot().await.unwrap();
+    assert!(snap.machines[0].capabilities.iter().any(|c| c == "images"));
+
+    let png = b"\x89PNG fake image bytes";
+    let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png);
+    let out = view
+        .post(
+            "/fleet/v1/dispatch",
+            json!({"repo": "app", "name": "look", "prompt": "[Image #1] what is this?",
+                   "images": [{"id": 1, "ext": "png", "data": data}]}),
+        )
+        .await;
+    assert_eq!(out["result"]["ok"], true, "{out}");
+    let call = fake
+        .calls()
+        .lines()
+        .find(|l| l.contains("--bg --name look"))
+        .map(str::to_owned)
+        .expect("claude --bg ran");
+    let path = call
+        .split("[Image: source: ")
+        .nth(1)
+        .and_then(|r| r.split(']').next())
+        .expect("the prompt points at the image");
+    assert!(
+        call.contains("[Image #1] what is this? [Image: source: "),
+        "{call}"
+    );
+    assert_eq!(std::fs::read(path).unwrap(), png);
+    let _ = std::fs::remove_file(path);
+    agent.stop().await;
+}
+
+#[tokio::test]
 async fn a_change_to_a_sessions_files_is_reported_at_once() {
     let server = Server::new();
     let fleet = tempfile::tempdir().unwrap();

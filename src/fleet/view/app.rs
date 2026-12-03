@@ -1,6 +1,7 @@
 //! View state and key handling. Pure: the event loop turns the returned `Action`s into I/O.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -76,6 +77,8 @@ pub enum Action {
         prompt: String,
         machine: Option<String>,
         attach: bool,
+        /// Pasted images the prompt refers to (`[Image #id]`), by id.
+        images: Vec<(u32, PathBuf)>,
     },
     Stop(FleetSession),
     Remove(Vec<FleetSession>),
@@ -85,7 +88,10 @@ pub enum Action {
     Reorder(Vec<(FleetSession, u64)>),
     /// Move a pinned session to this place in its machine's pin list.
     MovePin(FleetSession, u32),
-    Reply(FleetSession, String),
+    /// The text and the pasted images it refers to.
+    Reply(FleetSession, String, Vec<(u32, PathBuf)>),
+    /// Ctrl+V: read an image from the clipboard into what is being typed ([`App::add_image`]).
+    PasteImage,
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +133,9 @@ pub struct App {
     pub peek: bool,
     /// The reply typed in the peek box.
     pub reply: Input,
+    /// Images pasted into the new-session prompt and into the reply, by id.
+    input_images: Vec<(u32, PathBuf)>,
+    reply_images: Vec<(u32, PathBuf)>,
     /// The session being renamed, and the name so far.
     pub renaming: Option<(String, Input)>,
     pub help: bool,
@@ -185,6 +194,8 @@ impl App {
             filter_text: Input::default(),
             peek: false,
             reply: Input::default(),
+            input_images: Vec::new(),
+            reply_images: Vec::new(),
             renaming: None,
             help: false,
             mode: ViewMode::default(),
@@ -587,6 +598,44 @@ impl App {
         }
     }
 
+    /// Put pasted `text` where the user is typing. A pasted (or dropped) image file becomes an
+    /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
+    pub fn paste(&mut self, text: &str, now: Instant) -> Action {
+        if self.renaming.is_none() && !self.finding {
+            if let Some(path) = image_file(text) {
+                self.add_image(path, now);
+                return Action::None;
+            }
+        }
+        let single_line = self.renaming.is_some() || self.finding;
+        let input = self.editing();
+        for c in text.chars().filter(|c| *c != '\r') {
+            input.insert(if single_line && c == '\n' { ' ' } else { c });
+        }
+        Action::None
+    }
+
+    /// Add the image at `path` to the prompt or reply being typed as `[Image #n]`.
+    pub fn add_image(&mut self, path: PathBuf, now: Instant) {
+        if self.renaming.is_some() || self.finding {
+            self.set_status("an image can only go in a prompt or a reply", true, now);
+            return;
+        }
+        let (input, images) = if self.peek {
+            (&mut self.reply, &mut self.reply_images)
+        } else {
+            (&mut self.input, &mut self.input_images)
+        };
+        if input.is_empty() {
+            images.clear();
+        }
+        let id = images.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
+        images.push((id, path));
+        for c in format!("[Image #{id}] ").chars() {
+            input.insert(c);
+        }
+    }
+
     fn editing(&mut self) -> &mut Input {
         if let Some((_, name)) = &mut self.renaming {
             name
@@ -719,6 +768,9 @@ impl App {
             }
             return Some(Action::None);
         }
+        if ctrl && key.code == KeyCode::Char('v') {
+            return Some(Action::PasteImage);
+        }
         Some(match key.code {
             KeyCode::Esc => {
                 self.peek = false;
@@ -735,9 +787,10 @@ impl App {
             KeyCode::Enter => {
                 let s = self.selected_session()?.clone();
                 let text = self.reply.text.trim().to_owned();
+                let images = referenced(&text, std::mem::take(&mut self.reply_images));
                 // The box stays on the session, as in Claude Code, to follow what it does next.
                 self.reply.clear();
-                Action::Reply(s, text)
+                Action::Reply(s, text, images)
             }
             KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => return None,
             KeyCode::Char('x' | 't') if ctrl => return None,
@@ -868,6 +921,9 @@ impl App {
                 self.input.insert('\n');
             }
             return Action::None;
+        }
+        if ctrl && key.code == KeyCode::Char('v') && !self.finding {
+            return Action::PasteImage;
         }
         if self.mode == ViewMode::Machines {
             return self.machines_key(key, now, esc_armed);
@@ -1269,6 +1325,7 @@ impl App {
                 self.set_status("starting…", false, now);
                 let machine = req.machine.clone().or_else(|| self.place.clone());
                 self.show_starting(&req.name(), &repo, machine.clone(), now);
+                let images = referenced(&req.prompt, std::mem::take(&mut self.input_images));
                 Action::Dispatch {
                     repo,
                     subdir,
@@ -1276,6 +1333,7 @@ impl App {
                     prompt: req.prompt,
                     machine,
                     attach,
+                    images,
                 }
             }
             Err(e) => {
@@ -1332,6 +1390,35 @@ impl App {
     pub fn placement_from_mention(&self) -> bool {
         self.new_session().machine.is_some()
     }
+}
+
+/// The images whose `[Image #id]` tag is still in `text`.
+fn referenced(text: &str, images: Vec<(u32, PathBuf)>) -> Vec<(u32, PathBuf)> {
+    images
+        .into_iter()
+        .filter(|(id, _)| text.contains(&format!("[Image #{id}]")))
+        .collect()
+}
+
+/// Image types a session can be sent.
+pub const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+
+/// The image file `text` names, when it is one path (as a terminal pastes a dropped file:
+/// maybe quoted, spaces maybe escaped) to an existing image.
+fn image_file(text: &str) -> Option<PathBuf> {
+    let t = text.trim();
+    let t = t
+        .strip_prefix('\'')
+        .and_then(|r| r.strip_suffix('\''))
+        .or_else(|| t.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
+        .map_or_else(|| t.replace("\\ ", " "), str::to_owned);
+    let t = t.strip_prefix("file://").unwrap_or(&t);
+    if !t.starts_with('/') || t.contains('\n') {
+        return None;
+    }
+    let path = Path::new(t);
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    (IMAGE_EXTS.contains(&ext.as_str()) && path.is_file()).then(|| path.to_path_buf())
 }
 
 /// Keys that add a line to what is being typed, as in Claude Code: Shift+Enter (in terminals
@@ -1763,6 +1850,59 @@ mod tests {
     }
 
     #[test]
+    fn pasted_text_and_images_go_into_what_is_being_typed() {
+        let (mut a, now) = (app(), Instant::now());
+        let t = tempfile::tempdir().unwrap();
+        let shot = t.path().join("my shot.png");
+        std::fs::write(&shot, b"png").unwrap();
+        let other = t.path().join("b.jpg");
+        std::fs::write(&other, b"jpg").unwrap();
+
+        // Pasted text keeps its lines and never starts the session.
+        assert_eq!(a.paste("fix this\nand that", now), Action::None);
+        assert_eq!(a.input.text, "fix this\nand that");
+        a.input.clear();
+        // A pasted (or dropped) image file becomes an image, as in Claude Code.
+        a.paste(&format!("{}", shot.display()).replace(' ', "\\ "), now);
+        assert_eq!(a.input.text, "[Image #1] ");
+        assert_eq!(
+            a.handle_key(
+                KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+                now
+            ),
+            Action::PasteImage
+        );
+        a.add_image(other.clone(), now);
+        type_text(&mut a, "what changed?", now);
+        assert_eq!(a.input.text, "[Image #1] [Image #2] what changed?");
+        match a.handle_key(key(KeyCode::Enter), now) {
+            Action::Dispatch { prompt, images, .. } => {
+                assert_eq!(prompt, "[Image #1] [Image #2] what changed?");
+                assert_eq!(images, vec![(1, shot.clone()), (2, other.clone())]);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // A reply numbers its own images from 1; one whose tag was deleted is not sent.
+        a.handle_key(key(KeyCode::Char(' ')), now);
+        assert!(a.peek);
+        a.add_image(shot.clone(), now);
+        a.add_image(other.clone(), now);
+        assert_eq!(a.reply.text, "[Image #1] [Image #2] ");
+        for _ in 0.."[Image #2] ".len() {
+            a.handle_key(key(KeyCode::Backspace), now);
+        }
+        type_text(&mut a, "see", now);
+        match a.handle_key(key(KeyCode::Enter), now) {
+            Action::Reply(_, text, images) => {
+                assert_eq!(text, "[Image #1] see");
+                assert_eq!(images, vec![(1, shot.clone())]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn shift_enter_ctrl_j_and_backslash_enter_add_lines() {
         let (mut a, now) = (app(), Instant::now());
         let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
@@ -1792,7 +1932,7 @@ mod tests {
         type_text(&mut a, "now", now);
         let act = a.handle_key(key(KeyCode::Enter), now);
         assert!(
-            matches!(&act, Action::Reply(_, t) if t == "go\non\n\nnow"),
+            matches!(&act, Action::Reply(_, t, _) if t == "go\non\n\nnow"),
             "{act:?}"
         );
     }
@@ -1806,7 +1946,7 @@ mod tests {
         assert_eq!(a.reply.text, "go on");
         assert!(a.input.is_empty());
         let act = a.handle_key(key(KeyCode::Enter), now);
-        assert!(matches!(&act, Action::Reply(s, t) if s.info.session_id == "1" && t == "go on"));
+        assert!(matches!(&act, Action::Reply(s, t, _) if s.info.session_id == "1" && t == "go on"));
         assert!(a.peek && a.reply.is_empty(), "stays on the session");
         a.handle_key(key(KeyCode::Char(' ')), now);
         assert!(!a.peek, "space on an empty reply closes");
@@ -2048,7 +2188,8 @@ mod tests {
                 name: "fix the login".into(),
                 prompt: "fix the login".into(),
                 machine: Some("b".into()),
-                attach: false
+                attach: false,
+                images: vec![],
             }
         );
         assert!(a.input.is_empty());

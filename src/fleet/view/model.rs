@@ -571,12 +571,30 @@ impl NewSession {
 
     /// The session name: the first few words of the prompt.
     pub fn name(&self) -> String {
-        self.prompt
-            .split_whitespace()
+        let words: Vec<&str> = self.prompt.split_whitespace().collect();
+        let mut kept: Vec<&str> = Vec::new();
+        let mut i = 0;
+        // `[Image #1]` tags say nothing about the task.
+        while i < words.len() {
+            if words[i] == "[Image" && words.get(i + 1).is_some_and(|w| is_image_number(w)) {
+                i += 2;
+                continue;
+            }
+            kept.push(words[i]);
+            i += 1;
+        }
+        kept.into_iter()
             .take(NAME_WORDS)
             .collect::<Vec<_>>()
             .join(" ")
     }
+}
+
+/// `#12]`, the second half of an `[Image #12]` tag.
+fn is_image_number(w: &str) -> bool {
+    w.strip_prefix('#')
+        .and_then(|r| r.strip_suffix(']'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Repo names offered by the online machines (all of them, or one machine's).

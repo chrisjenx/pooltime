@@ -17,6 +17,20 @@ pub mod capability {
     pub const ORDER: &str = "order";
     pub const REPLY: &str = "reply";
     pub const FILES: &str = "files";
+    /// Takes images pasted into a new session's prompt or a reply ([`super::PastedImage`]).
+    pub const IMAGES: &str = "images";
+}
+
+/// An image pasted into a prompt or reply, sent with it. `[Image #id]` in the text refers to it;
+/// the agent saves it where the session runs and adds Claude Code's
+/// `[Image: source: <path>]` for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PastedImage {
+    pub id: u32,
+    /// `png`, `jpg`, `jpeg`, `gif` or `webp`.
+    pub ext: String,
+    /// The file, base64.
+    pub data: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -305,6 +319,8 @@ pub enum Command {
         /// A folder inside the repo to start in.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subdir: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<PastedImage>,
     },
     Stop {
         session_id: String,
@@ -329,6 +345,8 @@ pub enum Command {
     Reply {
         session_id: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<PastedImage>,
     },
     /// Move a pinned session to position `to` of Claude Code's pin list.
     MovePin {
@@ -348,6 +366,11 @@ impl Command {
     /// Capability an agent must list to receive this command; `None` for `Unsupported`.
     pub fn capability(&self) -> Option<&'static str> {
         match self {
+            Command::Dispatch { images, .. } | Command::Reply { images, .. }
+                if !images.is_empty() =>
+            {
+                Some(capability::IMAGES)
+            }
             Command::Dispatch { .. } => Some(capability::DISPATCH),
             Command::Stop { .. } => Some(capability::STOP),
             Command::Remove { .. } => Some(capability::REMOVE),
@@ -529,6 +552,7 @@ mod tests {
                 prompt: "p".into(),
                 attach: true,
                 subdir: Some("backend".into()),
+                images: vec![],
             },
             Command::Stop {
                 session_id: "s".into(),
@@ -547,6 +571,7 @@ mod tests {
             Command::Reply {
                 session_id: "s".into(),
                 text: "t".into(),
+                images: vec![],
             },
         ] {
             let v = serde_json::to_value(&cmd).unwrap();
@@ -571,8 +596,33 @@ mod tests {
         let reply = Command::Reply {
             session_id: "s".into(),
             text: "t".into(),
+            images: vec![],
         };
         assert_eq!(reply.capability(), Some("reply"));
+        assert!(!serde_json::to_string(&reply).unwrap().contains("images"));
+        // With a pasted image it needs an agent that takes images, and the image travels.
+        let img = PastedImage {
+            id: 1,
+            ext: "png".into(),
+            data: "aGk=".into(),
+        };
+        let reply = Command::Reply {
+            session_id: "s".into(),
+            text: "[Image #1] this".into(),
+            images: vec![img.clone()],
+        };
+        assert_eq!(reply.capability(), Some("images"));
+        let back: Command = serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();
+        assert_eq!(back, reply);
+        let dispatch = Command::Dispatch {
+            repo: "r".into(),
+            name: "n".into(),
+            prompt: "[Image #1]".into(),
+            attach: false,
+            subdir: None,
+            images: vec![img],
+        };
+        assert_eq!(dispatch.capability(), Some("images"));
     }
 
     #[test]

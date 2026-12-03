@@ -459,7 +459,7 @@ fn help_cells(app: &App) -> [&'static str; 16] {
         "? to close",
         "ctrl+o to choose machine",
         "ctrl+] to leave a session",
-        "",
+        "ctrl+v to paste an image",
         "",
     ]
 }

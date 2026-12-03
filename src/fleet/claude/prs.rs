@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
@@ -25,13 +26,129 @@ const PR_LINK_MARK: &[u8] = br#""type":"pr-link""#;
 
 /// Remembers, per transcript, the PR urls seen so far and how far the file was read, so each
 /// scan only reads what was appended since the last one.
-#[derive(Debug, Default)]
 pub struct PrScanner {
     files: Mutex<HashMap<PathBuf, FileScan>>,
+    /// PRs whose head is a session's branch, per `(owner/repo, branch)`: they count even when
+    /// the transcript has no `pr-link` (a PR opened by a tool rather than `gh pr create`).
+    branches: Arc<Mutex<HashMap<(String, String), BranchScan>>>,
+    /// One branch lookup at a time.
+    looking: Arc<AtomicBool>,
+    lookup: BranchLookup,
     /// `owner/repo` (lower case) of each cwd's origin remote; none when it has no GitHub origin.
     repos: Mutex<HashMap<String, Option<String>>>,
     /// `SessionInfo::project` of each folder sessions were started in.
     projects: Mutex<HashMap<String, String>>,
+}
+
+impl Default for PrScanner {
+    fn default() -> Self {
+        Self::with_lookup(gh_branch_prs)
+    }
+}
+
+impl std::fmt::Debug for PrScanner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrScanner").finish_non_exhaustive()
+    }
+}
+
+/// A PR found by its head branch.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BranchPr {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    /// GitHub's `OPEN`, `MERGED`, `CLOSED` or `DRAFT`.
+    pub state: String,
+}
+
+/// The PRs of `owner/repo` whose head is `branch`, newest first; `None` when GitHub could not
+/// be asked.
+pub type BranchLookup = fn(repo: &str, branch: &str) -> Option<Vec<BranchPr>>;
+
+struct BranchScan {
+    checked: Instant,
+    failed: bool,
+    prs: Vec<BranchPr>,
+}
+
+impl BranchScan {
+    /// Open PRs (or none yet) change soon; merged or closed ones, and failures, rarely.
+    fn stale(&self) -> bool {
+        let live = self.prs.is_empty()
+            || self
+                .prs
+                .iter()
+                .any(|p| p.state == "OPEN" || p.state == "DRAFT");
+        let every = if live && !self.failed {
+            BRANCH_RECHECK
+        } else {
+            BRANCH_RECHECK_SETTLED
+        };
+        self.checked.elapsed() >= every
+    }
+}
+
+const BRANCH_RECHECK: Duration = Duration::from_secs(120);
+const BRANCH_RECHECK_SETTLED: Duration = Duration::from_secs(600);
+const GH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// `gh pr list --head BRANCH` on `repo`.
+fn gh_branch_prs(repo: &str, branch: &str) -> Option<Vec<BranchPr>> {
+    let mut child = std::process::Command::new("gh")
+        .args([
+            "pr",
+            "list",
+            "--repo",
+            repo,
+            "--head",
+            branch,
+            "--state",
+            "all",
+            "--limit",
+            "5",
+            "--json",
+            "number,url,title,state,isDraft",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + GH_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(child.stdout.as_mut()?, &mut out).ok()?;
+    let rows: Vec<Value> = serde_json::from_str(&out).ok()?;
+    Some(
+        rows.iter()
+            .filter_map(|r| {
+                let draft = r["isDraft"].as_bool().unwrap_or(false);
+                let state = r["state"].as_str()?;
+                Some(BranchPr {
+                    number: r["number"].as_u64()?,
+                    url: r["url"].as_str()?.to_owned(),
+                    title: r["title"].as_str().unwrap_or("").to_owned(),
+                    state: if draft && state == "OPEN" {
+                        "DRAFT".into()
+                    } else {
+                        state.to_owned()
+                    },
+                })
+            })
+            .collect(),
+    )
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +162,91 @@ struct FileScan {
 }
 
 impl PrScanner {
+    pub fn with_lookup(lookup: BranchLookup) -> PrScanner {
+        PrScanner {
+            files: Mutex::default(),
+            branches: Arc::default(),
+            looking: Arc::default(),
+            lookup,
+            repos: Mutex::default(),
+            projects: Mutex::default(),
+        }
+    }
+
+    /// What is known of `branch`'s PRs on `repo`, asking GitHub again in the background when
+    /// that is out of date.
+    fn branch_prs(&self, repo: &str, branch: &str) -> Vec<BranchPr> {
+        let key = (repo.to_owned(), branch.to_owned());
+        let map = self.branches.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = map.get(&key).is_none_or(BranchScan::stale);
+        if stale && !self.looking.swap(true, Ordering::AcqRel) {
+            let (branches, looking, lookup) =
+                (self.branches.clone(), self.looking.clone(), self.lookup);
+            let key = key.clone();
+            std::thread::spawn(move || {
+                let found = lookup(&key.0, &key.1);
+                branches.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    key,
+                    BranchScan {
+                        checked: Instant::now(),
+                        failed: found.is_none(),
+                        prs: found.unwrap_or_default(),
+                    },
+                );
+                looking.store(false, Ordering::Release);
+            });
+        }
+        map.get(&key).map(|b| b.prs.clone()).unwrap_or_default()
+    }
+
+    /// Put the PRs of each session's own branch first.
+    fn add_branch_prs(
+        &self,
+        sessions: &mut [(SessionInfo, Option<PathBuf>)],
+        cache: &mut Option<HashMap<String, CacheEntry>>,
+        config_dir: &Path,
+    ) {
+        for (info, _) in sessions.iter_mut() {
+            let Some(branch) = info
+                .worktree_branch
+                .clone()
+                .filter(|b| !matches!(b.as_str(), "" | "main" | "master"))
+            else {
+                continue;
+            };
+            let Some(repo) = self.own_repo(&info.cwd) else {
+                continue;
+            };
+            let found = self.branch_prs(&repo, &branch);
+            let cache = cache.get_or_insert_with(|| read_cache(config_dir));
+            let mut prs: Vec<PrInfo> = found
+                .iter()
+                .filter(|b| !info.prs.iter().any(|p| p.url == b.url))
+                .map(|b| {
+                    let mut p = pr_info(&b.url, cache);
+                    if p.state.is_empty() {
+                        p.state = map_state(&b.state);
+                    }
+                    if p.title.is_empty() {
+                        p.title = b.title.clone();
+                    }
+                    p
+                })
+                .collect();
+            if prs.is_empty() {
+                continue;
+            }
+            prs.append(&mut info.prs);
+            prs.truncate(MAX_PRS);
+            info.prs = prs;
+            info.pr = info.prs.first().map(|p| PrBadge {
+                number: p.number,
+                url: p.url.clone(),
+                state: p.state.clone(),
+            });
+        }
+    }
+
     /// Fill `prs` and `pr` of each session from its transcript (when its job names one) and the
     /// status cache in `config_dir`. Transcripts no session names any more are forgotten.
     pub fn apply(&self, config_dir: &Path, sessions: &mut [(SessionInfo, Option<PathBuf>)]) {
@@ -83,6 +285,8 @@ impl PrScanner {
                 state: p.state.clone(),
             });
         }
+        drop(files);
+        self.add_branch_prs(sessions, &mut cache, config_dir);
     }
 }
 
@@ -451,6 +655,56 @@ mod tests {
             "~/git/personal"
         );
         assert_eq!(scanner.project_of(""), "");
+    }
+
+    fn stub_lookup(repo: &str, branch: &str) -> Option<Vec<BranchPr>> {
+        (repo == "acme/app" && branch == "feat/x").then(|| {
+            vec![BranchPr {
+                number: 7,
+                url: "https://github.com/acme/app/pull/7".into(),
+                title: "Bump deps".into(),
+                state: "OPEN".into(),
+            }]
+        })
+    }
+
+    #[test]
+    fn a_pr_from_the_sessions_branch_counts_without_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("t.jsonl");
+        append(&t, &format!("{}\n", link(A)));
+        let scanner = PrScanner::with_lookup(stub_lookup);
+        scanner
+            .repos
+            .lock()
+            .unwrap()
+            .insert("/work/app".into(), Some("acme/app".into()));
+        let run = |branch: &str| {
+            let mut s = sessions(&t);
+            s[0].0.cwd = "/work/app".into();
+            s[0].0.worktree_branch = Some(branch.into());
+            scanner.apply(dir.path(), &mut s);
+            s
+        };
+        // The lookup runs in the background; a later report has its answer.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let s = loop {
+            let s = run("feat/x");
+            if s[0].0.prs.len() > 1 || std::time::Instant::now() > deadline {
+                break s;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(urls_of(&s), ["https://github.com/acme/app/pull/7", A]);
+        let pr = &s[0].0.prs[0];
+        assert_eq!(
+            (pr.number, pr.state.as_str(), pr.title.as_str()),
+            (7, "open", "Bump deps")
+        );
+        assert_eq!(s[0].0.pr.as_ref().map(|b| b.number), Some(7));
+        // The main branch is never looked up.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(urls_of(&run("main")), [A]);
     }
 
     #[test]

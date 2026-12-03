@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod client;
+pub mod clipboard;
 pub mod input;
 pub mod links;
 pub mod model;
@@ -16,8 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use crossterm::event::{
-    self, Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
@@ -89,6 +90,7 @@ impl Screen {
         let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
         KEYS_ENHANCED.store(enhanced, Ordering::Relaxed);
         enhance_keys(true);
+        execute!(out, EnableBracketedPaste)?;
         let term = Terminal::new(CrosstermBackend::new(out))?;
         Ok((Screen, term))
     }
@@ -97,6 +99,7 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         enhance_keys(false);
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
     }
@@ -225,6 +228,7 @@ fn ui_loop(
             let now = Instant::now();
             action = match event::read()? {
                 Event::Key(k) if k.kind != KeyEventKind::Release => app.handle_key(k, now),
+                Event::Paste(text) => app.paste(&text, now),
                 _ => Action::None,
             };
         }
@@ -243,19 +247,25 @@ fn ui_loop(
                 prompt,
                 machine,
                 attach,
+                images,
             } => {
                 let (c, tx) = (client.clone(), tx.clone());
                 rt.spawn(async move {
-                    let r = c
-                        .dispatch(
-                            &repo,
-                            subdir.as_deref(),
-                            &name,
-                            &prompt,
-                            machine.as_deref(),
-                            attach,
-                        )
-                        .await;
+                    let r = match clipboard::load(&images) {
+                        Ok(images) => {
+                            c.dispatch(&client::NewSession {
+                                repo: &repo,
+                                subdir: subdir.as_deref(),
+                                name: &name,
+                                prompt: &prompt,
+                                machine: machine.as_deref(),
+                                attach,
+                                images: &images,
+                            })
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    };
                     let _ = tx.send(Msg::Started(Box::new(finished(
                         "start a session",
                         r,
@@ -301,14 +311,18 @@ fn ui_loop(
                     c.move_pin(&id, to).await
                 });
             }
-            Action::Reply(s, text) => {
+            Action::Reply(s, text, images) => {
                 let c = client.clone();
                 let id = s.info.session_id.clone();
                 let sent = format!("sent to {}", s.info.name);
                 spawn_change(&rt, &tx, s, "reply", Some(sent), async move {
-                    c.reply(&id, &text).await
+                    c.reply(&id, &text, &clipboard::load(&images)?).await
                 });
             }
+            Action::PasteImage => match clipboard::read_image(&clipboard::dir()) {
+                Some(path) => app.add_image(path, now),
+                None => app.set_status("no image on the clipboard", true, now),
+            },
             Action::Stop(s) => {
                 let c = client.clone();
                 let id = s.info.session_id.clone();
@@ -531,6 +545,8 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     execute!(io::stdout(), EnterAlternateScreen, Clear(ClearType::All))?;
     enable_raw_mode()?;
     enhance_keys(true);
+    // The session turned bracketed paste off on its way out.
+    execute!(io::stdout(), EnableBracketedPaste)?;
     // A fresh terminal forces a full redraw; `Terminal::clear` would ask the terminal for the
     // cursor position, which times out when keys typed during the attach are still queued.
     *term = Terminal::new(CrosstermBackend::new(io::stdout()))?;

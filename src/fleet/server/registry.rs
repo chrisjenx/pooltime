@@ -166,15 +166,21 @@ impl Registry {
         placement::repo_name(&e.report, repo).map(str::to_owned)
     }
 
+    /// Pick a machine for a new session in `repo`; one picked automatically must also list
+    /// `needs` (a forced one that lacks it is refused when the command is queued).
     pub fn place(
         &mut self,
         repo: &str,
         requested: Option<&str>,
+        needs: &str,
         now: Instant,
     ) -> Result<String, PlacementError> {
         let candidates: Vec<Candidate<'_>> = self
             .machines
             .iter()
+            .filter(|(_, e)| {
+                requested.is_some() || e.report.capabilities.iter().any(|c| c == needs)
+            })
             .map(|(name, e)| Candidate {
                 name,
                 report: &e.report,

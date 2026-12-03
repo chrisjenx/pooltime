@@ -201,6 +201,7 @@ machine tag. The line above the input says where the next new session runs
 | type, then `Enter` | start a new session with that prompt |
 | type, then `Opt+Enter` | start it and open it |
 | `Shift+Enter`, `Ctrl+J`, or `\` then `Enter` | new line in the prompt or a quick reply (Shift+Enter needs a terminal that reports it, as in Claude Code) |
+| `Ctrl+V` | paste the clipboard's image into the prompt or a quick reply as `[Image #1]`, as in Claude Code (pasting or dropping an image file does the same); it goes to the machine the session runs on |
 | `@` | mention a repo, folder or machine (completions appear) |
 | `/` | slash command or skill (completions appear) |
 | `Ctrl+O` | choose the machine for new sessions: automatic, then each machine, then automatic again; remembered for the next run |
@@ -215,6 +216,11 @@ machine tag. The line above the input says where the next new session runs
 Readline editing works in the input (`Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Opt+B`,
 `Opt+F`). The mouse wheel moves the cursor; click a row to select it, click it again to open it;
 click a PR number to open it in the browser.
+
+A session's PRs are the ones its transcript links (Claude Code notes each PR it sees opened or
+pushed), plus any PR whose head is the session's own worktree branch, found with `gh pr list` on
+the agent's machine (so a PR opened by a tool or another session still shows). That lookup
+needs `gh` signed in there; without it, only linked PRs show.
 
 ### Opening a session
 
@@ -459,7 +465,9 @@ An agent sends the server, and the server passes to every view:
 Never sent on its own: transcripts, file contents, or the model's output. The agent reads a
 session's transcript on the machine only to find its PR links; only the links leave. A file goes
 to a view only when that view asks for it (a clicked link), through the server, which keeps it in
-memory only while passing it on.
+memory only while passing it on. An image pasted into a prompt or reply goes the other way, from
+the view to the session's machine with that prompt; the agent saves it in a private folder in its
+temp dir.
 
 Text you type in a view does travel: a new session's prompt and a peek reply go view → server →
 agent, because that is how they reach the session. The server keeps them in memory only until the
