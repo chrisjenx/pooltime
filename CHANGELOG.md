@@ -12,6 +12,11 @@
   manifest and enforced by pooltime; secrets are file or Keychain references, never values; each
   plugin has its own key-value store. `pooltime plugin list|install|enable|disable|logs|run`.
   Example plugin: `examples/plugins/session-log`. Rust plugins can use the `pooltime-plugin` crate.
+- Claude Jobs, a built-in plugin (`docs/plugins-slack.md`): a Slack DM card for each Claude Code
+  session on any fleet machine that waits on you, with its latest message and question; answer
+  with buttons, a form or a thread reply, stop, dismiss or watch sessions, and start new ones from
+  the app's Home tab. Reminders, quiet hours from Slack's Do Not Disturb, and cards removed once
+  the session moves on. Replaces the standalone job-pinger tool (migration in the guide).
 - Fleet: agents answer a new `peek` command (`POST /fleet/v1/sessions/{id}/peek`): the session's
   open question, what it said since your last message, its recent tool calls (summaries, redacted,
   never output), images it mentioned and whether a terminal has it open. New sessions can name a

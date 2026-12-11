@@ -10,6 +10,9 @@ allow it, answers, stops or starts sessions.
 > **Preview.** The protocol is versioned (this is version 1) and changes within a version only by
 > adding things, but the plugin system is new.
 
+pooltime ships one plugin: [Claude Jobs](plugins-slack.md), which brings waiting sessions to
+Slack. It uses the same protocol as any other plugin.
+
 ## Quick start
 
 Try the example plugin in [`examples/plugins/session-log`](../examples/plugins/session-log)

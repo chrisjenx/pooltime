@@ -58,6 +58,7 @@ crossterm = "0.29.0"
 vt100 = "0.18"
 notify = "9"
 pooltime-plugin = { path = "crates/pooltime-plugin" }
+pooltime-plugin-slack = { path = "crates/pooltime-plugin-slack" }
 
 [dev-dependencies]
 assert_cmd = "2"
