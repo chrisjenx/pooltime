@@ -17,18 +17,16 @@ pub const DETACH_KEY: u8 = 0x1d;
 const LEFT_KEYS: [&[u8]; 2] = [b"\x1b[D", b"\x1bOD"];
 const LEFT_WINDOW: Duration = Duration::from_secs(8);
 const TAIL_MAX: usize = 4000;
-/// `claude attach`'s own key for leaving a session ("ctrl+z to drop back to your shell"): it
-/// detaches at once, from any screen, keeping what is typed in the prompt.
+/// `claude attach`'s own key for leaving a session ("ctrl+Z to detach"): it detaches at once
+/// from the session's screen, keeping what is typed in the prompt, and never reaches the
+/// session itself. In agent view it does not detach; Esc leaves agent view instead.
 const CTRL_Z: &[u8] = b"\x1a";
-/// After we return, how long `claude attach` gets to leave by itself before it is hung up
-/// (being killed mid-session can make Claude Code restart the session).
-const LEAVE_WAIT: Duration = Duration::from_secs(5);
-/// How long `claude attach` gets to leave after Ctrl+Z (it takes about 0.2 s) before the
-/// older way out, `←` then Esc, is tried.
+const ESC: &[u8] = b"\x1b";
+/// How long `claude attach` gets to leave after Ctrl+Z (it takes about 0.2 s; longer while it
+/// is still attaching) before Ctrl+Z is sent once more. It is never hung up or killed after
+/// that: a session's attach is only ever left with its own keys, so leaving can never stop
+/// or interrupt what the session is doing.
 const DETACH_WAIT: Duration = Duration::from_millis(1500);
-/// Between the `←` that opens agent view and the Esc that leaves it.
-const LEAVE_STEP: Duration = Duration::from_millis(400);
-const KILL_AFTER: Duration = Duration::from_millis(1500);
 /// Replies to terminal queries the child sent land after the relay ends; they are dropped
 /// until the input has been quiet this long, for at most [`SETTLE_MAX`], instead of being
 /// read as typed keys. The terminal answers within milliseconds, so keys typed just after
@@ -523,20 +521,33 @@ pub fn run_pty(
 /// [`run_pty`] for a child already started.
 fn relay(run: Spawned, io: PtyIo, hold: bool, links: Option<&str>) -> io::Result<End> {
     let Spawned { master, mut child } = run;
+    // From here on nothing hangs the child up: should this process die first, the keeper
+    // takes the PTY over and asks the child to leave.
+    let keeper = Keeper::spawn(master.as_raw_fd());
     let hold_until = hold.then(|| Instant::now() + HOLD_MAX);
     let (end, leave) = match pump(master.as_raw_fd(), io, hold_until, links) {
         Ok((end, leave)) => (Ok(end), leave),
-        Err(e) => (Err(e), None),
+        // Our terminal went away: the session's screen was showing.
+        Err(e) => (Err(e), Some(CTRL_Z)),
     };
-    // Leaving must not hold up the screen: the child is shown out of the session in the
-    // background, its output drained, and hung up only if it lingers.
+    // Leaving must not hold up the screen: the child is asked out of the session in the
+    // background and its output drained until it goes, however long that takes.
     std::thread::spawn(move || {
         let left = Instant::now();
-        if let Some(keys) = leave {
-            leave_session(master.as_raw_fd(), &mut child, &keys, left + LEAVE_WAIT);
+        let m = master.as_raw_fd();
+        if let Some(key) = leave {
+            let _ = write_all_fd(m, key);
         }
-        drop(master);
-        reap(&mut child);
+        if let Some(k) = &keeper {
+            k.stand_down();
+        }
+        if leave == Some(CTRL_Z) && !drain_until(m, &mut child, Some(left + DETACH_WAIT)) {
+            // Still attaching when the first one came.
+            let _ = write_all_fd(m, CTRL_Z);
+        }
+        drain_until(m, &mut child, None);
+        let _ = child.wait();
+        drop(keeper);
         debug_log(&format!(
             "attach child gone {:?} after the relay",
             left.elapsed()
@@ -545,30 +556,17 @@ fn relay(run: Spawned, io: PtyIo, hold: bool, links: Option<&str>) -> io::Result
     end
 }
 
-/// Write `keys` to the child one at a time, each after the previous one had its time
-/// ([`DETACH_WAIT`] after Ctrl+Z, else [`LEAVE_STEP`]) and only while the child is still there,
-/// then wait for it to go until `deadline`.
-fn leave_session(m: RawFd, child: &mut Child, keys: &[&[u8]], deadline: Instant) {
-    for (i, k) in keys.iter().enumerate() {
-        if i > 0 {
-            let step = if keys[i - 1] == CTRL_Z {
-                DETACH_WAIT
-            } else {
-                LEAVE_STEP
-            };
-            if drain_until(m, child, Instant::now() + step) {
-                return;
-            }
-        }
-        let _ = write_all_fd(m, k);
-    }
-    drain_until(m, child, deadline);
-}
-
 /// Read and drop the child's output until it exits (true) or `deadline` passes.
-fn drain_until(m: RawFd, child: &mut Child, deadline: Instant) -> bool {
+fn drain_until(m: RawFd, child: &mut Child, deadline: Option<Instant>) -> bool {
     let mut buf = [0u8; 4096];
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+    loop {
+        let left = match deadline {
+            Some(d) => match d.checked_duration_since(Instant::now()) {
+                Some(left) => left,
+                None => return false,
+            },
+            None => Duration::from_millis(100),
+        };
         if matches!(child.try_wait(), Ok(Some(_))) {
             return true;
         }
@@ -582,7 +580,85 @@ fn drain_until(m: RawFd, child: &mut Child, deadline: Instant) -> bool {
             return true;
         }
     }
-    false
+}
+
+/// What a keeper runs: fd 4 is the session's PTY, fd 5 a pipe from the view. A line `-` means
+/// the view has already asked the child to leave; the pipe ending without it means the view
+/// died with the session open, so the keeper sends Ctrl+Z itself. Either way it then drains
+/// the PTY until the child is gone, so the child never gets a hangup.
+const KEEPER_SCRIPT: &str =
+    "IFS= read -r k <&5; [ \"$k\" = - ] || printf '\\032' >&4; exec cat <&4 >/dev/null 2>&1";
+
+/// A small `sh`, in a session of its own (a closing terminal does not reach it), holding a
+/// session's PTY open for as long as the view might not be there to: if the view quits,
+/// crashes or loses its terminal while a session is open or still leaving, `claude attach`
+/// is asked to leave with its own key instead of being hung up. Killed once the child is gone.
+struct Keeper {
+    proc: Child,
+    /// The view's end of the pipe: closing it (this process dying) wakes the keeper.
+    tell: Option<OwnedFd>,
+}
+
+impl Keeper {
+    fn spawn(master: RawFd) -> Option<Keeper> {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors pipe returns.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: pipe returned two fresh descriptors that nothing else owns.
+        let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        for fd in [&r, &w] {
+            // Only the keeper gets the read end (as fd 5); nothing else spawned gets either.
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", KEEPER_SCRIPT])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let read_end = r.as_raw_fd();
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::setsid();
+                // Above 5 first, so neither copy can land on the other's target.
+                let m = libc::fcntl(master, libc::F_DUPFD, 10);
+                let p = libc::fcntl(read_end, libc::F_DUPFD, 10);
+                if m < 0 || p < 0 || libc::dup2(m, 4) < 0 || libc::dup2(p, 5) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                libc::close(m);
+                libc::close(p);
+                Ok(())
+            });
+        }
+        match cmd.spawn() {
+            Ok(proc) => Some(Keeper {
+                proc,
+                tell: Some(w),
+            }),
+            Err(e) => {
+                debug_log(&format!("no keeper for the attach: {e}"));
+                None
+            }
+        }
+    }
+
+    /// The view has asked the child to leave itself.
+    fn stand_down(&self) {
+        if let Some(t) = &self.tell {
+            let _ = write_all_fd(t.as_raw_fd(), b"-\n");
+        }
+    }
+}
+
+impl Drop for Keeper {
+    /// Only once the child is gone: the keeper holds nothing else.
+    fn drop(&mut self) {
+        let _ = self.proc.kill();
+        let _ = self.proc.wait();
+    }
 }
 
 /// Read and drop whatever `fd` already holds, without waiting.
@@ -601,9 +677,20 @@ fn discard_ready(fd: RawFd) {
     }
 }
 
-/// Keys that take `claude attach` out of a session the way a person would: what to write, in
-/// order, after the relay has returned. `None` hangs up at once.
-type Leave = Option<Vec<&'static [u8]>>;
+/// The key that takes `claude attach` out of the session once the relay has returned
+/// ([`leave_key`]); None when there is nothing to send (it has gone, or is already leaving).
+/// Either way the child is then waited for, never hung up.
+type Leave = Option<&'static [u8]>;
+
+/// Ctrl+Z, `claude attach`'s own way out, or Esc when agent view is up (there Ctrl+Z does not
+/// detach, and Esc leaves `claude attach`).
+fn leave_key(screen: &vt100::Screen) -> &'static [u8] {
+    if shows_agent_view(screen.contents().as_bytes()) {
+        ESC
+    } else {
+        CTRL_Z
+    }
+}
 
 /// The relay's ends: keys come from `input`, the session goes to `output`; `size_from` is the
 /// terminal whose size the PTY follows (re-read when `winch` is set).
@@ -682,7 +769,7 @@ fn pump(
         if fds[0].revents != 0 {
             let n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
             if n == 0 {
-                return Ok((End::Detached, None));
+                return Ok((End::Detached, Some(leave_key(screen.screen()))));
             }
             match typed(&buf[..n], left.pressed(), screen.screen()) {
                 Typed::Leave(end, leave) => return Ok((end, leave)),
@@ -704,8 +791,9 @@ fn pump(
             out.cap.child(data);
             screen.process(data);
             if left.saw_agent_view(data, Instant::now()) {
-                write_all_fd(m, b"\x1b")?;
-                return Ok((End::Returned, Some(vec![])));
+                // Agent view is on screen, so the Esc lands there and leaves `claude attach`.
+                write_all_fd(m, ESC)?;
+                return Ok((End::Returned, None));
             }
             let holding_first = reveal.hold_until.is_some();
             reveal.output(now, screen.screen());
@@ -876,7 +964,7 @@ enum Typed {
 /// are dropped: agent view's queries must not arrive as keys.
 fn typed(data: &[u8], after_left: bool, screen: &vt100::Screen) -> Typed {
     if is_detach(data) {
-        return Typed::Leave(End::Detached, Some(vec![CTRL_Z]));
+        return Typed::Leave(End::Detached, Some(leave_key(screen)));
     }
     let data = if after_left {
         strip_terminal_responses(data)
@@ -887,8 +975,7 @@ fn typed(data: &[u8], after_left: bool, screen: &vt100::Screen) -> Typed {
         return Typed::Nothing;
     }
     if LEFT_KEYS.contains(&&data[..]) && prompt_is_empty(screen) {
-        // Leave with `claude attach`'s own key, or failing that, open agent view and leave it.
-        return Typed::Leave(End::Returned, Some(vec![CTRL_Z, LEFT_KEYS[0], b"\x1b"]));
+        return Typed::Leave(End::Returned, Some(CTRL_Z));
     }
     let left_key = LEFT_KEYS
         .iter()
@@ -1177,20 +1264,6 @@ fn discard_input(fd: RawFd, quiet: Duration, max: Duration) {
     }
 }
 
-/// The master is already closed (the child got a hangup); ssh ignores SIGTERM, so kill if it
-/// lingers.
-fn reap(child: &mut Child) {
-    let deadline = Instant::now() + KILL_AFTER;
-    while let Ok(None) = child.try_wait() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
 /// Append a line to the file named by `POOLTIME_VIEW_LOG`, when it is set (attach debugging).
 /// `POOLTIME_VIEW_CAPTURE=<path>`: everything an open session sends (`<path>.child`) and what
 /// the view passes to the terminal (`<path>.term`), appended, for tracking down display faults.
@@ -1388,7 +1461,7 @@ mod tests {
     fn the_session_is_shown_once_its_prompt_box_is_drawn() {
         // The child draws in frames of its own; ours ends only when the box is there.
         let script = format!(
-            "printf 'loading\\033[?2026l'; sleep 0.3; printf '\\r\\n{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n'; sleep 0.3; echo DONE; cat",
+            "printf 'loading\\033[?2026l'; sleep 0.3; printf '\\r\\n{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n'; sleep 0.3; echo DONE; stty raw -echo; head -c 1 >/dev/null",
             rule = "─".repeat(10).replace('─', "\\342\\224\\200")
         );
         let (input, output) = (pipe(), pipe());
@@ -1413,7 +1486,7 @@ mod tests {
     fn a_sequence_cut_where_the_hold_ends_stays_whole() {
         let rule = "─".repeat(10).replace('─', "\\342\\224\\200");
         let script = format!(
-            "printf '{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n\\033['; sleep 0.3; printf '1mX'; sleep 0.3; echo DONE; cat"
+            "printf '{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n\\033['; sleep 0.3; printf '1mX'; sleep 0.3; echo DONE; stty raw -echo; head -c 1 >/dev/null"
         );
         let (input, output) = (pipe(), pipe());
         let h = std::thread::spawn({
@@ -1429,10 +1502,10 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_close_bracket_detaches_and_kills_the_child() {
+    fn ctrl_close_bracket_detaches() {
         let (input, output) = (pipe(), pipe());
         let h = run_in_thread(
-            sh("echo UP; cat"),
+            sh("stty raw -echo; echo UP; head -c 1 >/dev/null"),
             input.r.as_raw_fd(),
             output.w.as_raw_fd(),
         );
@@ -1571,17 +1644,19 @@ mod tests {
     }
 
     #[test]
-    fn left_arrow_at_an_empty_prompt_returns_at_once_then_leaves_the_session_cleanly() {
+    fn left_arrow_at_an_empty_prompt_returns_at_once_and_never_hangs_up() {
         let dir = tempfile::tempdir().unwrap();
-        let got = dir.path().join("got");
+        let (got, alive) = (dir.path().join("got"), dir.path().join("alive"));
         let draw = session(&[""], 0)
             .replace('\x1b', "\\033")
             .replace("\r\n", "\\r\\n");
-        // This child ignores Ctrl+Z, as an attach without that key would.
+        // This child ignores Ctrl+Z, as an attach still attaching would; it reads two keys,
+        // then lives on a while.
         let script = format!(
             "stty raw -echo; printf '{draw}'; printf '\\033%s\\033[10;1HREADY\\033%s' 7 8; \
-             dd bs=1 count=5 2>/dev/null | od -An -tx1 > {}; sleep 5",
-            got.display()
+             dd bs=1 count=2 2>/dev/null | od -An -tx1 > {}; sleep 1; echo yes > {}",
+            got.display(),
+            alive.display()
         );
         let (input, output) = (pipe(), pipe());
         let h = run_in_thread(sh(&script), input.r.as_raw_fd(), output.w.as_raw_fd());
@@ -1594,19 +1669,17 @@ mod tests {
             "{:?}",
             t.elapsed()
         );
-        // Afterwards the child gets Ctrl+Z, and as it stayed, ← and then Esc, as if the person
-        // left it themselves.
+        // Afterwards it gets Ctrl+Z, and as it stayed, Ctrl+Z once more: never `←` or an Esc
+        // that could reach the session, and no hangup however long it stays.
         for _ in 0..40 {
-            if std::fs::read_to_string(&got).is_ok_and(|s| s.split_whitespace().count() == 5) {
+            if alive.exists() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
         let bytes = std::fs::read_to_string(&got).unwrap();
-        assert_eq!(
-            bytes.split_whitespace().collect::<Vec<_>>(),
-            ["1a", "1b", "5b", "44", "1b"]
-        );
+        assert_eq!(bytes.split_whitespace().collect::<Vec<_>>(), ["1a", "1a"]);
+        assert!(alive.exists(), "the child was hung up");
     }
 
     /// A child that writes the first byte it reads, in hex, to a file, then exits.
@@ -1685,7 +1758,7 @@ mod tests {
     fn run_drawing(cols: u16, draw: &str) -> String {
         let script = format!(
             "trap 'printf WINCH' WINCH; {draw}; \
-             i=0; while [ $i -lt 12 ]; do sleep 0.1; i=$((i+1)); done; echo DONE; cat"
+             i=0; while [ $i -lt 12 ]; do sleep 0.1; i=$((i+1)); done; echo DONE; stty raw -echo; head -c 1 >/dev/null"
         );
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         ws.ws_row = 20;
@@ -1746,7 +1819,7 @@ mod tests {
     #[test]
     fn a_screen_without_a_prompt_box_is_shown_once_it_settles() {
         let script = "printf 'Bash command\\r\\n  ls\\r\\nDo you want to proceed?\\r\\n1. Yes\\r\\n2. No\\r\\n'; \
-                      sleep 1; echo DONE; cat";
+                      sleep 1; echo DONE; stty raw -echo; head -c 1 >/dev/null";
         let (input, output) = (pipe(), pipe());
         let h = std::thread::spawn({
             let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
@@ -1876,18 +1949,25 @@ mod tests {
     fn typed_keys_detach_return_or_go_to_the_session() {
         let empty = screen_of(&session(&[""], 0));
         let busy = screen_of(&session(&["fix the bug"], 0));
-        let ctrl_z = Some(vec![CTRL_Z]);
         assert_eq!(
             typed(b"\x1d", false, empty.screen()),
-            Typed::Leave(End::Detached, ctrl_z.clone())
+            Typed::Leave(End::Detached, Some(CTRL_Z))
         );
         assert_eq!(
             typed(b"\x1b[93;5u", true, busy.screen()),
-            Typed::Leave(End::Detached, ctrl_z)
+            Typed::Leave(End::Detached, Some(CTRL_Z))
+        );
+        // In agent view Ctrl+Z does not detach; Esc leaves it.
+        let agent = screen_of(&format!(
+            "\x1b[2J\x1b[H  Sessions\r\n{RULE}\r\n  enter to return"
+        ));
+        assert_eq!(
+            typed(b"\x1d", false, agent.screen()),
+            Typed::Leave(End::Detached, Some(ESC))
         );
         assert_eq!(
             typed(b"\x1b[D", false, empty.screen()),
-            Typed::Leave(End::Returned, Some(vec![CTRL_Z, LEFT_KEYS[0], b"\x1b"]))
+            Typed::Leave(End::Returned, Some(CTRL_Z))
         );
         assert_eq!(
             typed(b"\x1bOD", false, busy.screen()),
@@ -1967,6 +2047,47 @@ mod tests {
         drop(out);
         drop(p.w);
         assert_eq!(read_all(p.r), b"ab\x1b[?2026l\x1b[?2026hc\x1b[?2026h");
+    }
+
+    /// A PTY whose child writes the first key it gets, in hex, to `got`, then exits.
+    fn key_recorder(got: &Path) -> Spawned {
+        let script = format!(
+            "stty raw -echo; echo READY; head -c 1 | od -An -tx1 > {}",
+            got.display()
+        );
+        spawn_pty(&sh(&script), None, None).unwrap()
+    }
+
+    #[test]
+    fn a_keeper_asks_the_child_to_leave_when_the_view_dies() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let mut run = key_recorder(&got);
+        read_until(run.master.as_raw_fd(), "READY");
+        let mut k = Keeper::spawn(run.master.as_raw_fd()).unwrap();
+        // Closing the view's end is what the view dying does.
+        drop(k.tell.take());
+        assert_eq!(wait_for_file(&got), "1a");
+        assert!(run.child.wait().unwrap().success());
+        // With the child gone, the keeper ends by itself.
+        drop(run.master);
+        assert!(k.proc.wait().is_ok());
+    }
+
+    #[test]
+    fn a_keeper_that_stood_down_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let mut run = key_recorder(&got);
+        read_until(run.master.as_raw_fd(), "READY");
+        let mut k = Keeper::spawn(run.master.as_raw_fd()).unwrap();
+        k.stand_down();
+        drop(k.tell.take());
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!got.exists() || std::fs::read_to_string(&got).unwrap().trim().is_empty());
+        write_all_fd(run.master.as_raw_fd(), b"x").unwrap();
+        assert_eq!(wait_for_file(&got), "78");
+        assert!(run.child.wait().unwrap().success());
     }
 
     #[test]

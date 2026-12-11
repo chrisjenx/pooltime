@@ -306,8 +306,15 @@ Opening and leaving are meant to feel like `claude agents`:
 - The list stays on screen until the session has drawn its prompt box (or, with no prompt box,
   a settled screen such as a permission question), then the session replaces it in one frame.
 - The list comes back as soon as you press `←` or `Ctrl+]`. `claude attach` is then told to
-  leave with its own `Ctrl+Z` in the background, keeping anything typed in the prompt, and is
-  hung up only if it is still there 5 seconds later.
+  leave with its own `Ctrl+Z` in the background (`Esc` if agent view is up), keeping anything
+  typed in the prompt.
+
+Leaving never stops what the session is doing. `claude attach` is only ever left with its own
+keys: it is never hung up, signalled or killed, and no key that could interrupt a turn is sent
+to the session. Each open session has a small keeper process (`sh`, in a session of its own)
+holding its terminal: if the view quits, crashes or loses its terminal while a session is open
+or still leaving, the keeper sends `Ctrl+Z` and waits for `claude attach` to go. An attach that
+does not leave is left running, detached, rather than killed.
 
 `POOLTIME_VIEW_LOG=<file>` logs each phase with its time (first output, prompt box, shown,
 list back, child gone), for tracking down a slow open.
