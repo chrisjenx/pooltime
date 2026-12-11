@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Plugins (preview, `docs/plugins.md`): integrations run as separate programs in any language,
+  supervised by the daemon (restart with backoff, `logs/plugin-NAME.log`), speaking a versioned
+  JSON-RPC protocol over stdio. They get session events from every fleet machine (or this machine
+  without a fleet), can peek at a session's open question, latest text and tool calls, and, with
+  the owner's grant, reply to, stop or start sessions. Capabilities are declared in the plugin's
+  manifest and enforced by pooltime; secrets are file or Keychain references, never values; each
+  plugin has its own key-value store. `pooltime plugin list|install|enable|disable|logs|run`.
+  Example plugin: `examples/plugins/session-log`. Rust plugins can use the `pooltime-plugin` crate.
+- Fleet: agents answer a new `peek` command (`POST /fleet/v1/sessions/{id}/peek`): the session's
+  open question, what it said since your last message, its recent tool calls (summaries, redacted,
+  never output), images it mentioned and whether a terminal has it open. New sessions can name a
+  model (`model` on `POST /fleet/v1/dispatch`; older agents ignore it).
+
 ## 1.4.0 - 2026-11-25
 
 ### Added
