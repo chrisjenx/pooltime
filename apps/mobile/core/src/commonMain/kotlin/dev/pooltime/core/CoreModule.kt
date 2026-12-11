@@ -11,6 +11,7 @@ import dev.pooltime.core.store.Preferences
 import dev.pooltime.core.util.debugLog
 import dev.pooltime.core.vm.NewSessionViewModel
 import dev.pooltime.core.vm.OnboardingViewModel
+import dev.pooltime.core.vm.ChatListViewModel
 import dev.pooltime.core.vm.FileViewerViewModel
 import dev.pooltime.core.vm.SessionDetailViewModel
 import dev.pooltime.core.vm.SessionsViewModel
@@ -34,6 +35,9 @@ val coreModule: Module = module {
     single { ConnectionRepository(get(), get()) }
     single { SessionsRepository(get(), get(), cache = get(), log = ::debugLog) }
     single { SettingsRepository(get()) }
+    single { dev.pooltime.core.chat.ChatRepository(get(), get(), get(), get()) }
+    viewModelOf(::ChatListViewModel)
+    viewModel { (id: String) -> dev.pooltime.core.vm.ChatViewModel(id, get()) }
     viewModelOf(::OnboardingViewModel)
     viewModelOf(::SessionsViewModel)
     viewModelOf(::NewSessionViewModel)

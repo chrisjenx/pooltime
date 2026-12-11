@@ -1,0 +1,63 @@
+CREATE TABLE conversation (
+    id TEXT NOT NULL PRIMARY KEY,
+    title TEXT NOT NULL,
+    model TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE message (
+    id TEXT NOT NULL PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    text TEXT NOT NULL,
+    -- JSON array of {"media_type", "data"} (base64), downscaled on the device.
+    images TEXT NOT NULL DEFAULT '[]',
+    -- done | streaming | stopped | error
+    status TEXT NOT NULL DEFAULT 'done',
+    error TEXT
+);
+
+CREATE INDEX message_by_conversation ON message(conversation_id, seq);
+
+conversations:
+SELECT * FROM conversation ORDER BY updated_at DESC;
+
+conversation:
+SELECT * FROM conversation WHERE id = ?;
+
+insertConversation:
+INSERT INTO conversation(id, title, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?);
+
+touchConversation:
+UPDATE conversation SET updated_at = ? WHERE id = ?;
+
+renameConversation:
+UPDATE conversation SET title = ? WHERE id = ?;
+
+setModel:
+UPDATE conversation SET model = ? WHERE id = ?;
+
+deleteConversation {
+    DELETE FROM message WHERE conversation_id = :id;
+    DELETE FROM conversation WHERE id = :id;
+}
+
+messages:
+SELECT * FROM message WHERE conversation_id = ? ORDER BY seq;
+
+nextSeq:
+SELECT COALESCE(MAX(seq), -1) + 1 FROM message WHERE conversation_id = ?;
+
+insertMessage:
+INSERT INTO message(id, conversation_id, seq, role, text, images, status, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+
+updateMessage:
+UPDATE message SET text = ?, status = ?, error = ? WHERE id = ?;
+
+deleteFrom:
+DELETE FROM message WHERE conversation_id = ? AND seq >= ?;
+
+interrupted:
+UPDATE message SET status = 'stopped' WHERE status = 'streaming';

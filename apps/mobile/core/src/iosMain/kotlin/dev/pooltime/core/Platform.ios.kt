@@ -10,4 +10,7 @@ import org.koin.dsl.module
 actual fun platformModule(): Module = module {
     single<FileCache> { IosFileCache() }
     single<SecureStore> { KeychainStore().also { it.wipeIfFreshInstall() } }
+    single<app.cash.sqldelight.db.SqlDriver> {
+        app.cash.sqldelight.driver.native.NativeSqliteDriver(dev.pooltime.core.db.PooltimeDb.Schema, "pooltime.db")
+    }
 }

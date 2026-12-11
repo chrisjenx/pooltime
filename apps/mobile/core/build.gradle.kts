@@ -4,6 +4,7 @@ plugins {
     alias(libs.plugins.kotlin.multiplatform)
     alias(libs.plugins.android.kmp.library)
     alias(libs.plugins.kotlin.serialization)
+    alias(libs.plugins.sqldelight)
 }
 
 kotlin {
@@ -41,15 +42,21 @@ kotlin {
             api(libs.koin.core)
             api(libs.koin.core.viewmodel)
             api(libs.lifecycle.viewmodel)
+            implementation(libs.sqldelight.coroutines)
         }
         androidMain.dependencies {
             implementation(libs.ktor.client.okhttp)
             implementation(libs.okhttp)
             implementation(libs.kotlinx.coroutines.android)
             implementation(libs.koin.android)
+            implementation(libs.sqldelight.android)
         }
         iosMain.dependencies {
             implementation(libs.ktor.client.darwin)
+            implementation(libs.sqldelight.native)
+        }
+        getByName("androidHostTest").dependencies {
+            implementation(libs.sqldelight.jvm)
         }
         commonTest {
             kotlin.srcDir(layout.buildDirectory.dir("generated/fixtures/kotlin"))
@@ -111,4 +118,13 @@ val embedBuiltinCommands by tasks.registering {
 
 tasks.matching { it.name.startsWith("compile") || it.name.contains("SourcesJar", ignoreCase = true) }.configureEach {
     dependsOn(embedBuiltinCommands)
+}
+
+// Conversations on the device (chat).
+sqldelight {
+    databases {
+        create("PooltimeDb") {
+            packageName.set("dev.pooltime.core.db")
+        }
+    }
 }
