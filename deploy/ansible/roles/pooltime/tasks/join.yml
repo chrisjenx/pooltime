@@ -1,0 +1,69 @@
+---
+# Join the mini to the fleet server, once. A join code is single-use and expires after 10 minutes,
+# so it is minted on the server and redeemed on the mini in the same run, one machine at a time.
+# Joined = agent.toml names this machine AND the server lists an active machine token for it.
+# Re-joining revokes the machine's earlier token (and its earlier per-machine proxy key).
+- name: Look for agent.toml
+  ansible.builtin.stat:
+    path: "{{ pooltime_agent_toml }}"
+  register: pooltime_agent_toml_stat
+
+- name: Check that agent.toml names this machine
+  ansible.builtin.command:
+    argv: [grep, -qxF, 'machine = "{{ pooltime_machine_name }}"', "{{ pooltime_agent_toml }}"]
+  register: pooltime_agent_toml_name
+  changed_when: false
+  failed_when: pooltime_agent_toml_name.rc > 1
+  when: pooltime_agent_toml_stat.stat.exists
+
+- name: List the server's tokens
+  ansible.builtin.command:
+    argv: ["{{ pooltime_server_bin }}", server, tokens]
+  environment: "{{ pooltime_server_env }}"
+  delegate_to: "{{ pooltime_server_host }}"
+  run_once: true
+  register: pooltime_server_tokens
+  changed_when: false
+
+- name: Decide whether to join
+  ansible.builtin.set_fact:
+    pooltime_needs_join: >-
+      {{ (pooltime_force_rejoin | bool)
+         or not pooltime_agent_toml_stat.stat.exists
+         or (pooltime_agent_toml_name.rc | default(1)) != 0
+         or (pooltime_server_tokens.stdout_lines
+             | select('match', '^' ~ (pooltime_machine_name | regex_escape) ~ '\s+machine\s+active\s*$')
+             | list | length == 0) }}
+
+- name: Mint a join code and redeem it
+  when: pooltime_needs_join | bool
+  block:
+    - name: Mint a join code on the server
+      ansible.builtin.command:
+        argv: "{{ [pooltime_server_bin, 'server', 'add-machine', pooltime_machine_name]
+                  + (['--url', pooltime_join_url] if pooltime_join_url | length > 0 else []) }}"
+      environment: "{{ pooltime_server_env }}"
+      delegate_to: "{{ pooltime_server_host }}"
+      throttle: 1
+      register: pooltime_join_code
+      changed_when: true
+      no_log: true
+
+    - name: Join the fleet with the code
+      ansible.builtin.command:
+        argv: [pooltime, agent, join, "{{ pooltime_join_code.stdout | trim }}"]
+      environment: "{{ pooltime_env }}"
+      register: pooltime_join
+      changed_when: true
+      no_log: true
+      notify: Restart pooltime agent
+
+  rescue:
+    # no_log hides the error too; say where to look without printing the code.
+    - name: Report the failed join
+      ansible.builtin.fail:
+        msg: >-
+          Joining {{ pooltime_machine_name }} failed (output hidden: it carries the join code).
+          Check that the server is reachable at the join URL and its certificate covers it
+          (pooltime server run --advertise), then re-run, or run `pooltime server add-machine
+          {{ pooltime_machine_name }}` and `pooltime agent join CODE` by hand.

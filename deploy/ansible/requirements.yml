@@ -1,0 +1,6 @@
+---
+collections:
+  - name: community.general     # homebrew, homebrew_tap
+    version: ">=9.0.0"
+  - name: geerlingguy.mac       # Homebrew itself on a fresh Mac (bootstrap.yml only)
+    version: ">=4.0.0"

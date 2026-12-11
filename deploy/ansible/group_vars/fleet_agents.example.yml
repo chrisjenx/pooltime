@@ -1,0 +1,37 @@
+---
+# Copy to group_vars/fleet_agents.yml (gitignored). Defaults and every variable:
+# roles/pooltime/defaults/main.yml. Secrets are files referenced by path (encrypt them with
+# ansible-vault), never values in this file.
+
+# Apple silicon minis.
+pooltime_brew_prefix: /opt/homebrew
+
+# brew (default), script, or cargo (build from git; no auto-update).
+pooltime_install_method: brew
+
+# Repos sessions can start in; clone_url is optional (cloned when the path is missing; needs the
+# mini's SSH key on GitHub).
+pooltime_repos:
+  - name: app
+    path: /Users/me/git/app
+    clone_url: git@github.com:example/app.git
+pooltime_repo_roots:
+  - /Users/me/git
+
+# How a view reaches each mini for `claude attach` (default: <ansible user>@<inventory host>).
+# pooltime_ssh_target: "me@{{ inventory_hostname }}"
+
+pooltime_max_sessions: 8
+pooltime_auto_update: true
+
+# Inference: only when the fleet server does not set [fleet] inference_url. The key file is the
+# pool's proxy_key, encrypted with: ansible-vault encrypt secrets/pool-key
+# pooltime_inference_base_url: http://fleet.example.lan:3460
+# pooltime_inference_token_file: "{{ playbook_dir }}/secrets/pool-key"
+
+# gh sign-in (optional), a vault-encrypted file holding a GitHub token:
+# pooltime_gh_token_file: "{{ playbook_dir }}/secrets/gh-token"
+
+# Where `pooltime view --json` runs for verify.yml: a host with a joined view.
+# pooltime_view_host: localhost
+# pooltime_view_home: ""

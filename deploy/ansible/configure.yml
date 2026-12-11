@@ -1,0 +1,9 @@
+---
+# Repos, SSH target, Claude config dir, agent.toml keys and inference.
+- name: Configure the agents
+  hosts: fleet_agents
+  tasks:
+    - name: Configure
+      ansible.builtin.import_role:
+        name: pooltime
+        tasks_from: configure

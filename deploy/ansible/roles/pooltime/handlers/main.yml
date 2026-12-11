@@ -1,0 +1,15 @@
+---
+# Restart the agent onto changed settings: `agent service install` replaces the launchd job
+# (bootout + bootstrap), only when the service is installed already.
+- name: Check for the agent service before restarting it
+  ansible.builtin.stat:
+    path: "{{ pooltime_agent_plist }}"
+  register: pooltime_handler_plist
+  listen: Restart pooltime agent
+
+- name: Reinstall the agent service
+  ansible.builtin.command: pooltime agent service install
+  environment: "{{ pooltime_env }}"
+  changed_when: true
+  when: pooltime_handler_plist.stat.exists
+  listen: Restart pooltime agent

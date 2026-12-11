@@ -1,0 +1,11 @@
+---
+galaxy_info:
+  role_name: pooltime
+  author: pooltime
+  description: Turn a Mac into a pooltime fleet agent (install, join, configure, service, revoke).
+  license: MIT
+  min_ansible_version: "2.15"
+  platforms:
+    - name: macOS
+      versions: [all]
+dependencies: []

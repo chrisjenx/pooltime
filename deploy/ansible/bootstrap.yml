@@ -1,0 +1,18 @@
+---
+# Command Line Tools, Homebrew, git/gh/jq and Claude Code on each mini. Needs sudo (-K).
+- name: Bootstrap the minis
+  hosts: fleet_agents
+  gather_facts: false
+  tasks:
+    - name: Command Line Tools (before facts)
+      ansible.builtin.import_role:
+        name: pooltime
+        tasks_from: bootstrap_clt
+
+    - name: Gather facts
+      ansible.builtin.setup:
+
+    - name: Homebrew, tools and Claude Code
+      ansible.builtin.import_role:
+        name: pooltime
+        tasks_from: bootstrap

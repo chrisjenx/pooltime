@@ -1,0 +1,9 @@
+---
+# Install and start the agent's launchd service.
+- name: Run the agents as services
+  hosts: fleet_agents
+  tasks:
+    - name: Service
+      ansible.builtin.import_role:
+        name: pooltime
+        tasks_from: service

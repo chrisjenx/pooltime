@@ -1,0 +1,119 @@
+---
+# Agent settings: repos, repo roots, SSH target, Claude config dir (pooltime agent set), the
+# agent.toml keys without a flag, and inference (pooltime agent setup).
+- name: Check that the agent has joined
+  ansible.builtin.stat:
+    path: "{{ pooltime_agent_toml }}"
+  register: pooltime_agent_toml_stat
+
+- name: Fail before joining
+  ansible.builtin.fail:
+    msg: "{{ pooltime_agent_toml }} is missing: run join.yml first."
+  when: not pooltime_agent_toml_stat.stat.exists
+
+- name: Clone repos that are not there yet  # noqa: latest[git] (update: false; the clone is never moved)
+  ansible.builtin.git:
+    repo: "{{ item.clone_url }}"
+    dest: "{{ item.path }}"
+    update: false
+    accept_newhostkey: true
+  environment:
+    PATH: "{{ pooltime_path }}"
+  loop: "{{ pooltime_repos | selectattr('clone_url', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Create the Claude Code config dir
+  ansible.builtin.file:
+    path: "{{ pooltime_claude_config_dir }}"
+    state: directory
+    mode: "0700"
+  when: pooltime_claude_config_dir | length > 0
+
+- name: Apply agent settings (pooltime agent set)
+  vars:
+    pooltime_set_argv: >-
+      {{ ['pooltime', 'agent', 'set']
+         + (['--claude-config-dir', pooltime_claude_config_dir]
+            if pooltime_claude_config_dir | length > 0 else [])
+         + (['--ssh', pooltime_ssh_target] if pooltime_ssh_target | length > 0 else [])
+         + (pooltime_repos | map(attribute='name') | zip(pooltime_repos | map(attribute='path'))
+            | map('join', '=') | map('regex_replace', '^', '--repo=') | list)
+         + (pooltime_repo_roots | map('regex_replace', '^', '--repo-root=') | list)
+         + (['--claude', pooltime_claude_cmd] if pooltime_claude_cmd | length > 0 else [])
+         + (['--probe', pooltime_probe] if pooltime_probe | length > 0 else []) }}
+  # agent set always rewrites agent.toml; report a change only when its content changed.
+  ansible.builtin.shell: |
+    f={{ pooltime_agent_toml | quote }}
+    before=$(shasum -a 256 "$f")
+    {{ pooltime_set_argv | map('quote') | join(' ') }} >/dev/null
+    after=$(shasum -a 256 "$f")
+    [ "$before" = "$after" ] || echo "agent.toml changed"
+  environment: "{{ pooltime_env }}"
+  register: pooltime_agent_set
+  changed_when: "'agent.toml changed' in pooltime_agent_set.stdout"
+  notify: Restart pooltime agent
+
+# `agent set --claude-config-dir ""` is refused by the argument parser, so clear it in the file.
+- name: Clear the Claude config dir when none is wanted
+  ansible.builtin.lineinfile:
+    path: "{{ pooltime_agent_toml }}"
+    regexp: '^claude_config_dir\s*='
+    state: absent
+    mode: "0600"
+  diff: false
+  when: pooltime_claude_config_dir | length == 0
+  notify: Restart pooltime agent
+
+- name: Set agent.toml keys that have no flag
+  ansible.builtin.lineinfile:
+    path: "{{ pooltime_agent_toml }}"
+    regexp: "^{{ item.key }}\\s*="
+    line: "{{ item.key }} = {{ item.value }}"
+    insertbefore: BOF
+    mode: "0600"
+  diff: false
+  loop:
+    - { key: max_sessions, value: "{{ pooltime_max_sessions | int }}" }
+    - { key: auto_update, value: "{{ (pooltime_auto_update | bool) | lower }}" }
+  loop_control:
+    label: "{{ item.key }}"
+  notify: Restart pooltime agent
+
+- name: Point Claude Code at the pool (pooltime agent setup)
+  when:
+    - pooltime_inference_base_url | length > 0
+    - pooltime_inference_token_file | length > 0
+  block:
+    - name: Make a private temp file for the proxy key
+      ansible.builtin.tempfile:
+        state: file
+        suffix: .pool-key
+      register: pooltime_key_tmp
+      changed_when: false
+
+    - name: Copy the proxy key (decrypted when vaulted)
+      ansible.builtin.copy:
+        src: "{{ pooltime_inference_token_file }}"
+        dest: "{{ pooltime_key_tmp.path }}"
+        mode: "0600"
+      changed_when: false
+      no_log: true
+
+    - name: Write ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN into settings.json
+      ansible.builtin.command:
+        argv: "{{ ['pooltime', 'agent', 'setup', '--base-url', pooltime_inference_base_url,
+                   '--auth-token-file', pooltime_key_tmp.path]
+                  + (['--claude-config-dir', pooltime_claude_config_dir]
+                     if pooltime_claude_config_dir | length > 0 else []) }}"
+      environment: "{{ pooltime_env }}"
+      register: pooltime_agent_setup
+      changed_when: pooltime_agent_setup.stdout is match('updated')
+
+  always:
+    - name: Remove the temp proxy key
+      ansible.builtin.file:
+        path: "{{ pooltime_key_tmp.path }}"
+        state: absent
+      changed_when: false
+      when: pooltime_key_tmp.path is defined

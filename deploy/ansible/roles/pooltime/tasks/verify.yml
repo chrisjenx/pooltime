@@ -1,0 +1,29 @@
+---
+# The machine shows online in `pooltime view --json`, from a host with a joined view.
+- name: Wait for the machine to show online in the fleet
+  ansible.builtin.command: pooltime view --json
+  environment: "{{ pooltime_view_env }}"
+  delegate_to: "{{ pooltime_view_host }}"
+  register: pooltime_view_json
+  changed_when: false
+  retries: "{{ pooltime_verify_retries | int }}"
+  delay: "{{ pooltime_verify_delay | int }}"
+  until: >-
+    pooltime_view_json.rc == 0
+    and (pooltime_view_json.stdout | from_json).machines
+        | selectattr('name', 'equalto', pooltime_machine_name)
+        | selectattr('online') | list | length > 0
+
+- name: Show the machine as the fleet sees it
+  vars:
+    pooltime_machine: >-
+      {{ (pooltime_view_json.stdout | from_json).machines
+         | selectattr('name', 'equalto', pooltime_machine_name) | first }}
+  ansible.builtin.debug:
+    msg:
+      machine: "{{ pooltime_machine.name }}"
+      online: "{{ pooltime_machine.online }}"
+      pooltime: "{{ pooltime_machine.pooltime_version | default('?') }}"
+      claude_code: "{{ pooltime_machine.cc_version | default('?') }}"
+      repos: "{{ pooltime_machine.repos | map(attribute='name') | list }}"
+      ssh: "{{ pooltime_machine.ssh }}"
