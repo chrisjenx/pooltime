@@ -94,6 +94,18 @@ See [Retention](retention.md).
 | `notify` | `true` | show desktop notifications (events are recorded either way) |
 | `runway_warn_hours` | `6` | warn (notification, `⚠` in `pooltime status` and the status line) when the runway forecast has the pool out of 7-day quota at least this many hours before capacity comes back; `0` turns the warning off (the forecast is still shown). See [Runway forecast](relogin.md#runway-forecast) |
 
+## `[fleet]`
+
+The fleet server inside the daemon. See [Fleet mode](fleet.md#running-the-server-inside-pooltime-serve).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | run the fleet server with the daemon |
+| `bind` | `127.0.0.1` | IP address the fleet server binds |
+| `port` | `3470` | fleet server port |
+| `advertise` | `[]` | hosts or IPs machines reach the server by; go into its certificate. Empty keeps the last list |
+| `inference_url` | (none) | this pool's inference URL as machines reach it. Set: each joining machine gets its own proxy key and its Claude Code is pointed here |
+
 ## `[[profiles]]`
 
 Written by `pooltime connect`; one entry per connected Claude Code profile. Do not edit by hand

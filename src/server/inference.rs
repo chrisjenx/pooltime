@@ -73,6 +73,9 @@ pub async fn messages(State(app): State<Arc<AppState>>, req: Request) -> Respons
     // handler drops the entry and it is written as `client_cancelled`.
     let journal = Journal::start(app.store.clone(), &request_id, OffsetDateTime::now_utc());
     journal.set_path(req.uri().path());
+    if let Some(c) = req.extensions().get::<super::auth::FleetClient>() {
+        journal.set_client(&c.0);
+    }
     let span = tracing::info_span!("request", request_id = %request_id);
     let (parts, body) = req.into_parts();
     let (raw_body, json) = match read_json(&parts.headers, body).await {

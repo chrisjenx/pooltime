@@ -1,0 +1,853 @@
+//! The fleet agent against the real fleet server (own runtime, real TLS on loopback) and a fake
+//! `claude` shell script.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use pooltime::fleet::agent::{self, AgentConfig};
+use pooltime::fleet::claude::ClaudeCli;
+use pooltime::fleet::proto::{Snapshot, PROTOCOL_VERSION, VERSION_HEADER};
+use pooltime::fleet::server::auth::{FleetAuth, Role, JOIN_TTL};
+use pooltime::fleet::server::{self, FleetState, Settings};
+use pooltime::fleet::tls;
+use serde_json::{json, Value};
+
+use crate::support::procs;
+
+struct Server {
+    dir: Arc<tempfile::TempDir>,
+    port: u16,
+    base: String,
+    fingerprint: String,
+    state: Arc<FleetState>,
+    rt: Option<tokio::runtime::Runtime>,
+}
+
+impl Server {
+    fn start(dir: Arc<tempfile::TempDir>, port: u16) -> Server {
+        let material = tls::load_or_create(&dir.path().join("tls"), None).unwrap();
+        let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
+        let state = FleetState::new(auth, Settings::default());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = {
+            let _guard = rt.enter();
+            let std_l = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            std_l.set_nonblocking(true).unwrap();
+            tokio::net::TcpListener::from_std(std_l).unwrap()
+        };
+        let port = listener.local_addr().unwrap().port();
+        let router = server::router(state.clone());
+        let cfg = tls::server_config(&material).unwrap();
+        rt.spawn(async move {
+            let _ = server::serve(listener, cfg, router).await;
+        });
+        Server {
+            dir,
+            port,
+            base: format!("https://127.0.0.1:{port}"),
+            fingerprint: material.fingerprint,
+            state,
+            rt: Some(rt),
+        }
+    }
+
+    fn new() -> Server {
+        Server::start(Arc::new(tempfile::tempdir().unwrap()), 0)
+    }
+
+    /// Stop the server (dropping every connection) and start it again on the same port, state
+    /// directory and certificate.
+    fn restart(mut self) -> Server {
+        self.rt.take().unwrap().shutdown_background();
+        let port = self.port;
+        let dir = self.dir.clone();
+        std::thread::sleep(Duration::from_millis(200));
+        Server::start(dir, port)
+    }
+
+    fn code(&self, role: Role, name: &str) -> String {
+        self.state
+            .auth
+            .create_join_code(role, name, JOIN_TTL, &self.base, &self.fingerprint)
+            .unwrap()
+    }
+
+    async fn view_token(&self, name: &str) -> String {
+        let jc =
+            pooltime::fleet::server::auth::JoinCode::decode(&self.code(Role::View, name)).unwrap();
+        let client = tls::pinned_client(
+            &tls::join_trust(&self.base, &self.fingerprint)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let v: Value = client
+            .post(format!("{}/fleet/v1/join", self.base))
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .json(&json!({"code": jc.code}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["token"].as_str().unwrap().to_string()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+struct View {
+    client: reqwest::Client,
+    base: String,
+    token: String,
+}
+
+impl View {
+    async fn new(s: &Server) -> View {
+        let pem = tls::join_trust(&s.base, &s.fingerprint).await.unwrap();
+        View {
+            client: tls::pinned_client(&pem).unwrap(),
+            base: s.base.clone(),
+            token: s.view_token("laptop").await,
+        }
+    }
+
+    fn req(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .request(method.parse().unwrap(), format!("{}{path}", self.base))
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .bearer_auth(&self.token)
+    }
+
+    async fn snapshot(&self) -> Option<Snapshot> {
+        self.req("GET", "/fleet/v1/sessions")
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Value {
+        self.req("POST", path)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+}
+
+async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    for _ in 0..150 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+const FAKE_CLAUDE: &str = r#"echo "$PWD|$*" >> "$FAKE_DIR/calls.log"
+case "$1" in
+  --version) echo "2.1.99 (Claude Code)" ;;
+  agents) cat "$FAKE_DIR/agents.json" ;;
+  --bg)
+    cp "$FAKE_DIR/agents-after.json" "$FAKE_DIR/agents.json"
+    printf 'backgrounded · bbbb2222 · placed\n  claude agents ...\n' ;;
+  stop|rm) true ;;
+esac
+"#;
+
+const SESSION_A: &str = r#"{"id":"aaaa1111","sessionId":"aaaa1111-0000-0000-0000-000000000001","name":"first","cwd":"/r","kind":"background","state":"working"}"#;
+const SESSION_B: &str = r#"{"id":"bbbb2222","sessionId":"bbbb2222-0000-0000-0000-000000000002","name":"new","cwd":"/r","kind":"background","state":"working"}"#;
+
+struct Fake {
+    dir: tempfile::TempDir,
+}
+
+impl Fake {
+    fn new() -> Fake {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::write(p.join("claude.sh"), FAKE_CLAUDE).unwrap();
+        std::fs::write(p.join("agents.json"), format!("[{SESSION_A}]")).unwrap();
+        std::fs::write(
+            p.join("agents-after.json"),
+            format!("[{SESSION_A},{SESSION_B}]"),
+        )
+        .unwrap();
+        std::fs::create_dir(p.join("config")).unwrap();
+        Fake { dir }
+    }
+
+    fn argv(&self) -> Vec<String> {
+        vec![
+            "sh".into(),
+            self.dir.path().join("claude.sh").to_string_lossy().into(),
+        ]
+    }
+
+    fn cli(&self) -> ClaudeCli {
+        let mut cli = ClaudeCli::new(self.argv());
+        cli.config_dir = Some(self.dir.path().join("config"));
+        cli.env
+            .insert("FAKE_DIR".into(), self.dir.path().to_string_lossy().into());
+        cli
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("calls.log")).unwrap_or_default()
+    }
+}
+
+struct Agent {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Agent {
+    async fn stop(mut self) {
+        self.stop.take().unwrap().send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), self.task)
+            .await
+            .expect("agent exits on shutdown")
+            .unwrap();
+    }
+}
+
+async fn join_and_configure(
+    server: &Server,
+    name: &str,
+    fake: &Fake,
+    fleet_dir: &Path,
+    repo: &Path,
+) -> AgentConfig {
+    agent::join(fleet_dir, &server.code(Role::Machine, name))
+        .await
+        .unwrap();
+    let mut cfg = AgentConfig::load(fleet_dir).unwrap();
+    assert_eq!(cfg.machine, name);
+    cfg.claude = fake.argv();
+    cfg.ssh = Some(format!("x@{name}.local"));
+    cfg.repos
+        .insert("app".into(), repo.to_string_lossy().into());
+    cfg.save(fleet_dir).unwrap();
+    AgentConfig::load(fleet_dir).unwrap()
+}
+
+fn spawn_agent(cfg: AgentConfig, fake: &Fake) -> Agent {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let cli = fake.cli();
+    let task = tokio::spawn(async move {
+        agent::run(cfg, cli, async {
+            let _ = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+    Agent {
+        stop: Some(tx),
+        task,
+    }
+}
+
+async fn has_session(view: &View, session_id: &str) -> bool {
+    view.snapshot()
+        .await
+        .is_some_and(|s| s.sessions.iter().any(|x| x.info.session_id == session_id))
+}
+
+#[tokio::test]
+async fn joined_agent_reports_and_serves_dispatch_and_stop() {
+    let server = Server::new();
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    assert_eq!(cfg.server, server.base);
+    let mode = std::fs::metadata(AgentConfig::path(fleet.path()))
+        .unwrap()
+        .permissions();
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+        0o600
+    );
+
+    // Ticks too slow to matter here: only a report sent because of a command shows it.
+    let mut cfg = cfg;
+    cfg.report_every = Duration::from_secs(30);
+    let agent = spawn_agent(cfg, &fake);
+    let view = View::new(&server).await;
+    eventually("agent report", || async {
+        has_session(&view, "aaaa1111-0000-0000-0000-000000000001").await
+    })
+    .await;
+
+    let snap = view.snapshot().await.unwrap();
+    let m = &snap.machines[0];
+    assert_eq!(m.name, "mini");
+    assert!(m.online);
+    assert_eq!(m.ssh.as_deref(), Some("x@mini.local"));
+    assert_eq!(m.cc_version.as_deref(), Some("2.1.99"));
+    // The test process's own CLAUDE_CONFIG_DIR may be pinned in front.
+    let cmd = fake.argv().join(" ");
+    assert!(
+        m.claude_cmd
+            .as_deref()
+            .is_some_and(|c| c.ends_with(cmd.as_str())),
+        "{:?}",
+        m.claude_cmd
+    );
+    assert_eq!(m.repos.len(), 1);
+    assert_eq!(m.repos[0].name, "app");
+    assert_eq!(
+        m.pooltime_version.as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    let res = &m.resources;
+    assert!(res.disk_total_bytes.is_some_and(|t| t > 0), "{res:?}");
+    assert!(res.disk_free_bytes <= res.disk_total_bytes);
+    assert!(res.mem_total_bytes.is_some_and(|t| t > 0), "{res:?}");
+    assert!(res.worktrees.is_empty(), "the repo is not a git checkout");
+    for c in ["dispatch", "stop", "remove"] {
+        assert!(m.capabilities.iter().any(|x| x == c));
+    }
+
+    let out = view
+        .post(
+            "/fleet/v1/dispatch",
+            json!({"repo": "app", "name": "task one", "prompt": "do it"}),
+        )
+        .await;
+    assert_eq!(out["machine"], "mini");
+    assert_eq!(out["result"]["ok"], true, "{out}");
+    assert_eq!(
+        out["result"]["session_id"],
+        "bbbb2222-0000-0000-0000-000000000002"
+    );
+    let want_cwd: PathBuf = repo.path().canonicalize().unwrap();
+    assert!(
+        fake.calls().lines().any(|l| {
+            let (cwd, args) = l.split_once('|').unwrap();
+            args == "--bg --name task one -- do it"
+                && Path::new(cwd).canonicalize().unwrap() == want_cwd
+        }),
+        "calls: {}",
+        fake.calls()
+    );
+
+    // The agent reports right after the dispatch, not on its next tick, so a view opening the
+    // new session isn't kept waiting.
+    let reported = async {
+        while !has_session(&view, "bbbb2222-0000-0000-0000-000000000002").await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), reported)
+        .await
+        .expect("the new session is reported at once");
+    let out = view
+        .post(
+            "/fleet/v1/sessions/bbbb2222-0000-0000-0000-000000000002/stop",
+            json!({}),
+        )
+        .await;
+    assert_eq!(out["result"]["ok"], true, "{out}");
+    assert!(fake.calls().lines().any(|l| l.ends_with("|stop bbbb2222")));
+
+    let out = view
+        .post(
+            "/fleet/v1/sessions/aaaa1111-0000-0000-0000-000000000001/remove",
+            json!({}),
+        )
+        .await;
+    assert_eq!(out["result"]["ok"], true, "{out}");
+    assert!(fake.calls().lines().any(|l| l.ends_with("|rm aaaa1111")));
+
+    let out = view
+        .post(
+            "/fleet/v1/dispatch",
+            json!({"repo": "app", "name": "x", "prompt": "y", "machine": "mini"}),
+        )
+        .await;
+    assert_eq!(out["result"]["ok"], true);
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn a_pasted_image_reaches_the_session_as_a_file() {
+    let server = Server::new();
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    let agent = spawn_agent(cfg, &fake);
+    let view = View::new(&server).await;
+    eventually("agent report", || async {
+        has_session(&view, "aaaa1111-0000-0000-0000-000000000001").await
+    })
+    .await;
+    let snap = view.snapshot().await.unwrap();
+    assert!(snap.machines[0].capabilities.iter().any(|c| c == "images"));
+
+    let png = b"\x89PNG fake image bytes";
+    let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png);
+    let out = view
+        .post(
+            "/fleet/v1/dispatch",
+            json!({"repo": "app", "name": "look", "prompt": "[Image #1] what is this?",
+                   "images": [{"id": 1, "ext": "png", "data": data}]}),
+        )
+        .await;
+    assert_eq!(out["result"]["ok"], true, "{out}");
+    let call = fake
+        .calls()
+        .lines()
+        .find(|l| l.contains("--bg --name look"))
+        .map(str::to_owned)
+        .expect("claude --bg ran");
+    let path = call
+        .split("[Image: source: ")
+        .nth(1)
+        .and_then(|r| r.split(']').next())
+        .expect("the prompt points at the image");
+    assert!(
+        call.contains("[Image #1] what is this? [Image: source: "),
+        "{call}"
+    );
+    assert_eq!(std::fs::read(path).unwrap(), png);
+    let _ = std::fs::remove_file(path);
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn a_change_to_a_sessions_files_is_reported_at_once() {
+    let server = Server::new();
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let job = fake.dir.path().join("config/jobs/aaaa1111");
+    std::fs::create_dir_all(&job).unwrap();
+    let mut cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    // Ticks too slow to matter: only the watch on the session files can show the change.
+    cfg.report_every = Duration::from_secs(30);
+    let agent = spawn_agent(cfg, &fake);
+    let view = View::new(&server).await;
+    eventually("agent report", || async {
+        has_session(&view, "aaaa1111-0000-0000-0000-000000000001").await
+    })
+    .await;
+    // Past the start-up reports (a first command poll asks for one more), so only the watch
+    // can show what follows.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // Claude Code renames the session: its listing and its state.json change.
+    std::fs::write(
+        fake.dir.path().join("agents.json"),
+        format!(
+            "[{}]",
+            SESSION_A.replace(r#""name":"first""#, r#""name":"renamed""#)
+        ),
+    )
+    .unwrap();
+    let renamed = async {
+        // Saved again now and then: a busy machine can start delivering file events late.
+        for i in 0u32.. {
+            if i % 10 == 0 {
+                std::fs::write(
+                    job.join("state.json"),
+                    format!(r#"{{"name":"renamed","n":{i}}}"#),
+                )
+                .unwrap();
+            }
+            let snap = view.snapshot().await;
+            if snap.is_some_and(|s| s.sessions.iter().any(|x| x.info.name == "renamed")) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), renamed)
+        .await
+        .expect("the rename is reported at once");
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn agent_reports_pins_prs_and_creation_time_and_serves_pin() {
+    let server = Server::new();
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let config = fake.dir.path().join("config");
+    let job = config.join("jobs/aaaa1111");
+    std::fs::create_dir_all(&job).unwrap();
+    let transcript = fake.dir.path().join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"pr-link\",\"prNumber\":12,\"prUrl\":\"https://github.com/acme/app/pull/12\",\"prRepository\":\"acme/app\",\"timestamp\":\"2026-11-30T10:00:00.000Z\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        job.join("state.json"),
+        json!({"createdAt": "2026-11-30T21:42:11.123Z", "linkScanPath": transcript}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(config.join("jobs/pins.json"), r#"["other","aaaa1111"]"#).unwrap();
+    std::fs::write(
+        config.join("gh-pr-status-cache.json"),
+        r#"{"https://github.com/acme/app/pull/12":{"number":12,"title":"Add it","state":"DRAFT","checks":{"passed":2,"failed":0,"pending":1}}}"#,
+    )
+    .unwrap();
+
+    let cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    let agent = spawn_agent(cfg, &fake);
+    let view = View::new(&server).await;
+    let sid = "aaaa1111-0000-0000-0000-000000000001";
+    eventually("agent report", || async { has_session(&view, sid).await }).await;
+
+    let snap = view.snapshot().await.unwrap();
+    assert!(snap.machines[0].capabilities.iter().any(|c| c == "pin"));
+    let s = &snap.sessions[0].info;
+    assert!(s.pinned);
+    assert_eq!(s.created_at, Some(1_796_074_931_123));
+    assert_eq!(s.prs.len(), 1);
+    assert_eq!(s.prs[0].number, 12);
+    assert_eq!(s.prs[0].title, "Add it");
+    assert_eq!(s.prs[0].state, "draft");
+    assert_eq!(s.prs[0].checks_passed, 2);
+    assert_eq!(s.pr.as_ref().map(|p| p.number), Some(12));
+
+    let out = view
+        .post(
+            &format!("/fleet/v1/sessions/{sid}/pin"),
+            json!({"pinned": false}),
+        )
+        .await;
+    assert_eq!(out["result"]["ok"], true, "{out}");
+    let pins: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(config.join("jobs/pins.json")).unwrap())
+            .unwrap();
+    assert_eq!(pins, ["other"]);
+    eventually("unpinned in the fleet", || async {
+        view.snapshot()
+            .await
+            .is_some_and(|s| !s.sessions[0].info.pinned)
+    })
+    .await;
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn agent_serves_rename_order_and_reply_and_reports_the_changes() {
+    let server = Server::new();
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let config = fake.dir.path().join("config");
+    let job = config.join("jobs/aaaa1111");
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::write(
+        job.join("state.json"),
+        json!({"name": "first", "state": "working", "keep": {"me": 1}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(job.join("stateOrder"), "100").unwrap();
+
+    let cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    let agent = spawn_agent(cfg, &fake);
+    let view = View::new(&server).await;
+    let sid = "aaaa1111-0000-0000-0000-000000000001";
+    eventually("agent report", || async { has_session(&view, sid).await }).await;
+    let snap = view.snapshot().await.unwrap();
+    for c in ["rename", "order", "reply"] {
+        assert!(snap.machines[0].capabilities.iter().any(|x| x == c), "{c}");
+    }
+    assert_eq!(snap.sessions[0].info.order, Some(100));
+
+    let out = view
+        .post(
+            &format!("/fleet/v1/sessions/{sid}/rename"),
+            json!({"name": "renamed"}),
+        )
+        .await;
+    assert_eq!(out["result"]["ok"], true, "{out}");
+    let out = view
+        .post(
+            &format!("/fleet/v1/sessions/{sid}/order"),
+            json!({"order": 1_796_109_999_999u64}),
+        )
+        .await;
+    assert_eq!(out["result"]["ok"], true, "{out}");
+    eventually("rename and order in the fleet", || async {
+        view.snapshot().await.is_some_and(|s| {
+            s.sessions[0].info.name == "renamed"
+                && s.sessions[0].info.order == Some(1_796_109_999_999)
+        })
+    })
+    .await;
+    let state: Value =
+        serde_json::from_str(&std::fs::read_to_string(job.join("state.json")).unwrap()).unwrap();
+    assert_eq!(
+        state,
+        json!({"name": "renamed", "state": "working", "keep": {"me": 1}, "nameSource": "user"})
+    );
+
+    // No background service listens for the fake's config dir: the reply is queued as the next
+    // prompt and the session restarted to deliver it.
+    let out = view
+        .post(
+            &format!("/fleet/v1/sessions/{sid}/reply"),
+            json!({"text": "keep going"}),
+        )
+        .await;
+    assert_eq!(out["result"]["ok"], true, "{out}");
+    let state: Value =
+        serde_json::from_str(&std::fs::read_to_string(job.join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["queuedPrompt"], "keep going");
+    assert!(fake
+        .calls()
+        .lines()
+        .any(|l| l.ends_with("|respawn aaaa1111")));
+
+    // A name with a control character passes the server but the agent refuses it.
+    let out = view
+        .post(
+            "/fleet/v1/sessions/aaaa1111-0000-0000-0000-000000000001/rename",
+            json!({"name": "x\u{7}y"}),
+        )
+        .await;
+    assert_eq!(out["result"]["ok"], false, "{out}");
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn dispatch_to_a_repo_that_vanished_returns_an_error_result() {
+    let server = Server::new();
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    let agent = spawn_agent(cfg, &fake);
+    let view = View::new(&server).await;
+    eventually("agent report", || async {
+        has_session(&view, "aaaa1111-0000-0000-0000-000000000001").await
+    })
+    .await;
+    // Reported while it exists; gone by the time the command arrives.
+    std::fs::remove_dir(repo.path()).unwrap();
+    let out = view
+        .post(
+            "/fleet/v1/dispatch",
+            json!({"repo": "app", "name": "n", "prompt": "p", "machine": "mini"}),
+        )
+        .await;
+    assert_eq!(out["result"]["ok"], false, "{out}");
+    assert!(out["result"]["error"].as_str().unwrap().contains("app"));
+    assert!(!fake.calls().contains("--bg"));
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn agent_survives_a_server_restart_and_reports_again() {
+    let server = Server::new();
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    let agent = spawn_agent(cfg, &fake);
+    let view = View::new(&server).await;
+    eventually("first report", || async {
+        has_session(&view, "aaaa1111-0000-0000-0000-000000000001").await
+    })
+    .await;
+
+    let server = server.restart();
+    let view = View {
+        base: server.base.clone(),
+        ..view
+    };
+    eventually("report after restart", || async {
+        has_session(&view, "aaaa1111-0000-0000-0000-000000000001").await
+    })
+    .await;
+    let out = view
+        .post(
+            "/fleet/v1/dispatch",
+            json!({"repo": "app", "name": "n", "prompt": "p"}),
+        )
+        .await;
+    assert_eq!(out["result"]["ok"], true, "{out}");
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn join_refuses_a_view_code_and_a_bad_fingerprint() {
+    let server = Server::new();
+    let fleet = tempfile::tempdir().unwrap();
+    let err = agent::join(fleet.path(), &server.code(Role::View, "laptop"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not a machine"), "{err:#}");
+    assert!(!AgentConfig::path(fleet.path()).exists());
+
+    let jc = pooltime::fleet::server::auth::JoinCode {
+        url: server.base.clone(),
+        fingerprint: "00".repeat(32),
+        code: "x".into(),
+    };
+    assert!(agent::join(fleet.path(), &jc.encode()).await.is_err());
+    assert!(!AgentConfig::path(fleet.path()).exists());
+}
+
+#[tokio::test]
+async fn set_takes_claude_as_one_string_and_keeps_later_flags() {
+    let server = Server::new();
+    let home = tempfile::tempdir().unwrap();
+    let fleet = home.path().join("fleet");
+    agent::join(&fleet, &server.code(Role::Machine, "mini"))
+        .await
+        .unwrap();
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+    c.stdin(std::process::Stdio::null())
+        .env("POOLTIME_HOME", home.path())
+        .args([
+            "agent",
+            "set",
+            "--claude",
+            "/opt/cc --flag",
+            "--ssh",
+            "me@mini",
+            "--repo",
+            "demo=/tmp/demo",
+            "--probe",
+            "echo 1",
+        ]);
+    let out = procs::output(&mut c);
+    assert!(out.status.success(), "{out:?}");
+    let cfg = AgentConfig::load(&fleet).unwrap();
+    assert_eq!(cfg.claude, ["/opt/cc", "--flag"]);
+    assert_eq!(cfg.ssh.as_deref(), Some("me@mini"));
+    assert_eq!(cfg.repos.get("demo").map(String::as_str), Some("/tmp/demo"));
+    assert_eq!(cfg.custom_probe, Some(vec!["echo".into(), "1".into()]));
+}
+
+#[test]
+fn setup_writes_env_keeping_other_settings_and_never_prints_the_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("claude");
+    std::fs::create_dir(&cfg).unwrap();
+    std::fs::write(
+        cfg.join("settings.json"),
+        "{\n  \"zeta\": 1,\n  \"env\": {\n    \"KEEP\": \"yes\"\n  },\n  \"alpha\": [true]\n}\n",
+    )
+    .unwrap();
+    let token_file = dir.path().join("token");
+    std::fs::write(&token_file, "sekrit-token\n").unwrap();
+    let home = dir.path().join("home");
+    let args = |base: &str| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        c.stdin(std::process::Stdio::null())
+            .env("POOLTIME_HOME", &home)
+            .args(["agent", "setup", "--base-url", base, "--auth-token-file"])
+            .arg(&token_file)
+            .arg("--claude-config-dir")
+            .arg(&cfg);
+        c
+    };
+
+    let mut c = args("http://127.0.0.1:9");
+    let out = procs::output(&mut c);
+    assert!(out.status.success(), "{out:?}");
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!shown.contains("sekrit-token"));
+    let text = std::fs::read_to_string(cfg.join("settings.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["env"]["KEEP"], "yes");
+    assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:9");
+    assert_eq!(v["env"]["ANTHROPIC_AUTH_TOKEN"], "sekrit-token");
+    assert!(text.find("zeta").unwrap() < text.find("env").unwrap());
+    assert!(text.find("env").unwrap() < text.find("alpha").unwrap());
+
+    let mut c = args("http://127.0.0.1:9");
+    let out = procs::output(&mut c);
+    assert!(out.status.success());
+    assert_eq!(
+        std::fs::read_to_string(cfg.join("settings.json")).unwrap(),
+        text
+    );
+    assert!(!home.join("fleet").exists());
+}
+
+#[tokio::test]
+async fn a_view_link_serves_a_remote_repo_file_and_refuses_others() {
+    let server = Server::new();
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo.path().join("build")).unwrap();
+    std::fs::write(repo.path().join("build/shot.png"), b"\x89PNG fake").unwrap();
+    let fake = Fake::new();
+    let cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    let agent = spawn_agent(cfg, &fake);
+    let view = View::new(&server).await;
+    eventually("agent report", || async {
+        view.snapshot()
+            .await
+            .is_some_and(|s| !s.machines.is_empty())
+    })
+    .await;
+
+    let cert = fleet.path().join("view.pem");
+    std::fs::write(
+        &cert,
+        tls::join_trust(&server.base, &server.fingerprint)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let client =
+        pooltime::fleet::view::client::Client::new(&pooltime::fleet::view::client::ViewConfig {
+            server: server.base.clone(),
+            token: server.view_token("laptop").await,
+            name: "laptop".into(),
+            cert,
+        })
+        .unwrap();
+    let base = pooltime::fleet::view::links::serve(client).await.unwrap();
+    let get = |path: std::path::PathBuf| {
+        let url = format!("{base}/mini{}", path.canonicalize().unwrap().display());
+        async move { reqwest::get(url).await.unwrap() }
+    };
+    let r = get(repo.path().join("build/shot.png")).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "image/png");
+    assert_eq!(&r.bytes().await.unwrap()[..], b"\x89PNG fake");
+    let r = get(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).await;
+    assert_eq!(r.status(), 404, "outside the repos and temp folders");
+    agent.stop().await;
+}

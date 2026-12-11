@@ -2435,6 +2435,48 @@ mod inference {
     }
 
     #[tokio::test]
+    async fn a_fleet_machine_key_is_accepted_and_named_in_the_journal() {
+        let fake = FakeAnthropic::start().await;
+        fake.script(MESSAGES, vec![Reply::json(200, &ok_message(1, 1))]);
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = pooltime::fleet::server::Hosted::open(
+            dir.path(),
+            &pooltime::config::FleetCfg::default(),
+        )
+        .unwrap();
+        let key = fleet.auth.issue_proxy_key("mini").unwrap();
+        let pool = Pool::new();
+        let booted = pool
+            .boot(Boot {
+                proxy_key: Some("k".into()),
+                fleet: Some(fleet.clone()),
+                ..Boot::default().provider(anthropic(&pool, &fake))
+            })
+            .await;
+        let r = post_with(booted.addr, &simple_body(), &[("x-api-key", key.as_str())]).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let id = r.header(REQUEST_ID_HEADER).unwrap().to_string();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let row = loop {
+            let id = id.clone();
+            let got = booted
+                .app
+                .store
+                .read(move |c| pooltime::store::journal::get(c, &id))
+                .unwrap();
+            if let Some((row, _)) = got {
+                break row;
+            }
+            assert!(std::time::Instant::now() < deadline, "no journal row");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(row.client.as_deref(), Some("mini"));
+        fleet.auth.revoke("mini").unwrap();
+        let r = post_with(booted.addr, &simple_body(), &[("x-api-key", key.as_str())]).await;
+        assert_eq!(r.status, 401);
+    }
+
+    #[tokio::test]
     async fn request_id_header_on_every_response() {
         let fake = FakeAnthropic::start().await;
         fake.script(MESSAGES, vec![Reply::json(200, &ok_message(1, 1))]);

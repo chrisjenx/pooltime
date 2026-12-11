@@ -352,7 +352,7 @@ pub async fn run(client: &Client, json: bool) -> anyhow::Result<i32> {
                 &status,
                 burn.as_ref(),
                 projects.as_ref(),
-                &client.addr.to_string(),
+                &client.label(),
                 local_offset(OffsetDateTime::now_utc()),
             )
         );

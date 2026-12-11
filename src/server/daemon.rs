@@ -115,6 +115,12 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
     let mcp_key = crate::mcp::ensure_mcp_key(&paths)?;
     let fixture_state = load_fixture_state()?;
     let upstream = Arc::new(Upstream::new());
+    let fleet = cfg
+        .fleet
+        .enabled
+        .then(|| crate::fleet::server::Hosted::open(&paths.fleet_dir(), &cfg.fleet))
+        .transpose()
+        .context("starting the fleet server")?;
 
     let t = &cfg.timeouts;
     let overload = OverloadPolicy {
@@ -178,9 +184,17 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
         )
         .with_upstream(upstream)
         .with_mcp_key(mcp_key)
-        .with_fixture_state(fixture_state),
+        .with_fixture_state(fixture_state)
+        .with_fleet(fleet),
     );
 
+    if let Some(f) = &app.fleet {
+        f.set_pool(
+            super::router(app.clone()),
+            app.mgmt_key.clone(),
+            app.cfg.port,
+        );
+    }
     tracing::info!(
         %host, port,
         version = env!("CARGO_PKG_VERSION"),
@@ -265,12 +279,13 @@ fn spawn_tasks(
 ) -> (Tasks, StatusCache) {
     let store = app.store.clone();
     let retention_cfg = app.cfg.retention.clone();
+    let fleet = app.fleet.clone().map(|f| tokio::spawn(f.run()));
     let log_prune = spawn_log_prune(
         app.paths.logs.clone(),
         app.cfg.retention.clone(),
         LOG_PRUNE_EVERY,
     );
-    let tasks = Tasks(vec![
+    let mut tasks = Tasks(vec![
         log_prune,
         spawn_usage_sweeper(anthropic, SWEEP_INTERVAL),
         openai::spawn_usage_sweeper(openai, SWEEP_INTERVAL),
@@ -323,6 +338,7 @@ fn spawn_tasks(
             }
         }),
     ]);
+    tasks.0.extend(fleet);
     // run/status-cache.json for `pooltime statusline` (spec §16).
     let cache = crate::claude_code::statusline::spawn_status_cache(app);
     (tasks, cache)

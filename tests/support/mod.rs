@@ -197,7 +197,8 @@ impl Pool {
             )
             .with_upstream(self.up.clone())
             .with_mcp_key("mcp-test-key".into())
-            .with_fixture_state(opts.fixture_state),
+            .with_fixture_state(opts.fixture_state)
+            .with_fleet(opts.fleet),
         );
         let mut router = pooltime::server::router::routes(app.clone());
         if let Some(extra) = opts.extra {
@@ -247,6 +248,8 @@ pub struct Boot {
     pub configure: Option<ConfigEdit>,
     /// Serve this document from `/api/v1/status` (the `POOLTIME_FIXTURE_STATE` hook).
     pub fixture_state: Option<serde_json::Value>,
+    /// The fleet server whose machine keys inference accepts.
+    pub fleet: Option<pooltime::fleet::server::Hosted>,
 }
 
 impl Default for Boot {
@@ -259,6 +262,7 @@ impl Default for Boot {
             models: None,
             configure: None,
             fixture_state: None,
+            fleet: None,
         }
     }
 }

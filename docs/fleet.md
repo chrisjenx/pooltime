@@ -1,0 +1,574 @@
+# Fleet mode
+
+Fleet mode runs Claude Code sessions on several machines (Macs, Linux VMs) and shows all of them in
+one terminal, the way `claude agents` shows one machine's sessions.
+
+> **Preview.** Fleet mode is new. Commands, files and the protocol may still change.
+
+## What it is
+
+Fleet mode adds three commands. Each is opt-in; nothing fleet-related runs, listens or writes files
+until you run one of them.
+
+| Command | Runs on | Does |
+|---|---|---|
+| `pooltime server` | one host | the fleet server: knows every machine and session, places new sessions, hands out join codes |
+| `pooltime agent` | every machine that runs sessions | reports this machine's Claude Code sessions and load; runs the server's commands (start, stop, remove, pin, rename, reorder, reply) |
+| `pooltime view` | wherever you work | a terminal screen that copies Claude Code's `claude agents` view, with every machine's sessions in it |
+
+One machine can be server, agent and view at once.
+
+Single mode (`pooltime serve` and everything else in these docs) is unchanged unless `[fleet]
+enabled = true` is set. The fleet server runs either inside `pooltime serve` (below) or as its own
+process (`pooltime server run`).
+
+Fleet files live in `~/.pooltime/fleet/` (or `$POOLTIME_HOME/fleet/`): `fleet.db` and `tls/` on the
+server, `agent.toml` on agents, `view.toml` on views, plus each one's pinned server certificate.
+
+## Setup
+
+### 1. The server
+
+On the host that will run the server:
+
+```sh
+pooltime server run --bind 0.0.0.0 --advertise fleet.example.lan
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--port` | `3470` | port to listen on |
+| `--bind` | `127.0.0.1` | IP address to bind; loopback only by default |
+| `--advertise HOST` | (kept from the last run) | host or IP machines reach the server by; goes into the certificate (repeatable). Giving it replaces the earlier list; a changed list makes a new certificate, so every machine and view must join again |
+
+The first run creates a self-signed certificate and prints its SHA-256 fingerprint. `127.0.0.1` and
+`localhost` are always in the certificate. The server runs in the foreground; to keep it running as a
+background service that starts at login and restarts when it exits (a launchd user agent on macOS, a
+systemd user unit on Linux):
+
+```sh
+pooltime server service install --bind 0.0.0.0 --advertise fleet.example.lan   # same options as `server run`
+pooltime server service uninstall
+```
+
+The service logs to `logs/fleet-server.log` under the pooltime home.
+
+#### Running the server inside `pooltime serve`
+
+Instead of `pooltime server run`, the pool's daemon can run the fleet server. Add to `config.toml`:
+
+```toml
+host = "0.0.0.0"                                  # machines must reach inference too
+[fleet]
+enabled = true
+bind = "0.0.0.0"
+advertise = ["fleet.example.lan"]
+inference_url = "http://fleet.example.lan:3460"   # how machines reach this pool
+```
+
+A non-loopback `host` still needs the pool's `proxy_key`. With `inference_url` set, each machine
+that joins gets its own proxy key, and `agent join` writes it and the URL into that machine's
+Claude Code `settings.json` (no `agent setup` needed). The journal records which machine sent each
+request (`client`), and `pooltime server revoke NAME` takes the key away with the token. The fleet
+server's session list starts empty after a restart or upgrade and fills from the next agent reports.
+
+Then make a join code for each machine and each view. These commands work on the server's files
+directly, so the server need not be running:
+
+```sh
+pooltime server add-machine mini-1
+pooltime server add-view laptop
+pooltime server add-view me-admin --admin
+pooltime server tokens            # every token and pending join code
+pooltime server revoke mini-1     # takes the token away at once
+```
+
+A join code is one string. It carries the server URL, the certificate fingerprint and a secret. It
+works once and expires after 10 minutes. The URL defaults to `https://<first advertised host>:3470`;
+`--url URL` sets it, `--port` changes the port in the default.
+
+### 2. Each agent
+
+On each machine that runs sessions:
+
+```sh
+pooltime agent join <code from add-machine>
+pooltime agent set --repo app=/Users/me/git/app --repo-root ~/git --ssh me@mini-1
+pooltime agent run
+```
+
+`agent join` checks the server certificate against the fingerprint in the code and saves it; after
+that the agent trusts only that certificate. On a terminal it also asks whether to share Claude Code
+files (see [Shared Claude files](#shared-claude-files)).
+
+`pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts.
+
+| Flag | Meaning |
+|---|---|
+| `--repo NAME=PATH` | a repo sessions can start in (repeatable; replaces the list). Only these repos are cleaned up automatically |
+| `--repo-root DIR` | a folder whose git repos (each child with a `.git`) are offered too (repeatable; replaces the list) |
+| `--ssh [USER@]HOST` | how a view on another machine reaches this one to open a session. Without it, other machines can list this machine's sessions but not open them |
+| `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
+| `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script |
+| `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
+
+`pooltime agent run` runs in the foreground. It reports every 2 seconds when something changed,
+takes commands from the server, and never exits on server errors (it retries with backoff). To run it
+as a background service instead (starts at login, restarts when it exits, logs to
+`logs/fleet-agent.log`):
+
+```sh
+pooltime agent service install
+pooltime agent service uninstall
+```
+
+The service runs with the `PATH` of the shell that installed it, so `claude`, `git` and `ssh` resolve
+the same way. If `CLAUDE_CONFIG_DIR` is set and the agent has no `--claude-config-dir`, install saves
+it to the agent's config, since a service doesn't see your shell's environment.
+
+Point the machine's Claude Code at a pooltime for inference:
+
+```sh
+pooltime agent setup --base-url http://127.0.0.1:3460 --auth-token-file ~/pool-key
+```
+
+This writes `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` into the `env` block of Claude Code's
+`settings.json` (the config dir from `--claude-config-dir`, else `CLAUDE_CONFIG_DIR`, else
+`~/.claude`). The token file holds the pool's proxy key (`proxy_key` in `config.toml`); it is never
+printed. Background sessions read the gateway only from this `env` block, not from your shell.
+
+Other `agent.toml` settings have no flag yet; edit the file:
+
+```toml
+max_sessions = 8                  # active sessions at which this machine counts as full
+auto_update = true                # install new pooltime releases and restart onto them
+
+[cleanup]
+enabled = true                    # automatic cleanup on or off
+worktree_idle_hours = 24          # how long a finished worktree sits untouched before removal
+interval_minutes = 30             # how often the cleanup runs
+
+[[cleanup.caches]]                # optional: a cache folder kept under a size cap
+path = "~/Library/Caches/some-tool"
+max_gb = 20
+```
+
+### 3. A view
+
+```sh
+pooltime view join <code from add-view>
+cd ~/git/app
+pooltime view
+```
+
+`pooltime view --json` prints the fleet snapshot (machines and sessions) as JSON and exits.
+
+Start the view from inside a project folder: new sessions go to that project unless you say
+otherwise (see [Targeting](#targeting-and-grouping)).
+
+## Using the view
+
+The screen copies Claude Code's agent view: a header, the session list, a
+`❯ describe a task for a new session` input and a hint line. Sessions from other machines carry a dim
+machine tag. The right of the hint line says where the next new session runs
+(`on any machine · ctrl+o`, or a machine and project).
+
+### List modes
+
+`Ctrl+S` cycles through three screens:
+
+- **State**: Pinned, Needs input, Working, Completed, as in Claude Code.
+- **Folder**: sessions grouped by project across machines, oldest first, as `claude agents` groups
+  by folder.
+- **Machines**: each machine's load, memory, free disk, Claude Code and pooltime versions, session
+  counts, worktrees (how many are safe to remove, how many hold unsaved work), recent cleanups and
+  the state of its shared Claude files. `Esc` goes back to the list. You can still type a task here.
+
+### Keys
+
+`?` shows the shortcut grid. Everything in it, plus the keys the hint line names:
+
+| Key | Does |
+|---|---|
+| `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` | move |
+| `Enter`, `→` | open the session (on a group header, `Enter` folds or unfolds it) |
+| `←` on an empty prompt, inside a session | back to the list |
+| `Ctrl+]` | leave a session at once, from anywhere |
+| `Opt+1`…`Opt+9` | open the nth session |
+| `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups |
+| `Shift+↑`/`↓` | reorder: swap with the neighbour in the same group |
+| `Space` | peek: summary, the question a waiting session asks, PRs, and a reply box |
+| type, then `Enter` | start a new session with that prompt |
+| type, then `Opt+Enter` | start it and open it |
+| `Shift+Enter`, `Ctrl+J`, or `\` then `Enter` | new line in the prompt or a quick reply (Shift+Enter needs a terminal that reports it, as in Claude Code) |
+| `Ctrl+V` | paste the clipboard's image into the prompt or a quick reply as `[Image #1]`, as in Claude Code (pasting or dropping an image file does the same); it goes to the machine the session runs on |
+| `@` | mention a repo, folder or machine (completions appear) |
+| `/` | slash command or skill (completions appear) |
+| `Ctrl+O` | choose the machine for new sessions: automatic, then each machine, then automatic again; remembered for the next run |
+| `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group |
+| `Ctrl+R` | rename |
+| `Ctrl+T` | pin or unpin |
+| `Ctrl+F` | find: words match name or summary; `s:<state>` and `n:<name>` narrow it |
+| `Esc` | close what is open; on typed text press it twice to clear (`Ctrl+Y` brings it back); with nothing open, quit |
+| `Ctrl+C` | clear typed text; on an empty prompt press it twice to quit |
+| `Ctrl+Z`, `/exit`, `/quit` | quit |
+
+Readline editing works in the input (`Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Opt+B`,
+`Opt+F`). The mouse wheel moves the cursor; the row under the pointer is shaded; click a row to
+select it, click it again to open it (or fold its group); click a PR number to open it in the
+browser. While the view has the mouse, select text with Shift-drag (Option-drag in iTerm2).
+
+A session's PRs are the ones its transcript links (Claude Code notes each PR it sees opened or
+pushed), plus any PR whose head is the session's own worktree branch, found with `gh pr list` on
+the agent's machine (so a PR opened by a tool or another session still shows). That lookup
+needs `gh` signed in there; without it, only linked PRs show.
+
+### Opening a session
+
+Opening runs `claude attach` in the session's own folder: locally on this machine, or over
+`ssh -t <ssh target>` for another machine, using that machine's own Claude Code command and config
+dir. You get the real Claude Code screen. `←` on an empty prompt returns to the list; `Ctrl+]`
+leaves from anywhere. Neither stops the session. The server is never in this path: the terminal
+talks to the machine directly over SSH, so a server restart never freezes a session you are typing
+in.
+
+### New sessions
+
+Type a task and press `Enter`. The name is the prompt's first few words. In the prompt:
+
+- `@repo` picks the repo, by folder name, GitHub `owner/repo`, or just the repo part of it.
+- `@repo/sub/folder` starts the session in that folder inside the repo (when it exists there).
+- `@machine` runs it on that machine. It must be online and have the repo.
+- `/command` starts the session with a slash command or skill. Completions list the target repo's
+  commands and skills first, then the target machine's own, then Claude Code's built-in ones.
+- Any other `@word` stays in the prompt.
+
+`Ctrl+O` sets a machine for every new session until you change it; an `@machine` in the prompt wins
+over it. The session is selected in the list once its machine reports it.
+
+### Quick reply, pins, order, removal
+
+- **Reply:** `Space` opens the peek box. Type and press `Enter` to send the text to the session,
+  the way Claude Code's peek box does. With nothing typed, `Enter` or `→` opens the session.
+- **Pin:** `Ctrl+T` pins in Claude Code's own pin list on the session's machine, so `claude agents`
+  there shows the pin too. Pinned sessions list first.
+- **Reorder:** `Shift+↑`/`↓` swaps a session with its neighbour. Order is stored in Claude Code's own
+  files on each machine. Two pinned sessions on different machines can't swap: each machine keeps its
+  own pin order.
+- **Remove:** `Ctrl+X` stops a running session; a second `Ctrl+X` within 1.5 s removes it
+  (`claude stop`, then `claude rm`).
+
+## Files from remote sessions
+
+A session on another machine shows paths on that machine. While you have it open in the view,
+its `file://` links and absolute file paths (`/Users/…`, `/home/…`, `/tmp/…` with an extension)
+become links to a small server the view runs on `127.0.0.1`. Click one (Cmd-click in most
+terminals) and your browser opens the file: images, HTML mocks (with their relative assets),
+PDFs and text show in place. The view fetches it through the fleet server from that machine's
+agent, which only sends files under its repos, repo roots and temp folders, up to 25 MiB. Each
+view run uses a new random token in its links. Sessions on the view's own machine keep their
+paths as they are.
+
+## Targeting and grouping
+
+A project is identified by its GitHub `owner/repo` (from `git remote get-url origin`), plus the
+subfolder when the session started below the repo root. That makes it the same project on every
+machine, wherever each machine cloned it. A folder without a GitHub origin falls back to its path
+under the home directory (`~/…`).
+
+- The folder view groups sessions by project, so one project's sessions on several machines sit
+  under one header.
+- When the prompt names no repo, a new session goes to the project of the folder you ran
+  `pooltime view` from (and its subfolder), if an online machine has that project. Otherwise, if
+  only one repo is offered, it goes there; if several are, the view asks you to add `@repo`.
+- Machines offer the repos from `--repo` and `--repo-root`. A repo matches by its local name or its
+  GitHub project.
+
+## Placement and resources
+
+Without `@machine` or `Ctrl+O`, the server picks the machine. Candidates are machines that:
+
+- reported in the last 15 seconds;
+- have the repo (by name or GitHub project);
+- run an agent that can start sessions.
+
+Each candidate gets a score; the lowest wins, and equal scores take turns:
+
+```text
+score = active sessions / max_sessions   (working or waiting for input; 8 unless agent.toml says)
+      + 1-minute load average / cores
+      + (1 - free memory fraction) * 2
+      + 1 if any swap is in use
+      + the custom probe's number           (agent set --probe)
+      + a disk penalty: 0 at 20% free disk or more, rising to 1 when the disk is full
+```
+
+**Low disk:** a machine with less free disk than 10 GiB or 5% of the volume, whichever is more, is
+skipped. It only takes a session when every candidate is that low.
+
+### Safe worktree auto-clean
+
+The agent removes linked git worktrees only when the work in them already exists on the remote. It
+looks only at worktrees of `--repo` repos (never `--repo-root` repos, never a repo's main checkout).
+A worktree is removed only when all of these hold:
+
+- it is not locked;
+- it has no uncommitted changes and no untracked files, and no git-ignored files that hold the
+  machine's own setup (`.env*`, `CLAUDE.local.md`, `.claude/settings.local.json`,
+  `local.properties`); other ignored files, such as build output, go with it;
+- it has no commits that no remote ref has;
+- it is merged: its HEAD is in the remote default branch, or its branch's upstream is gone and
+  nothing is unpushed;
+- no session and no process of this user has its working directory inside it;
+- it has been untouched for `worktree_idle_hours` (default 24).
+
+If the agent can't list sessions or processes, it keeps everything. Each worktree is checked again
+from fresh git state just before removal. Removal is `git worktree remove` (which refuses a dirty
+tree), then `git branch -d` for its branch unless that is the default branch. Nothing else is
+deleted, except the oldest top-level entries of a configured `[[cleanup.caches]]` folder while it is
+over `max_gb` (never `/`, the home folder or a parent of it, never through a symlink).
+
+The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30).
+`[cleanup] enabled = false` turns it off. To see what it would do, or to run it once now:
+
+```sh
+pooltime agent cleanup --dry-run   # print what would go and why each worktree stays
+pooltime agent cleanup             # do it now
+```
+
+## Updates
+
+An agent checks for a new pooltime release a minute after it starts and every 6 hours. When one is
+out it runs `pooltime update --yes` (Homebrew or the install script; a pool service on that machine
+moves to the new version too) and restarts itself on the new binary. Sessions keep running: they
+belong to Claude Code. Agents built from source (`cargo install`, a `target/` build) never update
+themselves, and neither does any agent before the first release with fleet mode. `auto_update =
+false` in `agent.toml` turns it off.
+
+A daily CI job (`.github/workflows/claude-compat.yml`) runs the latest Claude Code release, with a
+fake model upstream, against what fleet mode depends on: what the agent reads (`claude agents
+--json`, `--bg` sessions, `state.json`, stop and remove), `←` leaving `claude attach` through the
+view's relay, the text of `claude agents` the view copies, and the built-in `/` commands the view
+offers. When it breaks it opens an issue; when only the `/` commands changed, the run's
+`cc_commands` artifact is the new `src/fleet/view/cc_commands.json`.
+
+A view says so in its status line when a newer release is out; it never replaces itself, because
+`pooltime update` also moves the pool service on that machine.
+
+## Shared Claude files
+
+Agents can share Claude Code's own files between machines, so skills, rules, settings and project
+memory are the same everywhere. This needs a shared filesystem, such as CephFS, mounted at a path on
+every machine. Claude Code is not told anything; it just finds the files.
+
+### Turning it on
+
+`agent join` asks on a terminal. Or later:
+
+```sh
+pooltime agent share --dir /mnt/shared/claude --seed   # on the first machine
+pooltime agent share --dir /mnt/shared/claude --join   # on every other machine
+```
+
+- **Seed:** this machine's files are the starting point. Where the share already has a different
+  copy, the seed's copy wins and the share's is kept under `conflicts/`.
+- **Join:** this machine takes the shared files. Its own copies are backed up first, under
+  `~/.pooltime/fleet/share-backup/`.
+
+A running agent picks the setting up within a few seconds.
+
+### What is shared
+
+| What | How |
+|---|---|
+| Folders of the Claude config dir: `skills`, `rules`, `hooks`, `commands`, `agents`, `output-styles` | linked: the local folder becomes a symlink into the share. What it held is copied in first (never over the share's files) and backed up |
+| Files of the Claude config dir: `settings.json`, `CLAUDE.md`, `CLAUDE.local.md`, `keybindings.json` | synced every 3 seconds (they hold per-machine values, so they are copies, not links) |
+| Project memory | each repo's `projects/<…>/memory` folder linked to the share by GitHub project, so the same project's memory is shared whatever its path on each machine. Only projects that have memory here or in the share |
+| Each repo's `.claude/settings.local.json` and `CLAUDE.local.md` | synced, by GitHub project |
+| Plugins | plugins the shared settings enable but this machine lacks are installed with `claude plugin install` (retried at most hourly) |
+
+Repos without a GitHub origin take no part in memory or repo-file sharing.
+
+**Kept per machine:** `env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY`
+and `apiKeyHelper` never go into the share; each machine keeps its own values in its
+`settings.json`.
+
+**Home paths:** in shared copies the home directory (`/Users/me`, `/home/me`) is replaced by a
+marker and filled back in on each machine, so paths fit every machine.
+
+**Paths rule:** sharing adds one rule, `rules/portable-paths.md`, asking every session to write
+lasting paths relative to the repo or with `~`/`$HOME`, never as an absolute home path. It is added
+once; edit or delete it as you like.
+
+### How files stay in step
+
+- Each file sync holds an exclusive `flock` on a lock file in the share (`.locks/`), so two machines
+  never write the same file at once. CephFS honours these across machines.
+- Each side is compared with the copy both last agreed on. A change on one side is copied over.
+  Changes on both sides are merged three ways:
+  - JSON settings merge key by key;
+  - lists of plain values take both sides' additions and removals;
+  - text files merge line by line with `git merge-file`.
+- Only the same key or the same lines changed differently on both sides is a conflict. Then the
+  newer edit wins and the other copy is kept in the share under
+  `conflicts/<file>.<machine>.<time>`. The machines screen counts them.
+- A file deleted on one side is copied back rather than deleted everywhere.
+- If the share is not mounted, nothing is touched; the machines screen says `share not mounted`.
+
+### Turning it off
+
+```sh
+pooltime agent share --off             # stop syncing; the folder links stay
+pooltime agent share --off --restore   # also turn each linked folder back into a real folder
+```
+
+`--restore` copies what the share holds now into each folder, so nothing written while shared is
+lost. Folders that sharing created and that are still empty are removed. Files were never links, so
+they stay as they are.
+
+## Security model
+
+- **TLS with a pinned certificate.** The server speaks only HTTPS, with a self-signed certificate.
+  A join code carries the certificate's SHA-256 fingerprint; joining checks it, then saves the
+  certificate. From then on agents and views trust only that certificate, no certificate
+  authority.
+- **Join codes and tokens.** A join code is single-use and expires after 10 minutes. Joining
+  exchanges it for a bearer token. The server stores codes and tokens only as SHA-256 hashes in
+  `fleet.db` and compares them in constant time. Agents and views keep their token in `agent.toml`
+  or `view.toml`, mode 0600. `pooltime server revoke NAME` takes a token away on the next request.
+- **Roles.**
+  - `machine` (an agent): report its sessions, take commands.
+  - `view`: list sessions and machines, follow live updates, start, stop, remove, pin, rename,
+    reorder and reply to sessions, and fetch files from under a machine's repos, repo roots and
+    temp folders (see [Files from remote sessions](#files-from-remote-sessions)).
+  - `admin`: everything a view can do, plus the pool the server runs in (`pooltime serve` with
+    `[fleet]`): `pooltime view status` shows its accounts, and `pooltime view login NAME` signs an
+    account in from here (open the URL in any browser, paste the code it shows; a new name creates
+    the account). Only those calls reach the pool. Managing tokens is done with `pooltime server`
+    on the server host.
+  A view token can't report; a machine token can't start or list sessions.
+- **Bind address.** The server binds 127.0.0.1 unless you pass `--bind`. Prefer a private network
+  or overlay (Tailscale, WireGuard) over the open internet.
+- **Opening sessions** uses your own SSH (keys, Tailscale SSH or OpenSSH). The server never sees
+  that traffic. The view runs the SSH target and Claude Code command a machine reports, with your
+  keys: only join machines you trust. A target that isn't a plain `[user@]host` is refused.
+
+### What leaves a machine
+
+An agent sends the server, and the server passes to every view:
+
+- the machine's name, host name, user name, Claude Code and pooltime versions, SSH target and the
+  command that runs Claude Code (with its config dir);
+- its repos (names, paths, GitHub projects) and the names and descriptions of the slash commands
+  and skills a new session could use;
+- load, memory, swap and disk numbers; its worktrees (path, branch, size, state) and what cleanup
+  removed; the state of shared Claude files;
+- for each session: name, folder, project, state, the row summary and the question it asks, PR
+  numbers, links and check status, colour, branch and times.
+
+Never sent on its own: transcripts, file contents, or the model's output. The agent reads a
+session's transcript on the machine only to find its PR links; only the links leave. A file goes
+to a view only when that view asks for it (a clicked link), through the server, which keeps it in
+memory only while passing it on. An image pasted into a prompt or reply goes the other way, from
+the view to the session's machine with that prompt; the agent saves it in a private folder in its
+temp dir.
+
+Text you type in a view does travel: a new session's prompt and a peek reply go view → server →
+agent, because that is how they reach the session. The server keeps them in memory only until the
+agent takes the command; its session list is in memory too and is rebuilt from agent reports.
+
+Inference is separate: each machine's Claude Code talks to the pool that `agent join` (with
+`inference_url`) or `agent setup` pointed it at. Prompts and replies go straight to that pool, never
+through the fleet server.
+
+## Remote test runbook
+
+A way to try fleet mode with a laptop (server, agent, view) and one remote worker, without changing
+the laptop's live pooltime or the worker's own Claude Code. `mini-1`, `me` and the paths are
+placeholders.
+
+**1. Laptop: a fleet-only home, the server and a join code.**
+
+```sh
+export POOLTIME_HOME=$HOME/.pooltime-fleet-test
+pooltime server run                       # keep running; binds 127.0.0.1:3470
+pooltime server add-machine mini-1        # in another terminal, same POOLTIME_HOME
+pooltime server add-machine laptop
+pooltime server add-view laptop-view
+```
+
+**2. Tunnels.** From the laptop, give the worker the fleet server and the laptop's pooltime on its
+own loopback, so nothing has to listen on the network:
+
+```sh
+ssh -N -R 3470:127.0.0.1:3470 -R 3460:127.0.0.1:3460 me@mini-1
+```
+
+On the worker, `https://127.0.0.1:3470` is now the laptop's fleet server (the join code's default
+URL, and `127.0.0.1` is always in the certificate) and `http://127.0.0.1:3460` the laptop's pool.
+
+**3. Worker: Claude Code in a contained config dir.** Use a separate `CLAUDE_CONFIG_DIR` so the
+worker's own Claude Code setup is not touched:
+
+```sh
+mkdir -p ~/.claude-fleet
+# the pool's proxy key, copied from the laptop's config.toml (proxy_key); never print it
+pooltime agent setup --base-url http://127.0.0.1:3460 --auth-token-file ~/pool-key \
+    --claude-config-dir ~/.claude-fleet
+pooltime agent join <code for mini-1>
+pooltime agent set --claude-config-dir /Users/me/.claude-fleet --ssh me@mini-1 \
+    --repo app=/Users/me/git/app
+pooltime agent run
+```
+
+Instead of `--claude-config-dir`, a wrapper script works too:
+
+```sh
+cat > ~/bin/claude-fleet <<'EOF'
+#!/bin/sh
+exec env CLAUDE_CONFIG_DIR="$HOME/.claude-fleet" claude "$@"
+EOF
+chmod +x ~/bin/claude-fleet
+pooltime agent set --claude /Users/me/bin/claude-fleet
+```
+
+Trust the repo once: `cd ~/git/app`, run Claude Code with that config dir and accept the workspace
+prompt. Background sessions refuse an untrusted folder.
+
+**4. Laptop: agent and view** (same `POOLTIME_HOME` as the server, so the view knows which machine
+is local):
+
+```sh
+pooltime agent join <code for laptop>
+pooltime agent set --repo app=/Users/me/git/app
+pooltime agent run                        # keep running
+pooltime view join <code for laptop-view>
+cd ~/git/app && pooltime view
+```
+
+**5. Check:** both machines' sessions listed with live states; open and return (`←`, `Ctrl+]`) on
+both; start a session with placement, then with `@mini-1`; peek and reply; stop and remove; restart
+the server (agents and view recover); stop the worker's agent (its sessions drop out after 15 s and
+come back when it restarts).
+
+## Known limits
+
+- **Not yet done:**
+  - simulators and emulators: a remote build cannot yet install onto your device or launch on
+    the emulator or simulator where you sit (it needs tunnels or remote commands, likely through
+    an MCP);
+  - usage by project resolves a remote machine's working directories on the pool's host, so
+    their requests show no project.
+- **One active server.** There is no high availability. To move the server, stop it and start it
+  elsewhere with the same `~/.pooltime/fleet/` (`fleet.db` and `tls/`), reachable at the same
+  address, so tokens and the pinned certificate stay valid. Agents and views keep one server URL
+  and reconnect on their own; the session list rebuilds from the next reports.
+- **Pinned order is per machine.** Pins live in each machine's Claude Code, so pinned sessions on
+  different machines can't be reordered against each other.
+- **Claude Code internals.** Row summaries, questions, PRs, pins, order, rename and replies use
+  Claude Code's internal files and its background service. If a Claude Code release changes them,
+  rows fall back to the documented fields (name, state, age) and those actions may fail.
+- **Workspace trust.** A new session can't start in a folder Claude Code doesn't trust on that
+  machine yet; open Claude Code there once and accept.
+- **Sessions don't move** between machines.
+- **Opening a remote session needs SSH** from the view's machine to the agent's `--ssh` target.

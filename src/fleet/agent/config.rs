@@ -1,0 +1,357 @@
+//! `fleet/agent.toml`: where the server is, who this machine is, and how to run Claude Code here.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+
+use crate::fsutil::atomic_write;
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentConfig {
+    pub server: String,
+    /// A credential: never logged (see `Debug`).
+    pub token: String,
+    pub machine: String,
+    /// Pinned server certificate.
+    pub cert: PathBuf,
+    #[serde(default = "default_claude")]
+    pub claude: Vec<String>,
+    /// Claude Code config dir when it isn't `~/.claude`; passed as `CLAUDE_CONFIG_DIR`.
+    #[serde(default)]
+    pub claude_config_dir: Option<PathBuf>,
+    /// `[user@]host` a view uses to attach to this machine.
+    #[serde(default)]
+    pub ssh: Option<String>,
+    /// Repo name to directory.
+    #[serde(default)]
+    pub repos: BTreeMap<String, String>,
+    /// Folders whose git repos are offered too (each child with a `.git`), e.g. `~/git`.
+    /// Only `repos` are ever cleaned up automatically.
+    #[serde(default)]
+    pub repo_roots: Vec<String>,
+    #[serde(default)]
+    pub custom_probe: Option<Vec<String>>,
+    #[serde(default = "default_max_sessions")]
+    pub max_sessions: u32,
+    /// Install new pooltime releases on its own and restart onto them.
+    #[serde(default = "default_auto_update")]
+    pub auto_update: bool,
+    #[serde(default)]
+    pub cleanup: CleanupConfig,
+    /// Claude Code files shared with the other machines through a mounted folder.
+    #[serde(default)]
+    pub share: super::share::ShareConfig,
+    /// How often the agent looks for changes to report; not configurable (tests slow it down).
+    #[serde(skip, default = "default_report_every")]
+    pub report_every: std::time::Duration,
+}
+
+pub fn default_report_every() -> std::time::Duration {
+    std::time::Duration::from_secs(2)
+}
+
+/// `[cleanup]`: what the agent may delete on its own (only work that is safe elsewhere).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CleanupConfig {
+    pub enabled: bool,
+    /// A merged, clean, pushed worktree is removed once untouched this long.
+    pub worktree_idle_hours: u64,
+    pub interval_minutes: u64,
+    pub caches: Vec<CacheConfig>,
+}
+
+impl Default for CleanupConfig {
+    fn default() -> Self {
+        CleanupConfig {
+            enabled: true,
+            worktree_idle_hours: 24,
+            interval_minutes: 30,
+            caches: Vec::new(),
+        }
+    }
+}
+
+/// A directory whose oldest top-level entries are deleted while it is over `max_gb`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CacheConfig {
+    pub path: PathBuf,
+    pub max_gb: f64,
+}
+
+fn default_claude() -> Vec<String> {
+    vec!["claude".into()]
+}
+
+fn default_max_sessions() -> u32 {
+    8
+}
+
+fn default_auto_update() -> bool {
+    true
+}
+
+impl std::fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("server", &self.server)
+            .field("token", &"<redacted>")
+            .field("machine", &self.machine)
+            .field("claude", &self.claude)
+            .field("ssh", &self.ssh)
+            .field("repos", &self.repos)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AgentConfig {
+    pub fn new(server: String, token: String, machine: String, cert: PathBuf) -> AgentConfig {
+        AgentConfig {
+            server,
+            token,
+            machine,
+            cert,
+            claude: default_claude(),
+            claude_config_dir: None,
+            ssh: None,
+            repos: BTreeMap::new(),
+            repo_roots: Vec::new(),
+            custom_probe: None,
+            max_sessions: default_max_sessions(),
+            auto_update: default_auto_update(),
+            cleanup: CleanupConfig::default(),
+            share: Default::default(),
+            report_every: default_report_every(),
+        }
+    }
+
+    /// How the agent runs Claude Code: the configured command, with `CLAUDE_CONFIG_DIR` set when
+    /// a config dir is configured.
+    pub fn claude_cli(&self) -> crate::fleet::claude::ClaudeCli {
+        let mut cli = crate::fleet::claude::ClaudeCli::new(self.claude.clone());
+        if let Some(dir) = &self.claude_config_dir {
+            cli.config_dir = Some(dir.clone());
+            cli.env.insert(
+                "CLAUDE_CONFIG_DIR".into(),
+                dir.to_string_lossy().into_owned(),
+            );
+        }
+        cli
+    }
+
+    /// The command a view runs (locally or over ssh) to attach here; split on whitespace. It
+    /// pins what this agent itself uses, so the view's own shell cannot pick another Claude
+    /// Code: the program as an absolute path, and the config dir (configured, else the one in
+    /// the agent's environment).
+    pub fn attach_cmd(&self) -> String {
+        self.attach_cmd_in(
+            std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+            std::env::var_os("PATH"),
+        )
+    }
+
+    fn attach_cmd_in(&self, env_dir: Option<PathBuf>, path: Option<std::ffi::OsString>) -> String {
+        let mut words = self.claude.clone();
+        if let Some(first) = words.first_mut().filter(|w| !w.contains('/')) {
+            let found = path.as_ref().and_then(|p| {
+                std::env::split_paths(p)
+                    .map(|d| d.join(&*first))
+                    .find(|f| f.is_file())
+            });
+            if let Some(abs) = found {
+                *first = abs.to_string_lossy().into_owned();
+            }
+        }
+        let cmd = words.join(" ");
+        match self
+            .claude_config_dir
+            .clone()
+            .or(env_dir.filter(|d| !d.as_os_str().is_empty()))
+        {
+            Some(dir) => format!("env CLAUDE_CONFIG_DIR={} {cmd}", dir.display()),
+            None => cmd,
+        }
+    }
+
+    /// The configured repos plus every git repo directly under `repo_roots` (configured
+    /// names win).
+    pub fn all_repos(&self) -> BTreeMap<String, String> {
+        let mut all = self.repos.clone();
+        for root in &self.repo_roots {
+            let root = expand_home(root);
+            let Ok(dir) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for e in dir.flatten() {
+                let p = e.path();
+                if !p.join(".git").exists() {
+                    continue;
+                }
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    all.entry(name.to_owned())
+                        .or_insert_with(|| p.to_string_lossy().into_owned());
+                }
+            }
+        }
+        all
+    }
+
+    pub fn path(fleet_dir: &Path) -> PathBuf {
+        fleet_dir.join("agent.toml")
+    }
+
+    pub fn load(fleet_dir: &Path) -> anyhow::Result<AgentConfig> {
+        let path = Self::path(fleet_dir);
+        let text = std::fs::read_to_string(&path).with_context(|| {
+            format!(
+                "read {} (run `pooltime agent join CODE` first)",
+                path.display()
+            )
+        })?;
+        toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
+    }
+
+    pub fn save(&self, fleet_dir: &Path) -> anyhow::Result<()> {
+        let text = toml::to_string_pretty(self).context("serialize agent.toml")?;
+        atomic_write(&Self::path(fleet_dir), text.as_bytes(), 0o600).context("write agent.toml")
+    }
+}
+
+/// `~/x` under the home directory.
+pub(crate) fn expand_home(p: &str) -> PathBuf {
+    match (p.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(p),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_with_every_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AgentConfig::new(
+            "https://h:3470".into(),
+            "tok".into(),
+            "mini".into(),
+            "/f/agent-server.pem".into(),
+        );
+        c.claude = vec!["env".into(), "CLAUDE_CONFIG_DIR=/x".into(), "claude".into()];
+        c.ssh = Some("me@mini".into());
+        c.repos.insert("app".into(), "/r/app".into());
+        c.custom_probe = Some(vec!["probe".into(), "-q".into()]);
+        c.cleanup.worktree_idle_hours = 48;
+        c.cleanup.caches.push(CacheConfig {
+            path: "/c/cache".into(),
+            max_gb: 20.0,
+        });
+        c.save(dir.path()).unwrap();
+        assert_eq!(AgentConfig::load(dir.path()).unwrap(), c);
+    }
+
+    #[test]
+    fn defaults_fill_missing_fields_and_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            AgentConfig::path(dir.path()),
+            "server = \"s\"\ntoken = \"t\"\nmachine = \"m\"\ncert = \"/c\"\n",
+        )
+        .unwrap();
+        let c = AgentConfig::load(dir.path()).unwrap();
+        assert_eq!(c.claude, vec!["claude"]);
+        assert_eq!(c.max_sessions, 8);
+        assert!(c.ssh.is_none() && c.repos.is_empty());
+        assert_eq!(c.cleanup, CleanupConfig::default());
+        assert!(c.cleanup.enabled);
+        assert_eq!(
+            (c.cleanup.worktree_idle_hours, c.cleanup.interval_minutes),
+            (24, 30)
+        );
+        c.save(dir.path()).unwrap();
+        let mode = std::fs::metadata(AgentConfig::path(dir.path()))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_partial_cleanup_table_keeps_the_other_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            AgentConfig::path(dir.path()),
+            "server = \"s\"\ntoken = \"t\"\nmachine = \"m\"\ncert = \"/c\"\n\
+             [cleanup]\nworktree_idle_hours = 72\n\
+             [[cleanup.caches]]\npath = \"/x/cache\"\nmax_gb = 20\n",
+        )
+        .unwrap();
+        let c = AgentConfig::load(dir.path()).unwrap().cleanup;
+        assert!(c.enabled);
+        assert_eq!((c.worktree_idle_hours, c.interval_minutes), (72, 30));
+        assert_eq!(c.caches[0].max_gb, 20.0);
+    }
+
+    #[test]
+    fn debug_hides_the_token() {
+        let c = AgentConfig::new("s".into(), "secret-token".into(), "m".into(), "/c".into());
+        assert!(!format!("{c:?}").contains("secret-token"));
+    }
+
+    #[test]
+    fn config_dir_reaches_claude_and_the_attach_command() {
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        assert_eq!(c.attach_cmd_in(None, None), "claude");
+        assert!(!c.claude_cli().env.contains_key("CLAUDE_CONFIG_DIR"));
+
+        c.claude_config_dir = Some("/u/cc-config".into());
+        assert_eq!(
+            c.attach_cmd_in(None, None),
+            "env CLAUDE_CONFIG_DIR=/u/cc-config claude"
+        );
+        let cli = c.claude_cli();
+        assert_eq!(
+            cli.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/u/cc-config")
+        );
+        assert_eq!(cli.resolved_config_dir(), PathBuf::from("/u/cc-config"));
+    }
+
+    #[test]
+    fn repo_roots_add_their_git_children() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("one/.git")).unwrap();
+        std::fs::create_dir_all(root.path().join("plain")).unwrap();
+        std::fs::create_dir_all(root.path().join("app/.git")).unwrap();
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        c.repos.insert("app".into(), "/configured/app".into());
+        c.repo_roots
+            .push(root.path().to_string_lossy().into_owned());
+        let all = c.all_repos();
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["app", "one"]);
+        assert_eq!(all["app"], "/configured/app");
+    }
+
+    #[test]
+    fn attach_pins_the_agents_own_claude_and_config_dir() {
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(bin.path().join("claude"), "").unwrap();
+        let path =
+            Some(std::env::join_paths(["/nonexistent", bin.path().to_str().unwrap()]).unwrap());
+        let c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        let abs = bin.path().join("claude");
+        assert_eq!(
+            c.attach_cmd_in(Some("/home/me/.claude-x".into()), path.clone()),
+            format!("env CLAUDE_CONFIG_DIR=/home/me/.claude-x {}", abs.display())
+        );
+        assert_eq!(c.attach_cmd_in(None, None), "claude", "nothing to pin");
+        assert_eq!(
+            c.attach_cmd_in(Some("".into()), path),
+            abs.display().to_string()
+        );
+    }
+}

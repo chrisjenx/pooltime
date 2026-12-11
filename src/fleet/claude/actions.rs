@@ -1,0 +1,387 @@
+//! Actions on this machine's sessions: start one in the background, stop, remove, pin, rename,
+//! reorder and reply to it.
+
+use std::path::Path;
+
+use anyhow::{bail, Result};
+
+use super::reply::Delivery;
+use super::ClaudeCli;
+
+/// How long a quick reply waits for a stopped session to restart before answering.
+const RESTART_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(300)
+} else {
+    std::time::Duration::from_secs(10)
+};
+/// How long a restart may take before it is given up (the reply stays queued).
+const RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dispatched {
+    pub job_id: String,
+    pub session_id: String,
+}
+
+impl ClaudeCli {
+    /// Start a background session in `repo_dir` and resolve its session id.
+    pub async fn dispatch(&self, repo_dir: &Path, name: &str, prompt: &str) -> Result<Dispatched> {
+        let out = self
+            .run(&["--bg", "--name", name, "--", prompt], Some(repo_dir))
+            .await?;
+        let Some(job_id) = parse_backgrounded(&out) else {
+            bail!("could not find the job id in claude --bg output");
+        };
+        let session_id = self.job_id_session(&job_id).await?;
+        Ok(Dispatched { job_id, session_id })
+    }
+
+    pub async fn stop(&self, job_id: &str) -> Result<()> {
+        self.job_command("stop", job_id).await
+    }
+
+    pub async fn remove(&self, job_id: &str) -> Result<()> {
+        self.job_command("rm", job_id).await
+    }
+
+    pub async fn stop_session(&self, session_id: &str) -> Result<()> {
+        let job_id = self.job_id_for_session(session_id).await?;
+        self.stop(&job_id).await
+    }
+
+    pub async fn remove_session(&self, session_id: &str) -> Result<()> {
+        let job_id = self.job_id_for_session(session_id).await?;
+        self.remove(&job_id).await
+    }
+
+    /// Pin or unpin the session's job in Claude Code's `jobs/pins.json`.
+    pub async fn pin_session(&self, session_id: &str, pinned: bool) -> Result<()> {
+        let job_id = self.job_id_for_session(session_id).await?;
+        if !valid_job_id(&job_id) {
+            bail!("invalid job id");
+        }
+        let dir = self.resolved_config_dir();
+        tokio::task::spawn_blocking(move || super::pins::set(&dir, &job_id, pinned)).await??;
+        Ok(())
+    }
+
+    /// Rename the session in its `state.json`, as Claude Code's own rename does.
+    pub async fn rename_session(&self, session_id: &str, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("a session name cannot be empty");
+        }
+        if name.chars().any(char::is_control) {
+            bail!("a session name cannot contain control characters");
+        }
+        let job_id = self.job_id_for_session(session_id).await?;
+        let (dir, name) = (self.resolved_config_dir(), name.to_owned());
+        tokio::task::spawn_blocking(move || super::jobfiles::rename(&dir, &job_id, &name))
+            .await??;
+        Ok(())
+    }
+
+    /// Set the session's `stateOrder` stamp (sessions list highest first inside a group).
+    pub async fn set_session_order(&self, session_id: &str, order: u64) -> Result<()> {
+        let job_id = self.job_id_for_session(session_id).await?;
+        let dir = self.resolved_config_dir();
+        tokio::task::spawn_blocking(move || super::jobfiles::set_order(&dir, &job_id, order))
+            .await??;
+        Ok(())
+    }
+
+    /// Move a pinned session to position `to` of the pin list.
+    pub async fn move_pin(&self, session_id: &str, to: u32) -> Result<()> {
+        let job_id = self.job_id_for_session(session_id).await?;
+        if !valid_job_id(&job_id) {
+            bail!("invalid job id");
+        }
+        let dir = self.resolved_config_dir();
+        tokio::task::spawn_blocking(move || super::pins::move_to(&dir, &job_id, to as usize))
+            .await??;
+        Ok(())
+    }
+
+    /// Send `text` to the session as the user's next message, through Claude Code's background
+    /// service like the agents view's peek reply. A session that is not running (or a service
+    /// that is down) gets the text queued as its next prompt and is restarted to deliver it.
+    pub async fn reply_session(&self, session_id: &str, text: &str) -> Result<()> {
+        if text.trim().is_empty() {
+            bail!("a reply cannot be empty");
+        }
+        let job_id = self.job_id_for_session(session_id).await?;
+        if !valid_job_id(&job_id) {
+            bail!("invalid job id");
+        }
+        let dir = self.resolved_config_dir();
+        match super::reply::reply(&dir, &job_id, text).await {
+            Delivery::Sent => Ok(()),
+            Delivery::Failed(e) => bail!("could not send the reply: {e}"),
+            missed @ (Delivery::NotRunning | Delivery::Unreachable(_)) => {
+                let (d, j, t) = (dir.clone(), job_id.clone(), text.to_owned());
+                tokio::task::spawn_blocking(move || super::jobfiles::queue_prompt(&d, &j, &t))
+                    .await??;
+                self.restart_to_deliver(&job_id, &format!("{missed:?}"))
+                    .await
+            }
+        }
+    }
+
+    /// Restart a session so it sends its queued prompt. A session with a long conversation can
+    /// take a while to come back, so after [`RESTART_WAIT`] the restart carries on in the
+    /// background (up to [`RESTART_TIMEOUT`]) and the reply counts as sent.
+    async fn restart_to_deliver(&self, job_id: &str, why: &str) -> Result<()> {
+        let (cli, job, why) = (self.clone(), job_id.to_owned(), why.to_owned());
+        let started = std::time::Instant::now();
+        let restart = tokio::spawn(async move {
+            let res = cli
+                .run_for(&["respawn", &job], None, RESTART_TIMEOUT)
+                .await
+                .map(drop);
+            match &res {
+                Ok(()) => {
+                    tracing::info!(job = %job, reason = %why, took = ?started.elapsed(), "restarted a session to deliver a reply")
+                }
+                Err(e) => {
+                    tracing::warn!(job = %job, reason = %why, took = ?started.elapsed(), error = %format!("{e:#}"), "a session did not restart; its reply is sent when it next starts")
+                }
+            }
+            res
+        });
+        match tokio::time::timeout(RESTART_WAIT, restart).await {
+            Ok(done) => done?.map_err(|e| {
+                anyhow::anyhow!(
+                    "the reply is queued but the session did not restart ({e:#}); it is sent \
+                     when the session next starts"
+                )
+            }),
+            // Still restarting; it delivers the reply when it is up.
+            Err(_) => Ok(()),
+        }
+    }
+
+    async fn job_command(&self, verb: &str, job_id: &str) -> Result<()> {
+        if !valid_job_id(job_id) {
+            bail!("invalid job id");
+        }
+        self.run(&[verb, job_id], None).await.map(drop)
+    }
+
+    async fn job_id_session(&self, job_id: &str) -> Result<String> {
+        self.list()
+            .await?
+            .into_iter()
+            .find(|s| s.job_id == job_id)
+            .map(|s| s.session_id)
+            .ok_or_else(|| anyhow::anyhow!("new job {job_id} is not in claude agents yet"))
+    }
+}
+
+fn valid_job_id(id: &str) -> bool {
+    id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// `backgrounded · e32fa35d · placed-by-server` → `e32fa35d`.
+pub fn parse_backgrounded(out: &str) -> Option<String> {
+    let line = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("backgrounded"))?;
+    let id = line.split('·').nth(1)?.trim();
+    valid_job_id(id).then(|| id.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn parses_job_id() {
+        let out = "backgrounded · e32fa35d · placed-by-server\n  claude agents ...\n  claude attach e32fa35d ...\n";
+        assert_eq!(parse_backgrounded(out).as_deref(), Some("e32fa35d"));
+        assert_eq!(parse_backgrounded("oops"), None);
+        assert_eq!(parse_backgrounded("backgrounded"), None);
+        assert_eq!(parse_backgrounded("backgrounded · --evil · x"), None);
+    }
+
+    /// A fake `claude` that logs its argv and cwd and serves a canned `agents` listing.
+    struct Fake {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("agents.json"),
+                r#"[{"id":"e32fa35d","sessionId":"e32fa35d-1111-2222-3333-444444444444","name":"n","cwd":"/r","kind":"background","state":"working"}]"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("claude.sh"),
+                r#"echo "$PWD|$*" >> "$FAKE_DIR/calls.log"
+case "$1" in
+  agents) cat "$FAKE_DIR/agents.json" ;;
+  --bg) printf 'backgrounded · e32fa35d · placed-by-server\n  claude agents ...\n' ;;
+  stop|rm) [ "$2" = "boom" ] && { echo "no such job" >&2; exit 3; }; true ;;
+  respawn) [ -n "$SLOW_RESPAWN" ] && sleep "$SLOW_RESPAWN"; echo "$2" >> "$FAKE_DIR/respawned" ;;
+esac
+"#,
+            )
+            .unwrap();
+            Fake { dir }
+        }
+
+        fn cli(&self) -> ClaudeCli {
+            let mut cli = ClaudeCli::new(vec![
+                "sh".into(),
+                self.dir.path().join("claude.sh").display().to_string(),
+            ]);
+            cli.env
+                .insert("FAKE_DIR".into(), self.dir.path().display().to_string());
+            cli.config_dir = Some(self.dir.path().join("cfg"));
+            cli
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("calls.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn list_runs_agents_json_all() {
+        let fake = Fake::new();
+        let list = fake.cli().list().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].degraded);
+        assert!(fake.calls()[0].ends_with("|agents --json --all"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_runs_in_repo_dir_and_resolves_session_id() {
+        let fake = Fake::new();
+        let repo = tempfile::tempdir().unwrap();
+        let got = fake
+            .cli()
+            .dispatch(repo.path(), "my-task", "-p do the thing")
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            Dispatched {
+                job_id: "e32fa35d".into(),
+                session_id: "e32fa35d-1111-2222-3333-444444444444".into()
+            }
+        );
+        let first = fake.calls()[0].clone();
+        let (cwd, args) = first.split_once('|').unwrap();
+        assert_eq!(
+            PathBuf::from(cwd).canonicalize().unwrap(),
+            repo.path().canonicalize().unwrap()
+        );
+        // `--` keeps a prompt that starts with a dash from being read as a claude flag.
+        assert_eq!(args, "--bg --name my-task -- -p do the thing");
+    }
+
+    #[tokio::test]
+    async fn stop_and_remove_by_job_and_session() {
+        let fake = Fake::new();
+        let cli = fake.cli();
+        cli.stop("e32fa35d").await.unwrap();
+        cli.remove("e32fa35d").await.unwrap();
+        cli.stop_session("e32fa35d-1111-2222-3333-444444444444")
+            .await
+            .unwrap();
+        let calls = fake.calls();
+        assert!(calls[0].ends_with("|stop e32fa35d"));
+        assert!(calls[1].ends_with("|rm e32fa35d"));
+        assert!(calls.last().unwrap().ends_with("|stop e32fa35d"));
+        assert!(cli.stop_session("unknown").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pin_session_edits_pins_json_in_the_config_dir() {
+        let fake = Fake::new();
+        let cli = fake.cli();
+        let sid = "e32fa35d-1111-2222-3333-444444444444";
+        cli.pin_session(sid, true).await.unwrap();
+        let pins = fake.dir.path().join("cfg/jobs/pins.json");
+        let ids: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&pins).unwrap()).unwrap();
+        assert_eq!(ids, ["e32fa35d"]);
+        cli.pin_session(sid, false).await.unwrap();
+        let ids: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&pins).unwrap()).unwrap();
+        assert!(ids.is_empty());
+        assert!(cli.pin_session("unknown", true).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rename_order_and_reply_edit_the_job_files() {
+        let fake = Fake::new();
+        let cli = fake.cli();
+        let sid = "e32fa35d-1111-2222-3333-444444444444";
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("state.json"), r#"{"name":"n","state":"done"}"#).unwrap();
+        let state = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(job.join("state.json")).unwrap()).unwrap()
+        };
+
+        cli.rename_session(sid, "  better name ").await.unwrap();
+        assert_eq!(state()["name"], "better name");
+        assert_eq!(state()["nameSource"], "user");
+        assert_eq!(state()["state"], "done");
+        for bad in ["", "   ", "two\nlines"] {
+            assert!(cli.rename_session(sid, bad).await.is_err(), "{bad:?}");
+        }
+        assert!(cli.rename_session("unknown", "x").await.is_err());
+
+        cli.set_session_order(sid, 1_796_109_999_999).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(job.join("stateOrder")).unwrap(),
+            "1796109999999"
+        );
+        assert_eq!(cli.list().await.unwrap()[0].order, Some(1_796_109_999_999));
+
+        // No background service is listening for this config dir, so the reply is queued as the
+        // next prompt and the session restarted to deliver it.
+        cli.reply_session(sid, "carry on").await.unwrap();
+        assert_eq!(state()["queuedPrompt"], "carry on");
+        assert!(fake.calls().last().unwrap().ends_with("|respawn e32fa35d"));
+        assert!(cli.reply_session(sid, " \n").await.is_err());
+
+        // A restart slower than the reply waits keeps going after the reply has answered.
+        let mut slow = cli.clone();
+        slow.env.insert("SLOW_RESPAWN".into(), "1".into());
+        let respawned = fake.dir.path().join("respawned");
+        let _ = std::fs::remove_file(&respawned);
+        let t0 = std::time::Instant::now();
+        slow.reply_session(sid, "and more").await.unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(900));
+        assert!(!respawned.exists(), "answered before the restart finished");
+        let deadline = t0 + std::time::Duration::from_secs(5);
+        while !respawned.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(respawned.exists(), "the restart was cut short");
+    }
+
+    #[tokio::test]
+    async fn failures_and_bad_ids_surface_as_errors() {
+        let fake = Fake::new();
+        let cli = fake.cli();
+        let err = cli.stop("boom").await.unwrap_err().to_string();
+        assert!(err.contains("no such job"), "{err}");
+        assert!(cli.stop("--all").await.is_err());
+        assert!(cli.remove("").await.is_err());
+        assert!(ClaudeCli::new(vec![]).list().await.is_err());
+    }
+}

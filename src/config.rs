@@ -59,6 +59,11 @@ impl Paths {
         }
     }
 
+    /// Fleet state directory. Never created by `ensure`; only fleet commands make it.
+    pub fn fleet_dir(&self) -> PathBuf {
+        self.home.join("fleet")
+    }
+
     /// Create the directory tree with mode 0700 (also tightens existing dirs).
     pub fn ensure(&self) -> io::Result<()> {
         for d in [&self.home, &self.accounts, &self.logs, &self.run] {
@@ -84,6 +89,7 @@ pub struct Config {
     pub anthropic: AnthropicCfg,
     pub openai: OpenAiCfg,
     pub alerts: AlertsCfg,
+    pub fleet: FleetCfg,
 }
 
 /// Hand-written so `proxy_key` (a secret) never reaches logs.
@@ -100,6 +106,7 @@ impl std::fmt::Debug for Config {
             .field("anthropic", &self.anthropic)
             .field("openai", &self.openai)
             .field("alerts", &self.alerts)
+            .field("fleet", &self.fleet)
             .finish()
     }
 }
@@ -117,6 +124,7 @@ impl Default for Config {
             anthropic: AnthropicCfg::default(),
             openai: OpenAiCfg::default(),
             alerts: AlertsCfg::default(),
+            fleet: FleetCfg::default(),
         }
     }
 }
@@ -381,6 +389,33 @@ impl Default for AlertsCfg {
     }
 }
 
+/// The fleet server inside the daemon (`docs/fleet.md`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FleetCfg {
+    pub enabled: bool,
+    pub bind: IpAddr,
+    pub port: u16,
+    /// Host names or addresses agents reach the server by (put in its certificate).
+    pub advertise: Vec<String>,
+    /// This pool's inference URL as machines reach it. Set: a joining machine gets its own proxy
+    /// key and its Claude Code is pointed here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inference_url: Option<String>,
+}
+
+impl Default for FleetCfg {
+    fn default() -> Self {
+        FleetCfg {
+            enabled: false,
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 3470,
+            advertise: Vec::new(),
+            inference_url: None,
+        }
+    }
+}
+
 impl Config {
     /// Runtime path: `config.toml` (missing file = defaults, corrupt = error),
     /// then the `POOLTIME_*` env overlay, then clamping. Do NOT use this for
@@ -437,6 +472,9 @@ impl Config {
         let r = &self.routing;
         if self.port == 0 {
             return Err(anyhow!("port must not be 0"));
+        }
+        if self.fleet.enabled && self.fleet.port == 0 {
+            return Err(anyhow!("fleet.port must not be 0"));
         }
         if !(0.0..=5.0).contains(&r.five_hour_exp) {
             return Err(anyhow!(
@@ -529,6 +567,15 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |k| m.get(k).cloned()
+    }
+
+    #[test]
+    fn fleet_dir_is_under_home_and_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+        p.ensure().unwrap();
+        assert_eq!(p.fleet_dir(), dir.path().join("fleet"));
+        assert!(!p.fleet_dir().exists());
     }
 
     fn no_env(_: &str) -> Option<String> {

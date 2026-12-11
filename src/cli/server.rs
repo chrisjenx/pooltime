@@ -1,0 +1,217 @@
+//! `pooltime server`: run the fleet server and manage who may join it. The management commands
+//! work directly on `fleet.db` and the certificate, so they need no running server.
+
+use std::net::{IpAddr, Ipv4Addr};
+
+use anyhow::Context;
+use clap::{Args, Subcommand};
+
+use crate::config::{FleetCfg, Paths};
+use crate::fleet::server::auth::{FleetAuth, Role, JOIN_TTL};
+use crate::fleet::server::Hosted;
+use crate::fleet::service;
+use crate::fleet::tls;
+
+const DEFAULT_PORT: u16 = 3470;
+
+#[derive(Debug, Subcommand)]
+pub enum ServerCmd {
+    /// Run the fleet server in the foreground.
+    Run(RunArgs),
+    /// Print a join code for a machine (an agent).
+    AddMachine {
+        name: String,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Print a join code for a view.
+    AddView {
+        name: String,
+        /// Also allow managing the fleet.
+        #[arg(long)]
+        admin: bool,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Revoke a machine's or view's token (and any unused join code).
+    Revoke { name: String },
+    /// List tokens and pending join codes.
+    Tokens,
+    /// Run the server as a background service (launchd or systemd) that starts at login.
+    #[command(subcommand)]
+    Service(ServiceCmd),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServiceCmd {
+    /// Install (or replace) the service with these `run` options and start it.
+    Install(RunArgs),
+    /// Stop the service and remove it.
+    Uninstall,
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Port to listen on.
+    #[arg(long, default_value_t = DEFAULT_PORT)]
+    pub port: u16,
+    /// IP address to bind.
+    #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
+    pub bind: IpAddr,
+    /// Host or IP clients reach the server by; added to the certificate (repeatable). Replaces
+    /// the list from earlier runs; omit to keep it.
+    #[arg(long, value_name = "HOST")]
+    pub advertise: Vec<String>,
+}
+
+/// Where a join code tells the joiner to connect.
+#[derive(Debug, Args)]
+pub struct Target {
+    /// Server URL to put in the code (default: https://<first advertised host or 127.0.0.1>:PORT).
+    #[arg(long)]
+    pub url: Option<String>,
+    /// Port of the server, for the default URL.
+    #[arg(long, default_value_t = DEFAULT_PORT)]
+    pub port: u16,
+}
+
+pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
+    let dir = paths.fleet_dir();
+    match cmd {
+        ServerCmd::Run(args) => run_server(paths, args).await,
+        ServerCmd::AddMachine { name, target } => {
+            add(paths, Role::Machine, &name, &target)?;
+            Ok(0)
+        }
+        ServerCmd::AddView {
+            name,
+            admin,
+            target,
+        } => {
+            let role = if admin { Role::Admin } else { Role::View };
+            add(paths, role, &name, &target)?;
+            Ok(0)
+        }
+        ServerCmd::Revoke { name } => {
+            if open_auth(&dir)?.revoke(&name)? {
+                println!("revoked {name}");
+                Ok(0)
+            } else {
+                eprintln!("no active token named {name}");
+                Ok(1)
+            }
+        }
+        ServerCmd::Service(ServiceCmd::Install(args)) => {
+            let mut argv = vec![
+                "server".to_string(),
+                "run".into(),
+                "--port".into(),
+                args.port.to_string(),
+                "--bind".into(),
+                args.bind.to_string(),
+            ];
+            for a in &args.advertise {
+                argv.extend(["--advertise".to_string(), a.clone()]);
+            }
+            let at = service::install(service::Role::Server, &argv, paths)?;
+            println!(
+                "fleet server service installed and started ({})",
+                at.display()
+            );
+            Ok(0)
+        }
+        ServerCmd::Service(ServiceCmd::Uninstall) => {
+            let had = service::uninstall(service::Role::Server, paths)?;
+            println!(
+                "{}",
+                if had {
+                    "fleet server service removed"
+                } else {
+                    "no fleet server service installed"
+                }
+            );
+            Ok(0)
+        }
+        ServerCmd::Tokens => {
+            let auth = open_auth(&dir)?;
+            for t in auth.list()? {
+                let state = if t.revoked_at.is_some() {
+                    "revoked"
+                } else {
+                    "active"
+                };
+                println!("{:<24} {:<8} {state}", t.name, t.role.as_str());
+            }
+            for c in auth.pending_codes()? {
+                println!("{:<24} {:<8} join code pending", c.name, c.role.as_str());
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn open_auth(dir: &std::path::Path) -> anyhow::Result<FleetAuth> {
+    FleetAuth::open(&dir.join("fleet.db"))
+}
+
+fn add(paths: &Paths, role: Role, name: &str, target: &Target) -> anyhow::Result<()> {
+    let dir = paths.fleet_dir();
+    let material = tls::load_or_create(&dir.join("tls"), None)?;
+    let url = match &target.url {
+        Some(u) => u.clone(),
+        None => {
+            let host = advertised_hosts(&dir).into_iter().next();
+            format!(
+                "https://{}:{}",
+                host.as_deref().unwrap_or("127.0.0.1"),
+                target.port
+            )
+        }
+    };
+    let code =
+        open_auth(&dir)?.create_join_code(role, name, JOIN_TTL, &url, &material.fingerprint)?;
+    println!("{code}");
+    eprintln!("valid for 10 minutes, single use");
+    Ok(())
+}
+
+/// The persisted `--advertise` list, in the order given on the command line.
+fn advertised_hosts(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read(dir.join("tls").join("advertise.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env(crate::logging::LOG_ENV)
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .try_init();
+    let hosted = Hosted::open(
+        &paths.fleet_dir(),
+        &FleetCfg {
+            enabled: true,
+            bind: args.bind,
+            port: args.port,
+            advertise: args.advertise,
+            inference_url: None,
+        },
+    )?;
+    let addr = hosted.addr;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("bind {addr}"))?;
+    println!("fleet server on https://{addr}");
+    println!("certificate fingerprint {}", hosted.fingerprint);
+    tokio::select! {
+        r = hosted.serve_on(listener) => {
+            r.context("fleet server stopped")?;
+        }
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    Ok(0)
+}

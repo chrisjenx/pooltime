@@ -1,0 +1,540 @@
+//! Fleet enrollment and tokens in `fleet.db`: single-use join codes exchanged for bearer tokens,
+//! both stored only as SHA-256 hashes, and each machine's inference proxy key (hashed too).
+
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, Context};
+use base64::Engine;
+use rand::RngExt;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+pub const JOIN_PREFIX: &str = "ptj1.";
+pub const JOIN_TTL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Machine,
+    View,
+    Admin,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Machine => "machine",
+            Role::View => "view",
+            Role::Admin => "admin",
+        }
+    }
+
+    fn parse(s: &str) -> anyhow::Result<Role> {
+        match s {
+            "machine" => Ok(Role::Machine),
+            "view" => Ok(Role::View),
+            "admin" => Ok(Role::Admin),
+            other => Err(anyhow!("unknown role {other:?}")),
+        }
+    }
+
+    /// Whether a holder of `self` may do what `needed` requires (admin includes view).
+    pub fn allows(self, needed: Role) -> bool {
+        self == needed || (self == Role::Admin && needed == Role::View)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Principal {
+    pub role: Role,
+    pub name: String,
+}
+
+/// What a join code string carries: where the server is, which certificate it must present, and
+/// the one-time secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinCode {
+    pub url: String,
+    pub fingerprint: String,
+    pub code: String,
+}
+
+impl JoinCode {
+    pub fn encode(&self) -> String {
+        let json = serde_json::to_vec(self).unwrap_or_default();
+        format!(
+            "{JOIN_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+        )
+    }
+
+    pub fn decode(s: &str) -> anyhow::Result<JoinCode> {
+        let body = s
+            .trim()
+            .strip_prefix(JOIN_PREFIX)
+            .ok_or_else(|| anyhow!("not a pooltime join code (expected `{JOIN_PREFIX}...`)"))?;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(body)
+            .context("join code is not valid base64")?;
+        serde_json::from_slice(&bytes).context("join code content is malformed")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenRow {
+    pub name: String,
+    pub role: Role,
+    pub created_at: i64,
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingCode {
+    pub name: String,
+    pub role: Role,
+    pub expires_at: i64,
+}
+
+/// Cheap to clone: every clone shares the one connection.
+#[derive(Clone)]
+pub struct FleetAuth {
+    conn: Arc<Mutex<Connection>>,
+}
+
+pub fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn hash(s: &str) -> String {
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::rng().fill(&mut buf[..]);
+    hex::encode(buf)
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Index of the hash equal to `needle`, comparing every candidate without an early exit.
+fn find_hash(candidates: &[String], needle: &str) -> Option<usize> {
+    let mut found = None;
+    for (i, c) in candidates.iter().enumerate() {
+        if bool::from(c.as_bytes().ct_eq(needle.as_bytes())) {
+            found = Some(i);
+        }
+    }
+    found
+}
+
+impl FleetAuth {
+    pub fn open(path: &Path) -> anyhow::Result<FleetAuth> {
+        if let Some(dir) = path.parent() {
+            super::super::tls::private_dir(dir)?;
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("create {}", path.display()))?;
+        let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS join_codes (
+                 code_hash TEXT PRIMARY KEY,
+                 role TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 expires_at INTEGER NOT NULL,
+                 used_at INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS tokens (
+                 token_hash TEXT PRIMARY KEY,
+                 role TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 revoked_at INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS proxy_keys (
+                 key_hash TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 revoked_at INTEGER
+             );",
+        )?;
+        Ok(FleetAuth {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A join code for `name` with `role`, valid for `ttl`, as the string to hand over.
+    pub fn create_join_code(
+        &self,
+        role: Role,
+        name: &str,
+        ttl: Duration,
+        url: &str,
+        fingerprint: &str,
+    ) -> anyhow::Result<String> {
+        if !valid_name(name) {
+            bail!("name must be 1-64 characters of letters, digits, `-`, `_` or `.`");
+        }
+        let code = random_hex(16);
+        self.conn().execute(
+            "INSERT INTO join_codes (code_hash, role, name, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                hash(&code),
+                role.as_str(),
+                name,
+                now_secs() + ttl.as_secs() as i64
+            ],
+        )?;
+        Ok(JoinCode {
+            url: url.to_string(),
+            fingerprint: fingerprint.to_string(),
+            code,
+        }
+        .encode())
+    }
+
+    /// Exchange the secret of a join code for a token. Single use; an expired or used code is
+    /// refused. An earlier token of the same name is revoked, so re-joining replaces a machine.
+    pub fn redeem(&self, code: &str) -> anyhow::Result<(String, Principal)> {
+        self.redeem_at(code, now_secs())
+    }
+
+    fn redeem_at(&self, code: &str, now: i64) -> anyhow::Result<(String, Principal)> {
+        let refuse = || anyhow!("invalid, used or expired join code");
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let rows: Vec<(String, String, String, i64, Option<i64>)> = {
+            let mut st =
+                tx.prepare("SELECT code_hash, role, name, expires_at, used_at FROM join_codes")?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            rows
+        };
+        let hashes: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+        let i = find_hash(&hashes, &hash(code)).ok_or_else(refuse)?;
+        let (code_hash, role, name, expires_at, used_at) = &rows[i];
+        if used_at.is_some() || now >= *expires_at {
+            return Err(refuse());
+        }
+        let role = Role::parse(role)?;
+        let token = format!("ptf_{}", random_hex(32));
+        tx.execute(
+            "UPDATE join_codes SET used_at = ?1 WHERE code_hash = ?2",
+            params![now, code_hash],
+        )?;
+        // Same name under another role is a different principal (a view and a machine both "mini").
+        tx.execute(
+            "UPDATE tokens SET revoked_at = ?1 WHERE name = ?2 AND role = ?3 AND revoked_at IS NULL",
+            params![now, name, role.as_str()],
+        )?;
+        tx.execute(
+            "INSERT INTO tokens (token_hash, role, name, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![hash(&token), role.as_str(), name, now],
+        )?;
+        tx.commit()?;
+        Ok((
+            token,
+            Principal {
+                role,
+                name: name.clone(),
+            },
+        ))
+    }
+
+    /// The principal behind a bearer token; none when unknown or revoked.
+    pub fn verify(&self, bearer: &str) -> Option<Principal> {
+        let conn = self.conn();
+        let mut st = conn
+            .prepare("SELECT token_hash, role, name FROM tokens WHERE revoked_at IS NULL")
+            .ok()?;
+        let rows: Vec<(String, String, String)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        let hashes: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+        let (_, role, name) = rows.into_iter().nth(find_hash(&hashes, &hash(bearer))?)?;
+        Some(Principal {
+            role: Role::parse(&role).ok()?,
+            name,
+        })
+    }
+
+    /// A new inference proxy key for machine `name`, replacing any earlier one.
+    pub fn issue_proxy_key(&self, name: &str) -> anyhow::Result<String> {
+        let key = format!("ptk_{}", random_hex(32));
+        let now = now_secs();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE proxy_keys SET revoked_at = ?1 WHERE name = ?2 AND revoked_at IS NULL",
+            params![now, name],
+        )?;
+        tx.execute(
+            "INSERT INTO proxy_keys (key_hash, name, created_at) VALUES (?1, ?2, ?3)",
+            params![hash(&key), name, now],
+        )?;
+        tx.commit()?;
+        Ok(key)
+    }
+
+    /// The machine a live proxy key belongs to. Looked up by its SHA-256, so the lookup's timing
+    /// says nothing about the key.
+    pub fn proxy_key_owner(&self, key: &str) -> Option<String> {
+        use rusqlite::OptionalExtension;
+        self.conn()
+            .query_row(
+                "SELECT name FROM proxy_keys WHERE key_hash = ?1 AND revoked_at IS NULL",
+                [hash(key)],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Revoke every token and proxy key and drop every unused join code of `name`; returns
+    /// whether any token was revoked.
+    pub fn revoke(&self, name: &str) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        let n = conn.execute(
+            "UPDATE tokens SET revoked_at = ?1 WHERE name = ?2 AND revoked_at IS NULL",
+            params![now_secs(), name],
+        )?;
+        conn.execute(
+            "UPDATE proxy_keys SET revoked_at = ?1 WHERE name = ?2 AND revoked_at IS NULL",
+            params![now_secs(), name],
+        )?;
+        conn.execute(
+            "DELETE FROM join_codes WHERE name = ?1 AND used_at IS NULL",
+            params![name],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn list(&self) -> anyhow::Result<Vec<TokenRow>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT name, role, created_at, revoked_at FROM tokens ORDER BY created_at, name",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(name, role, created_at, revoked_at)| {
+                Ok(TokenRow {
+                    name,
+                    role: Role::parse(&role)?,
+                    created_at,
+                    revoked_at,
+                })
+            })
+            .collect()
+    }
+
+    /// Join codes handed out and not yet used or expired.
+    pub fn pending_codes(&self) -> anyhow::Result<Vec<PendingCode>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT name, role, expires_at FROM join_codes
+             WHERE used_at IS NULL AND expires_at > ?1 ORDER BY expires_at",
+        )?;
+        let rows = st
+            .query_map([now_secs()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(name, role, expires_at)| {
+                Ok(PendingCode {
+                    name,
+                    role: Role::parse(&role)?,
+                    expires_at,
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn token_exists(&self, token: &str) -> bool {
+        use rusqlite::OptionalExtension;
+        self.conn()
+            .query_row(
+                "SELECT 1 FROM tokens WHERE token_hash = ?1",
+                [hash(token)],
+                |_| Ok(()),
+            )
+            .optional()
+            .unwrap()
+            .is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn auth() -> (tempfile::TempDir, FleetAuth) {
+        let d = tempfile::tempdir().unwrap();
+        let a = FleetAuth::open(&d.path().join("fleet").join("fleet.db")).unwrap();
+        (d, a)
+    }
+
+    fn code_of(s: &str) -> String {
+        JoinCode::decode(s).unwrap().code
+    }
+
+    fn make(a: &FleetAuth, role: Role, name: &str) -> String {
+        let s = a
+            .create_join_code(role, name, JOIN_TTL, "https://127.0.0.1:3470", "ab")
+            .unwrap();
+        code_of(&s)
+    }
+
+    #[test]
+    fn join_code_round_trips_and_rejects_garbage() {
+        let jc = JoinCode {
+            url: "https://h:3470".into(),
+            fingerprint: "ff".into(),
+            code: "c0de".into(),
+        };
+        let s = jc.encode();
+        assert!(s.starts_with("ptj1."));
+        assert_eq!(JoinCode::decode(&s).unwrap(), jc);
+        assert!(JoinCode::decode("abc").is_err());
+        assert!(JoinCode::decode("ptj1.!!!").is_err());
+        assert!(JoinCode::decode("ptj1.e30").is_err());
+    }
+
+    #[test]
+    fn redeem_gives_a_token_that_verifies_with_its_role() {
+        let (_d, a) = auth();
+        let (token, p) = a.redeem(&make(&a, Role::Admin, "alex")).unwrap();
+        assert_eq!(p.role, Role::Admin);
+        assert_eq!(a.verify(&token), Some(p));
+        assert_eq!(a.verify("nope"), None);
+        assert!(a.token_exists(&token));
+    }
+
+    #[test]
+    fn a_code_is_single_use() {
+        let (_d, a) = auth();
+        let code = make(&a, Role::Machine, "mini");
+        a.redeem(&code).unwrap();
+        assert!(a.redeem(&code).is_err());
+    }
+
+    #[test]
+    fn an_expired_code_is_refused() {
+        let (_d, a) = auth();
+        let code = make(&a, Role::Machine, "mini");
+        assert!(a.redeem_at(&code, now_secs() + 601).is_err());
+        assert!(a.redeem_at(&code, now_secs()).is_ok());
+    }
+
+    #[test]
+    fn unknown_code_and_bad_name_are_refused() {
+        let (_d, a) = auth();
+        assert!(a.redeem("0123").is_err());
+        assert!(a
+            .create_join_code(Role::View, "a b", JOIN_TTL, "u", "f")
+            .is_err());
+    }
+
+    #[test]
+    fn roles_view_includes_nothing_but_admin_includes_view() {
+        assert!(Role::Admin.allows(Role::View));
+        assert!(!Role::Admin.allows(Role::Machine));
+        assert!(!Role::View.allows(Role::Machine));
+        assert!(!Role::Machine.allows(Role::View));
+        assert!(!Role::View.allows(Role::Admin));
+    }
+
+    #[test]
+    fn revoked_tokens_and_unused_codes_are_refused() {
+        let (_d, a) = auth();
+        let (token, _) = a.redeem(&make(&a, Role::View, "laptop")).unwrap();
+        let pending = make(&a, Role::View, "laptop");
+        assert!(a.revoke("laptop").unwrap());
+        assert_eq!(a.verify(&token), None);
+        assert!(a.redeem(&pending).is_err());
+        assert!(!a.revoke("laptop").unwrap());
+        let rows = a.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].revoked_at.is_some());
+    }
+
+    #[test]
+    fn rejoining_a_name_replaces_the_old_token() {
+        let (_d, a) = auth();
+        let (old, _) = a.redeem(&make(&a, Role::Machine, "mini")).unwrap();
+        let (new, _) = a.redeem(&make(&a, Role::Machine, "mini")).unwrap();
+        assert_eq!(a.verify(&old), None);
+        assert!(a.verify(&new).is_some());
+    }
+
+    #[test]
+    fn rejoining_a_name_under_another_role_keeps_the_old_token() {
+        let (_d, a) = auth();
+        let (machine, _) = a.redeem(&make(&a, Role::Machine, "mini")).unwrap();
+        let (view, _) = a.redeem(&make(&a, Role::View, "mini")).unwrap();
+        assert_eq!(a.verify(&machine).map(|p| p.role), Some(Role::Machine));
+        assert_eq!(a.verify(&view).map(|p| p.role), Some(Role::View));
+    }
+
+    #[test]
+    fn a_proxy_key_names_its_machine_until_replaced_or_revoked() {
+        let (_d, a) = auth();
+        let old = a.issue_proxy_key("mini").unwrap();
+        assert_eq!(a.proxy_key_owner(&old).as_deref(), Some("mini"));
+        let new = a.issue_proxy_key("mini").unwrap();
+        assert_eq!(a.proxy_key_owner(&old), None);
+        assert_eq!(a.proxy_key_owner(&new).as_deref(), Some("mini"));
+        a.revoke("mini").unwrap();
+        assert_eq!(a.proxy_key_owner(&new), None);
+        assert_eq!(a.proxy_key_owner("nope"), None);
+    }
+
+    #[test]
+    fn pending_codes_list_unused_ones() {
+        let (_d, a) = auth();
+        make(&a, Role::Machine, "one");
+        let used = make(&a, Role::Machine, "two");
+        a.redeem(&used).unwrap();
+        let p = a.pending_codes().unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].name, "one");
+    }
+}

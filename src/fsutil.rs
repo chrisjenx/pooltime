@@ -433,7 +433,17 @@ mod tests {
         // same process excludes exactly like a second process would.
         assert!(FileLock::try_acquire(&p).unwrap().is_none());
         drop(first);
-        let again = FileLock::try_acquire(&p).unwrap();
+        // A process another test forks right now shares the lock until it execs: give it a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let again = loop {
+            match FileLock::try_acquire(&p).unwrap() {
+                Some(l) => break Some(l),
+                None if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                None => break None,
+            }
+        };
         assert!(again.is_some());
         assert!(FileLock::try_acquire(&p).unwrap().is_none());
         assert_eq!(mode_of(&p), 0o600);

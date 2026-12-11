@@ -1,0 +1,893 @@
+//! The fleet server over real TLS on a loopback port, in this process.
+
+use std::process::Command;
+use std::time::Duration;
+
+use pooltime::fleet::proto::{
+    Cleanup, Command as FleetCommand, CommandInfo, CommandResult, Load, MachineReport,
+    QueuedCommand, Repo, Resources, SessionInfo, SessionState, ShareStatus, Snapshot, WorktreeInfo,
+    PROTOCOL_VERSION, VERSION_HEADER,
+};
+use pooltime::fleet::server::auth::{FleetAuth, JoinCode, Role, JOIN_TTL};
+use pooltime::fleet::server::{self, FleetState, Settings};
+use pooltime::fleet::tls;
+use serde_json::{json, Value};
+
+use crate::support::procs;
+
+pub(crate) struct Fleet {
+    _dir: tempfile::TempDir,
+    pub(crate) base: String,
+    client: reqwest::Client,
+    pub(crate) auth: std::sync::Arc<FleetState>,
+    pub(crate) fingerprint: String,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Fleet {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+pub(crate) async fn start(settings: Settings) -> Fleet {
+    let dir = tempfile::tempdir().unwrap();
+    let material = tls::load_or_create(&dir.path().join("tls"), None).unwrap();
+    let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
+    let state = FleetState::new(auth, settings);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = server::router(state.clone());
+    let cfg = tls::server_config(&material).unwrap();
+    let server = tokio::spawn(async move {
+        let _ = server::serve(listener, cfg, router).await;
+    });
+    Fleet {
+        _dir: dir,
+        base: format!("https://127.0.0.1:{port}"),
+        client: tls::pinned_client(&material.cert_pem).unwrap(),
+        auth: state,
+        fingerprint: material.fingerprint,
+        server,
+    }
+}
+
+impl Fleet {
+    fn code(&self, role: Role, name: &str) -> String {
+        let s = self
+            .auth
+            .auth
+            .create_join_code(role, name, JOIN_TTL, &self.base, &self.fingerprint)
+            .unwrap();
+        JoinCode::decode(&s).unwrap().code
+    }
+
+    pub(crate) async fn join(&self, role: Role, name: &str) -> String {
+        let r = self
+            .req(
+                "POST",
+                "/fleet/v1/join",
+                None,
+                Some(json!({"code": self.code(role, name)})),
+            )
+            .await;
+        assert_eq!(r.status(), 200);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["role"], role.as_str());
+        assert_eq!(v["name"], name);
+        v["token"].as_str().unwrap().to_string()
+    }
+
+    async fn req(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> reqwest::Response {
+        let mut b = self
+            .client
+            .request(method.parse().unwrap(), format!("{}{path}", self.base))
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string());
+        if let Some(t) = token {
+            b = b.bearer_auth(t);
+        }
+        if let Some(body) = body {
+            b = b.json(&body);
+        }
+        b.send().await.unwrap()
+    }
+
+    pub(crate) async fn report(&self, token: &str, r: &MachineReport) -> reqwest::Response {
+        self.req(
+            "POST",
+            "/fleet/v1/report",
+            Some(token),
+            Some(serde_json::to_value(r).unwrap()),
+        )
+        .await
+    }
+
+    async fn snapshot(&self, token: &str) -> Snapshot {
+        self.req("GET", "/fleet/v1/sessions", Some(token), None)
+            .await
+            .json()
+            .await
+            .unwrap()
+    }
+}
+
+pub(crate) fn machine(name: &str, repos: &[&str], active: usize) -> MachineReport {
+    MachineReport {
+        protocol: PROTOCOL_VERSION,
+        machine: name.into(),
+        host: format!("{name}.local"),
+        user: "x".into(),
+        ssh: Some(format!("x@{name}.local")),
+        claude_cmd: Some("claude".into()),
+        capabilities: vec!["dispatch".into(), "stop".into(), "remove".into()],
+        repos: repos
+            .iter()
+            .map(|r| Repo {
+                name: r.to_string(),
+                path: format!("/r/{r}"),
+                project: Some(format!("acme/{r}")),
+            })
+            .collect(),
+        load: Load {
+            cores: 8,
+            ..Default::default()
+        },
+        sessions: (0..active)
+            .map(|i| SessionInfo {
+                session_id: format!("{name}-s{i}"),
+                name: format!("job {i}"),
+                state: SessionState::Working,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn join_report_and_sessions_are_visible_to_a_view() {
+    let f = start(Settings::default()).await;
+    let m = f.join(Role::Machine, "mini").await;
+    let v = f.join(Role::View, "laptop").await;
+    assert_eq!(
+        f.report(&m, &machine("mini", &["app"], 2)).await.status(),
+        204
+    );
+    let snap = f.snapshot(&v).await;
+    assert_eq!(snap.machines.len(), 1);
+    assert_eq!(snap.machines[0].name, "mini");
+    assert_eq!(snap.machines[0].ssh.as_deref(), Some("x@mini.local"));
+    assert!(snap.machines[0].online);
+    assert_eq!(snap.sessions.len(), 2);
+    assert_eq!(snap.sessions[0].machine, "mini");
+}
+
+#[tokio::test]
+async fn resources_and_version_reach_the_snapshot() {
+    let f = start(Settings::default()).await;
+    let m = f.join(Role::Machine, "mini").await;
+    let v = f.join(Role::View, "laptop").await;
+    let mut r = machine("mini", &["app"], 0);
+    r.pooltime_version = Some("9.9.9".into());
+    r.resources = Resources {
+        disk_free_bytes: Some(40 << 30),
+        disk_total_bytes: Some(500 << 30),
+        mem_total_bytes: Some(32 << 30),
+        worktrees: vec![WorktreeInfo {
+            repo: "app".into(),
+            path: "/r/app/.wt/a".into(),
+            branch: Some("feat/a".into()),
+            bytes: Some(3 << 30),
+            merged: true,
+            idle_secs: Some(200_000),
+            removable: true,
+            ..Default::default()
+        }],
+        cleaned: vec![Cleanup {
+            at: 1_796_000_000_000,
+            path: "/r/app/.wt/b".into(),
+            bytes: 1 << 30,
+            reason: "merged, clean, idle 3d".into(),
+        }],
+        reclaimable_bytes: Some(3 << 30),
+        commands: vec![CommandInfo {
+            name: "deploy".into(),
+            kind: "command".into(),
+            description: "Ship it".into(),
+            repo: Some("app".into()),
+        }],
+        share: Some(ShareStatus {
+            dir: "/mnt/claude".into(),
+            online: true,
+            linked: 4,
+            ..Default::default()
+        }),
+    };
+    assert_eq!(f.report(&m, &r).await.status(), 204);
+    let snap = f.snapshot(&v).await;
+    assert_eq!(snap.machines[0].resources, r.resources);
+    assert_eq!(snap.machines[0].pooltime_version.as_deref(), Some("9.9.9"));
+}
+
+#[tokio::test]
+async fn an_old_agent_without_resources_still_reports() {
+    let f = start(Settings::default()).await;
+    let m = f.join(Role::Machine, "old").await;
+    let v = f.join(Role::View, "laptop").await;
+    let mut body = serde_json::to_value(machine("old", &["app"], 0)).unwrap();
+    let obj = body.as_object_mut().unwrap();
+    obj.remove("resources");
+    obj.remove("pooltime_version");
+    let resp = f
+        .req("POST", "/fleet/v1/report", Some(&m), Some(body))
+        .await;
+    assert_eq!(resp.status(), 204);
+    let snap = f.snapshot(&v).await;
+    assert_eq!(snap.machines[0].resources, Resources::default());
+    assert_eq!(snap.machines[0].pooltime_version, None);
+}
+
+#[tokio::test]
+async fn a_join_code_works_once() {
+    let f = start(Settings::default()).await;
+    let code = f.code(Role::View, "laptop");
+    let body = json!({"code": code});
+    assert_eq!(
+        f.req("POST", "/fleet/v1/join", None, Some(body.clone()))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        f.req("POST", "/fleet/v1/join", None, Some(body))
+            .await
+            .status(),
+        403
+    );
+}
+
+#[tokio::test]
+async fn dispatch_goes_to_the_lowest_score_and_the_result_flows_back() {
+    let f = start(Settings::default()).await;
+    let busy = f.join(Role::Machine, "busy").await;
+    let idle = f.join(Role::Machine, "idle").await;
+    let v = f.join(Role::View, "laptop").await;
+    f.report(&busy, &machine("busy", &["app"], 6)).await;
+    f.report(&idle, &machine("idle", &["app"], 1)).await;
+
+    let poll = {
+        let (client, url, token) = (
+            f.client.clone(),
+            format!("{}/fleet/v1/commands?wait=10", f.base),
+            idle.clone(),
+        );
+        tokio::spawn(async move {
+            client
+                .get(url)
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json::<Vec<QueuedCommand>>()
+                .await
+                .unwrap()
+        })
+    };
+    let dispatch = {
+        let (client, url, token) = (
+            f.client.clone(),
+            format!("{}/fleet/v1/dispatch", f.base),
+            v.clone(),
+        );
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(token)
+                // By GitHub project, as the view sends it: the agent gets its own repo name.
+                .json(&json!({"repo": "acme/app", "subdir": "backend", "name": "fix", "prompt": "do it"}))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        })
+    };
+    let cmds = poll.await.unwrap();
+    assert_eq!(cmds.len(), 1);
+    assert!(
+        matches!(&cmds[0].command, FleetCommand::Dispatch { repo, name, subdir, .. }
+            if repo == "app" && name == "fix" && subdir.as_deref() == Some("backend"))
+    );
+    let result = CommandResult {
+        ok: true,
+        session_id: Some("new-session".into()),
+        ..Default::default()
+    };
+    let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
+    assert_eq!(
+        f.req("POST", &path, Some(&busy), Some(json!(result)))
+            .await
+            .status(),
+        404
+    );
+    assert_eq!(
+        f.req("POST", &path, Some(&idle), Some(json!(result)))
+            .await
+            .status(),
+        204
+    );
+    let out = dispatch.await.unwrap();
+    assert_eq!(out["machine"], "idle");
+    assert_eq!(out["result"]["session_id"], "new-session");
+}
+
+#[tokio::test]
+async fn a_dispatch_whose_caller_hangs_up_is_withdrawn() {
+    let f = start(Settings::default()).await;
+    let m = f.join(Role::Machine, "mini").await;
+    let v = f.join(Role::View, "laptop").await;
+    f.report(&m, &machine("mini", &["app"], 0)).await;
+    let dispatch = {
+        let (client, url) = (f.client.clone(), format!("{}/fleet/v1/dispatch", f.base));
+        tokio::spawn(async move {
+            let _ = client
+                .post(url)
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(v)
+                .json(&json!({"repo": "app", "name": "fix", "prompt": "do it"}))
+                .send()
+                .await;
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    dispatch.abort();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let cmds: Vec<QueuedCommand> = f
+        .req("GET", "/fleet/v1/commands?wait=0", Some(&m), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(cmds.is_empty(), "queued command outlived its caller");
+}
+
+#[tokio::test]
+async fn dispatch_errors_name_the_problem() {
+    let f = start(Settings::default()).await;
+    let m = f.join(Role::Machine, "mini").await;
+    let v = f.join(Role::View, "laptop").await;
+    f.report(&m, &machine("mini", &["app"], 0)).await;
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/dispatch",
+            Some(&v),
+            Some(json!({"repo": "nope", "name": "n", "prompt": "p"})),
+        )
+        .await;
+    assert_eq!(r.status(), 409);
+    assert!(r.text().await.unwrap().contains("no machine has repo nope"));
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/dispatch",
+            Some(&v),
+            Some(json!({"repo": "app", "name": "n", "prompt": "p", "machine": "ghost"})),
+        )
+        .await;
+    assert_eq!(r.status(), 404);
+}
+
+#[tokio::test]
+async fn stop_routes_to_the_machine_holding_the_session() {
+    let f = start(Settings::default()).await;
+    let a = f.join(Role::Machine, "a").await;
+    let b = f.join(Role::Machine, "b").await;
+    let v = f.join(Role::View, "laptop").await;
+    f.report(&a, &machine("a", &["app"], 1)).await;
+    f.report(&b, &machine("b", &["app"], 1)).await;
+    let stop = {
+        let (client, url, token) = (
+            f.client.clone(),
+            format!("{}/fleet/v1/sessions/b-s0/stop", f.base),
+            v.clone(),
+        );
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        })
+    };
+    let cmds: Vec<QueuedCommand> = f
+        .req("GET", "/fleet/v1/commands?wait=10", Some(&b), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cmds[0].command,
+        FleetCommand::Stop {
+            session_id: "b-s0".into()
+        }
+    );
+    let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
+    f.req(
+        "POST",
+        &path,
+        Some(&b),
+        Some(json!(CommandResult {
+            ok: true,
+            ..Default::default()
+        })),
+    )
+    .await;
+    assert_eq!(stop.await.unwrap()["machine"], "b");
+    let r = f
+        .req("POST", "/fleet/v1/sessions/unknown/remove", Some(&v), None)
+        .await;
+    assert_eq!(r.status(), 404);
+}
+
+#[tokio::test]
+async fn pin_routes_to_the_holder_and_needs_the_capability_and_a_body() {
+    let f = start(Settings::default()).await;
+    let a = f.join(Role::Machine, "a").await;
+    let b = f.join(Role::Machine, "b").await;
+    let v = f.join(Role::View, "laptop").await;
+    let mut report_b = machine("b", &["app"], 1);
+    report_b.capabilities.push("pin".into());
+    f.report(&a, &machine("a", &["app"], 1)).await;
+    f.report(&b, &report_b).await;
+
+    // `a` cannot pin: it never listed the capability.
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/sessions/a-s0/pin",
+            Some(&v),
+            Some(json!({"pinned": true})),
+        )
+        .await;
+    assert_eq!(r.status(), 409);
+    let r = f
+        .req("POST", "/fleet/v1/sessions/b-s0/pin", Some(&v), None)
+        .await;
+    assert_eq!(r.status(), 400);
+
+    let pin = {
+        let (client, url, token) = (
+            f.client.clone(),
+            format!("{}/fleet/v1/sessions/b-s0/pin", f.base),
+            v.clone(),
+        );
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(token)
+                .json(&json!({"pinned": false}))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        })
+    };
+    let cmds: Vec<QueuedCommand> = f
+        .req("GET", "/fleet/v1/commands?wait=10", Some(&b), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cmds[0].command,
+        FleetCommand::Pin {
+            session_id: "b-s0".into(),
+            pinned: false
+        }
+    );
+    let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
+    f.req(
+        "POST",
+        &path,
+        Some(&b),
+        Some(json!(CommandResult {
+            ok: true,
+            ..Default::default()
+        })),
+    )
+    .await;
+    let out = pin.await.unwrap();
+    assert_eq!(out["machine"], "b");
+    assert_eq!(out["result"]["ok"], true);
+}
+
+#[tokio::test]
+async fn rename_order_and_reply_route_to_the_holder_and_check_capability_and_body() {
+    let f = start(Settings::default()).await;
+    let a = f.join(Role::Machine, "a").await;
+    let b = f.join(Role::Machine, "b").await;
+    let v = f.join(Role::View, "laptop").await;
+    let mut report_b = machine("b", &["app"], 1);
+    report_b
+        .capabilities
+        .extend(["rename".into(), "order".into(), "reply".into()]);
+    f.report(&a, &machine("a", &["app"], 1)).await;
+    f.report(&b, &report_b).await;
+
+    let cases = [
+        (
+            "rename",
+            json!({"name": "  tidy name "}),
+            FleetCommand::Rename {
+                session_id: "b-s0".into(),
+                name: "tidy name".into(),
+            },
+        ),
+        (
+            "order",
+            json!({"order": 1_796_109_999_999u64}),
+            FleetCommand::SetOrder {
+                session_id: "b-s0".into(),
+                order: 1_796_109_999_999,
+            },
+        ),
+        (
+            "reply",
+            json!({"text": "go on"}),
+            FleetCommand::Reply {
+                session_id: "b-s0".into(),
+                text: "go on".into(),
+                images: vec![],
+            },
+        ),
+    ];
+    for (action, body, want) in cases {
+        // `a` never listed the capability.
+        let r = f
+            .req(
+                "POST",
+                &format!("/fleet/v1/sessions/a-s0/{action}"),
+                Some(&v),
+                Some(body.clone()),
+            )
+            .await;
+        assert_eq!(r.status(), 409, "{action}");
+        let path = format!("/fleet/v1/sessions/b-s0/{action}");
+        let r = f.req("POST", &path, Some(&v), None).await;
+        assert_eq!(r.status(), 400, "{action}");
+        let r = f.req("POST", &path, Some(&a), Some(body.clone())).await;
+        assert_eq!(r.status(), 403, "{action} needs a view token");
+
+        let sent = {
+            let (client, url, token) = (f.client.clone(), format!("{}{path}", f.base), v.clone());
+            tokio::spawn(async move {
+                client
+                    .post(url)
+                    .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                    .bearer_auth(token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            })
+        };
+        let cmds: Vec<QueuedCommand> = f
+            .req("GET", "/fleet/v1/commands?wait=10", Some(&b), None)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cmds[0].command, want);
+        f.req(
+            "POST",
+            &format!("/fleet/v1/commands/{}/result", cmds[0].id),
+            Some(&b),
+            Some(json!(CommandResult {
+                ok: true,
+                ..Default::default()
+            })),
+        )
+        .await;
+        let out = sent.await.unwrap();
+        assert_eq!(out["machine"], "b");
+        assert_eq!(out["result"]["ok"], true);
+    }
+
+    for (action, body) in [
+        ("rename", json!({"name": "  "})),
+        ("reply", json!({"text": ""})),
+        ("order", json!({"order": -1})),
+        ("order", json!({"order": "soon"})),
+    ] {
+        let r = f
+            .req(
+                "POST",
+                &format!("/fleet/v1/sessions/b-s0/{action}"),
+                Some(&v),
+                Some(body.clone()),
+            )
+            .await;
+        assert_eq!(r.status(), 400, "{action} {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_silent_machine_goes_offline_and_its_sessions_drop() {
+    let f = start(Settings {
+        stale_after: Duration::from_millis(400),
+        ..Settings::default()
+    })
+    .await;
+    let m = f.join(Role::Machine, "mini").await;
+    let v = f.join(Role::View, "laptop").await;
+    f.report(&m, &machine("mini", &["app"], 1)).await;
+    assert_eq!(f.snapshot(&v).await.sessions.len(), 1);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let snap = f.snapshot(&v).await;
+    assert!(snap.sessions.is_empty());
+    assert!(!snap.machines[0].online);
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/dispatch",
+            Some(&v),
+            Some(json!({"repo": "app", "name": "n", "prompt": "p"})),
+        )
+        .await;
+    assert_eq!(r.status(), 409);
+    f.report(&m, &machine("mini", &["app"], 1)).await;
+    assert!(f.snapshot(&v).await.machines[0].online);
+}
+
+#[tokio::test]
+async fn roles_are_enforced() {
+    let f = start(Settings::default()).await;
+    let m = f.join(Role::Machine, "mini").await;
+    let v = f.join(Role::View, "laptop").await;
+    let admin = f.join(Role::Admin, "boss").await;
+    assert_eq!(f.report(&v, &machine("laptop", &[], 0)).await.status(), 403);
+    assert_eq!(f.report(&m, &machine("other", &[], 0)).await.status(), 403);
+    let dispatch = json!({"repo": "app", "name": "n", "prompt": "p"});
+    assert_eq!(
+        f.req("POST", "/fleet/v1/dispatch", Some(&m), Some(dispatch))
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        f.req("GET", "/fleet/v1/sessions", Some(&m), None)
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        f.req("GET", "/fleet/v1/commands", Some(&v), None)
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        f.req("GET", "/fleet/v1/sessions", Some(&admin), None)
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        f.req("GET", "/fleet/v1/sessions", None, None)
+            .await
+            .status(),
+        401
+    );
+    assert_eq!(
+        f.req("GET", "/fleet/v1/sessions", Some("bogus"), None)
+            .await
+            .status(),
+        401
+    );
+    f.auth.auth.revoke("laptop").unwrap();
+    assert_eq!(
+        f.req("GET", "/fleet/v1/sessions", Some(&v), None)
+            .await
+            .status(),
+        401
+    );
+}
+
+#[tokio::test]
+async fn a_missing_or_wrong_protocol_header_is_426() {
+    let f = start(Settings::default()).await;
+    let url = format!("{}/fleet/v1/sessions", f.base);
+    let r = f.client.get(&url).send().await.unwrap();
+    assert_eq!(r.status(), 426);
+    assert!(r.text().await.unwrap().contains("protocol 1"));
+    let r = f
+        .client
+        .get(&url)
+        .header(VERSION_HEADER, "99")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 426);
+}
+
+#[tokio::test]
+async fn blobs_are_reserved() {
+    let f = start(Settings::default()).await;
+    let m = f.join(Role::Machine, "mini").await;
+    assert_eq!(
+        f.req("GET", "/fleet/v1/blobs/abc", Some(&m), None)
+            .await
+            .status(),
+        501
+    );
+}
+
+#[tokio::test]
+async fn events_send_a_snapshot_then_each_change() {
+    use futures_util::StreamExt;
+    let f = start(Settings::default()).await;
+    let m = f.join(Role::Machine, "mini").await;
+    let v = f.join(Role::View, "laptop").await;
+    let resp = f.req("GET", "/fleet/v1/events", Some(&v), None).await;
+    assert_eq!(resp.status(), 200);
+    let mut stream = resp.bytes_stream();
+    let mut next = async || {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("an event")
+            .unwrap()
+            .unwrap();
+        String::from_utf8(chunk.to_vec()).unwrap()
+    };
+    let first = next().await;
+    assert!(first.starts_with("event: snapshot\ndata: "), "{first}");
+    f.report(&m, &machine("mini", &["app"], 1)).await;
+    let second = next().await;
+    assert!(
+        second.contains("\"mini\"") && second.contains("mini-s0"),
+        "{second}"
+    );
+}
+
+#[test]
+fn server_commands_print_join_codes_and_list_tokens() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        procs::output(
+            Command::new(env!("CARGO_BIN_EXE_pooltime"))
+                .env("POOLTIME_HOME", home.path())
+                .env("HOME", home.path())
+                .args(args),
+        )
+    };
+    let out = run(&["server", "add-machine", "mini", "--port", "4000"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let code = JoinCode::decode(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(code.url, "https://127.0.0.1:4000");
+    assert_eq!(code.fingerprint.len(), 64);
+    let out = run(&[
+        "server",
+        "add-view",
+        "me",
+        "--admin",
+        "--url",
+        "https://h:1",
+    ]);
+    assert!(out.status.success());
+    let tokens = String::from_utf8(run(&["server", "tokens"]).stdout).unwrap();
+    assert!(
+        tokens.contains("mini") && tokens.contains("admin"),
+        "{tokens}"
+    );
+    assert_eq!(run(&["server", "revoke", "mini"]).status.code(), Some(1));
+}
+
+#[tokio::test]
+async fn a_joining_machine_gets_its_own_pool_key_and_a_view_does_not() {
+    let f = start(Settings {
+        inference_url: Some("http://pool.lan:3460".into()),
+        ..Settings::default()
+    })
+    .await;
+    let code = |role, name| {
+        f.auth
+            .auth
+            .create_join_code(role, name, JOIN_TTL, &f.base, &f.fingerprint)
+            .unwrap()
+    };
+    let machine = pooltime::fleet::join::redeem(&code(Role::Machine, "mini"))
+        .await
+        .unwrap();
+    let (url, key) = machine.inference.expect("a machine gets the pool");
+    assert_eq!(url, "http://pool.lan:3460");
+    assert_eq!(f.auth.auth.proxy_key_owner(&key).as_deref(), Some("mini"));
+    let view = pooltime::fleet::join::redeem(&code(Role::View, "laptop"))
+        .await
+        .unwrap();
+    assert!(view.inference.is_none());
+}
+
+#[tokio::test]
+async fn an_admin_reaches_the_pools_status_and_sign_in_through_the_fleet() {
+    let dir = tempfile::tempdir().unwrap();
+    let hosted = server::Hosted::open(dir.path(), &pooltime::config::FleetCfg::default()).unwrap();
+    let pool = crate::support::Pool::new();
+    let booted = pool
+        .boot(crate::support::Boot {
+            fleet: Some(hosted.clone()),
+            ..crate::support::Boot::default()
+        })
+        .await;
+    hosted.set_pool(
+        pooltime::server::router(booted.app.clone()),
+        booted.app.mgmt_key.clone(),
+        booted.addr.port(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let fleet = tokio::spawn(hosted.clone().serve_on(listener));
+    let pem = std::fs::read_to_string(dir.path().join("tls").join("cert.pem")).unwrap();
+    let token = |role, name| {
+        let code = hosted
+            .auth
+            .create_join_code(role, name, JOIN_TTL, &base, &hosted.fingerprint)
+            .unwrap();
+        hosted
+            .auth
+            .redeem(&JoinCode::decode(&code).unwrap().code)
+            .unwrap()
+            .0
+    };
+    let client = |t: String| {
+        pooltime::cli::client::Client::via_fleet(&base, tls::pinned_client(&pem).unwrap(), t)
+    };
+    let admin = client(token(Role::Admin, "me"));
+
+    let status = admin.get("/api/v1/status").await.unwrap();
+    assert!(status["pool"].is_object(), "{status}");
+    let started = admin
+        .post("/api/v1/accounts/remote1/login", json!({"mode": "paste"}))
+        .await
+        .unwrap();
+    assert!(started["authorize_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://"));
+    let id = started["signin_id"].as_str().unwrap();
+    let pending = admin.get(&format!("/api/v1/signin/{id}")).await.unwrap();
+    assert_eq!(pending["status"], "pending");
+
+    // Off the list, and a view token, are refused.
+    assert!(admin.delete("/api/v1/accounts/remote1").await.is_err());
+    let view = client(token(Role::View, "laptop"));
+    assert!(view.get("/api/v1/status").await.is_err());
+    fleet.abort();
+}

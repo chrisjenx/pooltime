@@ -1,0 +1,596 @@
+//! `/fleet/v1/*` handlers. Every request carries the protocol version header; everything but
+//! `join` needs a bearer token whose role fits the route.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::auth::{Principal, Role};
+use super::placement::PlacementError;
+use super::FleetState;
+use crate::fleet::proto::{
+    capability, Command, CommandResult, MachineReport, PastedImage, QueuedCommand, Snapshot,
+    PROTOCOL_VERSION, VERSION_HEADER,
+};
+use crate::server::auth::bearer_of;
+
+type Shared = Arc<FleetState>;
+
+pub struct ApiError(StatusCode, String);
+
+impl ApiError {
+    fn new(status: StatusCode, message: impl Into<String>) -> ApiError {
+        ApiError(status, message.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<PlacementError> for ApiError {
+    fn from(e: PlacementError) -> ApiError {
+        let status = match e {
+            PlacementError::UnknownMachine(_) => StatusCode::NOT_FOUND,
+            _ => StatusCode::CONFLICT,
+        };
+        ApiError::new(status, e.to_string())
+    }
+}
+
+impl From<super::registry::EnqueueError> for ApiError {
+    fn from(e: super::registry::EnqueueError) -> ApiError {
+        ApiError::new(StatusCode::CONFLICT, e.to_string())
+    }
+}
+
+/// A command result can carry a file (base64 of up to the agent's 25 MiB).
+const RESULT_LIMIT: usize = 40 << 20;
+/// A new session or reply can carry pasted images (base64 of a few screenshots).
+const PASTE_LIMIT: usize = 64 << 20;
+
+pub fn router(state: Shared) -> Router {
+    Router::new()
+        .route("/fleet/v1/join", post(join))
+        .route("/fleet/v1/report", post(report))
+        .route("/fleet/v1/commands", get(poll_commands))
+        .route(
+            "/fleet/v1/commands/{id}/result",
+            post(command_result).layer(axum::extract::DefaultBodyLimit::max(RESULT_LIMIT)),
+        )
+        .route("/fleet/v1/files/{machine}", get(file))
+        .route("/fleet/v1/sessions", get(sessions))
+        .route("/fleet/v1/events", get(events))
+        .route(
+            "/fleet/v1/dispatch",
+            post(dispatch).layer(axum::extract::DefaultBodyLimit::max(PASTE_LIMIT)),
+        )
+        .route(
+            "/fleet/v1/sessions/{session_id}/{action}",
+            post(session_action).layer(axum::extract::DefaultBodyLimit::max(PASTE_LIMIT)),
+        )
+        .route("/fleet/v1/blobs/{*rest}", any(blobs))
+        .route("/fleet/v1/pool/{*rest}", any(pool))
+        .layer(middleware::from_fn(version_gate))
+        .with_state(state)
+}
+
+async fn version_gate(req: Request, next: Next) -> Response {
+    let ok = req
+        .headers()
+        .get(VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        == Some(PROTOCOL_VERSION);
+    if ok {
+        return next.run(req).await;
+    }
+    let mut resp = ApiError::new(
+        StatusCode::UPGRADE_REQUIRED,
+        format!(
+            "this fleet server speaks protocol {PROTOCOL_VERSION}: send `{VERSION_HEADER}: \
+             {PROTOCOL_VERSION}` and update pooltime on the client if it is older"
+        ),
+    )
+    .into_response();
+    resp.headers_mut()
+        .insert("upgrade", HeaderValue::from_static("pooltime-fleet"));
+    resp
+}
+
+fn authorize(state: &FleetState, headers: &HeaderMap, needed: Role) -> Result<Principal, ApiError> {
+    let principal = bearer_of(headers)
+        .and_then(|t| state.auth.verify(t))
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "missing or invalid token"))?;
+    if principal.role.allows(needed) {
+        Ok(principal)
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("this needs a {} token", needed.as_str()),
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+struct JoinRequest {
+    code: String,
+}
+
+#[derive(Serialize)]
+struct JoinResponse {
+    token: String,
+    role: Role,
+    name: String,
+    /// For a machine when the server runs in a pool: where its Claude Code sends inference and
+    /// the key it presents there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inference_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy_key: Option<String>,
+}
+
+async fn join(
+    State(state): State<Shared>,
+    Json(req): Json<JoinRequest>,
+) -> Result<Json<JoinResponse>, ApiError> {
+    let (token, p) = state
+        .auth
+        .redeem(&req.code)
+        .map_err(|e| ApiError::new(StatusCode::FORBIDDEN, e.to_string()))?;
+    let inference_url = state
+        .settings
+        .inference_url
+        .clone()
+        .filter(|_| p.role == Role::Machine);
+    let proxy_key = match inference_url {
+        Some(_) => Some(state.auth.issue_proxy_key(&p.name).map_err(|e| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("proxy key: {e}"))
+        })?),
+        None => None,
+    };
+    Ok(Json(JoinResponse {
+        token,
+        role: p.role,
+        name: p.name,
+        inference_url,
+        proxy_key,
+    }))
+}
+
+async fn report(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(report): Json<MachineReport>,
+) -> Result<StatusCode, ApiError> {
+    let p = authorize(&state, &headers, Role::Machine)?;
+    if report.machine != p.name {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!(
+                "this token is for machine {}, not {}",
+                p.name, report.machine
+            ),
+        ));
+    }
+    state.registry().report(&p.name, report, Instant::now());
+    state.bump();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct PollQuery {
+    #[serde(default)]
+    wait: u64,
+}
+
+async fn poll_commands(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<PollQuery>,
+) -> Result<Json<Vec<QueuedCommand>>, ApiError> {
+    let p = authorize(&state, &headers, Role::Machine)?;
+    let deadline = Instant::now() + Duration::from_secs(q.wait.min(60));
+    // Each slice counts as a heartbeat, so a long wait never makes the machine look stale.
+    let slice = (state.settings.stale_after / 3).max(Duration::from_millis(10));
+    loop {
+        let notify = state
+            .registry()
+            .touch(&p.name, Instant::now())
+            .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "send a report first"))?;
+        let cmds = state.registry().take_commands(&p.name);
+        let left = deadline.saturating_duration_since(Instant::now());
+        if !cmds.is_empty() || left.is_zero() {
+            return Ok(Json(cmds));
+        }
+        let _ = tokio::time::timeout(left.min(slice), notify.notified()).await;
+    }
+}
+
+async fn command_result(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(result): Json<CommandResult>,
+) -> Result<StatusCode, ApiError> {
+    let p = authorize(&state, &headers, Role::Machine)?;
+    if state.registry().complete(&p.name, &id, result) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no such pending command (already answered or timed out)",
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    path: String,
+}
+
+/// `GET /fleet/v1/files/{machine}?path=`: a file on that machine (see `Command::ReadFile`).
+async fn file(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(machine): Path<String>,
+    Query(q): Query<FileQuery>,
+) -> Result<Response, ApiError> {
+    authorize(&state, &headers, Role::View)?;
+    let Json(out) = run_command(&state, machine, Command::ReadFile { path: q.path }).await?;
+    let result = out.result;
+    if !result.ok {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            result.error.unwrap_or_else(|| "file unavailable".into()),
+        ));
+    }
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(result.data.unwrap_or_default())
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "the agent sent a broken file"))?;
+    Ok(([("content-type", "application/octet-stream")], bytes).into_response())
+}
+
+async fn sessions(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<Snapshot>, ApiError> {
+    authorize(&state, &headers, Role::View)?;
+    Ok(Json(state.snapshot()))
+}
+
+async fn events(State(state): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+    authorize(&state, &headers, Role::View)?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(8);
+    let mut changed = state.changed.subscribe();
+    tokio::spawn(async move {
+        let mut last = String::new();
+        loop {
+            let text = serde_json::to_string(&state.snapshot()).unwrap_or_default();
+            if text != last {
+                if tx
+                    .send(Ok(crate::sse::encode("snapshot", &text)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                last = text;
+            }
+            // Staleness has no event of its own, so a tick re-checks the snapshot too.
+            tokio::select! {
+                _ = changed.changed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = tx.closed() => return,
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }));
+    let mut resp = Response::new(body);
+    resp.headers_mut().insert(
+        "content-type",
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-cache"));
+    Ok(resp)
+}
+
+#[derive(Serialize)]
+struct CommandOutcome {
+    machine: String,
+    result: CommandResult,
+}
+
+/// Drops a pending command (and its queued copy) unless disarmed by a delivered result.
+struct CancelOnDrop<'a> {
+    state: &'a FleetState,
+    id: Option<String>,
+}
+
+impl CancelOnDrop<'_> {
+    fn disarm(mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.state.registry().cancel(&id);
+        }
+    }
+}
+
+/// Queue `command` for `machine` and wait for the agent's answer.
+async fn run_command(
+    state: &FleetState,
+    machine: String,
+    command: Command,
+) -> Result<Json<CommandOutcome>, ApiError> {
+    let (id, rx) = state
+        .registry()
+        .enqueue(&machine, command, Instant::now())?;
+    state.bump();
+    // Cancels on timeout and also when the caller disconnects and this future is dropped.
+    let guard = CancelOnDrop {
+        state,
+        id: Some(id),
+    };
+    match tokio::time::timeout(state.settings.command_wait, rx).await {
+        Ok(Ok(result)) => {
+            guard.disarm();
+            Ok(Json(CommandOutcome { machine, result }))
+        }
+        _ => {
+            drop(guard);
+            Err(ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("machine {machine} did not answer in time"),
+            ))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DispatchRequest {
+    repo: String,
+    name: String,
+    prompt: String,
+    machine: Option<String>,
+    #[serde(default)]
+    attach: bool,
+    #[serde(default)]
+    subdir: Option<String>,
+    #[serde(default)]
+    images: Vec<PastedImage>,
+}
+
+async fn dispatch(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<DispatchRequest>,
+) -> Result<Json<CommandOutcome>, ApiError> {
+    authorize(&state, &headers, Role::View)?;
+    let (machine, repo) = {
+        let mut reg = state.registry();
+        let needs = if req.images.is_empty() {
+            capability::DISPATCH
+        } else {
+            capability::IMAGES
+        };
+        let machine = reg.place(&req.repo, req.machine.as_deref(), needs, Instant::now())?;
+        let repo = reg.repo_name(&machine, &req.repo).unwrap_or(req.repo);
+        (machine, repo)
+    };
+    let command = Command::Dispatch {
+        repo,
+        name: req.name,
+        prompt: req.prompt,
+        attach: req.attach,
+        subdir: req.subdir,
+        images: req.images,
+    };
+    run_command(&state, machine, command).await
+}
+
+#[derive(Deserialize)]
+struct PinRequest {
+    pinned: bool,
+}
+
+#[derive(Deserialize)]
+struct RenameRequest {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct OrderRequest {
+    order: u64,
+}
+
+#[derive(Deserialize)]
+struct PinOrderRequest {
+    to: u32,
+}
+
+#[derive(Deserialize)]
+struct ReplyRequest {
+    text: String,
+    #[serde(default)]
+    images: Vec<PastedImage>,
+}
+
+/// `body` as `T`, or a 400 naming the expected shape.
+fn json_body<T: serde::de::DeserializeOwned>(body: &[u8], shape: &str) -> Result<T, ApiError> {
+    serde_json::from_slice(body).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("this needs a JSON body like {shape}"),
+        )
+    })
+}
+
+fn not_blank(value: &str, what: &str) -> Result<(), ApiError> {
+    if value.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("{what} cannot be empty"),
+        ));
+    }
+    Ok(())
+}
+
+async fn session_action(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((session_id, action)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<CommandOutcome>, ApiError> {
+    authorize(&state, &headers, Role::View)?;
+    let command = match action.as_str() {
+        "stop" => Command::Stop {
+            session_id: session_id.clone(),
+        },
+        "remove" => Command::Remove {
+            session_id: session_id.clone(),
+        },
+        "pin" => {
+            let req: PinRequest = json_body(&body, r#"{"pinned": true}"#)?;
+            Command::Pin {
+                session_id: session_id.clone(),
+                pinned: req.pinned,
+            }
+        }
+        "rename" => {
+            let req: RenameRequest = json_body(&body, r#"{"name": "new name"}"#)?;
+            not_blank(&req.name, "a session name")?;
+            Command::Rename {
+                session_id: session_id.clone(),
+                name: req.name.trim().to_owned(),
+            }
+        }
+        "order" => {
+            let req: OrderRequest = json_body(&body, r#"{"order": 1796109369097}"#)?;
+            Command::SetOrder {
+                session_id: session_id.clone(),
+                order: req.order,
+            }
+        }
+        "pin_order" => {
+            let req: PinOrderRequest = json_body(&body, r#"{"to": 0}"#)?;
+            Command::MovePin {
+                session_id: session_id.clone(),
+                to: req.to,
+            }
+        }
+        "reply" => {
+            let req: ReplyRequest = json_body(&body, r#"{"text": "your reply"}"#)?;
+            not_blank(&req.text, "a reply")?;
+            Command::Reply {
+                session_id: session_id.clone(),
+                text: req.text,
+                images: req.images,
+            }
+        }
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "unknown session action",
+            ))
+        }
+    };
+    let machine = state
+        .registry()
+        .holder(&session_id, Instant::now())
+        .ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, "no online machine has that session")
+        })?;
+    run_command(&state, machine, command).await
+}
+
+/// Management calls an admin may make on the pool this server runs in: its status and usage, and
+/// signing accounts in.
+fn pool_call_allowed(method: &axum::http::Method, path: &str) -> bool {
+    let segs: Vec<&str> = path.split('/').collect();
+    match (method.as_str(), segs.as_slice()) {
+        ("GET", ["api", "v1", "status"]) => true,
+        ("GET", ["api", "v1", "analytics", "burn" | "projects"]) => true,
+        ("POST", ["api", "v1", "accounts", id, "login"]) => !id.is_empty(),
+        ("GET", ["api", "v1", "signin", id]) => !id.is_empty(),
+        ("POST", ["api", "v1", "signin", id, "code" | "bind"]) => !id.is_empty(),
+        _ => false,
+    }
+}
+
+/// `/fleet/v1/pool/<management path>`: an admin's call, made on the pool's own management API
+/// in-process with the pool's management key. Only [`pool_call_allowed`] paths pass.
+async fn pool(
+    State(state): State<Shared>,
+    Path(rest): Path<String>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    authorize(&state, req.headers(), Role::Admin)?;
+    let Some(pool) = state.pool.get() else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "this fleet server does not run inside a pool (`pooltime serve` with [fleet])",
+        ));
+    };
+    if !pool_call_allowed(req.method(), &rest) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("{} /{rest} is not open to the fleet", req.method()),
+        ));
+    }
+    let query = req
+        .uri()
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    // A fresh request: this route's extensions (its path parameters) must not reach the pool's.
+    let (parts, body) = req.into_parts();
+    let mut req = Request::builder()
+        .method(parts.method)
+        .uri(format!("/{rest}{query}"))
+        .body(body)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "bad path"))?;
+    *req.headers_mut() = parts.headers;
+    let headers = req.headers_mut();
+    headers.remove(axum::http::header::ORIGIN);
+    let bad = |_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "bad pool address or key");
+    headers.insert(
+        axum::http::header::HOST,
+        HeaderValue::from_str(&pool.host).map_err(bad)?,
+    );
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {}", pool.mgmt_key)).map_err(bad)?,
+    );
+    use tower::ServiceExt;
+    Ok(pool.router.clone().oneshot(req).await.into_response())
+}
+
+async fn blobs() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_IMPLEMENTED,
+        "blob transfer is not implemented",
+    )
+}

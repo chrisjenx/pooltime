@@ -90,6 +90,9 @@ pub struct AppState {
     pub projects: crate::analytics::attribution::ProjectCache,
     /// The runway forecast cache ([`crate::analytics::runway::current`]).
     pub(crate) runway: crate::analytics::runway::Cache,
+    /// The fleet server this daemon runs (`[fleet] enabled`); its machines' proxy keys are
+    /// accepted for inference.
+    pub fleet: Option<crate::fleet::server::Hosted>,
 }
 
 impl AppState {
@@ -135,6 +138,7 @@ impl AppState {
             model_usage: Default::default(),
             projects: Default::default(),
             runway: Default::default(),
+            fleet: None,
         }
     }
 
@@ -161,6 +165,12 @@ impl AppState {
     /// Serve `fixture` from `/api/v1/status` instead of the live state (dev/test only).
     pub fn with_fixture_state(mut self, fixture: Option<serde_json::Value>) -> AppState {
         self.fixture_state = fixture;
+        self
+    }
+
+    /// Run `fleet` with the background tasks and accept its machines' proxy keys.
+    pub fn with_fleet(mut self, fleet: Option<crate::fleet::server::Hosted>) -> AppState {
+        self.fleet = fleet;
         self
     }
 
