@@ -147,7 +147,9 @@ pub async fn run(cfg: ViewConfig, fleet_dir: &Path) -> anyhow::Result<()> {
     let handle = tokio::runtime::Handle::current();
     let res = tokio::task::spawn_blocking(move || ui_loop(app, client, handle, tx, rx))
         .await
-        .context("view task")?;
+        .context("view task");
+    relay::drop_spares();
+    let res = res?;
     follower.abort();
     ViewState { place: res? }.save(fleet_dir);
     Ok(())
@@ -442,18 +444,8 @@ fn drain(app: &mut App, rx: &Receiver<Msg>, now: Instant) {
         match m {
             Msg::Snapshot(Some(s)) => {
                 app.connected = true;
-                let here = app.local_machine().map(str::to_owned);
-                for m in s.machines.iter().filter(|m| m.online) {
-                    if let Some(ssh) = m
-                        .ssh
-                        .as_deref()
-                        .filter(|_| here.as_deref() != Some(&m.name))
-                        .filter(|t| relay::ssh_target_ok(t))
-                    {
-                        relay::warm_ssh(ssh);
-                    }
-                }
                 app.set_snapshot(s);
+                warm_machines(app);
             }
             Msg::Snapshot(None) => app.connected = false,
             Msg::CcVersion(v) => app.local_cc = Some(v),
@@ -482,6 +474,26 @@ fn drain(app: &mut App, rx: &Receiver<Msg>, now: Instant) {
             }
         }
     }
+}
+
+/// Keep each other online machine's shared ssh connection open, with a [`relay::Spare`]
+/// waiting on it, so opening a session there skips the handshake and the shell's start.
+fn warm_machines(app: &App) {
+    let here = app.local_machine();
+    let remote: Vec<(&str, &str)> = app
+        .snap
+        .machines
+        .iter()
+        .filter(|m| m.online && here != Some(m.name.as_str()))
+        .filter_map(|m| {
+            let ssh = m.ssh.as_deref().filter(|t| relay::ssh_target_ok(t))?;
+            Some((ssh, m.claude_cmd.as_deref().unwrap_or("claude")))
+        })
+        .collect();
+    for (ssh, _) in &remote {
+        relay::warm_ssh(ssh);
+    }
+    relay::keep_spares(&remote);
 }
 
 /// Hand the terminal to `claude attach` and take it back when that ends.
@@ -533,6 +545,13 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         return Ok(());
     }
     let cwd = local.then_some(&s.info.cwd);
+    // A remote session starts on the machine's waiting connection when there is one.
+    let spare = m
+        .ssh
+        .as_deref()
+        .filter(|_| !local)
+        .and_then(|ssh| relay::take_spare(ssh, claude));
+    relay::debug_log(&format!("spare ready: {}", spare.is_some()));
     app.select(&RowId::session(&s.info.session_id));
     // Say what is happening; the terminal keeps this frame up until the session has drawn.
     app.opening = Some((s.info.name.clone(), s.machine.clone()));
@@ -552,7 +571,20 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         cursor::Show
     )?;
     let started = Instant::now();
-    let res = relay::attach(&argv, cwd.map(Path::new), links.as_deref());
+    let launch = match spare {
+        Some(spare) => relay::Launch::Spare {
+            spare,
+            cwd: &s.info.cwd,
+            job_id: &s.info.job_id,
+            fallback: &argv,
+        },
+        None => relay::Launch::Fresh {
+            argv: &argv,
+            cwd: cwd.map(Path::new),
+        },
+    };
+    let res = relay::attach(launch, links.as_deref());
+    let back = Instant::now();
     // A session that ends at once could not be opened: say why instead of flashing back.
     let quick_exit = match &res {
         Ok(relay::End::Exited(text)) if started.elapsed() < Duration::from_secs(5) => Some(text),
@@ -587,8 +619,11 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     let mut out = io::stdout();
     out.write_all(relay::SYNC_END)?;
     out.flush()?;
+    relay::debug_log(&format!("list back {:?} after the relay", back.elapsed()));
     // The list is up; now drop the session's late terminal replies (and keys typed meanwhile).
     relay::settle_input();
+    // The spare this attach used is spent: start the next one now.
+    warm_machines(app);
     while event::poll(Duration::ZERO)? {
         let _ = event::read()?;
     }

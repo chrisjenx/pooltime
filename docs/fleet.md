@@ -295,6 +295,23 @@ leaves from anywhere. Neither stops the session. The server is never in this pat
 talks to the machine directly over SSH, so a server restart never freezes a session you are typing
 in.
 
+Opening and leaving are meant to feel like `claude agents`:
+
+- The view keeps one shared ssh connection per machine (`ControlMaster`, sockets in
+  `/tmp/pooltime-ssh-<uid>`) and, on it, a shell that waits to become `claude attach` for the
+  session you open next. Opening a session on another machine then costs about as much as
+  Claude Code's own start-up there (around 0.15 s on a LAN). The waiting shell uses
+  `BatchMode=yes`: a machine that needs a password or a host key answered is opened the plain
+  way, where ssh can ask you.
+- The list stays on screen until the session has drawn its prompt box (or, with no prompt box,
+  a settled screen such as a permission question), then the session replaces it in one frame.
+- The list comes back as soon as you press `←` or `Ctrl+]`. `claude attach` is then told to
+  leave with its own `Ctrl+Z` in the background, keeping anything typed in the prompt, and is
+  hung up only if it is still there 5 seconds later.
+
+`POOLTIME_VIEW_LOG=<file>` logs each phase with its time (first output, prompt box, shown,
+list back, child gone), for tracking down a slow open.
+
 ### New sessions
 
 Type a task and press `Enter`. The name is the prompt's first few words. In the prompt:

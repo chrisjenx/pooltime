@@ -17,15 +17,24 @@ pub const DETACH_KEY: u8 = 0x1d;
 const LEFT_KEYS: [&[u8]; 2] = [b"\x1b[D", b"\x1bOD"];
 const LEFT_WINDOW: Duration = Duration::from_secs(8);
 const TAIL_MAX: usize = 4000;
+/// `claude attach`'s own key for leaving a session ("ctrl+z to drop back to your shell"): it
+/// detaches at once, from any screen, keeping what is typed in the prompt.
+const CTRL_Z: &[u8] = b"\x1a";
 /// After we return, how long `claude attach` gets to leave by itself before it is hung up
 /// (being killed mid-session can make Claude Code restart the session).
 const LEAVE_WAIT: Duration = Duration::from_secs(5);
+/// How long `claude attach` gets to leave after Ctrl+Z (it takes about 0.2 s) before the
+/// older way out, `←` then Esc, is tried.
+const DETACH_WAIT: Duration = Duration::from_millis(1500);
 /// Between the `←` that opens agent view and the Esc that leaves it.
 const LEAVE_STEP: Duration = Duration::from_millis(400);
 const KILL_AFTER: Duration = Duration::from_millis(1500);
-/// Replies to terminal queries the child sent land after the relay ends; they are dropped for
-/// this long instead of being read as typed keys.
-const SETTLE: Duration = Duration::from_millis(150);
+/// Replies to terminal queries the child sent land after the relay ends; they are dropped
+/// until the input has been quiet this long, for at most [`SETTLE_MAX`], instead of being
+/// read as typed keys. The terminal answers within milliseconds, so keys typed just after
+/// returning are rarely lost.
+const SETTLE_QUIET: Duration = Duration::from_millis(40);
+const SETTLE_MAX: Duration = Duration::from_millis(150);
 /// Modes Claude Code may have set that our own screen does not want: kitty keyboard flags,
 /// modifyOtherKeys, bracketed paste, focus reports, mouse reporting, app cursor keys, cursor.
 /// Synchronized output (DEC mode 2026): the terminal keeps showing the last frame until the
@@ -34,15 +43,28 @@ pub const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 pub const SYNC_END: &[u8] = b"\x1b[?2026l";
 /// How long a session may take to draw its prompt box before its output is shown anyway.
 const HOLD_MAX: Duration = Duration::from_secs(2);
-/// A session woken from a stop draws its first frames at its old size; a one-column resize and
-/// back, when its prompt box first shows and again this long after, makes it redraw at ours.
-const REDRAW_AGAIN: Duration = Duration::from_millis(1500);
+/// A session showing no prompt box (a permission question, a menu) is shown once it has drawn
+/// at least [`SHOW_ROWS`] lines and then gone quiet this long, instead of after [`HOLD_MAX`].
+const SHOW_IDLE: Duration = Duration::from_millis(120);
+const SHOW_ROWS: usize = 4;
+/// A session woken from a stop can draw at its old size. For this long after the attach
+/// starts, each time the output pauses for [`FIT_SETTLE`] (a frame can arrive in pieces), a
+/// prompt box whose rule is not as wide as the screen gets a one-column resize and back, which
+/// makes Claude Code redraw at ours ([`MAX_NUDGES`] times at most). A box drawn at our width
+/// is shown at once.
+const FIT_WATCH: Duration = Duration::from_secs(6);
+const FIT_SETTLE: Duration = Duration::from_millis(40);
+const MAX_NUDGES: usize = 3;
 /// How long the one-column-narrower size is held before the real one is put back.
 const NUDGE_HOLD: Duration = Duration::from_millis(60);
 /// How long after the real size returns the nudge's redraw stays inside one synchronized frame.
 const NUDGE_SETTLE: Duration = Duration::from_millis(200);
 /// How often [`warm_ssh`] re-opens a machine's shared connection (it lasts 10 idle minutes).
 const WARM_EVERY: Duration = Duration::from_secs(5 * 60);
+/// A [`Spare`] younger than this is not used: its shell may not have turned echo off yet.
+const SPARE_MIN_AGE: Duration = Duration::from_millis(500);
+/// How soon a machine whose spare died gets another.
+const SPARE_RETRY: Duration = Duration::from_secs(30);
 const RESET_MODES: &[u8] = b"\x1b[<9u\x1b[>4;0m\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1l\x1b[?25h\x1b[0m";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,6 +202,211 @@ pub fn local_argv(claude_cmd: &str, job_id: &str) -> Option<Vec<String>> {
     Some(argv)
 }
 
+/// The shell script a [`Spare`] runs: echo off, then a session's folder and id, one per line,
+/// become `CLAUDE attach ID` in that folder. Both are read as data, never parsed as shell. None
+/// when the command is not plain ([`claude_words`]).
+pub fn spare_script(claude_cmd: &str) -> Option<String> {
+    let claude: Vec<String> = claude_words(claude_cmd)?
+        .into_iter()
+        .map(shell_quote)
+        .collect();
+    Some(format!(
+        "stty -echo 2>/dev/null; IFS= read -r d || exit; IFS= read -r id || exit; \
+         cd -- \"${{d:-.}}\" 2>/dev/null; exec {} attach \"$id\"",
+        claude.join(" ")
+    ))
+}
+
+/// `ssh [MUX] -o BatchMode=yes -t TARGET "sh -c '<spare_script>'"`: a connection that is up
+/// and waiting before any session is chosen. Batch mode: a spare that would need a password or
+/// a host key answered just ends (a fresh attach asks the person instead), so nothing typed for
+/// the session can ever answer a prompt of ssh's. None when the target or command is not plain.
+pub fn spare_argv(mux: &[String], ssh: &str, claude_cmd: &str) -> Option<Vec<String>> {
+    if !ssh_target_ok(ssh) {
+        return None;
+    }
+    let remote = format!("sh -c {}", shell_quote(&spare_script(claude_cmd)?));
+    let mut argv = vec!["ssh".to_string()];
+    argv.extend(mux.iter().cloned());
+    argv.extend(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"].map(String::from));
+    argv.extend(["-t".into(), "--".into(), ssh.into(), remote]);
+    Some(argv)
+}
+
+/// A child in its own PTY: what the relay runs.
+pub struct Spawned {
+    master: OwnedFd,
+    child: Child,
+}
+
+/// Start `argv` in a fresh PTY of `size`.
+pub fn spawn_pty(
+    argv: &[String],
+    cwd: Option<&Path>,
+    size: Option<libc::winsize>,
+) -> io::Result<Spawned> {
+    let (master, slave) = open_pty(size)?;
+    let child = spawn(argv, cwd, slave)?;
+    Ok(Spawned { master, child })
+}
+
+/// An ssh connection to a machine, already through its handshake, with a shell waiting to
+/// become `claude attach` for whichever session is opened next ([`spare_script`]). Opening a
+/// session there then costs only Claude Code's own start-up: `claude agents` is instant
+/// because it is already running; this is the nearest the view gets.
+pub struct Spare {
+    key: String,
+    born: Instant,
+    run: Option<Spawned>,
+}
+
+impl Spare {
+    fn spawn(key: String, argv: &[String], size: Option<libc::winsize>) -> io::Result<Spare> {
+        Ok(Spare {
+            key,
+            born: Instant::now(),
+            run: Some(spawn_pty(argv, None, size)?),
+        })
+    }
+
+    fn alive(&mut self) -> bool {
+        self.run
+            .as_mut()
+            .is_some_and(|r| matches!(r.child.try_wait(), Ok(None)))
+    }
+
+    /// Hand it the session: whatever it printed so far (login banners) is dropped, the PTY
+    /// takes `size`, then the folder and id go in. Fails when either holds a line break.
+    pub fn start(
+        mut self,
+        size: Option<libc::winsize>,
+        cwd: &str,
+        job_id: &str,
+    ) -> io::Result<Spawned> {
+        if cwd.contains(['\n', '\r']) || job_id.contains(['\n', '\r']) {
+            return Err(io::Error::other("folder or id holds a line break"));
+        }
+        let run = self.run.take().ok_or_else(|| io::Error::other("spent"))?;
+        let m = run.master.as_raw_fd();
+        discard_ready(m);
+        if let Some(ws) = size {
+            // SAFETY: `ws` is a valid winsize for the ioctl.
+            unsafe { libc::ioctl(m, libc::TIOCSWINSZ as _, &ws) };
+        }
+        write_all_fd(m, format!("{cwd}\n{job_id}\n").as_bytes())?;
+        Ok(run)
+    }
+}
+
+impl Drop for Spare {
+    fn drop(&mut self) {
+        if let Some(mut run) = self.run.take() {
+            let _ = run.child.kill();
+            let _ = run.child.wait();
+        }
+    }
+}
+
+fn spare_key(ssh: &str, claude_cmd: &str) -> String {
+    format!("{ssh}\n{claude_cmd}")
+}
+
+struct Spares {
+    ready: Vec<Spare>,
+    /// When each key last got a spare (spawns are rate-limited by [`SPARE_RETRY`]).
+    tried: Vec<(String, Instant)>,
+}
+
+static SPARES: std::sync::Mutex<Spares> = std::sync::Mutex::new(Spares {
+    ready: Vec::new(),
+    tried: Vec::new(),
+});
+
+fn spares() -> std::sync::MutexGuard<'static, Spares> {
+    SPARES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keep one [`Spare`] per `(ssh target, Claude Code command)` in `machines` (and none for
+/// anything else). Cheap to call on every snapshot. Without a private socket folder for
+/// shared connections there are no spares: each would be a full ssh handshake.
+pub fn keep_spares(machines: &[(&str, &str)]) {
+    let mux = ssh_mux_opts();
+    if mux.is_empty() {
+        return;
+    }
+    let mut want: Vec<(String, Vec<String>)> = machines
+        .iter()
+        .filter_map(|(ssh, cmd)| Some((spare_key(ssh, cmd), spare_argv(&mux, ssh, cmd)?)))
+        .collect();
+    want.dedup_by(|a, b| a.0 == b.0);
+    let mut s = spares();
+    let now = Instant::now();
+    s.ready
+        .retain_mut(|sp| sp.alive() && want.iter().any(|(k, _)| *k == sp.key));
+    s.tried
+        .retain(|(_, at)| now.duration_since(*at) < SPARE_RETRY);
+    for (key, argv) in want {
+        if s.ready.iter().any(|sp| sp.key == key) || s.tried.iter().any(|(k, _)| *k == key) {
+            continue;
+        }
+        s.tried.push((key.clone(), now));
+        match Spare::spawn(key, &argv, winsize(0)) {
+            Ok(sp) => s.ready.push(sp),
+            Err(e) => debug_log(&format!("spare not started: {e}")),
+        }
+    }
+}
+
+/// The ready [`Spare`] for this machine, when there is a live one old enough to use.
+pub fn take_spare(ssh: &str, claude_cmd: &str) -> Option<Spare> {
+    let key = spare_key(ssh, claude_cmd);
+    let mut s = spares();
+    let i = s.ready.iter().position(|sp| sp.key == key)?;
+    if s.ready[i].born.elapsed() < SPARE_MIN_AGE {
+        return None;
+    }
+    let mut sp = s.ready.swap_remove(i);
+    sp.alive().then_some(sp)
+}
+
+/// Close every [`Spare`] (the view is quitting).
+pub fn drop_spares() {
+    let ready = std::mem::take(&mut spares().ready);
+    drop(ready);
+}
+
+/// How an attach starts: a fresh command, or a [`Spare`] handed the session (falling back to
+/// `fallback` when the spare can't take it).
+pub enum Launch<'a> {
+    Fresh {
+        argv: &'a [String],
+        cwd: Option<&'a Path>,
+    },
+    Spare {
+        spare: Spare,
+        cwd: &'a str,
+        job_id: &'a str,
+        fallback: &'a [String],
+    },
+}
+
+impl Launch<'_> {
+    fn start(self, size: Option<libc::winsize>) -> io::Result<Spawned> {
+        match self {
+            Launch::Fresh { argv, cwd } => spawn_pty(argv, cwd, size),
+            Launch::Spare {
+                spare,
+                cwd,
+                job_id,
+                fallback,
+            } => spare.start(size, cwd, job_id).or_else(|e| {
+                debug_log(&format!("spare unusable ({e}); starting afresh"));
+                spawn_pty(fallback, None, size)
+            }),
+        }
+    }
+}
+
 /// Ctrl+] as typed: the raw byte, or its kitty keyboard protocol form (`CSI 93;5u`, with any
 /// event type) when the session turned that protocol on.
 fn is_detach(data: &[u8]) -> bool {
@@ -289,8 +516,13 @@ pub fn run_pty(
     hold: bool,
     links: Option<&str>,
 ) -> io::Result<End> {
-    let (master, slave) = open_pty(io.size_from.and_then(winsize))?;
-    let mut child = spawn(argv, cwd, slave)?;
+    let run = spawn_pty(argv, cwd, io.size_from.and_then(winsize))?;
+    relay(run, io, hold, links)
+}
+
+/// [`run_pty`] for a child already started.
+fn relay(run: Spawned, io: PtyIo, hold: bool, links: Option<&str>) -> io::Result<End> {
+    let Spawned { master, mut child } = run;
     let hold_until = hold.then(|| Instant::now() + HOLD_MAX);
     let (end, leave) = match pump(master.as_raw_fd(), io, hold_until, links) {
         Ok((end, leave)) => (Ok(end), leave),
@@ -299,28 +531,46 @@ pub fn run_pty(
     // Leaving must not hold up the screen: the child is shown out of the session in the
     // background, its output drained, and hung up only if it lingers.
     std::thread::spawn(move || {
+        let left = Instant::now();
         if let Some(keys) = leave {
-            let deadline = Instant::now() + LEAVE_WAIT;
-            for (i, k) in keys.iter().enumerate() {
-                if i > 0 {
-                    drain_until(master.as_raw_fd(), &mut child, Instant::now() + LEAVE_STEP);
-                }
-                let _ = write_all_fd(master.as_raw_fd(), k);
-            }
-            drain_until(master.as_raw_fd(), &mut child, deadline);
+            leave_session(master.as_raw_fd(), &mut child, &keys, left + LEAVE_WAIT);
         }
         drop(master);
         reap(&mut child);
+        debug_log(&format!(
+            "attach child gone {:?} after the relay",
+            left.elapsed()
+        ));
     });
     end
 }
 
-/// Read and drop the child's output until it exits or `deadline` passes.
-fn drain_until(m: RawFd, child: &mut Child, deadline: Instant) {
+/// Write `keys` to the child one at a time, each after the previous one had its time
+/// ([`DETACH_WAIT`] after Ctrl+Z, else [`LEAVE_STEP`]) and only while the child is still there,
+/// then wait for it to go until `deadline`.
+fn leave_session(m: RawFd, child: &mut Child, keys: &[&[u8]], deadline: Instant) {
+    for (i, k) in keys.iter().enumerate() {
+        if i > 0 {
+            let step = if keys[i - 1] == CTRL_Z {
+                DETACH_WAIT
+            } else {
+                LEAVE_STEP
+            };
+            if drain_until(m, child, Instant::now() + step) {
+                return;
+            }
+        }
+        let _ = write_all_fd(m, k);
+    }
+    drain_until(m, child, deadline);
+}
+
+/// Read and drop the child's output until it exits (true) or `deadline` passes.
+fn drain_until(m: RawFd, child: &mut Child, deadline: Instant) -> bool {
     let mut buf = [0u8; 4096];
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
+            return true;
         }
         let mut p = [libc::pollfd {
             fd: m,
@@ -329,6 +579,23 @@ fn drain_until(m: RawFd, child: &mut Child, deadline: Instant) {
         }];
         wait_readable(&mut p, left.as_millis().clamp(1, 100) as i32);
         if p[0].revents != 0 && !matches!(read_fd(m, &mut buf), Ok(n) if n > 0) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read and drop whatever `fd` already holds, without waiting.
+fn discard_ready(fd: RawFd) {
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut p = [libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        wait_readable(&mut p, 0);
+        if p[0].revents & libc::POLLIN == 0 || !matches!(read_fd(fd, &mut buf), Ok(n) if n > 0) {
             return;
         }
     }
@@ -360,6 +627,8 @@ fn pump(
         size_from,
         winch,
     } = io;
+    let started = Instant::now();
+    let ms = |t: Instant| t.duration_since(started).as_millis();
     let (rows, cols) = size_from
         .and_then(winsize)
         .map_or((24, 80), |w| (w.ws_row, w.ws_col));
@@ -373,13 +642,18 @@ fn pump(
         Some(base) => super::links::rewrite(b, base),
         None => b.to_vec(),
     };
-    // Redraw nudges still to do, and when the real size goes back after a narrowing.
-    let mut nudges: Vec<Instant> = Vec::new();
-    let mut seen_box = false;
+    // When the real size goes back after a narrowing, and how many narrowings there were.
     let mut restore_at: Option<Instant> = None;
+    let mut nudged = 0;
     // While set, output is inside one synchronized frame so the narrowed redraw never shows.
     let mut nudge_until: Option<Instant> = None;
     let mut holding = hold_until.is_some();
+    // Output so far and when it last came; whether a frame worth showing (no box) is up.
+    let mut last_out: Option<Instant> = None;
+    let mut drawn = false;
+    let mut seen_box = false;
+    // Whether the box's width was checked since the output last paused.
+    let mut fit_checked = true;
     loop {
         let now = Instant::now();
         if restore_at.is_some_and(|t| now >= t) {
@@ -387,19 +661,6 @@ fn pump(
             if let Some(ws) = size_from.and_then(winsize) {
                 // SAFETY: `ws` is a valid winsize for the ioctl.
                 unsafe { libc::ioctl(m, libc::TIOCSWINSZ as _, &ws) };
-            }
-        } else if restore_at.is_none() && nudges.first().is_some_and(|t| now >= *t) {
-            nudges.remove(0);
-            if let Some(mut ws) = size_from.and_then(winsize).filter(|w| w.ws_col > 2) {
-                ws.ws_col -= 1;
-                if !holding {
-                    holding = true;
-                    write_all_fd(output, SYNC_BEGIN)?;
-                }
-                nudge_until = Some(now + NUDGE_HOLD + NUDGE_SETTLE);
-                // SAFETY: as above.
-                unsafe { libc::ioctl(m, libc::TIOCSWINSZ as _, &ws) };
-                restore_at = Some(now + NUDGE_HOLD);
             }
         }
         if winch.is_some_and(|w| w.swap(false, Ordering::Relaxed)) {
@@ -421,14 +682,49 @@ fn pump(
                 revents: 0,
             },
         ];
-        let busy = hold_until.is_some()
-            || nudge_until.is_some()
-            || restore_at.is_some()
-            || !nudges.is_empty();
-        wait_readable(&mut fds, if busy { 20 } else { 200 });
+        let busy =
+            hold_until.is_some() || nudge_until.is_some() || restore_at.is_some() || !fit_checked;
+        wait_readable(&mut fds, if busy { 10 } else { 200 });
         let now = Instant::now();
+        let paused = last_out.is_some_and(|t| now - t >= FIT_SETTLE);
+        let mid_nudge = restore_at.is_some() || nudge_until.is_some();
+        if !fit_checked && paused && !mid_nudge {
+            fit_checked = true;
+            let fits = box_fits(screen.screen());
+            if fits == Some(false) && nudged < MAX_NUDGES {
+                if let Some(mut ws) = size_from.and_then(winsize).filter(|w| w.ws_col > 2) {
+                    // Drawn at another size: narrow by a column and put it back, all inside
+                    // one synchronized frame, so it redraws at ours.
+                    ws.ws_col -= 1;
+                    if !holding {
+                        holding = true;
+                        write_all_fd(output, SYNC_BEGIN)?;
+                    }
+                    nudge_until = Some(now + NUDGE_HOLD + NUDGE_SETTLE);
+                    // SAFETY: `ws` is a valid winsize for the ioctl.
+                    unsafe { libc::ioctl(m, libc::TIOCSWINSZ as _, &ws) };
+                    restore_at = Some(now + NUDGE_HOLD);
+                    nudged += 1;
+                    debug_log(&format!("attach resize nudge at {}ms", ms(now)));
+                }
+            }
+            if fits.is_some() && hold_until.take().is_some() {
+                debug_log(&format!("attach shown at {}ms, fits={fits:?}", ms(now)));
+            }
+        }
         if hold_until.is_some_and(|t| now >= t) {
             hold_until = None;
+            debug_log(&format!(
+                "attach shown at {}ms: no prompt box in time",
+                ms(now)
+            ));
+        }
+        if hold_until.is_some() && drawn && last_out.is_some_and(|t| now - t >= SHOW_IDLE) {
+            hold_until = None;
+            debug_log(&format!(
+                "attach shown at {}ms: drawn, no prompt box",
+                ms(now)
+            ));
         }
         if nudge_until.is_some_and(|t| now >= t) {
             nudge_until = None;
@@ -439,8 +735,11 @@ fn pump(
         }
         if fds[0].revents != 0 {
             let n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
-            if n == 0 || is_detach(&buf[..n]) {
+            if n == 0 {
                 return Ok((End::Detached, None));
+            }
+            if is_detach(&buf[..n]) {
+                return Ok((End::Detached, Some(vec![CTRL_Z])));
             }
             let data = &buf[..n];
             let cleaned;
@@ -454,8 +753,9 @@ fn pump(
                 continue;
             }
             if LEFT_KEYS.contains(&data) && prompt_is_empty(screen.screen()) {
-                // Our `←` never reached it: open agent view, then leave it.
-                return Ok((End::Returned, Some(vec![LEFT_KEYS[0], b"\x1b"])));
+                // Our `←` never reached it: leave with `claude attach`'s own key, or failing
+                // that, open agent view and leave it.
+                return Ok((End::Returned, Some(vec![CTRL_Z, LEFT_KEYS[0], b"\x1b"])));
             }
             if LEFT_KEYS
                 .iter()
@@ -472,6 +772,10 @@ fn pump(
                 _ => return Ok((End::Exited(last_line(screen.screen())), None)),
             };
             let out = &buf[..n];
+            if last_out.is_none() {
+                debug_log(&format!("attach first output at {}ms", ms(now)));
+            }
+            last_out = Some(now);
             cap.child(out);
             screen.process(out);
             if left_at.is_some_and(|t| t.elapsed() < LEFT_WINDOW) {
@@ -484,19 +788,30 @@ fn pump(
                     return Ok((End::Returned, Some(vec![])));
                 }
             }
-            if !seen_box && shows_prompt_box(screen.screen()) {
+            fit_checked = now - started >= FIT_WATCH && hold_until.is_none();
+            let fits = hold_until.and_then(|_| box_fits(screen.screen()));
+            if fits.is_some() && !seen_box {
                 seen_box = true;
-                let t = Instant::now();
-                nudges = vec![t, t + REDRAW_AGAIN];
+                debug_log(&format!(
+                    "attach prompt box at {}ms, fits={fits:?}",
+                    ms(now)
+                ));
             }
             if holding {
                 // The child's own frame markers would end our hold early.
                 let shown = point(&strip_split(&mut carry, out, &[SYNC_BEGIN, SYNC_END]));
                 cap.term(&shown);
                 write_all_fd(output, &shown)?;
-                if hold_until.is_some() && shows_prompt_box(screen.screen()) {
-                    hold_until = None;
-                    if hold_ended(&mut holding, nudge_until) {
+                if hold_until.is_some() {
+                    // A box at our width shows at once; one at another width waits for the
+                    // output to pause (it may be a frame still arriving) and then a resize.
+                    if fits == Some(true) {
+                        hold_until = None;
+                        debug_log(&format!("attach shown at {}ms", ms(now)));
+                    } else if fits.is_none() {
+                        drawn = drawn_rows(screen.screen()) >= SHOW_ROWS;
+                    }
+                    if hold_ended(&mut holding, hold_until.or(nudge_until)) {
                         write_all_fd(output, SYNC_END)?;
                     }
                 }
@@ -553,11 +868,29 @@ fn prompt_box(rows: &[String]) -> Option<(usize, usize)> {
     (prompt < lower && rows[prompt].trim_start().starts_with('❯')).then_some((prompt, lower))
 }
 
-/// Whether the session has drawn its prompt box (it is ready to be shown).
-fn shows_prompt_box(screen: &vt100::Screen) -> bool {
+fn screen_rows(screen: &vt100::Screen) -> Vec<String> {
     let (_, cols) = screen.size();
-    let rows: Vec<String> = screen.rows(0, cols.into()).collect();
-    prompt_box(&rows).is_some()
+    screen.rows(0, cols.into()).collect()
+}
+
+/// Whether the prompt box on screen was drawn at the screen's width: its lower rule (the last
+/// rule, under a `❯` line) spans every column. None when there is no such rule. A session
+/// drawing at another size leaves a shorter rule, or a wrapped one.
+fn box_fits(screen: &vt100::Screen) -> Option<bool> {
+    let rows = screen_rows(screen);
+    let lower = rows.iter().rposition(|r| is_rule(r))?;
+    rows[..lower]
+        .iter()
+        .any(|r| r.trim_start().starts_with('❯'))
+        .then(|| rows[lower].trim_end().chars().count() == usize::from(u16::from(screen.size().1)))
+}
+
+/// How many lines of the screen hold something.
+fn drawn_rows(screen: &vt100::Screen) -> usize {
+    screen_rows(screen)
+        .iter()
+        .filter(|r| !r.trim().is_empty())
+        .count()
 }
 
 fn dim(n: u16, default: u16) -> NonZeroU16 {
@@ -661,9 +994,9 @@ pub fn strip_terminal_responses(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Read and drop whatever arrives on `fd` for `window`.
-fn discard_input(fd: RawFd, window: Duration) {
-    let end = Instant::now() + window;
+/// Read and drop what arrives on `fd` until it has been quiet for `quiet`, or `max` passes.
+fn discard_input(fd: RawFd, quiet: Duration, max: Duration) {
+    let end = Instant::now() + max;
     let mut buf = [0u8; 1024];
     while let Some(left) = end.checked_duration_since(Instant::now()) {
         let mut p = [libc::pollfd {
@@ -671,8 +1004,11 @@ fn discard_input(fd: RawFd, window: Duration) {
             events: libc::POLLIN,
             revents: 0,
         }];
-        wait_readable(&mut p, left.as_millis().max(1) as i32);
-        if p[0].revents & libc::POLLIN != 0 && !matches!(read_fd(fd, &mut buf), Ok(n) if n > 0) {
+        wait_readable(&mut p, left.min(quiet).as_millis().max(1) as i32);
+        if p[0].revents & libc::POLLIN == 0 {
+            return;
+        }
+        if !matches!(read_fd(fd, &mut buf), Ok(n) if n > 0) {
             return;
         }
     }
@@ -761,13 +1097,13 @@ extern "C" fn on_winch(_: libc::c_int) {
 pub fn settle_input() {
     // SAFETY: isatty has no preconditions.
     if unsafe { libc::isatty(0) } == 1 {
-        discard_input(0, SETTLE);
+        discard_input(0, SETTLE_QUIET, SETTLE_MAX);
     }
 }
 
-/// Attach on the real terminal: raw mode and window-size sync around `run_pty`, everything
+/// Attach on the real terminal: raw mode and window-size sync around the relay, everything
 /// restored afterwards. The caller runs [`settle_input`] once it has redrawn.
-pub fn attach(argv: &[String], cwd: Option<&Path>, links: Option<&str>) -> io::Result<End> {
+pub fn attach(launch: Launch, links: Option<&str>) -> io::Result<End> {
     // SAFETY: plain termios/sigaction calls on fd 0 with zeroed, then filled, structs.
     let (saved, old_winch) = unsafe {
         let mut saved: libc::termios = std::mem::zeroed();
@@ -790,11 +1126,10 @@ pub fn attach(argv: &[String], cwd: Option<&Path>, links: Option<&str>) -> io::R
         size_from: Some(0),
         winch: Some(&WINCH),
     };
-    let res = run_pty(argv, cwd, tty, true, links);
-    debug_log(&format!(
-        "attach {argv:?} cwd={cwd:?} -> {res:?} after {:?}",
-        started.elapsed()
-    ));
+    let res = launch
+        .start(winsize(0))
+        .and_then(|run| relay(run, tty, true, links));
+    debug_log(&format!("attach -> {res:?} after {:?}", started.elapsed()));
     // SAFETY: restoring what was saved above.
     unsafe {
         libc::sigaction(libc::SIGWINCH, &old_winch, std::ptr::null_mut());
@@ -1079,9 +1414,10 @@ mod tests {
         let draw = session(&[""], 0)
             .replace('\x1b', "\\033")
             .replace("\r\n", "\\r\\n");
+        // This child ignores Ctrl+Z, as an attach without that key would.
         let script = format!(
             "stty raw -echo; printf '{draw}'; printf '\\033%s\\033[10;1HREADY\\033%s' 7 8; \
-             dd bs=1 count=4 2>/dev/null | od -An -tx1 > {}; sleep 5",
+             dd bs=1 count=5 2>/dev/null | od -An -tx1 > {}; sleep 5",
             got.display()
         );
         let (input, output) = (pipe(), pipe());
@@ -1095,9 +1431,10 @@ mod tests {
             "{:?}",
             t.elapsed()
         );
-        // Afterwards the child gets ← and then Esc, as if the person left it themselves.
-        for _ in 0..30 {
-            if std::fs::read_to_string(&got).is_ok_and(|s| s.split_whitespace().count() == 4) {
+        // Afterwards the child gets Ctrl+Z, and as it stayed, ← and then Esc, as if the person
+        // left it themselves.
+        for _ in 0..40 {
+            if std::fs::read_to_string(&got).is_ok_and(|s| s.split_whitespace().count() == 5) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -1105,7 +1442,260 @@ mod tests {
         let bytes = std::fs::read_to_string(&got).unwrap();
         assert_eq!(
             bytes.split_whitespace().collect::<Vec<_>>(),
-            ["1b", "5b", "44", "1b"]
+            ["1a", "1b", "5b", "44", "1b"]
+        );
+    }
+
+    /// A child that writes the first byte it reads, in hex, to a file, then exits.
+    fn first_key_to(got: &Path, ready_draw: &str) -> Vec<String> {
+        sh(&format!(
+            "stty raw -echo; printf '{ready_draw}'; printf '\\033%s\\033[10;1HREADY\\033%s' 7 8; \
+             dd bs=1 count=1 2>/dev/null | od -An -tx1 > {}; sleep 0.2",
+            got.display()
+        ))
+    }
+
+    fn wait_for_file(got: &Path) -> String {
+        for _ in 0..30 {
+            if let Ok(s) = std::fs::read_to_string(got).map(|s| s.trim().to_owned()) {
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("nothing written to {got:?}");
+    }
+
+    #[test]
+    fn a_session_that_leaves_on_ctrl_z_gets_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let draw = session(&[""], 0)
+            .replace('\x1b', "\\033")
+            .replace("\r\n", "\\r\\n");
+        let (input, output) = (pipe(), pipe());
+        let h = run_in_thread(
+            first_key_to(&got, &draw),
+            input.r.as_raw_fd(),
+            output.w.as_raw_fd(),
+        );
+        read_until(output.r.as_raw_fd(), "READY");
+        write_all_fd(input.w.as_raw_fd(), b"\x1b[D").unwrap();
+        assert_eq!(h.join().unwrap().unwrap(), End::Returned);
+        assert_eq!(wait_for_file(&got), "1a");
+    }
+
+    #[test]
+    fn ctrl_close_bracket_asks_the_session_to_detach() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let (input, output) = (pipe(), pipe());
+        let h = run_in_thread(
+            first_key_to(&got, ""),
+            input.r.as_raw_fd(),
+            output.w.as_raw_fd(),
+        );
+        read_until(output.r.as_raw_fd(), "READY");
+        let t = Instant::now();
+        write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
+        assert_eq!(h.join().unwrap().unwrap(), End::Detached);
+        assert!(t.elapsed() < Duration::from_millis(500));
+        assert_eq!(wait_for_file(&got), "1a");
+    }
+
+    /// `n` rule characters, as `printf` octal escapes.
+    fn rule(n: usize) -> String {
+        "\\342\\224\\200".repeat(n)
+    }
+
+    /// `rule_cols` wide rules around an empty prompt, on a PTY `cols` wide that reports each
+    /// SIGWINCH; what the relay passed on, until DONE.
+    fn run_box(cols: u16, rule_cols: usize) -> String {
+        let r = rule(rule_cols);
+        run_drawing(
+            cols,
+            &format!("printf '{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n'"),
+        )
+    }
+
+    fn run_drawing(cols: u16, draw: &str) -> String {
+        let script = format!(
+            "trap 'printf WINCH' WINCH; {draw}; \
+             i=0; while [ $i -lt 12 ]; do sleep 0.1; i=$((i+1)); done; echo DONE; cat"
+        );
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        ws.ws_row = 20;
+        ws.ws_col = cols;
+        let (size_m, _size_s) = open_pty(Some(ws)).unwrap();
+        let (input, output) = (pipe(), pipe());
+        let h = std::thread::spawn({
+            let (i, o, z) = (
+                input.r.as_raw_fd(),
+                output.w.as_raw_fd(),
+                size_m.as_raw_fd(),
+            );
+            move || {
+                let io = PtyIo {
+                    input: i,
+                    output: o,
+                    size_from: Some(z),
+                    winch: None,
+                };
+                run_pty(&sh(&script), None, io, true, None)
+            }
+        });
+        let got = read_until(output.r.as_raw_fd(), "DONE");
+        write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
+        h.join().unwrap().unwrap();
+        got
+    }
+
+    #[test]
+    fn a_box_drawn_at_our_size_is_shown_without_a_resize() {
+        let got = run_box(30, 30);
+        assert!(!got.contains("WINCH"), "{got:?}");
+        assert_eq!(got.matches("\x1b[?2026l").count(), 1, "{got:?}");
+    }
+
+    #[test]
+    fn a_box_arriving_in_pieces_is_not_taken_for_another_size() {
+        let (a, b) = (rule(30), rule(12));
+        let got = run_drawing(
+            30,
+            &format!(
+                "printf '{a}\\r\\n\\342\\235\\257 \\r\\n{b}'; sleep 0.01; printf '{}\\r\\n'",
+                rule(18)
+            ),
+        );
+        assert!(!got.contains("WINCH"), "{got:?}");
+    }
+
+    #[test]
+    fn a_box_drawn_at_another_size_gets_a_resize_inside_the_held_frame() {
+        let got = run_box(30, 20);
+        assert!(got.contains("WINCH"), "{got:?}");
+        // The misfit frame never shows: the hold runs on until the resize has settled.
+        let end = got.find("\x1b[?2026l").expect("hold ended");
+        assert!(got.find("WINCH").unwrap() < end, "{got:?}");
+    }
+
+    #[test]
+    fn a_screen_without_a_prompt_box_is_shown_once_it_settles() {
+        let script = "printf 'Bash command\\r\\n  ls\\r\\nDo you want to proceed?\\r\\n1. Yes\\r\\n2. No\\r\\n'; \
+                      sleep 1; echo DONE; cat";
+        let (input, output) = (pipe(), pipe());
+        let h = std::thread::spawn({
+            let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+            move || run_pty(&sh(script), None, plain_io(i, o), true, None)
+        });
+        let got = read_until(output.r.as_raw_fd(), "DONE");
+        write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
+        h.join().unwrap().unwrap();
+        let end = got.find("\x1b[?2026l").expect("hold ended");
+        assert!(
+            end < got.find("DONE").unwrap(),
+            "shown before HOLD_MAX: {got:?}"
+        );
+    }
+
+    #[test]
+    fn a_box_fits_when_its_rule_spans_the_screen() {
+        let full = session(&[""], 0);
+        assert_eq!(box_fits(screen_of(&full).screen()), Some(true));
+        let short = full.replace(RULE, &RULE[..30 * '─'.len_utf8()]);
+        assert_eq!(box_fits(screen_of(&short).screen()), Some(false));
+        // Drawn wider than the screen, the rule wraps and its last row is short.
+        let wide = full.replace(RULE, &format!("{RULE}{}", &RULE[..10 * '─'.len_utf8()]));
+        assert_eq!(box_fits(screen_of(&wide).screen()), Some(false));
+        assert_eq!(box_fits(screen_of("plain text").screen()), None);
+    }
+
+    #[test]
+    fn a_spare_becomes_attach_in_the_sessions_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("it's a dir");
+        std::fs::create_dir(&folder).unwrap();
+        for f in ["attach", "job-1"] {
+            std::fs::write(folder.join(f), "").unwrap();
+        }
+        // `ls attach ID` lists both files only when run inside the folder.
+        let script = spare_script("ls").unwrap();
+        let spare = Spare::spawn("k".into(), &sh(&script), None).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let run = spare
+            .start(None, folder.to_str().unwrap(), "job-1")
+            .unwrap();
+        let got = read_until(run.master.as_raw_fd(), "job-1");
+        assert!(got.contains("attach") && got.contains("job-1"), "{got:?}");
+        assert!(!got.contains("No such file"), "{got:?}");
+    }
+
+    #[test]
+    fn a_spare_reads_the_id_as_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = spare_script("echo").unwrap();
+        let spare = Spare::spawn("k".into(), &sh(&script), None).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let marker = dir.path().join("pwned");
+        let id = format!("$(touch {}) `id`", marker.display());
+        let run = spare.start(None, "", &id).unwrap();
+        let got = read_until(run.master.as_raw_fd(), "id`");
+        assert!(got.contains(&format!("attach {id}")), "{got:?}");
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_spare_refuses_line_breaks() {
+        for (cwd, id) in [("/a\nb", "j"), ("/a", "j\rk")] {
+            let spare = Spare::spawn("k".into(), &sh("cat"), None).unwrap();
+            assert!(spare.start(None, cwd, id).is_err());
+        }
+    }
+
+    #[test]
+    fn spare_commands_are_built_for_ssh() {
+        let argv = spare_argv(&[], "me@mini-1", "env A=1 claude").unwrap();
+        assert_eq!(
+            argv[..8],
+            [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                "-t",
+                "--",
+                "me@mini-1"
+            ]
+        );
+        assert!(argv[8].starts_with("sh -c '"), "{}", argv[8]);
+        assert!(
+            argv[8].contains(r#"exec '\''env'\'' '\''A=1'\'' '\''claude'\'' attach "$id""#),
+            "{}",
+            argv[8]
+        );
+        assert_eq!(spare_argv(&[], "-oProxyCommand=x", "claude"), None);
+        assert_eq!(spare_argv(&[], "h", "claude; id"), None);
+    }
+
+    #[test]
+    fn settling_stops_once_the_input_is_quiet() {
+        let p = pipe();
+        write_all_fd(p.w.as_raw_fd(), b"\x1b[?62;4c").unwrap();
+        let t = Instant::now();
+        discard_input(p.r.as_raw_fd(), SETTLE_QUIET, Duration::from_secs(2));
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+        write_all_fd(p.w.as_raw_fd(), b"k").unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            read_fd(p.r.as_raw_fd(), &mut buf).unwrap(),
+            1,
+            "only the reply went"
         );
     }
 
