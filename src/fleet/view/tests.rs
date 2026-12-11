@@ -8,6 +8,7 @@ use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
 
 use super::app::App;
+use super::model::RowId;
 use super::ui::render;
 use crate::fleet::proto::{
     FleetSession, MachineInfo, PrInfo, Repo, SessionInfo, SessionState, SessionStatus, Snapshot,
@@ -441,7 +442,7 @@ fn the_mouse_hovers_selects_opens_and_scrolls() {
     let buf = rendered(&a, 120, 30);
     let (_, y) = find(&buf, "api refactor");
     let row = super::ui::hit(&a, size, now, NOW).at(10, y);
-    assert_eq!(row, Pointer::Row("laptop-api refactor".into()));
+    assert_eq!(row, Pointer::Row(RowId::session("laptop-api refactor")));
 
     // Hovering shades the row; leaving the list clears it.
     a.handle_mouse(MouseEventKind::Moved, row.clone(), now);
@@ -459,14 +460,17 @@ fn the_mouse_hovers_selects_opens_and_scrolls() {
     // A click selects; a click on the selected row opens it.
     let down = MouseEventKind::Down(MouseButton::Left);
     assert_eq!(a.handle_mouse(down, row.clone(), now), Action::None);
-    assert_eq!(a.selected.as_deref(), Some("laptop-api refactor"));
+    assert_eq!(a.selected, Some(RowId::session("laptop-api refactor")));
     assert!(
         matches!(a.handle_mouse(down, row, now), Action::Attach(s) if s.info.name == "api refactor")
     );
 
     // The wheel moves the cursor.
     a.handle_mouse(MouseEventKind::ScrollDown, Pointer::Nothing, now);
-    assert_eq!(a.selected.as_deref(), Some("mini-1-mac studio speedup"));
+    assert_eq!(
+        a.selected,
+        Some(RowId::session("mini-1-mac studio speedup"))
+    );
 
     // A click on a PR number opens its link.
     let buf = rendered(&a, 120, 30);

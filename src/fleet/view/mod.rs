@@ -30,6 +30,7 @@ use ratatui::Terminal;
 
 use self::app::{Action, App};
 use self::client::{Client, ViewConfig};
+use self::model::RowId;
 use crate::fleet::agent::AgentConfig;
 use crate::fleet::proto::{CommandResult, FleetSession, Snapshot};
 use crate::util::now_ms;
@@ -532,7 +533,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         return Ok(());
     }
     let cwd = local.then_some(&s.info.cwd);
-    app.select(&s.info.session_id);
+    app.select(&RowId::session(&s.info.session_id));
     // Say what is happening; the terminal keeps this frame up until the session has drawn.
     app.opening = Some((s.info.name.clone(), s.machine.clone()));
     term.draw(|f| {

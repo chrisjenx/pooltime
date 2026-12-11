@@ -8,7 +8,7 @@ const NAME_WORDS: usize = 5;
 pub const SCROLL_PAD: usize = 2;
 const SPINNER: [char; 6] = ['✻', '✽', '✶', '✳', '✢', '·'];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Group {
     Pinned,
     NeedsInput,
@@ -54,11 +54,69 @@ pub enum ViewMode {
     Machines,
 }
 
+/// A group header's stable identity: what folding remembers and the cursor rests on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GroupKey {
+    /// A state group; the pinned group in every view.
+    State(Group),
+    /// A GitHub project's sessions, whichever machine and folder they run in (folder view).
+    Project(String),
+    /// Sessions outside any project, by machine and the folder they started in (folder view).
+    Folder { machine: String, dir: String },
+}
+
+impl std::fmt::Display for GroupKey {
+    /// The key as text (`group:Working`, `project:o/r`, `folder:mini-1:/Users/me/x`): the folder
+    /// view breaks title ties on it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GroupKey::State(g) => write!(f, "group:{}", g.title()),
+            GroupKey::Project(p) => write!(f, "project:{p}"),
+            GroupKey::Folder { machine, dir } => write!(f, "folder:{machine}:{dir}"),
+        }
+    }
+}
+
+/// A row of the list the cursor, the mouse and folding can point at.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RowId {
+    /// A group header.
+    Header(GroupKey),
+    /// A session, by its session id.
+    Session(String),
+}
+
+impl RowId {
+    pub fn session(id: impl Into<String>) -> RowId {
+        RowId::Session(id.into())
+    }
+
+    /// The session id, when the row is a session.
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            RowId::Session(id) => Some(id),
+            RowId::Header(_) => None,
+        }
+    }
+
+    /// The group key, when the row is a group header.
+    pub fn group(&self) -> Option<&GroupKey> {
+        match self {
+            RowId::Header(k) => Some(k),
+            RowId::Session(_) => None,
+        }
+    }
+
+    pub fn is_header(&self) -> bool {
+        matches!(self, RowId::Header(_))
+    }
+}
+
 /// A group header in the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Head {
     /// Stable identity, for collapsing and the cursor.
-    pub key: String,
+    pub key: GroupKey,
     pub title: String,
     /// Sessions in the group (shown next to the title while collapsed).
     pub count: usize,
@@ -224,11 +282,11 @@ pub fn entries(
     snap: &Snapshot,
     filter: &Filter,
     mode: ViewMode,
-    collapsed: &HashSet<String>,
+    collapsed: &HashSet<GroupKey>,
     hidden: &HashSet<String>,
 ) -> Vec<Entry> {
-    let mut sections: Vec<(String, String, bool, Vec<usize>)> = Vec::new();
-    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut sections: Vec<(GroupKey, String, bool, Vec<usize>)> = Vec::new();
+    let mut at: HashMap<GroupKey, usize> = HashMap::new();
     let shown = snap
         .sessions
         .iter()
@@ -242,7 +300,7 @@ pub fn entries(
         });
         sections[n].3.push(i);
     }
-    let pinned_key = group_key(Group::Pinned);
+    let pinned_key = GroupKey::State(Group::Pinned);
     for sec in &mut sections {
         let order = if mode == ViewMode::Folder && sec.0 != pinned_key {
             folder_order
@@ -251,7 +309,7 @@ pub fn entries(
         };
         sec.3
             .sort_by(|&a, &b| order(&snap.sessions[a].info, &snap.sessions[b].info));
-        if mode == ViewMode::Folder && sec.0.starts_with("project:") {
+        if mode == ViewMode::Folder && matches!(sec.0, GroupKey::Project(_)) {
             sec.1 = common_title(snap, &sec.3);
         }
     }
@@ -264,16 +322,16 @@ pub fn entries(
                 Group::Completed,
             ]
             .iter()
-            .position(|g| group_key(*g) == *key)
+            .position(|g| GroupKey::State(*g) == *key)
         }),
         ViewMode::Folder => {
             // Pinned first, then folders by path.
             sections.sort_by(|a, b| {
-                let pinned = |k: &str| *k != pinned_key;
+                let pinned = |k: &GroupKey| *k != pinned_key;
                 pinned(&a.0)
                     .cmp(&pinned(&b.0))
                     .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.0.to_string().cmp(&b.0.to_string()))
             });
             // A path on more than one machine names the machine.
             let mut seen: HashMap<String, usize> = HashMap::new();
@@ -305,25 +363,28 @@ pub fn entries(
     out
 }
 
-pub fn group_key(g: Group) -> String {
-    format!("group:{}", g.title())
-}
-
 /// The key of the group `s` lists under.
-pub fn section_key(s: &FleetSession, mode: ViewMode) -> String {
+pub fn section_key(s: &FleetSession, mode: ViewMode) -> GroupKey {
     section_of(s, mode).0
 }
 
-fn section_of(s: &FleetSession, mode: ViewMode) -> (String, String, bool) {
+fn section_of(s: &FleetSession, mode: ViewMode) -> (GroupKey, String, bool) {
     let g = group_of(&s.info);
     if mode != ViewMode::Folder || g == Group::Pinned {
-        return (group_key(g), g.title().to_owned(), mode != ViewMode::Folder);
+        return (
+            GroupKey::State(g),
+            g.title().to_owned(),
+            mode != ViewMode::Folder,
+        );
     }
     let i = &s.info;
     let key = if i.project.is_empty() {
-        format!("folder:{}:{}", s.machine, start_dir(i))
+        GroupKey::Folder {
+            machine: s.machine.clone(),
+            dir: start_dir(i).to_owned(),
+        }
     } else {
-        format!("project:{}", i.project)
+        GroupKey::Project(i.project.clone())
     };
     (key, tilde(start_dir(i)), false)
 }
@@ -871,6 +932,18 @@ mod tests {
     }
 
     #[test]
+    fn group_keys_spell_as_before() {
+        // The folder view breaks title ties on this text, so it keeps the old spelling.
+        assert_eq!(GroupKey::State(Group::Working).to_string(), "group:Working");
+        assert_eq!(GroupKey::Project("o/r".into()).to_string(), "project:o/r");
+        let folder = GroupKey::Folder {
+            machine: "mini-1".into(),
+            dir: "/Users/me/x".into(),
+        };
+        assert_eq!(folder.to_string(), "folder:mini-1:/Users/me/x");
+    }
+
+    #[test]
     fn groups_are_ordered_and_newest_first() {
         let mut pinned = sess("pin", SessionState::Done, 0);
         pinned.info.pinned = true;
@@ -939,7 +1012,7 @@ mod tests {
         let n = names(&s, &all(&s));
         assert_eq!(n.len(), 2 + 9);
         assert_eq!(n[3], "c7");
-        let folded = HashSet::from([group_key(Group::Completed)]);
+        let folded = HashSet::from([GroupKey::State(Group::Completed)]);
         let hidden = HashSet::from(["c7".to_owned()]);
         let e = entries(&s, &Filter::default(), ViewMode::State, &folded, &hidden);
         assert_eq!(names(&s, &e), ["# Working", "w", "# Completed 7"]);
