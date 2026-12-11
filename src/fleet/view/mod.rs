@@ -517,6 +517,10 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     ));
     const NOT_PLAIN: &str = "its Claude Code command is not plain words";
     let argv = match (&m.ssh, local) {
+        // An id that is not a plain job id could pass as an option to `claude attach`.
+        _ if !crate::fleet::claude::jobfiles::valid_job_id(&s.info.job_id) => {
+            Err("its job id is not plain")
+        }
         (_, true) => relay::local_argv(claude, &s.info.job_id).ok_or(NOT_PLAIN),
         (Some(ssh), false) if !relay::ssh_target_ok(ssh) => {
             Err("its ssh target is not a plain host")
@@ -583,7 +587,10 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
             cwd: cwd.map(Path::new),
         },
     };
-    let res = relay::attach(launch, links.as_deref());
+    let session = format!("{}/{}", s.machine, s.info.job_id);
+    // An earlier attach of this session that never left is not left beside the new one.
+    relay::reap_stuck(&session);
+    let res = relay::attach(launch, &session, links.as_deref());
     let back = Instant::now();
     // A session that ends at once could not be opened: say why instead of flashing back.
     let quick_exit = match &res {

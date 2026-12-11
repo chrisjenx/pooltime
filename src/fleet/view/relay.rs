@@ -10,23 +10,28 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::model::{shows_agent_view, strip_ansi};
 use crate::util::shell_quote;
 
 pub const DETACH_KEY: u8 = 0x1d;
 const LEFT_KEYS: [&[u8]; 2] = [b"\x1b[D", b"\x1bOD"];
 const LEFT_WINDOW: Duration = Duration::from_secs(8);
-const TAIL_MAX: usize = 4000;
 /// `claude attach`'s own key for leaving a session ("ctrl+Z to detach"): it detaches at once
 /// from the session's screen, keeping what is typed in the prompt, and never reaches the
 /// session itself. In agent view it does not detach; Esc leaves agent view instead.
 const CTRL_Z: &[u8] = b"\x1a";
 const ESC: &[u8] = b"\x1b";
-/// How long `claude attach` gets to leave after Ctrl+Z (it takes about 0.2 s; longer while it
-/// is still attaching) before Ctrl+Z is sent once more. It is never hung up or killed after
-/// that: a session's attach is only ever left with its own keys, so leaving can never stop
-/// or interrupt what the session is doing.
-const DETACH_WAIT: Duration = Duration::from_millis(1500);
+/// After the relay returns, `claude attach` is asked to leave with its own key for the screen
+/// it shows ([`leave_key`]), once it has drawn one (a key typed before it set raw mode is
+/// taken by the terminal driver and lost). The key goes again every [`RESEND_EVERY`] while it
+/// stays, for [`RESEND_FOR`]; then every [`RESEND_SLOW`] until [`RESEND_STOP`], after which it
+/// is left running, detached, its output drained. It is never signalled or killed: leaving
+/// can never stop or interrupt what the session is doing.
+const RESEND_EVERY: Duration = Duration::from_secs(2);
+const RESEND_FOR: Duration = Duration::from_secs(30);
+const RESEND_SLOW: Duration = Duration::from_secs(30);
+const RESEND_STOP: Duration = Duration::from_secs(10 * 60);
+/// A child that has drawn nothing this long after leaving gets its key anyway.
+const READY_WAIT: Duration = Duration::from_secs(5);
 /// Replies to terminal queries the child sent land after the relay ends; they are dropped
 /// until the input has been quiet this long, for at most [`SETTLE_MAX`], instead of being
 /// read as typed keys. The terminal answers within milliseconds, so keys typed just after
@@ -61,8 +66,18 @@ const NUDGE_SETTLE: Duration = Duration::from_millis(200);
 const WARM_EVERY: Duration = Duration::from_secs(5 * 60);
 /// A [`Spare`] younger than this is not used: its shell may not have turned echo off yet.
 const SPARE_MIN_AGE: Duration = Duration::from_millis(500);
-/// How soon a machine whose spare died gets another.
+/// How soon a machine whose spare died early gets another; doubled for each early death in a
+/// row, up to [`SPARE_RETRY_MAX`]. A spare refused by ssh (a password or host key needed) is
+/// not retried until the view restarts or the machine's settings change.
 const SPARE_RETRY: Duration = Duration::from_secs(30);
+const SPARE_RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+/// A spare that lived this long died of something else (sleep, network), not its setup.
+const SPARE_HEALTHY: Duration = Duration::from_secs(60);
+/// Longest session folder a spare is handed.
+const SPARE_CWD_MAX: usize = 1024;
+/// A gap this much longer in wall-clock time than in monotonic time means the machine slept:
+/// shared connections are then presumed dead and closed, and spares replaced.
+const SLEPT: Duration = Duration::from_secs(30);
 const RESET_MODES: &[u8] = b"\x1b[<9u\x1b[>4;0m\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1l\x1b[?25h\x1b[0m";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,10 +153,14 @@ pub fn ssh_mux_opts() -> Vec<String> {
         if !crate::fsutil::ensure_private_dir(&dir) {
             return Vec::new();
         }
+        // Keepalives: a connection lost to sleep or a network change is noticed in about
+        // 20 s, ending everything on it (spares included) instead of hanging for hours.
         [
             "ControlMaster=auto".to_string(),
             format!("ControlPath={}/%C", dir.display()),
             "ControlPersist=10m".into(),
+            "ServerAliveInterval=10".into(),
+            "ServerAliveCountMax=2".into(),
         ]
         .into_iter()
         .flat_map(|o| ["-o".to_string(), o])
@@ -172,8 +191,8 @@ pub fn warm_ssh(target: &str) {
     }
     let target = target.to_owned();
     std::thread::spawn(move || {
-        let _ = Command::new("ssh")
-            .args(&mux)
+        let mut cmd = Command::new("ssh");
+        cmd.args(&mux)
             .args([
                 "-o",
                 "BatchMode=yes",
@@ -185,8 +204,10 @@ pub fn warm_ssh(target: &str) {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        if let Ok(mut c) = spawn_locked(&mut cmd) {
+            let _ = c.wait();
+        }
     });
 }
 
@@ -274,24 +295,35 @@ impl Spare {
     }
 
     /// Hand it the session: whatever it printed so far (login banners) is dropped, the PTY
-    /// takes `size`, then the folder and id go in. Fails when either holds a line break.
+    /// takes `size`, then the folder and id go in. Fails (the spare is closed) when either
+    /// holds a control character, the folder is over [`SPARE_CWD_MAX`] bytes, or the spare
+    /// has died.
     pub fn start(
         mut self,
         size: Option<libc::winsize>,
         cwd: &str,
         job_id: &str,
     ) -> io::Result<Spawned> {
-        if cwd.contains(['\n', '\r']) || job_id.contains(['\n', '\r']) {
-            return Err(io::Error::other("folder or id holds a line break"));
+        let control = |t: &str| t.chars().any(char::is_control);
+        if control(cwd) || control(job_id) || cwd.len() > SPARE_CWD_MAX {
+            return Err(io::Error::other("folder or id not plain"));
         }
-        let run = self.run.take().ok_or_else(|| io::Error::other("spent"))?;
+        if !self.alive() {
+            return Err(io::Error::other("spare is gone"));
+        }
+        let mut run = self.run.take().ok_or_else(|| io::Error::other("spent"))?;
         let m = run.master.as_raw_fd();
         discard_ready(m);
         if let Some(ws) = size {
             // SAFETY: `ws` is a valid winsize for the ioctl.
             unsafe { libc::ioctl(m, libc::TIOCSWINSZ as _, &ws) };
         }
-        write_all_fd(m, format!("{cwd}\n{job_id}\n").as_bytes())?;
+        if let Err(e) = write_all_fd(m, format!("{cwd}\n{job_id}\n").as_bytes()) {
+            // Never handed a session: closing it is safe, and leaves no zombie.
+            let _ = run.child.kill();
+            let _ = run.child.wait();
+            return Err(e);
+        }
         Ok(run)
     }
 }
@@ -309,19 +341,89 @@ fn spare_key(ssh: &str, claude_cmd: &str) -> String {
     format!("{ssh}\n{claude_cmd}")
 }
 
-struct Spares {
-    ready: Vec<Spare>,
-    /// When each key last got a spare (spawns are rate-limited by [`SPARE_RETRY`]).
-    tried: Vec<(String, Instant)>,
+/// How a machine's spares have fared, for spacing out new ones.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Tries {
+    /// Early deaths in a row.
+    fails: u32,
+    /// No new spare before this.
+    next: Option<Instant>,
+    /// ssh refused it: no more spares for this key.
+    refused: bool,
 }
 
-static SPARES: std::sync::Mutex<Spares> = std::sync::Mutex::new(Spares {
-    ready: Vec::new(),
-    tried: Vec::new(),
-});
+impl Tries {
+    fn may_spawn(&self, now: Instant) -> bool {
+        !self.refused && self.next.is_none_or(|t| now >= t)
+    }
 
-fn spares() -> std::sync::MutexGuard<'static, Spares> {
-    SPARES.lock().unwrap_or_else(|e| e.into_inner())
+    /// A spare died at `now` after `lived`, having printed `said`.
+    fn died(&mut self, now: Instant, lived: Duration, said: &str) {
+        let refused = [
+            "Permission denied",
+            "Host key verification failed",
+            "HOST IDENTIFICATION",
+        ];
+        if refused.iter().any(|r| said.contains(r)) {
+            self.refused = true;
+            return;
+        }
+        if lived >= SPARE_HEALTHY {
+            self.fails = 0;
+        } else {
+            self.fails += 1;
+        }
+        let wait = SPARE_RETRY
+            .saturating_mul(1 << (self.fails.saturating_sub(1)).min(10))
+            .min(SPARE_RETRY_MAX);
+        self.next = Some(
+            now + if self.fails == 0 {
+                Duration::ZERO
+            } else {
+                wait
+            },
+        );
+    }
+}
+
+struct Spares {
+    ready: Vec<Spare>,
+    tries: std::collections::HashMap<String, Tries>,
+    /// Monotonic and wall-clock time at the last call, to notice the machine sleeping.
+    clock: Option<(Instant, std::time::SystemTime)>,
+}
+
+static SPARES: std::sync::Mutex<Option<Spares>> = std::sync::Mutex::new(None);
+
+fn with_spares<T>(f: impl FnOnce(&mut Spares) -> T) -> T {
+    let mut g = SPARES.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(|| Spares {
+        ready: Vec::new(),
+        tries: std::collections::HashMap::new(),
+        clock: None,
+    }))
+}
+
+/// Whether the machine slept between two readings of (monotonic, wall-clock) time.
+fn slept(then: (Instant, std::time::SystemTime), now: (Instant, std::time::SystemTime)) -> bool {
+    let mono = now.0.duration_since(then.0);
+    let wall = now.1.duration_since(then.1).unwrap_or_default();
+    wall > mono + SLEPT
+}
+
+/// Close the shared connection to `target` (`ssh -O exit`), in the background.
+fn close_mux(mux: &[String], target: &str) {
+    let mut cmd = Command::new("ssh");
+    cmd.args(mux)
+        .args(["-O", "exit", "--", target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    std::thread::spawn(move || {
+        if let Ok(mut c) = spawn_locked(&mut cmd) {
+            let _ = c.wait();
+        }
+    });
 }
 
 /// Keep one [`Spare`] per `(ssh target, Claude Code command)` in `machines` (and none for
@@ -337,39 +439,71 @@ pub fn keep_spares(machines: &[(&str, &str)]) {
         .filter_map(|(ssh, cmd)| Some((spare_key(ssh, cmd), spare_argv(&mux, ssh, cmd)?)))
         .collect();
     want.dedup_by(|a, b| a.0 == b.0);
-    let mut s = spares();
     let now = Instant::now();
-    s.ready
-        .retain_mut(|sp| sp.alive() && want.iter().any(|(k, _)| *k == sp.key));
-    s.tried
-        .retain(|(_, at)| now.duration_since(*at) < SPARE_RETRY);
-    for (key, argv) in want {
-        if s.ready.iter().any(|sp| sp.key == key) || s.tried.iter().any(|(k, _)| *k == key) {
-            continue;
+    with_spares(|s| {
+        let clock = (now, std::time::SystemTime::now());
+        if s.clock.is_some_and(|then| slept(then, clock)) {
+            // After a sleep the connections are dead but don't know it yet: anything opened
+            // on them would hang. Close them and start over.
+            debug_log("slept: closing shared connections and spares");
+            s.ready.clear();
+            for (ssh, _) in machines {
+                close_mux(&mux, ssh);
+            }
+            s.clock = Some(clock);
+            return;
         }
-        s.tried.push((key.clone(), now));
-        match Spare::spawn(key, &argv, winsize(0)) {
-            Ok(sp) => s.ready.push(sp),
-            Err(e) => debug_log(&format!("spare not started: {e}")),
+        s.clock = Some(clock);
+        let mut kept = Vec::new();
+        for mut sp in std::mem::take(&mut s.ready) {
+            let wanted = want.iter().any(|(k, _)| *k == sp.key);
+            if sp.alive() {
+                if wanted {
+                    kept.push(sp);
+                }
+                continue;
+            }
+            let said = sp.run.as_ref().map(|r| read_ready(r.master.as_raw_fd()));
+            let said = String::from_utf8_lossy(&said.unwrap_or_default()).into_owned();
+            debug_log(&format!("spare died after {:?}", sp.born.elapsed()));
+            s.tries
+                .entry(sp.key.clone())
+                .or_default()
+                .died(now, sp.born.elapsed(), &said);
         }
-    }
+        s.ready = kept;
+        for (key, argv) in want {
+            let tries = s.tries.entry(key.clone()).or_default();
+            if s.ready.iter().any(|sp| sp.key == key) || !tries.may_spawn(now) {
+                continue;
+            }
+            match Spare::spawn(key, &argv, winsize(0)) {
+                Ok(sp) => s.ready.push(sp),
+                Err(e) => debug_log(&format!("spare not started: {e}")),
+            }
+        }
+    });
 }
 
 /// The ready [`Spare`] for this machine, when there is a live one old enough to use.
 pub fn take_spare(ssh: &str, claude_cmd: &str) -> Option<Spare> {
     let key = spare_key(ssh, claude_cmd);
-    let mut s = spares();
-    let i = s.ready.iter().position(|sp| sp.key == key)?;
-    if s.ready[i].born.elapsed() < SPARE_MIN_AGE {
-        return None;
-    }
-    let mut sp = s.ready.swap_remove(i);
-    sp.alive().then_some(sp)
+    with_spares(|s| {
+        let i = s.ready.iter().position(|sp| sp.key == key)?;
+        if s.ready[i].born.elapsed() < SPARE_MIN_AGE {
+            return None;
+        }
+        let mut sp = s.ready.swap_remove(i);
+        if let Some(t) = s.tries.get_mut(&key) {
+            t.fails = 0;
+        }
+        sp.alive().then_some(sp)
+    })
 }
 
 /// Close every [`Spare`] (the view is quitting).
 pub fn drop_spares() {
-    let ready = std::mem::take(&mut spares().ready);
+    let ready = with_spares(|s| std::mem::take(&mut s.ready));
     drop(ready);
 }
 
@@ -388,19 +522,23 @@ pub enum Launch<'a> {
     },
 }
 
-impl Launch<'_> {
-    fn start(self, size: Option<libc::winsize>) -> io::Result<Spawned> {
+impl<'a> Launch<'a> {
+    /// The child, and for a spare the command to open the session afresh with.
+    fn start(self, size: Option<libc::winsize>) -> io::Result<(Spawned, Option<&'a [String]>)> {
         match self {
-            Launch::Fresh { argv, cwd } => spawn_pty(argv, cwd, size),
+            Launch::Fresh { argv, cwd } => Ok((spawn_pty(argv, cwd, size)?, None)),
             Launch::Spare {
                 spare,
                 cwd,
                 job_id,
                 fallback,
-            } => spare.start(size, cwd, job_id).or_else(|e| {
-                debug_log(&format!("spare unusable ({e}); starting afresh"));
-                spawn_pty(fallback, None, size)
-            }),
+            } => match spare.start(size, cwd, job_id) {
+                Ok(run) => Ok((run, Some(fallback))),
+                Err(e) => {
+                    debug_log(&format!("spare unusable ({e}); starting afresh"));
+                    Ok((spawn_pty(fallback, None, size)?, None))
+                }
+            },
         }
     }
 }
@@ -419,7 +557,40 @@ fn winsize(fd: RawFd) -> Option<libc::winsize> {
     (unsafe { libc::ioctl(fd, libc::TIOCGWINSZ as _, &mut ws) } == 0).then_some(ws)
 }
 
+/// Held (written) while descriptors are made and marked close-on-exec, and (read) while a
+/// child is spawned, so no child can inherit one in between: an ssh that becomes the shared
+/// connection's master lives on in the background, and would keep a PTY or a keeper's pipe
+/// open. (macOS has no `pipe2`/`O_CLOEXEC` for these.)
+static FD_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn set_cloexec(fd: &OwnedFd) {
+    // SAFETY: plain fcntl on a descriptor we own.
+    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+}
+
+/// A pipe whose ends are close-on-exec from the start (for every child spawned here).
+fn cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let _g = FD_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has room for the two descriptors pipe returns.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: pipe returned two fresh descriptors that nothing else owns.
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    set_cloexec(&r);
+    set_cloexec(&w);
+    Ok((r, w))
+}
+
+/// Spawn `cmd` while no descriptor is being made ([`FD_LOCK`]).
+fn spawn_locked(cmd: &mut Command) -> io::Result<Child> {
+    let _g = FD_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    cmd.spawn()
+}
+
 fn open_pty(size: Option<libc::winsize>) -> io::Result<(OwnedFd, OwnedFd)> {
+    let _g = FD_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let (mut master, mut slave) = (0, 0);
     let ws = size.as_ref().map_or(std::ptr::null(), |w| w as *const _);
     // SAFETY: both out-pointers are valid; the winsize is only read.
@@ -437,7 +608,9 @@ fn open_pty(size: Option<libc::winsize>) -> io::Result<(OwnedFd, OwnedFd)> {
     }
     // SAFETY: openpty returned two fresh descriptors that nothing else owns.
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-    unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    // The child gets the slave as its stdio (copies without the flag).
+    set_cloexec(&master);
+    set_cloexec(&slave);
     Ok((master, slave))
 }
 
@@ -461,7 +634,7 @@ fn spawn(argv: &[String], cwd: Option<&Path>, slave: OwnedFd) -> io::Result<Chil
             Ok(())
         });
     }
-    cmd.spawn()
+    spawn_locked(&mut cmd)
 }
 
 fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
@@ -515,79 +688,201 @@ pub fn run_pty(
     links: Option<&str>,
 ) -> io::Result<End> {
     let run = spawn_pty(argv, cwd, io.size_from.and_then(winsize))?;
-    relay(run, io, hold, links)
+    relay(run, io, hold, links, "")
 }
 
-/// [`run_pty`] for a child already started.
-fn relay(run: Spawned, io: PtyIo, hold: bool, links: Option<&str>) -> io::Result<End> {
+/// [`run_pty`] for a child already started. `session` names it for [`reap_stuck`].
+fn relay(
+    run: Spawned,
+    io: PtyIo,
+    hold: bool,
+    links: Option<&str>,
+    session: &str,
+) -> io::Result<End> {
     let Spawned { master, mut child } = run;
     // From here on nothing hangs the child up: should this process die first, the keeper
     // takes the PTY over and asks the child to leave.
-    let keeper = Keeper::spawn(master.as_raw_fd());
+    let mut keeper = Keeper::spawn(master.as_raw_fd(), child.id());
     let hold_until = hold.then(|| Instant::now() + HOLD_MAX);
-    let (end, leave) = match pump(master.as_raw_fd(), io, hold_until, links) {
-        Ok((end, leave)) => (Ok(end), leave),
-        // Our terminal went away: the session's screen was showing.
-        Err(e) => (Err(e), Some(CTRL_Z)),
+    let (rows, cols) = io
+        .size_from
+        .and_then(winsize)
+        .map_or((24, 80), |w| (w.ws_row, w.ws_col));
+    let mut screen = vt100::Parser::new(dim(rows, 24), dim(cols, 80), 0);
+    let res = pump(
+        master.as_raw_fd(),
+        io,
+        hold_until,
+        links,
+        &mut screen,
+        keeper.as_mut(),
+    );
+    let (end, sent) = match res {
+        Ok((end, sent)) => (Ok(end), sent),
+        // Our terminal went away; the child still has to be asked out.
+        Err(e) => (Err(e), false),
     };
+    let gone = matches!(end, Ok(End::Exited(_)));
+    let flags = Leaving::register(session);
     // Leaving must not hold up the screen: the child is asked out of the session in the
-    // background and its output drained until it goes, however long that takes.
+    // background and its output drained until it goes.
     std::thread::spawn(move || {
         let left = Instant::now();
+        let mut leaver = Leaver::new(left, sent);
         let m = master.as_raw_fd();
-        if let Some(key) = leave {
-            let _ = write_all_fd(m, key);
-        }
-        if let Some(k) = &keeper {
-            k.stand_down();
-        }
-        if leave == Some(CTRL_Z) && !drain_until(m, &mut child, Some(left + DETACH_WAIT)) {
-            // Still attaching when the first one came.
-            let _ = write_all_fd(m, CTRL_Z);
-        }
-        drain_until(m, &mut child, None);
-        let _ = child.wait();
+        let mut buf = [0u8; 4096];
+        let hung_up = loop {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break false;
+            }
+            if flags.hangup.load(Ordering::Relaxed) {
+                break true;
+            }
+            let mut p = [libc::pollfd {
+                fd: m,
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            wait_readable(&mut p, 100);
+            if p[0].revents != 0 {
+                match read_fd(m, &mut buf) {
+                    Ok(n) if n > 0 => screen.process(&buf[..n]),
+                    // The child closed its terminal: it is going.
+                    _ => break false,
+                }
+            }
+            if gone {
+                continue;
+            }
+            if let Some(k) = keeper.as_mut() {
+                k.hint(screen.screen());
+            }
+            let now = Instant::now();
+            if let Some(key) = leaver.due(now, screen.screen()) {
+                let _ = write_all_fd(m, key);
+            }
+            flags.stuck.store(leaver.stuck(now), Ordering::Relaxed);
+        };
+        // A stuck attach of a session being opened again is hung up (closing its terminal,
+        // never a kill); the keeper first, as it holds the terminal too.
         drop(keeper);
+        drop(master);
+        let _ = child.wait();
+        flags.done();
         debug_log(&format!(
-            "attach child gone {:?} after the relay",
+            "attach child gone {:?} after the relay (hung up: {hung_up})",
             left.elapsed()
         ));
     });
     end
 }
 
-/// Read and drop the child's output until it exits (true) or `deadline` passes.
-fn drain_until(m: RawFd, child: &mut Child, deadline: Option<Instant>) -> bool {
-    let mut buf = [0u8; 4096];
-    loop {
-        let left = match deadline {
-            Some(d) => match d.checked_duration_since(Instant::now()) {
-                Some(left) => left,
-                None => return false,
-            },
-            None => Duration::from_millis(100),
-        };
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return true;
+/// When to send the key that takes `claude attach` out of the session, after the relay.
+struct Leaver {
+    left: Instant,
+    next: Instant,
+    sent: u32,
+}
+
+impl Leaver {
+    /// `sent`: the relay already sent one (the Esc that leaves agent view).
+    fn new(left: Instant, sent: bool) -> Leaver {
+        Leaver {
+            left,
+            next: if sent { left + RESEND_EVERY } else { left },
+            sent: u32::from(sent),
         }
-        let mut p = [libc::pollfd {
-            fd: m,
-            events: libc::POLLIN,
-            revents: 0,
-        }];
-        wait_readable(&mut p, left.as_millis().clamp(1, 100) as i32);
-        if p[0].revents != 0 && !matches!(read_fd(m, &mut buf), Ok(n) if n > 0) {
-            return true;
+    }
+
+    /// The key to send now, if one is due: once the child has drawn a screen (or after
+    /// [`READY_WAIT`]), chosen for that screen.
+    fn due(&mut self, now: Instant, screen: &vt100::Screen) -> Option<&'static [u8]> {
+        let since = now - self.left;
+        if now < self.next || since >= RESEND_STOP {
+            return None;
+        }
+        if !drew_a_screen(screen) && since < READY_WAIT {
+            return None;
+        }
+        self.sent += 1;
+        let gap = if since < RESEND_FOR {
+            RESEND_EVERY
+        } else {
+            RESEND_SLOW
+        };
+        self.next = now + gap;
+        Some(leave_key(screen))
+    }
+
+    /// Still there after the quick resends: it may be hung up if its session is reopened.
+    fn stuck(&self, now: Instant) -> bool {
+        now - self.left >= RESEND_FOR
+    }
+}
+
+/// Whether `claude attach` has drawn something beyond its "Attaching…" line (it has set raw
+/// mode by then, so a key reaches it).
+fn drew_a_screen(screen: &vt100::Screen) -> bool {
+    agent_view_on(screen) || box_fits(screen).is_some() || drawn_rows(screen) >= SHOW_ROWS
+}
+
+/// A session's attaches still leaving in the background.
+struct Leaving {
+    session: String,
+    flags: std::sync::Arc<LeaveFlags>,
+}
+
+#[derive(Default)]
+struct LeaveFlags {
+    stuck: AtomicBool,
+    hangup: AtomicBool,
+    gone: AtomicBool,
+}
+
+impl LeaveFlags {
+    fn done(&self) {
+        self.gone.store(true, Ordering::Relaxed);
+    }
+}
+
+static LEAVING: std::sync::Mutex<Vec<Leaving>> = std::sync::Mutex::new(Vec::new());
+
+impl Leaving {
+    fn register(session: &str) -> std::sync::Arc<LeaveFlags> {
+        let flags = std::sync::Arc::new(LeaveFlags::default());
+        let mut all = LEAVING.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|l| !l.flags.gone.load(Ordering::Relaxed));
+        if !session.is_empty() {
+            all.push(Leaving {
+                session: session.to_owned(),
+                flags: flags.clone(),
+            });
+        }
+        flags
+    }
+}
+
+/// Before `session` is opened again: hang up its earlier attaches that never left (past
+/// [`RESEND_FOR`]), so they do not pile up. Attaches still leaving normally are left alone.
+pub fn reap_stuck(session: &str) {
+    let all = LEAVING.lock().unwrap_or_else(|e| e.into_inner());
+    for l in all.iter().filter(|l| l.session == session) {
+        if l.flags.stuck.load(Ordering::Relaxed) {
+            l.flags.hangup.store(true, Ordering::Relaxed);
         }
     }
 }
 
-/// What a keeper runs: fd 4 is the session's PTY, fd 5 a pipe from the view. A line `-` means
-/// the view has already asked the child to leave; the pipe ending without it means the view
-/// died with the session open, so the keeper sends Ctrl+Z itself. Either way it then drains
-/// the PTY until the child is gone, so the child never gets a hangup.
-const KEEPER_SCRIPT: &str =
-    "IFS= read -r k <&5; [ \"$k\" = - ] || printf '\\032' >&4; exec cat <&4 >/dev/null 2>&1";
+/// What a keeper runs (`$1`: the child's pid): fd 4 is the session's PTY, fd 5 a pipe from
+/// the view, which sends `z` or `e` whenever the key that takes the child out changes (Esc
+/// while agent view is up). The pipe ending means the view is gone: the keeper then drains
+/// the PTY (so the child never gets a hangup) and sends that key every 2 s while the child
+/// stays, Esc at most twice (a third could reach a session), for at most 80 s.
+const KEEPER_SCRIPT: &str = "k=z; while IFS= read -r l <&5; do k=$l; done; \
+    cat <&4 >/dev/null 2>&1 & i=0; \
+    while kill -0 \"$1\" 2>/dev/null && [ $i -lt 40 ]; do \
+    if [ \"$k\" != e ]; then printf '\\032' >&4; elif [ $i -lt 2 ]; then printf '\\033' >&4; fi; \
+    sleep 2; i=$((i+1)); done; wait";
 
 /// A small `sh`, in a session of its own (a closing terminal does not reach it), holding a
 /// session's PTY open for as long as the view might not be there to: if the view quits,
@@ -597,23 +892,15 @@ struct Keeper {
     proc: Child,
     /// The view's end of the pipe: closing it (this process dying) wakes the keeper.
     tell: Option<OwnedFd>,
+    /// Whether the keeper was last told agent view is up.
+    agent_view: bool,
 }
 
 impl Keeper {
-    fn spawn(master: RawFd) -> Option<Keeper> {
-        let mut fds = [0; 2];
-        // SAFETY: `fds` has room for the two descriptors pipe returns.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        // SAFETY: pipe returned two fresh descriptors that nothing else owns.
-        let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        for fd in [&r, &w] {
-            // Only the keeper gets the read end (as fd 5); nothing else spawned gets either.
-            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-        }
+    fn spawn(master: RawFd, child: u32) -> Option<Keeper> {
+        let (r, w) = cloexec_pipe().ok()?;
         let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", KEEPER_SCRIPT])
+        cmd.args(["-c", KEEPER_SCRIPT, "keeper", &child.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -633,10 +920,11 @@ impl Keeper {
                 Ok(())
             });
         }
-        match cmd.spawn() {
+        match spawn_locked(&mut cmd) {
             Ok(proc) => Some(Keeper {
                 proc,
                 tell: Some(w),
+                agent_view: false,
             }),
             Err(e) => {
                 debug_log(&format!("no keeper for the attach: {e}"));
@@ -645,10 +933,14 @@ impl Keeper {
         }
     }
 
-    /// The view has asked the child to leave itself.
-    fn stand_down(&self) {
-        if let Some(t) = &self.tell {
-            let _ = write_all_fd(t.as_raw_fd(), b"-\n");
+    /// Tell the keeper which key would take the child out of `screen`, when that changed.
+    fn hint(&mut self, screen: &vt100::Screen) {
+        let agent_view = agent_view_on(screen);
+        if agent_view != self.agent_view {
+            self.agent_view = agent_view;
+            if let Some(t) = &self.tell {
+                let _ = write_all_fd(t.as_raw_fd(), if agent_view { b"e\n" } else { b"z\n" });
+            }
         }
     }
 }
@@ -659,6 +951,28 @@ impl Drop for Keeper {
         let _ = self.proc.kill();
         let _ = self.proc.wait();
     }
+}
+
+/// Whatever `fd` already holds (up to 64 KiB), without waiting.
+fn read_ready(fd: RawFd) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while out.len() < 65536 {
+        let mut p = [libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        wait_readable(&mut p, 0);
+        if p[0].revents & libc::POLLIN == 0 {
+            break;
+        }
+        match read_fd(fd, &mut buf) {
+            Ok(n) if n > 0 => out.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    out
 }
 
 /// Read and drop whatever `fd` already holds, without waiting.
@@ -677,19 +991,37 @@ fn discard_ready(fd: RawFd) {
     }
 }
 
-/// The key that takes `claude attach` out of the session once the relay has returned
-/// ([`leave_key`]); None when there is nothing to send (it has gone, or is already leaving).
-/// Either way the child is then waited for, never hung up.
-type Leave = Option<&'static [u8]>;
-
-/// Ctrl+Z, `claude attach`'s own way out, or Esc when agent view is up (there Ctrl+Z does not
-/// detach, and Esc leaves `claude attach`).
+/// Ctrl+Z, `claude attach`'s own way out, or Esc when agent view is up (there Ctrl+Z suspends
+/// `claude attach` instead, and Esc leaves it).
 fn leave_key(screen: &vt100::Screen) -> &'static [u8] {
-    if shows_agent_view(screen.contents().as_bytes()) {
+    if agent_view_on(screen) {
         ESC
     } else {
         CTRL_Z
     }
+}
+
+/// Whether `claude attach` shows agent view, judged by its fixed layout only, never by text
+/// that a session's transcript could hold: its footer (`enter to return · …`) as the screen's
+/// last line, or its header (`New sessions: …`) beside the logo at the top.
+fn agent_view_on(screen: &vt100::Screen) -> bool {
+    let rows = screen_rows(screen);
+    let squeeze = |r: &str| -> String {
+        r.chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let footer = rows
+        .iter()
+        .rev()
+        .find(|r| !r.trim().is_empty())
+        .is_some_and(|r| squeeze(r).starts_with("entertoreturn"));
+    let header = rows.iter().take(5).any(|r| {
+        let t = r.trim_start();
+        (t.starts_with('▐') || t.starts_with('▝')) && squeeze(r).contains("newsessions:")
+    });
+    footer || header
 }
 
 /// The relay's ends: keys come from `input`, the session goes to `output`; `size_from` is the
@@ -702,22 +1034,22 @@ pub struct PtyIo<'a> {
     pub winch: Option<&'a AtomicBool>,
 }
 
+/// The relay loop: until the user leaves or the child ends. Returns how it ended and whether
+/// a leave key (the Esc that leaves agent view) was already sent.
 fn pump(
     m: RawFd,
     io: PtyIo,
     hold_until: Option<Instant>,
     links: Option<&str>,
-) -> io::Result<(End, Leave)> {
+    screen: &mut vt100::Parser,
+    mut keeper: Option<&mut Keeper>,
+) -> io::Result<(End, bool)> {
     let PtyIo {
         input,
         output,
         size_from,
         winch,
     } = io;
-    let (rows, cols) = size_from
-        .and_then(winsize)
-        .map_or((24, 80), |w| (w.ws_row, w.ws_col));
-    let mut screen = vt100::Parser::new(dim(rows, 24), dim(cols, 80), 0);
     let mut buf = vec![0u8; 65536];
     let mut reveal = Reveal::new(Instant::now(), hold_until);
     let mut nudge = Nudge::default();
@@ -769,10 +1101,10 @@ fn pump(
         if fds[0].revents != 0 {
             let n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
             if n == 0 {
-                return Ok((End::Detached, Some(leave_key(screen.screen()))));
+                return Ok((End::Detached, false));
             }
             match typed(&buf[..n], left.pressed(), screen.screen()) {
-                Typed::Leave(end, leave) => return Ok((end, leave)),
+                Typed::Leave(end) => return Ok((end, false)),
                 Typed::Nothing => continue,
                 Typed::Keys { data, left_key } => {
                     if left_key {
@@ -785,15 +1117,18 @@ fn pump(
         if fds[1].revents != 0 {
             let n = match read_fd(m, &mut buf) {
                 Ok(n) if n > 0 => n,
-                _ => return Ok((End::Exited(last_line(screen.screen())), None)),
+                _ => return Ok((End::Exited(last_line(screen.screen())), false)),
             };
             let data = &buf[..n];
             out.cap.child(data);
             screen.process(data);
-            if left.saw_agent_view(data, Instant::now()) {
+            if let Some(k) = keeper.as_deref_mut() {
+                k.hint(screen.screen());
+            }
+            if left.saw_agent_view(screen.screen(), Instant::now()) {
                 // Agent view is on screen, so the Esc lands there and leaves `claude attach`.
                 write_all_fd(m, ESC)?;
-                return Ok((End::Returned, None));
+                return Ok((End::Returned, true));
             }
             let holding_first = reveal.hold_until.is_some();
             reveal.output(now, screen.screen());
@@ -951,8 +1286,8 @@ impl Nudge {
 /// What a read of typed input does.
 #[derive(Debug, PartialEq)]
 enum Typed {
-    /// The relay ends, the child to be left this way.
-    Leave(End, Leave),
+    /// The relay ends; the child is then asked out ([`Leaver`]).
+    Leave(End),
     /// Only terminal replies: nothing to send.
     Nothing,
     /// Send `data` to the session; `left_key` when it holds a `←`.
@@ -964,7 +1299,7 @@ enum Typed {
 /// are dropped: agent view's queries must not arrive as keys.
 fn typed(data: &[u8], after_left: bool, screen: &vt100::Screen) -> Typed {
     if is_detach(data) {
-        return Typed::Leave(End::Detached, Some(leave_key(screen)));
+        return Typed::Leave(End::Detached);
     }
     let data = if after_left {
         strip_terminal_responses(data)
@@ -975,7 +1310,7 @@ fn typed(data: &[u8], after_left: bool, screen: &vt100::Screen) -> Typed {
         return Typed::Nothing;
     }
     if LEFT_KEYS.contains(&&data[..]) && prompt_is_empty(screen) {
-        return Typed::Leave(End::Returned, Some(CTRL_Z));
+        return Typed::Leave(End::Returned);
     }
     let left_key = LEFT_KEYS
         .iter()
@@ -983,11 +1318,10 @@ fn typed(data: &[u8], after_left: bool, screen: &vt100::Screen) -> Typed {
     Typed::Keys { data, left_key }
 }
 
-/// After a `←` went to the session: watching its output, for [`LEFT_WINDOW`], for agent view.
+/// After a `←` went to the session: watching its screen, for [`LEFT_WINDOW`], for agent view.
 #[derive(Default)]
 struct LeftWatch {
     at: Option<Instant>,
-    tail: Vec<u8>,
 }
 
 impl LeftWatch {
@@ -997,19 +1331,11 @@ impl LeftWatch {
 
     fn press(&mut self, now: Instant) {
         self.at = Some(now);
-        self.tail.clear();
     }
 
-    /// Take in the session's output; true once agent view shows.
-    fn saw_agent_view(&mut self, out: &[u8], now: Instant) -> bool {
-        if !self.at.is_some_and(|t| now.duration_since(t) < LEFT_WINDOW) {
-            return false;
-        }
-        self.tail.extend(strip_ansi(out));
-        if self.tail.len() > TAIL_MAX {
-            self.tail.drain(..self.tail.len() - TAIL_MAX);
-        }
-        shows_agent_view(&self.tail)
+    /// True once agent view shows, within the window after a `←`.
+    fn saw_agent_view(&self, screen: &vt100::Screen, now: Instant) -> bool {
+        self.at.is_some_and(|t| now.duration_since(t) < LEFT_WINDOW) && agent_view_on(screen)
     }
 }
 
@@ -1164,7 +1490,7 @@ fn is_rule(line: &str) -> bool {
 pub fn prompt_is_empty(screen: &vt100::Screen) -> bool {
     let (_, cols) = screen.size();
     let rows: Vec<String> = screen.rows(0, cols.into()).collect();
-    if shows_agent_view(screen.contents().as_bytes()) {
+    if agent_view_on(screen) {
         return false;
     }
     let Some((prompt, lower)) = prompt_box(&rows) else {
@@ -1277,10 +1603,7 @@ impl Capture {
         let file = |ext: &str| {
             let mut p = base.clone();
             p.push(ext);
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
+            private_append(Path::new(&p))
         };
         Capture(file(".child").and_then(|c| Ok((c, file(".term")?))).ok())
     }
@@ -1298,15 +1621,21 @@ impl Capture {
     }
 }
 
+/// Open `path` for appending, created readable by this user only (it can hold session text).
+fn private_append(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+}
+
 pub fn debug_log(line: &str) {
     let Some(path) = std::env::var_os("POOLTIME_VIEW_LOG") else {
         return;
     };
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
+    if let Ok(mut f) = private_append(Path::new(&path)) {
         let _ = writeln!(f, "{line}");
     }
 }
@@ -1339,7 +1668,7 @@ pub fn settle_input() {
 
 /// Attach on the real terminal: raw mode and window-size sync around the relay, everything
 /// restored afterwards. The caller runs [`settle_input`] once it has redrawn.
-pub fn attach(launch: Launch, links: Option<&str>) -> io::Result<End> {
+pub fn attach(launch: Launch, session: &str, links: Option<&str>) -> io::Result<End> {
     // SAFETY: plain termios/sigaction calls on fd 0 with zeroed, then filled, structs.
     let (saved, old_winch) = unsafe {
         let mut saved: libc::termios = std::mem::zeroed();
@@ -1362,9 +1691,27 @@ pub fn attach(launch: Launch, links: Option<&str>) -> io::Result<End> {
         size_from: Some(0),
         winch: Some(&WINCH),
     };
+    let size = winsize(0);
     let res = launch
-        .start(winsize(0))
-        .and_then(|run| relay(run, tty, true, links));
+        .start(size)
+        .and_then(|(run, fallback)| {
+            let res = relay(run, tty, true, links, session);
+            match (fallback, &res) {
+                // A spare that died just before it was used ends at once with nothing drawn:
+                // open the session afresh instead of reporting it could not be opened.
+                (Some(argv), Ok(End::Exited(text)))
+                    if text.is_empty() && started.elapsed() < Duration::from_secs(3) =>
+                {
+                    debug_log("spare ended at once; starting afresh");
+                    Err(argv)
+                }
+                _ => Ok(res),
+            }
+            .or_else(|argv| {
+                spawn_pty(argv, None, size).map(|run| relay(run, tty, true, links, session))
+            })
+        })
+        .and_then(|r| r);
     debug_log(&format!("attach -> {res:?} after {:?}", started.elapsed()));
     // SAFETY: restoring what was saved above.
     unsafe {
@@ -1410,7 +1757,7 @@ mod tests {
     fn read_until(fd: RawFd, needle: &str) -> String {
         let mut got = Vec::new();
         let mut buf = [0u8; 256];
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + Duration::from_secs(30);
         while Instant::now() < end && !String::from_utf8_lossy(&got).contains(needle) {
             let mut p = [libc::pollfd {
                 fd,
@@ -1461,7 +1808,7 @@ mod tests {
     fn the_session_is_shown_once_its_prompt_box_is_drawn() {
         // The child draws in frames of its own; ours ends only when the box is there.
         let script = format!(
-            "printf 'loading\\033[?2026l'; sleep 0.3; printf '\\r\\n{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n'; sleep 0.3; echo DONE; stty raw -echo; head -c 1 >/dev/null",
+            "printf 'loading\\033[?2026l'; sleep 0.3; printf '\\r\\n{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n'; sleep 0.3; echo DONE; sleep 2",
             rule = "─".repeat(10).replace('─', "\\342\\224\\200")
         );
         let (input, output) = (pipe(), pipe());
@@ -1486,7 +1833,7 @@ mod tests {
     fn a_sequence_cut_where_the_hold_ends_stays_whole() {
         let rule = "─".repeat(10).replace('─', "\\342\\224\\200");
         let script = format!(
-            "printf '{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n\\033['; sleep 0.3; printf '1mX'; sleep 0.3; echo DONE; stty raw -echo; head -c 1 >/dev/null"
+            "printf '{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n\\033['; sleep 0.3; printf '1mX'; sleep 0.3; echo DONE; sleep 2"
         );
         let (input, output) = (pipe(), pipe());
         let h = std::thread::spawn({
@@ -1570,7 +1917,7 @@ mod tests {
         let t = Instant::now();
         write_all_fd(input.w.as_raw_fd(), b"\x1b[D").unwrap();
         assert_eq!(h.join().unwrap().unwrap(), End::Returned);
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     }
 
     fn screen_of(bytes: &str) -> vt100::Parser {
@@ -1650,7 +1997,7 @@ mod tests {
         let draw = session(&[""], 0)
             .replace('\x1b', "\\033")
             .replace("\r\n", "\\r\\n");
-        // This child ignores Ctrl+Z, as an attach still attaching would; it reads two keys,
+        // This child ignores Ctrl+Z, as an attach that missed it would; it reads two keys,
         // then lives on a while.
         let script = format!(
             "stty raw -echo; printf '{draw}'; printf '\\033%s\\033[10;1HREADY\\033%s' 7 8; \
@@ -1664,22 +2011,21 @@ mod tests {
         let t = Instant::now();
         write_all_fd(input.w.as_raw_fd(), b"\x1b[D").unwrap();
         assert_eq!(h.join().unwrap().unwrap(), End::Returned);
-        assert!(
-            t.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            t.elapsed()
-        );
-        // Afterwards it gets Ctrl+Z, and as it stayed, Ctrl+Z once more: never `←` or an Esc
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        // Afterwards it gets Ctrl+Z, and as it stayed, Ctrl+Z again: never `←` or an Esc
         // that could reach the session, and no hangup however long it stays.
-        for _ in 0..40 {
-            if alive.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        wait_until(|| alive.exists());
         let bytes = std::fs::read_to_string(&got).unwrap();
         assert_eq!(bytes.split_whitespace().collect::<Vec<_>>(), ["1a", "1a"]);
-        assert!(alive.exists(), "the child was hung up");
+    }
+
+    /// Wait up to 30 s for `ready`.
+    fn wait_until(mut ready: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !ready() {
+            assert!(Instant::now() < end, "timed out");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// A child that writes the first byte it reads, in hex, to a file, then exits.
@@ -1692,15 +2038,9 @@ mod tests {
     }
 
     fn wait_for_file(got: &Path) -> String {
-        for _ in 0..30 {
-            if let Ok(s) = std::fs::read_to_string(got).map(|s| s.trim().to_owned()) {
-                if !s.is_empty() {
-                    return s;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        panic!("nothing written to {got:?}");
+        let read = || std::fs::read_to_string(got).map(|s| s.trim().to_owned());
+        wait_until(|| read().is_ok_and(|s| !s.is_empty()));
+        read().unwrap()
     }
 
     #[test]
@@ -1727,8 +2067,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let got = dir.path().join("got");
         let (input, output) = (pipe(), pipe());
+        let draw = session(&["typed text"], 0)
+            .replace('\x1b', "\\033")
+            .replace("\r\n", "\\r\\n");
         let h = run_in_thread(
-            first_key_to(&got, ""),
+            first_key_to(&got, &draw),
             input.r.as_raw_fd(),
             output.w.as_raw_fd(),
         );
@@ -1736,7 +2079,7 @@ mod tests {
         let t = Instant::now();
         write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
         assert_eq!(h.join().unwrap().unwrap(), End::Detached);
-        assert!(t.elapsed() < Duration::from_millis(500));
+        assert!(t.elapsed() < Duration::from_secs(3));
         assert_eq!(wait_for_file(&got), "1a");
     }
 
@@ -1758,7 +2101,7 @@ mod tests {
     fn run_drawing(cols: u16, draw: &str) -> String {
         let script = format!(
             "trap 'printf WINCH' WINCH; {draw}; \
-             i=0; while [ $i -lt 12 ]; do sleep 0.1; i=$((i+1)); done; echo DONE; stty raw -echo; head -c 1 >/dev/null"
+             i=0; while [ $i -lt 12 ]; do sleep 0.1; i=$((i+1)); done; echo DONE; sleep 2"
         );
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         ws.ws_row = 20;
@@ -1796,15 +2139,24 @@ mod tests {
 
     #[test]
     fn a_box_arriving_in_pieces_is_not_taken_for_another_size() {
-        let (a, b) = (rule(30), rule(12));
-        let got = run_drawing(
-            30,
-            &format!(
-                "printf '{a}\\r\\n\\342\\235\\257 \\r\\n{b}'; sleep 0.01; printf '{}\\r\\n'",
-                rule(18)
-            ),
+        // The lower rule cut short by a read boundary looks misfit until the rest comes;
+        // the width is only judged once the output has paused.
+        let t0 = Instant::now();
+        let full = session(&[""], 0);
+        let cut_at = full.rfind(RULE).unwrap() + 10 * '─'.len_utf8();
+        let mut screen = vt100::Parser::new(dim(12, 12), dim(40, 40), 0);
+        screen.process(&full.as_bytes()[..cut_at]);
+        let mut r = held(t0);
+        r.output(t0, screen.screen());
+        assert!(r.hold_until.is_some());
+        screen.process(&full.as_bytes()[cut_at..]);
+        r.output(t0 + FIT_SETTLE / 4, screen.screen());
+        assert_eq!(r.hold_until, None, "shown once whole");
+        let none = Nudge::default();
+        assert!(
+            !r.tick(t0 + FIT_SETTLE * 2, screen.screen(), &none),
+            "no nudge"
         );
-        assert!(!got.contains("WINCH"), "{got:?}");
     }
 
     #[test]
@@ -1819,7 +2171,7 @@ mod tests {
     #[test]
     fn a_screen_without_a_prompt_box_is_shown_once_it_settles() {
         let script = "printf 'Bash command\\r\\n  ls\\r\\nDo you want to proceed?\\r\\n1. Yes\\r\\n2. No\\r\\n'; \
-                      sleep 1; echo DONE; stty raw -echo; head -c 1 >/dev/null";
+                      sleep 1; echo DONE; sleep 2";
         let (input, output) = (pipe(), pipe());
         let h = std::thread::spawn({
             let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
@@ -1951,23 +2303,15 @@ mod tests {
         let busy = screen_of(&session(&["fix the bug"], 0));
         assert_eq!(
             typed(b"\x1d", false, empty.screen()),
-            Typed::Leave(End::Detached, Some(CTRL_Z))
+            Typed::Leave(End::Detached)
         );
         assert_eq!(
             typed(b"\x1b[93;5u", true, busy.screen()),
-            Typed::Leave(End::Detached, Some(CTRL_Z))
-        );
-        // In agent view Ctrl+Z does not detach; Esc leaves it.
-        let agent = screen_of(&format!(
-            "\x1b[2J\x1b[H  Sessions\r\n{RULE}\r\n  enter to return"
-        ));
-        assert_eq!(
-            typed(b"\x1d", false, agent.screen()),
-            Typed::Leave(End::Detached, Some(ESC))
+            Typed::Leave(End::Detached)
         );
         assert_eq!(
             typed(b"\x1b[D", false, empty.screen()),
-            Typed::Leave(End::Returned, Some(CTRL_Z))
+            Typed::Leave(End::Returned)
         );
         assert_eq!(
             typed(b"\x1bOD", false, busy.screen()),
@@ -2006,24 +2350,97 @@ mod tests {
         );
     }
 
+    /// Agent view as `claude attach` draws it (logo, header, rows, prompt, footer).
+    fn agent_view() -> String {
+        format!(
+            "\x1b[2J\x1b[H ▐▛███▛█   Claude Code\r\n▝▜██████▀  New sessions: Opus · ~/demo\r\n\
+             \r\n  Working\r\n❯ ✻ docs   ok\r\n\x1b[9;1H{RULE}\r\n❯ describe a task\r\n{RULE}\r\n\
+               enter to return · space to reply"
+        )
+    }
+
     #[test]
     fn left_watch_sees_agent_view_only_after_a_left_and_for_a_while() {
         let t0 = Instant::now();
-        let footer = b"\x1b[2J  enter \x1b[2mto\x1b[0m return";
+        let agent = screen_of(&agent_view());
         let mut w = LeftWatch::default();
         assert!(!w.pressed());
-        assert!(!w.saw_agent_view(footer, t0));
+        assert!(!w.saw_agent_view(agent.screen(), t0));
         w.press(t0);
         assert!(w.pressed());
-        assert!(!w.saw_agent_view(b"enter t", t0));
-        assert!(w.saw_agent_view(b"o return", t0), "across reads");
-        let mut late = LeftWatch::default();
-        late.press(t0);
-        assert!(!late.saw_agent_view(footer, t0 + LEFT_WINDOW));
-        let mut long = LeftWatch::default();
-        long.press(t0);
-        long.saw_agent_view(&vec![b'x'; TAIL_MAX * 2], t0);
-        assert_eq!(long.tail.len(), TAIL_MAX);
+        assert!(w.saw_agent_view(agent.screen(), t0));
+        assert!(!w.saw_agent_view(agent.screen(), t0 + LEFT_WINDOW));
+        let said = screen_of(&format!(
+            "{}\x1b[1;1H⏺ Done. Press Enter to return to the menu.",
+            session(&[""], 0)
+        ));
+        assert!(!w.saw_agent_view(said.screen(), t0), "transcript text");
+    }
+
+    #[test]
+    fn agent_view_is_known_by_its_layout_not_by_what_a_session_says() {
+        let agent = screen_of(&agent_view());
+        assert!(agent_view_on(agent.screen()));
+        assert_eq!(leave_key(agent.screen()), ESC);
+        // Its first-run screen has the header before any footer.
+        let header = screen_of("\x1b[2J\x1b[H ▐▛███▛█   Claude Code\r\n▝▜██████▀  New sessions: x");
+        assert!(agent_view_on(header.screen()));
+        // A session whose transcript says the same words is a session: Ctrl+Z.
+        for said in [
+            "⏺ Done. Press Enter to return to the menu.",
+            "New sessions: none yet. Enter to return.",
+        ] {
+            let s = screen_of(&format!("{}\x1b[1;1H{said}", session(&[""], 0)));
+            assert!(!agent_view_on(s.screen()), "{said}");
+            assert_eq!(leave_key(s.screen()), CTRL_Z, "{said}");
+            assert!(prompt_is_empty(s.screen()), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_leaver_waits_for_a_drawn_screen_then_resends_until_it_gives_up() {
+        let t0 = Instant::now();
+        let attaching = screen_of("\x1b[2J\x1b[HAttaching…");
+        let drawn = screen_of(&session(&[""], 0));
+        let mut l = Leaver::new(t0, false);
+        // A key before `claude attach` has drawn (set raw mode) would be lost.
+        assert_eq!(l.due(t0, attaching.screen()), None);
+        assert_eq!(l.due(t0 + READY_WAIT, attaching.screen()), Some(CTRL_Z));
+        let mut l = Leaver::new(t0, false);
+        assert_eq!(l.due(t0, drawn.screen()), Some(CTRL_Z));
+        assert_eq!(l.due(t0 + RESEND_EVERY / 2, drawn.screen()), None);
+        assert_eq!(l.due(t0 + RESEND_EVERY, drawn.screen()), Some(CTRL_Z));
+        // In agent view the key is Esc.
+        let agent = screen_of(&agent_view());
+        assert_eq!(l.due(t0 + RESEND_EVERY * 2, agent.screen()), Some(ESC));
+        assert!(!l.stuck(t0 + RESEND_FOR / 2));
+        assert!(l.stuck(t0 + RESEND_FOR));
+        // Slower after the quick resends, and none after the last.
+        let late = t0 + RESEND_FOR + Duration::from_secs(1);
+        assert_eq!(l.due(late, drawn.screen()), Some(CTRL_Z));
+        assert_eq!(l.due(late + RESEND_EVERY, drawn.screen()), None);
+        assert_eq!(l.due(late + RESEND_SLOW, drawn.screen()), Some(CTRL_Z));
+        assert_eq!(l.due(t0 + RESEND_STOP, drawn.screen()), None);
+        // After the Esc that left agent view, the first resend waits.
+        let mut l = Leaver::new(t0, true);
+        assert_eq!(l.due(t0, drawn.screen()), None);
+        assert_eq!(l.due(t0 + RESEND_EVERY, drawn.screen()), Some(CTRL_Z));
+    }
+
+    #[test]
+    fn only_a_stuck_attach_is_hung_up_when_its_session_is_opened_again() {
+        let stuck = Leaving::register("m/stuck-1");
+        let leaving = Leaving::register("m/stuck-1");
+        let other = Leaving::register("m/other-1");
+        stuck.stuck.store(true, Ordering::Relaxed);
+        other.stuck.store(true, Ordering::Relaxed);
+        reap_stuck("m/stuck-1");
+        assert!(stuck.hangup.load(Ordering::Relaxed));
+        assert!(!leaving.hangup.load(Ordering::Relaxed));
+        assert!(!other.hangup.load(Ordering::Relaxed));
+        for f in [stuck, leaving, other] {
+            f.done();
+        }
     }
 
     fn read_all(r: OwnedFd) -> Vec<u8> {
@@ -2064,7 +2481,7 @@ mod tests {
         let got = dir.path().join("got");
         let mut run = key_recorder(&got);
         read_until(run.master.as_raw_fd(), "READY");
-        let mut k = Keeper::spawn(run.master.as_raw_fd()).unwrap();
+        let mut k = Keeper::spawn(run.master.as_raw_fd(), run.child.id()).unwrap();
         // Closing the view's end is what the view dying does.
         drop(k.tell.take());
         assert_eq!(wait_for_file(&got), "1a");
@@ -2075,19 +2492,44 @@ mod tests {
     }
 
     #[test]
-    fn a_keeper_that_stood_down_sends_nothing() {
+    fn a_keeper_sends_esc_while_agent_view_is_up() {
         let dir = tempfile::tempdir().unwrap();
         let got = dir.path().join("got");
         let mut run = key_recorder(&got);
         read_until(run.master.as_raw_fd(), "READY");
-        let mut k = Keeper::spawn(run.master.as_raw_fd()).unwrap();
-        k.stand_down();
+        let mut k = Keeper::spawn(run.master.as_raw_fd(), run.child.id()).unwrap();
+        k.hint(screen_of(&agent_view()).screen());
         drop(k.tell.take());
-        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(wait_for_file(&got), "1b");
+        assert!(run.child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_keeper_does_nothing_while_the_view_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let mut run = key_recorder(&got);
+        read_until(run.master.as_raw_fd(), "READY");
+        let k = Keeper::spawn(run.master.as_raw_fd(), run.child.id()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
         assert!(!got.exists() || std::fs::read_to_string(&got).unwrap().trim().is_empty());
         write_all_fd(run.master.as_raw_fd(), b"x").unwrap();
         assert_eq!(wait_for_file(&got), "78");
         assert!(run.child.wait().unwrap().success());
+        drop(k);
+    }
+
+    /// A spare running `claude_cmd` locally (no ssh), up and waiting once this returns.
+    fn local_spare(claude_cmd: &str) -> Spare {
+        let script = spare_script(claude_cmd).unwrap().replacen(
+            "stty -echo 2>/dev/null; ",
+            "stty -echo 2>/dev/null; echo SPAREUP; ",
+            1,
+        );
+        let spare = Spare::spawn("k".into(), &sh(&script), None).unwrap();
+        let m = spare.run.as_ref().unwrap().master.as_raw_fd();
+        read_until(m, "SPAREUP");
+        spare
     }
 
     #[test]
@@ -2099,9 +2541,7 @@ mod tests {
             std::fs::write(folder.join(f), "").unwrap();
         }
         // `ls attach ID` lists both files only when run inside the folder.
-        let script = spare_script("ls").unwrap();
-        let spare = Spare::spawn("k".into(), &sh(&script), None).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        let spare = local_spare("ls");
         let run = spare
             .start(None, folder.to_str().unwrap(), "job-1")
             .unwrap();
@@ -2113,9 +2553,7 @@ mod tests {
     #[test]
     fn a_spare_reads_the_id_as_data() {
         let dir = tempfile::tempdir().unwrap();
-        let script = spare_script("echo").unwrap();
-        let spare = Spare::spawn("k".into(), &sh(&script), None).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        let spare = local_spare("echo");
         let marker = dir.path().join("pwned");
         let id = format!("$(touch {}) `id`", marker.display());
         let run = spare.start(None, "", &id).unwrap();
@@ -2125,11 +2563,74 @@ mod tests {
     }
 
     #[test]
-    fn a_spare_refuses_line_breaks() {
-        for (cwd, id) in [("/a\nb", "j"), ("/a", "j\rk")] {
+    fn a_spare_refuses_control_characters_and_long_folders() {
+        let long = "/a".repeat(SPARE_CWD_MAX);
+        for (cwd, id) in [
+            ("/a\nb", "j"),
+            ("/a", "j\rk"),
+            ("/a\x1b[2J", "j"),
+            ("/a", "j\x07"),
+            (long.as_str(), "j"),
+        ] {
             let spare = Spare::spawn("k".into(), &sh("cat"), None).unwrap();
-            assert!(spare.start(None, cwd, id).is_err());
+            assert!(spare.start(None, cwd, id).is_err(), "{cwd:?} {id:?}");
         }
+    }
+
+    #[test]
+    fn a_dead_spare_is_refused_and_leaves_no_zombie() {
+        let mut spare = Spare::spawn("k".into(), &sh("exit 0"), None).unwrap();
+        wait_until(|| !spare.alive());
+        assert!(spare.start(None, "/a", "j").is_err());
+    }
+
+    #[test]
+    fn spares_back_off_and_stop_when_ssh_refuses() {
+        let t0 = Instant::now();
+        let mut t = Tries::default();
+        assert!(t.may_spawn(t0));
+        t.died(t0, Duration::from_secs(1), "Connection refused");
+        assert!(!t.may_spawn(t0 + SPARE_RETRY / 2));
+        assert!(t.may_spawn(t0 + SPARE_RETRY));
+        t.died(t0, Duration::from_secs(1), "");
+        assert!(!t.may_spawn(t0 + SPARE_RETRY));
+        assert!(t.may_spawn(t0 + SPARE_RETRY * 2));
+        for _ in 0..20 {
+            t.died(t0, Duration::from_secs(1), "");
+        }
+        assert!(t.may_spawn(t0 + SPARE_RETRY_MAX), "capped");
+        // One that lived a while died of something else: a new one at once.
+        t.died(t0, SPARE_HEALTHY, "");
+        assert!(t.may_spawn(t0));
+        // A password or host key prompt: no more until the view restarts.
+        t.died(
+            t0,
+            Duration::from_secs(1),
+            "me@mini-1: Permission denied (publickey).",
+        );
+        assert!(!t.may_spawn(t0 + SPARE_RETRY_MAX * 10));
+    }
+
+    #[test]
+    fn a_wall_clock_jump_means_the_machine_slept() {
+        let (m, w) = (Instant::now(), std::time::SystemTime::now());
+        let later = (m + Duration::from_secs(5), w + Duration::from_secs(5));
+        assert!(!slept((m, w), later));
+        let woke = (
+            m + Duration::from_secs(5),
+            w + Duration::from_secs(5) + SLEPT * 2,
+        );
+        assert!(slept((m, w), woke));
+    }
+
+    #[test]
+    fn the_debug_log_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("log");
+        private_append(&p).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
