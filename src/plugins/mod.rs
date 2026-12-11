@@ -6,9 +6,13 @@
 //! secrets and state, and nothing about what any particular plugin does with them.
 
 pub mod config;
+pub mod conn;
 pub mod diff;
+pub mod hub;
 pub mod kv;
+pub mod logfile;
 pub mod manifest;
+pub mod presence;
 pub mod secrets;
 pub mod source;
 
