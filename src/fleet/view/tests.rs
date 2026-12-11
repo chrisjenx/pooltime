@@ -511,3 +511,30 @@ fn suggestion_rows_are_not_list_rows_for_the_mouse_or_page_keys() {
     assert_eq!(hit.at(10, y), Pointer::Nothing);
     assert!(hit.list_rows() < full);
 }
+
+#[test]
+fn ctrl_r_puts_the_terminal_cursor_at_the_end_of_the_name_being_renamed() {
+    let now = Instant::now();
+    let mut a = app();
+    a.select(&RowId::session("laptop-api refactor"));
+    a.handle_key(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        now,
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| {
+        render(f, &a, now, NOW);
+    })
+    .unwrap();
+    let (x, y) = find(term.backend().buffer(), "api refactor");
+    let cursor = term.get_cursor_position().unwrap();
+    assert_eq!((cursor.x, cursor.y), (x + "api refactor".len() as u16, y));
+    // Moving the cursor inside the name moves the terminal cursor with it.
+    a.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), now);
+    term.draw(|f| {
+        render(f, &a, now, NOW);
+    })
+    .unwrap();
+    let cursor = term.get_cursor_position().unwrap();
+    assert_eq!((cursor.x, cursor.y), (x + "api refacto".len() as u16, y));
+}
