@@ -9,7 +9,6 @@ import dev.pooltime.core.chat.Conversation
 import dev.pooltime.core.chat.ModelInfo
 import dev.pooltime.core.chat.Streaming
 import dev.pooltime.core.chat.defaultModel
-import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.repo.ConnectionRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -94,6 +93,23 @@ class ChatViewModel(
     val conversation: StateFlow<Conversation?> = chat.conversations.map { list -> list.firstOrNull { it.id == conversationId } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, chat.conversation(conversationId))
 
+    private val _models = MutableStateFlow(ModelsUi())
+    val models: StateFlow<ModelsUi> = _models.asStateFlow()
+
+    fun loadModels() {
+        if (_models.value.loading || _models.value.models.isNotEmpty()) return
+        _models.value = ModelsUi(loading = true)
+        viewModelScope.launch {
+            _models.value = try {
+                ModelsUi(chat.models())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                ModelsUi(error = e.message)
+            }
+        }
+    }
+
     fun setDraft(text: String) = local.update { it.copy(draft = text) }
 
     fun addImage(base64: String) = local.update { it.copy(images = it.images + ChatImage("image/jpeg", base64)) }
@@ -117,7 +133,4 @@ class ChatViewModel(
     }
 
     fun cancelEdit() = local.update { ChatUi() }
-
-    @Suppress("unused")
-    private fun ApiError.short() = message
 }
