@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -257,8 +258,6 @@ private fun Header(s: FleetSession) {
         Spacer(Modifier.weight(1f))
         Text(age(nowMs(), rowAge(s)), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
-    Gap(8)
-    Text(s.name.ifEmpty { s.sessionId.take(8) }, style = MaterialTheme.typography.headlineSmall)
 }
 
 @Composable
@@ -273,7 +272,7 @@ private fun Detail(label: String, value: String, mono: Boolean = false) {
 fun ReplyBar(text: String, onText: (String) -> Unit, busy: Boolean, enabled: Boolean, hint: String, onSend: () -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
         Row(
-            Modifier.fillMaxWidth().imePadding().padding(horizontal = 12.dp, vertical = 8.dp).padding(bottom = 8.dp),
+            Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             OutlinedTextField(

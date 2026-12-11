@@ -2,6 +2,7 @@ package dev.pooltime.core.vm
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.pooltime.core.DeepLinks
 import dev.pooltime.core.proto.JoinCode
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.SessionsRepository
@@ -28,6 +29,17 @@ class OnboardingViewModel(
 ) : ViewModel() {
     private val _state = MutableStateFlow(OnboardingState())
     val state: StateFlow<OnboardingState> = _state.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            DeepLinks.joinCode.collect { code ->
+                if (code != null) {
+                    setCode(code)
+                    DeepLinks.consume()
+                }
+            }
+        }
+    }
 
     fun setCode(text: String) {
         val trimmed = text.trim()

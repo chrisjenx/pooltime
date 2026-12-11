@@ -7,6 +7,7 @@ struct iOSApp: App {
         WindowGroup {
             ComposeView()
                 .ignoresSafeArea(.all)
+                .onOpenURL { url in _ = DeepLinks.shared.handle(url: url.absoluteString) }
         }
     }
 }

@@ -30,12 +30,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -107,6 +105,10 @@ fun SessionsScreen(
                         }
                     },
                     actions = {
+                        TextButton(onClick = {
+                            haptics.tap()
+                            vm.setMode(if (ui.mode == ViewMode.State) ViewMode.Folder else ViewMode.State)
+                        }) { Text(if (ui.mode == ViewMode.State) "By folder" else "By state") }
                         IconButton(onClick = { searching = !searching }) { Icon(Icons.Default.Search, "Search") }
                         IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") }
                     },
@@ -139,19 +141,6 @@ fun SessionsScreen(
             }
             Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Counts(ui, Modifier.weight(1f))
-                SingleChoiceSegmentedButtonRow {
-                    ViewMode.entries.forEachIndexed { i, m ->
-                        SegmentedButton(
-                            selected = ui.mode == m,
-                            onClick = {
-                                haptics.tap()
-                                vm.setMode(m)
-                            },
-                            shape = SegmentedButtonDefaults.itemShape(i, ViewMode.entries.size),
-                            icon = {},
-                        ) { Text(if (m == ViewMode.State) "State" else "Folder", style = MaterialTheme.typography.labelMedium) }
-                    }
-                }
             }
             PullToRefreshBox(isRefreshing = ui.refreshing, onRefresh = vm::refresh, modifier = Modifier.fillMaxSize()) {
                 when {
@@ -254,9 +243,9 @@ private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, onOpen: 
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
+                        modifier = Modifier.weight(1f),
                     )
-                    Spacer(Modifier.weight(1f))
+                    Spacer(Modifier.width(8.dp))
                     Text(age(now, rowAge(s)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 val sum = summary(s)

@@ -4,7 +4,11 @@ package dev.pooltime.core.net
 sealed class ApiError(message: String, cause: Throwable? = null) : Exception(message, cause) {
     /** No TCP/TLS connection: wrong network, VPN down, server stopped, or a timeout. */
     class Unreachable(cause: Throwable? = null) :
-        ApiError("Server not reachable: is the phone on the same network or VPN as the fleet server?", cause)
+        ApiError(
+            "Server not reachable: is the phone on the same network or VPN as the fleet server?" +
+                (cause?.let { c -> rootMessage(c)?.let { " ($it)" } } ?: ""),
+            cause,
+        )
 
     /** The server presented a certificate other than the one the join code pinned. */
     class CertificateMismatch(cause: Throwable? = null) :
@@ -36,3 +40,10 @@ expect fun platformNetworkError(e: Throwable): ApiError?
 
 /** Walks the cause chain. */
 internal fun Throwable.causes(): Sequence<Throwable> = generateSequence(this) { it.cause?.takeIf { c -> c !== it } }
+
+/** The innermost cause's message, short, for showing next to a friendly explanation. */
+internal fun rootMessage(e: Throwable): String? {
+    val root = e.causes().last()
+    val msg = root.message?.takeIf { it.isNotBlank() } ?: return root::class.simpleName
+    return msg.lineSequence().first().take(120)
+}

@@ -1,0 +1,66 @@
+# Phone app (Android and iOS)
+
+`apps/mobile/` is a Kotlin Multiplatform app (Compose Multiplatform UI shared by Android and iOS)
+that joins your fleet server as a view: the `pooltime view` session list on a phone. Design and
+decisions: [the spec](specs/2026-12-11-mobile-app.md).
+
+| Tab | What | Needs |
+|---|---|---|
+| Sessions | every Claude Code session on every machine, live; peek, reply, start, stop, remove, pin, rename | a view token |
+
+## Join
+
+The phone must reach the fleet server, so run it on an address the phone can use (LAN or VPN):
+
+```sh
+pooltime server run --bind 0.0.0.0 --advertise fleet.example.lan
+```
+
+Then create a code for the phone and scan it (or paste it) in the app:
+
+```sh
+pooltime server add-view phone --admin --qr
+```
+
+The code carries the server URL, the SHA-256 fingerprint of the server's self-signed certificate
+and a one-time secret (10 minutes). The app trusts exactly that certificate for this server, as
+`pooltime view join` does, and keeps the token in the Android Keystore / iOS Keychain. To remove a
+phone: **Leave this fleet** in its settings, and `pooltime server revoke phone` on the server.
+
+## Build and run
+
+Requirements: JDK 21, the Android SDK (platform 37.1), Xcode 26+ for iOS.
+
+```sh
+cd apps/mobile
+./gradlew :androidApp:installDebug          # to a running emulator or a USB device
+./gradlew :core:testAndroidHostTest         # unit tests on the JVM
+./gradlew :core:iosSimulatorArm64Test       # the same tests on the iOS simulator
+open iosApp/iosApp.xcodeproj                # run the iOS app from Xcode
+```
+
+The Xcode project is generated from `iosApp/project.yml` with XcodeGen (`xcodegen generate`); the
+generated project is committed so XcodeGen is only needed to change it.
+
+The protocol fixtures in `apps/mobile/core/src/commonTest/fixtures/` are written by the Rust test
+`tests/it/mobile_fixtures.rs` from the server's own types; after a protocol change run
+`UPDATE_MOBILE_FIXTURES=1 cargo test mobile_fixtures` and fix what the Kotlin tests then report.
+
+## Trying it without a fleet
+
+The Android emulator reaches the host's `127.0.0.1` as `10.0.2.2`; the iOS simulator shares the
+host's network. A throwaway server for the emulator:
+
+```sh
+export POOLTIME_HOME=$(mktemp -d)
+pooltime server run --port 3470 --advertise 10.0.2.2 &
+pooltime server add-view phone --admin --url https://10.0.2.2:3470
+```
+
+## Known gaps
+
+- **No push notifications.** Remote push needs Firebase (Android) and an APNs key (iOS) plus a
+  relay holding device tokens; none is set up. The app notices sessions that start waiting only
+  while it is open.
+- No live terminal attach (the terminal view's `Enter`): reply covers answering a waiting session.
+- No full transcript of a session yet (see the spec's "Later").

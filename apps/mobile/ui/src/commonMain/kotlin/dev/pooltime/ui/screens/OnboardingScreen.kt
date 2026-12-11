@@ -82,7 +82,7 @@ fun OnboardingScreen(vm: OnboardingViewModel = koinViewModel()) {
                 Gap(6)
                 Text(
                     "On the machine running the fleet server, create a code for this phone. " +
-                        "`--admin` also unlocks chat and pool status.",
+                        "With --admin the phone also gets chat and pool status.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

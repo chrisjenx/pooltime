@@ -25,6 +25,7 @@ kotlin {
     listOf(iosArm64(), iosSimulatorArm64()).forEach { target ->
         target.binaries.framework {
             baseName = "PooltimeUi"
+            export(project(":core"))
             isStatic = true
             binaryOption("bundleId", "dev.pooltime.ui")
         }

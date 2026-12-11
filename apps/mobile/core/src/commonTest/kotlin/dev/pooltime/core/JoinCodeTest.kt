@@ -38,3 +38,14 @@ class JoinCodeTest {
         }
     }
 }
+
+class DeepLinksTest {
+    @Test
+    fun parsesJoinLinks() {
+        assertEquals("ptj1.abc", DeepLinks.parseJoin("pooltime://join/ptj1.abc"))
+        assertEquals("ptj1.abc", DeepLinks.parseJoin("pooltime://join?code=ptj1.abc&x=1"))
+        assertEquals(null, DeepLinks.parseJoin("https://join/ptj1.abc"))
+        assertEquals(null, DeepLinks.parseJoin("pooltime://join/nope"))
+        assertEquals(null, DeepLinks.parseJoin("pooltime://other/ptj1.abc"))
+    }
+}

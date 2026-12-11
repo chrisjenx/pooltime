@@ -25,6 +25,9 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         CADisableMinimumFrameDurationOnPhone: true
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.pooltime.app.join
+            CFBundleURLSchemes: [pooltime]
         NSCameraUsageDescription: Scan the QR code of a fleet join code, and take photos to send in chat.
         NSPhotoLibraryUsageDescription: Attach photos to chat messages and session replies.
         NSLocalNetworkUsageDescription: Connect to your pooltime fleet server on the local network.
