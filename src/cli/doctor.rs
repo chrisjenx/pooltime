@@ -308,9 +308,7 @@ pub async fn checks(paths: &Paths, opts: &Options) -> Vec<Check> {
 
 /// `$HOME/.pooltime`, the data dir a status line wrapper without `POOLTIME_HOME=` reads.
 fn home_default() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(|h| Path::new(&h).join(".pooltime"))
+    crate::config::home_dir().map(|h| h.join(".pooltime"))
 }
 
 fn service_check(paths: &Paths) -> Check {

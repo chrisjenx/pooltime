@@ -18,6 +18,7 @@ use pooltime::config::{Config, Paths, ProfileRef};
 use pooltime::providers::ProviderId;
 use serde_json::{json, Value};
 use support::procs::{self, free_port};
+use support::shims::service_shims;
 use support::{FakeAnthropic, Reply};
 use tempfile::TempDir;
 
@@ -75,7 +76,7 @@ impl Machine {
         )
         .unwrap();
         fs::set_permissions(&paths.config, fs::Permissions::from_mode(0o600)).unwrap();
-        m.write_shims();
+        service_shims(m.root.path());
         m
     }
 
@@ -97,48 +98,6 @@ impl Machine {
 
     fn calls(&self) -> String {
         fs::read_to_string(self.root.path().join("calls.log")).unwrap_or_default()
-    }
-
-    /// Stateful `launchctl` / `systemctl`: log their arguments, track "loaded" in a state file,
-    /// and report a loaded service as running.
-    fn write_shims(&self) {
-        let dir = self.shims();
-        fs::create_dir_all(&dir).unwrap();
-        let state = self.root.path().join("loaded");
-        let log = self.root.path().join("calls.log");
-        let scripts = [
-            (
-                "launchctl",
-                r#"case "$1" in
-  bootstrap) touch "$STATE" ;;
-  bootout) if [ -f "$STATE" ]; then rm "$STATE"; else echo "Could not find service" >&2; exit 113; fi ;;
-  print) if [ -f "$STATE" ]; then echo "	state = running"; else exit 113; fi ;;
-esac
-exit 0"#,
-            ),
-            (
-                "systemctl",
-                r#"case "$2" in
-  enable) touch "$STATE" ;;
-  disable) rm -f "$STATE" ;;
-  is-active|status) if [ -f "$STATE" ]; then echo active; else echo inactive; exit 3; fi ;;
-esac
-exit 0"#,
-            ),
-        ];
-        for (tool, body) in scripts {
-            let script = dir.join(tool);
-            fs::write(
-                &script,
-                format!(
-                    "#!/bin/sh\nSTATE=\"{}\"\necho \"{tool} $*\" >> \"{}\"\n{body}\n",
-                    state.display(),
-                    log.display()
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        }
     }
 
     /// `pooltime <args>` with nothing inherited but TMPDIR: the temp homes, the shims ahead of PATH,

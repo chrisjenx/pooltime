@@ -16,7 +16,7 @@ use super::config::AgentConfig;
 use super::report::{self, Identity, Sent};
 use crate::fleet::claude::{ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
-    Command, CommandResult, MachineReport, QueuedCommand, PROTOCOL_VERSION, VERSION_HEADER,
+    Command, CommandResult, Load, MachineReport, QueuedCommand, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::fleet::tls;
 
@@ -160,9 +160,17 @@ async fn report_loop(
         match cli.list().await {
             Ok(sessions) => {
                 let resources = lock(tracker).resources(&sessions, &cfg.cleanup, SystemTime::now());
-                let load = sampler.sample().await;
-                let report = report::build(cfg, &identity, cc_version, load, sessions, resources);
+                let mut report = report::build(
+                    cfg,
+                    &identity,
+                    cc_version,
+                    Load::default(),
+                    sessions,
+                    resources,
+                );
+                // The load never makes a report due on its own, so it is only sampled to send.
                 if report::due(last.as_ref(), &report, Instant::now()) {
+                    report.load = sampler.sample().await;
                     match post_report(link, &report).await {
                         Ok(()) => {
                             if failing {
@@ -201,37 +209,38 @@ async fn report_loop(
 
 /// Keep the shared Claude Code files linked and in step. Never returns.
 async fn share_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Tracker>) {
-    let home = std::env::var("HOME").unwrap_or_default();
-    if home.trim_end_matches('/').is_empty() {
-        // Home paths are swapped for a marker in shared files; without one there is nothing to
-        // swap, and an empty match would mark every character.
-        tracing::warn!("share: HOME is not set; not sharing Claude Code files");
-        return std::future::pending().await;
-    }
     // The fleet dir, where the pinned certificate lives.
     let state_dir = cfg
         .cert
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let make = |share: super::share::ShareConfig| {
-        Arc::new(Mutex::new(super::share::Sharer::new(
+        super::share::Sharer::new(
             share,
             cli.resolved_config_dir(),
-            home.clone(),
             cfg.machine.clone(),
             &state_dir,
-        )))
+        )
+        .map(|s| Arc::new(Mutex::new(s)))
     };
     let mut current = cfg.share.clone();
-    let mut sharer = make(current.clone());
+    let Some(mut sharer) = make(current.clone()) else {
+        // Home paths are swapped for a marker in shared files; without a home there is nothing
+        // to swap them for.
+        tracing::warn!("share: HOME is not set; not sharing Claude Code files");
+        return std::future::pending().await;
+    };
     let mut reported: Option<(usize, usize, bool)> = None;
     let mut tried: std::collections::HashMap<String, Instant> = Default::default();
     loop {
         // `pooltime agent share` takes effect without a restart (`--off` stops linking at once).
-        if let Ok(c) = AgentConfig::load(&state_dir) {
+        let dir = state_dir.clone();
+        if let Ok(Ok(c)) = tokio::task::spawn_blocking(move || AgentConfig::load(&dir)).await {
             if c.share != current {
+                if let Some(s) = make(c.share.clone()) {
+                    sharer = s;
+                }
                 current = c.share;
-                sharer = make(current.clone());
             }
         }
         if !current.enabled() {
@@ -284,11 +293,7 @@ async fn install_missing_plugins(
     let missing = tokio::task::spawn_blocking(move || super::share::missing_plugins(&dir))
         .await
         .unwrap_or_default();
-    // Ids come from settings other machines wrote: one that reads as a flag is not a plugin.
-    for id in missing
-        .into_iter()
-        .filter(|id| !id.is_empty() && !id.starts_with('-'))
-    {
+    for id in missing {
         if tried
             .get(&id)
             .is_some_and(|at| at.elapsed() < Duration::from_secs(3600))
@@ -318,15 +323,17 @@ async fn resource_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Track
     loop {
         if Instant::now() >= next_scan {
             let (config_dir, all) = (cli.resolved_config_dir(), cfg.all_repos());
-            if let Ok(c) = tokio::task::spawn_blocking(move || {
-                crate::fleet::claude::commands::scan(&config_dir, &all)
-            })
-            .await
-            {
+            let repos = cfg.repos.clone();
+            let (commands, wts) = tokio::join!(
+                tokio::task::spawn_blocking(move || {
+                    crate::fleet::claude::commands::scan(&config_dir, &all)
+                }),
+                tokio::task::spawn_blocking(move || cleanup::scan(&repos)),
+            );
+            if let Ok(c) = commands {
                 lock(tracker).set_commands(c);
             }
-            let repos = cfg.repos.clone();
-            if let Ok(wts) = tokio::task::spawn_blocking(move || cleanup::scan(&repos)).await {
+            if let Ok(wts) = wts {
                 lock(tracker).set_worktrees(wts);
             }
             let full = Instant::now() >= next_size;
@@ -611,7 +618,7 @@ async fn claude_version(cli: &ClaudeCli) -> Option<String> {
 }
 
 /// `2.1.333 (Claude Code)` → `2.1.333`.
-fn parse_version(out: &str) -> Option<String> {
+pub(crate) fn parse_version(out: &str) -> Option<String> {
     let first = out.lines().next()?.trim();
     let first = first.strip_suffix(" (Claude Code)").unwrap_or(first).trim();
     (!first.is_empty()).then(|| first.to_owned())

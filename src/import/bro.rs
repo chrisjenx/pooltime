@@ -59,6 +59,7 @@ use crate::providers::ProviderId;
 use crate::routing::sessions::Sessions;
 use crate::store::Store;
 use crate::upstream::Upstream;
+use crate::util::shell_quote;
 
 /// Claude Code's Keychain service name for the default `~/.claude` dir; other config dirs append
 /// `-<sha256(dir)[:8]>`.
@@ -1414,11 +1415,6 @@ fn comment_safe(name: &str) -> String {
         .map(|c| if c.is_control() { '?' } else { c })
         .collect();
     shell_quote(&clean)
-}
-
-/// POSIX single-quoting.
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 #[cfg(test)]

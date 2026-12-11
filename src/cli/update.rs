@@ -438,11 +438,7 @@ pub fn this_install() -> anyhow::Result<(PathBuf, Method)> {
     let cargo_bin = std::env::var_os("CARGO_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".cargo"))
-        })
+        .or_else(|| crate::config::home_dir().map(|h| h.join(".cargo")))
         .map(|c| c.join("bin"));
     let method = detect(&exe, cargo_bin.as_deref(), &dir_writable);
     Ok((exe, method))

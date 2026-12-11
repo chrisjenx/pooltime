@@ -5,7 +5,6 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -20,6 +19,8 @@ use pooltime::service::{
 };
 use pooltime::supervisor::proto::{RestartResult, SupervisorState, UpgradeResult};
 use serde_json::{json, Value};
+
+use crate::support::shims::service_shims;
 
 fn fake_paths() -> Paths {
     Paths::under(Path::new("/Users/test/.pooltime"))
@@ -619,50 +620,6 @@ fn cli_uninstall_reports_an_unload_failure_and_keeps_the_definition() {
 
 // ---- the binary, with a PATH shim -------------------------------------------------------------
 
-/// Stateful `launchctl` and `systemctl` shims: they append their arguments to `calls.log` and
-/// track "loaded"/"active" in a state file, like the real tools' observable behaviour.
-fn shim_dir(root: &Path) -> (PathBuf, PathBuf) {
-    let dir = root.join("shims");
-    fs::create_dir_all(&dir).unwrap();
-    let log = root.join("calls.log");
-    let state = root.join("loaded");
-    let scripts = [
-        (
-            "launchctl",
-            r#"case "$1" in
-  bootstrap) touch "$STATE" ;;
-  bootout) if [ -f "$STATE" ]; then rm "$STATE"; else echo "Could not find service" >&2; exit 113; fi ;;
-  print) [ -f "$STATE" ] || exit 113 ;;
-esac
-exit 0"#,
-        ),
-        (
-            "systemctl",
-            r#"case "$2" in
-  enable) touch "$STATE" ;;
-  disable) rm -f "$STATE" ;;
-  is-active) if [ -f "$STATE" ]; then echo active; else echo inactive; exit 3; fi ;;
-  status) [ -f "$STATE" ] || exit 3 ;;
-esac
-exit 0"#,
-        ),
-    ];
-    for (tool, body) in scripts {
-        let script = dir.join(tool);
-        fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nSTATE=\"{}\"\necho \"{tool} $*\" >> \"{}\"\n{body}\n",
-                state.display(),
-                log.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    (dir, log)
-}
-
 fn pooltime(root: &Path, shims: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_pooltime"));
     c.env("HOME", root.join("home"))
@@ -735,7 +692,7 @@ fn uninstall_disconnects_profiles() {
     let home = root.path().join("home");
     let paths = Paths::under(&root.path().join("pt"));
     paths.ensure().unwrap();
-    let (shims, log) = shim_dir(root.path());
+    let (shims, log) = service_shims(root.path());
     let (p, original) = connected_profile(&home, &paths, ".claude-svc");
     assert!(json_of(&p.settings_json)["env"]["ANTHROPIC_BASE_URL"].is_string());
 
@@ -782,7 +739,7 @@ fn uninstall_with_an_unrestorable_profile_exits_1_but_removes_the_service() {
     let home = root.path().join("home");
     let paths = Paths::under(&root.path().join("pt"));
     paths.ensure().unwrap();
-    let (shims, log) = shim_dir(root.path());
+    let (shims, log) = service_shims(root.path());
     let (good, original) = connected_profile(&home, &paths, ".claude-good");
     let (bad, _) = connected_profile(&home, &paths, ".claude-bad");
     assert!(service(root.path(), &shims, "install").status.success());
@@ -813,7 +770,7 @@ fn uninstall_aborts_on_a_corrupt_config_without_touching_the_service() {
     let home = root.path().join("home");
     let paths = Paths::under(&root.path().join("pt"));
     paths.ensure().unwrap();
-    let (shims, log) = shim_dir(root.path());
+    let (shims, log) = service_shims(root.path());
     assert!(service(root.path(), &shims, "install").status.success());
     let (def, _, _) = platform(&home);
     let def_before = fs::read(&def).unwrap();

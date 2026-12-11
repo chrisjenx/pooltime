@@ -343,7 +343,7 @@ impl ProjectCache {
             known.insert(hash.clone(), Seen::Pending);
         }
         let path = path.to_string_lossy().into_owned();
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = crate::config::home_dir();
         let (lookup_path, lookup_home) = (path.clone(), home.clone());
         let text_only = move || project_of(&path, home.as_deref(), |_| None);
         let (store, known, key) = (store.clone(), self.known.clone(), hash.clone());

@@ -42,7 +42,7 @@ pub async fn join(
             joined.role
         );
     }
-    tls::private_dir(fleet_dir)?;
+    tls::create_private_dir(fleet_dir)?;
     let cert = fleet_dir.join(CERT_FILE);
     atomic_write(&cert, joined.pem.as_bytes(), 0o600).context("write server certificate")?;
     // Everything an earlier agent.toml set is kept; only the server identity is new.

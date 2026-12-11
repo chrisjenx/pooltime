@@ -115,15 +115,10 @@ async fn request(sock: &Path, body: &Value) -> Answer {
 
 /// Send `text` to job `job_id` as the user's next message.
 pub async fn reply(config_dir: &Path, job_id: &str, text: &str) -> Delivery {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    let sock = control_socket(config_dir, uid);
+    let sock = control_socket(config_dir, crate::fsutil::uid());
     // The folder is in shared /tmp: talk only to one that is ours alone, as Claude Code makes it.
     if let Some(top) = sock.parent().and_then(Path::parent) {
-        use std::os::unix::fs::MetadataExt;
-        let ours = std::fs::symlink_metadata(top)
-            .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0);
-        if top.exists() && !ours {
+        if top.exists() && !crate::fsutil::is_private_dir(top) {
             return Delivery::Unreachable(format!("{} is not private to this user", top.display()));
         }
     }

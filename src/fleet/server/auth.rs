@@ -4,15 +4,16 @@
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use base64::Engine;
-use rand::RngExt;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+
+use crate::util::{now_secs, random_hex};
 
 pub const JOIN_PREFIX: &str = "ptj1.";
 pub const JOIN_TTL: Duration = Duration::from_secs(10 * 60);
@@ -34,7 +35,7 @@ impl Role {
         }
     }
 
-    fn parse(s: &str) -> anyhow::Result<Role> {
+    pub fn parse(s: &str) -> anyhow::Result<Role> {
         match s {
             "machine" => Ok(Role::Machine),
             "view" => Ok(Role::View),
@@ -106,20 +107,8 @@ pub struct FleetAuth {
     conn: Arc<Mutex<Connection>>,
 }
 
-pub fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
-
 fn hash(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
-}
-
-fn random_hex(bytes: usize) -> String {
-    let mut buf = vec![0u8; bytes];
-    rand::rng().fill(&mut buf[..]);
-    hex::encode(buf)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -144,7 +133,7 @@ fn find_hash(candidates: &[String], needle: &str) -> Option<usize> {
 impl FleetAuth {
     pub fn open(path: &Path) -> anyhow::Result<FleetAuth> {
         if let Some(dir) = path.parent() {
-            super::super::tls::private_dir(dir)?;
+            super::super::tls::create_private_dir(dir)?;
         }
         std::fs::OpenOptions::new()
             .create(true)
@@ -321,20 +310,42 @@ impl FleetAuth {
     /// Revoke every token and proxy key and drop every unused join code of `name`; returns
     /// whether any token was revoked.
     pub fn revoke(&self, name: &str) -> anyhow::Result<bool> {
+        Ok(!self.revoke_roles(name, None)?.is_empty())
+    }
+
+    /// Revoke `name`'s active tokens and drop its unused join codes, only those of `role` when
+    /// given (a machine's proxy key goes with its machine token). Returns the roles whose token
+    /// was revoked, sorted.
+    pub fn revoke_roles(&self, name: &str, role: Option<Role>) -> anyhow::Result<Vec<Role>> {
         let conn = self.conn();
-        let n = conn.execute(
-            "UPDATE tokens SET revoked_at = ?1 WHERE name = ?2 AND revoked_at IS NULL",
-            params![now_secs(), name],
-        )?;
+        let role = role.map(Role::as_str);
+        let mut roles = conn
+            .prepare(
+                "SELECT DISTINCT role FROM tokens
+                 WHERE name = ?1 AND revoked_at IS NULL AND (?2 IS NULL OR role = ?2)",
+            )?
+            .query_map(params![name, role], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .map(|r| Role::parse(r))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        roles.sort_by_key(|r| r.as_str());
         conn.execute(
-            "UPDATE proxy_keys SET revoked_at = ?1 WHERE name = ?2 AND revoked_at IS NULL",
-            params![now_secs(), name],
+            "UPDATE tokens SET revoked_at = ?1
+             WHERE name = ?2 AND revoked_at IS NULL AND (?3 IS NULL OR role = ?3)",
+            params![now_secs(), name, role],
         )?;
+        if role.is_none_or(|r| r == Role::Machine.as_str()) {
+            conn.execute(
+                "UPDATE proxy_keys SET revoked_at = ?1 WHERE name = ?2 AND revoked_at IS NULL",
+                params![now_secs(), name],
+            )?;
+        }
         conn.execute(
-            "DELETE FROM join_codes WHERE name = ?1 AND used_at IS NULL",
-            params![name],
+            "DELETE FROM join_codes WHERE name = ?1 AND used_at IS NULL AND (?2 IS NULL OR role = ?2)",
+            params![name, role],
         )?;
-        Ok(n > 0)
+        Ok(roles)
     }
 
     pub fn list(&self) -> anyhow::Result<Vec<TokenRow>> {
@@ -512,6 +523,33 @@ mod tests {
         let (view, _) = a.redeem(&make(&a, Role::View, "mini")).unwrap();
         assert_eq!(a.verify(&machine).map(|p| p.role), Some(Role::Machine));
         assert_eq!(a.verify(&view).map(|p| p.role), Some(Role::View));
+    }
+
+    #[test]
+    fn revoke_with_a_role_leaves_the_other_roles_of_the_name() {
+        let (_d, a) = auth();
+        let (machine, _) = a.redeem(&make(&a, Role::Machine, "mini")).unwrap();
+        let key = a.issue_proxy_key("mini").unwrap();
+        let (view, _) = a.redeem(&make(&a, Role::View, "mini")).unwrap();
+        let pending_view = make(&a, Role::View, "mini");
+        assert_eq!(
+            a.revoke_roles("mini", Some(Role::Machine)).unwrap(),
+            [Role::Machine]
+        );
+        assert_eq!(a.verify(&machine), None);
+        assert_eq!(a.proxy_key_owner(&key), None);
+        assert!(a.verify(&view).is_some());
+        assert!(a
+            .revoke_roles("mini", Some(Role::Admin))
+            .unwrap()
+            .is_empty());
+        assert!(a.verify(&view).is_some());
+        assert!(a.redeem(&pending_view).is_ok());
+        let (_, _) = a.redeem(&make(&a, Role::Admin, "mini")).unwrap();
+        assert_eq!(
+            a.revoke_roles("mini", None).unwrap(),
+            [Role::Admin, Role::View]
+        );
     }
 
     #[test]

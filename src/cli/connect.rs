@@ -16,12 +16,6 @@ use crate::claude_code::{discover, is_connected};
 use crate::config::{Config, Paths};
 use crate::server::mgmt::{profile_id_arg, profiles_json, resolve_profiles};
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-}
-
 /// An argument without `/` is always a profile id ([`profile_id_arg`]: `.claude` is `default`,
 /// `.claude-work` is `claude-work`), never a directory relative to the cwd: `pooltime connect
 /// .claude` inside a repository must not write the repository's `.claude/settings.json`. Ids
@@ -29,7 +23,7 @@ fn home() -> Option<PathBuf> {
 /// share `$HOME`); other ids pass through for the daemon to resolve from its config. Only an
 /// argument containing `/` (`~/x`, `./x`, `x/y`, `/x`) is a path; it is made absolute.
 fn normalize(args: &[String]) -> anyhow::Result<Vec<String>> {
-    normalize_in(args, home().as_deref())
+    normalize_in(args, crate::config::home_dir().as_deref())
 }
 
 fn normalize_in(args: &[String], home: Option<&Path>) -> anyhow::Result<Vec<String>> {
@@ -89,7 +83,10 @@ pub async fn connect(
 ) -> anyhow::Result<i32> {
     let c = client::require(paths).await?;
     if profiles.is_empty() && !all {
-        let found = home().as_deref().map(discover).unwrap_or_default();
+        let found = crate::config::home_dir()
+            .as_deref()
+            .map(discover)
+            .unwrap_or_default();
         eprintln!("Name the profiles to connect (or pass --all). Claude Code profiles found:");
         if found.is_empty() {
             eprintln!("  (none: no ~/.claude*/settings.json)");

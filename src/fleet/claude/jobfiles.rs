@@ -13,16 +13,25 @@ const RETRIES: u8 = 5;
 /// Mode for a sidecar that does not exist yet; an existing file keeps its own.
 const NEW_FILE_MODE: u32 = 0o644;
 
+/// A job id Claude Code would write: ASCII letters, digits, `-` and `_`, starting with a letter
+/// or digit, so it can never leave `jobs/`.
+pub fn valid_job_id(id: &str) -> bool {
+    id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// `jobs/<id>` under `config_dir`, or `None` for an invalid id. Never checks that it exists.
+pub fn job_path(config_dir: &Path, job_id: &str) -> Option<PathBuf> {
+    valid_job_id(job_id).then(|| config_dir.join("jobs").join(job_id))
+}
+
 /// The job's directory, which must already exist: nothing here creates a job.
 fn job_dir(config_dir: &Path, job_id: &str) -> Result<PathBuf> {
-    let valid = job_id.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && job_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if !valid {
+    let Some(dir) = job_path(config_dir, job_id) else {
         bail!("invalid job id");
-    }
-    let dir = config_dir.join("jobs").join(job_id);
+    };
     if !dir.is_dir() {
         bail!(
             "job {job_id} has no directory under {}",

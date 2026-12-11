@@ -133,8 +133,7 @@ impl Registry {
 
     fn ensure_dir(&self, id: &AccountId) -> io::Result<PathBuf> {
         let d = self.dir(id);
-        DirBuilder::new().recursive(true).mode(0o700).create(&d)?;
-        fsutil::ensure_mode(&d, 0o700)?;
+        fsutil::create_private_dir(&d)?;
         Ok(d)
     }
 

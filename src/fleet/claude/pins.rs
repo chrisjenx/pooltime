@@ -2,11 +2,12 @@
 //! reading tolerates anything; writing refuses to overwrite a file it cannot understand.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
-use crate::fsutil::atomic_write;
+use crate::fsutil::{guarded_patch, Patch, WriteOutcome};
 
 fn path(config_dir: &Path) -> PathBuf {
     config_dir.join("jobs").join("pins.json")
@@ -26,56 +27,88 @@ pub fn read(config_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Pin or unpin `job_id`, keeping the other entries and their order. Returns whether the file
-/// changed (it is not rewritten otherwise).
-pub fn set(config_dir: &Path, job_id: &str, pinned: bool) -> Result<bool> {
+/// Pin edits from this process run one at a time (the agent runs commands concurrently), and
+/// each is a [`guarded_patch`] so a concurrent rewrite by Claude Code is re-read, not lost.
+static EDIT: Mutex<()> = Mutex::new(());
+const RETRIES: u8 = 5;
+
+/// Apply `edit` to the parsed pin list (`None` when the file is absent). `edit` returns the new
+/// list, or `None` to leave the file alone.
+fn patch(
+    config_dir: &Path,
+    mut edit: impl FnMut(Option<Vec<Value>>) -> Result<Option<Vec<Value>>>,
+) -> Result<bool> {
     let file = path(config_dir);
-    let mut ids: Vec<Value> = match std::fs::read_to_string(&file) {
-        Ok(text) => serde_json::from_str(&text)
-            .with_context(|| format!("{} is not a JSON array", file.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
-    };
-    let present = ids.iter().any(|v| v.as_str() == Some(job_id));
-    if present == pinned {
-        return Ok(false);
-    }
-    if pinned {
-        ids.push(Value::String(job_id.to_owned()));
-    } else {
-        ids.retain(|v| v.as_str() != Some(job_id));
-    }
     let Some(dir) = file.parent() else {
         bail!("bad pins path");
     };
-    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let mut bytes = serde_json::to_vec_pretty(&ids)?;
-    bytes.push(b'\n');
-    atomic_write(&file, &bytes, 0o600).with_context(|| format!("write {}", file.display()))?;
-    Ok(true)
+    let _guard = EDIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut created_dir = false;
+    let outcome = guarded_patch(&file, 0o600, RETRIES, |current| {
+        let ids: Option<Vec<Value>> = match current {
+            Some(bytes) => Some(
+                serde_json::from_slice(bytes)
+                    .with_context(|| format!("{} is not a JSON array", file.display()))?,
+            ),
+            None => None,
+        };
+        let Some(next) = edit(ids)? else {
+            return Ok(Patch::Unchanged);
+        };
+        if !created_dir {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+            created_dir = true;
+        }
+        let mut bytes = serde_json::to_vec_pretty(&next)?;
+        bytes.push(b'\n');
+        Ok(Patch::Write(bytes))
+    })
+    .with_context(|| format!("write {}", file.display()))?;
+    match outcome {
+        WriteOutcome::Written => Ok(true),
+        WriteOutcome::Unchanged => Ok(false),
+        WriteOutcome::GaveUp => bail!("{} kept changing; try again", file.display()),
+    }
+}
+
+/// Pin or unpin `job_id`, keeping the other entries and their order. Returns whether the file
+/// changed (it is not rewritten otherwise).
+pub fn set(config_dir: &Path, job_id: &str, pinned: bool) -> Result<bool> {
+    patch(config_dir, |ids| {
+        let mut ids = ids.unwrap_or_default();
+        let present = ids.iter().any(|v| v.as_str() == Some(job_id));
+        if present == pinned {
+            return Ok(None);
+        }
+        if pinned {
+            ids.push(Value::String(job_id.to_owned()));
+        } else {
+            ids.retain(|v| v.as_str() != Some(job_id));
+        }
+        Ok(Some(ids))
+    })
 }
 
 /// Move `job_id` to position `to` of the pin list (clamped), keeping everything else in order.
 /// Returns whether the file changed; a job that isn't pinned is an error.
 pub fn move_to(config_dir: &Path, job_id: &str, to: usize) -> Result<bool> {
-    let file = path(config_dir);
-    let text =
-        std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
-    let mut ids: Vec<Value> = serde_json::from_str(&text)
-        .with_context(|| format!("{} is not a JSON array", file.display()))?;
-    let Some(at) = ids.iter().position(|v| v.as_str() == Some(job_id)) else {
-        bail!("{job_id} is not pinned");
-    };
-    let to = to.min(ids.len() - 1);
-    if at == to {
-        return Ok(false);
-    }
-    let v = ids.remove(at);
-    ids.insert(to, v);
-    let mut bytes = serde_json::to_vec_pretty(&ids)?;
-    bytes.push(b'\n');
-    atomic_write(&file, &bytes, 0o600).with_context(|| format!("write {}", file.display()))?;
-    Ok(true)
+    patch(config_dir, |ids| {
+        let Some(mut ids) = ids else {
+            bail!("{job_id} is not pinned");
+        };
+        let Some(at) = ids.iter().position(|v| v.as_str() == Some(job_id)) else {
+            bail!("{job_id} is not pinned");
+        };
+        let to = to.min(ids.len() - 1);
+        if at == to {
+            return Ok(None);
+        }
+        let v = ids.remove(at);
+        ids.insert(to, v);
+        Ok(Some(ids))
+    })
 }
 
 #[cfg(test)]
@@ -115,6 +148,32 @@ mod tests {
             .unwrap()
             .collect();
         assert_eq!(left.len(), 1);
+    }
+
+    #[test]
+    fn concurrent_pins_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = (0..16).map(|i| format!("job{i}")).collect();
+        std::thread::scope(|s| {
+            for id in &ids {
+                let d = dir.path();
+                s.spawn(move || assert!(set(d, id, true).unwrap()));
+            }
+        });
+        let mut got = read(dir.path());
+        got.sort();
+        let mut want = ids.clone();
+        want.sort();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn moving_with_no_file_is_an_error_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(move_to(dir.path(), "a", 0).is_err());
+        assert!(!dir.path().join("jobs").exists());
+        assert!(!set(dir.path(), "a", false).unwrap());
+        assert!(!dir.path().join("jobs").exists());
     }
 
     #[test]

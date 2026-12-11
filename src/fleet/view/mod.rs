@@ -13,7 +13,7 @@ use std::io::{self, Stdout, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use crossterm::event::{
@@ -26,13 +26,13 @@ use crossterm::terminal::{
 };
 use crossterm::{cursor, execute};
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::Rect;
 use ratatui::Terminal;
 
 use self::app::{Action, App};
 use self::client::{Client, ViewConfig};
 use crate::fleet::agent::AgentConfig;
 use crate::fleet::proto::{CommandResult, FleetSession, Snapshot};
+use crate::util::now_ms;
 
 pub use client::join;
 
@@ -106,14 +106,6 @@ impl Drop for Screen {
     }
 }
 
-fn hostname() -> String {
-    std::process::Command::new("hostname")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .unwrap_or_default()
-}
-
 /// Run the interactive view until the user quits.
 pub async fn run(cfg: ViewConfig, fleet_dir: &Path) -> anyhow::Result<()> {
     let client = Client::new(&cfg)?;
@@ -144,10 +136,7 @@ pub async fn run(cfg: ViewConfig, fleet_dir: &Path) -> anyhow::Result<()> {
             }
         });
     }
-    let mut app = App::new(
-        AgentConfig::load(fleet_dir).ok().map(|c| c.machine),
-        hostname(),
-    );
+    let mut app = App::new(AgentConfig::load(fleet_dir).ok().map(|c| c.machine));
     app.links = links::serve(client.clone()).await.ok();
     let state = ViewState::load(fleet_dir);
     app.place = state.place;
@@ -194,14 +183,7 @@ fn local_cc_version() -> Option<String> {
         .arg("--version")
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.split_whitespace().next().map(str::to_owned)
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+    crate::fleet::agent::runner::parse_version(&String::from_utf8_lossy(&out.stdout))
 }
 
 fn ui_loop(
@@ -216,23 +198,35 @@ fn ui_loop(
     loop {
         let now = Instant::now();
         app.tick = (now.duration_since(start).as_millis() / FRAME.as_millis()) as u64;
-        term.draw(|f| ui::render(f, &app, now, now_ms()))?;
-        paint_links(&ui::links(&app, term.get_frame().area()))?;
-
-        let size = term.size()?;
-        let size = Rect::new(0, 0, size.width, size.height);
-        app.page = ui::list_height(&app, size).saturating_sub(1).max(1);
+        let mut hit = ui::Hit::default();
+        let size = term
+            .draw(|f| hit = ui::render(f, &app, now, now_ms()))?
+            .area;
+        paint_links(&hit.links)?;
+        app.page = hit.list_rows().saturating_sub(1).max(1);
         let mut action = Action::None;
         let mut wait = FRAME;
+        // Whether an event since the frame may have moved what is on screen.
+        let mut moved = false;
         while action == Action::None && event::poll(wait)? {
             wait = Duration::ZERO;
             let now = Instant::now();
             action = match event::read()? {
-                Event::Key(k) if k.kind != KeyEventKind::Release => app.handle_key(k, now),
-                Event::Paste(text) => app.paste(&text, now),
+                Event::Key(k) if k.kind != KeyEventKind::Release => {
+                    moved = true;
+                    app.handle_key(k, now)
+                }
+                Event::Paste(text) => {
+                    moved = true;
+                    app.paste(&text, now)
+                }
                 Event::Mouse(m) => {
-                    let at = ui::pointer_at(&app, size, m.column, m.row);
-                    app.handle_mouse(m.kind, at, now)
+                    if std::mem::take(&mut moved) {
+                        hit = ui::hit(&app, size, now, now_ms());
+                    }
+                    // Hovering only shades a row; anything else may scroll the list.
+                    moved = m.kind != event::MouseEventKind::Moved;
+                    app.handle_mouse(m.kind, hit.at(m.column, m.row), now)
                 }
                 _ => Action::None,
             };
@@ -423,12 +417,8 @@ fn paint_links(links: &[ui::Link]) -> io::Result<()> {
     }
     let mut out = io::stdout();
     crossterm::queue!(out, cursor::SavePosition)?;
-    // The link comes from an agent: anything but a plain web link could carry terminal escapes.
-    let safe = |u: &str| {
-        (u.starts_with("https://") || u.starts_with("http://"))
-            && !u.chars().any(|c| c.is_control() || c.is_whitespace())
-    };
-    for l in links.iter().filter(|l| safe(&l.url)) {
+    // Only links [`ui::safe_url`] passed are listed: an agent's URL can't carry escapes here.
+    for l in links {
         crossterm::queue!(out, cursor::MoveTo(l.x, l.y))?;
         if let Some(ratatui::style::Color::Rgb(r, g, b)) = l.fg {
             crossterm::queue!(
@@ -512,49 +502,42 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         "open {} on {} local={local}",
         s.info.job_id, m.name
     ));
-    let (argv, cwd) = match (&m.ssh, local) {
-        (_, true) => (relay::local_argv(claude, &s.info.job_id), Some(&s.info.cwd)),
+    const NOT_PLAIN: &str = "its Claude Code command is not plain words";
+    let argv = match (&m.ssh, local) {
+        (_, true) => relay::local_argv(claude, &s.info.job_id).ok_or(NOT_PLAIN),
         (Some(ssh), false) if !relay::ssh_target_ok(ssh) => {
-            app.set_status(
-                format!(
-                    "can't open sessions on {}: its ssh target is not a plain host",
-                    m.name
-                ),
-                true,
-                now,
-            );
-            return Ok(());
+            Err("its ssh target is not a plain host")
         }
-        (Some(ssh), false) => (
-            relay::ssh_argv(
-                &relay::ssh_mux_opts(),
-                ssh,
-                &s.info.cwd,
-                claude,
-                &s.info.job_id,
-            ),
-            None,
-        ),
-        (None, false) => {
-            app.set_status(
-                format!(
-                    "can't open sessions on {}: it reports no ssh target (pooltime agent set --ssh)",
-                    m.name
-                ),
-                true,
-                now,
-            );
+        (Some(ssh), false) => relay::ssh_argv(
+            &relay::ssh_mux_opts(),
+            ssh,
+            &s.info.cwd,
+            claude,
+            &s.info.job_id,
+        )
+        .ok_or(NOT_PLAIN),
+        (None, false) => Err("it reports no ssh target (pooltime agent set --ssh)"),
+    };
+    let online = m.online;
+    let argv = match argv {
+        Ok(argv) => argv,
+        Err(why) => {
+            let text = format!("can't open sessions on {}: {why}", s.machine);
+            app.set_status(text, true, now);
             return Ok(());
         }
     };
-    if !m.online {
-        app.set_status(format!("{} is offline", m.name), true, now);
+    if !online {
+        app.set_status(format!("{} is offline", s.machine), true, now);
         return Ok(());
     }
+    let cwd = local.then_some(&s.info.cwd);
     app.select(&s.info.session_id);
     // Say what is happening; the terminal keeps this frame up until the session has drawn.
     app.opening = Some((s.info.name.clone(), s.machine.clone()));
-    term.draw(|f| ui::render(f, app, Instant::now(), now_ms()))?;
+    term.draw(|f| {
+        ui::render(f, app, Instant::now(), now_ms());
+    })?;
     app.opening = None;
     // The session sets its own keyboard modes.
     enhance_keys(false);
@@ -568,12 +551,12 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         cursor::Show
     )?;
     let started = Instant::now();
-    relay::take_exit_text();
-    let res = relay::attach(&argv, cwd.map(Path::new), links);
+    let res = relay::attach(&argv, cwd.map(Path::new), links.as_deref());
     // A session that ends at once could not be opened: say why instead of flashing back.
-    let quick_exit =
-        matches!(res, Ok(relay::End::Exited)) && started.elapsed() < Duration::from_secs(5);
-    let exit_text = relay::take_exit_text();
+    let quick_exit = match &res {
+        Ok(relay::End::Exited(text)) if started.elapsed() < Duration::from_secs(5) => Some(text),
+        _ => None,
+    };
     execute!(io::stdout(), EnterAlternateScreen, Clear(ClearType::All))?;
     enable_raw_mode()?;
     enhance_keys(true);
@@ -584,11 +567,11 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     *term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     if let Err(e) = res {
         app.set_status(format!("attach failed: {e}"), true, Instant::now());
-    } else if quick_exit {
-        let why = if exit_text.is_empty() {
-            "it exited at once".to_owned()
+    } else if let Some(text) = quick_exit {
+        let why = if text.is_empty() {
+            "it exited at once"
         } else {
-            exit_text
+            text
         };
         app.set_status(
             format!("could not open {}: {why}", s.info.name),
@@ -597,7 +580,9 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         );
     }
     // Draw the list inside the update the relay began, so the session gives way to it at once.
-    term.draw(|f| ui::render(f, app, Instant::now(), now_ms()))?;
+    term.draw(|f| {
+        ui::render(f, app, Instant::now(), now_ms());
+    })?;
     let mut out = io::stdout();
     out.write_all(relay::SYNC_END)?;
     out.flush()?;

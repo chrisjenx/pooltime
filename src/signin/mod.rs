@@ -22,6 +22,7 @@
 
 pub mod callback;
 pub mod claude;
+mod flow;
 pub mod openai;
 pub mod pkce;
 

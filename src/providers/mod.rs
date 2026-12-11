@@ -4,6 +4,7 @@
 
 pub mod anthropic;
 pub mod openai;
+pub(crate) mod refresh;
 pub mod stream_guard;
 
 use std::fmt;

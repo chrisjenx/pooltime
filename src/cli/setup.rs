@@ -20,7 +20,7 @@
 //! step or a doctor check fails.
 
 use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use clap::Args;
@@ -81,12 +81,6 @@ async fn wait_for_status_cache(paths: &Paths, budget: Duration) {
     while !fresh() && start.elapsed() < budget {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-}
-
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
 }
 
 fn report(steps: &mut Vec<Check>, c: Check) {
@@ -179,7 +173,7 @@ async fn accounts_step_inner(
             format!("{n} already set up (nothing to do)"),
         ));
     }
-    let bro = home().is_some_and(|h| bro_installed(&h));
+    let bro = crate::config::home_dir().is_some_and(|h| bro_installed(&h));
     if bro
         && (args.import_bro
             || ask(
@@ -309,7 +303,10 @@ async fn wait_for_daemon(paths: &Paths, budget: Duration) -> Option<Client> {
 
 /// Show the discovered profiles with their state and read a selection (numbers or ids).
 async fn pick_profiles(paths: &Paths) -> anyhow::Result<Vec<String>> {
-    let found = home().as_deref().map(discover).unwrap_or_default();
+    let found = crate::config::home_dir()
+        .as_deref()
+        .map(discover)
+        .unwrap_or_default();
     if found.is_empty() {
         println!("No Claude Code profiles found (~/.claude*/settings.json).");
         return Ok(Vec::new());

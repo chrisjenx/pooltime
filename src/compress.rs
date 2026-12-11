@@ -6,7 +6,7 @@
 //! accepts; Claude Code gzips its own large bodies the same way), zstd level 3 for the ChatGPT
 //! Codex backend (what the official Codex client sends). If an upstream refuses the coding (415,
 //! or a 400 that names it) the request is resent uncompressed at once, and when that resend is
-//! accepted compression is switched off for that provider until the daemon restarts; so a change
+//! accepted (2xx) compression is switched off for that provider until the daemon restarts; so a change
 //! upstream costs one extra send, never a failed request.
 //!
 //! Inbound: a client may itself send `Content-Encoding: gzip` / `zstd` bodies;
@@ -117,6 +117,24 @@ pub fn decode_inbound(
     codec.decode(&body, limit).map(Bytes::from)
 }
 
+/// [`decode_inbound`] for async callers: a coded body is inflated on the blocking pool so a large
+/// one doesn't stall a runtime worker; an uncoded one is returned at once.
+pub async fn decode_inbound_off_thread(
+    headers: &HeaderMap,
+    body: Bytes,
+    limit: usize,
+) -> Result<Bytes, DecodeError> {
+    let Some(v) = headers.get(http::header::CONTENT_ENCODING) else {
+        return Ok(body);
+    };
+    let mut only = HeaderMap::new();
+    only.insert(http::header::CONTENT_ENCODING, v.clone());
+    match tokio::task::spawn_blocking(move || decode_inbound(&only, body, limit)).await {
+        Ok(r) => r,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
+}
+
 /// One provider's outbound request compression: its coding and whether it is (still) on.
 #[derive(Debug)]
 pub struct RequestCompression {
@@ -180,8 +198,8 @@ impl RequestCompression {
     /// Send `body` (compressed when it pays) and wait for the response headers.
     ///
     /// `build(body, content_encoding)` makes the request. A compressed send answered 415, or 400
-    /// with an error naming the coding, is resent uncompressed; when that resend is not refused
-    /// the same way, compression is switched off. Any other answer to the compressed send is
+    /// with an error naming the coding, is resent uncompressed; only when that resend succeeds
+    /// (2xx) is compression switched off, so an unrelated 400 never turns it off. Any other answer to the compressed send is
     /// returned as is (a 400 whose body had to be read is handed back from memory).
     pub async fn send<F>(
         &self,
@@ -220,14 +238,16 @@ impl RequestCompression {
             "compressed request body refused; resending uncompressed"
         );
         let plain = up.send(build(body.clone(), None)?, lim).await?;
-        if !matches!(plain.status.as_u16(), 400 | 415) {
+        if plain.status.is_success() {
             self.disable();
         }
         Ok(plain)
     }
 }
 
-/// A 415, or a 400 whose error text is about the body's coding.
+/// A 415, or a 400 whose error text is about the body's coding. No provider's exact wording is
+/// known, so a 400 must name the header, a codec or decompression; a bare "encoding" (base64,
+/// say) does not count.
 fn refuses_coding(status: StatusCode, body: &[u8]) -> bool {
     if status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
         return true;
@@ -236,9 +256,15 @@ fn refuses_coding(status: StatusCode, body: &[u8]) -> bool {
         return false;
     }
     let text = String::from_utf8_lossy(body).to_ascii_lowercase();
-    ["encoding", "gzip", "zstd", "compress"]
-        .iter()
-        .any(|w| text.contains(w))
+    [
+        "content-encoding",
+        "content encoding",
+        "gzip",
+        "zstd",
+        "decompress",
+    ]
+    .iter()
+    .any(|w| text.contains(w))
 }
 
 #[cfg(test)]
@@ -292,6 +318,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decode_inbound_off_thread_matches_the_sync_decode() {
+        let raw = Bytes::from(sample(5000));
+        let mut h = HeaderMap::new();
+        assert_eq!(
+            decode_inbound_off_thread(&h, raw.clone(), 10)
+                .await
+                .unwrap(),
+            raw
+        );
+        h.insert("content-encoding", HeaderValue::from_static("zstd"));
+        let coded = Bytes::from(Codec::Zstd.encode(&raw).unwrap());
+        assert_eq!(
+            decode_inbound_off_thread(&h, coded.clone(), 5000)
+                .await
+                .unwrap(),
+            raw
+        );
+        assert_eq!(
+            decode_inbound_off_thread(&h, coded, 4999).await,
+            Err(DecodeError::TooLarge)
+        );
+        h.insert("content-encoding", HeaderValue::from_static("br"));
+        assert_eq!(
+            decode_inbound_off_thread(&h, raw, 10_000).await,
+            Err(DecodeError::Unsupported)
+        );
+    }
+
+    #[tokio::test]
     async fn encode_skips_small_bodies_and_disabled_providers() {
         let on = RequestCompression::new("test", Codec::Gzip, true);
         assert!(on.encode(&Bytes::from(sample(MIN_LEN - 1))).await.is_none());
@@ -317,6 +372,10 @@ mod tests {
         assert!(!refuses_coding(
             s400,
             br#"{"error":{"message":"max_tokens: too big"}}"#
+        ));
+        assert!(!refuses_coding(
+            s400,
+            br#"{"error":{"message":"image: invalid base64 encoding"}}"#
         ));
         assert!(!refuses_coding(StatusCode::TOO_MANY_REQUESTS, b"gzip"));
     }

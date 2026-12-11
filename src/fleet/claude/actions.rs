@@ -5,6 +5,7 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 
+use super::jobfiles::valid_job_id;
 use super::reply::Delivery;
 use super::ClaudeCli;
 
@@ -16,6 +17,14 @@ const RESTART_WAIT: std::time::Duration = if cfg!(test) {
 };
 /// How long a restart may take before it is given up (the reply stays queued).
 const RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// How long a dispatch waits for its new job to appear in `claude agents`, and how often it looks.
+const LIST_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(2)
+} else {
+    std::time::Duration::from_secs(5)
+};
+const LIST_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dispatched {
@@ -167,21 +176,26 @@ impl ClaudeCli {
         self.run(&[verb, job_id], None).await.map(drop)
     }
 
+    /// The session id of a job `claude --bg` just started. The job can take a moment to show up
+    /// in `claude agents`, so the listing is retried for up to [`LIST_WAIT`].
     async fn job_id_session(&self, job_id: &str) -> Result<String> {
-        self.list()
-            .await?
-            .into_iter()
-            .find(|s| s.job_id == job_id)
-            .map(|s| s.session_id)
-            .ok_or_else(|| anyhow::anyhow!("new job {job_id} is not in claude agents yet"))
+        let deadline = tokio::time::Instant::now() + LIST_WAIT;
+        loop {
+            let found = self
+                .list()
+                .await?
+                .into_iter()
+                .find(|s| s.job_id == job_id)
+                .map(|s| s.session_id);
+            if let Some(id) = found {
+                return Ok(id);
+            }
+            if tokio::time::Instant::now() + LIST_RETRY > deadline {
+                bail!("new job {job_id} is not in claude agents yet");
+            }
+            tokio::time::sleep(LIST_RETRY).await;
+        }
     }
-}
-
-fn valid_job_id(id: &str) -> bool {
-    id.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// `backgrounded · e32fa35d · placed-by-server` → `e32fa35d`.
@@ -224,7 +238,7 @@ mod tests {
                 dir.path().join("claude.sh"),
                 r#"echo "$PWD|$*" >> "$FAKE_DIR/calls.log"
 case "$1" in
-  agents) cat "$FAKE_DIR/agents.json" ;;
+  agents) if [ -f "$FAKE_DIR/hidden" ]; then n=$(cat "$FAKE_DIR/hidden"); if [ "$n" -gt 0 ]; then echo $((n-1)) > "$FAKE_DIR/hidden"; echo '[]'; exit 0; fi; fi; cat "$FAKE_DIR/agents.json" ;;
   --bg) printf 'backgrounded · e32fa35d · placed-by-server\n  claude agents ...\n' ;;
   stop|rm) [ "$2" = "boom" ] && { echo "no such job" >&2; exit 3; }; true ;;
   respawn) [ -n "$SLOW_RESPAWN" ] && sleep "$SLOW_RESPAWN"; echo "$2" >> "$FAKE_DIR/respawned" ;;
@@ -288,6 +302,30 @@ esac
         );
         // `--` keeps a prompt that starts with a dash from being read as a claude flag.
         assert_eq!(args, "--bg --name my-task -- -p do the thing");
+    }
+
+    #[tokio::test]
+    async fn dispatch_waits_for_a_job_that_is_listed_late() {
+        let fake = Fake::new();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(fake.dir.path().join("hidden"), "1").unwrap();
+        let got = fake.cli().dispatch(repo.path(), "t", "p").await.unwrap();
+        assert_eq!(got.session_id, "e32fa35d-1111-2222-3333-444444444444");
+        let listings = fake
+            .calls()
+            .iter()
+            .filter(|c| c.contains("|agents "))
+            .count();
+        assert_eq!(listings, 2);
+
+        // A job that never shows up fails once the wait runs out.
+        std::fs::write(fake.dir.path().join("hidden"), "99").unwrap();
+        let err = fake
+            .cli()
+            .dispatch(repo.path(), "t", "p")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not in claude agents"), "{err}");
     }
 
     #[tokio::test]

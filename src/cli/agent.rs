@@ -179,13 +179,14 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                             })
                         })
                         .collect();
-                    let sharer = agent::share::Sharer::new(
+                    let Some(sharer) = agent::share::Sharer::new(
                         before,
                         cfg.claude_cli().resolved_config_dir(),
-                        std::env::var("HOME").unwrap_or_default(),
                         cfg.machine.clone(),
                         &dir,
-                    );
+                    ) else {
+                        bail!("HOME is not set; cannot restore shared Claude Code files");
+                    };
                     for p in sharer.restore(&repos)? {
                         println!("restored {}", p.display());
                     }

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
+use crate::fleet::git::git_out;
 use crate::fleet::proto::{PrBadge, PrInfo, SessionInfo};
 
 /// PRs reported per session.
@@ -38,6 +39,15 @@ pub struct PrScanner {
     repos: Mutex<HashMap<String, Option<String>>>,
     /// `SessionInfo::project` of each folder sessions were started in.
     projects: Mutex<HashMap<String, String>>,
+    /// The parsed PR status cache, reparsed only when its size or mtime changes.
+    status: Mutex<Option<StatusCache>>,
+}
+
+struct StatusCache {
+    path: PathBuf,
+    len: u64,
+    mtime: Option<SystemTime>,
+    entries: Arc<HashMap<String, CacheEntry>>,
 }
 
 impl Default for PrScanner {
@@ -115,18 +125,10 @@ fn gh_branch_prs(repo: &str, branch: &str) -> Option<Vec<BranchPr>> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + GH_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) | Err(_) => return None,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-        }
+    let status = crate::util::wait_with_deadline(&mut child, GH_TIMEOUT, Duration::from_millis(50))
+        .ok()??;
+    if !status.success() {
+        return None;
     }
     let mut out = String::new();
     std::io::Read::read_to_string(child.stdout.as_mut()?, &mut out).ok()?;
@@ -170,7 +172,33 @@ impl PrScanner {
             lookup,
             repos: Mutex::default(),
             projects: Mutex::default(),
+            status: Mutex::default(),
         }
+    }
+
+    /// Claude Code's PR status cache in `config_dir`, parsed again only when it changed.
+    fn status_cache(&self, config_dir: &Path) -> Arc<HashMap<String, CacheEntry>> {
+        let path = config_dir.join(CACHE_FILE);
+        let mut held = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(meta) = std::fs::metadata(&path) else {
+            *held = None;
+            return Arc::default();
+        };
+        let (len, mtime) = (meta.len(), meta.modified().ok());
+        if let Some(c) = held
+            .as_ref()
+            .filter(|c| c.path == path && c.len == len && c.mtime == mtime)
+        {
+            return c.entries.clone();
+        }
+        let entries = Arc::new(read_cache(config_dir));
+        *held = Some(StatusCache {
+            path,
+            len,
+            mtime,
+            entries: entries.clone(),
+        });
+        entries
     }
 
     /// What is known of `branch`'s PRs on `repo`, asking GitHub again in the background when
@@ -203,9 +231,10 @@ impl PrScanner {
     fn add_branch_prs(
         &self,
         sessions: &mut [(SessionInfo, Option<PathBuf>)],
-        cache: &mut Option<HashMap<String, CacheEntry>>,
+        cache: &mut Option<Arc<HashMap<String, CacheEntry>>>,
         config_dir: &Path,
     ) {
+        let mut wanted = std::collections::HashSet::new();
         for (info, _) in sessions.iter_mut() {
             let Some(branch) = info
                 .worktree_branch
@@ -218,7 +247,8 @@ impl PrScanner {
                 continue;
             };
             let found = self.branch_prs(&repo, &branch);
-            let cache = cache.get_or_insert_with(|| read_cache(config_dir));
+            wanted.insert((repo, branch));
+            let cache = cache.get_or_insert_with(|| self.status_cache(config_dir));
             let mut prs: Vec<PrInfo> = found
                 .iter()
                 .filter(|b| !info.prs.iter().any(|p| p.url == b.url))
@@ -245,17 +275,35 @@ impl PrScanner {
                 state: p.state.clone(),
             });
         }
+        // Branches no session is on any more are forgotten.
+        self.branches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| wanted.contains(k));
     }
 
     /// Fill `prs` and `pr` of each session from its transcript (when its job names one) and the
-    /// status cache in `config_dir`. Transcripts no session names any more are forgotten.
+    /// status cache in `config_dir`. Transcripts, folders and branches no session names any
+    /// more are forgotten.
     pub fn apply(&self, config_dir: &Path, sessions: &mut [(SessionInfo, Option<PathBuf>)]) {
         for (info, _) in sessions.iter_mut() {
             info.project = self.project_of(&info.project_dir);
         }
+        self.projects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|dir, _| sessions.iter().any(|(s, _)| s.project_dir == *dir));
+        self.repos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|dir, _| {
+                sessions
+                    .iter()
+                    .any(|(s, _)| s.cwd == *dir || s.project_dir == *dir)
+            });
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         files.retain(|p, _| sessions.iter().any(|(_, s)| s.as_deref() == Some(p)));
-        let mut cache: Option<HashMap<String, CacheEntry>> = None;
+        let mut cache: Option<Arc<HashMap<String, CacheEntry>>> = None;
         for (info, transcript) in sessions.iter_mut() {
             let Some(path) = transcript else { continue };
             let scan = files.entry(path.clone()).or_default();
@@ -264,7 +312,7 @@ impl PrScanner {
                 continue;
             }
             let own = self.own_repo(&info.cwd);
-            let cache = cache.get_or_insert_with(|| read_cache(config_dir));
+            let cache = cache.get_or_insert_with(|| self.status_cache(config_dir));
             let urls: Vec<&String> = scan
                 .urls
                 .iter()
@@ -333,18 +381,8 @@ impl PrScanner {
 
 /// `dir` relative to the top of its checkout, without the trailing `/`.
 fn git_prefix(dir: &str) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args(["-C", dir, "rev-parse", "--show-prefix"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status.success().then(|| {
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .trim_end_matches('/')
-            .to_owned()
-    })
+    let out = git_out(Path::new(dir), &["rev-parse", "--show-prefix"])?;
+    Some(out.trim().trim_end_matches('/').to_owned())
 }
 
 /// `origin_repo`, remembered per folder for the life of the process (remotes rarely change).
@@ -371,16 +409,7 @@ pub fn project_at(dir: &Path) -> Option<(String, Option<String>)> {
 }
 
 fn origin_repo(cwd: &str) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args(["-C", cwd, "remote", "get-url", "origin"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| parse_remote(&String::from_utf8_lossy(&out.stdout)))
-        .flatten()
+    parse_remote(&git_out(Path::new(cwd), &["remote", "get-url", "origin"])?)
 }
 
 /// `git@github.com:Owner/Repo.git`, `https://github.com/Owner/Repo` and the like → `owner/repo`.
@@ -841,6 +870,43 @@ mod tests {
         );
         let badge = s[0].0.pr.as_ref().unwrap();
         assert_eq!((badge.number, badge.url.as_str()), (3, C));
+    }
+
+    #[test]
+    fn the_status_cache_is_reparsed_only_when_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(CACHE_FILE);
+        let scanner = PrScanner::default();
+        assert!(scanner.status_cache(dir.path()).is_empty());
+        std::fs::write(&file, format!(r#"{{"{A}":{{"title":"One"}}}}"#)).unwrap();
+        let first = scanner.status_cache(dir.path());
+        assert_eq!(first[A].title, "One");
+        assert!(Arc::ptr_eq(&first, &scanner.status_cache(dir.path())));
+        std::fs::write(&file, format!(r#"{{"{A}":{{"title":"Two!"}}}}"#)).unwrap();
+        assert_eq!(scanner.status_cache(dir.path())[A].title, "Two!");
+        std::fs::remove_file(&file).unwrap();
+        assert!(scanner.status_cache(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn folders_of_sessions_that_are_gone_are_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = PrScanner::default();
+        let session = |dir: &str| {
+            let mut s = SessionInfo::default();
+            (s.cwd, s.project_dir) = (dir.to_owned(), dir.to_owned());
+            (s, None)
+        };
+        scanner.apply(
+            dir.path(),
+            &mut [session("/nowhere/a"), session("/nowhere/b")],
+        );
+        assert_eq!(scanner.repos.lock().unwrap().len(), 2);
+        assert_eq!(scanner.projects.lock().unwrap().len(), 2);
+        scanner.apply(dir.path(), &mut [session("/nowhere/b")]);
+        let repos = scanner.repos.lock().unwrap();
+        assert_eq!(repos.keys().collect::<Vec<_>>(), ["/nowhere/b"]);
+        assert_eq!(scanner.projects.lock().unwrap().len(), 1);
     }
 
     #[test]

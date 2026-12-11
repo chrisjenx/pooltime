@@ -353,7 +353,7 @@ pub struct AccountState {
 }
 
 /// `sha256(token)` hex, first 16 chars. Non-reversible; safe to persist.
-fn fingerprint(token: &str) -> String {
+pub(crate) fn fingerprint(token: &str) -> String {
     let mut s = hex::encode(Sha256::digest(token.as_bytes()));
     s.truncate(16);
     s

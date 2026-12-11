@@ -304,7 +304,7 @@ fn sh_word(s: &str) -> String {
     if plain {
         s.to_string()
     } else {
-        format!("'{}'", s.replace('\'', r"'\''"))
+        crate::util::shell_quote(s)
     }
 }
 
@@ -398,9 +398,7 @@ pub fn is_wrapper(v: &Value, id: &str) -> bool {
 /// The data dir to name in the wrapper: `paths.home` unless it is the default
 /// (`$HOME/.pooltime`).
 fn non_default_home(paths: &Paths) -> Option<&Path> {
-    let default = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(|h| Path::new(&h).join(".pooltime"));
+    let default = crate::config::home_dir().map(|h| h.join(".pooltime"));
     (default.as_deref() != Some(paths.home.as_path())).then_some(paths.home.as_path())
 }
 
