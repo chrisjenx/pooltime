@@ -29,6 +29,7 @@ mod import_bro;
 mod journal;
 mod mcp;
 mod mgmt_api;
+mod mobile_fixtures;
 mod models_route;
 mod plugin_cli;
 mod proxy_anthropic;

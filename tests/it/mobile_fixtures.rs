@@ -1,0 +1,360 @@
+//! The phone app's protocol fixtures (`apps/mobile/core/src/commonTest/fixtures/`), built from
+//! the real Rust types so the Kotlin models and these cannot drift: change a type here and this
+//! test fails until the fixtures (and the Kotlin parsing tests) are updated.
+//! `UPDATE_MOBILE_FIXTURES=1 cargo test --test it mobile_fixtures::` rewrites them.
+//! Placeholder data only (public repo).
+
+use std::path::PathBuf;
+
+use pooltime::fleet::proto::{
+    capability, CommandInfo, CommandResult, FleetSession, Load, MachineInfo, PrBadge, PrInfo, Repo,
+    Resources, SessionInfo, SessionState, SessionStatus, Snapshot, WorktreeInfo,
+};
+use pooltime::fleet::server::auth::{JoinCode, Role};
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// Around when the fixtures' sessions run (Unix ms).
+const T: u64 = 1_796_073_776_760;
+const MIN: u64 = 60_000;
+
+fn dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("apps/mobile/core/src/commonTest/fixtures")
+}
+
+/// Compare `text` with the fixture `name`, or write it with `UPDATE_MOBILE_FIXTURES=1`.
+fn check(name: &str, text: &str) {
+    let path = dir().join(name);
+    if std::env::var_os("UPDATE_MOBILE_FIXTURES").is_some() {
+        std::fs::create_dir_all(dir()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        return;
+    }
+    let on_disk = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}; run UPDATE_MOBILE_FIXTURES=1 cargo test --test it mobile_fixtures::",
+            path.display()
+        )
+    });
+    assert!(
+        on_disk == text,
+        "{name} is out of date with the Rust types: run UPDATE_MOBILE_FIXTURES=1 cargo test \
+         --test it mobile_fixtures:: and update the Kotlin models/tests to match"
+    );
+}
+
+fn pretty(v: &impl Serialize) -> String {
+    serde_json::to_string_pretty(v).unwrap() + "\n"
+}
+
+fn repo(name: &str, path: &str, project: Option<&str>) -> Repo {
+    Repo {
+        name: name.into(),
+        path: path.into(),
+        project: project.map(Into::into),
+    }
+}
+
+fn command(name: &str, kind: &str, description: &str, repo: Option<&str>) -> CommandInfo {
+    CommandInfo {
+        name: name.into(),
+        kind: kind.into(),
+        description: description.into(),
+        repo: repo.map(Into::into),
+    }
+}
+
+fn session(machine: &str, n: u32, name: &str, cwd: &str, state: SessionState) -> FleetSession {
+    // Claude Code's job id is the session id's first 8 hex digits.
+    let session_id = format!("a1b2{n:04x}-8b4d-4c7a-9e21-5d0b7a9c3f6c");
+    FleetSession {
+        machine: machine.into(),
+        info: SessionInfo {
+            job_id: session_id[..8].to_string(),
+            session_id,
+            name: name.into(),
+            cwd: cwd.into(),
+            kind: "background".into(),
+            state,
+            started_at: Some(T - u64::from(n) * 7 * MIN),
+            created_at: Some(T - u64::from(n) * 7 * MIN - 2_000),
+            ..SessionInfo::default()
+        },
+    }
+}
+
+fn snapshot() -> Snapshot {
+    let mini1 = MachineInfo {
+        name: "mini-1".into(),
+        host: "mini-1.local".into(),
+        user: "me".into(),
+        ssh: None,
+        claude_cmd: None,
+        cc_version: Some("2.1.0".into()),
+        online: true,
+        repos: vec![
+            repo("app", "/Users/me/src/app", Some("example/app")),
+            repo("tools", "/Users/me/src/tools", None),
+        ],
+        load: Load {
+            cores: 10,
+            load1: Some(2.5),
+            mem_free: Some(0.42),
+            swap_used_mb: Some(0.0),
+            custom: None,
+        },
+        capabilities: [
+            capability::DISPATCH,
+            capability::STOP,
+            capability::REMOVE,
+            capability::PIN,
+            capability::RENAME,
+            capability::ORDER,
+            capability::REPLY,
+            capability::FILES,
+            capability::IMAGES,
+        ]
+        .map(String::from)
+        .to_vec(),
+        resources: Resources {
+            disk_free_bytes: Some(200 << 30),
+            disk_total_bytes: Some(1 << 40),
+            mem_total_bytes: Some(32 << 30),
+            worktrees: vec![WorktreeInfo {
+                repo: "app".into(),
+                path: "/Users/me/src/app/.claude/worktrees/fix-login".into(),
+                branch: Some("fix-login".into()),
+                bytes: Some(48 << 20),
+                merged: false,
+                dirty: true,
+                unpushed: true,
+                in_use: true,
+                idle_secs: Some(120),
+                removable: false,
+            }],
+            cleaned: Vec::new(),
+            reclaimable_bytes: Some(0),
+            commands: vec![
+                command("deploy", "skill", "Ship the app", Some("app")),
+                command("lint-all", "skill", "Lint every package", Some("tools")),
+                command("standup", "command", "Summarize yesterday", None),
+            ],
+            share: None,
+        },
+        pooltime_version: Some("1.4.0".into()),
+    };
+    let mini2 = MachineInfo {
+        name: "mini-2".into(),
+        host: "mini-2.local".into(),
+        user: "me".into(),
+        online: false,
+        repos: vec![repo("app", "/home/me/app", Some("example/app"))],
+        load: Load {
+            cores: 8,
+            ..Load::default()
+        },
+        capabilities: vec![capability::DISPATCH.into(), capability::STOP.into()],
+        pooltime_version: Some("1.3.2".into()),
+        ..MachineInfo::default()
+    };
+
+    let app = "/Users/me/src/app";
+    let mut working = session(
+        "mini-1",
+        1,
+        "fix login redirect",
+        app,
+        SessionState::Working,
+    );
+    working.info.status = Some(SessionStatus::Busy);
+    working.info.detail = Some("Editing src/auth/login.ts".into());
+
+    let mut blocked = session(
+        "mini-1",
+        2,
+        "migrate the database",
+        app,
+        SessionState::Blocked,
+    );
+    blocked.info.status = Some(SessionStatus::Waiting);
+    blocked.info.waiting_for = Some("input".into());
+    blocked.info.needs = Some("Drop the legacy users table? (y/n)".into());
+
+    let mut done = session("mini-1", 3, "add dark mode", app, SessionState::Done);
+    done.info.status = Some(SessionStatus::Idle);
+    done.info.finished_at = Some(T - 5 * MIN);
+    done.info.pr = Some(PrBadge {
+        number: 42,
+        url: "https://github.com/example/app/pull/42".into(),
+        state: "merged".into(),
+    });
+    done.info.prs = vec![
+        PrInfo {
+            number: 42,
+            url: "https://github.com/example/app/pull/42".into(),
+            title: "Add dark mode".into(),
+            state: "merged".into(),
+            checks_passed: 6,
+            checks_failed: 0,
+            checks_pending: 0,
+        },
+        PrInfo {
+            number: 43,
+            url: "https://github.com/example/app/pull/43".into(),
+            title: "Dark mode: settings toggle".into(),
+            state: "open".into(),
+            checks_passed: 4,
+            checks_failed: 1,
+            checks_pending: 1,
+        },
+    ];
+
+    let mut failed = session("mini-1", 4, "flaky test hunt", app, SessionState::Failed);
+    failed.info.finished_at = Some(T - 12 * MIN);
+    failed.info.detail = Some("API error: overloaded".into());
+
+    let mut stopped = session(
+        "mini-1",
+        5,
+        "rename utils",
+        "/Users/me/src/tools",
+        SessionState::Stopped,
+    );
+    stopped.info.finished_at = Some(T - 30 * MIN);
+
+    let mut pinned = session("mini-1", 6, "release notes", app, SessionState::Working);
+    pinned.info.status = Some(SessionStatus::Busy);
+    pinned.info.pinned = true;
+    pinned.info.pin_order = Some(0);
+    pinned.info.color = Some("blue".into());
+    pinned.info.worktree_branch = Some("release-notes".into());
+    pinned.info.cwd = "/Users/me/src/app/.claude/worktrees/release-notes".into();
+
+    let mut ordered = session(
+        "mini-1",
+        7,
+        "tidy scripts",
+        "/Users/me/src/tools",
+        SessionState::Working,
+    );
+    ordered.info.status = Some(SessionStatus::Idle);
+    ordered.info.order = Some(T - 60 * MIN);
+
+    let mut remote = session(
+        "mini-2",
+        8,
+        "port to linux",
+        "/home/me/app/server",
+        SessionState::Done,
+    );
+    remote.info.project_dir = "/home/me/app".into();
+    remote.info.project = "example/app".into();
+    remote.info.finished_at = Some(T - 90 * MIN);
+
+    let mut degraded = session(
+        "mini-2",
+        9,
+        "nightly build",
+        "/home/me/app",
+        SessionState::Working,
+    );
+    degraded.info.degraded = true;
+
+    let mut future = session(
+        "mini-1",
+        10,
+        "from a newer agent",
+        app,
+        SessionState::Working,
+    );
+    future.info.status = Some(SessionStatus::Busy);
+    future
+        .info
+        .extra
+        .insert("future_field".into(), json!({"x": 1}));
+
+    Snapshot {
+        machines: vec![mini1, mini2],
+        sessions: vec![
+            working, blocked, done, failed, stopped, pinned, ordered, remote, degraded, future,
+        ],
+    }
+}
+
+fn join_code() -> JoinCode {
+    JoinCode {
+        url: "https://fleet.example.lan:3470".into(),
+        fingerprint: hex::encode(Sha256::digest(b"pooltime-mobile-fixture")),
+        code: "0123456789abcdef0123456789abcdef".into(),
+    }
+}
+
+/// `tests/support/fixtures/dashboard.json`: the dashboard's whole state document.
+fn dashboard() -> Value {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/support/fixtures/dashboard.json");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn snapshot_fixture() {
+    let snap = snapshot();
+    // It parses back to the same value (the unknown field included).
+    let text = pretty(&snap);
+    assert_eq!(serde_json::from_str::<Snapshot>(&text).unwrap(), snap);
+    check("snapshot.json", &text);
+}
+
+#[test]
+fn join_code_fixtures() {
+    let code = join_code();
+    let encoded = code.encode();
+    assert_eq!(JoinCode::decode(&encoded).unwrap().code, code.code);
+    check("join_code.txt", &format!("{encoded}\n"));
+    check("join_code.json", &pretty(&code));
+}
+
+#[test]
+fn join_response_fixture() {
+    let v = json!({
+        "token": format!("ptf_{}", "0".repeat(56) + "f1c7f1c7"),
+        "role": Role::Admin,
+        "name": "phone",
+    });
+    check("join_response.json", &pretty(&v));
+}
+
+#[test]
+fn command_fixtures() {
+    let ok = json!({
+        "machine": "mini-1",
+        "result": CommandResult {
+            ok: true,
+            job_id: Some("a1b2c3d4".into()),
+            session_id: Some("a1b2c3d4-8b4d-4c7a-9e21-5d0b7a9c3f6c".into()),
+            ..CommandResult::default()
+        },
+    });
+    check("command_outcome.json", &pretty(&ok));
+    check(
+        "command_error.json",
+        &pretty(&json!({"error": "no online machine has that session"})),
+    );
+}
+
+#[test]
+fn pool_fixtures() {
+    let mut status = dashboard();
+    let burn = status["analytics"]["burn"].clone();
+    assert!(burn.is_object(), "{burn}");
+    let obj = status.as_object_mut().unwrap();
+    for key in ["journal", "analytics", "profiles", "storage"] {
+        assert!(
+            obj.shift_remove(key).is_some(),
+            "dashboard.json has no {key}"
+        );
+    }
+    check("pool_status.json", &pretty(&status));
+    check("pool_burn.json", &pretty(&burn));
+}
