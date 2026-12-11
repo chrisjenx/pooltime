@@ -45,7 +45,12 @@ class WaitingWatcher {
 
 fun alertOf(s: FleetSession): WaitingAlert {
     val name = s.name.ifBlank { s.project.ifBlank { s.sessionId.take(8) } }
-    val what = s.waitingFor?.takeIf { it.isNotBlank() } ?: s.needs?.takeIf { it.isNotBlank() } ?: "waiting for you"
+    // `needs` is the question itself; `waiting_for` only says what kind of answer.
+    val what = s.needs?.takeIf { it.isNotBlank() } ?: when (s.waitingFor) {
+        "input" -> "Waiting for your answer"
+        "permission", "approval" -> "Waiting for your approval"
+        else -> "Waiting for you"
+    }
     return WaitingAlert(s.sessionId, name, (what.lineSequence().firstOrNull() ?: what).take(160))
 }
 

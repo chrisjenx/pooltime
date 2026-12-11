@@ -156,4 +156,16 @@ class TranscriptTest {
         assertTrue(repo.state.value.unsupported)
         assertNull(null)
     }
+
+    @Test
+    fun aServerWithoutTheTranscriptRouteFallsBackAtOnce() = runTest {
+        // A fleet server from before transcripts answers the GET with 405 (the route is POST only).
+        val engine = testEngine(testScheduler) { respond("", HttpStatusCode.MethodNotAllowed) }
+        val store = CredentialStore(MemoryStore()).apply { save(creds) }
+        val conn = ConnectionRepository(store) { s, _, t -> FleetApi(engine, s, t) }
+        val repo = TranscriptRepository(conn, "s-1", backgroundScope)
+        repo.start()
+        runCurrent()
+        assertTrue(repo.state.value.unsupported)
+    }
 }

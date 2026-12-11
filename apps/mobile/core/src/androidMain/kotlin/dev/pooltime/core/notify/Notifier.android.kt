@@ -28,6 +28,8 @@ class AndroidNotifier(private val context: Context) : Notifier {
         ) return
         val open = Intent(Intent.ACTION_VIEW, Uri.parse("pooltime://session/" + Uri.encode(alert.sessionId)))
             .setPackage(context.packageName)
+            // The app's own activity, so the link never resolves to anything else.
+            .apply { context.packageManager.getLaunchIntentForPackage(context.packageName)?.component?.let(::setComponent) }
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         val pending = PendingIntent.getActivity(context, alert.sessionId.hashCode(), open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val n = android.app.Notification.Builder(context, CHANNEL)

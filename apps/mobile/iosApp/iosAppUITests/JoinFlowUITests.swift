@@ -24,6 +24,7 @@ final class JoinFlowUITests: XCTestCase {
             XCTAssertTrue(live.waitForExistence(timeout: 20))
             try openSession(app)
             try chat(app)
+            try pool(app)
             return
         }
         shot(app, "ios-onboarding")
@@ -46,6 +47,7 @@ final class JoinFlowUITests: XCTestCase {
         shot(app, "ios-sessions")
         try openSession(app)
         try chat(app)
+        try pool(app)
     }
 
     /// With `POOLTIME_UITEST_CHAT` (a message) set, open the Chat tab, start a conversation, send
@@ -69,6 +71,19 @@ final class JoinFlowUITests: XCTestCase {
         _ = done.waitForExistence(timeout: 30)
         sleep(1)
         shot(app, "ios-chat")
+    }
+
+    /// With `POOLTIME_UITEST_POOL` set, open the Pool tab and wait for the accounts (the server must
+    /// run inside `pooltime serve`, e.g. with `POOLTIME_FIXTURE_STATE`).
+    private func pool(_ app: XCUIApplication) throws {
+        guard env["POOLTIME_UITEST_POOL"] != nil else { return }
+        app.buttons["Pool"].firstMatch.tap()
+        _ = app.staticTexts["Accounts"].waitForExistence(timeout: 20)
+        sleep(2)
+        shot(app, "ios-pool")
+        app.swipeUp()
+        sleep(1)
+        shot(app, "ios-pool-accounts")
     }
 
     /// Open `POOLTIME_UITEST_OPEN` (a session name) and wait for its live transcript.

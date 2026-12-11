@@ -164,6 +164,15 @@ module rather than adding a second parser.
 | D37 | The conversation title is the first six words of the first message, renamed by long press | No extra request to the pool to name a chat |
 | D38 | Chat is a tab beside Sessions; a view (non-admin) token sees why chat is not available and how to re-join, instead of an error after sending | The role is known at join, so the answer can come before the question |
 
+## Pool and notifications (M4)
+
+| # | Decision | Reason |
+|---|---|---|
+| D39 | The Pool tab reads `GET …/pool/api/v1/status` and `…/analytics/burn?weeks=8` when it is shown, when the app returns to the foreground on it, and on pull to refresh; never on a timer. The burn document is optional (the accounts still show without it) | The pool has no push stream for its status, and these numbers move over minutes and hours; a timer would cost battery for nothing |
+| D40 | The tab leads with the runway in words ("Runs out in 31 h, 14 h before the reset", coloured by risk), then this week's use against the subscriptions, the accounts needing attention, eight weeks of use as bars, and one card per account (problems first) with its state, why, and its 5-hour, 7-day and per-model weekly bars | The question the phone answers is "will the pool last, and what needs me"; the dashboard has the detail |
+| D41 | A session that starts waiting (blocked now, not blocked in the previous snapshot) raises a local notification while the app runs. The first snapshot only sets a baseline, so launching or reconnecting never re-announces old waits. A wait that ends removes its notification. There is no notification for the session on screen, and none when the settings toggle is off | It uses the stream the app already has, with no new server work; remote push needs FCM/APNs credentials and a relay (non-goal) |
+| D42 | Tapping the notification opens `pooltime://session/<id>`, which navigates to that session. Android asks for `POST_NOTIFICATIONS` once (API 33+) while the toggle is on. On iOS the shell's notification-centre delegate shows banners in the foreground | Standard platform behaviour; one link format for both |
+
 ## Server changes (Rust, small and additive)
 
 1. `pooltime server add-view NAME [--admin] --qr`: also print the code as a terminal QR code
@@ -296,6 +305,17 @@ code"; 401 → "This device's access was revoked". The Sessions list keeps showi
 - On the Android emulator the Chat tab, the new conversation and the composer worked, but sending could
   not be driven: with the host's load average at 90–135 the emulator's system server kept timing out
   input (its "isn't responding" dialog came up while the app's main thread sat idle in its looper).
+
+## Measured (M4, `pooltime serve` with `[fleet]` and `POOLTIME_FIXTURE_STATE`, plus a fake agent)
+
+- The Pool tab went through the real passthrough (`/fleet/v1/pool/api/v1/status` and `analytics/burn`)
+  on the iPhone 17 Pro simulator (XCUITest, `POOLTIME_UITEST_POOL`) and on the Android emulator.
+- A fake agent switched a session to waiting every 40 s. On Android the notification was posted
+  within 4 s of the agent's report, carrying the session's question. Tapping it opened that session.
+  Against this server (no transcript route) the session screen fell back to the peek, because a 404
+  or 405 now counts as "no transcripts" just as an old agent's 409 does.
+- Relative times on the Pool tab are read against the pool's own `now`, so a phone with a wrong
+  clock still shows correct reset times.
 
 ## Later
 

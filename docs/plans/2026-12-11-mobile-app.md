@@ -131,3 +131,6 @@ reused. Chat core tests run on the JVM and the iOS simulator (SQLite in memory o
 ### Task 19: polish: local notification when a session starts waiting (while running), haptics,
 theme setting, app icon, empty states, accessibility labels
 ### Task 20: verify on emulator/simulator (pool status via `pooltime serve` + fixture state), screenshots, PR
+
+Status: done in `feat/mobile-m4` (on `feat/mobile-m3`): Pool tab, waiting notifications with the
+settings toggle, `pooltime://session/<id>`. Theme and haptics settings and the icon came with M1.

@@ -6,6 +6,7 @@ import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.pool.PoolBurn
 import dev.pooltime.core.pool.PoolStatus
 import dev.pooltime.core.pool.PoolSummary
+import dev.pooltime.core.pool.parseRfc3339
 import dev.pooltime.core.pool.summarize
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.repo.ConnectionRepository
@@ -62,7 +63,10 @@ class PoolViewModel(private val connection: ConnectionRepository) : ViewModel() 
                     }
                     s.await() to b.await()
                 }
-                _ui.value = PoolUi(summary = summarize(status, burn, nowMs()), updatedAt = nowMs())
+                // Times read against the pool's own clock (its `now`), so a phone with a skewed clock
+                // still says "resets in 3 h" correctly.
+                val serverNow = status.now?.let(::parseRfc3339) ?: nowMs()
+                _ui.value = PoolUi(summary = summarize(status, burn, serverNow), updatedAt = nowMs())
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ApiError.NoPool) {

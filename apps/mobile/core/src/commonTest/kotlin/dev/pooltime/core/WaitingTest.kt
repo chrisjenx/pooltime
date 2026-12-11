@@ -9,7 +9,7 @@ import kotlin.test.assertEquals
 
 class WaitingTest {
     private fun s(id: String, state: SessionState, waiting: String? = null) =
-        FleetSession(machine = "mini-1", sessionId = id, name = "fix $id", state = state, waitingFor = waiting)
+        FleetSession(machine = "mini-1", sessionId = id, name = "fix $id", state = state, waitingFor = waiting?.let { "input" }, needs = waiting)
 
     @Test
     fun only_new_waits_alert_and_the_first_snapshot_is_a_baseline() {
@@ -25,6 +25,7 @@ class WaitingTest {
         // a answered: its notification goes; a new session that arrives waiting alerts.
         val (alerts2, ended2) = w.next(Snapshot(sessions = listOf(s("a", SessionState.Working), s("b", SessionState.Blocked), s("c", SessionState.Blocked))))
         assertEquals(listOf("c"), alerts2.map { it.sessionId })
+        assertEquals("Waiting for you", alerts2[0].body)
         assertEquals(listOf("a"), ended2)
         // A reconnect resets the baseline: nothing re-alerts.
         w.reset()

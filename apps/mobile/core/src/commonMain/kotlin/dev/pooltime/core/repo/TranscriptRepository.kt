@@ -27,7 +27,8 @@ data class TranscriptState(
     val loaded: Boolean = false,
     val loadingOlder: Boolean = false,
     val link: Link = Link.Idle,
-    /** The session's agent predates transcripts (409): show the peek instead. */
+    /** The session's agent (409) or the server (404/405: no transcript route) predates
+     *  transcripts: show the peek instead. */
     val unsupported: Boolean = false,
     /** When the last live batch arrived (ms), for measuring and "updated" labels. */
     val receivedAt: Long = 0,
@@ -115,7 +116,7 @@ class TranscriptRepository(
             } catch (e: Exception) {
                 error = FleetApi.mapNetworkError(e)
             }
-            if (error is ApiError.Server && error.status == 409) {
+            if (error is ApiError.Server && error.status in UNSUPPORTED) {
                 _state.update { it.copy(unsupported = true, link = Link.Idle) }
                 return
             }
@@ -158,3 +159,6 @@ class TranscriptRepository(
         }
     }
 }
+
+/** Answers meaning "no transcripts here": an old agent (409) or a server without the route. */
+private val UNSUPPORTED = setOf(404, 405, 409)
