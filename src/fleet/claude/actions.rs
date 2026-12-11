@@ -35,9 +35,26 @@ pub struct Dispatched {
 impl ClaudeCli {
     /// Start a background session in `repo_dir` and resolve its session id.
     pub async fn dispatch(&self, repo_dir: &Path, name: &str, prompt: &str) -> Result<Dispatched> {
-        let out = self
-            .run(&["--bg", "--name", name, "--", prompt], Some(repo_dir))
-            .await?;
+        self.dispatch_with_model(repo_dir, name, prompt, None).await
+    }
+
+    /// [`Self::dispatch`] on `model` (`opus`, `sonnet`, `haiku` or a model id) when given.
+    pub async fn dispatch_with_model(
+        &self,
+        repo_dir: &Path,
+        name: &str,
+        prompt: &str,
+        model: Option<&str>,
+    ) -> Result<Dispatched> {
+        let mut args = vec!["--bg", "--name", name];
+        if let Some(m) = model.filter(|m| !m.is_empty()) {
+            if !valid_model(m) {
+                bail!("invalid model name {m:?}");
+            }
+            args.extend(["--model", m]);
+        }
+        args.extend(["--", prompt]);
+        let out = self.run(&args, Some(repo_dir)).await?;
         let Some(job_id) = parse_backgrounded(&out) else {
             bail!("could not find the job id in claude --bg output");
         };
@@ -198,6 +215,14 @@ impl ClaudeCli {
     }
 }
 
+/// A model alias or id: letters, digits and `.-_[]`, not starting with `-`.
+pub fn valid_model(m: &str) -> bool {
+    m.len() <= 100
+        && m.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && m.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_[]".contains(c))
+}
+
 /// `backgrounded · e32fa35d · placed-by-server` → `e32fa35d`.
 pub fn parse_backgrounded(out: &str) -> Option<String> {
     let line = out
@@ -211,6 +236,16 @@ pub fn parse_backgrounded(out: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn model_names_are_checked() {
+        for ok in ["opus", "sonnet", "claude-opus-4-5", "opus[1m]", "haiku-4.5"] {
+            assert!(valid_model(ok), "{ok}");
+        }
+        for bad in ["", "-x", "--help", "a b", "x;rm", &"a".repeat(101)] {
+            assert!(!valid_model(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn parses_job_id() {

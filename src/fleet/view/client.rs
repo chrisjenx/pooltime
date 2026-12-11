@@ -187,12 +187,44 @@ impl Client {
 
     /// Start a session; returns the machine it was placed on and the agent's answer.
     pub async fn dispatch(&self, new: &NewSession<'_>) -> anyhow::Result<(String, CommandResult)> {
-        let body = json!({
+        self.dispatch_with_model(new, None).await
+    }
+
+    /// [`Self::dispatch`] on a given model (`claude --bg --model`; agents before 1.5 ignore it).
+    pub async fn dispatch_with_model(
+        &self,
+        new: &NewSession<'_>,
+        model: Option<&str>,
+    ) -> anyhow::Result<(String, CommandResult)> {
+        let mut body = json!({
             "repo": new.repo, "subdir": new.subdir, "name": new.name, "prompt": new.prompt,
             "machine": new.machine, "attach": new.attach, "images": new.images
         });
+        if let Some(m) = model {
+            body["model"] = json!(m);
+        }
         let o = self.command("/dispatch", Some(body)).await?;
         Ok((o.machine, o.result))
+    }
+
+    /// A session's open question, latest text and recent tool calls, read on its machine.
+    pub async fn peek(
+        &self,
+        session_id: &str,
+        tools: Option<u32>,
+    ) -> anyhow::Result<(String, pooltime_plugin::Peek)> {
+        let o = self
+            .command(
+                &format!("/sessions/{}/peek", crate::cli::client::seg(session_id)),
+                Some(json!({ "tools": tools })),
+            )
+            .await?;
+        if !o.result.ok {
+            bail!(o.result.error.unwrap_or_else(|| "peek failed".into()));
+        }
+        let mut peek = o.result.peek.unwrap_or_default();
+        peek.machine = o.machine.clone();
+        Ok((o.machine, peek))
     }
 
     /// `action` is `stop` or `remove`.

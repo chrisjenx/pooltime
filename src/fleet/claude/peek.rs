@@ -1,0 +1,591 @@
+//! A session's peek: the question it has open, what it said since the owner's last message, its
+//! recent tool calls (summarised and redacted, never their output), local images it mentioned,
+//! and whether a terminal has it open. Read from the tail of the transcript on this machine.
+//!
+//! The transcript is Claude Code's internal JSONL; like `state.json` it is read defensively and
+//! a shape this code doesn't know yields an empty peek, not an error.
+
+use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use pooltime_plugin::{OpenQuestion, Peek, Question, QuestionOption, ToolCall, ToolStatus};
+use serde_json::Value;
+
+use super::ClaudeCli;
+
+/// How much of the transcript's end is read.
+const TAIL_BYTES: u64 = 2_000_000;
+pub const DEFAULT_TOOLS: usize = 12;
+pub const MAX_TOOLS: usize = 50;
+/// Messages kept in `said` (the newest).
+const MAX_SAID: usize = 20;
+const MAX_TEXT: usize = 20_000;
+const MAX_IMAGES: usize = 8;
+
+impl ClaudeCli {
+    /// Peek at the session `session_id` on this machine, with up to `tools` recent tool calls.
+    pub async fn peek(&self, session_id: &str, tools: usize) -> Result<Peek> {
+        let dir = self.resolved_config_dir();
+        let sid = session_id.to_owned();
+        let found = tokio::task::spawn_blocking(move || job_for_session(&dir, &sid)).await?;
+        let job_id = match found {
+            Some(j) => j,
+            None => self.job_id_for_session(session_id).await?,
+        };
+        let (dir, sid, job) = (
+            self.resolved_config_dir(),
+            session_id.to_owned(),
+            job_id.clone(),
+        );
+        let tools = tools.clamp(1, MAX_TOOLS);
+        let mut peek = tokio::task::spawn_blocking(move || {
+            let state = read_state(&dir, &job);
+            let path = transcript_path(&dir, &sid, state.as_ref());
+            let mut peek = match path.as_deref().and_then(read_tail) {
+                Some(text) => {
+                    let mut p = parse(&text, tools);
+                    p.transcript = true;
+                    p
+                }
+                None => Peek::default(),
+            };
+            peek.suggested_reply = state
+                .as_ref()
+                .and_then(|s| s.get("suggestedReply"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(redact);
+            peek
+        })
+        .await?;
+        peek.session_id = session_id.to_owned();
+        peek.attached = attached(&job_id, session_id).await;
+        Ok(peek)
+    }
+}
+
+fn read_state(config_dir: &Path, job_id: &str) -> Option<Value> {
+    let job = super::jobfiles::job_path(config_dir, job_id)?;
+    serde_json::from_str(&std::fs::read_to_string(job.join("state.json")).ok()?).ok()
+}
+
+/// The job whose `state.json` names `session_id`, from the job files alone (no `claude` run).
+fn job_for_session(config_dir: &Path, session_id: &str) -> Option<String> {
+    for entry in std::fs::read_dir(config_dir.join("jobs")).ok()?.flatten() {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if !super::jobfiles::valid_job_id(&id) {
+            continue;
+        }
+        let names = read_state(config_dir, &id).and_then(|s| {
+            s.get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        if names.as_deref() == Some(session_id) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// `linkScanPath` from the job, else `projects/*/<session>.jsonl`.
+fn transcript_path(config_dir: &Path, session_id: &str, state: Option<&Value>) -> Option<PathBuf> {
+    if let Some(p) = state
+        .and_then(|s| s.get("linkScanPath"))
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_file())
+    {
+        return Some(p);
+    }
+    if !super::jobfiles::valid_job_id(session_id) {
+        return None;
+    }
+    let file = format!("{session_id}.jsonl");
+    std::fs::read_dir(config_dir.join("projects"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join(&file))
+        .find(|p| p.is_file())
+}
+
+fn read_tail(path: &Path) -> Option<String> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.seek(SeekFrom::End(0)).ok()?;
+    f.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
+        .ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Markers after which anything credential-shaped is masked.
+const SECRET_PREFIXES: &[&str] = &[
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xapp-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "github_pat_",
+    "sk-",
+    "sk_live_",
+    "AKIA",
+    "AIza",
+    "Bearer ",
+    "password=",
+    "passwd=",
+    "token=",
+    "secret=",
+    "api_key=",
+    "apikey=",
+    "PASSWORD=",
+    "TOKEN=",
+    "SECRET=",
+];
+
+/// Mask what follows a known credential prefix (4+ token characters).
+pub fn redact(s: &str) -> String {
+    let mut out = s.to_owned();
+    for p in SECRET_PREFIXES {
+        let mut from = 0;
+        while let Some(rel) = out[from..].find(p) {
+            let start = from + rel + p.len();
+            let end = out[start..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || "-_./+=:".contains(c)))
+                .map_or(out.len(), |e| start + e);
+            if end - start >= 4 {
+                out.replace_range(start..end, "•••");
+            }
+            from = (start + "•••".len()).min(out.len());
+            while !out.is_char_boundary(from) {
+                from += 1;
+            }
+        }
+    }
+    out
+}
+
+fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn basename(p: &str) -> String {
+    Path::new(p)
+        .file_name()
+        .map_or_else(|| p.to_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Short tool name and a one-line, redacted summary of its input.
+fn summarize(name: &str, input: &Value) -> (String, String) {
+    let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
+    let short = name.rsplit("__").next().unwrap_or(name).to_owned();
+    let summary = match name {
+        "Bash" if !s("description").is_empty() => s("description").to_owned(),
+        "Bash" => {
+            let first = s("command").lines().next().unwrap_or("");
+            match (first.starts_with("cd "), first.find("&& ")) {
+                (true, Some(i)) => first[i + 3..].to_owned(),
+                _ => first.to_owned(),
+            }
+        }
+        "Read" | "Edit" | "Write" | "NotebookEdit" => basename(if s("file_path").is_empty() {
+            s("notebook_path")
+        } else {
+            s("file_path")
+        }),
+        "Grep" | "Glob" => s("pattern").to_owned(),
+        "Agent" | "Task" => s("description").to_owned(),
+        "Skill" => s("skill").to_owned(),
+        "WebFetch" => s("url").to_owned(),
+        "WebSearch" => s("query").to_owned(),
+        "AskUserQuestion" => input
+            .pointer("/questions/0/question")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        _ => String::new(),
+    };
+    (short, cut(&redact(&one_line(&summary)), 90))
+}
+
+const IMAGE_EXT: &[&str] = &[".png", ".jpg", ".jpeg", ".gif", ".webp"];
+
+/// Absolute local image paths `text` links or names, in order, without repeats.
+pub fn local_images(text: &str, found: &mut Vec<String>) {
+    for raw in text.split(|c: char| c.is_whitespace() || "()[]<>`'\"|,".contains(c)) {
+        let p = raw.strip_prefix("file://").unwrap_or(raw);
+        let lower = p.to_ascii_lowercase();
+        if !p.starts_with('/') || !IMAGE_EXT.iter().any(|e| lower.ends_with(e)) {
+            continue;
+        }
+        let p = p.replace("%20", " ");
+        if !found.contains(&p) && found.len() < MAX_IMAGES {
+            found.push(p);
+        }
+    }
+}
+
+fn parse_question(input: &Value) -> Vec<Question> {
+    let Some(qs) = input.get("questions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    qs.iter()
+        .map(|q| {
+            let s = |k: &str| q.get(k).and_then(Value::as_str).map(redact);
+            Question {
+                question: s("question").unwrap_or_default(),
+                header: s("header"),
+                multi_select: q
+                    .get("multiSelect")
+                    .or_else(|| q.get("multi_select"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                options: q
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|os| {
+                        os.iter()
+                            .map(|o| QuestionOption {
+                                label: o
+                                    .get("label")
+                                    .and_then(Value::as_str)
+                                    .map(redact)
+                                    .unwrap_or_default(),
+                                description: o
+                                    .get("description")
+                                    .and_then(Value::as_str)
+                                    .map(redact),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
+/// Parse transcript lines (main thread only) into a peek with the last `max_tools` tool calls.
+pub fn parse(text: &str, max_tools: usize) -> Peek {
+    let mut pending: Vec<(String, Vec<Question>)> = Vec::new();
+    let mut answered: HashSet<String> = HashSet::new();
+    let mut tools: Vec<(String, ToolCall)> = Vec::new();
+    let mut said: Vec<String> = Vec::new();
+    let mut last_text: Option<String> = None;
+    let mut last_user_at: Option<u64> = None;
+    for line in text.lines() {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if row.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let kind = row.get("type").and_then(Value::as_str);
+        if kind == Some("user")
+            && row.pointer("/origin/kind").and_then(Value::as_str) == Some("human")
+        {
+            if let Some(t) = row
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(super::state::parse_iso_ms)
+            {
+                last_user_at = Some(last_user_at.map_or(t, |l| l.max(t)));
+            }
+            said.clear();
+        }
+        let Some(content) = row.pointer("/message/content").and_then(Value::as_array) else {
+            continue;
+        };
+        let assistant = kind == Some("assistant");
+        for c in content {
+            match c.get("type").and_then(Value::as_str) {
+                Some("text") if assistant => {
+                    let t = c.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    if !t.is_empty() {
+                        let t = cut(&redact(t), MAX_TEXT);
+                        last_text = Some(t.clone());
+                        said.push(t);
+                    }
+                }
+                Some("tool_use") if assistant => {
+                    let name = c.get("name").and_then(Value::as_str).unwrap_or("?");
+                    let id = c.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let input = c.get("input").unwrap_or(&Value::Null);
+                    if name == "AskUserQuestion" {
+                        pending.push((id.clone(), parse_question(input)));
+                    }
+                    let (name, summary) = summarize(name, input);
+                    tools.push((
+                        id,
+                        ToolCall {
+                            name,
+                            summary,
+                            status: ToolStatus::Running,
+                        },
+                    ));
+                }
+                Some("tool_result") => {
+                    let id = c.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
+                    answered.insert(id.to_owned());
+                    let failed = c.get("is_error").and_then(Value::as_bool) == Some(true);
+                    if let Some((_, t)) = tools.iter_mut().rev().find(|(tid, _)| tid == id) {
+                        t.status = if failed {
+                            ToolStatus::Error
+                        } else {
+                            ToolStatus::Ok
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let question = pending
+        .into_iter()
+        .rev()
+        .find(|(id, _)| !answered.contains(id))
+        .map(|(tool_use_id, questions)| OpenQuestion {
+            tool_use_id,
+            questions,
+        });
+    let skip = tools.len().saturating_sub(max_tools);
+    let skip_said = said.len().saturating_sub(MAX_SAID);
+    let said: Vec<String> = said.into_iter().skip(skip_said).collect();
+    let mut images = Vec::new();
+    for t in &said {
+        local_images(t, &mut images);
+    }
+    Peek {
+        question,
+        last_text,
+        said,
+        tools: tools.into_iter().skip(skip).map(|(_, t)| t).collect(),
+        images,
+        last_user_at,
+        ..Peek::default()
+    }
+}
+
+/// Whether a `claude attach` for this job (or session) runs on this machine: a terminal, or a
+/// fleet view over ssh, has the session open.
+async fn attached(job_id: &str, session_id: &str) -> bool {
+    let out = tokio::process::Command::new("ps")
+        .args(["-axo", "command"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(std::time::Duration::from_secs(5), out).await {
+        Ok(Ok(o)) => attach_targets(&String::from_utf8_lossy(&o.stdout))
+            .iter()
+            .any(|t| t == job_id || t == session_id),
+        _ => false,
+    }
+}
+
+/// The targets of every `… claude … attach <target>` command line in `ps` output.
+pub fn attach_targets(ps: &str) -> Vec<String> {
+    ps.lines()
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let at = words.iter().position(|w| *w == "attach")?;
+            let claude = words[..at].iter().any(|w| basename(w).contains("claude"));
+            let target = words.get(at + 1)?.trim_matches(|c| c == '\'' || c == '"');
+            (claude && !target.is_empty()).then(|| target.to_owned())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn line(v: Value) -> String {
+        v.to_string()
+    }
+
+    fn human(text: &str, ts: &str) -> String {
+        line(
+            json!({"type": "user", "origin": {"kind": "human"}, "timestamp": ts,
+                    "message": {"content": [{"type": "text", "text": text}]}}),
+        )
+    }
+
+    fn says(text: &str) -> String {
+        line(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}))
+    }
+
+    fn tool(id: &str, name: &str, input: Value) -> String {
+        line(json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": id, "name": name, "input": input}]}}))
+    }
+
+    fn result(id: &str, error: bool) -> String {
+        line(json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": id, "is_error": error, "content": "SECRET OUTPUT"}]}}))
+    }
+
+    fn ask(id: &str) -> String {
+        tool(
+            id,
+            "AskUserQuestion",
+            json!({"questions": [{"question": "Ship it?", "header": "Ship", "multiSelect": false,
+                "options": [{"label": "Yes (Recommended)", "description": "go"}, {"label": "No"}]}]}),
+        )
+    }
+
+    #[test]
+    fn open_question_said_and_last_typed() {
+        let text = [
+            says("before your message"),
+            human("do it", "2026-12-01T10:00:00Z"),
+            says("Mock at /tmp/mock.png and /tmp/mock.png, see file:///Users/me/a%20b.jpg"),
+            ask("q1"),
+        ]
+        .join("\n");
+        let p = parse(&text, 12);
+        let q = p.question.expect("open question");
+        assert_eq!(q.tool_use_id, "q1");
+        assert_eq!(q.questions[0].question, "Ship it?");
+        assert!(q.questions[0].options[0].recommended());
+        assert_eq!(
+            p.said.len(),
+            1,
+            "only what it said since the owner's message"
+        );
+        assert_eq!(p.last_user_at, Some(1_796_119_200_000));
+        assert_eq!(p.images, vec!["/tmp/mock.png", "/Users/me/a b.jpg"]);
+        assert_eq!(p.tools.last().unwrap().status, ToolStatus::Running);
+    }
+
+    #[test]
+    fn an_answered_question_is_not_open_and_sidechains_are_skipped() {
+        let side = line(json!({"type": "assistant", "isSidechain": true,
+            "message": {"content": [{"type": "text", "text": "subagent chatter"}]}}));
+        let text = [ask("q1"), result("q1", false), side].join("\n");
+        let p = parse(&text, 12);
+        assert!(p.question.is_none());
+        assert!(p.said.is_empty());
+    }
+
+    #[test]
+    fn tools_pair_results_keep_the_last_n_and_never_carry_output() {
+        let mut lines = vec![];
+        for i in 0..5 {
+            lines.push(tool(
+                &format!("t{i}"),
+                "Bash",
+                json!({"command": format!("cd /x && make {i}")}),
+            ));
+        }
+        lines.push(result("t3", true));
+        lines.push(result("t4", false));
+        let p = parse(&lines.join("\n"), 2);
+        assert_eq!(p.tools.len(), 2);
+        assert_eq!(p.tools[0].summary, "make 3");
+        assert_eq!(p.tools[0].status, ToolStatus::Error);
+        assert_eq!(p.tools[1].status, ToolStatus::Ok);
+        assert!(!serde_json::to_string(&p).unwrap().contains("SECRET OUTPUT"));
+    }
+
+    #[test]
+    fn redaction_masks_credentials_in_text_and_summaries() {
+        let text = [
+            says("token is xoxb-FAKE-0000-abcdef and Bearer abcdefgh"),
+            tool(
+                "t",
+                "Bash",
+                json!({"description": "call api with token=FAKEFAKEFAKE"}),
+            ),
+        ]
+        .join("\n");
+        let p = parse(&text, 12);
+        let s = serde_json::to_string(&p).unwrap();
+        assert!(!s.contains("FAKE-0000"), "{s}");
+        assert!(!s.contains("abcdefgh"));
+        assert!(!s.contains("FAKEFAKEFAKE"));
+        assert!(s.contains("xoxb-•••"));
+        assert_eq!(redact("sk-ab"), "sk-ab", "too short to be a key");
+    }
+
+    #[test]
+    fn garbage_lines_are_ignored() {
+        let p = parse("not json\n{\"type\":7}\n", 12);
+        assert_eq!(p, Peek::default());
+    }
+
+    #[test]
+    fn attach_targets_from_ps() {
+        let ps = "/usr/bin/zsh\nnode /opt/bin/claude attach ab12\nclaude attach 'cd34'\n\
+                  /Users/me/bin/claude-wrapper --x attach ef56\nvim attach notes\nclaude attach\n";
+        assert_eq!(attach_targets(ps), vec!["ab12", "cd34", "ef56"]);
+    }
+
+    #[test]
+    fn finds_the_job_and_transcript_from_job_files() {
+        let d = tempfile::tempdir().unwrap();
+        let transcript = d.path().join("t.jsonl");
+        std::fs::write(&transcript, says("hello")).unwrap();
+        let job = d.path().join("jobs/ab12");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(
+            job.join("state.json"),
+            json!({"sessionId": "s-1", "linkScanPath": transcript, "suggestedReply": "yes"})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(job_for_session(d.path(), "s-1").as_deref(), Some("ab12"));
+        assert_eq!(job_for_session(d.path(), "s-2"), None);
+        let state = read_state(d.path(), "ab12");
+        assert_eq!(
+            transcript_path(d.path(), "s-1", state.as_ref()),
+            Some(transcript)
+        );
+        // Without a job file, the projects folder.
+        let proj = d.path().join("projects/p");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("s-9.jsonl"), "").unwrap();
+        assert_eq!(
+            transcript_path(d.path(), "s-9", None),
+            Some(proj.join("s-9.jsonl"))
+        );
+        assert_eq!(transcript_path(d.path(), "../etc", None), None);
+    }
+
+    #[tokio::test]
+    async fn peek_reads_this_machines_session() {
+        let d = tempfile::tempdir().unwrap();
+        let transcript = d.path().join("t.jsonl");
+        std::fs::write(&transcript, [says("hi"), ask("q")].join("\n")).unwrap();
+        let job = d.path().join("jobs/ab12");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(
+            job.join("state.json"),
+            json!({"sessionId": "s-1", "linkScanPath": transcript, "suggestedReply": "Yes"})
+                .to_string(),
+        )
+        .unwrap();
+        let mut cli = ClaudeCli::new(vec!["false".into()]);
+        cli.config_dir = Some(d.path().to_path_buf());
+        let p = cli.peek("s-1", 12).await.unwrap();
+        assert!(p.transcript);
+        assert_eq!(p.session_id, "s-1");
+        assert_eq!(p.suggested_reply.as_deref(), Some("Yes"));
+        assert!(p.question.is_some());
+        assert!(!p.attached);
+    }
+}

@@ -483,6 +483,7 @@ async fn handle(
             prompt,
             subdir,
             images,
+            model,
             ..
         } => {
             let repos = cfg.all_repos();
@@ -500,7 +501,9 @@ async fn handle(
                 )
             })?;
             let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
-            let d = cli.dispatch(&dir, name, &prompt).await?;
+            let d = cli
+                .dispatch_with_model(&dir, name, &prompt, model.as_deref())
+                .await?;
             Ok(CommandResult {
                 ok: true,
                 job_id: Some(d.job_id),
@@ -554,6 +557,17 @@ async fn handle(
                 ..Default::default()
             })
         }
+        Command::Peek { session_id, tools } => {
+            let tools = tools.map_or(crate::fleet::claude::peek::DEFAULT_TOOLS, |t| t as usize);
+            let mut peek = cli.peek(session_id, tools).await?;
+            peek.machine = cfg.machine.clone();
+            Ok(CommandResult {
+                ok: true,
+                session_id: Some(session_id.clone()),
+                peek: Some(peek),
+                ..Default::default()
+            })
+        }
         Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
         )),
@@ -562,7 +576,10 @@ async fn handle(
 
 /// Whether the command changes what the next report says about sessions.
 fn changes_sessions(command: &Command) -> bool {
-    !matches!(command, Command::ReadFile { .. } | Command::Unsupported)
+    !matches!(
+        command,
+        Command::ReadFile { .. } | Command::Peek { .. } | Command::Unsupported
+    )
 }
 
 fn kind_of(command: &Command) -> &'static str {
@@ -576,6 +593,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Reply { .. } => "reply",
         Command::MovePin { .. } => "move_pin",
         Command::ReadFile { .. } => "read_file",
+        Command::Peek { .. } => "peek",
         Command::Unsupported => "unsupported",
     }
 }
@@ -604,7 +622,8 @@ fn target_of(command: &Command) -> &str {
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
-        | Command::MovePin { session_id, .. } => session_id,
+        | Command::MovePin { session_id, .. }
+        | Command::Peek { session_id, .. } => session_id,
         Command::Unsupported => "",
     }
 }

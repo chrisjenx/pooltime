@@ -390,6 +390,8 @@ struct DispatchRequest {
     subdir: Option<String>,
     #[serde(default)]
     images: Vec<PastedImage>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 async fn dispatch(
@@ -416,6 +418,7 @@ async fn dispatch(
         attach: req.attach,
         subdir: req.subdir,
         images: req.images,
+        model: req.model.filter(|m| !m.trim().is_empty()),
     };
     run_command(&state, machine, command).await
 }
@@ -438,6 +441,12 @@ struct OrderRequest {
 #[derive(Deserialize)]
 struct PinOrderRequest {
     to: u32,
+}
+
+#[derive(Deserialize, Default)]
+struct PeekRequest {
+    #[serde(default)]
+    tools: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -508,6 +517,17 @@ async fn session_action(
             Command::MovePin {
                 session_id: session_id.clone(),
                 to: req.to,
+            }
+        }
+        "peek" => {
+            let req: PeekRequest = if body.is_empty() {
+                PeekRequest::default()
+            } else {
+                json_body(&body, r#"{"tools": 12}"#)?
+            };
+            Command::Peek {
+                session_id: session_id.clone(),
+                tools: req.tools.map(|t| t.min(50)),
             }
         }
         "reply" => {
