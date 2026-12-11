@@ -14,6 +14,7 @@ pub mod import;
 pub mod logging;
 pub mod mcp;
 pub mod models;
+pub mod plugins;
 pub mod providers;
 pub mod routing;
 pub mod server;
