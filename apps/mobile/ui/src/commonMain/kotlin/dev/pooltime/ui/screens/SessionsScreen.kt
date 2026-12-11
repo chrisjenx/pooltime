@@ -39,6 +39,8 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import dev.pooltime.core.util.debugLog
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -94,6 +96,8 @@ fun SessionsScreen(
         }
     }
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
+    // Push-to-screen latency: logged once the frame with a new snapshot is composed.
+    SideEffect { ui.updatedAt?.let { debugLog("composed snapshot of $it at ${nowMs()} (+${nowMs() - it} ms)") } }
     Scaffold(
         topBar = {
             Column {
@@ -169,7 +173,7 @@ fun SessionsScreen(
 
 private fun linkText(ui: SessionsUi): String = when (ui.link) {
     Link.Live -> "Live · ${ui.machinesOnline}/${ui.machinesTotal} machines"
-    Link.Connecting, Link.Idle -> "Connecting…"
+    Link.Connecting, Link.Idle -> if (ui.cached) "Connecting… · last known" else "Connecting…"
     is Link.Reconnecting -> "Reconnecting…"
     is Link.Failed -> "Disconnected"
 }

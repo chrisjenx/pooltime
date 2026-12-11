@@ -49,11 +49,9 @@ class FleetApi(
 
     internal val http: HttpClient = HttpClient(engine) {
         expectSuccess = false
-        install(HttpTimeout) {
-            connectTimeoutMillis = CONNECT_TIMEOUT
-            requestTimeoutMillis = COMMAND_TIMEOUT
-            socketTimeoutMillis = COMMAND_TIMEOUT
-        }
+        // Only the connect timeout is client-wide; each call sets its own request timeout, so a
+        // default can never cut the endless live stream.
+        install(HttpTimeout) { connectTimeoutMillis = CONNECT_TIMEOUT }
     }
 
     fun close() = http.close()
@@ -79,6 +77,7 @@ class FleetApi(
     suspend fun join(code: JoinCode): JoinResponse = call {
         val resp = http.request {
             fleet(HttpMethod.Post, "/join")
+            timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
             contentType(ContentType.Application.Json)
             setBody(FleetJson.encodeToString(JoinRequest.serializer(), JoinRequest(code.code)))
         }
@@ -161,6 +160,7 @@ class FleetApi(
     private suspend fun command(path: String, body: String?): CommandOutcome = call {
         val resp = http.request {
             fleet(HttpMethod.Post, path)
+            timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
             if (body != null) {
                 contentType(ContentType.Application.Json)
                 setBody(body)

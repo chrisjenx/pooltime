@@ -3,8 +3,12 @@ package dev.pooltime.core.repo
 import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.proto.CommandOutcome
+import dev.pooltime.core.proto.FleetJson
+import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.store.FileCache
 import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -15,11 +19,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 /** How the live stream to the fleet server stands. */
 sealed interface Link {
+    /** Not following (not joined, or the app is in the background). */
     data object Idle : Link
     data object Connecting : Link
     data object Live : Link
@@ -32,32 +39,62 @@ sealed interface Link {
 }
 
 data class SessionsState(
+    /** The last snapshot (from the stream, or the cache until the stream answers), with pending
+     *  optimistic changes applied. */
     val snapshot: Snapshot? = null,
     val link: Link = Link.Idle,
-    /** Unix ms of the last snapshot. */
+    /** Unix ms of the last snapshot from the server. */
     val updatedAt: Long? = null,
+    /** The snapshot shown came from the device cache, not (yet) from the server. */
+    val cached: Boolean = false,
 )
 
+/** An action already shown in the list while the server and agent carry it out. */
+private class Pending(val sessionId: String, val change: (FleetSession) -> FleetSession?) {
+    /** Unix ms after which server snapshots win again; null while the command is in flight. */
+    var until: Long? = null
+}
+
 /**
- * The fleet's sessions, kept live from `/fleet/v1/events` (reconnecting with backoff, as
- * `pooltime view` does), plus the session commands, each followed by a fresh snapshot.
+ * The fleet's sessions, pushed by the server over `/fleet/v1/events` (SSE): no polling. The stream
+ * reconnects with backoff and every (re)connect starts with a full snapshot, so nothing is missed.
+ * [start]/[stop] follow the app's foreground; the last snapshot is cached on the device so the list
+ * shows at once on launch. Session actions are applied to the list immediately (optimistic) and the
+ * server's snapshots take over once the agent has had time to report the result.
  */
 class SessionsRepository(
     private val connection: ConnectionRepository,
     private val scope: CoroutineScope,
     private val backoffMin: Duration = 1.seconds,
     private val backoffMax: Duration = 15.seconds,
+    private val cache: FileCache? = null,
+    /** How long an applied action outlives its command's answer (the agent's next report). */
+    private val settleMs: Long = 4_000,
+    private val log: (String) -> Unit = {},
+    private val clock: () -> Long = ::nowMs,
 ) {
-    private val _state = MutableStateFlow(SessionsState())
+    private val _state = MutableStateFlow(loadCached())
     val state: StateFlow<SessionsState> = _state.asStateFlow()
     private var job: Job? = null
+    private var server: Snapshot? = null
+    private val pending = mutableListOf<Pending>()
 
-    /** Start (or restart) following the stream; a no-op while it already runs. */
+    /** Guards [server] and [pending]: the stream and actions touch them from different coroutines. */
+    private val lock = Mutex()
+
+    private fun loadCached(): SessionsState {
+        val text = cache?.read(CACHE) ?: return SessionsState()
+        val snap = runCatching { FleetJson.decodeFromString(Snapshot.serializer(), text) }.getOrNull() ?: return SessionsState()
+        return SessionsState(snapshot = snap, cached = true)
+    }
+
+    /** Start (or resume) following the stream; a no-op while it already runs. */
     fun start() {
         if (job?.isActive == true) return
         job = scope.launch { follow() }
     }
 
+    /** Pause (app in the background): the last snapshot stays for an instant resume. */
     fun stop() {
         job?.cancel()
         job = null
@@ -67,6 +104,9 @@ class SessionsRepository(
     /** After leaving or re-joining: forget the old fleet. */
     fun reset() {
         stop()
+        server = null
+        pending.clear() // stopped: nothing else touches it now
+        cache?.delete(CACHE)
         _state.value = SessionsState()
     }
 
@@ -82,7 +122,7 @@ class SessionsRepository(
             try {
                 api.events().collect { snap ->
                     wait = backoffMin
-                    _state.value = SessionsState(snap, Link.Live, nowMs())
+                    onServerSnapshot(snap)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -101,30 +141,72 @@ class SessionsRepository(
         }
     }
 
+    private suspend fun onServerSnapshot(snap: Snapshot) {
+        val now = clock()
+        log("snapshot received at $now (${snap.sessions.size} sessions)")
+        lock.withLock {
+            server = snap
+            _state.value = SessionsState(applyPending(snap, now), Link.Live, now)
+        }
+        cache?.write(CACHE, FleetJson.encodeToString(Snapshot.serializer(), snap))
+    }
+
+    private fun applyPending(snap: Snapshot, now: Long): Snapshot {
+        pending.removeAll { p -> p.until?.let { it < now } == true }
+        if (pending.isEmpty()) return snap
+        return snap.copy(
+            sessions = snap.sessions.mapNotNull { s ->
+                pending.filter { it.sessionId == s.sessionId }.fold(s as FleetSession?) { acc, p -> acc?.let(p.change) }
+            },
+        )
+    }
+
+    private suspend fun republish() = lock.withLock {
+        val base = server ?: _state.value.snapshot ?: return@withLock
+        _state.update { it.copy(snapshot = applyPending(base, clock())) }
+    }
+
     private fun ApiError?.isFatal() =
         this is ApiError.Unauthorized || this is ApiError.VersionMismatch || this is ApiError.CertificateMismatch
 
-    /** A one-off snapshot (pull to refresh); also restarts a failed stream. */
+    /** A one-off snapshot (pull to refresh); also restarts a stopped or failed stream. */
     suspend fun refresh() {
         val api = connection.api() ?: return
         val snap = api.snapshot()
-        _state.update { it.copy(snapshot = snap, updatedAt = nowMs()) }
+        lock.withLock {
+            server = snap
+            _state.update { it.copy(snapshot = applyPending(snap, clock()), updatedAt = clock(), cached = false) }
+        }
         if (job?.isActive != true) start()
     }
 
-    private suspend fun <T> thenRefresh(block: suspend (FleetApi) -> T): T {
+    /**
+     * Runs a session command, showing [change] (null removes the row) at once. On failure the change
+     * is dropped and the error rethrown; on success it holds until the agent has reported.
+     */
+    private suspend fun <T> optimistic(sessionId: String?, change: ((FleetSession) -> FleetSession?)?, block: suspend (FleetApi) -> T): T {
         val api = connection.api() ?: throw ApiError.Unauthorized("not joined")
-        val out = block(api)
-        runCatching { refresh() }
-        return out
+        val p = if (sessionId != null && change != null) Pending(sessionId, change).also { lock.withLock { pending += it } } else null
+        if (p != null) republish()
+        try {
+            val out = block(api)
+            p?.let { lock.withLock { it.until = clock() + settleMs } }
+            return out
+        } catch (e: Throwable) {
+            p?.let { lock.withLock { pending.remove(it) } }
+            republish()
+            throw e
+        }
     }
 
-    suspend fun stopSession(id: String) = thenRefresh { it.stop(id) }
-    suspend fun removeSession(id: String) = thenRefresh { it.remove(id) }
-    suspend fun pin(id: String, pinned: Boolean) = thenRefresh { it.pin(id, pinned) }
-    suspend fun rename(id: String, name: String) = thenRefresh { it.rename(id, name) }
+    suspend fun stopSession(id: String) = optimistic(id, { it.copy(state = SessionState.Stopped, status = null, finishedAt = clock()) }) { it.stop(id) }
+    suspend fun removeSession(id: String) = optimistic(id, { null }) { it.remove(id) }
+    suspend fun pin(id: String, pinned: Boolean) = optimistic(id, { it.copy(pinned = pinned) }) { it.pin(id, pinned) }
+    suspend fun rename(id: String, name: String) = optimistic(id, { it.copy(name = name.trim()) }) { it.rename(id, name) }
+
+    /** A reply moves a waiting session back to work at once (what Claude Code does with it). */
     suspend fun reply(id: String, text: String, images: List<PastedImage> = emptyList()) =
-        thenRefresh { it.reply(id, text, images) }
+        optimistic(id, { it.copy(state = SessionState.Working, needs = null, waitingFor = null) }) { it.reply(id, text, images) }
 
     suspend fun dispatch(
         repo: String,
@@ -133,5 +215,9 @@ class SessionsRepository(
         machine: String?,
         subdir: String?,
         images: List<PastedImage> = emptyList(),
-    ): CommandOutcome = thenRefresh { it.dispatch(repo, name, prompt, machine, subdir, images) }
+    ): CommandOutcome = optimistic(null, null) { it.dispatch(repo, name, prompt, machine, subdir, images) }
+
+    private companion object {
+        const val CACHE = "snapshot.json"
+    }
 }

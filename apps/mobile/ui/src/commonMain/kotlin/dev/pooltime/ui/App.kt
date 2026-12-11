@@ -9,6 +9,8 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.SettingsRepository
+import dev.pooltime.core.repo.SessionsRepository
+import androidx.lifecycle.compose.LifecycleStartEffect
 import dev.pooltime.ui.screens.NewSessionScreen
 import dev.pooltime.ui.screens.OnboardingScreen
 import dev.pooltime.ui.screens.SessionDetailScreen
@@ -43,6 +45,13 @@ fun PooltimeApp() {
 @Composable
 private fun Main() {
     val nav = rememberNavController()
+    // The live stream follows the app: paused in the background, resumed (with a fresh snapshot,
+    // which every connect starts with) in the foreground.
+    val sessions = koinInject<SessionsRepository>()
+    LifecycleStartEffect(sessions) {
+        sessions.start()
+        onStopOrDispose { sessions.stop() }
+    }
     NavHost(nav, startDestination = SessionsRoute) {
         composable<SessionsRoute> {
             SessionsScreen(

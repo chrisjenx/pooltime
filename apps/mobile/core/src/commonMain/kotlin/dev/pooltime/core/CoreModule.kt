@@ -8,6 +8,7 @@ import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.repo.SettingsRepository
 import dev.pooltime.core.store.CredentialStore
 import dev.pooltime.core.store.Preferences
+import dev.pooltime.core.util.debugLog
 import dev.pooltime.core.vm.NewSessionViewModel
 import dev.pooltime.core.vm.OnboardingViewModel
 import dev.pooltime.core.vm.SessionDetailViewModel
@@ -30,7 +31,7 @@ val coreModule: Module = module {
     single { Preferences(get()) }
     single<FleetApiFactory> { FleetApiFactory { server, fp, token -> FleetApi(pinnedHttpEngine(fp), server, token) } }
     single { ConnectionRepository(get(), get()) }
-    single { SessionsRepository(get(), get()) }
+    single { SessionsRepository(get(), get(), cache = get(), log = ::debugLog) }
     single { SettingsRepository(get()) }
     viewModelOf(::OnboardingViewModel)
     viewModelOf(::SessionsViewModel)

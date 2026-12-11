@@ -29,6 +29,10 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.launch
+import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.store.MemoryFileCache
 import dev.pooltime.core.net.ApiError
 
 /** A mock engine on the test scheduler, so virtual time drives it. */
@@ -103,5 +107,67 @@ class SessionsRepositoryTest {
         role = "machine"
         assertFailsWith<ApiError.Forbidden> { conn.join(code) }
         assertNull(store.load())
+    }
+
+    @Test
+    fun actionsShowAtOnceAndRevertWhenRefused() = runTest {
+        var stopOk = true
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val engine = testEngine(testScheduler) { req ->
+            val path = req.url.encodedPath
+            when {
+                path.endsWith("/sessions") -> respond("""{"sessions":[{"session_id":"a","name":"x","state":"blocked"}]}""", HttpStatusCode.OK)
+                path.endsWith("/stop") -> {
+                    gate.await()
+                    if (stopOk) respond("""{"machine":"m","result":{"ok":true}}""", HttpStatusCode.OK)
+                    else respond("""{"machine":"m","result":{"ok":false,"error":"nope"}}""", HttpStatusCode.OK)
+                }
+                else -> respond("""{"machine":"m","result":{"ok":true}}""", HttpStatusCode.OK)
+            }
+        }
+        val store = CredentialStore(MemoryStore()).apply { save(creds) }
+        val conn = ConnectionRepository(store) { srv, _, t -> FleetApi(engine, srv, t) }
+        val repo = SessionsRepository(conn, backgroundScope, settleMs = 1_000, clock = { testScheduler.currentTime })
+        repo.refresh()
+        repo.stop()
+        val job = backgroundScope.launch { repo.stopSession("a") }
+        runCurrent()
+        // Shown stopped while the command is still in flight.
+        assertEquals(SessionState.Stopped, repo.state.value.snapshot!!.sessions.single().state)
+        gate.complete(Unit)
+        job.join()
+        // The server's snapshot (still blocked: the agent hasn't reported yet) does not undo it...
+        repo.refresh()
+        repo.stop()
+        assertEquals(SessionState.Stopped, repo.state.value.snapshot!!.sessions.single().state)
+        // ...until the settle time has passed.
+        kotlinx.coroutines.delay(1_500)
+        stopOk = false
+        val failed = runCatching { repo.stopSession("a") }
+        assertTrue(failed.isFailure)
+        assertEquals(SessionState.Blocked, repo.state.value.snapshot!!.sessions.single().state)
+        // Remove hides the row at once.
+        backgroundScope.launch { repo.removeSession("a") }
+        runCurrent()
+        assertTrue(repo.state.value.snapshot!!.sessions.isEmpty())
+    }
+
+    @Test
+    fun theLastSnapshotIsCachedForTheNextLaunch() = runTest {
+        val engine = testEngine(testScheduler) {
+            respond(ByteReadChannel("event: snapshot\ndata: {\"sessions\":[{\"session_id\":\"c\"}]}\n\n"), HttpStatusCode.OK)
+        }
+        val store = CredentialStore(MemoryStore()).apply { save(creds) }
+        val conn = ConnectionRepository(store) { srv, _, t -> FleetApi(engine, srv, t) }
+        val cache = MemoryFileCache()
+        val first = SessionsRepository(conn, backgroundScope, cache = cache)
+        first.start()
+        runCurrent()
+        first.stop()
+        val next = SessionsRepository(conn, backgroundScope, cache = cache)
+        assertTrue(next.state.value.cached)
+        assertEquals("c", next.state.value.snapshot!!.sessions.single().sessionId)
+        next.reset()
+        assertNull(cache.read("snapshot.json"))
     }
 }

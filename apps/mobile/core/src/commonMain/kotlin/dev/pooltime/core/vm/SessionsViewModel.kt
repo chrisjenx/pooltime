@@ -34,6 +34,10 @@ data class SessionsUi(
     val refreshing: Boolean = false,
     val machinesOnline: Int = 0,
     val machinesTotal: Int = 0,
+    /** Showing the device's cached snapshot until the server answers. */
+    val cached: Boolean = false,
+    /** Unix ms of the snapshot shown (for measuring push-to-screen latency). */
+    val updatedAt: Long? = null,
 )
 
 private data class ListPrefs(
@@ -41,7 +45,6 @@ private data class ListPrefs(
     val query: String = "",
     val collapsed: Set<String> = emptySet(),
     val refreshing: Boolean = false,
-    val hidden: Set<String> = emptySet(),
 )
 
 class SessionsViewModel(private val repo: SessionsRepository) : ViewModel() {
@@ -54,7 +57,7 @@ class SessionsViewModel(private val repo: SessionsRepository) : ViewModel() {
     val ui: StateFlow<SessionsUi> = combine(repo.state, prefs) { s, p ->
         val snap = s.snapshot
         SessionsUi(
-            sections = snap?.let { sections(it, Filter.parse(p.query), p.mode, p.hidden) }.orEmpty(),
+            sections = snap?.let { sections(it, Filter.parse(p.query), p.mode) }.orEmpty(),
             counts = snap?.let(::counts) ?: Counts(),
             link = s.link,
             loaded = snap != null,
@@ -64,6 +67,8 @@ class SessionsViewModel(private val repo: SessionsRepository) : ViewModel() {
             refreshing = p.refreshing,
             machinesOnline = snap?.machines?.count { it.online } ?: 0,
             machinesTotal = snap?.machines?.size ?: 0,
+            cached = s.cached,
+            updatedAt = s.updatedAt,
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionsUi())
 
@@ -112,19 +117,6 @@ class SessionsViewModel(private val repo: SessionsRepository) : ViewModel() {
     fun togglePin(s: FleetSession) = act(if (s.pinned) "Unpinned ${s.name}" else "Pinned ${s.name}") { repo.pin(s.sessionId, !s.pinned) }
     fun stop(s: FleetSession) = act("Stopped ${s.name}") { repo.stopSession(s.sessionId) }
 
-    /** Removed rows vanish at once (as in `pooltime view`), and come back if the server refuses. */
-    fun remove(s: FleetSession) {
-        prefs.update { it.copy(hidden = it.hidden + s.sessionId) }
-        viewModelScope.launch {
-            try {
-                repo.removeSession(s.sessionId)
-                _messages.tryEmit("Removed ${s.name}")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                prefs.update { it.copy(hidden = it.hidden - s.sessionId) }
-                _messages.tryEmit(e.message ?: "remove failed")
-            }
-        }
-    }
+    /** The row goes at once (the repository applies it); it comes back if the server refuses. */
+    fun remove(s: FleetSession) = act("Removed ${s.name}") { repo.removeSession(s.sessionId) }
 }
