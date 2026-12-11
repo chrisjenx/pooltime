@@ -852,50 +852,6 @@ fn subsequence(needle: &str, hay: &str) -> Option<(usize, usize)> {
     Some((first, last + 1 - first))
 }
 
-/// Characters of ANSI escape sequences (CSI, OSC, charset selects) removed.
-pub fn strip_ansi(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != 0x1b {
-            out.push(bytes[i]);
-            i += 1;
-            continue;
-        }
-        i += 1;
-        match bytes.get(i) {
-            Some(b'[') => {
-                i += 1;
-                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
-                    i += 1;
-                }
-                i += 1;
-            }
-            Some(b']') => {
-                while i < bytes.len() && bytes[i] != 0x07 {
-                    i += 1;
-                }
-                i += 1;
-            }
-            Some(b'(' | b')') => i += 2,
-            Some(_) => i += 1,
-            None => {}
-        }
-    }
-    out
-}
-
-/// Agent view on screen: its `enter to return` footer, or its `New sessions:` header line (the
-/// first-run screen shows the header before any footer). Spacing from the redraw is ignored.
-pub fn shows_agent_view(plain: &[u8]) -> bool {
-    let squeezed: String = String::from_utf8_lossy(plain)
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect();
-    squeezed.contains("entertoreturn") || squeezed.contains("newsessions:")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1363,23 +1319,6 @@ mod tests {
             Err("add @repo: app, web".into())
         );
         assert!(pick_repo(&req(None, None), &snap(vec![]), None).is_err());
-    }
-
-    #[test]
-    fn ansi_is_stripped_and_agent_view_found() {
-        let raw =
-            b"\x1b[2J\x1b[1;1H\x1b[38;5;244menter\x1b[0m \x1b[2mto\x1b[0m   return\x1b]0;t\x07x";
-        let plain = strip_ansi(raw);
-        assert_eq!(plain, b"enter to   returnx");
-        assert!(shows_agent_view(&plain));
-        assert!(shows_agent_view(b"ENTER  TO\nRETURN"));
-        assert!(!shows_agent_view(b"press enter to open"));
-        assert!(shows_agent_view(b"enterto return"));
-        assert!(shows_agent_view(
-            b"New sessions: Opus 5.5 \xc2\xb7 medium effort \xc2\xb7 ~/demo"
-        ));
-        assert!(!shows_agent_view(b"new session started"));
-        assert_eq!(strip_ansi(b"a\x1b(Bb\x1b="), b"ab");
     }
 
     #[test]

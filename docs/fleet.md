@@ -295,6 +295,43 @@ leaves from anywhere. Neither stops the session. The server is never in this pat
 talks to the machine directly over SSH, so a server restart never freezes a session you are typing
 in.
 
+Opening and leaving are meant to feel like `claude agents`:
+
+- The view keeps one shared ssh connection per machine (`ControlMaster`, sockets in
+  `/tmp/pooltime-ssh-<uid>`) and, on it, a shell that waits to become `claude attach` for the
+  session you open next. Opening a session on another machine then costs about as much as
+  Claude Code's own start-up there (around 0.15 s on a LAN). The waiting shell uses
+  `BatchMode=yes`: a machine that needs a password or a host key answered is opened the plain
+  way, where ssh can ask you, and gets no more waiting shells until the view restarts. One that
+  keeps failing is retried less and less often (30 s, doubling, up to 30 min). The shared
+  connection sends keepalives (`ServerAliveInterval=10`, `ServerAliveCountMax=2`), so a
+  connection lost to a network change ends in about 20 s rather than hanging. After this
+  machine sleeps, the view closes its shared connections and starts them again.
+- The list stays on screen until the session has drawn its prompt box (or, with no prompt box,
+  a settled screen such as a permission question), then the session replaces it in one frame.
+- The list comes back as soon as you press `←` or `Ctrl+]`. `claude attach` is then told to
+  leave with its own `Ctrl+Z` in the background (`Esc` if agent view is up), keeping anything
+  typed in the prompt.
+
+Leaving never stops what the session is doing. `claude attach` is only ever left with its own
+keys, and no key that could interrupt a turn is sent to the session:
+
+- The key fits the screen: `Ctrl+Z` on the session's screen (permission questions, question
+  dialogs and vim mode included), `Esc` only when agent view is up. Agent view is recognised by
+  its layout (its footer as the last line, its header beside the logo), never by words a
+  session's transcript could contain.
+- The key waits until `claude attach` has drawn a screen (a key sent while it is still starting
+  is lost), then goes again every 2 s while it stays, for 30 s, then every 30 s for 10 minutes.
+- It is never signalled or killed. One exception: an attach that is still there after 30 s is
+  hung up (its terminal closed) if you open the same session again, so stuck attaches do not
+  pile up.
+- Each open session has a small keeper process (`sh`, in a session of its own) holding its
+  terminal. If the view quits, crashes or loses its terminal while a session is open or still
+  leaving, the keeper sends the right key itself and waits for `claude attach` to go.
+
+`POOLTIME_VIEW_LOG=<file>` logs each phase with its time (first output, prompt box, shown,
+list back, child gone), for tracking down a slow open. The file is created readable by you only.
+
 ### New sessions
 
 Type a task and press `Enter`. The name is the prompt's first few words. In the prompt:

@@ -22,6 +22,8 @@ const ATTACH_WAIT: Duration = Duration::from_secs(8);
 const GRACE: Duration = Duration::from_secs(5);
 /// How long a removed session stays hidden while the fleet catches up.
 const REMOVE_GRACE: Duration = Duration::from_secs(20);
+/// How long the cursor goes back to a session that briefly dropped out of the list.
+const DISPLACED_FOR: Duration = Duration::from_secs(60);
 /// A terminal reply (XTVERSION, colour query) swallowed key by key ends at its terminator, or
 /// after this long or this many keys.
 const REPLY_MAX_AGE: Duration = Duration::from_secs(1);
@@ -213,6 +215,11 @@ pub struct App {
     sugg_dismissed: Option<String>,
     /// Position of the cursor in the list, to pick a neighbour when its row disappears.
     sel_index: usize,
+    /// When the cursor's session dropped out of the list and the cursor moved to another row
+    /// by itself: (the session, the row it moved to, when). If the session comes back while
+    /// the cursor still sits there, it goes back, so a key like Ctrl+X never lands on a row the
+    /// person did not pick.
+    displaced: Option<(RowId, RowId, Instant)>,
     pending: Pending,
     /// This machine's name in the fleet, from its own agent config: never taken from a report.
     agent_machine: Option<String>,
@@ -258,6 +265,7 @@ impl App {
             sugg_index: 0,
             sugg_dismissed: None,
             sel_index: 0,
+            displaced: None,
             pending: Pending::default(),
             agent_machine,
             armed: None,
@@ -386,8 +394,21 @@ impl App {
             return;
         }
         let items = self.items();
+        if let Some((gone, moved_to, at)) = self.displaced.take() {
+            let still_there = self.selected.as_ref() == Some(&moved_to);
+            if still_there && at.elapsed() < DISPLACED_FOR {
+                match items.iter().position(|(id, _)| *id == gone) {
+                    Some(i) => {
+                        self.set_cursor(&items, i);
+                        return self.fix_selection();
+                    }
+                    None => self.displaced = Some((gone, moved_to, at)),
+                }
+            }
+        }
         let found = self.cursor_pos(&items);
         let was_session = self.selected.as_ref().is_some_and(|id| !id.is_header());
+        let before = self.selected.clone();
         let idx = match (found, self.selected.is_some()) {
             (Some(i), _) => Some(i),
             (None, true) if items.is_empty() => None,
@@ -408,6 +429,13 @@ impl App {
         match idx {
             Some(i) => self.set_cursor(&items, i),
             None => self.selected = None,
+        }
+        if found.is_none() && was_session {
+            if let (Some(gone), Some(now_on)) = (before, self.selected.clone()) {
+                if gone != now_on {
+                    self.displaced = Some((gone, now_on, Instant::now()));
+                }
+            }
         }
         self.peek &= self.selected_session().is_some();
         let renamed = self.renaming.as_ref().map(|(id, _)| id.as_str());
@@ -1672,6 +1700,60 @@ mod tests {
 
     fn working() -> RowId {
         RowId::Header(GroupKey::State(Group::Working))
+    }
+
+    #[test]
+    fn a_session_that_drops_out_briefly_gets_the_cursor_back() {
+        let (mut a, now) = (app(), Instant::now());
+        alive(&mut a, "2");
+        alive(&mut a, "3");
+        a.select(&RowId::session("2"));
+        let full = a.snap.clone();
+        let mut without = full.clone();
+        without.sessions.retain(|s| s.info.session_id != "2");
+        a.set_snapshot(without);
+        assert_eq!(a.selected, sid("3"), "its place goes to the neighbour");
+        a.set_snapshot(full.clone());
+        assert_eq!(a.selected, sid("2"), "and comes back with the session");
+        // Ctrl+X now stops the session that was picked, not the neighbour.
+        match a.handle_key(ctrl('x'), now) {
+            Action::Stop(s) => assert_eq!(s.info.session_id, "2"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cursor_moved_by_the_person_stays_where_they_put_it() {
+        let (mut a, now) = (app(), Instant::now());
+        a.select(&RowId::session("2"));
+        let full = a.snap.clone();
+        let mut without = full.clone();
+        without.sessions.retain(|s| s.info.session_id != "2");
+        a.set_snapshot(without);
+        a.handle_key(key(KeyCode::Up), now);
+        let picked = a.selected.clone();
+        a.set_snapshot(full);
+        assert_eq!(a.selected, picked);
+    }
+
+    #[test]
+    fn renaming_and_resorting_keeps_the_cursor_on_its_session() {
+        let (mut a, now) = (app(), Instant::now());
+        alive(&mut a, "3");
+        a.select(&RowId::session("3"));
+        let mut snap = a.snap.clone();
+        for s in &mut snap.sessions {
+            if s.info.session_id == "3" {
+                s.info.name = "aaa first".into();
+                s.info.started_at = Some(9);
+            }
+        }
+        a.set_snapshot(snap);
+        assert_eq!(a.selected, sid("3"));
+        match a.handle_key(ctrl('x'), now) {
+            Action::Stop(s) => assert_eq!(s.info.session_id, "3"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
