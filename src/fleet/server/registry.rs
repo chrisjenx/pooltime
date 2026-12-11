@@ -1,5 +1,11 @@
 //! The server's in-memory view of the fleet: each machine's last report, its command queue and the
 //! commands awaiting a result. Nothing here is persisted; agents repopulate it within seconds.
+//!
+//! Delivery to an agent that acks ([`Registry::deliver`]) is at least once: a command handed out
+//! stays in flight, and every later poll hands it out again until the agent acks it, answers it,
+//! or it has gone out [`MAX_DELIVERIES`] times. The agent drops ids it has already seen, so a
+//! command still runs once. An agent that does not ack ([`Registry::take_commands`]) gets each
+//! command once.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -12,10 +18,22 @@ use crate::fleet::proto::{
     Command, CommandResult, FleetSession, MachineInfo, MachineReport, QueuedCommand, Snapshot,
 };
 
+/// Times one command is handed out to an agent that never acks it before the server stops
+/// trying (its caller then times out). An agent acks on its next poll, so a working one needs
+/// two at most; the cap only keeps a broken one from polling in a tight loop.
+pub const MAX_DELIVERIES: u32 = 5;
+
+struct InFlight {
+    command: QueuedCommand,
+    deliveries: u32,
+}
+
 struct Entry {
     report: MachineReport,
     last_seen: Instant,
     queue: VecDeque<QueuedCommand>,
+    /// Handed out to an acking agent, not yet acked or answered.
+    in_flight: Vec<InFlight>,
     notify: Arc<Notify>,
     /// When this machine began its current unbroken run of reporting each session id; a run
     /// breaks when the id leaves its report or the machine goes offline.
@@ -68,6 +86,9 @@ impl std::fmt::Display for EnqueueError {
 pub struct Registry {
     machines: BTreeMap<String, Entry>,
     pending: HashMap<String, Pending>,
+    /// Random per start, in every command id, so an agent that remembers ids from before a
+    /// restart never mistakes a new command for one it has run.
+    boot: String,
     next_id: u64,
     round_robin: usize,
     stale_after: Duration,
@@ -88,6 +109,7 @@ impl Registry {
         Registry {
             machines: BTreeMap::new(),
             pending: HashMap::new(),
+            boot: format!("{:08x}", rand::random::<u32>()),
             next_id: 1,
             round_robin: 0,
             stale_after,
@@ -121,6 +143,7 @@ impl Registry {
                     report,
                     last_seen: now,
                     queue: VecDeque::new(),
+                    in_flight: Vec::new(),
                     notify: Arc::new(Notify::new()),
                     claimed: HashMap::new(),
                 };
@@ -142,11 +165,48 @@ impl Registry {
         Some(e.notify.clone())
     }
 
+    /// Hand out every command for an agent that does not ack (an older one): each goes once,
+    /// including any still in flight from acked polls before it.
     pub fn take_commands(&mut self, name: &str) -> Vec<QueuedCommand> {
         self.machines
             .get_mut(name)
-            .map(|e| e.queue.drain(..).collect())
+            .map(|e| {
+                e.in_flight
+                    .drain(..)
+                    .map(|f| f.command)
+                    .chain(e.queue.drain(..))
+                    .collect()
+            })
             .unwrap_or_default()
+    }
+
+    /// An acking agent has received these commands: stop handing them out. Ids of other
+    /// machines' commands are ignored.
+    pub fn ack(&mut self, name: &str, ids: &[String]) {
+        if let Some(e) = self.machines.get_mut(name) {
+            e.in_flight.retain(|f| !ids.contains(&f.command.id));
+        }
+    }
+
+    /// Commands for an acking agent: those in flight and not yet acked (handed out again), then
+    /// the newly queued ones, which go in flight.
+    pub fn deliver(&mut self, name: &str) -> Vec<QueuedCommand> {
+        let Some(e) = self.machines.get_mut(name) else {
+            return Vec::new();
+        };
+        e.in_flight.retain(|f| f.deliveries < MAX_DELIVERIES);
+        e.in_flight
+            .extend(e.queue.drain(..).map(|command| InFlight {
+                command,
+                deliveries: 0,
+            }));
+        e.in_flight
+            .iter_mut()
+            .map(|f| {
+                f.deliveries += 1;
+                f.command.clone()
+            })
+            .collect()
     }
 
     pub fn snapshot(&self, now: Instant) -> Snapshot {
@@ -288,7 +348,7 @@ impl Registry {
         if !e.report.capabilities.iter().any(|c| c == needed) {
             return Err(EnqueueError::Unsupported(machine.to_string()));
         }
-        let id = format!("c{}", self.next_id);
+        let id = format!("c{}-{}", self.boot, self.next_id);
         self.next_id += 1;
         e.queue.push_back(QueuedCommand {
             id: id.clone(),
@@ -316,6 +376,7 @@ impl Registry {
         if let Some(p) = self.pending.remove(id) {
             let _ = p.tx.send(result);
         }
+        self.ack(machine, &[id.to_string()]);
         true
     }
 
@@ -324,6 +385,7 @@ impl Registry {
         if let Some(p) = self.pending.remove(id) {
             if let Some(e) = self.machines.get_mut(&p.machine) {
                 e.queue.retain(|q| q.id != id);
+                e.in_flight.retain(|f| f.command.id != id);
             }
         }
     }
@@ -515,5 +577,92 @@ mod tests {
         rep.machine = "spoof".into();
         r.report("a", rep, t0);
         assert_eq!(r.snapshot(t0).machines[0].name, "a");
+    }
+
+    fn ids(cmds: &[QueuedCommand]) -> Vec<String> {
+        cmds.iter().map(|c| c.id.clone()).collect()
+    }
+
+    #[test]
+    fn unacked_commands_are_handed_out_again_until_acked() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", report(&[]), t0);
+        let (c1, _rx1) = r.enqueue("a", stop("s1"), t0).unwrap();
+        assert_eq!(ids(&r.deliver("a")), vec![c1.clone()]);
+        // The answer was lost: the next poll acks nothing and gets it again.
+        r.ack("a", &[]);
+        let (c2, _rx2) = r.enqueue("a", stop("s2"), t0).unwrap();
+        assert_eq!(ids(&r.deliver("a")), vec![c1.clone(), c2.clone()]);
+        r.ack("a", std::slice::from_ref(&c1));
+        assert_eq!(ids(&r.deliver("a")), vec![c2.clone()]);
+        r.ack("a", &[c2]);
+        assert!(r.deliver("a").is_empty());
+    }
+
+    #[test]
+    fn a_result_counts_as_an_ack_and_cancel_withdraws_in_flight() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", report(&[]), t0);
+        let (c1, _rx1) = r.enqueue("a", stop("s1"), t0).unwrap();
+        let (c2, _rx2) = r.enqueue("a", stop("s2"), t0).unwrap();
+        assert_eq!(r.deliver("a").len(), 2);
+        assert!(r.complete("a", &c1, CommandResult::default()));
+        r.cancel(&c2);
+        assert!(r.deliver("a").is_empty());
+    }
+
+    #[test]
+    fn acks_only_touch_the_acking_machines_commands() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", report(&[]), t0);
+        r.report("b", report(&[]), t0);
+        let (c1, _rx1) = r.enqueue("a", stop("s1"), t0).unwrap();
+        assert_eq!(r.deliver("a").len(), 1);
+        r.ack("b", std::slice::from_ref(&c1));
+        assert_eq!(ids(&r.deliver("a")), vec![c1]);
+    }
+
+    #[test]
+    fn a_command_never_acked_is_given_up_after_a_few_deliveries() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", report(&[]), t0);
+        let (_c1, _rx1) = r.enqueue("a", stop("s1"), t0).unwrap();
+        for _ in 0..MAX_DELIVERIES {
+            assert_eq!(r.deliver("a").len(), 1);
+        }
+        assert!(r.deliver("a").is_empty());
+    }
+
+    #[test]
+    fn an_old_agents_poll_drains_queued_and_in_flight_commands() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", report(&[]), t0);
+        let (c1, _rx1) = r.enqueue("a", stop("s1"), t0).unwrap();
+        assert_eq!(r.deliver("a").len(), 1);
+        let (c2, _rx2) = r.enqueue("a", stop("s2"), t0).unwrap();
+        assert_eq!(ids(&r.take_commands("a")), vec![c1, c2]);
+        assert!(r.take_commands("a").is_empty());
+        assert!(r.deliver("a").is_empty());
+    }
+
+    #[test]
+    fn ids_differ_across_server_restarts() {
+        let t0 = Instant::now();
+        let mut a = Registry::new(Duration::from_secs(15));
+        let mut b = Registry::new(Duration::from_secs(15));
+        a.report("m", report(&[]), t0);
+        b.report("m", report(&[]), t0);
+        let (x, _rx) = a.enqueue("m", stop("s"), t0).unwrap();
+        let (y, _ry) = b.enqueue("m", stop("s"), t0).unwrap();
+        assert_ne!(
+            x, y,
+            "a restarted server must not reuse an id an agent remembers"
+        );
+        assert!(x.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
     }
 }

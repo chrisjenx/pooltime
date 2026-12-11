@@ -16,7 +16,8 @@ use super::config::AgentConfig;
 use super::report::{self, Identity, Sent};
 use crate::fleet::claude::{ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
-    Command, CommandResult, Load, MachineReport, QueuedCommand, PROTOCOL_VERSION, VERSION_HEADER,
+    Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER, PROTOCOL_VERSION,
+    VERSION_HEADER,
 };
 use crate::fleet::tls;
 
@@ -398,21 +399,25 @@ async fn post_report(link: &Link, report: &MachineReport) -> anyhow::Result<()> 
 async fn command_loop(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, resend: &Arc<Notify>) {
     let mut backoff = Backoff::new();
     let mut running = JoinSet::new();
+    let mut inbox = super::inbox::Inbox::default();
     loop {
         while running.try_join_next().is_some() {}
-        let path = format!("/fleet/v1/commands?wait={POLL_WAIT_SECS}");
+        let path = format!("/fleet/v1/commands?{}", inbox.query(POLL_WAIT_SECS));
         let polled = async {
             let resp = link
                 .send(reqwest::Method::GET, &path, None::<&()>, POLL_TIMEOUT)
                 .await?;
+            let server_acks = resp.headers().contains_key(ACKS_HEADER);
             let bytes = resp.bytes().await?;
-            serde_json::from_slice::<Vec<QueuedCommand>>(&bytes).context("decode commands")
+            let cmds =
+                serde_json::from_slice::<Vec<QueuedCommand>>(&bytes).context("decode commands")?;
+            anyhow::Ok((cmds, server_acks))
         }
         .await;
         match polled {
-            Ok(cmds) => {
+            Ok((cmds, server_acks)) => {
                 backoff.reset();
-                for queued in cmds {
+                for queued in inbox.accept(cmds, server_acks) {
                     let (cli, cfg) = (cli.clone(), cfg.clone());
                     let link = Link {
                         http: link.http.clone(),

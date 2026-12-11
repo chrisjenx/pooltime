@@ -6,7 +6,7 @@ use std::time::Duration;
 use pooltime::fleet::proto::{
     Cleanup, Command as FleetCommand, CommandInfo, CommandResult, Load, MachineReport,
     QueuedCommand, Repo, Resources, SessionInfo, SessionState, ShareStatus, Snapshot, WorktreeInfo,
-    PROTOCOL_VERSION, VERSION_HEADER,
+    ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use pooltime::fleet::server::auth::{FleetAuth, JoinCode, Role, JOIN_TTL};
 use pooltime::fleet::server::{self, FleetState, Settings};
@@ -442,6 +442,62 @@ async fn stop_routes_to_the_machine_holding_the_session() {
         .req("POST", "/fleet/v1/sessions/unknown/remove", Some(&v), None)
         .await;
     assert_eq!(r.status(), 404);
+}
+
+#[tokio::test]
+async fn an_acking_agent_gets_a_lost_command_again_and_an_old_one_gets_it_once() {
+    let f = start(Settings::default()).await;
+    let b = f.join(Role::Machine, "b").await;
+    let v = f.join(Role::View, "laptop").await;
+    f.report(&b, &machine("b", &["app"], 1)).await;
+    let stop = {
+        let (client, url, token) = (
+            f.client.clone(),
+            format!("{}/fleet/v1/sessions/b-s0/stop", f.base),
+            v.clone(),
+        );
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        })
+    };
+    let poll = |q: String| {
+        let (f, b) = (&f, b.clone());
+        async move {
+            let r = f
+                .req("GET", &format!("/fleet/v1/commands?{q}"), Some(&b), None)
+                .await;
+            let acked = r.headers().contains_key(ACKS_HEADER);
+            (acked, r.json::<Vec<QueuedCommand>>().await.unwrap())
+        }
+    };
+    let (acked, first) = poll("wait=10&ack=".into()).await;
+    assert!(acked, "a server that tracks acks says so");
+    assert_eq!(first.len(), 1);
+    // That answer was lost: the next poll acks nothing and gets the command again.
+    let (_, again) = poll("wait=0&ack=".into()).await;
+    assert_eq!(again, first);
+    let acked_poll = format!("wait=0&ack={}", first[0].id);
+    assert!(poll(acked_poll).await.1.is_empty());
+    // An old agent's poll (no `ack`) has no header and gets nothing already acked.
+    let (acked, none) = poll("wait=0".into()).await;
+    assert!(!acked);
+    assert!(none.is_empty());
+    let path = format!("/fleet/v1/commands/{}/result", first[0].id);
+    let ok = json!(CommandResult {
+        ok: true,
+        ..Default::default()
+    });
+    assert_eq!(f.req("POST", &path, Some(&b), Some(ok)).await.status(), 204);
+    assert_eq!(stop.await.unwrap()["machine"], "b");
 }
 
 #[tokio::test]

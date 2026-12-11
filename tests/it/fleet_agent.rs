@@ -377,6 +377,14 @@ async fn joined_agent_reports_and_serves_dispatch_and_stop() {
         )
         .await;
     assert_eq!(out["result"]["ok"], true);
+    // Acked delivery: each command ran once, though the agent polls again right after each.
+    for call in ["|stop bbbb2222", "|rm aaaa1111"] {
+        assert_eq!(
+            fake.calls().lines().filter(|l| l.ends_with(call)).count(),
+            1,
+            "{call}"
+        );
+    }
     agent.stop().await;
 }
 

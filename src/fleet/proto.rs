@@ -7,6 +7,10 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Header every fleet request carries, with the protocol version as value.
 pub const VERSION_HEADER: &str = "x-pooltime-fleet";
 
+/// Header a server that tracks acked commands sets on its `GET commands` answers. Without it
+/// (an older server) commands are handed out once and never again, so an agent need not dedup.
+pub const ACKS_HEADER: &str = "x-pooltime-fleet-acks";
+
 /// Capability name an agent lists for each command kind it can run.
 pub mod capability {
     pub const DISPATCH: &str = "dispatch";
@@ -392,6 +396,32 @@ pub struct QueuedCommand {
     pub command: Command,
 }
 
+/// The query of an agent's `GET commands`. `ack` lists, comma-separated, the ids of commands
+/// the agent has received; its presence (even empty) asks for acked delivery: commands stay in
+/// flight and are handed out again on each poll until acked or answered. An older agent sends
+/// no `ack` and gets each command once.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandPoll {
+    /// Seconds to wait for a command (long poll).
+    pub wait: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ack: Option<String>,
+}
+
+impl CommandPoll {
+    /// The acked ids; `None` from an agent that does not ack.
+    pub fn acks(&self) -> Option<Vec<String>> {
+        self.ack.as_deref().map(|a| {
+            a.split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CommandResult {
@@ -684,5 +714,47 @@ mod tests {
         let r = CommandResult::err("boom");
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(serde_json::from_value::<CommandResult>(v).unwrap(), r);
+    }
+
+    fn poll(query: &str) -> CommandPoll {
+        let uri: axum::http::Uri = format!("/fleet/v1/commands?{query}").parse().unwrap();
+        axum::extract::Query::<CommandPoll>::try_from_uri(&uri)
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn an_old_agents_poll_has_no_acks_and_a_new_one_lists_them() {
+        assert_eq!(poll("wait=25").acks(), None);
+        assert_eq!(poll("wait=25&ack=").acks(), Some(vec![]));
+        assert_eq!(
+            poll("wait=25&ack=c1a-1,c1a-2").acks(),
+            Some(vec!["c1a-1".to_string(), "c1a-2".to_string()])
+        );
+        assert_eq!(poll("ack=c1a-1").wait, 0);
+    }
+
+    #[test]
+    fn an_old_server_ignores_the_ack_field() {
+        // The query an older server parses: only `wait`, unknown fields ignored.
+        #[derive(Deserialize)]
+        struct OldPoll {
+            #[serde(default)]
+            wait: u64,
+        }
+        let uri: axum::http::Uri = "/fleet/v1/commands?wait=25&ack=c1a-1".parse().unwrap();
+        let old = axum::extract::Query::<OldPoll>::try_from_uri(&uri)
+            .unwrap()
+            .0;
+        assert_eq!(old.wait, 25);
+        // And the JSON form round-trips both ways.
+        let new: CommandPoll = serde_json::from_value(json!({"wait": 5})).unwrap();
+        assert_eq!(new.ack, None);
+        let v = serde_json::to_value(CommandPoll {
+            wait: 5,
+            ack: Some("c1".into()),
+        })
+        .unwrap();
+        assert_eq!(v, json!({"wait": 5, "ack": "c1"}));
     }
 }
