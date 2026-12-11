@@ -21,6 +21,7 @@ import platform.Foundation.CFBridgingRetain
 import platform.Foundation.NSData
 import platform.Foundation.NSString
 import platform.Foundation.NSUTF8StringEncoding
+import platform.Foundation.NSUserDefaults
 import platform.Foundation.create
 import platform.Foundation.dataUsingEncoding
 import platform.Security.SecItemAdd
@@ -84,5 +85,29 @@ class KeychainStore(private val service: String = "dev.pooltime.app") : SecureSt
 
     override fun delete(key: String) {
         withQuery(key, emptyList()) { SecItemDelete(it) }
+    }
+
+    /**
+     * Keychain items outlive the app: after an uninstall and reinstall the old fleet token would
+     * still be there. UserDefaults do not survive an uninstall, so a missing marker means this is
+     * a fresh install and every item of [service] is stale.
+     */
+    fun wipeIfFreshInstall(defaults: NSUserDefaults = NSUserDefaults.standardUserDefaults) {
+        if (defaults.boolForKey(INSTALLED_MARKER)) return
+        val dict = CFDictionaryCreateMutable(null, 0.convert(), kCFTypeDictionaryKeyCallBacks.ptr, kCFTypeDictionaryValueCallBacks.ptr)
+        val serviceRef = CFBridgingRetain(service as NSString)
+        try {
+            CFDictionaryAddValue(dict, kSecClass, kSecClassGenericPassword)
+            CFDictionaryAddValue(dict, kSecAttrService, serviceRef)
+            SecItemDelete(dict)
+        } finally {
+            CFRelease(dict)
+            CFRelease(serviceRef)
+        }
+        defaults.setBool(true, forKey = INSTALLED_MARKER)
+    }
+
+    companion object {
+        const val INSTALLED_MARKER = "pooltime.keychain.installed"
     }
 }

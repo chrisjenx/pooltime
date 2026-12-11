@@ -63,3 +63,26 @@ targets:
           fi
           cd "$SRCROOT/.."
           ./gradlew :ui:embedAndSignAppleFrameworkForXcode
+  iosAppUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - iosAppUITests
+    dependencies:
+      - target: iosApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.pooltime.app.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+        SWIFT_VERSION: "5.0"
+        TEST_TARGET_NAME: iosApp
+schemes:
+  iosApp:
+    build:
+      targets:
+        iosApp: all
+    test:
+      targets:
+        - iosAppUITests

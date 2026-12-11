@@ -9,5 +9,5 @@ import org.koin.dsl.module
 
 actual fun platformModule(): Module = module {
     single<FileCache> { IosFileCache() }
-    single<SecureStore> { KeychainStore() }
+    single<SecureStore> { KeychainStore().also { it.wipeIfFreshInstall() } }
 }
