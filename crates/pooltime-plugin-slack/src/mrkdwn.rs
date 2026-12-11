@@ -111,6 +111,14 @@ fn inline(s: &str, links: &Links) -> String {
     out
 }
 
+/// A URL as the target of a Slack `<url|label>` link: the characters that would end or split
+/// the link (`<`, `>`, `|`) percent-encoded.
+fn link_url(url: &str) -> String {
+    url.replace('<', "%3C")
+        .replace('>', "%3E")
+        .replace('|', "%7C")
+}
+
 fn text(s: &str, links: &Links) -> String {
     let mut out = String::new();
     let mut prev = ' ';
@@ -120,7 +128,7 @@ fn text(s: &str, links: &Links) -> String {
         if let Some((label, url, used)) = md_link(rest) {
             out.push_str(
                 &if url.starts_with("http://") || url.starts_with("https://") {
-                    format!("<{}|{}>", url.replace('>', "%3E"), esc(label))
+                    format!("<{}|{}>", link_url(url), esc(label))
                 } else {
                     // Local file links show as names.
                     format!("`{}`", esc(label))
@@ -222,6 +230,12 @@ pub fn is_image(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_targets_cannot_break_out_of_the_link() {
+        let out = mrkdwn("[x](https://e.test/a?b=1&c=<2>|evil)", &Links::default());
+        assert_eq!(out, "<https://e.test/a?b=1&c=%3C2%3E%7Cevil|x>");
+    }
 
     fn links() -> Links {
         Links::new(Some("acme/app".into()), Some("acme"), Some("ACME"))

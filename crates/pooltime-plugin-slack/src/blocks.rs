@@ -348,7 +348,7 @@ pub fn answer_modal(s: &Session, oq: &OpenQuestion) -> Value {
         );
     }
     json!({
-        "type": "modal", "callback_id": "answer_modal",
+        "type": "modal", "callback_id": "answer_modal", "notify_on_close": true,
         "private_metadata": json!({"s": s.session_id, "t": oq.tool_use_id}).to_string(),
         "title": plain("Answer", 24), "submit": plain("Send", 24), "close": plain("Cancel", 24),
         "blocks": blocks,

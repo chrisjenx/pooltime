@@ -514,7 +514,7 @@ impl App {
             }
         }
         if !failed.is_empty() {
-            self.st().saved.undeleted.extend(failed);
+            push_undeleted(&mut self.st().saved.undeleted, failed);
             self.save().await;
         }
         self.save_card(sid).await;
@@ -776,10 +776,20 @@ impl App {
                         serde_json::to_value(&rec).unwrap_or_default(),
                     )
                     .await;
-                {
+                // Two Watch clicks race: the message that lost is deleted, not orphaned.
+                let lost = {
                     let mut st = self.st();
                     st.threads.insert(ts, sid.to_string());
-                    st.watches.insert(sid.to_string(), rec);
+                    let lost = st.watches.insert(sid.to_string(), rec);
+                    if let Some(l) = &lost {
+                        st.threads.remove(&l.ts);
+                    }
+                    lost
+                };
+                if let Some(l) = lost {
+                    let _ = self
+                        .bot("chat.delete", json!({"channel": l.channel, "ts": l.ts}))
+                        .await;
                 }
                 self.wake.notify_one();
                 self.log("info", &format!("watching {sid}"));
@@ -1062,6 +1072,18 @@ impl App {
                         }
                     }
                     (Some("view_submission"), Some("launch_modal")) => self.on_launch(p).await,
+                    // Cancelled: forget the questions cached for its validation.
+                    (Some("view_closed"), Some("answer_modal")) => {
+                        let meta: Value = ptr(p, "/view/private_metadata")
+                            .and_then(|m| serde_json::from_str(&m).ok())
+                            .unwrap_or(Value::Null);
+                        let key = format!(
+                            "{}:{}",
+                            s(&meta, "s").unwrap_or_default(),
+                            s(&meta, "t").unwrap_or_default()
+                        );
+                        self.st().modal_questions.remove(&key);
+                    }
                     _ => {}
                 }
             }
@@ -1364,13 +1386,20 @@ impl App {
             .unwrap_or(Value::Null);
         let sid = s(&meta, "s").unwrap_or_default();
         let tid = s(&meta, "t").unwrap_or_default();
-        self.st().modal_questions.remove(&format!("{sid}:{tid}"));
+        let values = p.pointer("/view/state/values").unwrap_or(&Value::Null);
+        let key = format!("{sid}:{tid}");
+        // The ack already showed the errors and the modal stays open: nothing to do yet, and the
+        // questions stay cached for the corrected submit.
+        let cached = self.st().modal_questions.get(&key).cloned();
+        if cached.is_some_and(|qs| blocks::compose_answers(&qs, values).is_err()) {
+            return;
+        }
+        self.st().modal_questions.remove(&key);
         let qs = match self.live_question(&sid, &tid).await {
             Ok(qs) => qs,
             Err(why) => return self.stale(&sid, why).await,
         };
-        match blocks::compose_answers(&qs, p.pointer("/view/state/values").unwrap_or(&Value::Null))
-        {
+        match blocks::compose_answers(&qs, values) {
             Ok(text) => self.deliver(&sid, &text, None).await,
             Err(_) => {
                 self.note(&sid, "Every question needs an answer; use *Answer…* again.")
@@ -1635,9 +1664,31 @@ pub async fn run_with(mut plugin: Plugin, transport: Option<Arc<dyn Transport>>)
     Ok(())
 }
 
+/// Messages remembered for a later delete retry, at most this many (the oldest go first).
+const MAX_UNDELETED: usize = 500;
+
+fn push_undeleted(list: &mut Vec<Undeleted>, more: Vec<Undeleted>) {
+    list.extend(more);
+    let over = list.len().saturating_sub(MAX_UNDELETED);
+    list.drain(..over);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_delete_retry_list_is_capped() {
+        let item = |i: usize| Undeleted {
+            kind: "bot".into(),
+            channel: "D1".into(),
+            id: i.to_string(),
+        };
+        let mut list = Vec::new();
+        push_undeleted(&mut list, (0..MAX_UNDELETED + 10).map(item).collect());
+        assert_eq!(list.len(), MAX_UNDELETED);
+        assert_eq!(list[0].id, "10", "the oldest went first");
+    }
 
     #[test]
     fn presence_follows_d13() {

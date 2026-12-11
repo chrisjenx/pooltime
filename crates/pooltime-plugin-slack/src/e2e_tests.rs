@@ -394,6 +394,26 @@ async fn answer_opens_the_loading_modal_before_peeking_then_fills_it() {
     until("the ack", || h.acks.lock().unwrap().len() >= 2).await;
     let ack: Value = serde_json::from_str(&h.acks.lock().unwrap()[1]).unwrap();
     assert_eq!(ack["payload"]["response_action"], "errors");
+    // The refused submit ran nothing: the questions are still cached, so a second one is
+    // refused the same way, and no "needs an answer" note was posted.
+    h.frames
+        .send(
+            json!({"envelope_id": "e3b", "type": "interactive", "payload": {
+                "type": "view_submission", "user": {"id": OWNER},
+                "view": {"callback_id": "answer_modal",
+                         "private_metadata": "{\"s\":\"s2\",\"t\":\"tu1\"}",
+                         "state": {"values": {}}}}})
+            .to_string(),
+        )
+        .unwrap();
+    until("the second ack", || h.acks.lock().unwrap().len() >= 3).await;
+    let ack: Value = serde_json::from_str(&h.acks.lock().unwrap()[2]).unwrap();
+    assert_eq!(ack["payload"]["response_action"], "errors");
+    assert!(h
+        .slack
+        .calls("chat.postMessage")
+        .iter()
+        .all(|c| !c.body.to_string().contains("needs an answer")));
 
     // A full answer goes as one "Q = A; …" line.
     h.frames
@@ -410,6 +430,43 @@ async fn answer_opens_the_loading_modal_before_peeking_then_fills_it() {
         .unwrap();
     until("the reply", || !h.replies.lock().unwrap().is_empty()).await;
     assert_eq!(h.replies.lock().unwrap()[0].1, "Fruit? = Pear; Size? = S");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_answer_modal_forgets_its_questions() {
+    let h = start().await;
+    h.waiting("s3", question("s3", vec![q("Fruit?", &["Apple", "Pear"])]));
+    h.card_for("s3").await;
+    h.click("c1", "reply", json!({"s": "s3"}));
+    until("views.update", || !h.slack.calls("views.update").is_empty()).await;
+    let submit = |id: &str| {
+        json!({"envelope_id": id, "type": "interactive", "payload": {
+            "type": "view_submission", "user": {"id": OWNER},
+            "view": {"callback_id": "answer_modal",
+                     "private_metadata": "{\"s\":\"s3\",\"t\":\"tu1\"}",
+                     "state": {"values": {}}}}})
+        .to_string()
+    };
+    h.frames.send(submit("c2")).unwrap();
+    until("the ack", || h.acks.lock().unwrap().len() >= 2).await;
+    let ack: Value = serde_json::from_str(&h.acks.lock().unwrap()[1]).unwrap();
+    assert_eq!(ack["payload"]["response_action"], "errors");
+    h.frames
+        .send(
+            json!({"envelope_id": "c3", "type": "interactive", "payload": {
+                "type": "view_closed", "user": {"id": OWNER},
+                "view": {"callback_id": "answer_modal",
+                         "private_metadata": "{\"s\":\"s3\",\"t\":\"tu1\"}"}}})
+            .to_string(),
+        )
+        .unwrap();
+    until("the close ack", || h.acks.lock().unwrap().len() >= 3).await;
+    // Nothing cached any more: a late submit is not validated in the ack.
+    h.frames.send(submit("c4")).unwrap();
+    until("the last ack", || h.acks.lock().unwrap().len() >= 4).await;
+    let ack: Value = serde_json::from_str(&h.acks.lock().unwrap()[3]).unwrap();
+    assert!(ack.get("payload").is_none(), "{ack}");
     h.shutdown().await;
 }
 
@@ -533,6 +590,17 @@ async fn watch_posts_a_live_message_and_unwatch_deletes_it() {
             .calls("chat.postMessage")
             .iter()
             .any(|c| c.body["text"] == "Watching Job s8")
+    })
+    .await;
+    let n = h.slack.calls("chat.postMessage").len();
+    let watch_ts = format!("100.{n}");
+    // A second Watch replaces the first message instead of orphaning it.
+    h.click("w1b", "watch", json!({"s": "s8"}));
+    until("the first watch message deleted", || {
+        h.slack
+            .calls("chat.delete")
+            .iter()
+            .any(|c| c.body["ts"] == watch_ts.as_str())
     })
     .await;
     let n = h.slack.calls("chat.postMessage").len();

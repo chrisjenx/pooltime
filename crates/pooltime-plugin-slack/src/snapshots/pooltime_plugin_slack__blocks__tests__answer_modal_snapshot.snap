@@ -5,6 +5,7 @@ expression: m
 {
   "type": "modal",
   "callback_id": "answer_modal",
+  "notify_on_close": true,
   "private_metadata": "{\"s\":\"sess-1\",\"t\":\"tu1\"}",
   "title": {
     "type": "plain_text",
