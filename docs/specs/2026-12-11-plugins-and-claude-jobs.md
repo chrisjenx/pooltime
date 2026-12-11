@@ -13,6 +13,14 @@ here changes single mode or fleet mode unless a plugin is enabled.
    you) rebuilt as the first plugin, using only that public protocol, and covering every machine
    and Claude config dir of a fleet instead of one.
 
+**The plugin system belongs to pooltime, not to Slack.** It is a generic extension point: the host
+API is fleet events, session queries and actions, pool data, per-plugin config, secrets and state.
+Nothing in the host, the protocol or the SDK knows about Slack (no Slack types, methods, settings
+or special cases); Claude Jobs is simply the first plugin and talks to pooltime only through the
+public protocol, like any third-party plugin would. Every host feature is justified by being
+useful to plugins in general (a pager, a dashboard, a chat bot for another service), and a test
+for it never mentions Slack.
+
 ## Non-goals
 
 - In-process plugins (dylibs, WASM). No stable Rust ABI, and a crashing plugin must not take the
