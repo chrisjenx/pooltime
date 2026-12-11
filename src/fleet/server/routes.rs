@@ -20,8 +20,8 @@ use super::auth::{Principal, Role};
 use super::placement::PlacementError;
 use super::FleetState;
 use crate::fleet::proto::{
-    capability, Command, CommandResult, MachineReport, PastedImage, QueuedCommand, Snapshot,
-    PROTOCOL_VERSION, VERSION_HEADER,
+    capability, Command, CommandPoll, CommandResult, MachineReport, PastedImage, Snapshot,
+    ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::server::auth::bearer_of;
 
@@ -191,18 +191,18 @@ async fn report(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-struct PollQuery {
-    #[serde(default)]
-    wait: u64,
-}
-
+/// An agent's long poll. One that sends `ack` gets acked delivery (see the registry); one that
+/// doesn't (older) gets each command once. The answer's [`ACKS_HEADER`] tells the agent which.
 async fn poll_commands(
     State(state): State<Shared>,
     headers: HeaderMap,
-    Query(q): Query<PollQuery>,
-) -> Result<Json<Vec<QueuedCommand>>, ApiError> {
+    Query(q): Query<CommandPoll>,
+) -> Result<Response, ApiError> {
     let p = authorize(&state, &headers, Role::Machine)?;
+    let acks = q.acks();
+    if let Some(ids) = &acks {
+        state.registry().ack(&p.name, ids);
+    }
     let deadline = Instant::now() + Duration::from_secs(q.wait.min(60));
     // Each slice counts as a heartbeat, so a long wait never makes the machine look stale.
     let slice = (state.settings.stale_after / 3).max(Duration::from_millis(10));
@@ -211,10 +211,19 @@ async fn poll_commands(
             .registry()
             .touch(&p.name, Instant::now())
             .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "send a report first"))?;
-        let cmds = state.registry().take_commands(&p.name);
+        let cmds = if acks.is_some() {
+            state.registry().deliver(&p.name)
+        } else {
+            state.registry().take_commands(&p.name)
+        };
         let left = deadline.saturating_duration_since(Instant::now());
         if !cmds.is_empty() || left.is_zero() {
-            return Ok(Json(cmds));
+            let mut resp = Json(cmds).into_response();
+            if acks.is_some() {
+                resp.headers_mut()
+                    .insert(ACKS_HEADER, HeaderValue::from_static("1"));
+            }
+            return Ok(resp);
         }
         let _ = tokio::time::timeout(left.min(slice), notify.notified()).await;
     }

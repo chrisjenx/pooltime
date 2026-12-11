@@ -430,6 +430,22 @@ pooltime agent share --off --restore   # also turn each linked folder back into 
 lost. Folders that sharing created and that are still empty are removed. Files were never links, so
 they stay as they are.
 
+## Command delivery
+
+A command from a view (start, stop, remove, pin, rename, reorder, reply, a file) waits on the
+server until the machine's agent picks it up with its next poll. A command survives a lost poll
+answer (a network drop, or the agent restarting mid-poll): the server keeps each command it
+handed out until the agent confirms receipt (it lists the ids on its next poll) or sends the
+result, and hands it out again on every poll until then. The agent remembers the ids it has taken
+and runs each command once, even when it arrives twice. If the agent never confirms, the server
+stops after 5 tries, and the view's request times out as before.
+
+Agents and servers of older versions still work together. An older agent doesn't confirm, so the
+server hands it each command once, as before. An older server ignores the confirmations and hands
+out each command once; the agent sees that the server doesn't track receipts (no
+`x-pooltime-fleet-acks` header) and runs whatever it sends. Command ids include a random part
+picked at each server start, so an id from before a server restart is never reused.
+
 ## Security model
 
 - **TLS with a pinned certificate.** The server speaks only HTTPS, with a self-signed certificate.
@@ -483,7 +499,7 @@ temp dir.
 
 Text you type in a view does travel: a new session's prompt and a peek reply go view → server →
 agent, because that is how they reach the session. The server keeps them in memory only until the
-agent takes the command; its session list is in memory too and is rebuilt from agent reports.
+agent confirms or answers the command; its session list is in memory too and is rebuilt from agent reports.
 
 Inference is separate: each machine's Claude Code talks to the pool that `agent join` (with
 `inference_url`) or `agent setup` pointed it at. Prompts and replies go straight to that pool, never
