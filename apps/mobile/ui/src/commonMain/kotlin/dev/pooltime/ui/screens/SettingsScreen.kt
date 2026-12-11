@@ -94,7 +94,6 @@ fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = koinViewModel()) 
             }
             Gap(16)
             Toggle("Haptic feedback", settings.haptics, vm::setHaptics)
-            Toggle("Notify when a session needs input (while the app is open)", settings.notifications, vm::setNotifications)
             Gap(24)
             OutlinedButton(onClick = { confirmLeave = true }, modifier = Modifier.fillMaxWidth()) {
                 Text("Leave this fleet", color = MaterialTheme.colorScheme.error)

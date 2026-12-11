@@ -144,6 +144,7 @@ fun PooltimeTheme(mode: ThemeMode = ThemeMode.System, content: @Composable () ->
         ThemeMode.Dark -> true
     }
     val scheme: ColorScheme = if (dark) Dark else Light
+    dev.pooltime.ui.platform.SystemBarsEffect(dark)
     androidx.compose.runtime.CompositionLocalProvider(LocalStatusColors provides if (dark) DarkStatus else LightStatus) {
         MaterialTheme(colorScheme = scheme, typography = typography(), shapes = AppShapes, content = content)
     }

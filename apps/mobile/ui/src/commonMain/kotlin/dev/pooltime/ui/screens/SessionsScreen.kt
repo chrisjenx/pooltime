@@ -96,8 +96,6 @@ fun SessionsScreen(
         }
     }
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
-    // Push-to-screen latency: logged once the frame with a new snapshot is composed.
-    SideEffect { ui.updatedAt?.let { debugLog("composed snapshot of $it at ${nowMs()} (+${nowMs() - it} ms)") } }
     Scaffold(
         topBar = {
             Column {
@@ -191,6 +189,9 @@ private fun Counts(ui: SessionsUi, modifier: Modifier) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SessionList(ui: SessionsUi, now: Long, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel) {
+    // Push-to-screen latency: logged when the list composes a new snapshot.
+    val shown = ui.updatedAt
+    SideEffect { shown?.let { debugLog("composed snapshot of $it at ${nowMs()} (+${nowMs() - it} ms)") } }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
         for (sec in ui.sections) {
             val folded = sec.key in ui.collapsed
