@@ -44,7 +44,7 @@
   when: pooltime_install_claude_code | bool
 
 - name: Check whether gh is signed in
-  ansible.builtin.command: gh auth status
+  ansible.builtin.command: gh auth status --hostname github.com
   environment:
     PATH: "{{ pooltime_path }}"
   register: pooltime_gh_status
@@ -52,9 +52,11 @@
   failed_when: false
   when: pooltime_gh_token_file | length > 0
 
+# A headless agent has no unlocked Keychain: keep the token in gh's config file
+# (--insecure-storage), and sign in again when it was in the Keychain.
 - name: Sign gh in with the token file
-  ansible.builtin.command: gh auth login --hostname github.com --with-token
-  args:
+  ansible.builtin.command:
+    argv: "{{ ['gh', 'auth', 'login', '--hostname', 'github.com', '--with-token'] + (['--insecure-storage'] if pooltime_gh_insecure_storage | bool else []) }}"
     stdin: "{{ lookup('ansible.builtin.file', pooltime_gh_token_file) }}"
   environment:
     PATH: "{{ pooltime_path }}"
@@ -63,3 +65,28 @@
   when:
     - pooltime_gh_token_file | length > 0
     - pooltime_gh_status.rc != 0
+      or (pooltime_gh_insecure_storage | bool
+          and 'keyring' in (pooltime_gh_status.stdout ~ pooltime_gh_status.stderr))
+
+- name: Check whether git asks gh for GitHub credentials
+  ansible.builtin.command:
+    argv: [git, config, --global, --get-all, credential.https://github.com.helper]
+  environment:
+    PATH: "{{ pooltime_path }}"
+  register: pooltime_git_helper
+  changed_when: false
+  failed_when: false
+  when:
+    - pooltime_gh_token_file | length > 0
+    - pooltime_gh_setup_git | bool
+
+# git over HTTPS otherwise asks the osxkeychain helper, which a headless agent cannot use.
+- name: Let git use gh's GitHub credentials
+  ansible.builtin.command: gh auth setup-git --hostname github.com
+  environment:
+    PATH: "{{ pooltime_path }}"
+  changed_when: true
+  when:
+    - pooltime_gh_token_file | length > 0
+    - pooltime_gh_setup_git | bool
+    - "'gh auth git-credential' not in pooltime_git_helper.stdout"

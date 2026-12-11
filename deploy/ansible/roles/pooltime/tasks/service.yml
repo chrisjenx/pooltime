@@ -1,39 +1,154 @@
 ---
-# The agent as a launchd agent (dev.pooltime.fleet-agent) in the user's GUI session.
-- name: Check for a GUI session (launchd domain gui/<uid>)
-  ansible.builtin.command:
-    argv: [launchctl, print, "gui/{{ ansible_facts.user_uid }}"]
-  register: pooltime_gui_domain
-  changed_when: false
-  failed_when: false
+# The agent as a background service. Headless (the default): a launchd daemon in
+# /Library/LaunchDaemons running as the user from boot, with no login (needs become: -K).
+# Otherwise: a launchd agent in the user's GUI session, which runs only while they are logged in.
 
-- name: Fail without a GUI session
-  ansible.builtin.fail:
-    msg: >-
-      {{ ansible_facts.user_id }} has no GUI session on {{ inventory_hostname }}, so launchd cannot
-      load the agent service. Turn on automatic login for this user (System Settings > Users &
-      Groups; needs FileVault off) or log in at the console, then re-run.
+# ---- headless (macOS) -----------------------------------------------------------------------------
+- name: Headless agent service
   when:
-    - pooltime_require_gui_session | bool
-    - pooltime_gui_domain.rc != 0
+    - pooltime_service_headless | bool
+    - ansible_facts.system == 'Darwin'
+  block:
+    - name: Look for a login-session agent service to replace
+      ansible.builtin.stat:
+        path: "{{ pooltime_agent_plist }}"
+      register: pooltime_gui_plist_stat
 
-- name: Look for the agent service
-  ansible.builtin.stat:
-    path: "{{ pooltime_agent_plist }}"
-  register: pooltime_agent_plist_stat
+    # Writes the daemon plist to the pooltime home (no root needed) and removes a login-session
+    # agent of the same name; the root steps it prints are the tasks below.
+    - name: Stage the headless service definition
+      ansible.builtin.command:
+        argv: "{{ ['pooltime', 'agent', 'service', 'install', '--headless', '--print'] + pooltime_service_name_args }}"
+      environment: "{{ pooltime_env }}"
+      register: pooltime_service_stage
+      changed_when: pooltime_gui_plist_stat.stat.exists
 
-- name: Install and start the agent service
-  ansible.builtin.command: pooltime agent service install
-  environment: "{{ pooltime_env }}"
-  register: pooltime_service_install
-  changed_when: true
-  when: pooltime_service_reinstall | bool or not pooltime_agent_plist_stat.stat.exists
+    - name: Compare the staged definition with the installed one
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        checksum_algorithm: sha256
+      loop:
+        - "{{ pooltime_agent_staged_plist }}"
+        - "{{ pooltime_agent_daemon_plist }}"
+      register: pooltime_plists
 
-- name: Check that launchd runs the agent
-  ansible.builtin.command:
-    argv: [launchctl, print, "gui/{{ ansible_facts.user_uid }}/{{ pooltime_agent_label }}"]
-  register: pooltime_agent_job
-  changed_when: false
-  retries: 5
-  delay: 2
-  until: pooltime_agent_job.rc == 0 and 'state = running' in pooltime_agent_job.stdout
+    - name: Check whether launchd runs the headless agent
+      ansible.builtin.command:
+        argv: [launchctl, print, "system/{{ pooltime_agent_label }}"]
+      become: true
+      register: pooltime_daemon_loaded
+      changed_when: false
+      failed_when: false
+
+    - name: Install and (re)load the headless service
+      vars:
+        pooltime_staged_sum: "{{ pooltime_plists.results[0].stat.checksum | default('') }}"
+        pooltime_installed_sum: "{{ pooltime_plists.results[1].stat.checksum | default('none') }}"
+      when: >-
+        pooltime_service_reinstall | bool
+        or pooltime_staged_sum != pooltime_installed_sum
+        or pooltime_daemon_loaded.rc != 0
+      become: true
+      block:
+        - name: Unload the running headless agent
+          ansible.builtin.command:
+            argv: [launchctl, bootout, "system/{{ pooltime_agent_label }}"]
+          changed_when: pooltime_unload.rc == 0
+          failed_when: false
+          register: pooltime_unload
+
+        - name: Put the definition in /Library/LaunchDaemons
+          ansible.builtin.copy:
+            src: "{{ pooltime_agent_staged_plist }}"
+            dest: "{{ pooltime_agent_daemon_plist }}"
+            remote_src: true
+            owner: root
+            group: wheel
+            mode: "0644"
+
+        - name: Load the headless agent
+          ansible.builtin.command:
+            argv: [launchctl, bootstrap, system, "{{ pooltime_agent_daemon_plist }}"]
+          register: pooltime_bootstrap
+          changed_when: true
+          # bootstrap can race the teardown of the job it replaces
+          retries: 5
+          delay: 2
+          until: pooltime_bootstrap.rc == 0
+
+    - name: Check that launchd runs the headless agent
+      ansible.builtin.command:
+        argv: [launchctl, print, "system/{{ pooltime_agent_label }}"]
+      become: true
+      register: pooltime_agent_job
+      changed_when: false
+      retries: 5
+      delay: 2
+      until: pooltime_agent_job.rc == 0 and 'state = running' in pooltime_agent_job.stdout
+
+# ---- headless (Linux): the user unit plus lingering, so the user's systemd starts at boot -----------
+- name: Headless agent service (Linux)
+  when:
+    - pooltime_service_headless | bool
+    - ansible_facts.system == 'Linux'
+  block:
+    - name: Look for the agent's user unit
+      ansible.builtin.stat:
+        path: "{{ pooltime_agent_unit }}"
+      register: pooltime_agent_unit_stat
+
+    - name: Install and start the agent's user unit
+      ansible.builtin.command:
+        argv: "{{ ['pooltime', 'agent', 'service', 'install', '--headless', '--print'] + pooltime_service_name_args }}"
+      environment: "{{ pooltime_env }}"
+      changed_when: true
+      when: pooltime_service_reinstall | bool or not pooltime_agent_unit_stat.stat.exists
+
+    - name: Let the user's systemd start at boot
+      ansible.builtin.command:
+        argv: [loginctl, enable-linger, "{{ ansible_facts.user_id }}"]
+        creates: "/var/lib/systemd/linger/{{ ansible_facts.user_id }}"
+      become: true
+
+# ---- login session (pooltime_service_headless: false) ---------------------------------------------
+- name: Login-session agent service
+  when: not (pooltime_service_headless | bool)
+  block:
+    - name: Check for a GUI session (launchd domain gui/<uid>)
+      ansible.builtin.command:
+        argv: [launchctl, print, "gui/{{ ansible_facts.user_uid }}"]
+      register: pooltime_gui_domain
+      changed_when: false
+      failed_when: false
+
+    - name: Fail without a GUI session
+      ansible.builtin.fail:
+        msg: >-
+          {{ ansible_facts.user_id }} has no GUI session on {{ inventory_hostname }}, so launchd
+          cannot load a login-session agent service. Use the headless service
+          (pooltime_service_headless: true), or log in at the console, then re-run.
+      when:
+        - pooltime_require_gui_session | bool
+        - pooltime_gui_domain.rc != 0
+
+    - name: Look for the agent service
+      ansible.builtin.stat:
+        path: "{{ pooltime_agent_plist }}"
+      register: pooltime_agent_plist_stat
+
+    - name: Install and start the agent service
+      ansible.builtin.command:
+        argv: "{{ ['pooltime', 'agent', 'service', 'install'] + pooltime_service_name_args }}"
+      environment: "{{ pooltime_env }}"
+      register: pooltime_service_install
+      changed_when: true
+      when: pooltime_service_reinstall | bool or not pooltime_agent_plist_stat.stat.exists
+
+    - name: Check that launchd runs the agent
+      ansible.builtin.command:
+        argv: [launchctl, print, "gui/{{ ansible_facts.user_uid }}/{{ pooltime_agent_label }}"]
+      register: pooltime_agent_job
+      changed_when: false
+      retries: 5
+      delay: 2
+      until: pooltime_agent_job.rc == 0 and 'state = running' in pooltime_agent_job.stdout

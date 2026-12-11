@@ -51,11 +51,12 @@ Once, at the console (or Screen Sharing):
 
 1. Finish macOS setup and create the user the agent runs as (an administrator, for Homebrew).
 2. **System Settings > General > Sharing > Remote Login:** on, for that user.
-3. **Automatic login** for that user (System Settings > Users & Groups). The agent service is a
-   launchd agent in the user's GUI session, which exists only while the user is logged in; after
-   a reboot without automatic login, the service does not start and `agent service install` over
-   SSH fails. macOS offers automatic login only with FileVault off. If FileVault must stay on,
-   log in at the console after every reboot.
+3. **No automatic login needed.** The agent runs as a headless service (step 6), a launchd
+   daemon that starts at boot with nobody logged in. **FileVault:** with FileVault on, a reboot
+   stops at the disk-unlock screen before anything runs. Unlock it at the console, over SSH where
+   your macOS supports unlocking FileVault that way (Remote Login on), or make planned restarts
+   with `sudo fdesetup authrestart` (unlocks once on the way back up). After a power cut the mini
+   waits at the unlock screen until someone unlocks it.
 4. **System Settings > Energy:** prevent sleep, and start up after a power failure.
 5. Set the host name (`sudo scutil --set LocalHostName mini-1`, likewise `HostName` and
    `ComputerName`) so `mini-1.example.lan` resolves.
@@ -75,11 +76,24 @@ xcode-select --install              # Command Line Tools (git, and Python for An
 eval "$(/opt/homebrew/bin/brew shellenv)"
 brew install git gh jq
 curl -fsSL https://claude.ai/install.sh | bash   # Claude Code in ~/.local/bin
-gh auth login                       # optional: lets views show PRs a session opened
+gh auth login --insecure-storage    # optional: lets views show PRs a session opened
+gh auth setup-git                   # git over HTTPS to GitHub uses gh's token
 ```
 
 Repos the agent offers must be cloned on the mini, with its SSH key (or `gh`) allowed to fetch
 them. Claude Code itself needs no sign-in on an agent: it talks to the pool (step 5).
+
+The headless agent runs without a login session, so the login Keychain stays locked for it:
+
+- `gh` must keep its token in its config file (`--insecure-storage`), not the Keychain. To move
+  an existing login: `gh auth token | gh auth login --with-token --insecure-storage`.
+  `gh auth status` shows where it is kept. (Or give the agent `GH_TOKEN`.)
+- git over HTTPS must not depend on the `osxkeychain` helper: `gh auth setup-git`, or SSH remotes.
+- An SSH key the agent pushes or fetches with must have no passphrase (a key readable only by
+  that user, e.g. a deploy key): a passphrase kept in the Keychain (`UseKeychain`) and the login
+  ssh-agent are not available to it.
+- Claude Code must use the pool (step 5), not a `/login` kept in the Keychain. MCP servers that
+  signed in with OAuth keep their tokens in the Keychain and won't work in agent sessions.
 
 ## 2. Install pooltime
 
@@ -150,17 +164,37 @@ Add `--claude-config-dir DIR` for a non-default config dir.
 ## 6. Run the agent as a service
 
 ```sh
-pooltime agent service install
+pooltime agent service install --headless --print
 ```
 
-It installs `~/Library/LaunchAgents/dev.pooltime.fleet-agent.plist` and loads it into the user's
-GUI session (`gui/<uid>`); the agent starts at login, restarts when it exits and logs to
-`~/.pooltime/logs/fleet-agent.log`. The service keeps the `PATH` of the shell that installed it,
-so run the install from a shell where `claude`, `git`, `gh` and `ssh` resolve (over SSH, a
-non-login shell may lack `/opt/homebrew/bin` and `~/.local/bin`; the playbook sets them).
+As the agent's user (no sudo), this writes the service definition, a launchd daemon running as
+that user from boot, to `~/.pooltime/fleet/dev.pooltime.fleet-agent.plist`, removes a
+login-session agent of the same name if there is one, and prints the root steps. Run them:
 
-Running `pooltime agent service install` again restarts the agent onto changed settings.
-`launchctl print gui/$(id -u)/dev.pooltime.fleet-agent` shows the job's state.
+```sh
+sudo launchctl bootout system/dev.pooltime.fleet-agent    # fails harmlessly when not loaded
+sudo install -m 0644 -o root -g wheel /Users/me/.pooltime/fleet/dev.pooltime.fleet-agent.plist /Library/LaunchDaemons/dev.pooltime.fleet-agent.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/dev.pooltime.fleet-agent.plist
+```
+
+(Without `--print`, `install --headless` runs them through `sudo` itself and asks for the
+password.) The agent then starts at boot with nobody logged in, restarts when it exits and logs
+to `~/.pooltime/logs/fleet-agent.log`. `sudo launchctl print system/dev.pooltime.fleet-agent`
+shows the job's state.
+
+- The service keeps the `PATH` of the shell that ran the install, so run it from a shell where
+  `claude`, `git`, `gh` and `ssh` resolve (over SSH, a non-login shell may lack
+  `/opt/homebrew/bin` and `~/.local/bin`; the playbook sets them).
+- **Rerun the install** (and the root steps) after the pooltime binary moves (e.g. switching
+  install method) or `PATH` should change. Homebrew upgrades keep the same path, and the agent
+  restarts itself onto updates.
+- **Restart onto changed settings:** `sudo launchctl kickstart -k system/dev.pooltime.fleet-agent`.
+- **Remove:** `pooltime agent service uninstall` (through `sudo`; `--print` prints the steps).
+- **A machine someone is always logged in to** can use the login-session service instead:
+  `pooltime agent service install` (no sudo; runs only while that user is logged in).
+- **Linux:** `pooltime agent service install --headless` installs the systemd user unit and runs
+  `loginctl enable-linger` so it starts at boot (`sudo loginctl enable-linger me` if your
+  distribution's policy asks for root).
 
 ## 7. Verify
 
@@ -179,8 +213,9 @@ session with `@mini-1`, open it (that tests `--ssh`) and remove it.
   after it starts and every 6 hours, runs `pooltime update --yes` and restarts onto the new binary.
   Sessions keep running. Source builds never update themselves.
 - **Now, everywhere:** `ansible-playbook install.yml service.yml -e pooltime_upgrade=true
-  -e pooltime_service_reinstall=true`, or on each mini `pooltime update --yes`, then
-  `pooltime agent service install` to restart the agent onto the new binary.
+  -e pooltime_service_reinstall=true -K`, or on each mini `pooltime update --yes`, then
+  `sudo launchctl kickstart -k system/dev.pooltime.fleet-agent` to restart the agent onto the new
+  binary.
 - **Hold a version:** `auto_update = false` in `agent.toml` (`pooltime_auto_update: false`).
 - Claude Code updates itself; the daily compat job in CI warns when a release breaks fleet mode.
 
@@ -221,19 +256,19 @@ export CLAUDE_CONFIG_DIR=/Users/me/.claude-fleet
 mkdir -p "$CLAUDE_CONFIG_DIR"
 pooltime agent join <code>
 pooltime agent set --claude-config-dir /Users/me/.claude-fleet --repo app=/Users/me/git/app
-pooltime agent service install
+pooltime agent service install --headless --name fleettest
 ```
 
 - Every `pooltime` command for that agent needs the same `POOLTIME_HOME`; the service records it.
 - `CLAUDE_CONFIG_DIR` during `agent join` decides where an `inference_url` key is written;
   `--claude-config-dir` makes every session and attach use that dir.
-- The service's launchd label is fixed (`dev.pooltime.fleet-agent`), so one macOS user runs one
-  agent service: a test agent next to a live one needs its own macOS user (with automatic login,
-  or run it in the foreground with `pooltime agent run`).
+- Give its service a name so it runs beside the live agent's:
+  `pooltime agent service install --headless --name fleettest` installs
+  `dev.pooltime.fleet-agent.fleettest` (and `uninstall --name fleettest` removes it).
 - A test fleet server can use its own `POOLTIME_HOME` too; see the
   [remote test runbook](fleet.md#remote-test-runbook).
 
-In Ansible, set `pooltime_home` and `pooltime_claude_config_dir` per host (and
+In Ansible, set `pooltime_home`, `pooltime_claude_config_dir` and `pooltime_service_name` per host (and
 `pooltime_server_home` when the server uses its own home); see the inventory example.
 
 ## Troubleshooting
@@ -242,7 +277,9 @@ In Ansible, set `pooltime_home` and `pooltime_claude_config_dir` per host (and
 |---|---|
 | `agent join`: invalid, used or expired join code | codes last 10 minutes and work once: make a new one |
 | `agent join`: certificate or connection errors | the URL in the code must be reachable from the mini and its host in the server's `--advertise` list |
-| `launchctl bootstrap failed` | the user has no GUI session: automatic login, or log in at the console |
+| `launchctl bootstrap failed` (login-session service) | the user has no GUI session: use `install --headless` |
+| agent offline after a reboot | FileVault waiting to be unlocked; or the service was installed without `--headless` |
+| `gh` or `git push` fail in sessions, but work over SSH | they use the Keychain: `gh auth login --insecure-storage`, `gh auth setup-git`, a key without a passphrase |
 | machine offline in the view | `tail ~/.pooltime/logs/fleet-agent.log` on the mini; `pooltime server tokens` shows it active |
 | sessions don't start | the repo is trusted in that Claude config dir, and `claude` resolves in the service's `PATH` |
 | a view can't open sessions | `--ssh` target set and reachable from the view's machine with your keys |
