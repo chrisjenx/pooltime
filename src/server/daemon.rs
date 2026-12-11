@@ -244,6 +244,8 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
 struct Background {
     tasks: Tasks,
     cache: StatusCache,
+    /// The plugin host (`[plugins]`): stopped first, so plugins get their `shutdown`.
+    plugins: crate::plugins::HostHandle,
     /// The blocking work these tasks started (not the request path's).
     work: crate::background::Work,
 }
@@ -254,6 +256,7 @@ const RELEASE_BOUND: Duration = Duration::from_secs(5);
 impl Background {
     /// Shutting down: stop, and delete the status cache so status lines say `pool down` at once.
     async fn stop(self) {
+        self.plugins.shutdown().await;
         drop(self.tasks);
         self.cache.shutdown().await;
     }
@@ -267,8 +270,26 @@ fn spawn_background(
 ) -> Background {
     // Every task below is started with `background::spawn`, so their blocking work counts here.
     let work = crate::background::Work::new();
+    let plugins = work.enter(|| spawn_plugin_host(&app));
     let (tasks, cache) = work.enter(|| spawn_tasks(app, anthropic, openai, sessions));
-    Background { tasks, cache, work }
+    Background {
+        tasks,
+        cache,
+        plugins,
+        work,
+    }
+}
+
+/// The plugin host: idle until `config.toml` enables a plugin, then runs the enabled ones with
+/// this daemon's fleet server as their session source when it runs one (else `[plugins] source`
+/// decides; see `crate::plugins`).
+fn spawn_plugin_host(app: &AppState) -> crate::plugins::HostHandle {
+    let fleet_dir = app.paths.fleet_dir();
+    let server = app
+        .fleet
+        .as_ref()
+        .map(|h| crate::plugins::source::select::FleetServerRef::hosted(h, &fleet_dir));
+    crate::plugins::spawn_host(app.paths.clone(), server, Default::default())
 }
 
 fn spawn_tasks(
@@ -354,6 +375,7 @@ fn spawn_tasks(
 async fn release(app: &AppState, bg: Option<Background>) {
     let work = async {
         if let Some(bg) = bg {
+            bg.plugins.shutdown().await;
             bg.tasks.stop().await;
             bg.cache.release().await;
             bg.work.idle().await;
