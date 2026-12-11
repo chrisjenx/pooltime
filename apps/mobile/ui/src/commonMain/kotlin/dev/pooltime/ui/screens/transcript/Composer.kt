@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
@@ -64,7 +66,8 @@ fun QuestionCard(call: ToolCall, busy: Boolean, onAnswer: (String) -> Unit) {
     val other = remember(call.id) { mutableStateMapOf<Int, String>() }
     val accent = LocalStatusColors.current.needsInput
     Surface(shape = MaterialTheme.shapes.medium, color = accent.copy(alpha = 0.10f), modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Capped so the conversation above stays in view; long question sets scroll.
+        Column(Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Claude is asking", style = MaterialTheme.typography.labelLarge, color = accent, fontWeight = FontWeight.SemiBold)
             questions.forEachIndexed { i, q ->
                 q.header?.takeIf { it.isNotBlank() && questions.size > 1 }?.let {

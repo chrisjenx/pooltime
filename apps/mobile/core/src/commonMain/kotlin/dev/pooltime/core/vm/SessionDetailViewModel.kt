@@ -76,8 +76,15 @@ class SessionDetailViewModel(
 ) : ViewModel() {
     private val transcriptRepo = TranscriptRepository(connection, sessionId, viewModelScope, log = ::debugLog)
 
-    val transcript: StateFlow<TranscriptUi> = transcriptRepo.state
-        .map { t ->
+    /** Questions and plans answered from here: hidden at once, whatever the transcript says next. */
+    private val answered = MutableStateFlow<Set<String>>(emptySet())
+
+    val transcript: StateFlow<TranscriptUi> = combine(transcriptRepo.state, answered, repo.state) { t, done, sessions ->
+        val waiting = sessions.snapshot?.sessions?.firstOrNull { it.sessionId == sessionId }
+            ?.let { it.state == dev.pooltime.core.proto.SessionState.Blocked || it.status == dev.pooltime.core.proto.SessionStatus.Waiting } ?: true
+        Triple(t, done, waiting)
+    }
+        .map { (t, done, waiting) ->
             val items = buildItems(t.entries)
             TranscriptUi(
                 items = items,
@@ -87,8 +94,9 @@ class SessionDetailViewModel(
                 loadingOlder = t.loadingOlder,
                 link = t.link,
                 unsupported = t.unsupported,
-                question = openQuestion(items),
-                plan = openPlan(items),
+                // Only while the session still waits: an answer may not show up in the transcript.
+                question = openQuestion(items)?.takeIf { waiting && it.id !in done },
+                plan = openPlan(items)?.takeIf { waiting && it.id !in done },
                 receivedAt = t.receivedAt,
             )
         }
@@ -166,7 +174,9 @@ class SessionDetailViewModel(
     /** Answer the open question (or a plan prompt) with [text], as the session's next message. */
     fun answer(text: String) {
         if (text.isBlank()) return
-        act("Answer sent") { repo.reply(sessionId, text.trim()) }
+        val t = transcript.value
+        val id = t.question?.id ?: t.plan?.id
+        act("Answer sent", after = { id?.let { i -> answered.update { it + i } } }) { repo.reply(sessionId, text.trim()) }
     }
 
     /** A file the transcript links to, from the session's machine. */

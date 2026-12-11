@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SmallFloatingActionButton
@@ -64,18 +65,31 @@ fun TranscriptList(
     var unread by remember { mutableIntStateOf(0) }
     var lastCount by remember { mutableIntStateOf(ui.items.size) }
     val canOlder by rememberUpdatedState(ui.canLoadOlder)
+    val count by rememberUpdatedState(ui.items.size)
     val loadOlder by rememberUpdatedState(onLoadOlder)
-    val subagents = remember(ui.subagents, ui.items) { Subagents(ui.subagents, agentResolver(ui), onLoadSubagent) }
+    val subagents = remember { Subagents(onLoadSubagent) }
+    LaunchedEffect(ui.subagents, ui.items) {
+        subagents.items = ui.subagents
+        subagents.agentOf = agentResolver(ui)
+    }
 
-    // The user scrolling up unsticks; reaching the bottom again sticks.
+    // Only the user dragging up unsticks (not our own scrolls); reaching the bottom again sticks.
+    val dragged by list.interactionSource.collectIsDraggedAsState()
     LaunchedEffect(list) {
-        snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (scrolling, more) ->
+        snapshotFlow { list.canScrollForward }.collect { more ->
             if (!more) {
                 stick = true
                 unread = 0
-            } else if (scrolling) {
-                stick = false
             }
+        }
+    }
+    LaunchedEffect(dragged) {
+        if (dragged && list.canScrollForward) stick = false
+    }
+    // The keyboard opening shrinks the list: stay on the newest message.
+    LaunchedEffect(list) {
+        snapshotFlow { list.layoutInfo.viewportSize.height }.distinctUntilChanged().collect {
+            if (stick) list.scrollToItem(count + 1)
         }
     }
     LaunchedEffect(list) {

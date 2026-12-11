@@ -72,9 +72,14 @@ Throwaway server in `$TMPDIR` with fake agent reports; emulator + simulator runs
 Rust work builds on PR #20's `src/fleet/claude/peek.rs` (branch from `origin/main` once #20 has
 merged, otherwise rebase onto it before the PR).
 
+Status: done. Rust in #25 (`feat/fleet-transcript`, on #20), app in `feat/mobile-m2`. The Kotlin
+transcript fixtures were generated from the Rust sample (`claude::transcript::sample`); once #24 and #25
+are both on main, `tests/it/mobile_fixtures.rs` should write them too (drift check).
+
 ### Task M2.1: transcript entries on the agent (TDD)
 - `proto.rs`: `TranscriptEntry`, `Block`, `TranscriptPage {entries, before, after}`; commands
-  `transcript`, `transcript_watch`, `list_commands`, `list_files` with capabilities.
+  `transcript`, `transcript_watch`, `list_files` with capabilities (`/` commands come from the
+  machine report's `resources.commands`, so no `list_commands`).
 - `src/fleet/claude/transcript.rs` (next to `peek.rs`, sharing its lookup and `redact`): JSONL →
   entries, caps, cursors, subagent files. Tests over generated anonymised JSONL (every block and
   tool kind, sidechains, truncated lines, unknown shapes).
@@ -92,8 +97,8 @@ merged, otherwise rebase onto it before the PR).
 - Transcript UI: message list, tool cards, subagent blocks, question sheet, plan approval, "N new".
 
 ### Task M2.4: composer and files
-- `/` and `@` completion (built-ins embedded from `cc_commands.json`; `list_commands`,
-  `list_files`), images, send via reply. File viewer for linked paths.
+- `/` and `@` completion (built-ins embedded from `cc_commands.json`; machine commands from the
+  report; `list_files`), images, send via reply. File viewer for linked paths.
 
 ### Task M2.5: verify (fake agent streaming a scripted transcript), measure event → frame time and
 dropped frames, screenshots, PR

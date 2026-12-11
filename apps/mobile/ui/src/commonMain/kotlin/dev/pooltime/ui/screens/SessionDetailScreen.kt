@@ -190,7 +190,7 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                         ui.gone -> "This session is no longer in the fleet"
                         !canReply -> "This machine's agent can't take replies (update pooltime there)"
                         s.state == SessionState.Blocked -> "Answer ${s.name}…"
-                        else -> "Message ${s.name}… (/ for commands, @ for files)"
+                        else -> "Message, / for commands, @ for files"
                     },
                     onSend = {
                         haptics.confirm()

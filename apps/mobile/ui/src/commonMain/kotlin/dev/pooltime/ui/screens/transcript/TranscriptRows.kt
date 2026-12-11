@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,8 +55,16 @@ import dev.pooltime.ui.theme.Mono
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 
-/** Subagent rows by agent id, and the loader for one not fetched yet. */
-class Subagents(val items: Map<String, List<Item>>, val agentOf: (ToolCall) -> String?, val load: (String) -> Unit)
+/**
+ * Subagent rows by agent id, and the loader for one not fetched yet. One stable instance per
+ * screen whose fields are snapshot state: a new batch updates it without making every row
+ * recompose (only open Agent cards read it).
+ */
+@Stable
+class Subagents(val load: (String) -> Unit) {
+    var items: Map<String, List<Item>> by mutableStateOf(emptyMap())
+    var agentOf: (ToolCall) -> String? by mutableStateOf({ _: ToolCall -> null })
+}
 
 @Composable
 fun ItemRow(item: Item, onLink: LinkHandler, subagents: Subagents, depth: Int = 0) {
