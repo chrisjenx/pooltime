@@ -1,0 +1,9 @@
+---
+# Install pooltime (-e pooltime_upgrade=true to upgrade now; agents also update themselves).
+- name: Install pooltime
+  hosts: fleet_agents
+  tasks:
+    - name: Install pooltime
+      ansible.builtin.import_role:
+        name: pooltime
+        tasks_from: install

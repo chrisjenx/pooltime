@@ -1,0 +1,110 @@
+---
+# Defaults for every task file of the pooltime role. Override them in group_vars/host_vars or the
+# inventory. Every path below is on the mini unless it says "controller" or "server".
+
+# ---- who and where ------------------------------------------------------------------------------
+# The machine's fleet name: 1-64 letters, digits, `-`, `_` or `.`.
+pooltime_machine_name: "{{ inventory_hostname_short }}"
+# pooltime's data directory on the mini. A sandbox/test setup gives it its own, e.g.
+# "{{ ansible_facts.env.HOME }}/.pooltime-fleet-test".
+pooltime_home: "{{ ansible_facts.env.HOME }}/.pooltime"
+# Claude Code's config dir for the agent's sessions; "" means ~/.claude. A sandbox/test setup
+# gives it its own, e.g. "{{ ansible_facts.env.HOME }}/.claude-fleet". No spaces.
+pooltime_claude_config_dir: ""
+# Homebrew prefix: /opt/homebrew on Apple silicon, /usr/local on Intel.
+pooltime_brew_prefix: /opt/homebrew
+# Extra PATH entries (before the system ones) for pooltime and for the agent service, which keeps
+# the PATH it was installed with.
+pooltime_path_extra: []
+
+# ---- bootstrap ----------------------------------------------------------------------------------
+pooltime_bootstrap_clt: true            # Xcode Command Line Tools (needs become)
+pooltime_bootstrap_homebrew: true       # Homebrew via geerlingguy.mac.homebrew (needs become)
+pooltime_brew_packages: [git, gh, jq]
+pooltime_install_claude_code: true      # native installer into ~/.local/bin
+# Controller path of a file holding a GitHub token for `gh auth login --with-token` (may be
+# ansible-vault encrypted). "" skips it. gh lets the view show PRs a session opened.
+pooltime_gh_token_file: ""
+
+# ---- installing pooltime ------------------------------------------------------------------------
+# brew: chrisjenx/tap/pooltime. script: install.sh into ~/.local/bin. cargo: build from git
+# (agents built from source never update themselves).
+pooltime_install_method: brew
+pooltime_upgrade: false                 # true: upgrade to the latest release now
+pooltime_version: ""                    # script only: pin a version, e.g. "1.5.0"
+pooltime_cargo_ref_args: [--branch, main]   # cargo only: --branch/--tag/--rev for the git source
+# Set to true when Homebrew refuses the tap as untrusted (needs a Homebrew with `brew trust`).
+pooltime_brew_trust_tap: false
+
+# ---- the fleet server (delegated tasks) ---------------------------------------------------------
+pooltime_server_host: "{{ groups['fleet_server'][0] }}"
+# The server's POOLTIME_HOME; "" means its ~/.pooltime.
+pooltime_server_home: ""
+# PATH and binary on the server host (the delegated tasks do not see the mini's PATH).
+pooltime_server_path: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
+pooltime_server_bin: pooltime
+# `--url` for add-machine when the default (https://<first advertised host>:3470) is wrong.
+pooltime_join_url: ""
+# true: mint a new code and join again even when the machine looks joined.
+pooltime_force_rejoin: false
+
+# ---- agent settings (pooltime agent set, agent.toml) --------------------------------------------
+# How a view reaches this machine; "" leaves it unset (sessions listed but not openable).
+pooltime_ssh_target: "{{ ansible_facts.user_id }}@{{ inventory_hostname }}"
+# Repos sessions can start in. clone_url is optional: cloned when the path does not exist.
+#   - { name: app, path: /Users/me/git/app, clone_url: "git@github.com:example/app.git" }
+pooltime_repos: []
+pooltime_repo_roots: []                 # e.g. ["/Users/me/git"]
+pooltime_claude_cmd: ""                 # --claude, e.g. a wrapper script; "" keeps the current one
+pooltime_probe: ""                      # --probe; "" keeps the current one
+pooltime_max_sessions: 8
+pooltime_auto_update: true
+
+# ---- inference (pooltime agent setup) -----------------------------------------------------------
+# Only when the fleet server does not hand out inference itself ([fleet] inference_url).
+pooltime_inference_base_url: ""         # e.g. http://fleet.example.lan:3460
+# Controller path of a file holding the pool's proxy key (ansible-vault encrypted). Never printed.
+pooltime_inference_token_file: ""
+
+# ---- service ------------------------------------------------------------------------------------
+# The agent service is a launchd agent in the user's GUI session (gui/<uid>). Fail early when the
+# user has no GUI session (not logged in at the console and no automatic login).
+pooltime_require_gui_session: true
+pooltime_service_reinstall: false       # true: reinstall even when the plist exists
+
+# ---- verify -------------------------------------------------------------------------------------
+# A host with a joined view (`pooltime view join`), and its POOLTIME_HOME ("" = ~/.pooltime).
+pooltime_view_host: "{{ pooltime_server_host }}"
+pooltime_view_home: ""
+pooltime_view_path: "{{ pooltime_server_path }}"
+pooltime_verify_retries: 15
+pooltime_verify_delay: 4
+
+# ---- revoke -------------------------------------------------------------------------------------
+pooltime_revoke_confirm: false          # must be true (-e pooltime_revoke_confirm=true)
+pooltime_revoke_clear_claude_env: false # drop ANTHROPIC_BASE_URL/AUTH_TOKEN from settings.json
+pooltime_revoke_uninstall: false        # also remove pooltime (skipped when a pool service runs)
+
+# ---- derived (not meant to be overridden) -------------------------------------------------------
+pooltime_fleet_dir: "{{ pooltime_home }}/fleet"
+pooltime_agent_toml: "{{ pooltime_fleet_dir }}/agent.toml"
+pooltime_agent_label: dev.pooltime.fleet-agent
+pooltime_agent_plist: "{{ ansible_facts.env.HOME }}/Library/LaunchAgents/{{ pooltime_agent_label }}.plist"
+pooltime_path: >-
+  {{ ([ansible_facts.env.HOME ~ '/.local/bin', ansible_facts.env.HOME ~ '/.cargo/bin',
+       pooltime_brew_prefix ~ '/bin', pooltime_brew_prefix ~ '/sbin']
+      + pooltime_path_extra
+      + ['/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']) | join(':') }}
+# The environment of every pooltime command on the mini. pooltime treats an empty
+# CLAUDE_CONFIG_DIR as unset.
+pooltime_env:
+  PATH: "{{ pooltime_path }}"
+  POOLTIME_HOME: "{{ pooltime_home }}"
+  CLAUDE_CONFIG_DIR: "{{ pooltime_claude_config_dir }}"
+# The environment of delegated commands on the server / view host.
+pooltime_server_env:
+  PATH: "{{ pooltime_server_path }}"
+  POOLTIME_HOME: "{{ pooltime_server_home }}"
+pooltime_view_env:
+  PATH: "{{ pooltime_view_path }}"
+  POOLTIME_HOME: "{{ pooltime_view_home }}"

@@ -1,0 +1,70 @@
+---
+# Install (or, with pooltime_upgrade, upgrade) pooltime on the mini.
+- name: Check the install method
+  ansible.builtin.assert:
+    that: pooltime_install_method in ['brew', 'script', 'cargo']
+    fail_msg: "pooltime_install_method must be brew, script or cargo"
+    quiet: true
+
+- name: Tap chrisjenx/tap
+  community.general.homebrew_tap:
+    name: chrisjenx/tap
+    trust: "{{ true if pooltime_brew_trust_tap | bool else omit }}"
+    path: "{{ pooltime_brew_prefix }}/bin"
+  when: pooltime_install_method == 'brew'
+
+- name: Install pooltime with Homebrew
+  community.general.homebrew:
+    name: chrisjenx/tap/pooltime
+    state: "{{ 'latest' if pooltime_upgrade | bool else 'present' }}"
+    update_homebrew: "{{ pooltime_upgrade | bool }}"
+    path: "{{ pooltime_brew_prefix }}/bin"
+  when: pooltime_install_method == 'brew'
+
+- name: Install pooltime with the install script (~/.local/bin)
+  ansible.builtin.shell: |
+    set -o pipefail
+    curl -fsSL https://raw.githubusercontent.com/chrisjenx/pooltime/main/install.sh | sh
+  args:
+    executable: /bin/bash
+    creates: "{{ omit if pooltime_upgrade | bool else ansible_facts.env.HOME ~ '/.local/bin/pooltime' }}"
+  environment:
+    PATH: "{{ pooltime_path }}"
+    POOLTIME_VERSION: "{{ pooltime_version }}"
+  when: pooltime_install_method == 'script'
+
+- name: Install a Rust toolchain for cargo builds
+  community.general.homebrew:
+    name: rust
+    state: present
+    path: "{{ pooltime_brew_prefix }}/bin"
+  when: pooltime_install_method == 'cargo'
+
+- name: Build and install pooltime from git with cargo (~/.cargo/bin)
+  ansible.builtin.command:
+    argv: "{{ ['cargo', 'install', '--locked', '--git', 'https://github.com/chrisjenx/pooltime']
+              + pooltime_cargo_ref_args + (['--force'] if pooltime_upgrade | bool else []) + ['pooltime'] }}"
+    creates: "{{ omit if pooltime_upgrade | bool else ansible_facts.env.HOME ~ '/.cargo/bin/pooltime' }}"
+  environment:
+    PATH: "{{ pooltime_path }}"
+  when: pooltime_install_method == 'cargo'
+
+- name: Read the installed version
+  ansible.builtin.command: pooltime --version
+  environment: "{{ pooltime_env }}"
+  register: pooltime_installed_version
+  changed_when: false
+
+- name: Check that this pooltime has fleet mode
+  ansible.builtin.command: pooltime agent --help
+  environment: "{{ pooltime_env }}"
+  register: pooltime_has_agent
+  changed_when: false
+  failed_when: false
+
+- name: Fail when the installed pooltime has no fleet agent
+  ansible.builtin.fail:
+    msg: >-
+      {{ pooltime_installed_version.stdout }} has no `pooltime agent` (fleet mode). Install a
+      release that has it (pooltime_upgrade=true) or build it (pooltime_install_method=cargo).
+  when: pooltime_has_agent.rc != 0

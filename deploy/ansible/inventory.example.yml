@@ -1,0 +1,28 @@
+---
+# Copy to inventory.yml (gitignored) and fill in your hosts. Placeholders only in this file.
+all:
+  children:
+    # The host that holds the fleet server's files (fleet.db, tls/). Join codes are minted and
+    # tokens revoked here. It can be the controller itself:
+    #   localhost: { ansible_connection: local }
+    fleet_server:
+      hosts:
+        fleet.example.lan:
+          ansible_user: me
+          # pooltime_server_home: /Users/me/.pooltime-fleet   # when the server uses its own home
+    # The Mac minis that become agents.
+    fleet_agents:
+      hosts:
+        mini-1.example.lan:
+          ansible_user: me
+          # pooltime_machine_name: mini-1      # default: the short host name
+        mini-2.example.lan:
+          ansible_user: me
+        # A sandbox/test agent: a separate macOS user with its own pooltime and Claude config
+        # dirs, so the live setup on that machine is not touched.
+        # mini-3-test:
+        #   ansible_host: mini-3.example.lan
+        #   ansible_user: fleettest
+        #   pooltime_machine_name: mini-3-test
+        #   pooltime_home: /Users/fleettest/.pooltime-fleet-test
+        #   pooltime_claude_config_dir: /Users/fleettest/.claude-fleet

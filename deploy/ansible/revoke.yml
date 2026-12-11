@@ -1,0 +1,10 @@
+---
+# Remove minis from the fleet. Always limit it and confirm:
+#   ansible-playbook revoke.yml -l mini-1.example.lan -e pooltime_revoke_confirm=true
+- name: Revoke agents
+  hosts: fleet_agents
+  tasks:
+    - name: Revoke
+      ansible.builtin.import_role:
+        name: pooltime
+        tasks_from: revoke

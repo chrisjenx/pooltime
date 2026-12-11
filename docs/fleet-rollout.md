@@ -1,0 +1,248 @@
+# Fleet rollout: Mac minis as agents
+
+A runbook for turning new Mac minis into fleet agents (`pooltime agent`) that report to a fleet
+server you already run. [Fleet mode](fleet.md) explains the pieces; this page is the order of
+work, by hand and with the Ansible playbooks in [`deploy/ansible/`](../deploy/ansible/README.md).
+
+`mini-1`, `fleet.example.lan`, `me` and `/Users/me` are placeholders.
+
+> **Fleet mode needs pooltime 1.5.0 or later** (the first release with it). Check with
+> `pooltime agent --help` after installing. Until that release is out, build from source
+> (`pooltime_install_method: cargo` in Ansible, or `cargo install`, see [Install](install.md));
+> source builds never update themselves.
+
+## Overview
+
+| Step | Where | By hand | Ansible |
+|---|---|---|---|
+| 1. Prepare the mini | mini (console once, then SSH) | [Prepare each mini](#1-prepare-each-mini) | `bootstrap.yml` |
+| 2. Install pooltime | mini | [Install pooltime](#2-install-pooltime) | `install.yml` |
+| 3. Join | server, then mini, within 10 minutes | [Join](#3-join-the-fleet) | `join.yml` |
+| 4. Configure | mini | [Configure](#4-configure-the-agent) | `configure.yml` |
+| 5. Inference | mini | [Inference](#5-inference) | `configure.yml` |
+| 6. Service | mini | [Service](#6-run-the-agent-as-a-service) | `service.yml` |
+| 7. Verify | a host with a view | [Verify](#7-verify) | `verify.yml` |
+
+`site.yml` runs steps 1 to 7 in order and is safe to re-run.
+
+## 0. Before the hardware arrives
+
+On the fleet server (the host that holds `~/.pooltime/fleet/`, or the `POOLTIME_HOME` it runs
+with):
+
+- It advertises a name every mini can reach, and that name is in its certificate:
+  `pooltime server run --bind 0.0.0.0 --advertise fleet.example.lan` (or the same options in
+  `pooltime server service install`, or `[fleet] advertise` when it runs inside `pooltime serve`).
+  A join code carries `https://<first advertised host>:3470`; `add-machine --url` overrides it.
+- Decide how the minis reach inference:
+  - **The server hands it out:** `pooltime serve` with `[fleet] inference_url` set. Each machine
+    that joins gets its own proxy key, written into its Claude Code `settings.json` by `agent join`.
+    Nothing to do in step 5.
+  - **A shared key:** each mini runs `pooltime agent setup` with the pool's `proxy_key` (step 5).
+    Keep the key in a file (for Ansible, encrypted with `ansible-vault`), never on a command line.
+- A view is joined somewhere you can run `pooltime view --json` (your laptop, or the server):
+  `pooltime server add-view laptop` on the server, `pooltime view join <code>` on the laptop.
+- Pick the macOS user the agent runs as on each mini, its repos, and the SSH target a view uses
+  to open sessions there (`me@mini-1.example.lan`).
+
+## 1. Prepare each mini
+
+Once, at the console (or Screen Sharing):
+
+1. Finish macOS setup and create the user the agent runs as (an administrator, for Homebrew).
+2. **System Settings > General > Sharing > Remote Login:** on, for that user.
+3. **Automatic login** for that user (System Settings > Users & Groups). The agent service is a
+   launchd agent in the user's GUI session, which exists only while the user is logged in; after
+   a reboot without automatic login, the service does not start and `agent service install` over
+   SSH fails. macOS offers automatic login only with FileVault off. If FileVault must stay on,
+   log in at the console after every reboot.
+4. **System Settings > Energy:** prevent sleep, and start up after a power failure.
+5. Set the host name (`sudo scutil --set LocalHostName mini-1`, likewise `HostName` and
+   `ComputerName`) so `mini-1.example.lan` resolves.
+
+From your workstation:
+
+```sh
+ssh-copy-id me@mini-1.example.lan
+ssh me@mini-1.example.lan true      # no password prompt
+```
+
+Then on the mini (or `ansible-playbook bootstrap.yml -K`):
+
+```sh
+xcode-select --install              # Command Line Tools (git, and Python for Ansible)
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+eval "$(/opt/homebrew/bin/brew shellenv)"
+brew install git gh jq
+curl -fsSL https://claude.ai/install.sh | bash   # Claude Code in ~/.local/bin
+gh auth login                       # optional: lets views show PRs a session opened
+```
+
+Repos the agent offers must be cloned on the mini, with its SSH key (or `gh`) allowed to fetch
+them. Claude Code itself needs no sign-in on an agent: it talks to the pool (step 5).
+
+## 2. Install pooltime
+
+```sh
+brew install chrisjenx/tap/pooltime
+pooltime agent --help               # must list join, run, set, setup, service
+```
+
+Or the install script (into `~/.local/bin`) or `cargo install`; see [Install](install.md).
+
+## 3. Join the fleet
+
+A join code is single-use and expires 10 minutes after it is made, so make it right before
+joining. On the server:
+
+```sh
+pooltime server add-machine mini-1  # prints the code on stdout; add --url URL if needed
+```
+
+On the mini, within 10 minutes:
+
+```sh
+pooltime agent join <code>
+```
+
+- The code is a secret until used: don't paste it into chat or tickets. Joining exchanges it for a
+  token kept in `~/.pooltime/fleet/agent.toml` (mode 0600).
+- `agent join` asks about [shared Claude files](fleet.md#shared-claude-files) only on a terminal.
+  Run `pooltime agent share` later to turn sharing on.
+- With `[fleet] inference_url` on the server, `agent join` also writes the machine's own proxy key
+  into Claude Code's `settings.json` (in `CLAUDE_CONFIG_DIR` when set, else `~/.claude`).
+- Joining again with a new code replaces the machine: the earlier token of that name (and its
+  proxy key) is revoked. Don't re-join a working machine just to be sure.
+- `pooltime server tokens` on the server lists `mini-1  machine  active` once it has joined.
+
+## 4. Configure the agent
+
+```sh
+pooltime agent set --repo app=/Users/me/git/app --repo-root /Users/me/git --ssh me@mini-1.example.lan
+```
+
+- `--repo` and `--repo-root` replace their lists; give all of them each time.
+- `--ssh` is how a view reaches this mini for `claude attach`. Check it from your workstation:
+  `ssh me@mini-1.example.lan true`.
+- `--claude-config-dir DIR` when Claude Code here does not use `~/.claude` (see
+  [Sandboxed setups](#sandboxed-and-test-setups)).
+- `max_sessions` and `auto_update` have no flag: edit `~/.pooltime/fleet/agent.toml`.
+- Trust each repo once: `cd ~/git/app && claude`, accept the workspace prompt, quit. Sessions
+  refuse to start in an untrusted folder. (With a custom config dir, run it as
+  `CLAUDE_CONFIG_DIR=/Users/me/.claude-fleet claude`.)
+
+A running agent reads these settings when it starts: restart it after changing them (step 6).
+
+## 5. Inference
+
+Skip this when the server sets `[fleet] inference_url` (step 3 did it). Otherwise, with the pool's
+proxy key in a file on the mini:
+
+```sh
+pooltime agent setup --base-url http://fleet.example.lan:3460 --auth-token-file ~/pool-key
+rm ~/pool-key
+```
+
+It writes `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` into the `env` block of Claude Code's
+`settings.json` and never prints the token. Background sessions read the gateway only from there.
+Add `--claude-config-dir DIR` for a non-default config dir.
+
+## 6. Run the agent as a service
+
+```sh
+pooltime agent service install
+```
+
+It installs `~/Library/LaunchAgents/dev.pooltime.fleet-agent.plist` and loads it into the user's
+GUI session (`gui/<uid>`); the agent starts at login, restarts when it exits and logs to
+`~/.pooltime/logs/fleet-agent.log`. The service keeps the `PATH` of the shell that installed it,
+so run the install from a shell where `claude`, `git`, `gh` and `ssh` resolve (over SSH, a
+non-login shell may lack `/opt/homebrew/bin` and `~/.local/bin`; the playbook sets them).
+
+Running `pooltime agent service install` again restarts the agent onto changed settings.
+`launchctl print gui/$(id -u)/dev.pooltime.fleet-agent` shows the job's state.
+
+## 7. Verify
+
+On the host with a joined view:
+
+```sh
+pooltime view --json | jq '.machines[] | select(.name == "mini-1") | {online, pooltime_version, cc_version}'
+```
+
+`online: true` means the agent reported in the last 15 seconds. Then open `pooltime view`, start a
+session with `@mini-1`, open it (that tests `--ssh`) and remove it.
+
+## Upgrades
+
+- **Automatic:** with `auto_update = true` (the default) the agent checks for a release a minute
+  after it starts and every 6 hours, runs `pooltime update --yes` and restarts onto the new binary.
+  Sessions keep running. Source builds never update themselves.
+- **Now, everywhere:** `ansible-playbook install.yml service.yml -e pooltime_upgrade=true
+  -e pooltime_service_reinstall=true`, or on each mini `pooltime update --yes`, then
+  `pooltime agent service install` to restart the agent onto the new binary.
+- **Hold a version:** `auto_update = false` in `agent.toml` (`pooltime_auto_update: false`).
+- Claude Code updates itself; the daily compat job in CI warns when a release breaks fleet mode.
+
+## Revoke and tear down
+
+On the server, take the machine's token away (it stops at its next request):
+
+```sh
+pooltime server revoke mini-1 --role machine
+```
+
+On the mini:
+
+```sh
+pooltime agent service uninstall
+rm ~/.pooltime/fleet/agent.toml ~/.pooltime/fleet/agent-server.pem
+```
+
+- With `[fleet] inference_url`, revoking also takes the machine's proxy key away. A key from
+  `agent setup` is the pool's shared `proxy_key`; remove `ANTHROPIC_BASE_URL` and
+  `ANTHROPIC_AUTH_TOKEN` from the mini's `settings.json` (or rotate the pool's key).
+- Remove pooltime itself only when no pool service runs there (`pooltime service status`):
+  `brew uninstall pooltime`.
+- To move a mini to a new name, revoke the old name and join under the new one.
+
+Ansible: `ansible-playbook revoke.yml -l mini-1.example.lan -e pooltime_revoke_confirm=true`
+(add `-e pooltime_revoke_clear_claude_env=true` and `-e pooltime_revoke_uninstall=true` as
+needed).
+
+## Sandboxed and test setups
+
+To try an agent on a machine without touching its live pooltime or Claude Code, give it its own
+directories:
+
+```sh
+export POOLTIME_HOME=/Users/me/.pooltime-fleet-test
+export CLAUDE_CONFIG_DIR=/Users/me/.claude-fleet
+mkdir -p "$CLAUDE_CONFIG_DIR"
+pooltime agent join <code>
+pooltime agent set --claude-config-dir /Users/me/.claude-fleet --repo app=/Users/me/git/app
+pooltime agent service install
+```
+
+- Every `pooltime` command for that agent needs the same `POOLTIME_HOME`; the service records it.
+- `CLAUDE_CONFIG_DIR` during `agent join` decides where an `inference_url` key is written;
+  `--claude-config-dir` makes every session and attach use that dir.
+- The service's launchd label is fixed (`dev.pooltime.fleet-agent`), so one macOS user runs one
+  agent service: a test agent next to a live one needs its own macOS user (with automatic login,
+  or run it in the foreground with `pooltime agent run`).
+- A test fleet server can use its own `POOLTIME_HOME` too; see the
+  [remote test runbook](fleet.md#remote-test-runbook).
+
+In Ansible, set `pooltime_home` and `pooltime_claude_config_dir` per host (and
+`pooltime_server_home` when the server uses its own home); see the inventory example.
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| `agent join`: invalid, used or expired join code | codes last 10 minutes and work once: make a new one |
+| `agent join`: certificate or connection errors | the URL in the code must be reachable from the mini and its host in the server's `--advertise` list |
+| `launchctl bootstrap failed` | the user has no GUI session: automatic login, or log in at the console |
+| machine offline in the view | `tail ~/.pooltime/logs/fleet-agent.log` on the mini; `pooltime server tokens` shows it active |
+| sessions don't start | the repo is trusted in that Claude config dir, and `claude` resolves in the service's `PATH` |
+| a view can't open sessions | `--ssh` target set and reachable from the view's machine with your keys |

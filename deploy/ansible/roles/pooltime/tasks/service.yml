@@ -1,0 +1,39 @@
+---
+# The agent as a launchd agent (dev.pooltime.fleet-agent) in the user's GUI session.
+- name: Check for a GUI session (launchd domain gui/<uid>)
+  ansible.builtin.command:
+    argv: [launchctl, print, "gui/{{ ansible_facts.user_uid }}"]
+  register: pooltime_gui_domain
+  changed_when: false
+  failed_when: false
+
+- name: Fail without a GUI session
+  ansible.builtin.fail:
+    msg: >-
+      {{ ansible_facts.user_id }} has no GUI session on {{ inventory_hostname }}, so launchd cannot
+      load the agent service. Turn on automatic login for this user (System Settings > Users &
+      Groups; needs FileVault off) or log in at the console, then re-run.
+  when:
+    - pooltime_require_gui_session | bool
+    - pooltime_gui_domain.rc != 0
+
+- name: Look for the agent service
+  ansible.builtin.stat:
+    path: "{{ pooltime_agent_plist }}"
+  register: pooltime_agent_plist_stat
+
+- name: Install and start the agent service
+  ansible.builtin.command: pooltime agent service install
+  environment: "{{ pooltime_env }}"
+  register: pooltime_service_install
+  changed_when: true
+  when: pooltime_service_reinstall | bool or not pooltime_agent_plist_stat.stat.exists
+
+- name: Check that launchd runs the agent
+  ansible.builtin.command:
+    argv: [launchctl, print, "gui/{{ ansible_facts.user_uid }}/{{ pooltime_agent_label }}"]
+  register: pooltime_agent_job
+  changed_when: false
+  retries: 5
+  delay: 2
+  until: pooltime_agent_job.rc == 0 and 'state = running' in pooltime_agent_job.stdout

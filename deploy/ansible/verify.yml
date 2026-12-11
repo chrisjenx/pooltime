@@ -1,0 +1,9 @@
+---
+# Each mini shows online in `pooltime view --json` (run on pooltime_view_host).
+- name: Verify the agents
+  hosts: fleet_agents
+  tasks:
+    - name: Verify
+      ansible.builtin.import_role:
+        name: pooltime
+        tasks_from: verify

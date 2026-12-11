@@ -1,0 +1,9 @@
+---
+# Mint a join code on the fleet server and redeem it on each mini that has not joined yet.
+- name: Join the fleet
+  hosts: fleet_agents
+  tasks:
+    - name: Join
+      ansible.builtin.import_role:
+        name: pooltime
+        tasks_from: join

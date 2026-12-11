@@ -1,0 +1,14 @@
+---
+# Everything for a new mini, in order. Safe to re-run: joined machines are not joined again.
+- name: Bootstrap
+  ansible.builtin.import_playbook: bootstrap.yml
+- name: Install
+  ansible.builtin.import_playbook: install.yml
+- name: Join
+  ansible.builtin.import_playbook: join.yml
+- name: Configure
+  ansible.builtin.import_playbook: configure.yml
+- name: Service
+  ansible.builtin.import_playbook: service.yml
+- name: Verify
+  ansible.builtin.import_playbook: verify.yml

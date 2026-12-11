@@ -1,0 +1,65 @@
+---
+# Homebrew, command-line tools and Claude Code on a mini. Needs facts (run after bootstrap_clt).
+- name: Check that the host is macOS
+  ansible.builtin.assert:
+    that: ansible_facts.system == 'Darwin'
+    fail_msg: These tasks target macOS (Mac minis); see docs/fleet.md for Linux agents.
+    quiet: true
+
+- name: Look for Homebrew
+  ansible.builtin.stat:
+    path: "{{ pooltime_brew_prefix }}/bin/brew"
+  register: pooltime_brew_bin
+
+- name: Install Homebrew (geerlingguy.mac.homebrew)
+  ansible.builtin.include_role:
+    name: geerlingguy.mac.homebrew
+  vars:
+    homebrew_prefix: "{{ pooltime_brew_prefix }}"
+    homebrew_installed_packages: []
+    homebrew_cask_apps: []
+    homebrew_taps: []
+    homebrew_use_brewfile: false
+    homebrew_upgrade_all_packages: false
+  when:
+    - pooltime_bootstrap_homebrew | bool
+    - not pooltime_brew_bin.stat.exists
+
+- name: Install command-line tools with Homebrew
+  community.general.homebrew:
+    name: "{{ pooltime_brew_packages }}"
+    state: present
+    path: "{{ pooltime_brew_prefix }}/bin"
+  when: pooltime_brew_packages | length > 0
+
+- name: Install Claude Code (native installer, ~/.local/bin/claude)
+  ansible.builtin.shell: |
+    set -o pipefail
+    curl -fsSL https://claude.ai/install.sh | bash
+  args:
+    executable: /bin/bash
+    creates: "{{ ansible_facts.env.HOME }}/.local/bin/claude"
+  environment:
+    PATH: "{{ pooltime_path }}"
+  when: pooltime_install_claude_code | bool
+
+- name: Check whether gh is signed in
+  ansible.builtin.command: gh auth status
+  environment:
+    PATH: "{{ pooltime_path }}"
+  register: pooltime_gh_status
+  changed_when: false
+  failed_when: false
+  when: pooltime_gh_token_file | length > 0
+
+- name: Sign gh in with the token file
+  ansible.builtin.command: gh auth login --hostname github.com --with-token
+  args:
+    stdin: "{{ lookup('ansible.builtin.file', pooltime_gh_token_file) }}"
+  environment:
+    PATH: "{{ pooltime_path }}"
+  no_log: true
+  changed_when: true
+  when:
+    - pooltime_gh_token_file | length > 0
+    - pooltime_gh_status.rc != 0

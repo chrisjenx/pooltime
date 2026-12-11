@@ -3,3 +3,12 @@
 .claude/worktrees/
 *.pending-snap
 *.snap.new
+
+# Ansible: the real inventory, vars and secrets stay local (examples are committed).
+/deploy/ansible/inventory.yml
+/deploy/ansible/group_vars/*.yml
+!/deploy/ansible/group_vars/*.example.yml
+/deploy/ansible/host_vars/
+/deploy/ansible/secrets/
+/deploy/ansible/.vault-pass*
+/deploy/ansible/.venv/

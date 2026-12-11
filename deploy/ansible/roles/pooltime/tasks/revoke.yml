@@ -1,0 +1,102 @@
+---
+# Take the machine out of the fleet: revoke its token on the server, stop and remove the agent
+# service, forget the server. Optionally clear the gateway from Claude Code and remove pooltime.
+- name: Require confirmation
+  ansible.builtin.assert:
+    that: pooltime_revoke_confirm | bool
+    fail_msg: "Revoking removes {{ pooltime_machine_name }} from the fleet; pass -e pooltime_revoke_confirm=true."
+    quiet: true
+
+- name: Revoke the machine's token on the server
+  ansible.builtin.command:
+    argv: ["{{ pooltime_server_bin }}", server, revoke, "{{ pooltime_machine_name }}", --role, machine]
+  environment: "{{ pooltime_server_env }}"
+  delegate_to: "{{ pooltime_server_host }}"
+  throttle: 1
+  register: pooltime_revoke
+  changed_when: pooltime_revoke.rc == 0
+  failed_when: pooltime_revoke.rc > 1   # 1: no active token by that name
+
+- name: Look for pooltime on the mini
+  ansible.builtin.command: pooltime --version
+  environment: "{{ pooltime_env }}"
+  register: pooltime_present
+  changed_when: false
+  failed_when: false
+
+- name: Stop and remove the agent service
+  ansible.builtin.command: pooltime agent service uninstall
+  environment: "{{ pooltime_env }}"
+  register: pooltime_service_uninstall
+  changed_when: "'agent service removed' in pooltime_service_uninstall.stdout"
+  when: pooltime_present.rc == 0
+
+- name: Forget the server (agent.toml and its pinned certificate)
+  ansible.builtin.file:
+    path: "{{ pooltime_fleet_dir }}/{{ item }}"
+    state: absent
+  loop: [agent.toml, agent-server.pem]
+
+- name: Clear the gateway from Claude Code's settings.json
+  when: pooltime_revoke_clear_claude_env | bool
+  vars:
+    pooltime_settings_path: >-
+      {{ (pooltime_claude_config_dir if pooltime_claude_config_dir | length > 0
+          else ansible_facts.env.HOME ~ '/.claude') ~ '/settings.json' }}
+  block:
+    - name: Look for settings.json
+      ansible.builtin.stat:
+        path: "{{ pooltime_settings_path }}"
+      register: pooltime_settings_stat
+
+    - name: Read settings.json
+      ansible.builtin.slurp:
+        src: "{{ pooltime_settings_path }}"
+      register: pooltime_settings_raw
+      no_log: true
+      when: pooltime_settings_stat.stat.exists
+
+    - name: Drop ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN
+      vars:
+        pooltime_settings: "{{ pooltime_settings_raw.content | b64decode | from_json }}"
+        pooltime_env_kept: >-
+          {{ (pooltime_settings.env | default({})) | dict2items
+             | rejectattr('key', 'in', ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN'])
+             | items2dict }}
+      ansible.builtin.copy:
+        content: "{{ pooltime_settings | combine({'env': pooltime_env_kept}) | to_nice_json(indent=2) }}\n"
+        dest: "{{ pooltime_settings_path }}"
+        mode: "0600"
+      no_log: true
+      when: pooltime_settings_stat.stat.exists
+
+- name: Look for a pool service on the mini
+  ansible.builtin.stat:
+    path: "{{ ansible_facts.env.HOME }}/Library/LaunchAgents/dev.pooltime.daemon.plist"
+  register: pooltime_daemon_plist
+  when: pooltime_revoke_uninstall | bool
+
+- name: Keep pooltime while a pool service uses it
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }} runs a pooltime pool service; pooltime stays installed."
+  when:
+    - pooltime_revoke_uninstall | bool
+    - pooltime_daemon_plist.stat.exists
+
+- name: Remove pooltime
+  when:
+    - pooltime_revoke_uninstall | bool
+    - not pooltime_daemon_plist.stat.exists
+  block:
+    - name: Uninstall the Homebrew formula
+      community.general.homebrew:
+        name: chrisjenx/tap/pooltime
+        state: absent
+        path: "{{ pooltime_brew_prefix }}/bin"
+      when: pooltime_install_method == 'brew'
+
+    - name: Remove the script- or cargo-installed binary
+      ansible.builtin.file:
+        path: "{{ ansible_facts.env.HOME ~ ('/.local/bin/pooltime' if pooltime_install_method == 'script' else '/.cargo/bin/pooltime') }}"
+        state: absent
+      when: pooltime_install_method in ['script', 'cargo']

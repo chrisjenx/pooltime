@@ -89,7 +89,8 @@ works once and expires after 10 minutes. The URL defaults to `https://<first adv
 
 ### 2. Each agent
 
-On each machine that runs sessions:
+On each machine that runs sessions (for many Macs at once, see [Fleet rollout](fleet-rollout.md),
+with Ansible playbooks):
 
 ```sh
 pooltime agent join <code from add-machine>

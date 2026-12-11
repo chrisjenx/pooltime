@@ -1,0 +1,26 @@
+---
+# Xcode Command Line Tools, before facts: Ansible's Python on a fresh Mac is a stub that asks for
+# them. `raw` needs no Python. Runs with become (softwareupdate needs root).
+- name: Install the Xcode Command Line Tools when missing
+  ansible.builtin.raw: |
+    if xcode-select -p >/dev/null 2>&1; then echo "clt: present"; exit 0; fi
+    flag=/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+    touch "$flag"
+    label=$(softwareupdate -l 2>/dev/null \
+      | sed -n 's/^[[:space:]]*\* Label: \(Command Line Tools.*\)$/\1/p' | sort -V | tail -n 1)
+    if [ -z "$label" ]; then
+      rm -f "$flag"
+      echo "clt: softwareupdate offers no Command Line Tools" >&2
+      exit 1
+    fi
+    softwareupdate -i "$label" --verbose
+    rc=$?
+    rm -f "$flag"
+    [ "$rc" -eq 0 ] && echo "clt: installed"
+    exit "$rc"
+  args:
+    executable: /bin/bash
+  become: true
+  register: pooltime_clt
+  changed_when: "'clt: installed' in pooltime_clt.stdout"
+  when: pooltime_bootstrap_clt | bool
