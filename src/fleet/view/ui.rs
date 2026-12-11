@@ -11,7 +11,7 @@ use ratatui::Frame;
 use super::app::{App, Pointer};
 use super::model::{
     age, badge_rgb, counts, glyph, pad, pr_cell, pr_tone, row_age, scroll_offset, state_label,
-    summary, truncate, Entry, Head, PrTone, ViewMode,
+    summary, truncate, Entry, Head, PrTone, RowId, ViewMode,
 };
 use crate::fleet::proto::{FleetSession, PrInfo, SessionState};
 use crate::util::human_bytes;
@@ -263,7 +263,7 @@ struct ListView {
     /// (line, column, colour, number, URL) for each single-PR row with a safe link.
     links: Vec<(usize, usize, Option<Color>, u64, String)>,
     lines: Vec<Line<'static>>,
-    ids: Vec<Option<String>>,
+    ids: Vec<Option<RowId>>,
     selected_line: usize,
     /// The group header under the cursor, for the footer.
     selected_head: Option<Head>,
@@ -290,7 +290,7 @@ fn list_has_focus(app: &App) -> bool {
 }
 
 impl ListView {
-    fn push(&mut self, line: Line<'static>, id: Option<String>) {
+    fn push(&mut self, line: Line<'static>, id: Option<RowId>) {
         self.lines.push(line);
         self.ids.push(id);
     }
@@ -313,14 +313,14 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
                     view.push(Line::raw(""), None);
                 }
                 first = false;
-                let id = App::head_id(&h.key);
-                let selected = app.selected.as_deref() == Some(id.as_str());
+                let id = RowId::Header(h.key.clone());
+                let selected = app.selected.as_ref() == Some(&id);
                 if selected {
                     view.selected_line = view.lines.len();
                     view.selected_head = Some(h.clone());
                 }
                 let mut line = header_line(h, selected, selected && focus);
-                if !selected && app.hover.as_deref() == Some(id.as_str()) {
+                if !selected && app.hover.as_ref() == Some(&id) {
                     line.style = Style::new().bg(HOVER);
                 }
                 view.push(line, Some(id));
@@ -328,7 +328,8 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
             Entry::Session(i) => {
                 let s = &app.snap.sessions[*i];
                 let id = &s.info.session_id;
-                let selected = app.selected.as_deref() == Some(id.as_str());
+                let row_id = RowId::session(id);
+                let selected = app.selected.as_ref() == Some(&row_id);
                 if selected {
                     view.selected_line = view.lines.len();
                 }
@@ -349,7 +350,7 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
                     renaming: renaming.map(|n| n.text.as_str()),
                 };
                 let mut line = row(s, &st, &cols, app, now_ms);
-                if !selected && app.hover.as_deref() == Some(id.as_str()) {
+                if !selected && app.hover.as_ref() == Some(&row_id) {
                     line.style = Style::new().bg(HOVER);
                 }
                 if let [pr] = s.info.prs.as_slice() {
@@ -360,7 +361,7 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
                         view.links.push((at, col, fg, pr.number, pr.url.clone()));
                     }
                 }
-                view.push(line, Some(id.clone()));
+                view.push(line, Some(row_id));
             }
         }
     }
@@ -1029,7 +1030,7 @@ struct Model {
 pub struct Hit {
     list: Rect,
     offset: usize,
-    ids: Vec<Option<String>>,
+    ids: Vec<Option<RowId>>,
     pub links: Vec<Link>,
 }
 

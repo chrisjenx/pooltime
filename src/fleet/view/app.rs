@@ -8,8 +8,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventK
 
 use super::input::Input;
 use super::model::{
-    command_suggestions, entries, mention_suggestions, pick_repo, word_at, Entry, Filter, Head,
-    NewSession, Suggestion, Targets, ViewMode,
+    command_suggestions, entries, mention_suggestions, pick_repo, word_at, Entry, Filter, GroupKey,
+    Head, NewSession, RowId, Suggestion, Targets, ViewMode,
 };
 use crate::fleet::proto::{FleetSession, SessionInfo, Snapshot};
 use crate::util::now_ms;
@@ -26,8 +26,6 @@ const REMOVE_GRACE: Duration = Duration::from_secs(20);
 /// after this long or this many keys.
 const REPLY_MAX_AGE: Duration = Duration::from_secs(1);
 const REPLY_MAX_KEYS: usize = 256;
-/// Cursor ids of group headers start with this (session ids never do).
-const HEADER: char = '\u{1}';
 /// The id of the row a new session shows under until the fleet lists it.
 pub const STARTING_ID: &str = "\u{2}starting";
 /// How long that row waits for the fleet to list the session.
@@ -54,10 +52,6 @@ fn ends_reply(key: &KeyEvent) -> bool {
         KeyCode::Char('g') => key.modifiers.contains(KeyModifiers::CONTROL),
         _ => false,
     }
-}
-
-fn header_id(key: &str) -> String {
-    format!("{HEADER}{key}")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,8 +88,8 @@ pub enum Action {
 /// What is under the mouse pointer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pointer {
-    /// A list row: a session id or a group header's id.
-    Row(String),
+    /// A list row: a session or a group header.
+    Row(RowId),
     /// A PR number, with its link.
     Link(String),
     Nothing,
@@ -178,8 +172,8 @@ struct Pending {
 pub struct App {
     pub snap: Snapshot,
     pub connected: bool,
-    /// The cursor: a session id, or a group header's id.
-    pub selected: Option<String>,
+    /// The cursor: a session or a group header.
+    pub selected: Option<RowId>,
     pub input: Input,
     pub finding: bool,
     pub filter_text: Input,
@@ -187,7 +181,7 @@ pub struct App {
     /// The reply typed in the peek box.
     pub reply: Input,
     /// The list row under the mouse pointer.
-    pub hover: Option<String>,
+    pub hover: Option<RowId>,
     /// Images pasted into the new-session prompt and into the reply, by id.
     input_images: Vec<(u32, PathBuf)>,
     reply_images: Vec<(u32, PathBuf)>,
@@ -195,7 +189,7 @@ pub struct App {
     pub renaming: Option<(String, Input)>,
     pub help: bool,
     pub mode: ViewMode,
-    pub collapsed: HashSet<String>,
+    pub collapsed: HashSet<GroupKey>,
     pub status: Option<Status>,
     pub tick: u64,
     /// Rows a page key moves; the event loop sets it from the list height.
@@ -310,19 +304,20 @@ impl App {
     }
 
     /// Every list row the cursor can rest on (headers too), with the section it belongs to.
-    fn items(&self) -> Vec<(String, String)> {
-        let mut section = String::new();
+    /// (`entries` puts a header before every session, so each has a section.)
+    fn items(&self) -> Vec<(RowId, GroupKey)> {
+        let mut section = None;
         self.entries()
             .into_iter()
-            .map(|e| match e {
+            .filter_map(|e| match e {
                 Entry::Header(h) => {
-                    section = h.key.clone();
-                    (header_id(&h.key), h.key)
+                    section = Some(h.key.clone());
+                    Some((RowId::Header(h.key.clone()), h.key))
                 }
-                Entry::Session(i) => (
-                    self.snap.sessions[i].info.session_id.clone(),
-                    section.clone(),
-                ),
+                Entry::Session(i) => Some((
+                    RowId::session(&self.snap.sessions[i].info.session_id),
+                    section.clone()?,
+                )),
             })
             .collect()
     }
@@ -330,31 +325,25 @@ impl App {
     fn session_ids(&self) -> Vec<String> {
         self.items()
             .into_iter()
-            .map(|(id, _)| id)
-            .filter(|id| !id.starts_with(HEADER))
+            .filter_map(|(id, _)| match id {
+                RowId::Session(id) => Some(id),
+                RowId::Header(_) => None,
+            })
             .collect()
     }
 
     pub fn selected_session(&self) -> Option<&FleetSession> {
-        let id = self.selected.as_deref()?;
+        let id = self.selected.as_ref()?.session_id()?;
         self.snap.sessions.iter().find(|s| s.info.session_id == id)
     }
 
     /// The group header under the cursor.
     pub fn selected_head(&self) -> Option<Head> {
-        let key = self.selected.as_deref()?.strip_prefix(HEADER)?;
+        let key = self.selected.as_ref()?.group()?;
         self.entries().into_iter().find_map(|e| match e {
-            Entry::Header(h) if h.key == key => Some(h),
+            Entry::Header(h) if h.key == *key => Some(h),
             _ => None,
         })
-    }
-
-    pub fn is_header_id(id: &str) -> bool {
-        id.starts_with(HEADER)
-    }
-
-    pub fn head_id(key: &str) -> String {
-        header_id(key)
     }
 
     pub fn set_snapshot(&mut self, snap: Snapshot) {
@@ -398,17 +387,14 @@ impl App {
         }
         let items = self.items();
         let found = self.cursor_pos(&items);
-        let was_session = self
-            .selected
-            .as_deref()
-            .is_some_and(|id| !id.starts_with(HEADER));
+        let was_session = self.selected.as_ref().is_some_and(|id| !id.is_header());
         let idx = match (found, self.selected.is_some()) {
             (Some(i), _) => Some(i),
             (None, true) if items.is_empty() => None,
             (None, true) => {
                 // A gone session's place goes to the nearest session, not a group header.
                 let at = self.sel_index.min(items.len() - 1);
-                let is_session = |i: &usize| !items[*i].0.starts_with(HEADER);
+                let is_session = |i: &usize| !items[*i].0.is_header();
                 let near = (at..items.len())
                     .find(is_session)
                     .or_else(|| (0..at).rev().find(is_session));
@@ -416,7 +402,7 @@ impl App {
             }
             (None, false) => items
                 .iter()
-                .position(|(id, _)| !id.starts_with(HEADER))
+                .position(|(id, _)| !id.is_header())
                 .or((!items.is_empty()).then_some(0)),
         };
         match idx {
@@ -424,25 +410,26 @@ impl App {
             None => self.selected = None,
         }
         self.peek &= self.selected_session().is_some();
-        if self.renaming.as_ref().map(|(id, _)| id) != self.selected.as_ref() {
+        let renamed = self.renaming.as_ref().map(|(id, _)| id.as_str());
+        if renamed != self.selected.as_ref().and_then(RowId::session_id) {
             self.renaming = None;
         }
     }
 
     /// Where the cursor's row is in `items` (from [`Self::items`]).
-    fn cursor_pos(&self, items: &[(String, String)]) -> Option<usize> {
-        let sel = self.selected.as_deref()?;
+    fn cursor_pos(&self, items: &[(RowId, GroupKey)]) -> Option<usize> {
+        let sel = self.selected.as_ref()?;
         items.iter().position(|(id, _)| id == sel)
     }
 
     /// Put the cursor on row `i` of `items`.
-    fn set_cursor(&mut self, items: &[(String, String)], i: usize) {
+    fn set_cursor(&mut self, items: &[(RowId, GroupKey)], i: usize) {
         self.selected = Some(items[i].0.clone());
         self.sel_index = i;
     }
 
     /// Put the cursor on a row by id (when it is listed).
-    pub fn select(&mut self, id: &str) {
+    pub fn select(&mut self, id: &RowId) {
         let items = self.items();
         if let Some(i) = items.iter().position(|(x, _)| x == id) {
             self.set_cursor(&items, i);
@@ -545,7 +532,7 @@ impl App {
         if let Some((id, group)) = found {
             self.pending_select = None;
             self.collapsed.remove(&group);
-            self.selected = Some(id);
+            self.selected = Some(RowId::Session(id));
             self.fix_selection();
         } else if want.expired(now) {
             self.pending_select = None;
@@ -572,8 +559,8 @@ impl App {
             .clamp(0, items.len() as isize - 1) as usize;
         // With the peek open, moving goes session to session over the group headers, as in
         // Claude Code; at either end it stays put.
-        if self.peek && items[next].0.starts_with(HEADER) {
-            let sessions = |i: &usize| !items[*i].0.starts_with(HEADER);
+        if self.peek && items[next].0.is_header() {
+            let sessions = |i: &usize| !items[*i].0.is_header();
             let found = if delta > 0 {
                 (next..items.len()).find(sessions)
             } else {
@@ -600,7 +587,7 @@ impl App {
         let Some(cur) = self.cursor_pos(&items) else {
             return;
         };
-        let is_head = |i: &usize| items[*i].0.starts_with(HEADER);
+        let is_head = |i: &usize| items[*i].0.is_header();
         let target = if forward {
             (cur + 1..items.len()).find(is_head)
         } else {
@@ -674,7 +661,7 @@ impl App {
     fn open_nth(&mut self, n: usize, now: Instant) -> Action {
         match self.session_ids().get(n).cloned() {
             Some(id) => {
-                self.select(&id);
+                self.select(&RowId::Session(id));
                 self.attach_selected(now)
             }
             None => Action::None,
@@ -748,7 +735,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => match at {
                 Pointer::Link(url) => Action::OpenUrl(url),
                 Pointer::Row(id) if self.renaming.is_none() => {
-                    if self.selected.as_deref() != Some(id.as_str()) {
+                    if self.selected.as_ref() != Some(&id) {
                         self.select(&id);
                         self.peek &= self.selected_session().is_some();
                         Action::None
@@ -1142,7 +1129,7 @@ impl App {
     }
 
     fn attach_selected(&mut self, now: Instant) -> Action {
-        if self.selected.as_deref() == Some(STARTING_ID) {
+        if self.selected.as_ref().and_then(RowId::session_id) == Some(STARTING_ID) {
             if let Some(st) = &mut self.starting {
                 st.open = true;
                 if let Some((m, j)) = st.job.clone() {
@@ -1193,8 +1180,8 @@ impl App {
             let ids: Vec<String> = self
                 .items()
                 .into_iter()
-                .filter(|(id, sec)| *sec == h.key && !id.starts_with(HEADER))
-                .map(|(id, _)| id)
+                .filter(|(_, sec)| *sec == h.key)
+                .filter_map(|(id, _)| id.session_id().map(str::to_owned))
                 .collect();
             let ids = if ids.is_empty() {
                 // Collapsed: its sessions are not rows, but they are still the group's.
@@ -1217,7 +1204,7 @@ impl App {
         Action::Stop(s)
     }
 
-    fn collapsed_members(&self, key: &str) -> Vec<String> {
+    fn collapsed_members(&self, key: &GroupKey) -> Vec<String> {
         let mut open = self.collapsed.clone();
         open.remove(key);
         let hidden: HashSet<String> = self.pending.removed.keys().cloned().collect();
@@ -1225,7 +1212,7 @@ impl App {
         let mut ids = Vec::new();
         for e in entries(&self.snap, &self.filter(), self.mode, &open, &hidden) {
             match e {
-                Entry::Header(h) => in_group = h.key == key,
+                Entry::Header(h) => in_group = h.key == *key,
                 Entry::Session(i) if in_group => {
                     ids.push(self.snap.sessions[i].info.session_id.clone())
                 }
@@ -1242,7 +1229,10 @@ impl App {
             return Action::None;
         };
         let items = self.items();
-        let Some(cur) = items.iter().position(|(id, _)| *id == s.info.session_id) else {
+        let Some(cur) = items
+            .iter()
+            .position(|(id, _)| id.session_id() == Some(s.info.session_id.as_str()))
+        else {
             return Action::None;
         };
         let other = if down {
@@ -1253,14 +1243,14 @@ impl App {
         let Some((other_id, sec)) = other else {
             return Action::None;
         };
-        if *sec != items[cur].1 || other_id.starts_with(HEADER) {
+        let Some(other_id) = other_id.session_id().filter(|_| *sec == items[cur].1) else {
             return Action::None;
-        }
+        };
         let Some(n) = self
             .snap
             .sessions
             .iter()
-            .find(|x| x.info.session_id == *other_id)
+            .find(|x| x.info.session_id == other_id)
             .cloned()
         else {
             return Action::None;
@@ -1423,7 +1413,7 @@ impl App {
             job: None,
             open: false,
         });
-        self.selected = Some(STARTING_ID.into());
+        self.selected = Some(RowId::session(STARTING_ID));
         self.fix_selection();
     }
 
@@ -1490,7 +1480,7 @@ fn is_newline(key: KeyEvent) -> bool {
 mod tests {
     use super::*;
     use crate::fleet::proto::{MachineInfo, Repo, SessionInfo, SessionState, SessionStatus};
-    use crate::fleet::view::model::{group_key, Group};
+    use crate::fleet::view::model::Group;
     use crate::fleet::view::ui;
     use ratatui::layout::Rect;
 
@@ -1593,7 +1583,7 @@ mod tests {
             assert_eq!(a.handle_key(k, now), Action::None);
         }
         assert!(a.input.is_empty() && !a.finding && !a.help && !a.peek);
-        assert_eq!(a.selected.as_deref(), Some("1"));
+        assert_eq!(a.selected, sid("1"));
         // Typing afterwards works, and the reply's own letters did not leave a mode behind.
         type_text(&mut a, "ok", now);
         assert_eq!(a.input.text, "ok");
@@ -1655,10 +1645,10 @@ mod tests {
         );
         type_text(&mut a, "w", now);
         a.handle_key(key(KeyCode::Enter), now);
-        a.select("3");
+        a.select(&RowId::session("3"));
         let (filter, finding) = (a.filter_text.text.clone(), a.finding);
-        a.select("3");
-        assert_eq!(a.selected.as_deref(), Some("3"));
+        a.select(&RowId::session("3"));
+        assert_eq!(a.selected, sid("3"));
         assert_eq!((a.filter_text.text.clone(), a.finding), (filter, finding));
         assert_eq!(a.filter_text.text, "w");
     }
@@ -1676,29 +1666,33 @@ mod tests {
         assert_eq!(b.local_machine(), None);
     }
 
-    fn working() -> String {
-        App::head_id(&group_key(Group::Working))
+    fn sid(id: &str) -> Option<RowId> {
+        Some(RowId::session(id))
+    }
+
+    fn working() -> RowId {
+        RowId::Header(GroupKey::State(Group::Working))
     }
 
     #[test]
     fn arrows_visit_headers_and_clamp() {
         let (mut a, now) = (app(), Instant::now());
-        assert_eq!(a.selected.as_deref(), Some("1"));
+        assert_eq!(a.selected, sid("1"));
         a.handle_key(key(KeyCode::Down), now);
         assert_eq!(a.selected, Some(working()));
         a.handle_key(key(KeyCode::Down), now);
         a.handle_key(key(KeyCode::Down), now);
         a.handle_key(key(KeyCode::Down), now);
-        assert_eq!(a.selected.as_deref(), Some("3"));
+        assert_eq!(a.selected, sid("3"));
         a.handle_key(key(KeyCode::Home), now);
         assert_eq!(
             a.selected,
-            Some(App::head_id(&group_key(Group::NeedsInput)))
+            Some(RowId::Header(GroupKey::State(Group::NeedsInput)))
         );
         a.handle_key(key(KeyCode::End), now);
-        assert_eq!(a.selected.as_deref(), Some("3"));
+        assert_eq!(a.selected, sid("3"));
         a.handle_key(key(KeyCode::Up), now);
-        assert_eq!(a.selected.as_deref(), Some("2"));
+        assert_eq!(a.selected, sid("2"));
     }
 
     #[test]
@@ -1775,7 +1769,7 @@ mod tests {
     fn ctrl_x_stops_then_removes_at_once_and_moves_to_the_neighbour() {
         let (mut a, t0) = (app(), Instant::now());
         alive(&mut a, "2");
-        a.select("2");
+        a.select(&RowId::session("2"));
         assert!(matches!(a.handle_key(ctrl('x'), t0), Action::Stop(_)));
         assert_eq!(a.armed(t0), ["2"]);
         assert!(
@@ -1790,7 +1784,7 @@ mod tests {
             ["1", "3"],
             "hidden before the fleet confirms"
         );
-        assert_eq!(a.selected.as_deref(), Some("3"));
+        assert_eq!(a.selected, sid("3"));
         // A stale snapshot still listing it keeps it hidden; a refusal brings it back.
         let snap = a.snap.clone();
         a.set_snapshot(snap);
@@ -1798,7 +1792,7 @@ mod tests {
         a.change_failed("2");
         assert_eq!(a.session_ids(), ["1", "2", "3"]);
         // An exited session only arms; too late a second press arms again.
-        a.select("3");
+        a.select(&RowId::session("3"));
         assert_eq!(a.handle_key(ctrl('x'), t1), Action::None);
         let late = t1 + Duration::from_secs(3);
         assert_eq!(a.handle_key(ctrl('x'), late), Action::None);
@@ -1828,7 +1822,41 @@ mod tests {
         let act = a.handle_key(ctrl('x'), now);
         assert!(matches!(&act, Action::Remove(v) if v.len() == 2));
         assert_eq!(a.session_ids(), ["1"]);
-        assert_eq!(a.selected.as_deref(), Some("1"));
+        assert_eq!(a.selected, sid("1"));
+    }
+
+    #[test]
+    fn a_session_id_that_looks_like_a_header_stays_a_session() {
+        // Header rows used to be `\u{1}` + group key; a reported session id spelled like one
+        // was mistaken for the Working header (cursor, open, ctrl+x).
+        let (mut a, now) = (app(), Instant::now());
+        let odd = "\u{1}group:Working";
+        a.snap
+            .sessions
+            .push(sess(odd, "odd", SessionState::Working, 0));
+        a.fix_selection();
+        a.select(&RowId::session(odd));
+        assert_eq!(a.selected, sid(odd));
+        assert!(a.selected_head().is_none());
+        assert_eq!(a.selected_session().unwrap().info.session_id, odd);
+        // Its own row, distinct from the header's, under the mouse too.
+        let rows: Vec<RowId> = a.items().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(rows.iter().filter(|r| **r == working()).count(), 1);
+        assert_eq!(
+            rows.iter().filter(|r| **r == RowId::session(odd)).count(),
+            1
+        );
+        // ctrl+x arms the session alone, not the Working group.
+        a.handle_key(ctrl('x'), now);
+        assert_eq!(a.armed(now), [odd]);
+        // A click on it (selected) opens it instead of folding Working.
+        let act = a.handle_mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            Pointer::Row(RowId::session(odd)),
+            now,
+        );
+        assert!(matches!(act, Action::Attach(s) if s.info.session_id == odd));
+        assert!(a.collapsed.is_empty());
     }
 
     #[test]
@@ -1845,11 +1873,14 @@ mod tests {
     #[test]
     fn ctrl_s_groups_by_folder_and_keeps_the_cursor() {
         let (mut a, now) = (app(), Instant::now());
-        a.select("3");
+        a.select(&RowId::session("3"));
         a.handle_key(ctrl('s'), now);
         assert_eq!(a.mode, ViewMode::Folder);
-        assert_eq!(a.selected.as_deref(), Some("3"));
-        assert!(a.items().iter().all(|(_, sec)| sec.starts_with("folder:")));
+        assert_eq!(a.selected, sid("3"));
+        assert!(a
+            .items()
+            .iter()
+            .all(|(_, sec)| matches!(sec, GroupKey::Folder { .. })));
         a.handle_key(ctrl('s'), now);
         assert_eq!(a.mode, ViewMode::Machines);
         a.handle_key(ctrl('s'), now);
@@ -1859,7 +1890,7 @@ mod tests {
     #[test]
     fn ctrl_r_renames_in_place() {
         let (mut a, now) = (app(), Instant::now());
-        a.select("2");
+        a.select(&RowId::session("2"));
         a.handle_key(ctrl('r'), now);
         assert_eq!(a.renaming.as_ref().unwrap().1.text, "w1");
         a.handle_key(key(KeyCode::Backspace), now);
@@ -1888,7 +1919,7 @@ mod tests {
         a.snap.sessions[2].info.order = Some(10);
         let snap = a.snap.clone();
         a.set_snapshot(snap);
-        a.select("2");
+        a.select(&RowId::session("2"));
         let act = a.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT), now);
         let Action::Reorder(v) = act else {
             panic!("{act:?}")
@@ -1899,9 +1930,9 @@ mod tests {
             .collect();
         assert_eq!(got, [("2", 10), ("3", 20)]);
         assert_eq!(a.session_ids(), ["1", "3", "2"]);
-        assert_eq!(a.selected.as_deref(), Some("2"));
+        assert_eq!(a.selected, sid("2"));
         // Not across groups.
-        a.select("1");
+        a.select(&RowId::session("1"));
         let act = a.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT), now);
         assert_eq!(act, Action::None);
     }
@@ -2112,7 +2143,7 @@ mod tests {
     #[test]
     fn ctrl_s_reaches_the_machines_screen_and_esc_comes_back() {
         let (mut a, now) = (app(), Instant::now());
-        a.select("3");
+        a.select(&RowId::session("3"));
         a.handle_key(ctrl('s'), now);
         a.handle_key(ctrl('s'), now);
         assert_eq!(a.mode, ViewMode::Machines);
@@ -2124,7 +2155,7 @@ mod tests {
         assert_eq!(a.handle_key(ctrl('x'), now), Action::None);
         a.handle_key(key(KeyCode::Esc), now);
         assert_eq!(a.mode, ViewMode::State);
-        assert_eq!(a.selected.as_deref(), Some("3"), "cursor kept");
+        assert_eq!(a.selected, sid("3"), "cursor kept");
     }
 
     #[test]
@@ -2192,30 +2223,30 @@ mod tests {
     fn a_new_session_is_selected_once_listed() {
         let (mut a, now) = (app(), Instant::now());
         a.select_when_listed("b".into(), "job-new".into(), now);
-        assert_ne!(a.selected.as_deref(), Some("new"));
+        assert_ne!(a.selected, sid("new"));
         let mut snap = a.snap.clone();
         let mut s = sess("new", "fresh", SessionState::Working, 9);
         s.machine = "b".into();
         snap.sessions.push(s);
         a.set_snapshot(snap);
-        assert_eq!(a.selected.as_deref(), Some("new"));
+        assert_eq!(a.selected, sid("new"));
     }
 
     #[test]
     fn with_the_peek_open_moving_skips_group_headers() {
         let (mut a, now) = (app(), Instant::now());
         // The last "Needs input" session, then down: the next group's first session.
-        a.selected = Some("1".into());
+        a.selected = sid("1");
         a.handle_key(key(KeyCode::Char(' ')), now);
         assert!(a.peek);
         a.handle_key(key(KeyCode::Down), now);
         assert!(a.peek, "the peek stays open");
-        assert_eq!(a.selected.as_deref(), Some("2"));
+        assert_eq!(a.selected, sid("2"));
         a.handle_key(key(KeyCode::Up), now);
-        assert_eq!(a.selected.as_deref(), Some("1"));
+        assert_eq!(a.selected, sid("1"));
         // At the top there's only a header above: stay put.
         a.handle_key(key(KeyCode::Up), now);
-        assert_eq!(a.selected.as_deref(), Some("1"));
+        assert_eq!(a.selected, sid("1"));
         assert!(a.peek);
     }
 
@@ -2233,7 +2264,7 @@ mod tests {
             s.info.pin_order = Some(order);
         }
         a.set_snapshot(snap);
-        a.selected = Some("2".into());
+        a.selected = sid("2");
         let act = a.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT), now);
         assert!(
             matches!(act, Action::MovePin(ref s, 1) if s.info.session_id == "2"),
@@ -2243,11 +2274,11 @@ mod tests {
         let pinned: Vec<String> = a
             .items()
             .into_iter()
-            .map(|(id, _)| id)
+            .filter_map(|(id, _)| id.session_id().map(str::to_owned))
             .filter(|id| id == "2" || id == "3")
             .collect();
         assert_eq!(pinned, ["3", "2"]);
-        assert_eq!(a.selected.as_deref(), Some("2"));
+        assert_eq!(a.selected, sid("2"));
     }
 
     #[test]
@@ -2264,7 +2295,7 @@ mod tests {
         let (mut a, now) = (app(), Instant::now());
         a.handle_key(ctrl('f'), now);
         type_text(&mut a, "s:work n:w2", now);
-        assert_eq!(a.selected.as_deref(), Some("3"));
+        assert_eq!(a.selected, sid("3"));
         assert_eq!(a.session_ids(), ["3"]);
         assert!(
             matches!(a.handle_key(key(KeyCode::Enter), now), Action::Attach(s) if s.info.session_id == "3")
@@ -2339,7 +2370,7 @@ mod tests {
             a.handle_key(key(KeyCode::Enter), t0),
             Action::Dispatch { .. }
         ));
-        assert_eq!(a.selected.as_deref(), Some(STARTING_ID));
+        assert_eq!(a.selected, sid(STARTING_ID));
         let row = a.selected_session().unwrap().clone();
         assert_eq!(
             (row.machine.as_str(), row.info.name.as_str()),
@@ -2347,7 +2378,7 @@ mod tests {
         );
         // A snapshot from before the agent answered keeps the row.
         a.set_snapshot(a.snap.clone());
-        assert_eq!(a.selected.as_deref(), Some(STARTING_ID));
+        assert_eq!(a.selected, sid(STARTING_ID));
         assert_eq!(a.handle_key(key(KeyCode::Right), t0), Action::None);
         a.started(Some(("b".into(), "job-9".into(), false)), t0);
         let mut snap = a.snap.clone();
@@ -2375,7 +2406,7 @@ mod tests {
             .sessions
             .iter()
             .any(|s| s.info.session_id == STARTING_ID));
-        assert_ne!(a.selected.as_deref(), Some(STARTING_ID));
+        assert_ne!(a.selected, sid(STARTING_ID));
     }
 
     fn alt(code: KeyCode) -> KeyEvent {
@@ -2392,21 +2423,21 @@ mod tests {
     #[test]
     fn selection_follows_the_session_across_reorders() {
         let (mut a, now) = (app(), Instant::now());
-        a.select("2");
-        assert_eq!(a.selected.as_deref(), Some("2"));
+        a.select(&RowId::session("2"));
+        assert_eq!(a.selected, sid("2"));
         let mut snap = a.snap.clone();
         // "3" becomes the newest working session: "2" moves down the list.
         snap.sessions[2].info.started_at = Some(99);
         a.set_snapshot(snap);
-        assert_eq!(a.selected.as_deref(), Some("2"));
+        assert_eq!(a.selected, sid("2"));
         a.handle_key(key(KeyCode::Up), now);
-        assert_eq!(a.selected.as_deref(), Some("3"));
+        assert_eq!(a.selected, sid("3"));
     }
 
     #[test]
     fn removing_the_selected_session_selects_its_neighbour() {
         let (mut a, _) = (app(), Instant::now());
-        a.select("2");
+        a.select(&RowId::session("2"));
         let without = |a: &App, id: &str| {
             let mut snap = a.snap.clone();
             snap.sessions.retain(|s| s.info.session_id != id);
@@ -2415,11 +2446,11 @@ mod tests {
         // Middle one gone: the one that slid into its place.
         let snap = without(&a, "2");
         a.set_snapshot(snap);
-        assert_eq!(a.selected.as_deref(), Some("3"));
+        assert_eq!(a.selected, sid("3"));
         // Last one gone: the previous one.
         let snap = without(&a, "3");
         a.set_snapshot(snap);
-        assert_eq!(a.selected.as_deref(), Some("1"));
+        assert_eq!(a.selected, sid("1"));
         let snap = without(&a, "1");
         a.set_snapshot(snap);
         assert_eq!(a.selected, None);
@@ -2428,12 +2459,12 @@ mod tests {
     #[test]
     fn alt_and_ctrl_arrows_jump_between_group_headers() {
         let (mut a, now) = (app(), Instant::now());
-        let needs = App::head_id(&group_key(Group::NeedsInput));
+        let needs = RowId::Header(GroupKey::State(Group::NeedsInput));
         a.handle_key(alt(KeyCode::Down), now);
         assert_eq!(a.selected, Some(working()));
         a.handle_key(alt(KeyCode::Down), now);
         assert_eq!(a.selected, Some(working()), "last header: stays");
-        a.select("3");
+        a.select(&RowId::session("3"));
         a.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL), now);
         assert_eq!(a.selected, Some(working()), "own header first");
         a.handle_key(alt(KeyCode::Up), now);
@@ -2451,26 +2482,26 @@ mod tests {
         let (mut a, now) = (app(), Instant::now());
         a.page = 2;
         a.handle_key(key(KeyCode::PageDown), now);
-        assert_eq!(a.selected.as_deref(), Some("2"));
+        assert_eq!(a.selected, sid("2"));
         a.handle_key(key(KeyCode::PageUp), now);
-        assert_eq!(a.selected.as_deref(), Some("1"));
+        assert_eq!(a.selected, sid("1"));
         assert!(matches!(
             a.handle_key(alt(KeyCode::Char('2')), now),
             Action::Attach(s) if s.info.session_id == "2"
         ));
-        assert_eq!(a.selected.as_deref(), Some("2"));
+        assert_eq!(a.selected, sid("2"));
         assert_eq!(a.handle_key(alt(KeyCode::Char('9')), now), Action::None);
     }
 
     #[test]
     fn ctrl_t_pins_at_once_and_a_refusal_unpins() {
         let (mut a, now) = (app(), Instant::now());
-        a.select("2");
+        a.select(&RowId::session("2"));
         let act = a.handle_key(ctrl('t'), now);
         assert!(matches!(&act, Action::Pin(s, true) if s.info.session_id == "2"));
         assert!(a.snap.sessions[1].info.pinned);
         assert_eq!(a.session_ids()[0], "2", "pinned goes to the top group");
-        assert_eq!(a.selected.as_deref(), Some("2"), "the cursor follows it");
+        assert_eq!(a.selected, sid("2"), "the cursor follows it");
         // A snapshot from before the server saw the pin does not undo it.
         let stale = Snapshot {
             machines: a.snap.machines.clone(),
@@ -2482,7 +2513,7 @@ mod tests {
         };
         a.set_snapshot(stale);
         assert!(a.snap.sessions[1].info.pinned);
-        assert_eq!(a.selected.as_deref(), Some("2"));
+        assert_eq!(a.selected, sid("2"));
         a.change_failed("2");
         assert!(!a.snap.sessions[1].info.pinned);
         let act = a.handle_key(ctrl('t'), now);
@@ -2531,11 +2562,11 @@ mod tests {
     fn home_and_end_edit_only_when_there_is_text() {
         let (mut a, now) = (app(), Instant::now());
         a.handle_key(key(KeyCode::End), now);
-        assert_eq!(a.selected.as_deref(), Some("3"));
+        assert_eq!(a.selected, sid("3"));
         type_text(&mut a, "abc", now);
         a.handle_key(key(KeyCode::Home), now);
         assert_eq!(a.input.cursor, 0);
-        assert_eq!(a.selected.as_deref(), Some("3"));
+        assert_eq!(a.selected, sid("3"));
         a.handle_key(key(KeyCode::Right), now);
         assert_eq!(a.input.cursor, 1);
     }
@@ -2547,7 +2578,7 @@ mod tests {
         type_text(&mut a, "w1 zzz", now);
         a.handle_key(ctrl('w'), now);
         assert_eq!(a.filter_text.text, "w1 ");
-        assert_eq!(a.selected.as_deref(), Some("2"));
+        assert_eq!(a.selected, sid("2"));
         a.handle_key(key(KeyCode::Right), now);
         assert!(a.finding);
     }
