@@ -24,12 +24,35 @@
   changed_when: false
   failed_when: false
 
+# A headless service's root steps are printed (--print) and run below with become.
 - name: Stop and remove the agent service
-  ansible.builtin.command: pooltime agent service uninstall
+  ansible.builtin.command:
+    argv: "{{ ['pooltime', 'agent', 'service', 'uninstall', '--print'] + pooltime_service_name_args }}"
   environment: "{{ pooltime_env }}"
   register: pooltime_service_uninstall
   changed_when: "'agent service removed' in pooltime_service_uninstall.stdout"
   when: pooltime_present.rc == 0
+
+- name: Look for a headless agent service
+  ansible.builtin.stat:
+    path: "{{ pooltime_agent_daemon_plist }}"
+  register: pooltime_daemon_plist_stat
+
+- name: Remove the headless agent service
+  when: pooltime_daemon_plist_stat.stat.exists
+  become: true
+  block:
+    - name: Unload the headless agent
+      ansible.builtin.command:
+        argv: [launchctl, bootout, "system/{{ pooltime_agent_label }}"]
+      register: pooltime_daemon_bootout
+      changed_when: pooltime_daemon_bootout.rc == 0
+      failed_when: false
+
+    - name: Remove its definition
+      ansible.builtin.file:
+        path: "{{ pooltime_agent_daemon_plist }}"
+        state: absent
 
 - name: Forget the server (agent.toml and its pinned certificate)
   ansible.builtin.file:

@@ -18,11 +18,12 @@ all:
           # pooltime_machine_name: mini-1      # default: the short host name
         mini-2.example.lan:
           ansible_user: me
-        # A sandbox/test agent: a separate macOS user with its own pooltime and Claude config
-        # dirs, so the live setup on that machine is not touched.
+        # A sandbox/test agent beside the live one: its own pooltime and Claude config dirs and
+        # its own service name, so the live setup on that machine is not touched.
         # mini-3-test:
         #   ansible_host: mini-3.example.lan
-        #   ansible_user: fleettest
+        #   ansible_user: me
         #   pooltime_machine_name: mini-3-test
-        #   pooltime_home: /Users/fleettest/.pooltime-fleet-test
-        #   pooltime_claude_config_dir: /Users/fleettest/.claude-fleet
+        #   pooltime_service_name: fleettest
+        #   pooltime_home: /Users/me/.pooltime-fleet-test
+        #   pooltime_claude_config_dir: /Users/me/.claude-fleet

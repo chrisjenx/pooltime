@@ -25,6 +25,11 @@ pooltime_install_claude_code: true      # native installer into ~/.local/bin
 # Controller path of a file holding a GitHub token for `gh auth login --with-token` (may be
 # ansible-vault encrypted). "" skips it. gh lets the view show PRs a session opened.
 pooltime_gh_token_file: ""
+# Keep gh's token in its config file, not the Keychain (a headless agent has no unlocked
+# Keychain); a token found in the Keychain is moved.
+pooltime_gh_insecure_storage: true
+# `gh auth setup-git`: git over HTTPS to GitHub uses gh's token instead of the Keychain helper.
+pooltime_gh_setup_git: true
 
 # ---- installing pooltime ------------------------------------------------------------------------
 # brew: chrisjenx/tap/pooltime. script: install.sh into ~/.local/bin. cargo: build from git
@@ -67,10 +72,18 @@ pooltime_inference_base_url: ""         # e.g. http://fleet.example.lan:3460
 pooltime_inference_token_file: ""
 
 # ---- service ------------------------------------------------------------------------------------
-# The agent service is a launchd agent in the user's GUI session (gui/<uid>). Fail early when the
-# user has no GUI session (not logged in at the console and no automatic login).
+# true: the agent runs from boot with nobody logged in (`agent service install --headless`): on
+# macOS a launchd daemon in /Library/LaunchDaemons running as the user, on Linux the user unit with
+# lingering. Installing, restarting and checking it need become (-K).
+# false: a launchd agent in the user's GUI session, which runs only while the user is logged in.
+pooltime_service_headless: true
+# Service name suffix (`--name`): lets a second agent with its own pooltime_home (a sandbox) run
+# beside the default one for the same user. 1-40 letters, digits, `-` or `_`; "" for none.
+pooltime_service_name: ""
+# Login-session service only: fail early when the user has no GUI session.
 pooltime_require_gui_session: true
-pooltime_service_reinstall: false       # true: reinstall even when the plist exists
+# true: reinstall (and restart) even when the installed service looks current.
+pooltime_service_reinstall: false
 
 # ---- verify -------------------------------------------------------------------------------------
 # A host with a joined view (`pooltime view join`), and its POOLTIME_HOME ("" = ~/.pooltime).
@@ -88,8 +101,15 @@ pooltime_revoke_uninstall: false        # also remove pooltime (skipped when a p
 # ---- derived (not meant to be overridden) -------------------------------------------------------
 pooltime_fleet_dir: "{{ pooltime_home }}/fleet"
 pooltime_agent_toml: "{{ pooltime_fleet_dir }}/agent.toml"
-pooltime_agent_label: dev.pooltime.fleet-agent
+pooltime_agent_label: "dev.pooltime.fleet-agent{{ ('.' ~ pooltime_service_name) if pooltime_service_name | length > 0 else '' }}"
+pooltime_service_name_args: "{{ ['--name', pooltime_service_name] if pooltime_service_name | length > 0 else [] }}"
+# The login-session agent's plist, the headless daemon's staged and installed plists, the Linux unit.
 pooltime_agent_plist: "{{ ansible_facts.env.HOME }}/Library/LaunchAgents/{{ pooltime_agent_label }}.plist"
+pooltime_agent_staged_plist: "{{ pooltime_fleet_dir }}/{{ pooltime_agent_label }}.plist"
+pooltime_agent_daemon_plist: "/Library/LaunchDaemons/{{ pooltime_agent_label }}.plist"
+pooltime_agent_unit: >-
+  {{ ansible_facts.env.HOME }}/.config/systemd/user/pooltime-fleet-agent{{
+     ('-' ~ pooltime_service_name) if pooltime_service_name | length > 0 else '' }}.service
 pooltime_path: >-
   {{ ([ansible_facts.env.HOME ~ '/.local/bin', ansible_facts.env.HOME ~ '/.cargo/bin',
        pooltime_brew_prefix ~ '/bin', pooltime_brew_prefix ~ '/sbin']

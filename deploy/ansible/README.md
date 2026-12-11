@@ -8,11 +8,11 @@ runbook they automate, with the manual steps and the reasons: [docs/fleet-rollou
 | File | Does |
 |---|---|
 | `site.yml` | everything below in order; safe to re-run |
-| `bootstrap.yml` | Command Line Tools, Homebrew, `git`/`gh`/`jq`, Claude Code; optional `gh` sign-in (needs sudo: `-K`) |
+| `bootstrap.yml` | Command Line Tools, Homebrew, `git`/`gh`/`jq`, Claude Code; optional `gh` sign-in kept out of the Keychain, and `gh auth setup-git` (needs sudo: `-K`) |
 | `install.yml` | pooltime via Homebrew, the install script or cargo; `-e pooltime_upgrade=true` upgrades |
 | `join.yml` | mints a join code on the server (`delegate_to`) and redeems it on the mini, only when not joined |
 | `configure.yml` | `agent set` (repos, repo roots, SSH, Claude config dir), `max_sessions`/`auto_update`, `agent setup` for inference |
-| `service.yml` | `agent service install` (launchd, GUI session) and a check that it runs |
+| `service.yml` | `agent service install --headless --print` as the user, the printed root steps with become (only when the definition changed or the job isn't loaded), and a check that it runs |
 | `verify.yml` | waits until the machine is online in `pooltime view --json` |
 | `revoke.yml` | revokes the token, removes the service and the agent's server files; optional cleanup |
 | `roles/pooltime/defaults/main.yml` | every variable, with comments |
@@ -53,13 +53,14 @@ key). `pooltime_gh_token_file` works the same way for `gh`.
 ```sh
 ansible-playbook site.yml -K --ask-vault-pass                 # new minis, end to end
 ansible-playbook site.yml -K --ask-vault-pass -l mini-3.example.lan   # one new mini
-ansible-playbook configure.yml --ask-vault-pass               # changed repos/settings (restarts agents that changed)
-ansible-playbook install.yml service.yml -e pooltime_upgrade=true -e pooltime_service_reinstall=true
+ansible-playbook configure.yml -K --ask-vault-pass               # changed repos/settings (restarts agents that changed)
+ansible-playbook install.yml service.yml -K -e pooltime_upgrade=true -e pooltime_service_reinstall=true
 ansible-playbook verify.yml
-ansible-playbook revoke.yml -l mini-1.example.lan -e pooltime_revoke_confirm=true
+ansible-playbook revoke.yml -K -l mini-1.example.lan -e pooltime_revoke_confirm=true
 ```
 
-`-K` (sudo password) is needed by `bootstrap.yml` only; `--ask-vault-pass` only when a vaulted
+`-K` (sudo password) is needed by `bootstrap.yml`, and with the headless service (the default) by
+`service.yml`, `revoke.yml` and any run that restarts agents (`configure.yml`, `join.yml`); `--ask-vault-pass` only when a vaulted
 file is used. The playbooks are not written for `--check`: the join and service steps run
 commands that check mode skips.
 
@@ -77,8 +78,19 @@ commands that check mode skips.
 - **Changes restart the agent.** `configure.yml` reports a change only when `agent.toml` (or
   Claude Code's `settings.json`, through `agent setup`) changed. An `agent.toml` change reinstalls
   the service, which restarts the agent onto the new settings.
-- **GUI session check.** `service.yml` fails early when the user has no GUI session (no automatic
-  login), instead of a `launchctl bootstrap` error.
+- **Headless service.** `pooltime_service_headless: true` (the default) runs the agent as a launchd
+  daemon from boot with nobody logged in, so a rebooted mini comes back without a console login
+  (once FileVault is unlocked; see the runbook). The service is reloaded only when the staged
+  definition differs from the installed one (it changes with the binary path, `PATH` or
+  `pooltime_home`), the job is not loaded, or `pooltime_service_reinstall` is true. Settings
+  changes restart it with `launchctl kickstart -k`. On Linux hosts the user unit gets
+  `loginctl enable-linger`.
+- **Keychain-free credentials.** A headless agent can't read the login Keychain:
+  `pooltime_gh_token_file` signs `gh` in with `--insecure-storage` (moving a Keychain login) and
+  runs `gh auth setup-git`. SSH keys the agent uses must have no passphrase.
+- **GUI session check.** With `pooltime_service_headless: false` (login-session service),
+  `service.yml` fails early when the user has no GUI session, instead of a `launchctl bootstrap`
+  error.
 
 ## Sandboxed and test agents
 
@@ -87,10 +99,11 @@ Per host in the inventory:
 ```yaml
 mini-3-test:
   ansible_host: mini-3.example.lan
-  ansible_user: fleettest            # its own macOS user: one agent service per user
+  ansible_user: me
   pooltime_machine_name: mini-3-test
-  pooltime_home: /Users/fleettest/.pooltime-fleet-test
-  pooltime_claude_config_dir: /Users/fleettest/.claude-fleet
+  pooltime_service_name: fleettest   # dev.pooltime.fleet-agent.fleettest, beside the live agent
+  pooltime_home: /Users/me/.pooltime-fleet-test
+  pooltime_claude_config_dir: /Users/me/.claude-fleet
 ```
 
 `pooltime_server_home` points the delegated server commands at a server running with its own
