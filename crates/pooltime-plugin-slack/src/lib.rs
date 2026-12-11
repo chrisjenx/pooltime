@@ -8,3 +8,4 @@ pub mod config;
 pub mod mrkdwn;
 pub mod quiet;
 pub mod redact;
+pub mod slack;
