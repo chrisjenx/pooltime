@@ -399,6 +399,9 @@ files in the session's folder for `@` mentions (git's files, 200 at most).
 Messages arrive in a small fixed shape (text, thinking, tool calls with their input, tool results;
 pasted images as placeholders, never their data), with the same credential masking as peek and
 each string capped at 16 KiB. Agents older than this answer 409 and views fall back to peek.
+Limits keep a busy machine responsive: an agent's live post is at most about 512 KiB (the server
+refuses more than 1 MiB), paging back reads at most the last 16 MiB of a transcript, and an agent
+runs at most four page or file-list reads at a time.
 
 ## Targeting and grouping
 

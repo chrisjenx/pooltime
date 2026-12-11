@@ -450,6 +450,9 @@ async fn command_loop(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, resend: &
     }
 }
 
+/// Concurrent transcript pages and file listings on this machine.
+static HEAVY_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 async fn execute(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, queued: QueuedCommand) {
     let result = match &queued.command {
         Command::TranscriptWatch {
@@ -457,6 +460,12 @@ async fn execute(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, queued: Queued
             after,
             lease_secs,
         } => watch_transcript(cli, link, session_id, *after, *lease_secs).await,
+        // File reads (transcript pages scan up to 16 MiB, file lists walk a tree) are limited to
+        // a few at a time, however many views ask.
+        command @ (Command::Transcript { .. } | Command::ListFiles { .. }) => {
+            let _permit = HEAVY_READS.acquire().await;
+            handle(cfg, cli, command).await
+        }
         command => handle(cfg, cli, command).await,
     };
     let result = match result {
@@ -502,7 +511,7 @@ async fn watch_transcript(
     let link = link.clone();
     let path = format!("/fleet/v1/transcript/{session_id}");
     let cursor = super::tail::Cursor::new(main, after);
-    tokio::spawn(super::tail::run(
+    let tail = tokio::spawn(super::tail::run(
         session_id.to_owned(),
         cursor,
         move |push| {
@@ -521,6 +530,13 @@ async fn watch_transcript(
             }
         },
     ));
+    // A tail that dies (a panic) gives its lease up, so the next renewal starts a new one.
+    let sid = session_id.to_owned();
+    tokio::spawn(async move {
+        if tail.await.is_err() {
+            super::tail::release(&sid);
+        }
+    });
     Ok(done(session_id))
 }
 

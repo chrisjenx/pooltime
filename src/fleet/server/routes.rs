@@ -369,10 +369,18 @@ async fn run_command(
     machine: String,
     command: Command,
 ) -> Result<Json<CommandOutcome>, ApiError> {
+    // Reads (transcript pages, the 20 s transcript lease renewals, file lists) change nothing a
+    // view shows, so they do not wake every `/events` stream.
+    let reads = matches!(
+        command,
+        Command::Transcript { .. } | Command::TranscriptWatch { .. } | Command::ListFiles { .. }
+    );
     let (id, rx) = state
         .registry()
         .enqueue(&machine, command, Instant::now())?;
-    state.bump();
+    if !reads {
+        state.bump();
+    }
     // Cancels on timeout and also when the caller disconnects and this future is dropped.
     let guard = CancelOnDrop {
         state,

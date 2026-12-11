@@ -9,13 +9,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::fleet::claude::transcript::{page_after, subagent_dir, subagent_id};
+use crate::fleet::claude::transcript::{page_after, size_of, subagent_dir, subagent_id};
 use crate::fleet::transcript::{TranscriptEntry, TranscriptPush, MAX_PAGE};
 
 /// How often the files are checked for growth.
 pub const TICK: Duration = Duration::from_millis(250);
 /// Most entries in one post; the rest follow on the next tick.
 const MAX_PUSH: usize = 400;
+/// Roughly the most bytes of entries in one post (a page is at most 256 KiB more), well under the
+/// server's 1 MiB limit on a post.
+const PUSH_BYTES: usize = 512 * 1024;
 
 /// Lease deadlines by session id; a tail stops once its lease passes.
 static LEASES: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
@@ -79,19 +82,20 @@ impl Cursor {
     /// New entries since the last commit, and the cursor that would follow them.
     pub fn read(&self) -> (Vec<TranscriptEntry>, Cursor) {
         let mut entries = Vec::new();
+        let mut bytes = 0;
         let mut next = Cursor {
             main: self.main.clone(),
             after: self.after,
             subs: self.subs.clone(),
         };
-        next.after = drain(&self.main, self.after, None, &mut entries);
+        next.after = drain(&self.main, self.after, None, &mut entries, &mut bytes);
         for p in subagent_files(&self.main) {
-            if entries.len() >= MAX_PUSH {
+            if entries.len() >= MAX_PUSH || bytes >= PUSH_BYTES {
                 break;
             }
             let Some(id) = subagent_id(&p) else { continue };
             let from = self.subs.get(&p).copied().unwrap_or(0);
-            let to = drain(&p, from, Some(&id), &mut entries);
+            let to = drain(&p, from, Some(&id), &mut entries, &mut bytes);
             next.subs.insert(p, to);
         }
         (entries, next)
@@ -111,17 +115,25 @@ fn subagent_files(main: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Append the entries of `path` from `after` on (up to [`MAX_PUSH`] in all); the new offset.
-fn drain(path: &Path, after: u64, agent: Option<&str>, out: &mut Vec<TranscriptEntry>) -> u64 {
+/// Append the entries of `path` from `after` on (up to [`MAX_PUSH`] entries and about
+/// [`PUSH_BYTES`] in all); the new offset.
+fn drain(
+    path: &Path,
+    after: u64,
+    agent: Option<&str>,
+    out: &mut Vec<TranscriptEntry>,
+    bytes: &mut usize,
+) -> u64 {
     let len = std::fs::metadata(path).map_or(0, |m| m.len());
     if len == after {
         return after;
     }
     let mut at = after;
-    while out.len() < MAX_PUSH {
+    while out.len() < MAX_PUSH && *bytes < PUSH_BYTES {
         let Ok(page) = page_after(path, at, Some(MAX_PAGE), agent) else {
             break;
         };
+        *bytes += page.entries.iter().map(size_of).sum::<usize>();
         out.extend(page.entries);
         at = page.after;
         if !page.more {
@@ -149,7 +161,11 @@ where
         .await
         {
             Ok(r) => r,
-            Err(_) => return,
+            Err(_) => {
+                // The read panicked: give the lease up so the view's next renewal starts over.
+                release(&session_id);
+                return;
+            }
         };
         if entries.is_empty() {
             cursor = next;

@@ -27,7 +27,7 @@ const KEEPALIVE: Duration = Duration::from_secs(15);
 /// Forward pages fetched to catch a reconnecting view up before it streams.
 const MAX_CATCH_UP_PAGES: usize = 20;
 /// Largest batch an agent may post.
-pub const PUSH_LIMIT: usize = 8 << 20;
+pub const PUSH_LIMIT: usize = 1 << 20;
 
 #[derive(Deserialize)]
 struct After {

@@ -12,6 +12,11 @@
   management key. View tokens still get a 403.
 - An idle `/fleet/v1/events` stream sends an SSE comment (`: keepalive`) every 15 seconds, so
   clients that time out silent connections can tell a live stream from a dead one.
+- Fleet: live session transcripts for views. `GET /fleet/v1/sessions/{id}/transcript` streams the
+  newest messages and then each new one as the session writes it (SSE, pushed by the agent while a
+  view watches; no polling across the network), `…/transcript_page` pages back (and into
+  subagents), `…/files?q=` lists the session folder's files for `@` mentions. Messages are
+  masked like peek and capped.
 
 ## 1.5.0 - 2026-12-11
 
@@ -51,11 +56,6 @@
   open question, what it said since your last message, its recent tool calls (summaries, redacted,
   never output), images it mentioned and whether a terminal has it open. New sessions can name a
   model (`model` on `POST /fleet/v1/dispatch`; placed only on agents that support it, so an older agent never quietly uses its default).
-- Fleet: live session transcripts for views. `GET /fleet/v1/sessions/{id}/transcript` streams the
-  newest messages and then each new one as the session writes it (SSE, pushed by the agent while a
-  view watches; no polling across the network), `…/transcript_page` pages back (and into
-  subagents), `…/files?q=` lists the session folder's files for `@` mentions. Messages are
-  masked like peek and capped.
 
 ### Changed
 

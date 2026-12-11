@@ -21,7 +21,7 @@ const MAX_INPUT_STRING: usize = 8 * 1024;
 const MAX_PAGE_BYTES: usize = 256 * 1024;
 /// Paging back reads windows from this size, doubling up to [`MAX_SCAN`].
 const FIRST_WINDOW: u64 = 1 << 20;
-const MAX_SCAN: u64 = 64 << 20;
+const MAX_SCAN: u64 = 16 << 20;
 
 impl ClaudeCli {
     /// The JSONL file of `session_id` on this machine, or of its subagent `agent_id`.
@@ -209,7 +209,7 @@ pub fn page_before(
     }
 }
 
-fn size_of(e: &TranscriptEntry) -> usize {
+pub(crate) fn size_of(e: &TranscriptEntry) -> usize {
     serde_json::to_vec(e).map_or(0, |v| v.len())
 }
 
