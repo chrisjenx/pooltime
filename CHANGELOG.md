@@ -1,9 +1,26 @@
 # Changelog
 
-## Unreleased
+## 1.5.0 - 2026-12-11
 
 ### Added
 
+- Fleet mode (preview, `docs/fleet.md`): run and watch Claude Code sessions across machines.
+  `pooltime server` knows every machine and session and places new ones; `pooltime agent` on each
+  machine reports its sessions and runs the server's commands (start, stop, remove, pin, rename,
+  reorder, reply); `pooltime view` is a terminal copy of Claude Code's `claude agents` with every
+  machine's sessions in it (state, folder and machines screens, peek and quick reply, `@` and `/`
+  completions, image paste, mouse, PR links, file links served from other machines). Joining uses
+  one-time codes and a pinned self-signed certificate. The fleet server can run inside
+  `pooltime serve` (`[fleet] enabled = true`), handing each machine its own proxy key.
+- Fleet commands are acknowledged: the server keeps each command until the agent confirms it and
+  hands unconfirmed ones out again, and agents skip duplicates, so a lost poll answer no longer
+  loses a command. Older agents and servers still work together.
+- `pooltime agent service install --headless`: runs the agent as a launchd daemon (or a lingering
+  systemd user unit) so a headless machine reports from boot without anyone logged in.
+  `--name NAME` lets a second agent (say, a sandbox with its own `POOLTIME_HOME`) run beside the
+  first.
+- Mac mini rollout runbook (`docs/fleet-rollout.md`) and Ansible playbooks (`deploy/ansible/`)
+  for bootstrapping, joining, configuring and revoking fleet machines.
 - Plugins (preview, `docs/plugins.md`): integrations run as separate programs in any language,
   supervised by the daemon (restart with backoff, `logs/plugin-NAME.log`), speaking a versioned
   JSON-RPC protocol over stdio. They get session events from every fleet machine (or this machine
@@ -21,6 +38,19 @@
   open question, what it said since your last message, its recent tool calls (summaries, redacted,
   never output), images it mentioned and whether a terminal has it open. New sessions can name a
   model (`model` on `POST /fleet/v1/dispatch`; placed only on agents that support it, so an older agent never quietly uses its default).
+
+### Changed
+
+- `pooltime view` opens a session about three times faster (keeps a ready ssh connection per
+  machine, no fixed resize pause) and leaves it with `claude attach`'s own detach key, never by
+  hanging up or killing it, so leaving (or the view quitting or crashing) never interrupts or
+  restarts the session. The cursor stays on the session you picked when the list changes.
+
+### Fixed
+
+- `pooltime view`: the inline rename (`Ctrl+R`) shows the cursor in the name being edited.
+- `pooltime agent set --claude-config-dir ""` clears the setting as documented, and
+  `accounts add --from-codex-auth` without a value works again.
 
 ## 1.4.0 - 2026-11-25
 
