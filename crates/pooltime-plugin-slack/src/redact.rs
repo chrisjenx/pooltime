@@ -1,6 +1,6 @@
 //! Masking credentials in text that goes to Slack, and short-text helpers.
 
-/// Prefixes after which a credential usually follows (job-pinger's list).
+/// Prefixes after which a credential usually follows (the list the standalone notifier used).
 pub const SECRET_PREFIXES: &[&str] = &[
     "xoxb-",
     "xoxp-",

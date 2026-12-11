@@ -167,9 +167,10 @@ sessions, and that Do Not Disturb can be read. Problems go to the DM as one mess
 everything works again. When Slack itself is unreachable it can't tell you there: look at
 `pooltime plugin logs slack`.
 
-## Coming from job-pinger
+## Migrating from a standalone Slack notifier
 
-Claude Jobs replaces the standalone `job-pinger` tool. To switch:
+If you ran a standalone tool that DMed you about waiting Claude Code jobs (a launchd job with
+its own Slack app and Keychain tokens), Claude Jobs replaces it. To switch:
 
 1. **Stop the old tool first** (two copies on one Slack app split your clicks and double-post):
 
@@ -190,9 +191,9 @@ Claude Jobs replaces the standalone `job-pinger` tool. To switch:
    ```
 
    Same for `app-token` and `user-token`.
-4. Copy your settings into `[plugins.slack]` (`slack_user_id` → `user`, `blocked_grace_seconds`
-   → `grace = "15s"`, `remind_after_hours` → `remind_after = "3h"`, `quiet_hours` →
-   `"22:00-08:00"` / `"off"` / `"slack"`, `linear_workspace` / `linear_prefix` as they were).
+4. Copy your settings into `[plugins.slack]` (your Slack user id → `user`, the wait before a
+   ping → `grace = "15s"`, reminders → `remind_after = "3h"`, quiet hours →
+   `"22:00-08:00"` / `"off"` / `"slack"`, Linear links → `linear_workspace` / `linear_prefix`).
 5. `pooltime plugin enable slack`, then answer a test question from Slack.
 
 What changed:
@@ -207,8 +208,8 @@ What changed:
   fleet places it) instead of running `claude --bg` in a login shell; repos come from the fleet
   agents, not `launch_root`.
 - **Linear links** need both `linear_workspace` and `linear_prefix`; there is no default prefix.
-- **Forms open at once** with a loading view (job-pinger read the transcript first and could hit
-  Slack's `expired_trigger_id`).
+- **Forms open at once** with a loading view (reading the session before opening a form can
+  outlast Slack's 3-second trigger and fail with `expired_trigger_id`).
 
 What's gone:
 

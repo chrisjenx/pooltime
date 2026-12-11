@@ -1,6 +1,6 @@
 //! Block Kit: the per-session card (only while a session needs the owner), the Answer… / Reply… /
 //! launch modals, the loading modal every modal opens with, the live watch message and the Home
-//! tab. Action ids and button values match job-pinger's.
+//! tab. Action ids and button values match the standalone notifier it replaces.
 
 use std::collections::BTreeMap;
 

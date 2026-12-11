@@ -16,7 +16,7 @@
   session on any fleet machine that waits on you, with its latest message and question; answer
   with buttons, a form or a thread reply, stop, dismiss or watch sessions, and start new ones from
   the app's Home tab. Reminders, quiet hours from Slack's Do Not Disturb, and cards removed once
-  the session moves on. Replaces the standalone job-pinger tool (migration in the guide).
+  the session moves on. Migration from a standalone Slack notifier is in the guide.
 - Fleet: agents answer a new `peek` command (`POST /fleet/v1/sessions/{id}/peek`): the session's
   open question, what it said since your last message, its recent tool calls (summaries, redacted,
   never output), images it mentioned and whether a terminal has it open. New sessions can name a
