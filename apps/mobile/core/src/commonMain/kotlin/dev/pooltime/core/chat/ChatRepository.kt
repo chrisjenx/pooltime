@@ -153,6 +153,18 @@ class ChatRepository(
         jobs.remove(conversationId)?.cancel()
     }
 
+    /** Leaving the fleet: stop every answer and delete every conversation on this device. */
+    fun clearAll() {
+        jobs.values.forEach { it.cancel() }
+        jobs.clear()
+        _streaming.value = emptyMap()
+        q.transaction {
+            q.deleteAllMessages()
+            q.deleteAllConversations()
+        }
+        lastModel = null
+    }
+
     fun isStreaming(conversationId: String): Boolean = jobs[conversationId]?.isActive == true
 
     private fun messagesNow(conversationId: String) = q.messages(conversationId).executeAsList().map {

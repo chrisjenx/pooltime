@@ -134,5 +134,10 @@ class ChatTest {
         assertEquals("Say hi", msgs[0].text)
         assertEquals(MessageStatus.Error, msgs[1].status)
         assertTrue(msgs[1].error!!.contains("without a pool"), msgs[1].error)
+        // Leaving the fleet deletes every conversation.
+        chat.clearAll()
+        assertEquals(emptyList(), chat.conversations.first())
+        assertEquals(emptyList(), chat.messages(conv).first())
+        assertNull(chat.lastModel)
     }
 }

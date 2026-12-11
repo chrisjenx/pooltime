@@ -1,5 +1,6 @@
 package dev.pooltime.ui.screens
 
+import dev.pooltime.core.util.webLink
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -147,7 +148,7 @@ fun ChatScreen(conversationId: String, onBack: () -> Unit) {
     val models by vm.models.collectAsStateWithLifecycle()
     val haptics = rememberHaptics()
     val uri = LocalUriHandler.current
-    val links = remember { LinkHandler { t -> runCatching { uri.openUri(t) } } }
+    val links = remember { LinkHandler { t -> webLink(t)?.let { runCatching { uri.openUri(it) } } } }
     val pick = rememberImagePicker { vm.addImage(it.base64) }
     var modelMenu by remember { mutableStateOf(false) }
     val list = rememberLazyListState()

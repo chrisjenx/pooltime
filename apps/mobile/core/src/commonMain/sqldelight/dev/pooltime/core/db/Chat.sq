@@ -61,3 +61,9 @@ DELETE FROM message WHERE conversation_id = ? AND seq >= ?;
 
 interrupted:
 UPDATE message SET status = 'stopped' WHERE status = 'streaming';
+
+deleteAllMessages:
+DELETE FROM message;
+
+deleteAllConversations:
+DELETE FROM conversation;

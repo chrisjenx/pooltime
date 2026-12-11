@@ -30,7 +30,8 @@ a code can also be sent to the phone as a link.
 The code carries the server URL, the SHA-256 fingerprint of the server's self-signed certificate
 and a one-time secret (10 minutes). The app trusts exactly that certificate for this server, as
 `pooltime view join` does, and keeps the token in the Android Keystore / iOS Keychain. To remove a
-phone: **Leave this fleet** in its settings, and `pooltime server revoke phone` on the server.
+phone: **Leave this fleet** in its settings (which also deletes its chat history and cached session
+list), and `pooltime server revoke phone` on the server.
 
 ## Build and run
 
