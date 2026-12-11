@@ -86,7 +86,7 @@ status (see Auth); a plain view gets the Sessions tab only.
 | D21 | **Lifecycle**: the stream runs only while the app is in the foreground (`LifecycleStartEffect` starts/stops `SessionsRepository`); on resume it reconnects and the first event is a fresh snapshot | No background sockets (the OS would kill them anyway); foregrounding shows current data within one round trip |
 | D22 | **Cached snapshot**: the last snapshot is written to app-private storage and shown immediately on launch, marked "cached · updated …" until the live stream delivers | Instant navigation; the list is never empty while connecting |
 | D23 | **Optimistic actions**: pin, rename, stop, remove and reply update the local state at once; the pending change is overlaid on every incoming snapshot until 4 s after the server accepted the command (by then the pushed snapshot reflects it), and is reverted (with the server's error shown) if the POST fails. New sessions appear when the server's snapshot includes them | Taps feel instant; the server stays the source of truth |
-| D24 | **Smooth rendering**: lazy lists keyed by session id (stable keys), immutable UI models so unchanged rows skip recomposition; chat streaming appends to a text buffer and publishes at most once per frame (~16 ms), markdown re-parsed only for the growing last block | A token stream must not re-render the whole conversation per token |
+| D24 | **Smooth rendering**: lazy lists keyed by session id (stable keys), immutable UI models so unchanged rows skip recomposition; chat streaming appends to a text buffer and publishes at most every 32 ms (about two frames); only the streaming message's row reads that text, finished messages come from SQLite and are not recomposed; its markdown is re-parsed per publish (the parser is linear, and an answer is a few KB) | A token stream must not re-render the whole conversation per token |
 | D25 | **Deep link** `pooltime://join/<code>` (and `?code=`) prefills the join screen; the user still confirms with Join | Lets a code be opened from a message or a camera app; never joins a server without a tap |
 
 ## Auth and roles
@@ -153,6 +153,16 @@ module rather than adding a second parser.
 - Fixtures: a Rust test builds anonymised transcript JSONL covering every block and tool kind
   (generated in code, never copied from a real session), runs the agent parser over it and writes
   the entries fixture the Kotlin tests read (same mechanism as D17).
+
+## Chat (M3)
+
+| # | Decision | Reason |
+|---|---|---|
+| D34 | A conversation's messages are rows in SQLite; the answer being streamed lives only in memory (`ChatRepository.streaming`, per conversation) and is written once when it ends, is stopped, or fails. A row left `streaming` by a killed app is marked stopped at the next launch | One write per answer instead of one per token; the list of finished messages never changes while a token stream runs, so only the live row recomposes |
+| D35 | Regenerate deletes the last answer and streams a new one from the same history; edit replaces the last user message and everything after it; both are only offered on the last turn | Same as the Claude apps; editing earlier turns would need branches, which a phone list does not show well |
+| D36 | The model list comes from the pool (`GET v1/models`); the default is the last model used (kept in preferences), else the first Sonnet, else the first listed; each conversation keeps its own model | The pool decides which models exist; no hard-coded list to go stale |
+| D37 | The conversation title is the first six words of the first message, renamed by long press | No extra request to the pool to name a chat |
+| D38 | Chat is a tab beside Sessions; a view (non-admin) token sees why chat is not available and how to re-join, instead of an error after sending | The role is known at join, so the answer can come before the question |
 
 ## Server changes (Rust, small and additive)
 
@@ -273,6 +283,19 @@ code"; 401 → "This device's access was revoked". The Sessions list keeps showi
   (GPU p50 4.9 s). One real cost was found and fixed: the subagent holder was recreated per batch,
   recomposing every visible row; it is now one stable object, so a batch recomposes only new rows.
 - Measure on hardware before tuning further (`adb shell dumpsys gfxinfo dev.pooltime.app`).
+
+## Measured (M3, chat, iPhone 17 Pro simulator against a fake pool streaming one word every 30 ms)
+
+- The XCUITest (`POOLTIME_UITEST_CHAT`) sends a message; the fake pool received a plain Messages request
+  (`anthropic-version: 2023-06-01`, one turn) and streamed 81 deltas in 2.9 s. The answer grew in place
+  with the list following it, the send button turned into stop while streaming, and the finished
+  conversation was in the list (titled from the first words) on the next launch.
+- Publishing is capped at one update per 32 ms, so a fast pool cannot recompose more than about twice
+  a frame, and only the streaming row recomposes. Conversations are written to SQLite when an answer
+  ends (or is stopped or fails), not per token.
+- On the Android emulator the Chat tab, the new conversation and the composer worked, but sending could
+  not be driven: with the host's load average at 90–135 the emulator's system server kept timing out
+  input (its "isn't responding" dialog came up while the app's main thread sat idle in its looper).
 
 ## Later
 

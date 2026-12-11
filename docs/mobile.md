@@ -8,6 +8,7 @@ decisions: [the spec](specs/2026-12-11-mobile-app.md).
 |---|---|---|
 | Sessions | every Claude Code session on every machine, live; start, stop, remove, pin, rename | a view token |
 | Session | its whole conversation, streamed live: tool calls as cards (commands and output, edit diffs, todos, subagents), questions and plans answered with taps, a composer with `/` commands, `@` files and photos, linked files opened in place | a view token; the session's machine on pooltime with transcripts (older ones show the peek) |
+| Chat | Claude-app style chat through your pool: answers stream in as markdown with code blocks, a model picker, stop, photos, copy and share, regenerate, edit and resend; conversations stay on the phone | an admin token (`add-view --admin`); the fleet server running inside `pooltime serve` |
 
 ## Join
 
@@ -72,6 +73,25 @@ through the join link and saves screenshots (see the comment at the top of `Join
 | Sessions | ![](img/mobile/android-sessions.png) | ![](img/mobile/ios-sessions.png) |
 | Detail | ![](img/mobile/android-session-detail.png) | ![](img/mobile/ios-session-detail.png) |
 | Dark | ![](img/mobile/android-sessions-dark.png) | ![](img/mobile/ios-sessions-dark.png) |
+
+## Chat
+
+Chat sends ordinary Anthropic Messages requests to the fleet server's pool passthrough
+(`/fleet/v1/pool/v1/messages`, streamed; `/fleet/v1/pool/v1/models` for the model list), so the
+pool picks the account exactly as it does for Claude Code. Two things must hold:
+
+- the phone joined with an admin code (`pooltime server add-view phone --admin`); a view code
+  cannot spend pool quota on free-form requests, and the Chat tab says so;
+- the fleet server runs inside the pool (`pooltime serve` with `[fleet] enabled = true`). A
+  standalone `pooltime server run` has no pool, and the app shows "this fleet server is standalone".
+
+Conversations are kept in SQLite on the phone only; long press one to rename or delete it. Long
+press a message to copy or share it; the last answer can be regenerated and the last question edited
+and resent.
+
+| List | Streaming | Answer |
+|---|---|---|
+| ![](img/mobile/ios-chat-list.png) | ![](img/mobile/ios-chat-streaming.png) | ![](img/mobile/ios-chat.png) |
 
 A session (Android, dark): a waiting question, tool cards, `/` and `@` completion, a linked file;
 and on iOS, streaming in:

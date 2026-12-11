@@ -41,6 +41,10 @@ class MarkdownTest {
         val p = assertIs<MdBlock.Paragraph>(b[1])
         assertTrue(Span.Bold("bold") in p.text && Span.Italic("it") in p.text && Span.Code("code") in p.text)
         assertTrue((p.text.last() as Span.Text).text.endsWith("Second line of the paragraph."))
+        assertEquals(
+            listOf(Span.Text("keep "), Span.Bold("the "), Span.Code("next"), Span.Bold(" flag")),
+            dev.pooltime.core.markdown.parseInline("keep **the `next` flag**"),
+        )
         assertEquals(1, (b[3] as MdBlock.ListItem).depth)
         assertEquals(true, (b[4] as MdBlock.ListItem).checked)
         assertEquals(2, (b[6] as MdBlock.ListItem).number)

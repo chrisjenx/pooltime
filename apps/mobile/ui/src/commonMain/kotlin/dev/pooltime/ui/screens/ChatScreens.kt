@@ -21,10 +21,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -79,7 +79,7 @@ fun ChatListScreen(onOpen: (String) -> Unit) {
     val vm: ChatListViewModel = koinViewModel()
     val access by vm.access.collectAsStateWithLifecycle()
     val list by vm.conversations.collectAsStateWithLifecycle()
-    var confirmDelete by remember { mutableStateOf<String?>(null) }
+    var manage by remember { mutableStateOf<Pair<String, String>?>(null) }
     LaunchedEffect(access) { if (access == ChatAccess.Ok) vm.loadModels() }
     Scaffold(
         topBar = {
@@ -103,7 +103,7 @@ fun ChatListScreen(onOpen: (String) -> Unit) {
                         @OptIn(ExperimentalFoundationApi::class)
                         Column(
                             Modifier.fillMaxWidth()
-                                .combinedClickable(onClick = { onOpen(c.id) }, onLongClick = { confirmDelete = c.id })
+                                .combinedClickable(onClick = { onOpen(c.id) }, onLongClick = { manage = c.id to c.title })
                                 .padding(horizontal = 20.dp, vertical = 14.dp),
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -118,13 +118,21 @@ fun ChatListScreen(onOpen: (String) -> Unit) {
             }
         }
     }
-    confirmDelete?.let { id ->
+    manage?.let { (id, title) ->
+        var name by remember(id) { mutableStateOf(title) }
         AlertDialog(
-            onDismissRequest = { confirmDelete = null },
-            title = { Text("Delete this conversation?") },
-            text = { Text("It is removed from this device.") },
-            confirmButton = { TextButton(onClick = { vm.delete(id); confirmDelete = null }) { Text("Delete", color = MaterialTheme.colorScheme.error) } },
-            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Cancel") } },
+            onDismissRequest = { manage = null },
+            title = { Text("Conversation") },
+            text = { OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true) },
+            confirmButton = {
+                TextButton(onClick = { if (name.isNotBlank()) vm.rename(id, name.trim()); manage = null }) { Text("Rename") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { vm.delete(id); manage = null }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                    TextButton(onClick = { manage = null }) { Text("Cancel") }
+                }
+            },
         )
     }
 }
@@ -174,7 +182,7 @@ fun ChatScreen(conversationId: String, onBack: () -> Unit) {
                         }
                     }
                 },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } },
+                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },
@@ -294,7 +302,7 @@ private fun ChatComposer(
                 if (streaming) {
                     FilledIconButton(onClick = onStop) { Box(Modifier.size(14.dp).padding(1.dp)) { Surface(color = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.fillMaxSize()) {} } }
                 } else {
-                    FilledIconButton(onClick = onSend, enabled = text.isNotBlank() || images > 0) { Icon(Icons.Default.Send, "Send") }
+                    FilledIconButton(onClick = onSend, enabled = text.isNotBlank() || images > 0) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
                 }
             }
         }

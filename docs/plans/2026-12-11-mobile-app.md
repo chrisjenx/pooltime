@@ -121,6 +121,9 @@ stop, copy/share, regenerate, edit last. Role check (admin) with an explanation 
 
 ### Task 16: verify (fake SSE server) + screenshots + PR
 
+Status: done in `feat/mobile-m3` (on `feat/mobile-m2`). The markdown parser came with M2 and is
+reused. Chat core tests run on the JVM and the iOS simulator (SQLite in memory on both).
+
 ## M4: pool status + polish (PR 4)
 
 ### Task 17: pool status models + repository (TDD against the dashboard fixtures)
