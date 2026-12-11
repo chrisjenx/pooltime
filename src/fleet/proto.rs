@@ -23,6 +23,11 @@ pub mod capability {
     pub const FILES: &str = "files";
     /// Takes images pasted into a new session's prompt or a reply ([`super::PastedImage`]).
     pub const IMAGES: &str = "images";
+    /// Answers [`super::Command::Peek`]: a session's open question, latest text and tool calls.
+    pub const PEEK: &str = "peek";
+    /// Starts sessions on a given model ([`super::Command::Dispatch`]'s `model`); an agent
+    /// without it would start them on its default model, so it is not sent one.
+    pub const MODEL: &str = "model";
 }
 
 /// An image pasted into a prompt or reply, sent with it. `[Image #id]` in the text refers to it;
@@ -325,6 +330,9 @@ pub enum Command {
         subdir: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<PastedImage>,
+        /// `claude --bg --model`; older agents ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     Stop {
         session_id: String,
@@ -362,6 +370,13 @@ pub enum Command {
     ReadFile {
         path: String,
     },
+    /// Read the session's transcript: its open question, latest text, recent tool calls.
+    Peek {
+        session_id: String,
+        /// Recent tool calls wanted (default 12).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<u32>,
+    },
     #[serde(other)]
     Unsupported,
 }
@@ -370,6 +385,7 @@ impl Command {
     /// Capability an agent must list to receive this command; `None` for `Unsupported`.
     pub fn capability(&self) -> Option<&'static str> {
         match self {
+            Command::Dispatch { model: Some(_), .. } => Some(capability::MODEL),
             Command::Dispatch { images, .. } | Command::Reply { images, .. }
                 if !images.is_empty() =>
             {
@@ -384,6 +400,7 @@ impl Command {
             Command::Reply { .. } => Some(capability::REPLY),
             Command::MovePin { .. } => Some(capability::PIN),
             Command::ReadFile { .. } => Some(capability::FILES),
+            Command::Peek { .. } => Some(capability::PEEK),
             Command::Unsupported => None,
         }
     }
@@ -432,6 +449,9 @@ pub struct CommandResult {
     /// A file's content, base64 (`ReadFile`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<String>,
+    /// [`Command::Peek`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peek: Option<pooltime_plugin::Peek>,
 }
 
 impl CommandResult {
@@ -583,6 +603,7 @@ mod tests {
                 attach: true,
                 subdir: Some("backend".into()),
                 images: vec![],
+                model: Some("opus".into()),
             },
             Command::Stop {
                 session_id: "s".into(),
@@ -651,6 +672,7 @@ mod tests {
             attach: false,
             subdir: None,
             images: vec![img],
+            model: None,
         };
         assert_eq!(dispatch.capability(), Some("images"));
     }
@@ -690,6 +712,62 @@ mod tests {
         .unwrap();
         assert_eq!(m.resources, Resources::default());
         assert_eq!(m.pooltime_version, None);
+    }
+
+    #[test]
+    fn peek_command_and_result_round_trip() {
+        let cmd = Command::Peek {
+            session_id: "s".into(),
+            tools: Some(3),
+        };
+        let v = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(v["kind"], "peek");
+        assert_eq!(cmd.capability(), Some("peek"));
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
+        let r = CommandResult {
+            ok: true,
+            peek: Some(pooltime_plugin::Peek {
+                last_text: Some("hi".into()),
+                transcript: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["peek"]["last_text"], "hi");
+        assert_eq!(serde_json::from_value::<CommandResult>(v).unwrap(), r);
+        // Results without a peek look as before.
+        assert!(serde_json::to_value(CommandResult::err("x"))
+            .unwrap()
+            .get("peek")
+            .is_none());
+    }
+
+    #[test]
+    fn dispatch_model_is_optional_on_the_wire() {
+        let cmd: Command = serde_json::from_value(
+            json!({"kind": "dispatch", "repo": "r", "name": "n", "prompt": "p"}),
+        )
+        .unwrap();
+        assert!(matches!(cmd, Command::Dispatch { model: None, .. }));
+        assert_eq!(cmd.capability(), Some("dispatch"));
+        let mut v = serde_json::to_value(&cmd).unwrap();
+        assert!(v.get("model").is_none());
+        v["model"] = json!("haiku");
+        assert!(matches!(
+            serde_json::from_value::<Command>(v).unwrap(),
+            Command::Dispatch { model: Some(m), .. } if m == "haiku"
+        ));
+        let with_model = Command::Dispatch {
+            repo: "r".into(),
+            name: "n".into(),
+            prompt: "p".into(),
+            attach: false,
+            subdir: None,
+            images: vec![],
+            model: Some("haiku".into()),
+        };
+        assert_eq!(with_model.capability(), Some("model"));
     }
 
     #[test]

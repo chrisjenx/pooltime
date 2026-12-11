@@ -390,6 +390,8 @@ struct DispatchRequest {
     subdir: Option<String>,
     #[serde(default)]
     images: Vec<PastedImage>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 async fn dispatch(
@@ -398,9 +400,20 @@ async fn dispatch(
     Json(req): Json<DispatchRequest>,
 ) -> Result<Json<CommandOutcome>, ApiError> {
     authorize(&state, &headers, Role::View)?;
+    use crate::fleet::claude::actions::valid_model;
+    let bad = |m: String| ApiError::new(StatusCode::BAD_REQUEST, m);
+    not_blank(&req.prompt, "a prompt")?;
+    if let Some(m) = req.model.as_deref().filter(|m| !m.trim().is_empty()) {
+        if !valid_model(m) {
+            return Err(bad(format!("invalid model name {m:?}")));
+        }
+    }
     let (machine, repo) = {
         let mut reg = state.registry();
-        let needs = if req.images.is_empty() {
+        let needs = if req.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+            // An older agent would quietly start it on its default model.
+            capability::MODEL
+        } else if req.images.is_empty() {
             capability::DISPATCH
         } else {
             capability::IMAGES
@@ -416,6 +429,7 @@ async fn dispatch(
         attach: req.attach,
         subdir: req.subdir,
         images: req.images,
+        model: req.model.filter(|m| !m.trim().is_empty()),
     };
     run_command(&state, machine, command).await
 }
@@ -438,6 +452,12 @@ struct OrderRequest {
 #[derive(Deserialize)]
 struct PinOrderRequest {
     to: u32,
+}
+
+#[derive(Deserialize, Default)]
+struct PeekRequest {
+    #[serde(default)]
+    tools: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -490,10 +510,11 @@ async fn session_action(
         }
         "rename" => {
             let req: RenameRequest = json_body(&body, r#"{"name": "new name"}"#)?;
-            not_blank(&req.name, "a session name")?;
+            let name = crate::fleet::claude::actions::session_name(&req.name)
+                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
             Command::Rename {
                 session_id: session_id.clone(),
-                name: req.name.trim().to_owned(),
+                name,
             }
         }
         "order" => {
@@ -508,6 +529,17 @@ async fn session_action(
             Command::MovePin {
                 session_id: session_id.clone(),
                 to: req.to,
+            }
+        }
+        "peek" => {
+            let req: PeekRequest = if body.is_empty() {
+                PeekRequest::default()
+            } else {
+                json_body(&body, r#"{"tools": 12}"#)?
+            };
+            Command::Peek {
+                session_id: session_id.clone(),
+                tools: req.tools.map(|t| t.min(50)),
             }
         }
         "reply" => {

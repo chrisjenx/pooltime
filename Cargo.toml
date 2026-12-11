@@ -1,8 +1,8 @@
 [workspace]
-members = [".", "harness"]
+members = [".", "harness", "crates/pooltime-plugin"]
 # `cargo clippy --all-targets` / `cargo test` at the root also cover the harness (its unit tests
 # need neither bun nor bro; running it does, see harness/README.md).
-default-members = [".", "harness"]
+default-members = [".", "harness", "crates/pooltime-plugin"]
 
 [package]
 name = "pooltime"
@@ -57,6 +57,7 @@ ratatui = "0.30.2"
 crossterm = "0.29.0"
 vt100 = "0.18"
 notify = "9"
+pooltime-plugin = { path = "crates/pooltime-plugin" }
 
 [dev-dependencies]
 assert_cmd = "2"

@@ -255,6 +255,40 @@ impl FleetAuth {
         ))
     }
 
+    /// A token for a principal of this process (the daemon's plugin host), issued without a join
+    /// code under `name`, which must contain a `:` so no joined machine or view (whose names
+    /// can't) ever shares it. Earlier rows of `name` are deleted, not just revoked, so restarts
+    /// leave nothing behind.
+    pub fn issue_internal(&self, name: &str, role: Role) -> anyhow::Result<String> {
+        if !name.contains(':') || name.len() > 64 {
+            bail!("an internal token name needs a `:` and at most 64 characters");
+        }
+        let token = format!("ptf_{}", random_hex(32));
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM tokens WHERE name = ?1", [name])?;
+        tx.execute("DELETE FROM join_codes WHERE name = ?1", [name])?;
+        tx.execute(
+            "INSERT INTO tokens (token_hash, role, name, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![hash(&token), role.as_str(), name, now_secs()],
+        )?;
+        tx.commit()?;
+        Ok(token)
+    }
+
+    /// Delete the internal `token` of `name` ([`FleetAuth::issue_internal`]); a newer token
+    /// of the same name (another process's) stays.
+    pub fn forget_internal(&self, name: &str, token: &str) -> anyhow::Result<()> {
+        if !name.contains(':') {
+            bail!("only internal names can be forgotten");
+        }
+        self.conn().execute(
+            "DELETE FROM tokens WHERE name = ?1 AND token_hash = ?2",
+            params![name, hash(token)],
+        )?;
+        Ok(())
+    }
+
     /// The principal behind a bearer token; none when unknown or revoked.
     pub fn verify(&self, bearer: &str) -> Option<Principal> {
         let conn = self.conn();
@@ -416,6 +450,34 @@ impl FleetAuth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_tokens_never_collide_and_leave_no_rows() {
+        let d = tempfile::tempdir().unwrap();
+        let auth = FleetAuth::open(&d.path().join("fleet.db")).unwrap();
+        assert!(auth.issue_internal("plugins", Role::View).is_err());
+        let a = auth.issue_internal("plugins:daemon", Role::View).unwrap();
+        let b = auth.issue_internal("plugins:daemon", Role::View).unwrap();
+        assert!(auth.verify(&a).is_none(), "the earlier token is gone");
+        assert_eq!(auth.verify(&b).unwrap().name, "plugins:daemon");
+        let rows = auth.list().unwrap();
+        assert_eq!(
+            rows.iter().filter(|r| r.name == "plugins:daemon").count(),
+            1
+        );
+        // A view the owner called `plugins` is untouched.
+        assert!(!valid_name("plugins:daemon"));
+        auth.forget_internal("plugins:daemon", &a).unwrap();
+        assert!(auth.verify(&b).is_some(), "only its own token is forgotten");
+        auth.forget_internal("plugins:daemon", &b).unwrap();
+        assert!(auth.verify(&b).is_none());
+        assert!(auth
+            .list()
+            .unwrap()
+            .iter()
+            .all(|r| r.name != "plugins:daemon"));
+        assert!(auth.forget_internal("laptop", &b).is_err());
+    }
 
     fn auth() -> (tempfile::TempDir, FleetAuth) {
         let d = tempfile::tempdir().unwrap();

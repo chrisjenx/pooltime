@@ -335,7 +335,7 @@ async fn joined_agent_reports_and_serves_dispatch_and_stop() {
     assert!(
         fake.calls().lines().any(|l| {
             let (cwd, args) = l.split_once('|').unwrap();
-            args == "--bg --name task one -- do it"
+            args == "--bg --name=task one -- do it"
                 && Path::new(cwd).canonicalize().unwrap() == want_cwd
         }),
         "calls: {}",
@@ -417,7 +417,7 @@ async fn a_pasted_image_reaches_the_session_as_a_file() {
     let call = fake
         .calls()
         .lines()
-        .find(|l| l.contains("--bg --name look"))
+        .find(|l| l.contains("--bg --name=look"))
         .map(str::to_owned)
         .expect("claude --bg ran");
     let path = call
@@ -624,14 +624,17 @@ async fn agent_serves_rename_order_and_reply_and_reports_the_changes() {
         .lines()
         .any(|l| l.ends_with("|respawn aaaa1111")));
 
-    // A name with a control character passes the server but the agent refuses it.
+    // A name with a control character is refused by the server already (and by the agent).
     let out = view
         .post(
             "/fleet/v1/sessions/aaaa1111-0000-0000-0000-000000000001/rename",
             json!({"name": "x\u{7}y"}),
         )
         .await;
-    assert_eq!(out["result"]["ok"], false, "{out}");
+    assert!(
+        out["error"].as_str().is_some_and(|e| e.contains("control")),
+        "{out}"
+    );
     agent.stop().await;
 }
 
@@ -840,7 +843,9 @@ async fn a_view_link_serves_a_remote_repo_file_and_refuses_others() {
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["content-type"], "image/png");
     assert_eq!(&r.bytes().await.unwrap()[..], b"\x89PNG fake");
-    let r = get(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).await;
+    // A file that is never under a repo or a temp folder (the checkout itself may be, in CI or a
+    // worktree under $TMPDIR).
+    let r = get(std::path::PathBuf::from("/etc/hosts")).await;
     assert_eq!(r.status(), 404, "outside the repos and temp folders");
     agent.stop().await;
 }

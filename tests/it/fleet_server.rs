@@ -385,6 +385,35 @@ async fn dispatch_errors_name_the_problem() {
         )
         .await;
     assert_eq!(r.status(), 404);
+    for body in [
+        json!({"repo": "app", "name": "n", "prompt": "  "}),
+        json!({"repo": "app", "name": "n", "prompt": "p", "model": "--dangerously-skip"}),
+    ] {
+        let r = f
+            .req("POST", "/fleet/v1/dispatch", Some(&v), Some(body))
+            .await;
+        assert_eq!(r.status(), 400);
+    }
+    // This agent predates models: refused instead of quietly ignoring the model.
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/dispatch",
+            Some(&v),
+            Some(json!({"repo": "app", "name": "n", "prompt": "p", "model": "haiku"})),
+        )
+        .await;
+    assert_eq!(r.status(), 409);
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/dispatch",
+            Some(&v),
+            Some(json!({"repo": "app", "name": "n", "prompt": "p", "model": "haiku", "machine": "mini"})),
+        )
+        .await;
+    assert_eq!(r.status(), 409);
+    assert!(r.text().await.unwrap().contains("does not support"));
 }
 
 #[tokio::test]
@@ -946,4 +975,60 @@ async fn an_admin_reaches_the_pools_status_and_sign_in_through_the_fleet() {
     let view = client(token(Role::View, "laptop"));
     assert!(view.get("/api/v1/status").await.is_err());
     fleet.abort();
+}
+
+#[tokio::test]
+async fn peek_routes_to_the_holder_needs_the_capability_and_returns_the_peek() {
+    let f = start(Settings::default()).await;
+    let old = f.join(Role::Machine, "old").await;
+    let new = f.join(Role::Machine, "new").await;
+    let v = f.join(Role::View, "laptop").await;
+    f.report(&old, &machine("old", &["app"], 1)).await;
+    let mut m = machine("new", &["app"], 1);
+    m.capabilities.push("peek".into());
+    f.report(&new, &m).await;
+    // An agent that predates peek is refused up front.
+    let r = f
+        .req("POST", "/fleet/v1/sessions/old-s0/peek", Some(&v), None)
+        .await;
+    assert_eq!(r.status(), 409);
+    let peek = {
+        let (client, url, token) = (
+            f.client.clone(),
+            format!("{}/fleet/v1/sessions/new-s0/peek", f.base),
+            v.clone(),
+        );
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(token)
+                .json(&json!({"tools": 500}))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        })
+    };
+    let cmds: Vec<QueuedCommand> = f
+        .req("GET", "/fleet/v1/commands?wait=10", Some(&new), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cmds[0].command,
+        FleetCommand::Peek {
+            session_id: "new-s0".into(),
+            tools: Some(50),
+        }
+    );
+    let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
+    let result = json!({"ok": true, "peek": {"last_text": "done?", "transcript": true}});
+    f.req("POST", &path, Some(&new), Some(result)).await;
+    let out = peek.await.unwrap();
+    assert_eq!(out["machine"], "new");
+    assert_eq!(out["result"]["peek"]["last_text"], "done?");
 }

@@ -81,6 +81,7 @@ pooltime update                       # latest release, service moved onto it wi
 | [Configuration](docs/configuration.md) | every `config.toml` key and `POOLTIME_*` variable |
 | [Fleet](docs/fleet.md) | preview: sessions on several machines in one terminal (server, agents, view) |
 | [Fleet rollout](docs/fleet-rollout.md) | runbook and Ansible playbooks for adding Mac minis as fleet agents |
+| [Plugins](docs/plugins.md) | preview: integrations as plugins (any language, JSON-RPC over stdio) |
 | [Retention](docs/retention.md) | what is kept on disk and for how long |
 | [Migrating from bro](docs/migrating-from-bro.md) | import and cutover |
 | [Architecture](docs/architecture.md) · [Adding a provider](docs/adding-a-provider.md) · [AGENTS.md](AGENTS.md) | for contributors |

@@ -1,0 +1,15 @@
+[package]
+name = "pooltime-plugin"
+version = "1.4.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "pooltime plugin protocol: wire types, the JSON-RPC line codec and an async peer for Rust plugins"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+tokio = { version = "1.54.1", features = ["sync", "rt", "macros", "io-util", "io-std"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["sync", "rt", "macros", "io-util", "io-std", "rt-multi-thread", "time"] }

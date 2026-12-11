@@ -35,9 +35,33 @@ pub struct Dispatched {
 impl ClaudeCli {
     /// Start a background session in `repo_dir` and resolve its session id.
     pub async fn dispatch(&self, repo_dir: &Path, name: &str, prompt: &str) -> Result<Dispatched> {
-        let out = self
-            .run(&["--bg", "--name", name, "--", prompt], Some(repo_dir))
-            .await?;
+        self.dispatch_with_model(repo_dir, name, prompt, None).await
+    }
+
+    /// [`Self::dispatch`] on `model` (`opus`, `sonnet`, `haiku` or a model id) when given.
+    pub async fn dispatch_with_model(
+        &self,
+        repo_dir: &Path,
+        name: &str,
+        prompt: &str,
+        model: Option<&str>,
+    ) -> Result<Dispatched> {
+        let name = format!("--name={}", dispatch_name(name));
+        if prompt.trim().is_empty() {
+            bail!("a prompt cannot be empty");
+        }
+        let mut args = vec!["--bg", name.as_str()];
+        let model = model
+            .filter(|m| !m.is_empty())
+            .map(|m| format!("--model={m}"));
+        if let Some(m) = &model {
+            if !valid_model(&m["--model=".len()..]) {
+                bail!("invalid model name {:?}", &m["--model=".len()..]);
+            }
+            args.push(m);
+        }
+        args.extend(["--", prompt]);
+        let out = self.run(&args, Some(repo_dir)).await?;
         let Some(job_id) = parse_backgrounded(&out) else {
             bail!("could not find the job id in claude --bg output");
         };
@@ -76,13 +100,7 @@ impl ClaudeCli {
 
     /// Rename the session in its `state.json`, as Claude Code's own rename does.
     pub async fn rename_session(&self, session_id: &str, name: &str) -> Result<()> {
-        let name = name.trim();
-        if name.is_empty() {
-            bail!("a session name cannot be empty");
-        }
-        if name.chars().any(char::is_control) {
-            bail!("a session name cannot contain control characters");
-        }
+        let name = session_name(name)?;
         let job_id = self.job_id_for_session(session_id).await?;
         let (dir, name) = (self.resolved_config_dir(), name.to_owned());
         tokio::task::spawn_blocking(move || super::jobfiles::rename(&dir, &job_id, &name))
@@ -198,6 +216,53 @@ impl ClaudeCli {
     }
 }
 
+/// Longest session name accepted, in characters.
+pub const MAX_NAME: usize = 200;
+
+/// A session name as given to `claude --bg --name=` or a rename: trimmed, not empty, no control
+/// characters, not starting with `-`, at most [`MAX_NAME`] characters.
+pub fn session_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("a session name cannot be empty");
+    }
+    if name.chars().any(char::is_control) {
+        bail!("a session name cannot contain control characters");
+    }
+    if name.starts_with('-') {
+        bail!("a session name cannot start with '-'");
+    }
+    if name.chars().count() > MAX_NAME {
+        bail!("a session name can have at most {MAX_NAME} characters");
+    }
+    Ok(name.to_owned())
+}
+
+/// The name a new session gets from whatever a caller sent (a view derives it from the prompt's
+/// first words): control characters and leading `-` dropped, at most [`MAX_NAME`] characters,
+/// `task` when nothing is left. It is passed as `--name=…` besides.
+pub fn dispatch_name(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let clean = clean.trim().trim_start_matches(['-', ' ']).trim();
+    let clean: String = clean.chars().take(MAX_NAME).collect();
+    if clean.is_empty() {
+        "task".into()
+    } else {
+        clean
+    }
+}
+
+/// A model alias or id: letters, digits and `.-_[]`, not starting with `-`.
+pub fn valid_model(m: &str) -> bool {
+    m.len() <= 100
+        && m.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && m.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_[]".contains(c))
+}
+
 /// `backgrounded · e32fa35d · placed-by-server` → `e32fa35d`.
 pub fn parse_backgrounded(out: &str) -> Option<String> {
     let line = out
@@ -211,6 +276,42 @@ pub fn parse_backgrounded(out: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn session_names_are_checked() {
+        assert_eq!(session_name("  fix login ").unwrap(), "fix login");
+        for bad in [
+            "",
+            "  ",
+            "-x",
+            "--help",
+            "a\nb",
+            "a\u{1b}[31m",
+            &"n".repeat(201),
+        ] {
+            assert!(session_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn dispatch_names_are_cleaned_not_refused() {
+        assert_eq!(dispatch_name("fix login"), "fix login");
+        assert_eq!(dispatch_name("--help me"), "help me");
+        assert_eq!(dispatch_name("a\nb\u{1b}"), "a b");
+        assert_eq!(dispatch_name(""), "task");
+        assert_eq!(dispatch_name("- -"), "task");
+        assert_eq!(dispatch_name(&"n".repeat(300)).chars().count(), MAX_NAME);
+    }
+
+    #[test]
+    fn model_names_are_checked() {
+        for ok in ["opus", "sonnet", "claude-opus-4-5", "opus[1m]", "haiku-4.5"] {
+            assert!(valid_model(ok), "{ok}");
+        }
+        for bad in ["", "-x", "--help", "a b", "x;rm", &"a".repeat(101)] {
+            assert!(!valid_model(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn parses_job_id() {
@@ -301,7 +402,7 @@ esac
             repo.path().canonicalize().unwrap()
         );
         // `--` keeps a prompt that starts with a dash from being read as a claude flag.
-        assert_eq!(args, "--bg --name my-task -- -p do the thing");
+        assert_eq!(args, "--bg --name=my-task -- -p do the thing");
     }
 
     #[tokio::test]

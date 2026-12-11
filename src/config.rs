@@ -95,6 +95,9 @@ pub struct Config {
     pub openai: OpenAiCfg,
     pub alerts: AlertsCfg,
     pub fleet: FleetCfg,
+    /// `[plugins]`: written only when something is configured.
+    #[serde(skip_serializing_if = "crate::plugins::config::PluginsCfg::is_empty")]
+    pub plugins: crate::plugins::config::PluginsCfg,
 }
 
 /// Hand-written so `proxy_key` (a secret) never reaches logs.
@@ -112,6 +115,7 @@ impl std::fmt::Debug for Config {
             .field("openai", &self.openai)
             .field("alerts", &self.alerts)
             .field("fleet", &self.fleet)
+            .field("plugins", &self.plugins)
             .finish()
     }
 }
@@ -130,6 +134,7 @@ impl Default for Config {
             openai: OpenAiCfg::default(),
             alerts: AlertsCfg::default(),
             fleet: FleetCfg::default(),
+            plugins: Default::default(),
         }
     }
 }

@@ -2743,6 +2743,7 @@ dependencies = [
  "insta",
  "libc",
  "notify",
+ "pooltime-plugin",
  "predicates",
  "rand 0.10.3",
  "ratatui",
@@ -2768,6 +2769,15 @@ dependencies = [
  "tracing-subscriber",
  "vt100",
  "zstd",
+]
+
+[[package]]
+name = "pooltime-plugin"
+version = "1.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
