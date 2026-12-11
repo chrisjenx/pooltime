@@ -76,7 +76,8 @@ fn q(text: &str, labels: &[&str]) -> Question {
 }
 
 async fn until(what: &str, mut f: impl FnMut() -> bool) {
-    for _ in 0..500 {
+    // Generous: slow CI runners (macOS Intel) can take seconds to schedule the plugin task.
+    for _ in 0..3000 {
         if f() {
             return;
         }
@@ -326,10 +327,11 @@ async fn a_waiting_session_gets_a_card_and_a_button_answers_it() {
         blocks.contains("answer_1") && blocks.contains("mini-1"),
         "{blocks}"
     );
-    assert!(
-        h.kv.lock().unwrap().contains_key("card/s1"),
-        "tracked in KV"
-    );
+    // The card is saved to KV through the host after it is posted, so it may land a moment later.
+    until("the card tracked in KV", || {
+        h.kv.lock().unwrap().contains_key("card/s1")
+    })
+    .await;
 
     h.click("e1", "answer_1", json!({"s": "s1", "t": "tu1", "o": 1}));
     until("the reply", || !h.replies.lock().unwrap().is_empty()).await;
