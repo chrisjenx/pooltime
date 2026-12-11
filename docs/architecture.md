@@ -35,6 +35,7 @@ runs).
 | `store/` | SQLite (one writer thread): migrations, request journal, account timeline, usage history, retention |
 | `analytics/` | usage sampler, weekly burn report, runway forecast, usage attribution (a session's project) and usage by project/session |
 | `mcp/` | MCP JSON-RPC transport and the eight tools |
+| `plugins/` | the plugin host: `[plugins]` config, `plugin.toml` manifests, secret references and log masking, per-plugin KV store, session sources (`source/`: fleet server, joined fleet, local Claude Code), the snapshot differ and event hub, the connection router (capability checks), the supervisor (lock, restart backoff, status file) and built-ins; the protocol types live in `crates/pooltime-plugin` |
 | `service/` | launchd and systemd unit rendering and control; `service restart`; `service install`'s in-place vs full-restart decision (`install`); the shared in-place supervisor upgrade (`upgrade`) |
 | `supervisor/` | `serve --supervise`: owns the port, runs worker generations, hands over on `SIGHUP`, respawns crashed workers; `proto` (control messages, `run/supervisor.json`) |
 | `import/` | `bro.rs`: plan and apply a bro-cli import |
@@ -77,7 +78,8 @@ fake upstreams in `tests/support/`), `packaging/homebrew/`, `install.sh`.
 ## Background tasks in the daemon
 
 Usage polling and rate-limit tracking, profile sync (every minute), health/alerts evaluation,
-status-line cache, usage sampler, session pruning (every minute), retention (hourly). Exactly one
+status-line cache, usage sampler, session pruning (every minute), retention (hourly), the plugin
+host (re-reads `[plugins]` every 5 s; idle while no plugin is enabled). Exactly one
 process runs them: under the supervisor, only the active worker generation.
 
 ## Processes and restarts

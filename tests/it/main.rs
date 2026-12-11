@@ -30,6 +30,7 @@ mod journal;
 mod mcp;
 mod mgmt_api;
 mod models_route;
+mod plugin_cli;
 mod proxy_anthropic;
 mod proxy_openai;
 mod routing;

@@ -11,6 +11,7 @@ pub mod import;
 pub mod logs;
 pub mod models;
 pub mod open;
+pub mod plugin;
 pub mod server;
 pub mod service;
 pub mod setup;
@@ -108,6 +109,9 @@ pub enum Command {
     Agent(agent::AgentCmd),
     /// Fleet view: every machine's Claude Code sessions in one terminal screen.
     View(view::ViewArgs),
+    /// Plugins: list, install, enable or disable them, read their logs, run one in the foreground.
+    #[command(subcommand)]
+    Plugin(plugin::PluginCmd),
     /// Install the latest release (Homebrew or the install script) and move the running service
     /// onto it without closing the port.
     Update(update::UpdateArgs),
@@ -230,6 +234,7 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
             Command::Agent(cmd) => agent::run(&paths, cmd).await,
             Command::View(args) => view::run(&paths, args).await,
             Command::Update(args) => update::run(&paths, args).await,
+            Command::Plugin(cmd) => plugin::run(&paths, cmd).await,
             Command::Statusline { .. } => unreachable!("handled before the runtime starts"),
         }
     })

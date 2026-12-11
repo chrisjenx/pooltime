@@ -106,6 +106,33 @@ The fleet server inside the daemon. See [Fleet mode](fleet.md#running-the-server
 | `advertise` | `[]` | hosts or IPs machines reach the server by; go into its certificate. Empty keeps the last list |
 | `inference_url` | (none) | this pool's inference URL as machines reach it. Set: each joining machine gets its own proxy key and its Claude Code is pointed here |
 
+## `[plugins]`
+
+Plugins: out-of-process programs that see the Claude Code sessions (of every fleet machine, or
+of this one) through a small JSON-RPC protocol. Manage them with `pooltime plugin install`,
+`pooltime plugin enable` and `pooltime plugin disable`, which edit this table; the daemon
+re-reads it every 5 s and starts, stops or restarts the plugins whose entry changed.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `source` | `"auto"` | where sessions come from: `auto` (the fleet server in this daemon, else the fleet this machine joined as a view, else this machine's Claude Code), `fleet-server`, `view` or `local` |
+
+Each `[plugins.<name>]` (names: 1-32 of `a-z`, `0-9`, `-`):
+
+| Key | Meaning |
+|---|---|
+| `enabled` | run it |
+| `path` | the directory with its `plugin.toml`; absent for a built-in |
+| `grant` | the capabilities the owner granted (`sessions:read`, `sessions:peek`, `sessions:reply`, `sessions:control`, `sessions:manage`, `sessions:start`, `files:read`, `pool:read`, `presence:read`); a plugin whose manifest asks for more does not start |
+| `secrets` | `name = { file = "~/path" }` or `name = { keychain = { service = "…", account = "…" } }` (macOS). References only: a value in the file is refused, and so is any setting that looks like a token |
+| `restart` | reserved; changing it restarts the plugin |
+| anything else | the plugin's own settings, passed to it at start |
+
+A plugin runs with a clean environment (`PATH`, `HOME`, `USER`, `LANG`, `LC_ALL`, `TMPDIR`,
+`TERM=dumb`, `POOLTIME_PLUGIN`), in its own directory. Its files: `plugins/<name>/` (state and
+`data/`), `logs/plugin-<name>.log` (masked, rotated at 5 MiB), `run/plugin-<name>.lock` (one
+instance per machine) and `run/plugin-<name>.status.json` (what `pooltime plugin list` shows).
+
 ## `[[profiles]]`
 
 Written by `pooltime connect`; one entry per connected Claude Code profile. Do not edit by hand
