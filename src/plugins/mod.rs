@@ -6,9 +6,11 @@
 //! secrets and state, and nothing about what any particular plugin does with them.
 
 pub mod config;
+pub mod diff;
 pub mod kv;
 pub mod manifest;
 pub mod secrets;
+pub mod source;
 
 use std::path::PathBuf;
 
