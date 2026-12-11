@@ -37,7 +37,12 @@ class SessionLinkTest {
     @Test
     fun session_links_parse() {
         assertEquals("abc-123", dev.pooltime.core.DeepLinks.parseSession("pooltime://session/abc-123"))
-        assertEquals("a b", dev.pooltime.core.DeepLinks.parseSession("pooltime://session/a%20b?x=1"))
+        assertEquals("4a601908-d564-4849-b34e-be53ef03c1f4", dev.pooltime.core.DeepLinks.parseSession("pooltime://session/4a601908-d564-4849-b34e-be53ef03c1f4?x=1"))
+        assertEquals(null, dev.pooltime.core.DeepLinks.parseSession("pooltime://session/.."))
+        assertEquals(null, dev.pooltime.core.DeepLinks.parseSession("pooltime://session/."))
+        assertEquals(null, dev.pooltime.core.DeepLinks.parseSession("pooltime://session/a%2F..%2Fb"))
+        assertEquals(null, dev.pooltime.core.DeepLinks.parseSession("pooltime://session/a/b"))
+        assertEquals(null, dev.pooltime.core.DeepLinks.parseSession("pooltime://session/-x"))
         assertEquals(null, dev.pooltime.core.DeepLinks.parseSession("pooltime://session/"))
         assertEquals(null, dev.pooltime.core.DeepLinks.parseSession("pooltime://join/ptj1.x"))
     }

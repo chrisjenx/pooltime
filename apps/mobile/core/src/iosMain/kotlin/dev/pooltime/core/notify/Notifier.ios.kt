@@ -4,6 +4,7 @@ import platform.UserNotifications.UNAuthorizationOptionAlert
 import platform.UserNotifications.UNAuthorizationOptionBadge
 import platform.UserNotifications.UNAuthorizationOptionSound
 import platform.UserNotifications.UNMutableNotificationContent
+import platform.UserNotifications.UNNotificationCategory
 import platform.UserNotifications.UNNotificationRequest
 import platform.UserNotifications.UNNotificationSound
 import platform.UserNotifications.UNUserNotificationCenter
@@ -17,6 +18,21 @@ class IosNotifier : Notifier {
     private val center = UNUserNotificationCenter.currentNotificationCenter()
     private var asked = false
 
+    init {
+        // With previews hidden (the default on a locked iPhone), the banner reads only this.
+        center.setNotificationCategories(
+            setOf(
+                UNNotificationCategory.categoryWithIdentifier(
+                    CATEGORY,
+                    actions = emptyList<Any>(),
+                    intentIdentifiers = emptyList<Any>(),
+                    hiddenPreviewsBodyPlaceholder = "A session needs you",
+                    options = 0u,
+                ),
+            ),
+        )
+    }
+
     override fun waiting(alert: WaitingAlert) {
         val post = {
             val content = UNMutableNotificationContent().apply {
@@ -24,6 +40,7 @@ class IosNotifier : Notifier {
                 setBody(alert.body)
                 setSound(UNNotificationSound.defaultSound)
                 setThreadIdentifier("waiting")
+                setCategoryIdentifier(CATEGORY)
                 setUserInfo(mapOf<Any?, Any?>("session" to alert.sessionId))
             }
             center.addNotificationRequest(UNNotificationRequest.requestWithIdentifier(id(alert.sessionId), content, null), null)
@@ -43,4 +60,8 @@ class IosNotifier : Notifier {
     }
 
     private fun id(sessionId: String) = "session-$sessionId"
+
+    private companion object {
+        const val CATEGORY = "waiting"
+    }
 }

@@ -35,27 +35,16 @@ object DeepLinks {
         _joinCode.value = null
     }
 
+    /** The id in `pooltime://session/<id>`: a session id as Claude Code writes them (ASCII letters,
+     *  digits, `-` and `_`, starting with a letter or digit), else null. */
     fun parseSession(url: String): String? {
         val rest = url.trim().removePrefix("pooltime://session/").takeIf { it != url.trim() } ?: return null
-        return rest.substringBefore('?').trim('/').takeIf { it.isNotEmpty() && '/' !in it }?.let(::percentDecode)
+        val id = rest.substringBefore('?').substringBefore('#').trimEnd('/')
+        val ok = id.length in 1..128 && id[0].isAsciiAlnum() && id.all { it.isAsciiAlnum() || it == '-' || it == '_' }
+        return id.takeIf { ok }
     }
 
-    private fun percentDecode(s: String): String {
-        if ('%' !in s) return s
-        val out = ArrayList<Byte>()
-        var i = 0
-        while (i < s.length) {
-            val b = if (s[i] == '%' && i + 3 <= s.length) s.substring(i + 1, i + 3).toIntOrNull(16) else null
-            if (b != null) {
-                out += b.toByte()
-                i += 3
-            } else {
-                out += s[i].toString().encodeToByteArray().toList()
-                i++
-            }
-        }
-        return out.toByteArray().decodeToString()
-    }
+    private fun Char.isAsciiAlnum() = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
 
     fun parseJoin(url: String): String? {
         val rest = url.trim().removePrefix("pooltime://").takeIf { it != url.trim() } ?: return null

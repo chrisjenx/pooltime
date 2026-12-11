@@ -51,7 +51,9 @@ fun alertOf(s: FleetSession): WaitingAlert {
         "permission", "approval" -> "Waiting for your approval"
         else -> "Waiting for you"
     }
-    return WaitingAlert(s.sessionId, name, (what.lineSequence().firstOrNull() ?: what).take(160))
+    val line = what.lineSequence().firstOrNull() ?: what
+    // Short: notifications can show on screens others see.
+    return WaitingAlert(s.sessionId, name, if (line.length > 100) line.take(99).trimEnd() + "…" else line)
 }
 
 /**
