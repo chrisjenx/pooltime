@@ -37,5 +37,5 @@ val coreModule: Module = module {
     viewModelOf(::SessionsViewModel)
     viewModelOf(::NewSessionViewModel)
     viewModelOf(::SettingsViewModel)
-    viewModel { (id: String) -> SessionDetailViewModel(id, get()) }
+    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get()) }
 }
