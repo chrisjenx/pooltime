@@ -14,6 +14,7 @@ pub mod pins;
 pub mod prs;
 pub mod reply;
 pub mod state;
+pub mod transcript;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

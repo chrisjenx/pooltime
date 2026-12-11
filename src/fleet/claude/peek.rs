@@ -66,13 +66,13 @@ impl ClaudeCli {
     }
 }
 
-fn read_state(config_dir: &Path, job_id: &str) -> Option<Value> {
+pub(super) fn read_state(config_dir: &Path, job_id: &str) -> Option<Value> {
     let job = super::jobfiles::job_path(config_dir, job_id)?;
     serde_json::from_str(&std::fs::read_to_string(job.join("state.json")).ok()?).ok()
 }
 
 /// The job whose `state.json` names `session_id`, from the job files alone (no `claude` run).
-fn job_for_session(config_dir: &Path, session_id: &str) -> Option<String> {
+pub(super) fn job_for_session(config_dir: &Path, session_id: &str) -> Option<String> {
     for entry in std::fs::read_dir(config_dir.join("jobs")).ok()?.flatten() {
         let id = entry.file_name().to_string_lossy().into_owned();
         if !super::jobfiles::valid_job_id(&id) {
@@ -91,7 +91,11 @@ fn job_for_session(config_dir: &Path, session_id: &str) -> Option<String> {
 }
 
 /// `linkScanPath` from the job, else `projects/*/<session>.jsonl`.
-fn transcript_path(config_dir: &Path, session_id: &str, state: Option<&Value>) -> Option<PathBuf> {
+pub(super) fn transcript_path(
+    config_dir: &Path,
+    session_id: &str,
+    state: Option<&Value>,
+) -> Option<PathBuf> {
     if let Some(p) = state
         .and_then(|s| s.get("linkScanPath"))
         .and_then(Value::as_str)

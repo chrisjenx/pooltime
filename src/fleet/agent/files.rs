@@ -45,9 +45,103 @@ pub fn read(roots: &[PathBuf], path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(&real).map_err(|e| e.to_string())
 }
 
+/// Most paths [`list`] returns.
+pub const MAX_LISTED: usize = 200;
+/// Most paths looked at in one listing.
+const MAX_SCANNED: usize = 50_000;
+
+/// Paths (relative to `dir`, which must lie under one of `roots`) whose path contains `query`
+/// (case-insensitive), shortest first: git's tracked and untracked-but-not-ignored files, or a
+/// capped walk outside a repo.
+pub fn list(roots: &[PathBuf], dir: &str, query: &str) -> Result<Vec<String>, String> {
+    let real = Path::new(dir)
+        .canonicalize()
+        .map_err(|_| format!("no folder at {dir}"))?;
+    let allowed = roots
+        .iter()
+        .filter_map(|r| r.canonicalize().ok())
+        .any(|r| real.starts_with(&r));
+    if !allowed || !real.is_dir() {
+        return Err(format!("{dir} is not under this machine's repos"));
+    }
+    let all = git_files(&real).unwrap_or_else(|| walk(&real));
+    let q = query.to_lowercase();
+    let mut hits: Vec<String> = all
+        .into_iter()
+        .filter(|p| p.to_lowercase().contains(&q))
+        .collect();
+    hits.sort_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
+    hits.truncate(MAX_LISTED);
+    Ok(hits)
+}
+
+fn git_files(dir: &Path) -> Option<Vec<String>> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .take(MAX_SCANNED)
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+fn walk(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            if out.len() >= MAX_SCANNED {
+                return out;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name == "node_modules" || name == "target" {
+                continue;
+            }
+            let p = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(p),
+                Ok(t) if t.is_file() => {
+                    if let Ok(rel) = p.strip_prefix(dir) {
+                        out.push(rel.to_string_lossy().into_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_matching_files_under_a_root_only() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(repo.join("src/auth")).unwrap();
+        std::fs::create_dir_all(repo.join("node_modules/x")).unwrap();
+        std::fs::write(repo.join("src/auth/redirect.rs"), b"").unwrap();
+        std::fs::write(repo.join("src/main.rs"), b"").unwrap();
+        std::fs::write(repo.join("node_modules/x/redirect.js"), b"").unwrap();
+        let roots = vec![repo.clone()];
+        let got = list(&roots, repo.to_str().unwrap(), "REDIR").unwrap();
+        assert_eq!(got, ["src/auth/redirect.rs"]);
+        assert_eq!(list(&roots, repo.to_str().unwrap(), "").unwrap().len(), 2);
+        assert!(list(&roots, d.path().to_str().unwrap(), "").is_err());
+    }
 
     #[test]
     fn only_files_under_a_root_are_read() {

@@ -43,6 +43,8 @@ pub fn build(
             capability::IMAGES,
             capability::PEEK,
             capability::MODEL,
+            capability::TRANSCRIPT,
+            capability::LIST_FILES,
         ]
         .map(String::from)
         .to_vec(),
@@ -167,8 +169,19 @@ mod tests {
         assert_eq!(
             r.capabilities,
             [
-                "dispatch", "stop", "remove", "pin", "rename", "order", "reply", "files", "images",
-                "peek", "model"
+                "dispatch",
+                "stop",
+                "remove",
+                "pin",
+                "rename",
+                "order",
+                "reply",
+                "files",
+                "images",
+                "peek",
+                "model",
+                "transcript",
+                "list_files"
             ]
         );
         assert_eq!(r.protocol, PROTOCOL_VERSION);

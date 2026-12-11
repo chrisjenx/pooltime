@@ -1,0 +1,264 @@
+//! Live transcripts: while a view watches a session ([`Command::TranscriptWatch`] leases), tail
+//! its JSONL (and its subagents') on this machine and post new entries to the server. The only
+//! loop is a local file-size check; it runs only while a lease is held.
+//!
+//! [`Command::TranscriptWatch`]: crate::fleet::proto::Command::TranscriptWatch
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::fleet::claude::transcript::{page_after, subagent_dir, subagent_id};
+use crate::fleet::transcript::{TranscriptEntry, TranscriptPush, MAX_PAGE};
+
+/// How often the files are checked for growth.
+pub const TICK: Duration = Duration::from_millis(250);
+/// Most entries in one post; the rest follow on the next tick.
+const MAX_PUSH: usize = 400;
+
+/// Lease deadlines by session id; a tail stops once its lease passes.
+static LEASES: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+
+fn leases() -> std::sync::MutexGuard<'static, HashMap<String, Instant>> {
+    LEASES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Take or extend the lease on `session_id`; true when a new tail should start.
+pub fn lease(session_id: &str, secs: u32, now: Instant) -> bool {
+    let deadline = now + Duration::from_secs(u64::from(secs.clamp(5, 300)));
+    let mut l = leases();
+    match l.get_mut(session_id) {
+        Some(d) if *d > now => {
+            *d = (*d).max(deadline);
+            false
+        }
+        _ => {
+            l.insert(session_id.to_owned(), deadline);
+            true
+        }
+    }
+}
+
+/// Drop the lease on `session_id` (its tail could not start).
+pub fn release(session_id: &str) {
+    leases().remove(session_id);
+}
+
+fn leased(session_id: &str, now: Instant) -> bool {
+    let mut l = leases();
+    match l.get(session_id) {
+        Some(d) if *d > now => true,
+        _ => {
+            l.remove(session_id);
+            false
+        }
+    }
+}
+
+/// Where a tail has read up to: the main file and each subagent file.
+#[derive(Clone, Debug)]
+pub struct Cursor {
+    pub main: PathBuf,
+    pub after: u64,
+    subs: HashMap<PathBuf, u64>,
+}
+
+impl Cursor {
+    /// Start at `after` in `main`; subagent files that exist now are followed from their end
+    /// (their history is paged on demand), new ones from the start.
+    pub fn new(main: PathBuf, after: u64) -> Cursor {
+        let mut subs = HashMap::new();
+        for p in subagent_files(&main) {
+            let len = std::fs::metadata(&p).map_or(0, |m| m.len());
+            subs.insert(p, len);
+        }
+        Cursor { main, after, subs }
+    }
+
+    /// New entries since the last commit, and the cursor that would follow them.
+    pub fn read(&self) -> (Vec<TranscriptEntry>, Cursor) {
+        let mut entries = Vec::new();
+        let mut next = Cursor {
+            main: self.main.clone(),
+            after: self.after,
+            subs: self.subs.clone(),
+        };
+        next.after = drain(&self.main, self.after, None, &mut entries);
+        for p in subagent_files(&self.main) {
+            if entries.len() >= MAX_PUSH {
+                break;
+            }
+            let Some(id) = subagent_id(&p) else { continue };
+            let from = self.subs.get(&p).copied().unwrap_or(0);
+            let to = drain(&p, from, Some(&id), &mut entries);
+            next.subs.insert(p, to);
+        }
+        (entries, next)
+    }
+}
+
+fn subagent_files(main: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(subagent_dir(main)) else {
+        return Vec::new();
+    };
+    let mut v: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| subagent_id(p).is_some())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Append the entries of `path` from `after` on (up to [`MAX_PUSH`] in all); the new offset.
+fn drain(path: &Path, after: u64, agent: Option<&str>, out: &mut Vec<TranscriptEntry>) -> u64 {
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    if len == after {
+        return after;
+    }
+    let mut at = after;
+    while out.len() < MAX_PUSH {
+        let Ok(page) = page_after(path, at, Some(MAX_PAGE), agent) else {
+            break;
+        };
+        out.extend(page.entries);
+        at = page.after;
+        if !page.more {
+            break;
+        }
+    }
+    at
+}
+
+/// Follow `cursor` while the lease on `session_id` holds, handing each batch to `post` (which
+/// returns whether it was delivered; undelivered entries are read again next tick).
+pub async fn run<F, Fut>(session_id: String, cursor: Cursor, mut post: F)
+where
+    F: FnMut(TranscriptPush) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut cursor = cursor;
+    while leased(&session_id, Instant::now()) {
+        tokio::time::sleep(TICK).await;
+        let current = cursor;
+        let (entries, next, current) = match tokio::task::spawn_blocking(move || {
+            let (e, n) = current.read();
+            (e, n, current)
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        if entries.is_empty() {
+            cursor = next;
+            continue;
+        }
+        let push = TranscriptPush {
+            entries,
+            after: next.after,
+        };
+        cursor = if post(push).await { next } else { current };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::claude::transcript::sample;
+    use std::io::Write;
+    use std::sync::Arc;
+
+    #[test]
+    fn leases_extend_and_expire() {
+        let now = Instant::now();
+        assert!(lease("lease-test", 10, now));
+        assert!(!lease("lease-test", 10, now + Duration::from_secs(5)));
+        assert!(leased("lease-test", now + Duration::from_secs(14)));
+        assert!(!leased("lease-test", now + Duration::from_secs(16)));
+        assert!(
+            lease("lease-test", 10, now + Duration::from_secs(16)),
+            "an expired lease starts anew"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_lines_and_subagent_files_are_posted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("s.jsonl");
+        let rows = sample::session();
+        std::fs::write(&main, sample::jsonl(&rows[..2])).unwrap();
+        let start = std::fs::metadata(&main).unwrap().len();
+        let sid = "tail-test".to_owned();
+        assert!(lease(&sid, 30, Instant::now()));
+        let got: Arc<Mutex<Vec<TranscriptPush>>> = Arc::default();
+        let sink = got.clone();
+        let fail_first = Arc::new(Mutex::new(true));
+        let task = tokio::spawn(run(
+            sid.clone(),
+            Cursor::new(main.clone(), start),
+            move |p| {
+                let sink = sink.clone();
+                let fail_first = fail_first.clone();
+                async move {
+                    let mut f = fail_first.lock().unwrap();
+                    if *f {
+                        *f = false;
+                        return false; // the server was away: retried next tick
+                    }
+                    sink.lock().unwrap().push(p);
+                    true
+                }
+            },
+        ));
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&main)
+            .unwrap();
+        f.write_all(sample::jsonl(&rows[3..4]).as_bytes()).unwrap();
+        let subs = subagent_dir(&main);
+        std::fs::create_dir_all(&subs).unwrap();
+        std::fs::write(
+            subs.join("agent-a0000000000000001.jsonl"),
+            sample::jsonl(&sample::subagent()),
+        )
+        .unwrap();
+        for _ in 0..40 {
+            if got
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|p| p.entries.len())
+                .sum::<usize>()
+                >= 3
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        leases().remove(&sid);
+        task.await.unwrap();
+        let pushes = got.lock().unwrap();
+        let uuids: Vec<&str> = pushes
+            .iter()
+            .flat_map(|p| &p.entries)
+            .map(|e| e.uuid.as_str())
+            .collect();
+        assert_eq!(
+            uuids,
+            ["a1", "s1", "s2"],
+            "each entry once, despite the failed post"
+        );
+        assert_eq!(
+            pushes.last().unwrap().after,
+            std::fs::metadata(&main).unwrap().len()
+        );
+        let sub = pushes
+            .iter()
+            .flat_map(|p| &p.entries)
+            .find(|e| e.uuid == "s1")
+            .unwrap();
+        assert_eq!(sub.agent_id.as_deref(), Some("a0000000000000001"));
+    }
+}
