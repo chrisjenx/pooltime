@@ -1,0 +1,51 @@
+---
+source: crates/pooltime-plugin-slack/src/blocks.rs
+expression: blocks
+---
+[
+  {
+    "type": "section",
+    "text": {
+      "type": "mrkdwn",
+      "text": ":eyes: Watching *Fix login* · `mini-1` · working"
+    }
+  },
+  {
+    "type": "section",
+    "text": {
+      "type": "mrkdwn",
+      "text": "> Running the suite\n> then `deploy`\n"
+    }
+  },
+  {
+    "type": "section",
+    "text": {
+      "type": "mrkdwn",
+      "text": "```✗ Bash · cargo test\n⏳ Edit · main.rs\n✓ Read\n```"
+    }
+  },
+  {
+    "type": "context",
+    "elements": [
+      {
+        "type": "mrkdwn",
+        "text": "Live · updated 10:00"
+      }
+    ]
+  },
+  {
+    "type": "actions",
+    "elements": [
+      {
+        "type": "button",
+        "text": {
+          "type": "plain_text",
+          "text": "Stop watching",
+          "emoji": true
+        },
+        "action_id": "unwatch",
+        "value": "{\"s\":\"sess-1\"}"
+      }
+    ]
+  }
+]

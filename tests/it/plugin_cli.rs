@@ -72,7 +72,9 @@ fn install_enable_disable_and_list() {
     let home = TempDir::new().unwrap();
     let (ok, out, _) = run(home.path(), &["list"]);
     assert!(ok);
-    assert!(out.contains("No plugins"), "{out}");
+    // Only the built-in Claude Jobs plugin, not enabled.
+    assert!(out.contains("slack"), "{out}");
+    assert!(!out.contains("demo"), "{out}");
 
     let dir = plugin_dir(home.path(), MANIFEST);
     let (ok, out, err) = run(home.path(), &["install", &dir.to_string_lossy()]);

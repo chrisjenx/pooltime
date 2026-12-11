@@ -1,0 +1,38 @@
+# Slack app manifest for Claude Jobs (the pooltime `slack` plugin). Create one app per person
+# from this file (api.slack.com/apps → Create New App → From a manifest); see docs/plugins-slack.md.
+display_information:
+  name: Claude Jobs
+  description: Pings you when a Claude Code session is waiting on you, and lets you answer from Slack.
+  background_color: "#2c2d30"
+features:
+  bot_user:
+    display_name: Claude Jobs
+    always_online: true
+  app_home:
+    home_tab_enabled: true
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+oauth_config:
+  scopes:
+    bot:
+      - chat:write
+      - dnd:read
+      - files:write
+      - im:write
+      - im:history
+      - reactions:write
+      - users:read
+      - users:read.email
+    user:
+      - chat:write
+      - dnd:read
+settings:
+  event_subscriptions:
+    bot_events:
+      - app_home_opened
+      - message.im
+  interactivity:
+    is_enabled: true
+  socket_mode_enabled: true
+  org_deploy_enabled: false
+  token_rotation_enabled: false

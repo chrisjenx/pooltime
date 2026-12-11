@@ -1,0 +1,47 @@
+---
+source: crates/pooltime-plugin-slack/src/blocks.rs
+expression: "reply_modal(&session(\"blocked\"))"
+---
+{
+  "type": "modal",
+  "callback_id": "reply_modal",
+  "private_metadata": "sess-1",
+  "title": {
+    "type": "plain_text",
+    "text": "Reply to job",
+    "emoji": true
+  },
+  "submit": {
+    "type": "plain_text",
+    "text": "Send",
+    "emoji": true
+  },
+  "close": {
+    "type": "plain_text",
+    "text": "Cancel",
+    "emoji": true
+  },
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Fix login* · `mini-1`\nPick a mock"
+      }
+    },
+    {
+      "type": "input",
+      "block_id": "reply",
+      "label": {
+        "type": "plain_text",
+        "text": "Your reply",
+        "emoji": true
+      },
+      "element": {
+        "type": "plain_text_input",
+        "action_id": "text",
+        "multiline": true
+      }
+    }
+  ]
+}

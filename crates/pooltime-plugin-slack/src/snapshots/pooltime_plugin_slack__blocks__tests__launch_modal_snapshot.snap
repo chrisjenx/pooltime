@@ -1,0 +1,188 @@
+---
+source: crates/pooltime-plugin-slack/src/blocks.rs
+expression: m
+---
+{
+  "type": "modal",
+  "callback_id": "launch_modal",
+  "private_metadata": "D0123456789",
+  "title": {
+    "type": "plain_text",
+    "text": "Start a Claude job",
+    "emoji": true
+  },
+  "close": {
+    "type": "plain_text",
+    "text": "Cancel",
+    "emoji": true
+  },
+  "blocks": [
+    {
+      "type": "input",
+      "block_id": "prompt",
+      "label": {
+        "type": "plain_text",
+        "text": "Prompt",
+        "emoji": true
+      },
+      "element": {
+        "type": "plain_text_input",
+        "action_id": "v",
+        "multiline": true
+      }
+    },
+    {
+      "type": "input",
+      "block_id": "repo",
+      "label": {
+        "type": "plain_text",
+        "text": "Repo",
+        "emoji": true
+      },
+      "element": {
+        "type": "static_select",
+        "action_id": "v",
+        "option_groups": [
+          {
+            "label": {
+              "type": "plain_text",
+              "text": "Any machine",
+              "emoji": true
+            },
+            "options": [
+              {
+                "text": {
+                  "type": "plain_text",
+                  "text": "app · any machine",
+                  "emoji": true
+                },
+                "value": "{\"m\":null,\"r\":\"app\"}"
+              },
+              {
+                "text": {
+                  "type": "plain_text",
+                  "text": "site · any machine",
+                  "emoji": true
+                },
+                "value": "{\"m\":null,\"r\":\"site\"}"
+              }
+            ]
+          },
+          {
+            "label": {
+              "type": "plain_text",
+              "text": "laptop",
+              "emoji": true
+            },
+            "options": [
+              {
+                "text": {
+                  "type": "plain_text",
+                  "text": "laptop · app",
+                  "emoji": true
+                },
+                "value": "{\"m\":\"laptop\",\"r\":\"app\"}"
+              },
+              {
+                "text": {
+                  "type": "plain_text",
+                  "text": "laptop · site",
+                  "emoji": true
+                },
+                "value": "{\"m\":\"laptop\",\"r\":\"site\"}"
+              }
+            ]
+          },
+          {
+            "label": {
+              "type": "plain_text",
+              "text": "mini-1",
+              "emoji": true
+            },
+            "options": [
+              {
+                "text": {
+                  "type": "plain_text",
+                  "text": "mini-1 · app",
+                  "emoji": true
+                },
+                "value": "{\"m\":\"mini-1\",\"r\":\"app\"}"
+              }
+            ]
+          }
+        ],
+        "initial_option": {
+          "text": {
+            "type": "plain_text",
+            "text": "app · any machine",
+            "emoji": true
+          },
+          "value": "{\"m\":null,\"r\":\"app\"}"
+        }
+      }
+    },
+    {
+      "type": "input",
+      "block_id": "model",
+      "label": {
+        "type": "plain_text",
+        "text": "Model",
+        "emoji": true
+      },
+      "element": {
+        "type": "static_select",
+        "action_id": "v",
+        "options": [
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "opus",
+              "emoji": true
+            },
+            "value": "opus"
+          },
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "sonnet",
+              "emoji": true
+            },
+            "value": "sonnet"
+          }
+        ],
+        "initial_option": {
+          "text": {
+            "type": "plain_text",
+            "text": "opus",
+            "emoji": true
+          },
+          "value": "opus"
+        }
+      }
+    },
+    {
+      "type": "input",
+      "block_id": "name",
+      "optional": true,
+      "label": {
+        "type": "plain_text",
+        "text": "Name",
+        "emoji": true
+      },
+      "element": {
+        "type": "plain_text_input",
+        "action_id": "v",
+        "placeholder": {
+          "type": "plain_text",
+          "text": "Shown in agent view",
+          "emoji": true
+        }
+      }
+    }
+  ],
+  "submit": {
+    "type": "plain_text",
+    "text": "Start",
+    "emoji": true
+  }
+}

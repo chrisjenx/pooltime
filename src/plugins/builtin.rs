@@ -45,7 +45,18 @@ impl Builtin {
 
 /// Every built-in plugin.
 pub fn builtins() -> &'static [Builtin] {
-    &[]
+    &[Builtin {
+        name: pooltime_plugin_slack::NAME,
+        version: pooltime_plugin_slack::VERSION,
+        description: pooltime_plugin_slack::DESCRIPTION,
+        capabilities: pooltime_plugin_slack::CAPABILITIES,
+        run: run_slack,
+    }]
+}
+
+/// Claude Jobs: waiting sessions as Slack DMs (`docs/plugins-slack.md`).
+fn run_slack() -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> {
+    Box::pin(pooltime_plugin_slack::main_stdio())
 }
 
 /// The built-in called `name` in `list`.
@@ -74,6 +85,10 @@ mod tests {
         assert_eq!(m.command, ["/bin/pooltime", "plugin", "exec", "demo"]);
         assert_eq!(m.capabilities, ["sessions:read"]);
         assert!(find(std::slice::from_ref(&b), "demo").is_some());
+        assert!(
+            find(builtins(), "slack").is_some(),
+            "Claude Jobs ships built in"
+        );
         for b in builtins() {
             assert!(super::super::valid_name(b.name), "{}", b.name);
             for c in b.capabilities {
