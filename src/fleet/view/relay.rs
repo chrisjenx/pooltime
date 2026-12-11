@@ -618,7 +618,7 @@ pub struct PtyIo<'a> {
 fn pump(
     m: RawFd,
     io: PtyIo,
-    mut hold_until: Option<Instant>,
+    hold_until: Option<Instant>,
     links: Option<&str>,
 ) -> io::Result<(End, Leave)> {
     let PtyIo {
@@ -627,46 +627,25 @@ fn pump(
         size_from,
         winch,
     } = io;
-    let started = Instant::now();
-    let ms = |t: Instant| t.duration_since(started).as_millis();
     let (rows, cols) = size_from
         .and_then(winsize)
         .map_or((24, 80), |w| (w.ws_row, w.ws_col));
     let mut screen = vt100::Parser::new(dim(rows, 24), dim(cols, 80), 0);
-    let mut left_at: Option<Instant> = None;
-    let mut tail: Vec<u8> = Vec::new();
     let mut buf = vec![0u8; 65536];
-    let mut carry: Vec<u8> = Vec::new();
-    let mut cap = Capture::open();
-    let point = |b: &[u8]| match links {
-        Some(base) => super::links::rewrite(b, base),
-        None => b.to_vec(),
-    };
-    // When the real size goes back after a narrowing, and how many narrowings there were.
-    let mut restore_at: Option<Instant> = None;
-    let mut nudged = 0;
-    // While set, output is inside one synchronized frame so the narrowed redraw never shows.
-    let mut nudge_until: Option<Instant> = None;
-    let mut holding = hold_until.is_some();
-    // Output so far and when it last came; whether a frame worth showing (no box) is up.
-    let mut last_out: Option<Instant> = None;
-    let mut drawn = false;
-    let mut seen_box = false;
-    // Whether the box's width was checked since the output last paused.
-    let mut fit_checked = true;
+    let mut reveal = Reveal::new(Instant::now(), hold_until);
+    let mut nudge = Nudge::default();
+    let mut left = LeftWatch::default();
+    let mut out = Shown::new(output, hold_until.is_some(), links);
     loop {
         let now = Instant::now();
-        if restore_at.is_some_and(|t| now >= t) {
-            restore_at = None;
+        if nudge.restore_due(now) {
             if let Some(ws) = size_from.and_then(winsize) {
-                // SAFETY: `ws` is a valid winsize for the ioctl.
-                unsafe { libc::ioctl(m, libc::TIOCSWINSZ as _, &ws) };
+                set_size(m, &ws);
             }
         }
         if winch.is_some_and(|w| w.swap(false, Ordering::Relaxed)) {
             if let Some(ws) = size_from.and_then(winsize) {
-                // SAFETY: `ws` is a valid winsize for the ioctl.
-                unsafe { libc::ioctl(m, libc::TIOCSWINSZ as _, &ws) };
+                set_size(m, &ws);
                 screen.set_size(dim(ws.ws_row, 24), dim(ws.ws_col, 80));
             }
         }
@@ -682,147 +661,331 @@ fn pump(
                 revents: 0,
             },
         ];
-        let busy =
-            hold_until.is_some() || nudge_until.is_some() || restore_at.is_some() || !fit_checked;
+        let busy = reveal.busy() || nudge.busy();
         wait_readable(&mut fds, if busy { 10 } else { 200 });
         let now = Instant::now();
-        let paused = last_out.is_some_and(|t| now - t >= FIT_SETTLE);
-        let mid_nudge = restore_at.is_some() || nudge_until.is_some();
-        if !fit_checked && paused && !mid_nudge {
-            fit_checked = true;
-            let fits = box_fits(screen.screen());
-            if fits == Some(false) && nudged < MAX_NUDGES {
-                if let Some(mut ws) = size_from.and_then(winsize).filter(|w| w.ws_col > 2) {
-                    // Drawn at another size: narrow by a column and put it back, all inside
-                    // one synchronized frame, so it redraws at ours.
-                    ws.ws_col -= 1;
-                    if !holding {
-                        holding = true;
-                        write_all_fd(output, SYNC_BEGIN)?;
-                    }
-                    nudge_until = Some(now + NUDGE_HOLD + NUDGE_SETTLE);
-                    // SAFETY: `ws` is a valid winsize for the ioctl.
-                    unsafe { libc::ioctl(m, libc::TIOCSWINSZ as _, &ws) };
-                    restore_at = Some(now + NUDGE_HOLD);
-                    nudged += 1;
-                    debug_log(&format!("attach resize nudge at {}ms", ms(now)));
-                }
-            }
-            if fits.is_some() && hold_until.take().is_some() {
-                debug_log(&format!("attach shown at {}ms, fits={fits:?}", ms(now)));
+        if reveal.tick(now, screen.screen(), &nudge) {
+            if let Some(mut ws) = size_from.and_then(winsize).filter(|w| w.ws_col > 2) {
+                // Drawn at another size: narrow by a column and put it back, all inside
+                // one synchronized frame, so it redraws at ours.
+                ws.ws_col -= 1;
+                out.begin()?;
+                set_size(m, &ws);
+                nudge.start(now);
+                debug_log(&format!("attach resize nudge at {}ms", reveal.ms(now)));
             }
         }
-        if hold_until.is_some_and(|t| now >= t) {
-            hold_until = None;
-            debug_log(&format!(
-                "attach shown at {}ms: no prompt box in time",
-                ms(now)
-            ));
-        }
-        if hold_until.is_some() && drawn && last_out.is_some_and(|t| now - t >= SHOW_IDLE) {
-            hold_until = None;
-            debug_log(&format!(
-                "attach shown at {}ms: drawn, no prompt box",
-                ms(now)
-            ));
-        }
-        if nudge_until.is_some_and(|t| now >= t) {
-            nudge_until = None;
-        }
-        if hold_ended(&mut holding, hold_until.or(nudge_until)) {
-            // A partial sequence held back stays for the next read, after our marker.
-            write_all_fd(output, SYNC_END)?;
-        }
+        reveal.timeouts(now);
+        nudge.expire(now);
+        // A partial sequence held back stays for the next read, after our marker.
+        out.end_unless(reveal.hold_until.or(nudge.until))?;
         if fds[0].revents != 0 {
             let n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
             if n == 0 {
                 return Ok((End::Detached, None));
             }
-            if is_detach(&buf[..n]) {
-                return Ok((End::Detached, Some(vec![CTRL_Z])));
+            match typed(&buf[..n], left.pressed(), screen.screen()) {
+                Typed::Leave(end, leave) => return Ok((end, leave)),
+                Typed::Nothing => continue,
+                Typed::Keys { data, left_key } => {
+                    if left_key {
+                        left.press(Instant::now());
+                    }
+                    write_all_fd(m, &data)?;
+                }
             }
-            let data = &buf[..n];
-            let cleaned;
-            let data = if left_at.is_some() {
-                cleaned = strip_terminal_responses(data);
-                &cleaned[..]
-            } else {
-                data
-            };
-            if data.is_empty() {
-                continue;
-            }
-            if LEFT_KEYS.contains(&data) && prompt_is_empty(screen.screen()) {
-                // Our `←` never reached it: leave with `claude attach`'s own key, or failing
-                // that, open agent view and leave it.
-                return Ok((End::Returned, Some(vec![CTRL_Z, LEFT_KEYS[0], b"\x1b"])));
-            }
-            if LEFT_KEYS
-                .iter()
-                .any(|k| data.windows(k.len()).any(|w| w == *k))
-            {
-                left_at = Some(Instant::now());
-                tail.clear();
-            }
-            write_all_fd(m, data)?;
         }
         if fds[1].revents != 0 {
             let n = match read_fd(m, &mut buf) {
                 Ok(n) if n > 0 => n,
                 _ => return Ok((End::Exited(last_line(screen.screen())), None)),
             };
-            let out = &buf[..n];
-            if last_out.is_none() {
-                debug_log(&format!("attach first output at {}ms", ms(now)));
+            let data = &buf[..n];
+            out.cap.child(data);
+            screen.process(data);
+            if left.saw_agent_view(data, Instant::now()) {
+                write_all_fd(m, b"\x1b")?;
+                return Ok((End::Returned, Some(vec![])));
             }
-            last_out = Some(now);
-            cap.child(out);
-            screen.process(out);
-            if left_at.is_some_and(|t| t.elapsed() < LEFT_WINDOW) {
-                tail.extend(strip_ansi(out));
-                if tail.len() > TAIL_MAX {
-                    tail.drain(..tail.len() - TAIL_MAX);
-                }
-                if shows_agent_view(&tail) {
-                    write_all_fd(m, b"\x1b")?;
-                    return Ok((End::Returned, Some(vec![])));
-                }
+            let holding_first = reveal.hold_until.is_some();
+            reveal.output(now, screen.screen());
+            out.pass(data)?;
+            if holding_first {
+                out.end_unless(reveal.hold_until.or(nudge.until))?;
             }
-            fit_checked = now - started >= FIT_WATCH && hold_until.is_none();
-            let fits = hold_until.and_then(|_| box_fits(screen.screen()));
-            if fits.is_some() && !seen_box {
-                seen_box = true;
-                debug_log(&format!(
-                    "attach prompt box at {}ms, fits={fits:?}",
-                    ms(now)
-                ));
-            }
-            if holding {
-                // The child's own frame markers would end our hold early.
-                let shown = point(&strip_split(&mut carry, out, &[SYNC_BEGIN, SYNC_END]));
-                cap.term(&shown);
-                write_all_fd(output, &shown)?;
-                if hold_until.is_some() {
-                    // A box at our width shows at once; one at another width waits for the
-                    // output to pause (it may be a frame still arriving) and then a resize.
-                    if fits == Some(true) {
-                        hold_until = None;
-                        debug_log(&format!("attach shown at {}ms", ms(now)));
-                    } else if fits.is_none() {
-                        drawn = drawn_rows(screen.screen()) >= SHOW_ROWS;
-                    }
-                    if hold_ended(&mut holding, hold_until.or(nudge_until)) {
-                        write_all_fd(output, SYNC_END)?;
-                    }
-                }
-            } else {
-                let held = std::mem::take(&mut carry);
-                let out = point(out);
-                cap.term(&held);
-                cap.term(&out);
-                write_all_fd(output, &held)?;
-                write_all_fd(output, &out)?;
-            }
+        }
+    }
+}
+
+fn set_size(m: RawFd, ws: &libc::winsize) {
+    // SAFETY: `ws` is a valid winsize for the ioctl.
+    unsafe { libc::ioctl(m, libc::TIOCSWINSZ as _, ws) };
+}
+
+/// When a session is ready to be shown, ending the hold that keeps the list on screen: its
+/// prompt box drawn at our width, a screen drawn without one gone quiet, or [`HOLD_MAX`]. Also
+/// whether its box needs a resize nudge ([`FIT_WATCH`]).
+struct Reveal {
+    started: Instant,
+    /// Set while the first hold lasts.
+    hold_until: Option<Instant>,
+    last_out: Option<Instant>,
+    /// A screen worth showing without a prompt box is up.
+    drawn: bool,
+    seen_box: bool,
+    /// Whether the box's width was checked since the output last paused.
+    fit_checked: bool,
+}
+
+impl Reveal {
+    fn new(started: Instant, hold_until: Option<Instant>) -> Reveal {
+        Reveal {
+            started,
+            hold_until,
+            last_out: None,
+            drawn: false,
+            seen_box: false,
+            fit_checked: true,
+        }
+    }
+
+    fn ms(&self, t: Instant) -> u128 {
+        t.duration_since(self.started).as_millis()
+    }
+
+    /// Whether something is due soon, so the relay should wake often.
+    fn busy(&self) -> bool {
+        self.hold_until.is_some() || !self.fit_checked
+    }
+
+    /// Once the output has paused, check the box's width: true when a nudge should start
+    /// (drawn at another size, fewer than [`MAX_NUDGES`] so far). A box at any width ends the
+    /// first hold.
+    fn tick(&mut self, now: Instant, screen: &vt100::Screen, nudge: &Nudge) -> bool {
+        let paused = self.last_out.is_some_and(|t| now - t >= FIT_SETTLE);
+        if self.fit_checked || !paused || nudge.busy() {
+            return false;
+        }
+        self.fit_checked = true;
+        let fits = box_fits(screen);
+        if fits.is_some() && self.hold_until.take().is_some() {
+            debug_log(&format!(
+                "attach shown at {}ms, fits={fits:?}",
+                self.ms(now)
+            ));
+        }
+        fits == Some(false) && nudge.count < MAX_NUDGES
+    }
+
+    /// End the first hold at [`HOLD_MAX`], or once a screen without a box has gone quiet.
+    fn timeouts(&mut self, now: Instant) {
+        if self.hold_until.is_some_and(|t| now >= t) {
+            self.hold_until = None;
+            debug_log(&format!(
+                "attach shown at {}ms: no prompt box in time",
+                self.ms(now)
+            ));
+        }
+        let quiet = self.last_out.is_some_and(|t| now - t >= SHOW_IDLE);
+        if self.hold_until.is_some() && self.drawn && quiet {
+            self.hold_until = None;
+            debug_log(&format!(
+                "attach shown at {}ms: drawn, no prompt box",
+                self.ms(now)
+            ));
+        }
+    }
+
+    /// The child wrote and `screen` took it in. A box at our width shows at once; one at
+    /// another width waits for the output to pause (it may be a frame still arriving).
+    fn output(&mut self, now: Instant, screen: &vt100::Screen) {
+        if self.last_out.is_none() {
+            debug_log(&format!("attach first output at {}ms", self.ms(now)));
+        }
+        self.last_out = Some(now);
+        self.fit_checked = now - self.started >= FIT_WATCH && self.hold_until.is_none();
+        if self.hold_until.is_none() {
+            return;
+        }
+        let fits = box_fits(screen);
+        if fits.is_some() && !self.seen_box {
+            self.seen_box = true;
+            debug_log(&format!(
+                "attach prompt box at {}ms, fits={fits:?}",
+                self.ms(now)
+            ));
+        }
+        if fits == Some(true) {
+            self.hold_until = None;
+            debug_log(&format!("attach shown at {}ms", self.ms(now)));
+        } else if fits.is_none() {
+            self.drawn = drawn_rows(screen) >= SHOW_ROWS;
+        }
+    }
+}
+
+/// A one-column-narrower size held for [`NUDGE_HOLD`], then the real one back; its redraw
+/// stays inside one synchronized frame until [`NUDGE_SETTLE`] after that.
+#[derive(Default)]
+struct Nudge {
+    restore_at: Option<Instant>,
+    until: Option<Instant>,
+    count: usize,
+}
+
+impl Nudge {
+    fn busy(&self) -> bool {
+        self.restore_at.is_some() || self.until.is_some()
+    }
+
+    fn start(&mut self, now: Instant) {
+        self.until = Some(now + NUDGE_HOLD + NUDGE_SETTLE);
+        self.restore_at = Some(now + NUDGE_HOLD);
+        self.count += 1;
+    }
+
+    /// Whether the real size should go back now (once per nudge).
+    fn restore_due(&mut self, now: Instant) -> bool {
+        let due = self.restore_at.is_some_and(|t| now >= t);
+        if due {
+            self.restore_at = None;
+        }
+        due
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if self.until.is_some_and(|t| now >= t) {
+            self.until = None;
+        }
+    }
+}
+
+/// What a read of typed input does.
+#[derive(Debug, PartialEq)]
+enum Typed {
+    /// The relay ends, the child to be left this way.
+    Leave(End, Leave),
+    /// Only terminal replies: nothing to send.
+    Nothing,
+    /// Send `data` to the session; `left_key` when it holds a `←`.
+    Keys { data: Vec<u8>, left_key: bool },
+}
+
+/// Ctrl+] detaches; `←` alone at an empty prompt returns (our `←` never reaches the session);
+/// anything else goes to the session. Once a `←` went to it (`after_left`), terminal replies
+/// are dropped: agent view's queries must not arrive as keys.
+fn typed(data: &[u8], after_left: bool, screen: &vt100::Screen) -> Typed {
+    if is_detach(data) {
+        return Typed::Leave(End::Detached, Some(vec![CTRL_Z]));
+    }
+    let data = if after_left {
+        strip_terminal_responses(data)
+    } else {
+        data.to_vec()
+    };
+    if data.is_empty() {
+        return Typed::Nothing;
+    }
+    if LEFT_KEYS.contains(&&data[..]) && prompt_is_empty(screen) {
+        // Leave with `claude attach`'s own key, or failing that, open agent view and leave it.
+        return Typed::Leave(End::Returned, Some(vec![CTRL_Z, LEFT_KEYS[0], b"\x1b"]));
+    }
+    let left_key = LEFT_KEYS
+        .iter()
+        .any(|k| data.windows(k.len()).any(|w| w == *k));
+    Typed::Keys { data, left_key }
+}
+
+/// After a `←` went to the session: watching its output, for [`LEFT_WINDOW`], for agent view.
+#[derive(Default)]
+struct LeftWatch {
+    at: Option<Instant>,
+    tail: Vec<u8>,
+}
+
+impl LeftWatch {
+    fn pressed(&self) -> bool {
+        self.at.is_some()
+    }
+
+    fn press(&mut self, now: Instant) {
+        self.at = Some(now);
+        self.tail.clear();
+    }
+
+    /// Take in the session's output; true once agent view shows.
+    fn saw_agent_view(&mut self, out: &[u8], now: Instant) -> bool {
+        if !self.at.is_some_and(|t| now.duration_since(t) < LEFT_WINDOW) {
+            return false;
+        }
+        self.tail.extend(strip_ansi(out));
+        if self.tail.len() > TAIL_MAX {
+            self.tail.drain(..self.tail.len() - TAIL_MAX);
+        }
+        shows_agent_view(&self.tail)
+    }
+}
+
+/// The session's output on its way to the terminal: file paths pointed at `links`, and, while
+/// a synchronized frame of ours is open, the child's own frame markers dropped (they would end
+/// ours early).
+struct Shown<'a> {
+    fd: RawFd,
+    holding: bool,
+    /// A partial marker held back from the last write.
+    carry: Vec<u8>,
+    cap: Capture,
+    links: Option<&'a str>,
+}
+
+impl<'a> Shown<'a> {
+    fn new(fd: RawFd, holding: bool, links: Option<&'a str>) -> Shown<'a> {
+        Shown {
+            fd,
+            holding,
+            carry: Vec::new(),
+            cap: Capture::open(),
+            links,
+        }
+    }
+
+    fn point(&self, b: &[u8]) -> Vec<u8> {
+        match self.links {
+            Some(base) => super::links::rewrite(b, base),
+            None => b.to_vec(),
+        }
+    }
+
+    /// Open a synchronized frame, unless one is.
+    fn begin(&mut self) -> io::Result<()> {
+        if !self.holding {
+            self.holding = true;
+            write_all_fd(self.fd, SYNC_BEGIN)?;
+        }
+        Ok(())
+    }
+
+    /// Close the frame, if one is open and `until` no longer keeps it.
+    fn end_unless(&mut self, until: Option<Instant>) -> io::Result<()> {
+        if hold_ended(&mut self.holding, until) {
+            write_all_fd(self.fd, SYNC_END)?;
+        }
+        Ok(())
+    }
+
+    fn pass(&mut self, out: &[u8]) -> io::Result<()> {
+        if self.holding {
+            let stripped = strip_split(&mut self.carry, out, &[SYNC_BEGIN, SYNC_END]);
+            let shown = self.point(&stripped);
+            self.cap.term(&shown);
+            write_all_fd(self.fd, &shown)
+        } else {
+            let held = std::mem::take(&mut self.carry);
+            let out = self.point(out);
+            self.cap.term(&held);
+            self.cap.term(&out);
+            write_all_fd(self.fd, &held)?;
+            write_all_fd(self.fd, &out)
         }
     }
 }
@@ -1609,6 +1772,201 @@ mod tests {
         let wide = full.replace(RULE, &format!("{RULE}{}", &RULE[..10 * '─'.len_utf8()]));
         assert_eq!(box_fits(screen_of(&wide).screen()), Some(false));
         assert_eq!(box_fits(screen_of("plain text").screen()), None);
+    }
+
+    fn held(t0: Instant) -> Reveal {
+        Reveal::new(t0, Some(t0 + HOLD_MAX))
+    }
+
+    #[test]
+    fn reveal_shows_a_box_at_our_width_at_once() {
+        let t0 = Instant::now();
+        let mut r = held(t0);
+        r.output(t0, screen_of(&session(&[""], 0)).screen());
+        assert_eq!(r.hold_until, None);
+        // Within the watch window the width is checked again once the output pauses.
+        assert!(r.busy());
+        let fits = r.tick(
+            t0 + FIT_SETTLE,
+            screen_of(&session(&[""], 0)).screen(),
+            &Nudge::default(),
+        );
+        assert!(!fits);
+        assert!(!r.busy());
+    }
+
+    #[test]
+    fn reveal_nudges_a_misfit_box_once_the_output_pauses() {
+        let t0 = Instant::now();
+        let short = session(&[""], 0).replace(RULE, &RULE[..30 * '─'.len_utf8()]);
+        let screen = screen_of(&short);
+        let mut r = held(t0);
+        r.output(t0, screen.screen());
+        assert!(
+            r.hold_until.is_some(),
+            "a misfit box may be a frame still arriving"
+        );
+        let none = Nudge::default();
+        assert!(!r.tick(t0 + FIT_SETTLE / 2, screen.screen(), &none));
+        assert!(r.tick(t0 + FIT_SETTLE, screen.screen(), &none));
+        assert_eq!(
+            r.hold_until, None,
+            "the nudge's own frame holds it from here"
+        );
+        // Checked once per pause.
+        assert!(!r.tick(t0 + FIT_SETTLE * 2, screen.screen(), &none));
+        // Not while a nudge runs, and not past the limit.
+        let mut busy = Nudge::default();
+        busy.start(t0);
+        r.output(t0 + FIT_SETTLE * 3, screen.screen());
+        assert!(!r.tick(t0 + FIT_SETTLE * 5, screen.screen(), &busy));
+        let spent = Nudge {
+            count: MAX_NUDGES,
+            ..Nudge::default()
+        };
+        assert!(!r.tick(t0 + FIT_SETTLE * 5, screen.screen(), &spent));
+    }
+
+    #[test]
+    fn reveal_stops_watching_the_width_after_a_while() {
+        let t0 = Instant::now();
+        let mut r = Reveal::new(t0, None);
+        r.output(t0 + FIT_WATCH, screen_of("x").screen());
+        assert!(!r.busy());
+    }
+
+    #[test]
+    fn reveal_shows_a_screen_without_a_box_once_it_is_quiet() {
+        let t0 = Instant::now();
+        let dialog =
+            "\x1b[2J\x1b[HBash command\r\n  ls\r\nDo you want to proceed?\r\n 1. Yes\r\n 2. No";
+        let mut r = held(t0);
+        r.output(t0, screen_of(dialog).screen());
+        r.timeouts(t0 + SHOW_IDLE / 2);
+        assert!(r.hold_until.is_some());
+        r.timeouts(t0 + SHOW_IDLE);
+        assert_eq!(r.hold_until, None);
+        // "Attaching…" alone is not a screen to show.
+        let mut r = held(t0);
+        r.output(t0, screen_of("Attaching…").screen());
+        r.timeouts(t0 + SHOW_IDLE * 3);
+        assert!(r.hold_until.is_some());
+        r.timeouts(t0 + HOLD_MAX);
+        assert_eq!(r.hold_until, None);
+    }
+
+    #[test]
+    fn a_nudge_restores_the_size_once_then_lets_the_frame_go() {
+        let t0 = Instant::now();
+        let mut n = Nudge::default();
+        assert!(!n.busy());
+        n.start(t0);
+        assert!(n.busy());
+        assert!(!n.restore_due(t0));
+        assert!(n.restore_due(t0 + NUDGE_HOLD));
+        assert!(!n.restore_due(t0 + NUDGE_HOLD * 2));
+        n.expire(t0 + NUDGE_HOLD);
+        assert!(n.until.is_some());
+        n.expire(t0 + NUDGE_HOLD + NUDGE_SETTLE);
+        assert!(!n.busy());
+        assert_eq!(n.count, 1);
+    }
+
+    #[test]
+    fn typed_keys_detach_return_or_go_to_the_session() {
+        let empty = screen_of(&session(&[""], 0));
+        let busy = screen_of(&session(&["fix the bug"], 0));
+        let ctrl_z = Some(vec![CTRL_Z]);
+        assert_eq!(
+            typed(b"\x1d", false, empty.screen()),
+            Typed::Leave(End::Detached, ctrl_z.clone())
+        );
+        assert_eq!(
+            typed(b"\x1b[93;5u", true, busy.screen()),
+            Typed::Leave(End::Detached, ctrl_z)
+        );
+        assert_eq!(
+            typed(b"\x1b[D", false, empty.screen()),
+            Typed::Leave(End::Returned, Some(vec![CTRL_Z, LEFT_KEYS[0], b"\x1b"]))
+        );
+        assert_eq!(
+            typed(b"\x1bOD", false, busy.screen()),
+            Typed::Keys {
+                data: b"\x1bOD".to_vec(),
+                left_key: true
+            }
+        );
+        assert_eq!(
+            typed(b"hi", false, empty.screen()),
+            Typed::Keys {
+                data: b"hi".to_vec(),
+                left_key: false
+            }
+        );
+    }
+
+    #[test]
+    fn typed_drops_terminal_replies_once_left_was_pressed() {
+        let s = screen_of("x");
+        let reply = b"\x1b[?62;4c";
+        assert_eq!(typed(reply, true, s.screen()), Typed::Nothing);
+        assert_eq!(
+            typed(reply, false, s.screen()),
+            Typed::Keys {
+                data: reply.to_vec(),
+                left_key: false
+            }
+        );
+        assert_eq!(
+            typed(b"a\x1b[24;80R", true, s.screen()),
+            Typed::Keys {
+                data: b"a".to_vec(),
+                left_key: false
+            }
+        );
+    }
+
+    #[test]
+    fn left_watch_sees_agent_view_only_after_a_left_and_for_a_while() {
+        let t0 = Instant::now();
+        let footer = b"\x1b[2J  enter \x1b[2mto\x1b[0m return";
+        let mut w = LeftWatch::default();
+        assert!(!w.pressed());
+        assert!(!w.saw_agent_view(footer, t0));
+        w.press(t0);
+        assert!(w.pressed());
+        assert!(!w.saw_agent_view(b"enter t", t0));
+        assert!(w.saw_agent_view(b"o return", t0), "across reads");
+        let mut late = LeftWatch::default();
+        late.press(t0);
+        assert!(!late.saw_agent_view(footer, t0 + LEFT_WINDOW));
+        let mut long = LeftWatch::default();
+        long.press(t0);
+        long.saw_agent_view(&vec![b'x'; TAIL_MAX * 2], t0);
+        assert_eq!(long.tail.len(), TAIL_MAX);
+    }
+
+    fn read_all(r: OwnedFd) -> Vec<u8> {
+        let mut got = Vec::new();
+        std::fs::File::from(r).read_to_end(&mut got).unwrap();
+        got
+    }
+
+    #[test]
+    fn shown_output_drops_the_childs_markers_while_held() {
+        let p = pipe();
+        let mut out = Shown::new(p.w.as_raw_fd(), true, None);
+        out.pass(b"a\x1b[?2026lb\x1b[?20").unwrap();
+        out.end_unless(Some(Instant::now())).unwrap();
+        out.end_unless(None).unwrap();
+        out.end_unless(None).unwrap();
+        // Unheld, a marker cut across reads is passed on whole.
+        out.pass(b"26hc").unwrap();
+        out.begin().unwrap();
+        out.begin().unwrap();
+        drop(out);
+        drop(p.w);
+        assert_eq!(read_all(p.r), b"ab\x1b[?2026l\x1b[?2026hc\x1b[?2026h");
     }
 
     #[test]
