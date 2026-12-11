@@ -1,5 +1,5 @@
 {
-  "claude_code": "2.1.334",
+  "claude_code": "2.1.345",
   "commands": [
     {
       "name": "add-dir",
@@ -40,6 +40,11 @@
       "name": "cd",
       "kind": "command",
       "description": "Move this session to a new working directory"
+    },
+    {
+      "name": "changelog",
+      "kind": "command",
+      "description": "View release notes"
     },
     {
       "name": "claude-api",
@@ -275,11 +280,6 @@
       "name": "recap",
       "kind": "command",
       "description": "Generate a one-line session recap now"
-    },
-    {
-      "name": "release-notes",
-      "kind": "command",
-      "description": "View release notes"
     },
     {
       "name": "reload-plugins",
