@@ -26,6 +26,7 @@ struct Harness {
     replies: Arc<Mutex<Vec<(String, String)>>>,
     peeks: Arc<Mutex<HashMap<String, Peek>>>,
     kv: Arc<Mutex<HashMap<String, Value>>>,
+    host_calls: Arc<Mutex<Vec<(String, Value)>>>,
     frames: mpsc::UnboundedSender<String>,
     acks: Arc<Mutex<Vec<String>>>,
     plugin: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -85,6 +86,10 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 async fn start() -> Harness {
+    start_with(HashMap::new()).await
+}
+
+async fn start_with(kv_init: HashMap<String, Value>) -> Harness {
     let slack = Fake::default();
     let order = slack.order.clone();
     let base = serve(slack.clone()).await;
@@ -155,13 +160,15 @@ async fn start() -> Harness {
 
     let replies = Arc::new(Mutex::new(Vec::new()));
     let peeks: Arc<Mutex<HashMap<String, Peek>>> = Arc::default();
-    let kv: Arc<Mutex<HashMap<String, Value>>> = Arc::default();
-    let (h, o, rp, pk, kv2) = (
+    let kv: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(kv_init));
+    let host_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let (h, o, rp, pk, kv2, hc) = (
         host.clone(),
         order.clone(),
         replies.clone(),
         peeks.clone(),
         kv.clone(),
+        host_calls.clone(),
     );
     tokio::spawn(async move {
         while let Some(m) = host_in.recv().await {
@@ -169,6 +176,7 @@ async fn start() -> Harness {
                 continue;
             };
             o.lock().unwrap().push(format!("host:{method}"));
+            hc.lock().unwrap().push((method.clone(), params.clone()));
             let p = |k: &str| params[k].as_str().unwrap_or("").to_string();
             let r: Result<Value, RpcError> = match method.as_str() {
                 "events.subscribe" => Ok(json!({"sessions": [], "machines": []})),
@@ -209,6 +217,11 @@ async fn start() -> Harness {
                     Ok(json!({"machine": "mini-1"}))
                 }
                 "host.presence" => Ok(json!({})),
+                "repos.list" => Ok(json!({"repos": [
+                    {"machine": "mini-1", "name": "app", "path": "/Users/me/git/app"},
+                    {"machine": "laptop", "name": "app", "path": "/Users/me/git/app"}]})),
+                "sessions.start" => Ok(json!({"machine": "mini-1", "session_id": "s-new"})),
+                "files.read" => Ok(json!({"data": "iVBORw==", "bytes": 4})),
                 _ => Ok(json!({})),
             };
             h.respond(id, r);
@@ -221,6 +234,7 @@ async fn start() -> Harness {
         replies,
         peeks,
         kv,
+        host_calls,
         frames,
         acks,
         plugin,
@@ -269,6 +283,20 @@ impl Harness {
             .position(|c| c.body["text"].as_str().is_some_and(|t| t.contains(&needle)))
             .unwrap();
         format!("100.{}", ts + 1)
+    }
+
+    fn host_calls(&self, method: &str) -> Vec<Value> {
+        self.host_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == method)
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    fn send(&self, frame: Value) {
+        self.frames.send(frame.to_string()).unwrap();
     }
 
     async fn shutdown(self) {
@@ -432,6 +460,191 @@ async fn removing_a_session_deletes_its_card() {
     );
     until("the card's deletion", || {
         !h.slack.calls("chat.delete").is_empty()
+    })
+    .await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn dismiss_and_stop_delete_the_card() {
+    let h = start().await;
+    h.waiting("s5", question("s5", vec![q("Which?", &["A"])]));
+    let ts5 = h.card_for("s5").await;
+    h.click("d1", "dismiss", json!({"s": "s5"}));
+    until("dismissed", || {
+        h.slack
+            .calls("chat.delete")
+            .iter()
+            .any(|c| c.body["ts"] == ts5.as_str())
+    })
+    .await;
+    assert!(
+        h.replies.lock().unwrap().is_empty(),
+        "dismiss doesn't answer"
+    );
+
+    h.waiting("s6", question("s6", vec![q("Which?", &["A"])]));
+    let ts6 = h.card_for("s6").await;
+    h.click("d2", "stop", json!({"s": "s6"}));
+    until("stopped", || {
+        h.slack
+            .calls("chat.delete")
+            .iter()
+            .any(|c| c.body["ts"] == ts6.as_str())
+    })
+    .await;
+    assert_eq!(h.host_calls("sessions.stop")[0]["session_id"], "s6");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn images_the_session_pointed_at_go_into_the_card_thread() {
+    let h = start().await;
+    h.slack.on(
+        "files.getUploadURLExternal",
+        vec![json!({"ok": true, "upload_url": "http://127.0.0.1:9/nowhere", "file_id": "F1"})],
+    );
+    let mut p = question("s7", vec![q("Which mock?", &["A", "B"])]);
+    p.images = vec!["/Users/me/git/app/mock.png".into()];
+    h.waiting("s7", p);
+    h.card_for("s7").await;
+    until("the image read", || !h.host_calls("files.read").is_empty()).await;
+    let read = &h.host_calls("files.read")[0];
+    assert_eq!(read["machine"], "mini-1");
+    assert_eq!(read["path"], "/Users/me/git/app/mock.png");
+    until("the upload", || {
+        !h.slack.calls("files.getUploadURLExternal").is_empty()
+    })
+    .await;
+    let up = &h.slack.calls("files.getUploadURLExternal")[0];
+    assert_eq!(up.body["filename"], "mock.png");
+    assert_eq!(up.body["length"], "4");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn watch_posts_a_live_message_and_unwatch_deletes_it() {
+    let h = start().await;
+    h.waiting("s8", question("s8", vec![q("Which?", &["A"])]));
+    h.card_for("s8").await;
+    h.click("w1", "watch", json!({"s": "s8"}));
+    until("the watch message", || {
+        h.slack
+            .calls("chat.postMessage")
+            .iter()
+            .any(|c| c.body["text"] == "Watching Job s8")
+    })
+    .await;
+    let n = h.slack.calls("chat.postMessage").len();
+    let watch_ts = format!("100.{n}");
+    h.click("w2", "unwatch", json!({"s": "s8"}));
+    until("the watch deletion", || {
+        h.slack
+            .calls("chat.delete")
+            .iter()
+            .any(|c| c.body["ts"] == watch_ts.as_str())
+    })
+    .await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn home_tab_and_launch_modal() {
+    let h = start().await;
+    h.waiting("s9", question("s9", vec![q("Which?", &["A"])]));
+    h.card_for("s9").await;
+    h.send(
+        json!({"envelope_id": "h1", "type": "events_api", "payload": {"event": {
+        "type": "app_home_opened", "user": OWNER, "tab": "home"}}}),
+    );
+    until("views.publish", || {
+        !h.slack.calls("views.publish").is_empty()
+    })
+    .await;
+    let home = &h.slack.calls("views.publish")[0];
+    assert_eq!(home.body["user_id"], OWNER);
+    assert!(home.body["view"].to_string().contains("Job s9"));
+
+    let mark = h.order.lock().unwrap().len();
+    h.click("h2", "launch", json!({}));
+    until("the launch modal", || {
+        h.slack
+            .calls("views.update")
+            .iter()
+            .any(|c| c.body["view"]["callback_id"] == "launch_modal")
+    })
+    .await;
+    let after: Vec<String> = h.order.lock().unwrap()[mark..].to_vec();
+    let open = after.iter().position(|e| e == "slack:views.open").unwrap();
+    let repos = after.iter().position(|e| e == "host:repos.list").unwrap();
+    assert!(open < repos, "{after:?}");
+
+    h.send(json!({"envelope_id": "h3", "type": "interactive", "payload": {
+        "type": "view_submission", "user": {"id": OWNER},
+        "view": {"callback_id": "launch_modal", "private_metadata": "D0123456789",
+                 "state": {"values": {
+                    "prompt": {"v": {"value": "fix the build"}},
+                    "repo": {"v": {"selected_option": {"value": crate::blocks::repo_value(Some("laptop"), "app")}}},
+                    "model": {"v": {"selected_option": {"value": "sonnet"}}},
+                    "name": {"v": {"value": null}}}}}}}));
+    until("sessions.start", || {
+        !h.host_calls("sessions.start").is_empty()
+    })
+    .await;
+    let start = &h.host_calls("sessions.start")[0];
+    assert_eq!(
+        (
+            &start["prompt"],
+            &start["repo"],
+            &start["machine"],
+            &start["model"]
+        ),
+        (
+            &json!("fix the build"),
+            &json!("app"),
+            &json!("laptop"),
+            &json!("sonnet")
+        )
+    );
+    until("the confirmation", || {
+        !h.slack.calls("chat.postEphemeral").is_empty()
+    })
+    .await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_restart_deletes_stale_cards_and_watches_found_in_kv() {
+    let card = crate::app::CardRec {
+        channel: "D0123456789".into(),
+        ts: "50.1".into(),
+        replies: vec!["50.2".into()],
+        files: vec!["F9".into()],
+        ..crate::app::CardRec::default()
+    };
+    let watch = json!({"channel": "D0123456789", "ts": "60.1", "until": 1});
+    let kv: HashMap<String, Value> = [
+        ("card/gone".to_string(), serde_json::to_value(card).unwrap()),
+        ("watch/gone".to_string(), watch),
+    ]
+    .into();
+    let h = start_with(kv).await;
+    until("stale deletes", || {
+        let deleted: Vec<Value> = h
+            .slack
+            .calls("chat.delete")
+            .iter()
+            .map(|c| c.body["ts"].clone())
+            .collect();
+        ["50.1", "50.2", "60.1"]
+            .iter()
+            .all(|t| deleted.contains(&json!(t)))
+            && !h.slack.calls("files.delete").is_empty()
+    })
+    .await;
+    until("KV cleaned", || {
+        let kv = h.kv.lock().unwrap();
+        !kv.contains_key("card/gone") && !kv.contains_key("watch/gone")
     })
     .await;
     h.shutdown().await;
