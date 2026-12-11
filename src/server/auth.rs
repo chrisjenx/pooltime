@@ -19,12 +19,18 @@ pub struct FleetClient(pub String);
 
 /// Inference auth (INV §1): when `proxy_key` is configured, `Authorization: Bearer <key>` or
 /// `x-api-key: <key>` must match, else 401 `authentication_error`. No key configured = open.
-/// A fleet machine's own key is accepted too, and names the machine ([`FleetClient`]).
+/// A fleet machine's own key is accepted too, and names the machine ([`FleetClient`]). A request
+/// that already carries [`FleetClient`] passes: the fleet server's pool passthrough sets it on
+/// an admin's inference call. Request extensions exist only in-process (no header or anything
+/// else a network client sends can set one), so only that in-process caller can.
 pub async fn require_proxy_key(
     State(app): State<Arc<AppState>>,
     mut req: Request,
     next: Next,
 ) -> Response {
+    if req.extensions().get::<FleetClient>().is_some() {
+        return next.run(req).await;
+    }
     let machine = app
         .fleet
         .as_ref()

@@ -23,7 +23,7 @@ use crate::fleet::proto::{
     capability, Command, CommandPoll, CommandResult, MachineReport, PastedImage, Snapshot,
     ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
 };
-use crate::server::auth::bearer_of;
+use crate::server::auth::{bearer_of, FleetClient};
 
 type Shared = Arc<FleetState>;
 
@@ -567,9 +567,12 @@ async fn session_action(
     run_command(&state, machine, command).await
 }
 
-/// Management calls an admin may make on the pool this server runs in: its status and usage, and
-/// signing accounts in.
+/// Calls an admin may make on the pool this server runs in: its status and usage, signing
+/// accounts in, and inference ([`pool_inference`]).
 fn pool_call_allowed(method: &axum::http::Method, path: &str) -> bool {
+    if pool_inference(method, path) {
+        return true;
+    }
     let segs: Vec<&str> = path.split('/').collect();
     match (method.as_str(), segs.as_slice()) {
         ("GET", ["api", "v1", "status"]) => true,
@@ -581,14 +584,25 @@ fn pool_call_allowed(method: &axum::http::Method, path: &str) -> bool {
     }
 }
 
-/// `/fleet/v1/pool/<management path>`: an admin's call, made on the pool's own management API
-/// in-process with the pool's management key. Only [`pool_call_allowed`] paths pass.
+/// Inference an admin may send through the pool (the phone app's chat): messages and the model
+/// list. Made as the fleet client `view:<name>`, never with the management key.
+fn pool_inference(method: &axum::http::Method, path: &str) -> bool {
+    matches!(
+        (method.as_str(), path),
+        ("POST", "v1/messages") | ("GET", "v1/models")
+    )
+}
+
+/// `/fleet/v1/pool/<path>`: an admin's call, made on the pool's own router in-process. Only
+/// [`pool_call_allowed`] paths pass. Management calls carry the pool's management key; inference
+/// carries no credential at all, only the [`FleetClient`] request extension the pool's proxy-key
+/// check accepts. The body is passed on as a stream, and so is the response (SSE).
 async fn pool(
     State(state): State<Shared>,
     Path(rest): Path<String>,
     req: Request,
 ) -> Result<Response, ApiError> {
-    authorize(&state, req.headers(), Role::Admin)?;
+    let principal = authorize(&state, req.headers(), Role::Admin)?;
     let Some(pool) = state.pool.get() else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -607,6 +621,7 @@ async fn pool(
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
     // A fresh request: this route's extensions (its path parameters) must not reach the pool's.
+    let inference = pool_inference(req.method(), &rest);
     let (parts, body) = req.into_parts();
     let mut req = Request::builder()
         .method(parts.method)
@@ -621,10 +636,19 @@ async fn pool(
         axum::http::header::HOST,
         HeaderValue::from_str(&pool.host).map_err(bad)?,
     );
-    headers.insert(
-        axum::http::header::AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {}", pool.mgmt_key)).map_err(bad)?,
-    );
+    if inference {
+        // The fleet token and protocol header stay here: inference headers go on upstream.
+        headers.remove(axum::http::header::AUTHORIZATION);
+        headers.remove("x-api-key");
+        headers.remove(VERSION_HEADER);
+        req.extensions_mut()
+            .insert(FleetClient(format!("view:{}", principal.name)));
+    } else {
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", pool.mgmt_key)).map_err(bad)?,
+        );
+    }
     use tower::ServiceExt;
     Ok(pool.router.clone().oneshot(req).await.into_response())
 }
@@ -634,4 +658,28 @@ async fn blobs() -> ApiError {
         StatusCode::NOT_IMPLEMENTED,
         "blob transfer is not implemented",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Method;
+
+    #[test]
+    fn pool_passthrough_allows_chat_inference_and_management_reads_only() {
+        assert!(pool_call_allowed(&Method::POST, "v1/messages"));
+        assert!(pool_call_allowed(&Method::GET, "v1/models"));
+        assert!(pool_inference(&Method::POST, "v1/messages"));
+        assert!(pool_inference(&Method::GET, "v1/models"));
+        assert!(!pool_call_allowed(&Method::GET, "v1/messages"));
+        assert!(!pool_call_allowed(&Method::POST, "v1/models"));
+        assert!(!pool_call_allowed(
+            &Method::POST,
+            "v1/messages/count_tokens"
+        ));
+        assert!(!pool_call_allowed(&Method::POST, "v1/messages/"));
+        assert!(pool_call_allowed(&Method::GET, "api/v1/status"));
+        assert!(!pool_inference(&Method::GET, "api/v1/status"));
+        assert!(!pool_call_allowed(&Method::DELETE, "api/v1/accounts/a"));
+    }
 }
