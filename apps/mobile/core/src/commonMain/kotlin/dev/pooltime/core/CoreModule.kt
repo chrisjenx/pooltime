@@ -16,6 +16,7 @@ import dev.pooltime.core.vm.FileViewerViewModel
 import dev.pooltime.core.vm.SessionDetailViewModel
 import dev.pooltime.core.vm.SessionsViewModel
 import dev.pooltime.core.vm.SettingsViewModel
+import dev.pooltime.core.vm.PoolViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,6 +36,7 @@ val coreModule: Module = module {
     single { ConnectionRepository(get(), get()) }
     single { SessionsRepository(get(), get(), cache = get(), log = ::debugLog) }
     single { SettingsRepository(get()) }
+    single { dev.pooltime.core.notify.WaitingNotifications(get(), get(), get(), get()) }
     single { dev.pooltime.core.chat.ChatRepository(get(), get(), get(), get()) }
     viewModelOf(::ChatListViewModel)
     viewModel { (id: String) -> dev.pooltime.core.vm.ChatViewModel(id, get()) }
@@ -42,6 +44,7 @@ val coreModule: Module = module {
     viewModelOf(::SessionsViewModel)
     viewModelOf(::NewSessionViewModel)
     viewModelOf(::SettingsViewModel)
+    viewModelOf(::PoolViewModel)
     viewModel { (id: String) -> SessionDetailViewModel(id, get(), get()) }
     viewModel { (machine: String, path: String) -> FileViewerViewModel(machine, path, get()) }
 }

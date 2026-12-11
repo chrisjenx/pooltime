@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -16,6 +17,11 @@ import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.compose.currentBackStackEntryAsState
 import dev.pooltime.ui.screens.ChatListScreen
 import dev.pooltime.ui.screens.ChatScreen
+import dev.pooltime.ui.screens.PoolScreen
+import dev.pooltime.ui.platform.rememberNotificationPermission
+import dev.pooltime.core.DeepLinks
+import dev.pooltime.core.notify.WaitingNotifications
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.NavHost
@@ -57,6 +63,9 @@ object ChatListRoute
 @Serializable
 data class ChatRoute(val id: String)
 
+@Serializable
+object PoolRoute
+
 /** The whole app: the join screen until this device has credentials, then the fleet. */
 @Composable
 fun PooltimeApp() {
@@ -77,17 +86,33 @@ private fun Main() {
         sessions.start()
         onStopOrDispose { sessions.stop() }
     }
+    // "Started waiting" notifications follow the same stream; permission is asked once, up front.
+    val waiting = koinInject<WaitingNotifications>()
+    val settings by koinInject<SettingsRepository>().settings.collectAsStateWithLifecycle()
+    val askPermission = rememberNotificationPermission()
+    LaunchedEffect(waiting) { waiting.start() }
+    LaunchedEffect(settings.notifications) { if (settings.notifications) askPermission() }
+    // A tapped notification opens its session.
+    val openSession by DeepLinks.session.collectAsStateWithLifecycle()
+    LaunchedEffect(openSession) {
+        openSession?.let {
+            nav.navigate(SessionRoute(it)) { launchSingleTop = true }
+            DeepLinks.consumeSession()
+        }
+    }
     val entry by nav.currentBackStackEntryAsState()
     val dest = entry?.destination
     val onSessions = dest?.hasRoute<SessionsRoute>() == true
     val onChat = dest?.hasRoute<ChatListRoute>() == true
+    val onPool = dest?.hasRoute<PoolRoute>() == true
     Scaffold(
         bottomBar = {
             // Tabs on the top-level screens only; detail screens use the whole height.
-            if (onSessions || onChat) {
+            if (onSessions || onChat || onPool) {
                 NavigationBar {
                     NavigationBarItem(onSessions, { if (!onSessions) nav.navigate(SessionsRoute) { popUpTo(SessionsRoute) { inclusive = true } } }, { Icon(Icons.Default.List, null) }, label = { Text("Sessions") })
                     NavigationBarItem(onChat, { if (!onChat) nav.navigate(ChatListRoute) { popUpTo(SessionsRoute) } }, { Icon(Icons.Default.Email, null) }, label = { Text("Chat") })
+                    NavigationBarItem(onPool, { if (!onPool) nav.navigate(PoolRoute) { popUpTo(SessionsRoute) } }, { Icon(Icons.Default.AccountCircle, null) }, label = { Text("Pool") })
                 }
             }
         },
@@ -118,6 +143,7 @@ private fun Main() {
         composable<SettingsRoute> { SettingsScreen(onBack = { nav.popBackStack() }) }
         composable<ChatListRoute> { ChatListScreen(onOpen = { nav.navigate(ChatRoute(it)) }) }
         composable<ChatRoute> { e -> ChatScreen(e.toRoute<ChatRoute>().id, onBack = { nav.popBackStack() }) }
+        composable<PoolRoute> { PoolScreen() }
     }
     }
 }

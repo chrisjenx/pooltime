@@ -1,0 +1,52 @@
+package dev.pooltime.core.notify
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+
+/** Local notifications on Android: one channel, one notification per waiting session. */
+class AndroidNotifier(private val context: Context) : Notifier {
+    private val manager = context.getSystemService(NotificationManager::class.java)
+
+    init {
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL, "Sessions waiting for you", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "A Claude Code session asks a question or waits for approval"
+            },
+        )
+    }
+
+    override fun waiting(alert: WaitingAlert) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        val open = Intent(Intent.ACTION_VIEW, Uri.parse("pooltime://session/" + Uri.encode(alert.sessionId)))
+            .setPackage(context.packageName)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val pending = PendingIntent.getActivity(context, alert.sessionId.hashCode(), open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val n = android.app.Notification.Builder(context, CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setContentTitle(alert.title)
+            .setContentText(alert.body)
+            .setCategory(android.app.Notification.CATEGORY_MESSAGE)
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .build()
+        manager.notify(TAG, alert.sessionId.hashCode(), n)
+    }
+
+    override fun clear(sessionId: String) {
+        manager.cancel(TAG, sessionId.hashCode())
+    }
+
+    private companion object {
+        const val CHANNEL = "waiting"
+        const val TAG = "session"
+    }
+}
