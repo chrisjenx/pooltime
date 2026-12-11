@@ -38,6 +38,14 @@
   open question, what it said since your last message, its recent tool calls (summaries, redacted,
   never output), images it mentioned and whether a terminal has it open. New sessions can name a
   model (`model` on `POST /fleet/v1/dispatch`; placed only on agents that support it, so an older agent never quietly uses its default).
+- `pooltime server add-view NAME --qr` also draws the join code as a terminal QR code (on
+  stderr; stdout still has only the code), for the phone app to scan.
+- The fleet server's pool passthrough accepts chat inference from admin tokens:
+  `POST /fleet/v1/pool/v1/messages` (streamed) and `GET /fleet/v1/pool/v1/models`. The request
+  reaches the pool as the fleet client `view:NAME` (shown in the journal), never with the
+  management key. View tokens still get a 403.
+- An idle `/fleet/v1/events` stream sends an SSE comment (`: keepalive`) every 15 seconds, so
+  clients that time out silent connections can tell a live stream from a dead one.
 
 ### Changed
 

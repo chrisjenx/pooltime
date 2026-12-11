@@ -87,6 +87,15 @@ A join code is one string. It carries the server URL, the certificate fingerprin
 works once and expires after 10 minutes. The URL defaults to `https://<first advertised host>:3470`;
 `--url URL` sets it, `--port` changes the port in the default.
 
+**Phone app.** The pooltime phone app joins as a view: `pooltime server add-view phone --qr` also
+draws the code as a QR code (on stderr, so `$(pooltime server add-view …)` still captures only the
+code) for the app to scan, or paste the code. Sessions work with any view. Chat and pool status in
+the app need an `--admin` view and a server that runs inside `pooltime serve` with
+`[fleet] enabled = true` (above): they go through the server's pool passthrough
+(`/fleet/v1/pool/v1/messages`, `/fleet/v1/pool/v1/models`, `/fleet/v1/pool/api/v1/status`), which a
+standalone `pooltime server run` does not have. The journal records chat requests with the client
+`view:NAME`.
+
 ### 2. Each agent
 
 On each machine that runs sessions (for many Macs at once, see [Fleet rollout](fleet-rollout.md),
