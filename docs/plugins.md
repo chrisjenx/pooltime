@@ -187,7 +187,7 @@ answer unknown requests with error `-32601`.
 | `sessions.stop`, `sessions.remove` | `{session_id}` | `{machine}` |
 | `sessions.pin` | `{session_id, pinned}` | `{machine}` |
 | `sessions.rename` | `{session_id, name}` | `{machine}` |
-| `sessions.start` | `{prompt, repo, machine?, name?, model?}` | `{machine, session_id, job_id}` |
+| `sessions.start` | `{prompt, repo, machine?, name?, model?}` (`repo`: one from `repos.list`; without a fleet also a folder a session already runs in) | `{machine, session_id, job_id}` |
 | `files.read` | `{machine, path}` | `{data (base64), bytes}` |
 | `pool.status` | | the pool's status JSON (as `pooltime status --json`) |
 | `host.presence` | | `{idle_secs}` (`null` when unknown) |

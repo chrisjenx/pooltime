@@ -190,7 +190,7 @@ impl Client {
         self.dispatch_with_model(new, None).await
     }
 
-    /// [`Self::dispatch`] on a given model (`claude --bg --model`; agents before 1.5 ignore it).
+    /// [`Self::dispatch`] on a given model (`claude --bg --model`; only agents listing the `model` capability take it).
     pub async fn dispatch_with_model(
         &self,
         new: &NewSession<'_>,

@@ -15,7 +15,7 @@
 - Fleet: agents answer a new `peek` command (`POST /fleet/v1/sessions/{id}/peek`): the session's
   open question, what it said since your last message, its recent tool calls (summaries, redacted,
   never output), images it mentioned and whether a terminal has it open. New sessions can name a
-  model (`model` on `POST /fleet/v1/dispatch`; older agents ignore it).
+  model (`model` on `POST /fleet/v1/dispatch`; placed only on agents that support it, so an older agent never quietly uses its default).
 
 ## 1.4.0 - 2026-11-25
 
