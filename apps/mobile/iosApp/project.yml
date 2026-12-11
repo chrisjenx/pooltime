@@ -48,6 +48,8 @@ targets:
         OTHER_LDFLAGS: ["$(inherited)", "-framework", "PooltimeUi", "-lsqlite3"]
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
+        # The Kotlin framework is built for arm64 simulators only (no x86_64 target).
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
     preBuildScripts:
       - name: Build the Kotlin framework
         basedOnDependencyAnalysis: false
