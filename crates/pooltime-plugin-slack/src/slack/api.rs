@@ -277,6 +277,8 @@ pub(crate) mod fake {
         /// Per method: canned answers (popped front; the last one repeats). A number answers
         /// with that HTTP status and `Retry-After: 0`.
         pub script: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+        /// `slack:<method>` per call, shared with other fakes to check ordering.
+        pub order: Arc<Mutex<Vec<String>>>,
     }
 
     impl Fake {
@@ -343,6 +345,7 @@ pub(crate) mod fake {
         } else {
             json!({"bytes": body.len()})
         };
+        f.order.lock().unwrap().push(format!("slack:{method}"));
         f.calls.lock().unwrap().push(Call {
             method: method.clone(),
             auth: h("authorization"),
