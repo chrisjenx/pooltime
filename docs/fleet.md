@@ -39,7 +39,7 @@ pooltime server run --bind 0.0.0.0 --advertise fleet.example.lan
 |---|---|---|
 | `--port` | `3470` | port to listen on |
 | `--bind` | `127.0.0.1` | IP address to bind; loopback only by default |
-| `--advertise HOST` | (kept from the last run) | host or IP machines reach the server by; goes into the certificate (repeatable). Giving it replaces the earlier list |
+| `--advertise HOST` | (kept from the last run) | host or IP machines reach the server by; goes into the certificate (repeatable). Giving it replaces the earlier list; a changed list makes a new certificate, so every machine and view must join again |
 
 The first run creates a self-signed certificate and prints its SHA-256 fingerprint. `127.0.0.1` and
 `localhost` are always in the certificate. The server runs in the foreground; to keep it running as a
@@ -313,7 +313,9 @@ looks only at worktrees of `--repo` repos (never `--repo-root` repos, never a re
 A worktree is removed only when all of these hold:
 
 - it is not locked;
-- it has no uncommitted changes and no untracked files;
+- it has no uncommitted changes and no untracked files, and no git-ignored files that hold the
+  machine's own setup (`.env*`, `CLAUDE.local.md`, `.claude/settings.local.json`,
+  `local.properties`); other ignored files, such as build output, go with it;
 - it has no commits that no remote ref has;
 - it is merged: its HEAD is in the remote default branch, or its branch's upstream is gone and
   nothing is unpushed;
@@ -448,7 +450,8 @@ they stay as they are.
 - **Bind address.** The server binds 127.0.0.1 unless you pass `--bind`. Prefer a private network
   or overlay (Tailscale, WireGuard) over the open internet.
 - **Opening sessions** uses your own SSH (keys, Tailscale SSH or OpenSSH). The server never sees
-  that traffic.
+  that traffic. The view runs the SSH target and Claude Code command a machine reports, with your
+  keys: only join machines you trust. A target that isn't a plain `[user@]host` is refused.
 
 ### What leaves a machine
 

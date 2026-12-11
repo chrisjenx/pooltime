@@ -331,6 +331,36 @@ async fn dispatch_goes_to_the_lowest_score_and_the_result_flows_back() {
 }
 
 #[tokio::test]
+async fn a_dispatch_whose_caller_hangs_up_is_withdrawn() {
+    let f = start(Settings::default()).await;
+    let m = f.join(Role::Machine, "mini").await;
+    let v = f.join(Role::View, "laptop").await;
+    f.report(&m, &machine("mini", &["app"], 0)).await;
+    let dispatch = {
+        let (client, url) = (f.client.clone(), format!("{}/fleet/v1/dispatch", f.base));
+        tokio::spawn(async move {
+            let _ = client
+                .post(url)
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(v)
+                .json(&json!({"repo": "app", "name": "fix", "prompt": "do it"}))
+                .send()
+                .await;
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    dispatch.abort();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let cmds: Vec<QueuedCommand> = f
+        .req("GET", "/fleet/v1/commands?wait=0", Some(&m), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(cmds.is_empty(), "queued command outlived its caller");
+}
+
+#[tokio::test]
 async fn dispatch_errors_name_the_problem() {
     let f = start(Settings::default()).await;
     let m = f.join(Role::Machine, "mini").await;

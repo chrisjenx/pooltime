@@ -319,6 +319,26 @@ struct CommandOutcome {
     result: CommandResult,
 }
 
+/// Drops a pending command (and its queued copy) unless disarmed by a delivered result.
+struct CancelOnDrop<'a> {
+    state: &'a FleetState,
+    id: Option<String>,
+}
+
+impl CancelOnDrop<'_> {
+    fn disarm(mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.state.registry().cancel(&id);
+        }
+    }
+}
+
 /// Queue `command` for `machine` and wait for the agent's answer.
 async fn run_command(
     state: &FleetState,
@@ -329,10 +349,18 @@ async fn run_command(
         .registry()
         .enqueue(&machine, command, Instant::now())?;
     state.bump();
+    // Cancels on timeout and also when the caller disconnects and this future is dropped.
+    let guard = CancelOnDrop {
+        state,
+        id: Some(id),
+    };
     match tokio::time::timeout(state.settings.command_wait, rx).await {
-        Ok(Ok(result)) => Ok(Json(CommandOutcome { machine, result })),
+        Ok(Ok(result)) => {
+            guard.disarm();
+            Ok(Json(CommandOutcome { machine, result }))
+        }
         _ => {
-            state.registry().cancel(&id);
+            drop(guard);
             Err(ApiError::new(
                 StatusCode::GATEWAY_TIMEOUT,
                 format!("machine {machine} did not answer in time"),

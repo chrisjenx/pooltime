@@ -220,7 +220,8 @@ fn inspect(
 ) -> Worktree {
     let wt = &e.path;
     let dirty = git_out(wt, &["status", "--porcelain", "--untracked-files=normal"])
-        .is_none_or(|s| !s.trim().is_empty());
+        .is_none_or(|s| !s.trim().is_empty())
+        || has_local_files(wt);
     let unpushed = git_out(
         wt,
         &["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"],
@@ -242,6 +243,34 @@ fn inspect(
         merged,
         default_branch,
     }
+}
+
+/// Git-ignored files that hold this machine's own setup or secrets (`.env*`, local Claude
+/// settings, `local.properties`): removing the worktree would lose them, so it is kept.
+fn has_local_files(wt: &Path) -> bool {
+    let Some(out) = git_out(
+        wt,
+        &[
+            "status",
+            "--porcelain",
+            "--ignored=matching",
+            "--untracked-files=normal",
+        ],
+    ) else {
+        return true;
+    };
+    out.lines()
+        .filter_map(|l| l.strip_prefix("!! "))
+        .any(is_local_file)
+}
+
+fn is_local_file(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.starts_with(".env")
+        || name == "CLAUDE.local.md"
+        || name == "local.properties"
+        || path.ends_with(".claude/settings.local.json")
 }
 
 fn upstream_gone(wt: &Path, branch: Option<&str>) -> bool {
@@ -417,5 +446,26 @@ pub(crate) mod tests {
         assert_eq!(human_duration(Duration::from_secs(600)), "10m");
         assert_eq!(human_duration(Duration::from_secs(7200)), "2h");
         assert_eq!(removal_reason(Some(3 * DAY)), "merged, clean, idle 3d");
+    }
+
+    #[test]
+    fn machine_local_ignored_files_keep_a_worktree() {
+        for keep in [
+            ".env",
+            "app/.env.local",
+            "CLAUDE.local.md",
+            "android/local.properties",
+            ".claude/settings.local.json",
+        ] {
+            assert!(is_local_file(keep), "{keep}");
+        }
+        for drop in [
+            "target/",
+            "node_modules/",
+            "build/out.env.txt",
+            ".claude/settings.json",
+        ] {
+            assert!(!is_local_file(drop), "{drop}");
+        }
     }
 }

@@ -202,6 +202,12 @@ async fn report_loop(
 /// Keep the shared Claude Code files linked and in step. Never returns.
 async fn share_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Tracker>) {
     let home = std::env::var("HOME").unwrap_or_default();
+    if home.trim_end_matches('/').is_empty() {
+        // Home paths are swapped for a marker in shared files; without one there is nothing to
+        // swap, and an empty match would mark every character.
+        tracing::warn!("share: HOME is not set; not sharing Claude Code files");
+        return std::future::pending().await;
+    }
     // The fleet dir, where the pinned certificate lives.
     let state_dir = cfg
         .cert
@@ -278,7 +284,11 @@ async fn install_missing_plugins(
     let missing = tokio::task::spawn_blocking(move || super::share::missing_plugins(&dir))
         .await
         .unwrap_or_default();
-    for id in missing {
+    // Ids come from settings other machines wrote: one that reads as a flag is not a plugin.
+    for id in missing
+        .into_iter()
+        .filter(|id| !id.is_empty() && !id.starts_with('-'))
+    {
         if tried
             .get(&id)
             .is_some_and(|at| at.elapsed() < Duration::from_secs(3600))

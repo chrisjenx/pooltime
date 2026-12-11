@@ -247,9 +247,10 @@ impl FleetAuth {
             "UPDATE join_codes SET used_at = ?1 WHERE code_hash = ?2",
             params![now, code_hash],
         )?;
+        // Same name under another role is a different principal (a view and a machine both "mini").
         tx.execute(
-            "UPDATE tokens SET revoked_at = ?1 WHERE name = ?2 AND revoked_at IS NULL",
-            params![now, name],
+            "UPDATE tokens SET revoked_at = ?1 WHERE name = ?2 AND role = ?3 AND revoked_at IS NULL",
+            params![now, name, role.as_str()],
         )?;
         tx.execute(
             "INSERT INTO tokens (token_hash, role, name, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -440,7 +441,7 @@ mod tests {
     #[test]
     fn redeem_gives_a_token_that_verifies_with_its_role() {
         let (_d, a) = auth();
-        let (token, p) = a.redeem(&make(&a, Role::Admin, "chris")).unwrap();
+        let (token, p) = a.redeem(&make(&a, Role::Admin, "alex")).unwrap();
         assert_eq!(p.role, Role::Admin);
         assert_eq!(a.verify(&token), Some(p));
         assert_eq!(a.verify("nope"), None);
@@ -502,6 +503,15 @@ mod tests {
         let (new, _) = a.redeem(&make(&a, Role::Machine, "mini")).unwrap();
         assert_eq!(a.verify(&old), None);
         assert!(a.verify(&new).is_some());
+    }
+
+    #[test]
+    fn rejoining_a_name_under_another_role_keeps_the_old_token() {
+        let (_d, a) = auth();
+        let (machine, _) = a.redeem(&make(&a, Role::Machine, "mini")).unwrap();
+        let (view, _) = a.redeem(&make(&a, Role::View, "mini")).unwrap();
+        assert_eq!(a.verify(&machine).map(|p| p.role), Some(Role::Machine));
+        assert_eq!(a.verify(&view).map(|p| p.role), Some(Role::View));
     }
 
     #[test]

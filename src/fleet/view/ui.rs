@@ -1152,7 +1152,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) {
         let skip = (cl + 1).saturating_sub(a.input.height as usize);
         frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), a.input);
         let cursor_x = a.input.x + cc as u16;
-        let cursor_y = a.input.y + (cl - skip) as u16;
+        let cursor_y = a.input.y + cl.saturating_sub(skip) as u16;
         frame.set_cursor_position((cursor_x.min(a.input.right().saturating_sub(1)), cursor_y));
         frame.render_widget(Paragraph::new(rule(area.width)), a.rule2);
     }

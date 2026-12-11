@@ -624,8 +624,17 @@ impl App {
         }
         let single_line = self.renaming.is_some() || self.finding;
         let input = self.editing();
+        // Pasted terminal output can carry tabs and escapes that don't draw: tabs become spaces,
+        // other control characters are dropped.
         for c in text.chars().filter(|c| *c != '\r') {
-            input.insert(if single_line && c == '\n' { ' ' } else { c });
+            let c = match c {
+                '\t' => ' ',
+                '\n' if single_line => ' ',
+                '\n' => '\n',
+                c if c.is_control() => continue,
+                c => c,
+            };
+            input.insert(c);
         }
         Action::None
     }

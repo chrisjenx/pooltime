@@ -27,7 +27,7 @@ impl ClaudeCli {
     /// Start a background session in `repo_dir` and resolve its session id.
     pub async fn dispatch(&self, repo_dir: &Path, name: &str, prompt: &str) -> Result<Dispatched> {
         let out = self
-            .run(&["--bg", "--name", name, prompt], Some(repo_dir))
+            .run(&["--bg", "--name", name, "--", prompt], Some(repo_dir))
             .await?;
         let Some(job_id) = parse_backgrounded(&out) else {
             bail!("could not find the job id in claude --bg output");
@@ -270,7 +270,7 @@ esac
         let repo = tempfile::tempdir().unwrap();
         let got = fake
             .cli()
-            .dispatch(repo.path(), "my-task", "do the thing")
+            .dispatch(repo.path(), "my-task", "-p do the thing")
             .await
             .unwrap();
         assert_eq!(
@@ -286,7 +286,8 @@ esac
             PathBuf::from(cwd).canonicalize().unwrap(),
             repo.path().canonicalize().unwrap()
         );
-        assert_eq!(args, "--bg --name my-task do the thing");
+        // `--` keeps a prompt that starts with a dash from being read as a claude flag.
+        assert_eq!(args, "--bg --name my-task -- -p do the thing");
     }
 
     #[tokio::test]

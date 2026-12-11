@@ -19,11 +19,12 @@ pub fn dir() -> PathBuf {
 /// The clipboard's image saved as a PNG under `dir`, or `None` when it holds no image (or it
 /// can't be read here).
 pub fn read_image(dir: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
-    let _ = std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir);
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    // Shared /tmp on Linux: only a folder that is ours alone, so nobody can read or swap images.
+    if !super::relay::private_dir(dir, uid) {
+        return None;
+    }
     let path = dir.join(format!("{}.png", hex::encode(rand::random::<[u8; 8]>())));
     let ok = if cfg!(target_os = "macos") {
         let script = format!(

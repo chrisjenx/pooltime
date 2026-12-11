@@ -27,6 +27,29 @@ outside the repository. Never write an absolute path containing a home directory
 /// Stands for the home directory in shared copies, so paths fit every machine.
 pub const HOME_MARK: &str = "@@POOLTIME_HOME@@";
 
+/// `text` with each whole `home` path (not `/home/me` inside `/home/media`) swapped for
+/// [`HOME_MARK`]; unchanged when `home` is empty or `/`.
+fn mark_home(text: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(home) {
+        let after = &rest[at + home.len()..];
+        let whole = after
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')));
+        out.push_str(&rest[..at]);
+        out.push_str(if whole { HOME_MARK } else { home });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `[share]` in the agent config.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -462,14 +485,14 @@ impl Sharer {
     /// This machine's copy as the share holds it: home paths marked, machine keys left out.
     fn local_to_shared(&self, text: &str, json: bool) -> Result<String> {
         if !json {
-            return Ok(text.replace(&self.home, HOME_MARK));
+            return Ok(mark_home(text, &self.home));
         }
         let mut v: Value = serde_json::from_str(text).context("not valid JSON")?;
         for key in &self.cfg.machine_keys {
             remove_key(&mut v, key);
         }
         let out = serde_json::to_string_pretty(&v)? + "\n";
-        Ok(out.replace(&self.home, HOME_MARK))
+        Ok(mark_home(&out, &self.home))
     }
 
     /// The shared copy as this machine keeps it: home paths filled in, this machine's own keys
@@ -1056,5 +1079,18 @@ mod tests {
             project_dir_name(Path::new("/Users/me/.claude-x/a.b")),
             "-Users-me--claude-x-a-b"
         );
+    }
+
+    #[test]
+    fn only_whole_home_paths_are_marked() {
+        let m = HOME_MARK;
+        assert_eq!(
+            mark_home("/home/me/x /home/media/y \"/home/me\"", "/home/me"),
+            format!("{m}/x /home/media/y \"{m}\"")
+        );
+        assert_eq!(mark_home("/home/me/x", "/home/me/"), format!("{m}/x"));
+        // No home: nothing to mark, rather than a marker between every character.
+        assert_eq!(mark_home("abc", ""), "abc");
+        assert_eq!(mark_home("abc", "/"), "abc");
     }
 }

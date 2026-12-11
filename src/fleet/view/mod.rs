@@ -423,7 +423,12 @@ fn paint_links(links: &[ui::Link]) -> io::Result<()> {
     }
     let mut out = io::stdout();
     crossterm::queue!(out, cursor::SavePosition)?;
-    for l in links {
+    // The link comes from an agent: anything but a plain web link could carry terminal escapes.
+    let safe = |u: &str| {
+        (u.starts_with("https://") || u.starts_with("http://"))
+            && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+    };
+    for l in links.iter().filter(|l| safe(&l.url)) {
         crossterm::queue!(out, cursor::MoveTo(l.x, l.y))?;
         if let Some(ratatui::style::Color::Rgb(r, g, b)) = l.fg {
             crossterm::queue!(
@@ -452,6 +457,7 @@ fn drain(app: &mut App, rx: &Receiver<Msg>, now: Instant) {
                         .ssh
                         .as_deref()
                         .filter(|_| here.as_deref() != Some(&m.name))
+                        .filter(|t| relay::ssh_target_ok(t))
                     {
                         relay::warm_ssh(ssh);
                     }
@@ -508,6 +514,17 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     ));
     let (argv, cwd) = match (&m.ssh, local) {
         (_, true) => (relay::local_argv(claude, &s.info.job_id), Some(&s.info.cwd)),
+        (Some(ssh), false) if !relay::ssh_target_ok(ssh) => {
+            app.set_status(
+                format!(
+                    "can't open sessions on {}: its ssh target is not a plain host",
+                    m.name
+                ),
+                true,
+                now,
+            );
+            return Ok(());
+        }
         (Some(ssh), false) => (
             relay::ssh_argv(
                 &relay::ssh_mux_opts(),

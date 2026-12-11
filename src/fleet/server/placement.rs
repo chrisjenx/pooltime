@@ -179,7 +179,14 @@ pub fn choose(
     if able.iter().any(|c| !low_disk(c.report)) {
         able.retain(|c| !low_disk(c.report));
     }
-    let mut scored: Vec<(f64, &str)> = able.iter().map(|c| (score(c.report), c.name)).collect();
+    // A non-finite score (bad probe output) ranks worst but stays a candidate.
+    let mut scored: Vec<(f64, &str)> = able
+        .iter()
+        .map(|c| {
+            let s = score(c.report);
+            (if s.is_finite() { s } else { f64::MAX }, c.name)
+        })
+        .collect();
     let best = scored.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
     scored.retain(|s| s.0 - best < 1e-9);
     scored.sort_by(|a, b| a.1.cmp(b.1));
@@ -282,6 +289,20 @@ mod tests {
             pick(&[("a", &busy, true), ("b", &idle, true)], "app", None, 0).unwrap(),
             "b"
         );
+    }
+
+    #[test]
+    fn non_finite_scores_rank_worst_and_never_panic() {
+        let mut nan = report(&["app"], &["dispatch"]);
+        nan.load.custom = Some(f64::NAN);
+        let mut inf = report(&["app"], &["dispatch"]);
+        inf.load.custom = Some(f64::INFINITY);
+        let idle = report(&["app"], &["dispatch"]);
+        let all_bad = [("a", &nan, true), ("b", &inf, true)];
+        assert_eq!(pick(&all_bad, "app", None, 0).unwrap(), "a");
+        assert_eq!(pick(&all_bad, "app", None, 1).unwrap(), "b");
+        let mixed = [("a", &nan, true), ("b", &idle, true)];
+        assert_eq!(pick(&mixed, "app", None, 0).unwrap(), "b");
     }
 
     #[test]

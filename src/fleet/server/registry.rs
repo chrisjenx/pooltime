@@ -67,6 +67,10 @@ impl Registry {
     /// Record a report; the machine's name is the authenticated one, not the body's.
     pub fn report(&mut self, name: &str, mut report: MachineReport, now: Instant) {
         report.machine = name.to_string();
+        // `FleetSession` sets `machine` beside the flattened info; a duplicate key breaks views.
+        for s in &mut report.sessions {
+            s.extra.remove("machine");
+        }
         match self.machines.get_mut(name) {
             Some(e) => {
                 e.report = report;
@@ -373,6 +377,20 @@ mod tests {
         r.cancel(&id);
         assert!(r.take_commands("a").is_empty());
         assert!(!r.complete("a", &id, CommandResult::default()));
+    }
+
+    #[test]
+    fn session_machine_key_is_dropped_so_snapshot_round_trips() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut rep = report(&["s1"]);
+        rep.sessions[0]
+            .extra
+            .insert("machine".into(), serde_json::json!("spoof"));
+        r.report("a", rep, t0);
+        let text = serde_json::to_string(&r.snapshot(t0)).unwrap();
+        let back: Snapshot = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.sessions[0].machine, "a");
     }
 
     #[test]

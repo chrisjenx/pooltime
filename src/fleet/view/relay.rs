@@ -67,13 +67,24 @@ pub fn ssh_argv(
 ) -> Vec<String> {
     let cwd = if cwd.is_empty() { "." } else { cwd };
     let remote = format!(
-        "cd {} 2>/dev/null; {claude_cmd} attach {job_id}",
-        shell_quote(cwd)
+        "cd {} 2>/dev/null; {claude_cmd} attach {}",
+        shell_quote(cwd),
+        shell_quote(job_id)
     );
     let mut argv = vec!["ssh".to_string()];
     argv.extend(mux.iter().cloned());
-    argv.extend(["-t".into(), ssh.into(), remote]);
+    argv.extend(["-t".into(), "--".into(), ssh.into(), remote]);
     argv
+}
+
+/// Whether a machine's reported ssh target is a plain `[user@]host`: an agent must not be able
+/// to slip ssh options (`-oProxyCommand=…`) onto the viewer's machine.
+pub fn ssh_target_ok(target: &str) -> bool {
+    !target.is_empty()
+        && !target.starts_with('-')
+        && !target
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\'')
 }
 
 /// ssh options that keep one connection per machine open between attaches (`ControlMaster`),
@@ -102,7 +113,7 @@ pub fn ssh_mux_opts() -> Vec<String> {
 }
 
 /// `dir` exists, is a real directory owned by `uid`, and only they can use it.
-fn private_dir(dir: &Path, uid: u32) -> bool {
+pub fn private_dir(dir: &Path, uid: u32) -> bool {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
     std::fs::symlink_metadata(dir)
@@ -113,6 +124,9 @@ fn private_dir(dir: &Path, uid: u32) -> bool {
 /// as quick as the rest. At most once every few minutes per target; failures are ignored (the
 /// attach makes its own connection and shows any error).
 pub fn warm_ssh(target: &str) {
+    if !ssh_target_ok(target) {
+        return;
+    }
     static WARMED: std::sync::Mutex<Vec<(String, Instant)>> = std::sync::Mutex::new(Vec::new());
     let mux = ssh_mux_opts();
     if mux.is_empty() {
@@ -135,6 +149,7 @@ pub fn warm_ssh(target: &str) {
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=5",
+                "--",
                 &target,
                 "true",
             ])
@@ -149,6 +164,15 @@ pub fn local_argv(claude_cmd: &str, job_id: &str) -> Vec<String> {
     let mut argv: Vec<String> = claude_cmd.split_whitespace().map(String::from).collect();
     argv.extend(["attach".into(), job_id.into()]);
     argv
+}
+
+/// Ctrl+] as typed: the raw byte, or its kitty keyboard protocol form (`CSI 93;5u`, with any
+/// event type) when the session turned that protocol on.
+fn is_detach(data: &[u8]) -> bool {
+    data.contains(&DETACH_KEY)
+        || [&b"\x1b[93;5u"[..], b"\x1b[93;5:1u"]
+            .iter()
+            .any(|k| data.windows(k.len()).any(|w| w == *k))
 }
 
 pub fn shell_quote(s: &str) -> String {
@@ -400,7 +424,7 @@ fn pump(
         }
         if fds[0].revents != 0 {
             let n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
-            if n == 0 || buf[..n].contains(&DETACH_KEY) {
+            if n == 0 || is_detach(&buf[..n]) {
                 return Ok((End::Detached, None));
             }
             let data = &buf[..n];
@@ -1102,16 +1126,35 @@ mod tests {
             [
                 "ssh",
                 "-t",
+                "--",
                 "me@mini",
-                "cd '/r/it'\\''s here' 2>/dev/null; claude attach ab12"
+                "cd '/r/it'\\''s here' 2>/dev/null; claude attach 'ab12'"
             ]
         );
-        assert!(ssh_argv(&[], "h", "", "c", "j")[3].starts_with("cd '.' "));
+        assert!(ssh_argv(&[], "h", "", "c", "j")[4].starts_with("cd '.' "));
         let mux = vec!["-o".to_string(), "ControlMaster=auto".into()];
         assert_eq!(
-            ssh_argv(&mux, "h", "/r", "c", "j")[..5],
-            ["ssh", "-o", "ControlMaster=auto", "-t", "h"]
+            ssh_argv(&mux, "h", "/r", "c", "j")[..6],
+            ["ssh", "-o", "ControlMaster=auto", "-t", "--", "h"]
         );
+    }
+
+    #[test]
+    fn only_plain_ssh_targets_are_used() {
+        assert!(ssh_target_ok("me@mini-1.local"));
+        assert!(ssh_target_ok("mini"));
+        for bad in ["", "-oProxyCommand=sh", "a b", "x\nProxyCommand", "h'; rm"] {
+            assert!(!ssh_target_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_close_bracket_detaches_raw_or_kitty_encoded() {
+        assert!(is_detach(b"ab\x1dcd"));
+        assert!(is_detach(b"\x1b[93;5u"));
+        assert!(is_detach(b"x\x1b[93;5:1u"));
+        assert!(!is_detach(b"\x1b[93u"));
+        assert!(!is_detach(b"plain"));
     }
 
     #[test]
