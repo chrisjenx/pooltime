@@ -27,10 +27,9 @@ jobs:
           distribution: zulu
           java-version: "21"
       - uses: gradle/actions/setup-gradle@v4
-      - name: Android SDK
-        uses: android-actions/setup-android@v3
       - name: SDK platform 37.1
-        run: sdkmanager "platforms;android-37.1" "build-tools;37.0.0"
+        # The runner images ship the SDK; setup-android's default package list no longer resolves.
+        run: (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;37.0.0" > /dev/null
       - name: tests
         run: ./gradlew :core:testAndroidHostTest --stacktrace
       - name: debug APK
@@ -53,10 +52,8 @@ jobs:
           distribution: zulu
           java-version: "21"
       - uses: gradle/actions/setup-gradle@v4
-      - name: Android SDK (Gradle configures the Android targets too)
-        uses: android-actions/setup-android@v3
       - name: SDK platform 37.1
-        run: sdkmanager "platforms;android-37.1"
+        run: (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" > /dev/null
       - name: simulator tests
         run: ./gradlew :core:iosSimulatorArm64Test --stacktrace
       - name: app for the simulator
