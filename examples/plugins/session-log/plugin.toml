@@ -1,0 +1,7 @@
+# A minimal pooltime plugin: logs sessions that wait on you or finish. See docs/plugins.md.
+name = "session-log"
+version = "0.1.0"
+description = "Writes a line for each session that waits on you or finishes"
+protocol = 1
+command = ["python3", "plugin.py"]
+capabilities = ["sessions:read", "sessions:peek"]
