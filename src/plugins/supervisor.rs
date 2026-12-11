@@ -731,6 +731,79 @@ done
         std::fs::read_to_string(super::super::log_path(&env.paths, name)).unwrap_or_default()
     }
 
+    /// The documented example plugin (Python) end to end: the host runs it, it subscribes, a
+    /// session starts waiting on the fake source, the plugin gets the event with a peek, uses its
+    /// KV store and logs, and stops on `shutdown`.
+    #[tokio::test]
+    async fn the_example_python_plugin_sees_a_waiting_session() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipped: no python3");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&d.path().join("home"));
+        paths.ensure().unwrap();
+        let source = FakeSource::new();
+        source.set(vec![crate::plugins::hub::tests::session("s1", "working")]);
+        let env = Arc::new(HostEnv {
+            paths,
+            hub: Hub::new(source.clone()),
+            services: Arc::new(NoServices),
+            timing: timing(),
+            exe: PathBuf::from("/nonexistent/pooltime"),
+            builtins: builtin::builtins(),
+            echo: false,
+        });
+        let example =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/session-log");
+        let entry = PluginEntry {
+            enabled: true,
+            path: Some(example),
+            grant: vec!["sessions:read".into(), "sessions:peek".into()],
+            ..PluginEntry::default()
+        };
+        let r = Running::spawn(env.clone(), "session-log".into(), entry);
+        until("running", || status(&env, "session-log").state == "running").await;
+        until("subscribed", || {
+            log(&env, "session-log").contains("watching 1 sessions")
+        })
+        .await;
+        let mut waiting = crate::plugins::hub::tests::session("s1", "blocked");
+        waiting.name = "fix-login".into();
+        waiting.needs = Some("which file?".into());
+        source.set(vec![waiting]);
+        let events = super::super::data_dir(&env.paths, "session-log").join("events.jsonl");
+        until("the event line", || {
+            std::fs::read_to_string(&events).is_ok_and(|t| t.contains("session.waiting"))
+        })
+        .await;
+        let line: Value = serde_json::from_str(
+            std::fs::read_to_string(&events)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(line["machine"], "mini-1");
+        assert_eq!(line["session"], "fix-login");
+        assert_eq!(
+            line["asks"], "which file?",
+            "no open question: falls back to needs"
+        );
+        assert_eq!(line["seen"], 1, "kept in its KV store");
+        until("its log line", || {
+            log(&env, "session-log").contains("session.waiting: mini-1/fix-login")
+        })
+        .await;
+        r.stop(&env.timing).await;
+        assert_eq!(status(&env, "session-log").state, "stopped");
+    }
+
     #[tokio::test]
     async fn a_good_plugin_runs_with_a_clean_environment_and_stops_cleanly() {
         let d = tempfile::tempdir().unwrap();
