@@ -5,6 +5,7 @@ pub mod auth;
 pub mod placement;
 pub mod registry;
 pub mod routes;
+pub mod transcripts;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -61,6 +62,8 @@ pub struct FleetState {
     pub pool: Arc<std::sync::OnceLock<Pool>>,
     registry: Mutex<Registry>,
     changed: watch::Sender<u64>,
+    /// Live transcript batches for the views streaming a session.
+    pub transcripts: transcripts::Hubs,
 }
 
 impl FleetState {
@@ -79,6 +82,7 @@ impl FleetState {
             registry: Mutex::new(Registry::new(settings.stale_after)),
             settings,
             changed: watch::channel(0).0,
+            transcripts: Default::default(),
         })
     }
 
