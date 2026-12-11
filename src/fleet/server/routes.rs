@@ -25,6 +25,8 @@ use crate::fleet::proto::{
 };
 use crate::server::auth::bearer_of;
 
+mod transcript;
+
 type Shared = Arc<FleetState>;
 
 pub struct ApiError(StatusCode, String);
@@ -80,7 +82,14 @@ pub fn router(state: Shared) -> Router {
         )
         .route(
             "/fleet/v1/sessions/{session_id}/{action}",
-            post(session_action).layer(axum::extract::DefaultBodyLimit::max(PASTE_LIMIT)),
+            post(session_action)
+                .layer(axum::extract::DefaultBodyLimit::max(PASTE_LIMIT))
+                .get(transcript::session_get),
+        )
+        .route(
+            "/fleet/v1/transcript/{session_id}",
+            post(transcript::push)
+                .layer(axum::extract::DefaultBodyLimit::max(transcript::PUSH_LIMIT)),
         )
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))

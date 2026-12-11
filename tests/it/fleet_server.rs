@@ -1003,3 +1003,169 @@ async fn peek_routes_to_the_holder_needs_the_capability_and_returns_the_peek() {
     assert_eq!(out["machine"], "new");
     assert_eq!(out["result"]["peek"]["last_text"], "done?");
 }
+
+#[tokio::test]
+async fn a_transcript_streams_history_then_the_agents_posts() {
+    use futures_util::StreamExt;
+    let f = start(Settings::default()).await;
+    let old = f.join(Role::Machine, "old").await;
+    let new = f.join(Role::Machine, "new").await;
+    let v = f.join(Role::View, "laptop").await;
+    f.report(&old, &machine("old", &["app"], 1)).await;
+    let mut m = machine("new", &["app"], 1);
+    m.capabilities
+        .extend(["transcript".into(), "list_files".into()]);
+    m.sessions[0].cwd = "/r/app".into();
+    f.report(&new, &m).await;
+    // An agent that predates transcripts is refused up front.
+    let r = f
+        .req(
+            "GET",
+            "/fleet/v1/sessions/old-s0/transcript",
+            Some(&v),
+            None,
+        )
+        .await;
+    assert_eq!(r.status(), 409);
+
+    let stream = {
+        let (client, url, token) = (
+            f.client.clone(),
+            format!("{}/fleet/v1/sessions/new-s0/transcript", f.base),
+            v.clone(),
+        );
+        tokio::spawn(async move {
+            client
+                .get(url)
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+        })
+    };
+    let poll = async |token: &str| -> Vec<QueuedCommand> {
+        f.req("GET", "/fleet/v1/commands?wait=10", Some(token), None)
+            .await
+            .json()
+            .await
+            .unwrap()
+    };
+    let cmds = poll(&new).await;
+    assert_eq!(
+        cmds[0].command,
+        FleetCommand::Transcript {
+            session_id: "new-s0".into(),
+            before: None,
+            after: None,
+            limit: None,
+            agent_id: None,
+        }
+    );
+    let entry = |uuid: &str, text: &str| json!({"offset": 0, "uuid": uuid, "role": "user", "blocks": [{"type": "text", "text": text}]});
+    let page = json!({"ok": true, "transcript": {"entries": [entry("u1", "hello")], "after": 100}});
+    let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
+    f.req("POST", &path, Some(&new), Some(page)).await;
+    let resp = stream.await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let mut body = resp.bytes_stream();
+    let mut next = async || {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .expect("an event")
+            .unwrap()
+            .unwrap();
+        String::from_utf8(chunk.to_vec()).unwrap()
+    };
+    let history = next().await;
+    assert!(history.starts_with("event: history\n"), "{history}");
+    assert!(history.contains("hello"), "{history}");
+
+    // The view's stream takes a watch lease from where the history ended.
+    let cmds = poll(&new).await;
+    assert_eq!(
+        cmds[0].command,
+        FleetCommand::TranscriptWatch {
+            session_id: "new-s0".into(),
+            after: 100,
+            lease_secs: 60,
+        }
+    );
+    let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
+    f.req("POST", &path, Some(&new), Some(json!({"ok": true})))
+        .await;
+
+    // Only the machine holding the session may post to it.
+    let push = json!({"entries": [entry("u2", "live line")], "after": 200});
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/transcript/new-s0",
+            Some(&old),
+            Some(push.clone()),
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/transcript/new-s0",
+            Some(&v),
+            Some(push.clone()),
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/transcript/new-s0",
+            Some(&new),
+            Some(push),
+        )
+        .await;
+    assert_eq!(r.status(), 204);
+    let live = next().await;
+    assert!(live.starts_with("event: entries\n"), "{live}");
+    assert!(
+        live.contains("live line") && live.contains("\"after\":200"),
+        "{live}"
+    );
+
+    // Files for @ mentions come from the session's folder.
+    let files = {
+        let (client, url, token) = (
+            f.client.clone(),
+            format!("{}/fleet/v1/sessions/new-s0/files?q=red", f.base),
+            v.clone(),
+        );
+        tokio::spawn(async move {
+            client
+                .get(url)
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        })
+    };
+    let cmds = poll(&new).await;
+    assert_eq!(
+        cmds[0].command,
+        FleetCommand::ListFiles {
+            dir: "/r/app".into(),
+            query: "red".into(),
+        }
+    );
+    let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
+    f.req(
+        "POST",
+        &path,
+        Some(&new),
+        Some(json!({"ok": true, "files": ["src/redirect.rs"]})),
+    )
+    .await;
+    assert_eq!(files.await.unwrap(), json!({"files": ["src/redirect.rs"]}));
+}
