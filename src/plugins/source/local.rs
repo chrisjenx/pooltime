@@ -145,17 +145,40 @@ impl LocalSource {
         }
     }
 
-    /// The directory of `repo`: a repo name, or an absolute directory.
+    /// The directory of `repo`: the name or path of a configured repo (`fleet/agent.toml`, as
+    /// the fleet agent allows), or the folder a session on this machine already runs in. Never
+    /// any other directory: a plugin may not start Claude Code wherever it likes.
     fn repo_dir(&self, repo: &str) -> anyhow::Result<PathBuf> {
         if let Some(p) = self.setup.repos.get(repo) {
             return Ok(crate::fleet::agent::config::expand_home(p));
         }
-        let p = Path::new(repo);
-        if p.is_absolute() && p.is_dir() {
-            return Ok(p.to_path_buf());
+        let same = |a: &Path, b: &Path| {
+            a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+        };
+        let wanted = Path::new(repo);
+        if wanted.is_absolute() {
+            let configured = self
+                .setup
+                .repos
+                .values()
+                .map(|p| crate::fleet::agent::config::expand_home(p))
+                .find(|p| same(p, wanted));
+            if let Some(p) = configured {
+                return Ok(p);
+            }
+            if let SourceState::Up(s) = &*self.rx.borrow() {
+                let in_use = s
+                    .sessions
+                    .iter()
+                    .any(|x| !x.project_dir.is_empty() && same(Path::new(&x.project_dir), wanted));
+                if in_use && wanted.is_dir() {
+                    return Ok(wanted.to_path_buf());
+                }
+            }
         }
         Err(Invalid(format!(
-            "unknown repo {repo:?}: name one from repos.list or give an absolute directory"
+            "unknown repo {repo:?}: name one from repos.list (configure repos with `pooltime agent \
+             set --repo`) or a folder a session on this machine runs in"
         ))
         .into())
     }
@@ -391,15 +414,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_takes_a_repo_name_or_an_absolute_directory() {
+    async fn start_takes_only_configured_repos_or_a_sessions_folder() {
         let d = tempfile::tempdir().unwrap();
         let src = LocalSource::new(setup(d.path()));
         assert!(src.repo_dir("app").unwrap().ends_with("repo"));
-        assert_eq!(src.repo_dir(&d.path().to_string_lossy()).unwrap(), d.path());
-        for bad in ["nope", "relative/dir", "/does/not/exist"] {
+        let repo = d.path().join("repo");
+        assert_eq!(src.repo_dir(&repo.to_string_lossy()).unwrap(), repo);
+        // Any other directory is refused, however real.
+        let other = d.path().to_string_lossy().into_owned();
+        for bad in [
+            "nope",
+            "relative/dir",
+            "/does/not/exist",
+            "/",
+            other.as_str(),
+        ] {
             let e = src.repo_dir(bad).unwrap_err();
             assert!(e.downcast_ref::<Invalid>().is_some(), "{bad}");
         }
+        // The folder a session already runs in is allowed (the fake lists one in /tmp).
+        until_up(&src).await;
+        let tmp = std::fs::canonicalize("/tmp").unwrap();
+        assert!(src.repo_dir(&tmp.to_string_lossy()).is_ok());
         let p = StartParams {
             prompt: "hi".into(),
             repo: "app".into(),
@@ -407,6 +443,16 @@ mod tests {
             ..StartParams::default()
         };
         assert!(src.start(&p).await.is_err());
+    }
+
+    async fn until_up(src: &LocalSource) {
+        for _ in 0..200 {
+            if matches!(&*src.rx.borrow(), SourceState::Up(_)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the local source never listed");
     }
 
     #[test]

@@ -385,6 +385,35 @@ async fn dispatch_errors_name_the_problem() {
         )
         .await;
     assert_eq!(r.status(), 404);
+    for body in [
+        json!({"repo": "app", "name": "n", "prompt": "  "}),
+        json!({"repo": "app", "name": "n", "prompt": "p", "model": "--dangerously-skip"}),
+    ] {
+        let r = f
+            .req("POST", "/fleet/v1/dispatch", Some(&v), Some(body))
+            .await;
+        assert_eq!(r.status(), 400);
+    }
+    // This agent predates models: refused instead of quietly ignoring the model.
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/dispatch",
+            Some(&v),
+            Some(json!({"repo": "app", "name": "n", "prompt": "p", "model": "haiku"})),
+        )
+        .await;
+    assert_eq!(r.status(), 409);
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/dispatch",
+            Some(&v),
+            Some(json!({"repo": "app", "name": "n", "prompt": "p", "model": "haiku", "machine": "mini"})),
+        )
+        .await;
+    assert_eq!(r.status(), 409);
+    assert!(r.text().await.unwrap().contains("does not support"));
 }
 
 #[tokio::test]

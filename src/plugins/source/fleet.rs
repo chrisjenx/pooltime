@@ -16,9 +16,17 @@ pub struct FleetSource {
     machine: Option<String>,
     rx: watch::Receiver<SourceState>,
     _follow: Task,
+    /// Dropped with the source (the minted token's cleanup).
+    _guard: Option<Box<dyn Send + Sync>>,
 }
 
 impl FleetSource {
+    /// Keep `guard` until the source is dropped.
+    pub fn with_guard(mut self, guard: impl Send + Sync + 'static) -> FleetSource {
+        self._guard = Some(Box::new(guard));
+        self
+    }
+
     /// Follow the fleet behind `client`. `kind` is `fleet-server` or `view`; `machine` is this
     /// machine's name in the fleet when known.
     pub fn new(client: Client, kind: &'static str, machine: Option<String>) -> FleetSource {
@@ -45,6 +53,7 @@ impl FleetSource {
             machine,
             rx,
             _follow: Task(task),
+            _guard: None,
         }
     }
 

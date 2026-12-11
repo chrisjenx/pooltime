@@ -256,9 +256,11 @@ const RELEASE_BOUND: Duration = Duration::from_secs(5);
 impl Background {
     /// Shutting down: stop, and delete the status cache so status lines say `pool down` at once.
     async fn stop(self) {
-        self.plugins.shutdown().await;
-        drop(self.tasks);
-        self.cache.shutdown().await;
+        let cache = async {
+            drop(self.tasks);
+            self.cache.shutdown().await;
+        };
+        tokio::join!(cache, stop_plugins(Some(self.plugins)));
     }
 }
 
@@ -373,19 +375,48 @@ fn spawn_tasks(
 /// `account_state` rows still queued are dropped by `stop_persisting` (they never commit after
 /// it), so the next generation's reload cannot miss a row that lands later.
 async fn release(app: &AppState, bg: Option<Background>) {
+    let (bg, plugins) = match bg {
+        Some(Background {
+            tasks,
+            cache,
+            plugins,
+            work,
+        }) => (Some((tasks, cache, work)), Some(plugins)),
+        None => (None, None),
+    };
     let work = async {
-        if let Some(bg) = bg {
-            bg.plugins.shutdown().await;
-            bg.tasks.stop().await;
-            bg.cache.release().await;
-            bg.work.idle().await;
+        if let Some((tasks, cache, work)) = bg {
+            tasks.stop().await;
+            cache.release().await;
+            work.idle().await;
         }
         let _ = app.store.exec(|_| Ok(())).await;
     };
-    if tokio::time::timeout(RELEASE_BOUND, work).await.is_err() {
+    // Plugins stop beside the persistence work, under their own bound, so a slow plugin never
+    // eats into the time the state writes get.
+    let (persisted, _) = tokio::join!(
+        tokio::time::timeout(RELEASE_BOUND, work),
+        stop_plugins(plugins)
+    );
+    if persisted.is_err() {
         tracing::warn!("background work still stopping at handoff");
     }
     app.state.stop_persisting();
+}
+
+/// How long plugins get to stop at a handoff or shutdown; then they are killed.
+const PLUGIN_STOP_BOUND: Duration = Duration::from_secs(3);
+
+async fn stop_plugins(plugins: Option<crate::plugins::HostHandle>) {
+    if let Some(p) = plugins {
+        // On timeout the handle is dropped, which aborts the host and kills the plugins.
+        if tokio::time::timeout(PLUGIN_STOP_BOUND, p.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!("plugins still stopping; killed them");
+        }
+    }
 }
 
 /// A worker run by the supervisor: serve the inherited socket at once and follow the
@@ -614,6 +645,16 @@ fn load_fixture_state() -> anyhow::Result<Option<serde_json::Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_plugin_that_will_not_stop_is_killed_within_its_own_bound() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let started = tokio::time::Instant::now();
+        stop_plugins(Some(crate::plugins::HostHandle::stuck(tx))).await;
+        assert!(started.elapsed() <= PLUGIN_STOP_BOUND + Duration::from_millis(100));
+        assert!(PLUGIN_STOP_BOUND < RELEASE_BOUND);
+        rx.await.expect("the host task was torn down");
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]

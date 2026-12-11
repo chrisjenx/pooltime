@@ -121,52 +121,9 @@ fn read_tail(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Markers after which anything credential-shaped is masked.
-const SECRET_PREFIXES: &[&str] = &[
-    "xoxb-",
-    "xoxp-",
-    "xoxa-",
-    "xapp-",
-    "ghp_",
-    "gho_",
-    "ghs_",
-    "github_pat_",
-    "sk-",
-    "sk_live_",
-    "AKIA",
-    "AIza",
-    "Bearer ",
-    "password=",
-    "passwd=",
-    "token=",
-    "secret=",
-    "api_key=",
-    "apikey=",
-    "PASSWORD=",
-    "TOKEN=",
-    "SECRET=",
-];
-
-/// Mask what follows a known credential prefix (4+ token characters).
+/// `s` with credentials masked ([`crate::redact`]).
 pub fn redact(s: &str) -> String {
-    let mut out = s.to_owned();
-    for p in SECRET_PREFIXES {
-        let mut from = 0;
-        while let Some(rel) = out[from..].find(p) {
-            let start = from + rel + p.len();
-            let end = out[start..]
-                .find(|c: char| !(c.is_ascii_alphanumeric() || "-_./+=:".contains(c)))
-                .map_or(out.len(), |e| start + e);
-            if end - start >= 4 {
-                out.replace_range(start..end, "•••");
-            }
-            from = (start + "•••".len()).min(out.len());
-            while !out.is_char_boundary(from) {
-                from += 1;
-            }
-        }
-    }
-    out
+    crate::redact::redact(s, "•••")
 }
 
 fn cut(s: &str, max: usize) -> String {

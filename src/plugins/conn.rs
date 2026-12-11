@@ -34,6 +34,8 @@ use super::source::{no_transcript, Invalid, NotFound, Task};
 pub const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a waiting event waits for its peek before going out without one.
 const EVENT_PEEK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Requests one plugin may have in flight at once; more are refused with `LIMIT`.
+pub const MAX_IN_FLIGHT: usize = 64;
 
 /// What the host reads for plugins besides sessions: the pool and the owner's presence.
 #[async_trait]
@@ -74,7 +76,7 @@ pub struct ConnCtx {
     pub plugin_dir: PathBuf,
     /// `plugins/<name>/data`: handed to the plugin.
     pub data_dir: PathBuf,
-    kv: Mutex<Option<Kv>>,
+    kv: Arc<Mutex<Option<Kv>>>,
 }
 
 impl ConnCtx {
@@ -100,7 +102,7 @@ impl ConnCtx {
             log,
             plugin_dir,
             data_dir,
-            kv: Mutex::new(None),
+            kv: Arc::default(),
         }
     }
 
@@ -234,12 +236,22 @@ fn check_capability(ctx: &ConnCtx, method: &str) -> Result<(), RpcError> {
     }
 }
 
-fn with_kv<T>(ctx: &ConnCtx, f: impl FnOnce(&mut Kv) -> Result<T, KvError>) -> Result<T, RpcError> {
-    let mut slot = ctx.kv.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_none() {
-        *slot = Some(Kv::open(&ctx.plugin_dir).map_err(kv_err)?);
-    }
-    f(slot.as_mut().expect("opened above")).map_err(kv_err)
+/// Run `f` on the plugin's KV store on a blocking thread: a write rewrites and syncs the file
+/// (up to 16 MiB), which must not hold up the runtime.
+async fn with_kv<T: Send + 'static>(
+    ctx: &ConnCtx,
+    f: impl FnOnce(&mut Kv) -> Result<T, KvError> + Send + 'static,
+) -> Result<T, RpcError> {
+    let (kv, dir) = (ctx.kv.clone(), ctx.plugin_dir.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut slot = kv.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(Kv::open(&dir).map_err(kv_err)?);
+        }
+        f(slot.as_mut().expect("opened above")).map_err(kv_err)
+    })
+    .await
+    .map_err(|e| err(codes::INTERNAL, e.to_string()))?
 }
 
 /// Answer one call (any method but `events.subscribe`, which needs the connection).
@@ -257,23 +269,23 @@ pub async fn handle(ctx: &ConnCtx, method: &str, p: Value) -> Result<Value, RpcE
         methods::KV_GET => {
             let k: KeyParams = params(p)?;
             required(&k.key, "key")?;
-            let value = with_kv(ctx, |kv| Ok(kv.get(&k.key).cloned()))?;
+            let value = with_kv(ctx, move |kv| Ok(kv.get(&k.key).cloned())).await?;
             ok(KvValue { value })
         }
         methods::KV_SET => {
             let k: KvSetParams = params(p)?;
-            with_kv(ctx, |kv| kv.set(&k.key, k.value))?;
+            with_kv(ctx, move |kv| kv.set(&k.key, k.value)).await?;
             Ok(Value::Null)
         }
         methods::KV_DELETE => {
             let k: KeyParams = params(p)?;
             required(&k.key, "key")?;
-            let deleted = with_kv(ctx, |kv| kv.delete(&k.key))?;
+            let deleted = with_kv(ctx, move |kv| kv.delete(&k.key)).await?;
             Ok(serde_json::json!({ "deleted": deleted }))
         }
         methods::KV_LIST => {
             let k: KvListParams = params(p)?;
-            let keys = with_kv(ctx, |kv| Ok(kv.list(k.prefix.as_deref())))?;
+            let keys = with_kv(ctx, move |kv| Ok(kv.list(k.prefix.as_deref()))).await?;
             ok(KvKeys { keys })
         }
         methods::SECRETS_GET => {
@@ -409,6 +421,8 @@ async fn forward(
     mut rx: broadcast::Receiver<Arc<Event>>,
 ) {
     let peek = ctx.granted(pooltime_plugin::caps::SESSIONS_PEEK);
+    // One log line per stall, not one per dropped event.
+    let mut stalled = false;
     loop {
         let e = match rx.recv().await {
             Ok(e) => e,
@@ -441,7 +455,16 @@ async fn forward(
         if !peer.is_open() {
             return;
         }
+        let before = peer.dropped();
         peer.notify(methods::EVENT, &e);
+        let dropped = peer.dropped() > before;
+        if dropped && !stalled {
+            ctx.log.write(
+                "host",
+                "the plugin is not reading its input; events are dropped until it catches up",
+            );
+        }
+        stalled = dropped;
     }
 }
 
@@ -498,6 +521,15 @@ pub async fn serve(ctx: Arc<ConnCtx>, peer: Peer, mut inbound: mpsc::Receiver<In
                     }
                     Err(e) => peer.respond(id, Err(e)),
                 }
+            }
+            Inbound::Request { id, .. } if calls.len() >= MAX_IN_FLIGHT => {
+                peer.respond(
+                    id,
+                    Err(err(
+                        codes::LIMIT,
+                        format!("more than {MAX_IN_FLIGHT} requests in flight; wait for answers"),
+                    )),
+                );
             }
             Inbound::Request { id, method, params } => {
                 let (ctx, peer) = (ctx.clone(), peer.clone());

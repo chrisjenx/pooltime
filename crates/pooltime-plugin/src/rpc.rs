@@ -2,7 +2,7 @@
 //! and Rust plugins use (either side may call the other).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
@@ -208,7 +208,15 @@ pub struct Peer {
     out: mpsc::UnboundedSender<Vec<u8>>,
     pending: Pending,
     next: Arc<AtomicU64>,
+    /// Bytes handed to the writer and not yet written.
+    queued: Arc<AtomicUsize>,
+    /// Messages dropped because the other side stopped reading.
+    dropped: Arc<AtomicU64>,
+    max_queue: usize,
 }
+
+/// Default bound on bytes waiting to be written to the other side (see [`Peer::dropped`]).
+pub const MAX_QUEUE: usize = 32 << 20;
 
 fn key(id: &Value) -> String {
     id.to_string()
@@ -267,8 +275,24 @@ impl Peer {
     /// [`Peer::spawn`] with a different line limit (tests).
     pub fn spawn_with_limit<R, W>(
         reader: R,
+        writer: W,
+        max_line: usize,
+    ) -> (Peer, mpsc::Receiver<Inbound>)
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::spawn_with_limits(reader, writer, max_line, MAX_QUEUE)
+    }
+
+    /// [`Peer::spawn`] with a line limit and a bound on unwritten outgoing bytes: past it,
+    /// messages are dropped (and counted in [`Peer::dropped`]) instead of growing memory while
+    /// the other side doesn't read.
+    pub fn spawn_with_limits<R, W>(
+        reader: R,
         mut writer: W,
         max_line: usize,
+        max_queue: usize,
     ) -> (Peer, mpsc::Receiver<Inbound>)
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -277,9 +301,15 @@ impl Peer {
         let (out, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (in_tx, in_rx) = mpsc::channel(1024);
         let pending: Pending = Arc::default();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let written = queued.clone();
         tokio::spawn(async move {
             while let Some(bytes) = out_rx.recv().await {
-                if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
+                let n = bytes.len();
+                let failed =
+                    writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err();
+                written.fetch_sub(n, Ordering::Relaxed);
+                if failed {
                     break;
                 }
             }
@@ -288,6 +318,9 @@ impl Peer {
             out,
             pending: pending.clone(),
             next: Arc::new(AtomicU64::new(1)),
+            queued,
+            dropped: Arc::new(AtomicU64::new(0)),
+            max_queue,
         };
         let replier = peer.clone();
         tokio::spawn(async move {
@@ -336,7 +369,25 @@ impl Peer {
     }
 
     fn send(&self, msg: &Message) {
-        let _ = self.out.send(msg.encode());
+        let _ = self.enqueue(msg.encode());
+    }
+
+    /// Queue bytes for the writer: `Ok(false)` when dropped because the queue is full.
+    fn enqueue(&self, bytes: Vec<u8>) -> Result<bool, ()> {
+        let n = bytes.len();
+        if self.queued.fetch_add(n, Ordering::Relaxed) + n > self.max_queue {
+            self.queued.fetch_sub(n, Ordering::Relaxed);
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        self.out.send(bytes).map(|_| true).map_err(|_| {
+            self.queued.fetch_sub(n, Ordering::Relaxed);
+        })
+    }
+
+    /// Messages dropped so far because the other side stopped reading.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     /// Call `method` and wait for the answer.
@@ -345,20 +396,23 @@ impl Peer {
         let id = Value::from(id);
         let (tx, rx) = oneshot::channel();
         lock(&self.pending).insert(key(&id), tx);
-        if self
-            .out
-            .send(
-                Message::Request {
-                    id: id.clone(),
-                    method: method.to_owned(),
-                    params,
-                }
-                .encode(),
-            )
-            .is_err()
-        {
+        let sent = self.enqueue(
+            Message::Request {
+                id: id.clone(),
+                method: method.to_owned(),
+                params,
+            }
+            .encode(),
+        );
+        if sent != Ok(true) {
             lock(&self.pending).remove(&key(&id));
-            return Err(Error::Closed);
+            return Err(match sent {
+                Ok(_) => Error::Rpc(RpcError::new(
+                    codes::LIMIT,
+                    "the other side is not reading; message dropped",
+                )),
+                Err(()) => Error::Closed,
+            });
         }
         match rx.await {
             Ok(Ok(v)) => Ok(v),
@@ -511,6 +565,26 @@ mod tests {
                 params: Value::Null
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_stops_reading_bounds_the_queue() {
+        // The other end is never read: writes stall once the pipe buffer is full.
+        let (a_io, _b_io) = tokio::io::duplex(64);
+        let (ar, aw) = tokio::io::split(a_io);
+        let (a, _in) = Peer::spawn_with_limits(ar, aw, MAX_LINE, 1024);
+        for _ in 0..100 {
+            a.notify("event", &"x".repeat(100));
+        }
+        tokio::task::yield_now().await;
+        assert!(a.dropped() > 80, "dropped {}", a.dropped());
+        assert!(a.queued.load(Ordering::Relaxed) <= 1024);
+        // A call that doesn't fit fails at once instead of waiting forever.
+        let e = a
+            .call_raw("m", Value::from("x".repeat(2000)))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Some(codes::LIMIT));
     }
 
     #[tokio::test]

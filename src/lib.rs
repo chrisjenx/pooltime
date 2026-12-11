@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod models;
 pub mod plugins;
 pub mod providers;
+pub mod redact;
 pub mod routing;
 pub mod server;
 pub mod service;

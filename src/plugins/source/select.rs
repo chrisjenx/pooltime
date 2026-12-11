@@ -3,7 +3,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Context;
 
@@ -11,7 +10,7 @@ use super::fleet::FleetSource;
 use super::local::{LocalSetup, LocalSource};
 use super::Source;
 use crate::config::Paths;
-use crate::fleet::server::auth::{FleetAuth, JoinCode, Role};
+use crate::fleet::server::auth::{FleetAuth, Role};
 use crate::fleet::view::client::{Client, ViewConfig};
 use crate::plugins::config::SourceKind;
 
@@ -58,32 +57,59 @@ impl FleetServerRef {
         format!("https://{}", SocketAddr::new(ip, self.addr.port()))
     }
 
-    /// Revoke the view token named `name` and mint a new one (held only in memory).
-    fn mint(&self, name: &str) -> anyhow::Result<String> {
-        self.auth.revoke_roles(name, Some(Role::View))?;
-        let code = self.auth.create_join_code(
-            Role::View,
-            name,
-            Duration::from_secs(60),
-            &self.url(),
-            "",
-        )?;
-        let (token, _) = self.auth.redeem(&JoinCode::decode(&code)?.code)?;
-        Ok(token)
-    }
-
-    /// A source on this server under a fresh view token named `name`.
-    pub fn open(&self, name: &str, machine: Option<String>) -> anyhow::Result<FleetSource> {
+    /// A source on this server under a fresh internal view token named `name` (it must hold
+    /// a `:`, so it never collides with a joined view). The token lives only in memory and in
+    /// `fleet.db` while the source does: dropping the source deletes it.
+    pub fn open(
+        &self,
+        name: &str,
+        machine: Option<String>,
+    ) -> anyhow::Result<(FleetSource, Minted)> {
         let token = self
-            .mint(name)
+            .auth
+            .issue_internal(name, Role::View)
             .context("mint the plugin host's view token")?;
         let client = Client::new(&ViewConfig {
             server: self.url(),
-            token,
+            token: token.clone(),
             name: name.to_owned(),
             cert: self.cert.clone(),
         })?;
-        Ok(FleetSource::new(client, "fleet-server", machine))
+        let minted = Minted {
+            auth: self.auth.clone(),
+            name: name.to_owned(),
+            token,
+        };
+        let guard = Forget(minted.clone());
+        Ok((
+            FleetSource::new(client, "fleet-server", machine).with_guard(guard),
+            minted,
+        ))
+    }
+}
+
+/// A view token the host minted for itself.
+#[derive(Clone)]
+pub struct Minted {
+    auth: FleetAuth,
+    name: String,
+    token: String,
+}
+
+impl Minted {
+    /// Whether the server still accepts it (someone may have revoked it with `pooltime server
+    /// revoke`): when not, the host opens its source again under a new one.
+    pub fn valid(&self) -> bool {
+        self.auth.verify(&self.token).is_some()
+    }
+}
+
+/// Deletes the minted token when the source goes.
+struct Forget(Minted);
+
+impl Drop for Forget {
+    fn drop(&mut self) {
+        let _ = self.0.auth.forget_internal(&self.0.name, &self.0.token);
     }
 }
 
@@ -91,6 +117,8 @@ impl FleetServerRef {
 pub struct Opened {
     pub source: Arc<dyn Source>,
     pub kind: &'static str,
+    /// The token minted on this daemon's fleet server, when that is the source.
+    pub minted: Option<Minted>,
 }
 
 /// Open the source `kind` asks for. `auto`: the fleet server (`server`) when there is one, else
@@ -113,12 +141,15 @@ pub fn open(
         SourceKind::Auto => SourceKind::Local,
         k => k,
     };
+    let mut minted = None;
     let source: Arc<dyn Source> = match pick {
         SourceKind::FleetServer => {
             let s = server.context(
                 "plugins.source is \"fleet-server\" but no fleet server runs here ([fleet] enabled)",
             )?;
-            Arc::new(s.open(token_name, machine)?)
+            let (source, m) = s.open(token_name, machine)?;
+            minted = Some(m);
+            Arc::new(source)
         }
         SourceKind::View => {
             let cfg = ViewConfig::load(&fleet_dir)?;
@@ -129,7 +160,11 @@ pub fn open(
         }
     };
     let kind = source.kind();
-    Ok(Opened { source, kind })
+    Ok(Opened {
+        source,
+        kind,
+        minted,
+    })
 }
 
 #[cfg(test)]
@@ -139,8 +174,10 @@ mod tests {
     use crate::fleet::proto::{
         MachineReport, SessionInfo, SessionState, PROTOCOL_VERSION, VERSION_HEADER,
     };
+    use crate::fleet::server::auth::JoinCode;
     use crate::fleet::server::Hosted;
     use crate::plugins::source::{NotFound, SourceState};
+    use std::time::Duration;
 
     /// A fleet server on loopback with machine `mini-1` reporting one blocked session; its agent
     /// predates `peek`.
@@ -196,7 +233,8 @@ mod tests {
     #[tokio::test]
     async fn the_in_daemon_fleet_server_is_followed_with_a_minted_view_token() {
         let (_d, server, task) = fleet().await;
-        let src = server.open("plugins", Some("host".into())).unwrap();
+        let (src, minted) = server.open("plugins:test", Some("host".into())).unwrap();
+        assert!(minted.valid());
         assert_eq!(src.kind(), "fleet-server");
         assert_eq!(src.machine().as_deref(), Some("host"));
         let mut rx = src.subscribe();
@@ -218,16 +256,26 @@ mod tests {
         assert_eq!(p.machine, "mini-1");
         let e = src.peek("nope", None).await.unwrap_err();
         assert!(e.downcast_ref::<NotFound>().is_some());
-        // A second start revokes the first token: exactly one live `plugins` view token.
-        let _again = server.open("plugins", None).unwrap();
-        let live = server
-            .auth
-            .list()
-            .unwrap()
-            .into_iter()
-            .filter(|t| t.name == "plugins" && t.revoked_at.is_none())
-            .count();
-        assert_eq!(live, 1);
+        // A second start replaces the first token: one row, the first no longer valid.
+        let (again, minted2) = server.open("plugins:test", None).unwrap();
+        let rows = |server: &FleetServerRef| {
+            server
+                .auth
+                .list()
+                .unwrap()
+                .into_iter()
+                .filter(|t| t.name == "plugins:test")
+                .count()
+        };
+        assert_eq!(rows(&server), 1);
+        assert!(!minted.valid() && minted2.valid());
+        // Dropping the first source leaves the newer token alone; dropping the second deletes it.
+        drop(src);
+        assert!(minted2.valid());
+        drop(again);
+        assert_eq!(rows(&server), 0);
+        // A user view called `plugins` is not ours to touch.
+        assert!(server.open("plugins", None).is_err());
         task.abort();
     }
 

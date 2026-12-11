@@ -74,13 +74,44 @@ impl HostHandle {
     /// Stop every plugin cleanly, within a bound.
     pub async fn shutdown(mut self) {
         let _ = self.stop.send(true);
-        if let Some(mut t) = self.task.take() {
-            if tokio::time::timeout(std::time::Duration::from_secs(15), &mut t)
+        // The task stays in `self` while waiting: if this future is dropped (a caller's own
+        // bound ran out), `Drop` still aborts it and the plugins die with it.
+        if let Some(t) = self.task.as_mut() {
+            if tokio::time::timeout(std::time::Duration::from_secs(15), t)
                 .await
                 .is_err()
             {
-                t.abort();
+                if let Some(t) = &self.task {
+                    t.abort();
+                }
             }
+        }
+        self.task = None;
+    }
+}
+
+impl HostHandle {
+    /// A host that ignores `shutdown` until aborted (tests of the callers' bounds); `dropped`
+    /// fires when its task is torn down.
+    #[cfg(test)]
+    pub fn stuck(dropped: tokio::sync::oneshot::Sender<()>) -> HostHandle {
+        struct OnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let (stop, _rx) = tokio::sync::watch::channel(false);
+        let guard = OnDrop(Some(dropped));
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await
+        });
+        HostHandle {
+            stop,
+            task: Some(task),
         }
     }
 }
@@ -109,6 +140,9 @@ pub fn spawn_host(
     }
 }
 
+/// The name of the view token the daemon's plugin host mints on its own fleet server.
+pub const DAEMON_TOKEN: &str = "plugins:daemon";
+
 async fn host_loop(
     paths: Paths,
     server: Option<source::select::FleetServerRef>,
@@ -118,6 +152,8 @@ async fn host_loop(
     use std::sync::Arc;
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pooltime"));
     let mut current: Option<(config::SourceKind, supervisor::Host)> = None;
+    // The view token minted on this daemon's fleet server for the current source.
+    let mut minted: Option<source::select::Minted> = None;
     let mut warned: Option<String> = None;
     let mut warn = |msg: String| {
         if warned.as_ref() != Some(&msg) {
@@ -130,17 +166,24 @@ async fn host_loop(
             Ok(cfg) => {
                 let wanted = supervisor::wanted(&cfg);
                 let kind = cfg.plugins.source;
+                // A revoked token (`pooltime server revoke`): open the source again on a new one.
+                let revoked = minted.as_ref().is_some_and(|m| !m.valid());
+                if revoked {
+                    tracing::warn!("the plugin host's fleet token was revoked; minting a new one");
+                }
                 let stale = current
                     .as_ref()
-                    .is_some_and(|(k, _)| wanted.is_empty() || *k != kind);
+                    .is_some_and(|(k, _)| wanted.is_empty() || *k != kind || revoked);
                 if stale {
                     if let Some((_, mut h)) = current.take() {
                         h.shutdown().await;
                     }
+                    minted = None;
                 }
                 if !wanted.is_empty() && current.is_none() {
-                    match source::open(kind, &paths, server.as_ref(), "plugins") {
+                    match source::open(kind, &paths, server.as_ref(), DAEMON_TOKEN) {
                         Ok(o) => {
+                            minted = o.minted.clone();
                             tracing::info!(source = o.kind, "plugin host started");
                             let env = Arc::new(supervisor::HostEnv {
                                 paths: paths.clone(),
@@ -218,16 +261,37 @@ mod tests {
         cfg.plugins.entries.get_mut("good").unwrap().enabled = true;
         cfg.save(&paths).unwrap();
         until("running", || status("good") == "running").await;
-        // The host minted itself a view token.
-        assert!(server
-            .auth
-            .list()
-            .unwrap()
-            .iter()
-            .any(|t| t.name == "plugins" && t.revoked_at.is_none()));
+        // The host minted itself a view token under its internal name.
+        let live = |server: &source::select::FleetServerRef| {
+            server
+                .auth
+                .list()
+                .unwrap()
+                .iter()
+                .filter(|t| t.name == DAEMON_TOKEN && t.revoked_at.is_none())
+                .count()
+        };
+        assert_eq!(live(&server), 1);
+        // Revoked by hand: the host notices and mints a new one.
+        server.auth.revoke(DAEMON_TOKEN).unwrap();
+        until("a new token", || live(&server) == 1).await;
+        until("running again after the re-mint", || {
+            status("good") == "running"
+        })
+        .await;
         cfg.plugins.entries.get_mut("good").unwrap().enabled = false;
         cfg.save(&paths).unwrap();
         until("stopped", || status("good") == "stopped").await;
+        // No plugin enabled: the source is closed and its token deleted.
+        until("the token gone", || {
+            server
+                .auth
+                .list()
+                .unwrap()
+                .iter()
+                .all(|t| t.name != DAEMON_TOKEN)
+        })
+        .await;
         cfg.plugins.entries.get_mut("good").unwrap().enabled = true;
         cfg.save(&paths).unwrap();
         until("running again", || status("good") == "running").await;

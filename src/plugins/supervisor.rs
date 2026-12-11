@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use pooltime_plugin::{methods, Peer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWrite, BufReader};
+use tokio::io::{AsyncWrite, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::watch;
 
@@ -334,12 +334,15 @@ async fn run_once(
         Err(e) => return Ended::Exited(format!("cannot start {}: {e}", m.command[0])),
     };
     let pid = child.id();
+    // The plugin leads its own process group: whatever it started dies with it, also when this
+    // future is dropped (the host aborted) rather than run to its end.
+    let _group = GroupKill(pid);
     rep.set("starting", pid, None);
     if let Some(err) = child.stderr.take() {
         let log = rep.log.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(l)) = lines.next_line().await {
+            let mut r = BufReader::new(err);
+            while let Ok(Some(l)) = read_capped_line(&mut r, MAX_STDERR_LINE).await {
                 log.write("stderr", &l);
             }
         });
@@ -455,7 +458,7 @@ pub async fn supervise(
             return;
         }
     };
-    if let Err(msg) = check(&env, &name, &entry) {
+    if let Err(msg) = check(&env, &name, &entry).await {
         return failed(&mut rep, msg, &mut stop).await;
     }
     let manifest = match resolve_manifest(&env, &name, &entry) {
@@ -508,10 +511,16 @@ fn fmt_duration(d: Duration) -> String {
 }
 
 /// Configuration checks before the first start: every secret resolves.
-fn check(_env: &HostEnv, name: &str, entry: &PluginEntry) -> Result<(), String> {
+async fn check(_env: &HostEnv, name: &str, entry: &PluginEntry) -> Result<(), String> {
     for (s, r) in &entry.secrets {
-        if let Err(e) = super::secrets::resolve(r) {
-            return Err(format!("plugins.{name}.secrets.{s}: {e:#}"));
+        // Blocking (a file, or `security` with its own timeout): off the runtime's threads.
+        let r = r.clone();
+        let resolved = tokio::task::spawn_blocking(move || super::secrets::resolve(&r).map(drop))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| format!("{e:#}")));
+        if let Err(e) = resolved {
+            return Err(format!("plugins.{name}.secrets.{s}: {e}"));
         }
     }
     Ok(())
@@ -622,6 +631,60 @@ pub fn wanted(cfg: &crate::config::Config) -> BTreeMap<String, PluginEntry> {
         .enabled()
         .map(|(n, e)| (n.clone(), e.clone()))
         .collect()
+}
+
+/// `SIGKILL`s a plugin's process group when dropped.
+struct GroupKill(Option<u32>);
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.filter(|p| *p > 1) {
+            // SAFETY: plain kill(2) on the group this host created for the plugin.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Longest stderr line kept in the plugin log; the rest of a longer line is dropped.
+const MAX_STDERR_LINE: usize = 8 << 10;
+
+/// The next line (lossy UTF-8, newline removed), keeping at most `max` bytes of it; `None` at EOF.
+async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
+    r: &mut R,
+    max: usize,
+) -> std::io::Result<Option<String>> {
+    use tokio::io::AsyncBufReadExt;
+    let mut line = Vec::new();
+    let mut cut = false;
+    let mut any = false;
+    loop {
+        let buf = r.fill_buf().await?;
+        if buf.is_empty() {
+            break;
+        }
+        any = true;
+        let (chunk, used, done) = match buf.iter().position(|b| *b == b'\n') {
+            Some(i) => (&buf[..i], i + 1, true),
+            None => (buf, buf.len(), false),
+        };
+        let room = max.saturating_sub(line.len());
+        cut |= chunk.len() > room;
+        line.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        r.consume(used);
+        if done {
+            break;
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    let mut s = String::from_utf8_lossy(&line).into_owned();
+    if cut {
+        s.push_str(" …(cut)");
+    }
+    Ok(Some(s))
 }
 
 #[cfg(test)]
@@ -802,6 +865,41 @@ done
         .await;
         r.stop(&env.timing).await;
         assert_eq!(status(&env, "session-log").state, "stopped");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_host_kills_what_the_plugin_started() {
+        let d = tempfile::tempdir().unwrap();
+        let env = env(&d.path().join("home"));
+        let pidfile = d.path().join("grandchild.pid");
+        let script = format!("sleep 300 &\necho $! > {}\n{GOOD}", pidfile.display());
+        let entry = plugin(d.path(), "spawner", &["sessions:read"], &script);
+        let r = Running::spawn(env.clone(), "spawner".into(), entry);
+        until("running", || status(&env, "spawner").state == "running").await;
+        let grandchild: u32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(pid_alive(grandchild));
+        drop(r);
+        until("the grandchild is gone", || !pid_alive(grandchild)).await;
+    }
+
+    #[tokio::test]
+    async fn stderr_lines_are_capped() {
+        let data = format!("short\n{}\nlast", "x".repeat(100));
+        let mut r = tokio::io::BufReader::new(data.as_bytes());
+        assert_eq!(
+            read_capped_line(&mut r, 10).await.unwrap().unwrap(),
+            "short"
+        );
+        assert_eq!(
+            read_capped_line(&mut r, 10).await.unwrap().unwrap(),
+            "xxxxxxxxxx …(cut)"
+        );
+        assert_eq!(read_capped_line(&mut r, 10).await.unwrap().unwrap(), "last");
+        assert_eq!(read_capped_line(&mut r, 10).await.unwrap(), None);
     }
 
     #[tokio::test]

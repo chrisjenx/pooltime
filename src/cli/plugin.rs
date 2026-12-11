@@ -287,8 +287,12 @@ async fn run_one(paths: &Paths, name: &str) -> anyhow::Result<i32> {
     };
     paths.ensure()?;
     let server = crate::plugins::source::select::FleetServerRef::configured(paths, &cfg);
-    let opened =
-        crate::plugins::source::open(cfg.plugins.source, paths, server.as_ref(), "plugins-run")?;
+    let opened = crate::plugins::source::open(
+        cfg.plugins.source,
+        paths,
+        server.as_ref(),
+        &format!("plugins:run-{name}"),
+    )?;
     eprintln!(
         "Running {name} (session source: {}); Ctrl-C stops it. Log: {}",
         opened.kind,

@@ -25,6 +25,9 @@ pub mod capability {
     pub const IMAGES: &str = "images";
     /// Answers [`super::Command::Peek`]: a session's open question, latest text and tool calls.
     pub const PEEK: &str = "peek";
+    /// Starts sessions on a given model ([`super::Command::Dispatch`]'s `model`); an agent
+    /// without it would start them on its default model, so it is not sent one.
+    pub const MODEL: &str = "model";
 }
 
 /// An image pasted into a prompt or reply, sent with it. `[Image #id]` in the text refers to it;
@@ -382,6 +385,7 @@ impl Command {
     /// Capability an agent must list to receive this command; `None` for `Unsupported`.
     pub fn capability(&self) -> Option<&'static str> {
         match self {
+            Command::Dispatch { model: Some(_), .. } => Some(capability::MODEL),
             Command::Dispatch { images, .. } | Command::Reply { images, .. }
                 if !images.is_empty() =>
             {
@@ -746,6 +750,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(cmd, Command::Dispatch { model: None, .. }));
+        assert_eq!(cmd.capability(), Some("dispatch"));
         let mut v = serde_json::to_value(&cmd).unwrap();
         assert!(v.get("model").is_none());
         v["model"] = json!("haiku");
@@ -753,6 +758,16 @@ mod tests {
             serde_json::from_value::<Command>(v).unwrap(),
             Command::Dispatch { model: Some(m), .. } if m == "haiku"
         ));
+        let with_model = Command::Dispatch {
+            repo: "r".into(),
+            name: "n".into(),
+            prompt: "p".into(),
+            attach: false,
+            subdir: None,
+            images: vec![],
+            model: Some("haiku".into()),
+        };
+        assert_eq!(with_model.capability(), Some("model"));
     }
 
     #[test]

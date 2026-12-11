@@ -44,7 +44,7 @@ Where the sessions come from is set by `[plugins] source` in `config.toml`:
 | `local` | this machine's Claude Code only | otherwise |
 | `auto` (default) | the first that applies, in this order | |
 
-With `fleet-server`, the daemon gives itself a view token named `plugins` at each start (listed by
+With `fleet-server`, the daemon gives itself a view token named `plugins:daemon` while plugins run (listed by
 `pooltime server tokens`). Peeking at a session (its open question, latest text and tool calls)
 needs pooltime 1.5 or newer on the session's machine; older agents only give the `needs` line.
 

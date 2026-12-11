@@ -66,6 +66,9 @@ fn read_file(f: &str) -> anyhow::Result<Secret> {
     Ok(Secret(v.to_owned()))
 }
 
+/// How long reading a Keychain item may take.
+const KEYCHAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// What reads a Keychain item: `security find-generic-password -s SERVICE -a ACCOUNT -w`.
 pub fn keychain_argv(service: &str, account: &str) -> Vec<String> {
     [
@@ -86,15 +89,35 @@ fn keychain(service: &str, account: &str) -> anyhow::Result<Secret> {
         bail!("Keychain secrets need macOS; use `{{ file = \"…\" }}` here");
     }
     let argv = keychain_argv(service, account);
-    let out = std::process::Command::new(&argv[0])
+    let mut child = std::process::Command::new(&argv[0])
         .args(&argv[1..])
         .stdin(std::process::Stdio::null())
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .context("run `security`")?;
-    if !out.status.success() {
+    // A locked Keychain can wait on a dialog nobody answers (a daemon has no screen).
+    let status = crate::util::wait_with_deadline(
+        &mut child,
+        KEYCHAIN_TIMEOUT,
+        std::time::Duration::from_millis(50),
+    )
+    .context("wait for `security`")?
+    .with_context(|| {
+        format!(
+            "the Keychain did not answer within {}s (locked, or asking for permission?)",
+            KEYCHAIN_TIMEOUT.as_secs()
+        )
+    })?;
+    let mut stdout = Vec::new();
+    if let Some(mut o) = child.stdout.take() {
+        use std::io::Read;
+        let _ = o.read_to_end(&mut stdout);
+    }
+    if !status.success() {
         bail!("no Keychain item for service {service:?}, account {account:?}");
     }
-    let v = String::from_utf8(out.stdout).context("the Keychain item is not text")?;
+    let v = String::from_utf8(stdout).context("the Keychain item is not text")?;
     let v = v.trim_end_matches(['\n', '\r']);
     if v.is_empty() {
         bail!("the Keychain item for service {service:?}, account {account:?} is empty");
@@ -102,64 +125,10 @@ fn keychain(service: &str, account: &str) -> anyhow::Result<Secret> {
     Ok(Secret(v.to_owned()))
 }
 
-/// Token shapes masked out of plugin log lines (case-sensitive prefixes of a token).
-const TOKEN_PREFIXES: &[&str] = &[
-    "xoxb-",
-    "xoxp-",
-    "xapp-",
-    "xoxa-",
-    "sk-",
-    "ghp_",
-    "gho_",
-    "github_pat_",
-];
-/// Words whose following value is masked (case-insensitive).
-const KEYED: &[&str] = &["bearer ", "token=", "password="];
-
-fn token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '+' | '/' | '=')
-}
-
-fn word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
-}
-
-/// `line` with credentials replaced by `***` (the prefix is kept so the kind stays visible).
+/// `line` with credentials replaced by `***` (the key or prefix stays visible): see
+/// [`crate::redact`].
 pub fn mask(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let lower = line.to_ascii_lowercase();
-    let mut i = 0;
-    while i < line.len() {
-        let rest = &line[i..];
-        let at_word_start = i == 0 || !word_char(line[..i].chars().next_back().unwrap_or(' '));
-        let prefix = TOKEN_PREFIXES
-            .iter()
-            .find(|p| at_word_start && rest.starts_with(**p))
-            .map(|p| p.len())
-            .or_else(|| {
-                KEYED
-                    .iter()
-                    .find(|k| lower[i..].starts_with(**k))
-                    .map(|k| k.len())
-            });
-        if let Some(n) = prefix {
-            let value_len: usize = line[i + n..]
-                .chars()
-                .take_while(|c| token_char(*c))
-                .map(char::len_utf8)
-                .sum();
-            if value_len > 0 {
-                out.push_str(&line[i..i + n]);
-                out.push_str("***");
-                i += n + value_len;
-                continue;
-            }
-        }
-        let ch = rest.chars().next().unwrap_or_default();
-        out.push(ch);
-        i += ch.len_utf8().max(1);
-    }
-    out
+    crate::redact::redact(line, "***")
 }
 
 #[cfg(test)]
@@ -238,7 +207,7 @@ mod tests {
                 "task-runner asked a question",
             ),
             ("risk-free disk-full", "risk-free disk-full"),
-            ("token= nothing", "token= nothing"),
+            ("token= nothing", "token= ***"),
             ("unicode é xoxb-FAKE ü", "unicode é xoxb-*** ü"),
         ] {
             assert_eq!(mask(line), want, "{line}");
