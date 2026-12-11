@@ -10,6 +10,7 @@ pub mod report;
 pub mod resources;
 pub mod runner;
 pub mod share;
+pub mod tail;
 pub mod update;
 pub mod watch;
 pub mod worktrees;
