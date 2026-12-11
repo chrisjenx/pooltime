@@ -1168,3 +1168,31 @@ async fn an_admin_streams_chat_through_the_pool_passthrough() {
     assert!(list["data"].is_array(), "{list}");
     fleet.abort();
 }
+
+#[tokio::test]
+async fn an_idle_event_stream_sends_keepalive_comments() {
+    use futures_util::StreamExt;
+    let f = start(Settings {
+        sse_keepalive: Duration::from_millis(300),
+        ..Settings::default()
+    })
+    .await;
+    let v = f.join(Role::View, "phone").await;
+    let resp = f.req("GET", "/fleet/v1/events", Some(&v), None).await;
+    let mut stream = resp.bytes_stream();
+    let mut parser = pooltime::sse::SseParser::new(pooltime::sse::DEFAULT_MAX_LINE);
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("bytes on an idle stream")
+            .unwrap()
+            .unwrap()
+    };
+    let first = parser.push(&next().await).unwrap();
+    assert_eq!(first[0].event.as_deref(), Some("snapshot"));
+    // Nothing changes: a comment follows, which SSE parsers (the view's) skip.
+    let idle = next().await;
+    assert_eq!(&idle[..], b": keepalive\n\n");
+    let events = parser.push(&idle).unwrap();
+    assert!(events.is_empty(), "{events:?}");
+}

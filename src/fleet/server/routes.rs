@@ -288,17 +288,23 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Result<Respo
     let mut changed = state.changed.subscribe();
     tokio::spawn(async move {
         let mut last: Arc<str> = Arc::from("");
+        let mut sent_at = Instant::now();
         loop {
             let text = state.snapshot_json();
-            if text != last {
-                if tx
-                    .send(Ok(crate::sse::encode("snapshot", &text)))
-                    .await
-                    .is_err()
-                {
+            let frame = if text != last {
+                last = text.clone();
+                Some(crate::sse::encode("snapshot", &text))
+            } else if sent_at.elapsed() >= state.settings.sse_keepalive {
+                // A comment: SSE parsers skip it, read timeouts see bytes.
+                Some(Bytes::from_static(b": keepalive\n\n"))
+            } else {
+                None
+            };
+            if let Some(frame) = frame {
+                if tx.send(Ok(frame)).await.is_err() {
                     return;
                 }
-                last = text;
+                sent_at = Instant::now();
             }
             // Staleness has no event of its own, so a tick re-checks the snapshot too.
             tokio::select! {

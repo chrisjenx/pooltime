@@ -35,7 +35,13 @@ pub struct Settings {
     /// The pool's inference URL as machines reach it: when set, a joining machine also gets its
     /// own proxy key (the daemon's `[fleet] inference_url`).
     pub inference_url: Option<String>,
+    /// An idle `/events` stream sends an SSE comment this often, so clients that time out
+    /// silent reads (the phone app, after a network switch) see the connection is alive.
+    pub sse_keepalive: Duration,
 }
+
+/// Default [`Settings::sse_keepalive`].
+pub const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
 impl Default for Settings {
     fn default() -> Self {
@@ -43,6 +49,7 @@ impl Default for Settings {
             stale_after: Duration::from_secs(15),
             command_wait: Duration::from_secs(60),
             inference_url: None,
+            sse_keepalive: SSE_KEEPALIVE,
         }
     }
 }
