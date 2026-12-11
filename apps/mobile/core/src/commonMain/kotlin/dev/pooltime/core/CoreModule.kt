@@ -11,6 +11,7 @@ import dev.pooltime.core.store.Preferences
 import dev.pooltime.core.util.debugLog
 import dev.pooltime.core.vm.NewSessionViewModel
 import dev.pooltime.core.vm.OnboardingViewModel
+import dev.pooltime.core.vm.FileViewerViewModel
 import dev.pooltime.core.vm.SessionDetailViewModel
 import dev.pooltime.core.vm.SessionsViewModel
 import dev.pooltime.core.vm.SettingsViewModel
@@ -38,4 +39,5 @@ val coreModule: Module = module {
     viewModelOf(::NewSessionViewModel)
     viewModelOf(::SettingsViewModel)
     viewModel { (id: String) -> SessionDetailViewModel(id, get(), get()) }
+    viewModel { (machine: String, path: String) -> FileViewerViewModel(machine, path, get()) }
 }

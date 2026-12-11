@@ -60,7 +60,21 @@ import dev.pooltime.core.sessions.startDir
 import dev.pooltime.core.sessions.stateLabel
 import dev.pooltime.core.sessions.tilde
 import dev.pooltime.core.util.nowMs
+import dev.pooltime.core.vm.SessionDetailUi
 import dev.pooltime.core.vm.SessionDetailViewModel
+import dev.pooltime.ui.components.FILE_LINK
+import dev.pooltime.ui.components.LinkHandler
+import dev.pooltime.ui.platform.rememberImagePicker
+import dev.pooltime.ui.screens.transcript.Composer
+import dev.pooltime.ui.screens.transcript.PlanCard
+import dev.pooltime.ui.screens.transcript.QuestionCard
+import dev.pooltime.ui.screens.transcript.TranscriptList
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.lifecycle.compose.LifecycleStartEffect
 import dev.pooltime.ui.components.CenteredMessage
 import dev.pooltime.ui.components.Gap
 import dev.pooltime.ui.components.LinkBanner
@@ -74,26 +88,60 @@ import dev.pooltime.ui.theme.Mono
 import org.koin.compose.viewmodel.koinViewModel
 import org.koin.core.parameter.parametersOf
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SessionDetailScreen(sessionId: String, onBack: () -> Unit) {
+fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (machine: String, path: String) -> Unit) {
     val vm: SessionDetailViewModel = koinViewModel(key = sessionId) { parametersOf(sessionId) }
     val ui by vm.ui.collectAsStateWithLifecycle()
+    val transcript by vm.transcript.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val haptics = rememberHaptics()
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
+    var info by remember { mutableStateOf(false) }
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
     LaunchedEffect(vm) { vm.closed.collect { onBack() } }
+    // The live transcript follows the screen: paused in the background or under another screen.
+    LifecycleStartEffect(vm) {
+        vm.startTranscript()
+        onStopOrDispose { vm.stopTranscript() }
+    }
+    val uri = LocalUriHandler.current
     val s = ui.session
+    val links = remember(s?.machine) {
+        LinkHandler { t ->
+            if (t.startsWith(FILE_LINK)) s?.machine?.let { onOpenFile(it, t.removePrefix(FILE_LINK)) }
+            else runCatching { uri.openUri(t) }
+        }
+    }
+    var composer by remember { mutableStateOf(TextFieldValue(ui.reply)) }
+    LaunchedEffect(ui.reply) {
+        if (ui.reply != composer.text) composer = TextFieldValue(ui.reply, TextRange(ui.reply.length))
+    }
+    val pickImage = rememberImagePicker { vm.addImage(it.ext, it.base64) }
     Scaffold(
         topBar = {
             Column {
                 TopAppBar(
-                    title = { Text(s?.name ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    title = {
+                        Column {
+                            Text(s?.name ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (s != null) {
+                                Text(
+                                    stateLabel(s) + " · " + s.machine + " · " + tilde(startDir(s)),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = stateColor(s),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    },
                     navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } },
                     actions = {
                         if (s != null) {
+                            IconButton(onClick = { info = true }) { Icon(Icons.Default.Info, "Details") }
                             IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "Actions") }
                             DropdownMenu(menu, { menu = false }) {
                                 DropdownMenuItem(text = { Text(if (s.pinned) "Unpin" else "Pin") }, onClick = {
@@ -117,27 +165,46 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit) {
                     },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
-                LinkBanner(ui.link) {}
+                LinkBanner(if (transcript.unsupported) ui.link else transcript.link) {}
             }
         },
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
             if (s != null) {
                 val canReply = ui.machine?.capabilities?.contains(Capability.REPLY) != false
-                ReplyBar(
-                    text = ui.reply,
-                    onText = vm::setReply,
+                val canImages = ui.machine?.capabilities?.contains(Capability.IMAGES) == true
+                Composer(
+                    value = composer,
+                    onValue = {
+                        composer = it
+                        vm.onComposer(it.text, it.selection.end)
+                    },
+                    suggestions = ui.suggestions,
+                    onPick = { sug -> vm.pick(sug)?.let { (t, c) -> composer = TextFieldValue(t, TextRange(c)) } },
+                    images = ui.images,
+                    onRemoveImage = vm::removeImage,
+                    onAttach = if (canImages) pickImage else null,
                     busy = ui.busy,
                     enabled = canReply && !ui.gone,
                     hint = when {
                         ui.gone -> "This session is no longer in the fleet"
                         !canReply -> "This machine's agent can't take replies (update pooltime there)"
                         s.state == SessionState.Blocked -> "Answer ${s.name}…"
-                        else -> "Message ${s.name}…"
+                        else -> "Message ${s.name}… (/ for commands, @ for files)"
                     },
                     onSend = {
                         haptics.confirm()
                         vm.sendReply()
+                    },
+                    top = {
+                        val q = transcript.question
+                        val p = transcript.plan
+                        if (q != null || p != null) {
+                            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                if (q != null) QuestionCard(q, ui.busy) { haptics.confirm(); vm.answer(it) }
+                                else if (p != null) PlanCard(p, ui.busy, links) { haptics.confirm(); vm.answer(it) }
+                            }
+                        }
                     },
                 )
             }
@@ -147,71 +214,20 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit) {
             CenteredMessage(if (ui.gone) "Session gone" else "Loading…", if (ui.gone) "It was removed or its machine went offline." else null, loading = !ui.gone)
             return@Scaffold
         }
-        Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-            Header(s)
-            if (s.state == SessionState.Blocked) {
-                Gap(16)
-                Card(colors = CardDefaults.cardColors(containerColor = stateColor(s).copy(alpha = 0.12f))) {
-                    Column(Modifier.padding(16.dp).fillMaxWidth()) {
-                        Text("Waiting for you", style = MaterialTheme.typography.labelLarge, color = stateColor(s), fontWeight = FontWeight.SemiBold)
-                        Gap(6)
-                        Text(s.needs ?: s.waitingFor ?: "This session needs input.", style = MaterialTheme.typography.bodyLarge)
-                    }
-                }
+        if (transcript.unsupported) {
+            // An agent without transcripts: the peek, as before.
+            Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                SessionInfo(s, ui)
+                Gap(12)
+                Text("Update pooltime on ${s.machine} to read this session's conversation here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            s.detail?.takeIf { it.isNotBlank() && it != s.needs }?.let {
-                Gap(20)
-                SectionLabel("Doing")
-                Gap(6)
-                Text(it, style = MaterialTheme.typography.bodyLarge)
-            }
-            val prs = prsOf(s)
-            if (prs.isNotEmpty()) {
-                Gap(20)
-                SectionLabel("Pull requests")
-                Gap(6)
-                val uri = LocalUriHandler.current
-                prs.forEach { pr ->
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { runCatching { uri.openUri(pr.url) } },
-                    ) {
-                        Column(Modifier.padding(12.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("#${pr.number}", fontWeight = FontWeight.SemiBold)
-                                Pill(pr.state.ifEmpty { "unknown" }, prColor(pr))
-                            }
-                            if (pr.title.isNotEmpty()) Text(pr.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            val checks = listOfNotNull(
-                                pr.checksPassed.takeIf { it > 0 }?.let { "$it passed" },
-                                pr.checksFailed.takeIf { it > 0 }?.let { "$it failed" },
-                                pr.checksPending.takeIf { it > 0 }?.let { "$it pending" },
-                            )
-                            if (checks.isNotEmpty()) Text("Checks: " + checks.joinToString(", "), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text(pr.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
-            }
-            Gap(20)
-            SectionLabel("Details")
-            Gap(6)
-            Detail("Machine", s.machine + (ui.machine?.let { if (it.online) "" else " (offline)" } ?: ""))
-            Detail("Folder", tilde(startDir(s)))
-            if (s.cwd != startDir(s)) Detail("Runs in", tilde(s.cwd))
-            s.worktreeBranch?.let { Detail("Branch", it) }
-            if (s.project.isNotEmpty()) Detail("Project", s.project)
-            Detail("Session", s.sessionId, mono = true)
-            if (s.degraded) {
-                Gap(8)
-                Text(
-                    "Claude Code's job file was unreadable on ${s.machine}; only basic fields are shown.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Gap(24)
+            return@Scaffold
+        }
+        TranscriptList(transcript, links, vm::loadOlder, vm::loadSubagent, Modifier.padding(pad).fillMaxSize())
+    }
+    if (info && s != null) {
+        ModalBottomSheet(onDismissRequest = { info = false }) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) { SessionInfo(s, ui) }
         }
     }
     if (renaming && s != null) {
@@ -245,6 +261,75 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit) {
     }
 }
 
+
+/** The peek: state, the question it waits on, what it does, PRs, and where it runs. */
+@Composable
+private fun SessionInfo(s: FleetSession, ui: SessionDetailUi) {
+    Header(s)
+    if (s.state == SessionState.Blocked) {
+        Gap(16)
+        Card(colors = CardDefaults.cardColors(containerColor = stateColor(s).copy(alpha = 0.12f))) {
+            Column(Modifier.padding(16.dp).fillMaxWidth()) {
+                Text("Waiting for you", style = MaterialTheme.typography.labelLarge, color = stateColor(s), fontWeight = FontWeight.SemiBold)
+                Gap(6)
+                Text(s.needs ?: s.waitingFor ?: "This session needs input.", style = MaterialTheme.typography.bodyLarge)
+            }
+        }
+    }
+    s.detail?.takeIf { it.isNotBlank() && it != s.needs }?.let {
+        Gap(20)
+        SectionLabel("Doing")
+        Gap(6)
+        Text(it, style = MaterialTheme.typography.bodyLarge)
+    }
+    val prs = prsOf(s)
+    if (prs.isNotEmpty()) {
+        Gap(20)
+        SectionLabel("Pull requests")
+        Gap(6)
+        val uri = LocalUriHandler.current
+        prs.forEach { pr ->
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { runCatching { uri.openUri(pr.url) } },
+            ) {
+                Column(Modifier.padding(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("#${pr.number}", fontWeight = FontWeight.SemiBold)
+                        Pill(pr.state.ifEmpty { "unknown" }, prColor(pr))
+                    }
+                    if (pr.title.isNotEmpty()) Text(pr.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    val checks = listOfNotNull(
+                        pr.checksPassed.takeIf { it > 0 }?.let { "$it passed" },
+                        pr.checksFailed.takeIf { it > 0 }?.let { "$it failed" },
+                        pr.checksPending.takeIf { it > 0 }?.let { "$it pending" },
+                    )
+                    if (checks.isNotEmpty()) Text("Checks: " + checks.joinToString(", "), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(pr.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+    Gap(20)
+    SectionLabel("Details")
+    Gap(6)
+    Detail("Machine", s.machine + (ui.machine?.let { if (it.online) "" else " (offline)" } ?: ""))
+    Detail("Folder", tilde(startDir(s)))
+    if (s.cwd != startDir(s)) Detail("Runs in", tilde(s.cwd))
+    s.worktreeBranch?.let { Detail("Branch", it) }
+    if (s.project.isNotEmpty()) Detail("Project", s.project)
+    Detail("Session", s.sessionId, mono = true)
+    if (s.degraded) {
+        Gap(8)
+        Text(
+            "Claude Code's job file was unreadable on ${s.machine}; only basic fields are shown.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
 @Composable
 private fun Header(s: FleetSession) {
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -265,28 +350,5 @@ private fun Detail(label: String, value: String, mono: Boolean = false) {
     Row(Modifier.padding(vertical = 3.dp)) {
         Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(88.dp))
         Text(value, style = if (mono) Mono else MaterialTheme.typography.bodyMedium)
-    }
-}
-
-@Composable
-fun ReplyBar(text: String, onText: (String) -> Unit, busy: Boolean, enabled: Boolean, hint: String, onSend: () -> Unit) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
-        Row(
-            Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            OutlinedTextField(
-                value = text,
-                onValueChange = onText,
-                placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                enabled = enabled,
-                maxLines = 6,
-                modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(8.dp))
-            FilledIconButton(onClick = onSend, enabled = enabled && !busy && text.isNotBlank()) {
-                if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Default.Send, "Send")
-            }
-        }
     }
 }
