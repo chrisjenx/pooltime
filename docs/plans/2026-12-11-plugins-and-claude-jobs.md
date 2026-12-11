@@ -37,4 +37,4 @@ committing (fixtures use `xoxb-FAKE`, `U0123456789`, `mini-1`, `user@example.com
 | 13 | Slack Web API client (reqwest; base URL setting; rate-limit retry) | `slack/api.rs` | fake HTTP server |
 | 14 | Socket Mode client over a `Transport` trait (ack, dedupe, disconnect, reconnect backoff); tokio-tungstenite + tokio-rustls transport | `slack/socket.rs` | fake transport |
 | 15 | App wiring: events → cards → Slack; interactions (buttons, modals with loading-first, thread replies, Home tab, launch, watch, stop, dismiss); image upload; self-check; KV persistence | `app.rs`, `lib.rs` | end-to-end against fake host + fake Slack |
-| 16 | Built-in registration (`pooltime plugin exec slack`), manifest yaml, `docs/plugins-slack.md` incl. job-pinger migration | `src/plugins/builtin.rs`, `packaging/slack-app-manifest.yaml`, docs | CLI test lists the built-in |
+| 16 | Built-in registration (`pooltime plugin exec slack`), manifest yaml, `docs/plugins-slack.md` incl. the standalone notifier migration | `src/plugins/builtin.rs`, `packaging/slack-app-manifest.yaml`, docs | CLI test lists the built-in |

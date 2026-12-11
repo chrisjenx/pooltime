@@ -9,7 +9,7 @@ here changes single mode or fleet mode unless a plugin is enabled.
 1. A **plugin system**: integrations (Slack, a pager, a dashboard, a bot) live outside pooltime's
    core, written in any language, and see every Claude Code session on every fleet machine through
    one small, versioned, documented protocol.
-2. **Claude Jobs** (the standalone `job-pinger` tool: Slack DMs for Claude Code jobs that wait on
+2. **Claude Jobs** (a standalone Slack notifier the owner used before: Slack DMs for Claude Code jobs that wait on
    you) rebuilt as the first plugin, using only that public protocol, and covering every machine
    and Claude config dir of a fleet instead of one.
 
@@ -29,7 +29,7 @@ for it never mentions Slack.
 - Plugins that change routing or inference. The protocol exposes sessions, a few pool read-outs
   and session actions only.
 - Multi-user Slack apps. One Slack app per person stays the model (Socket Mode hands each event to
-  one connection of an app, so a shared app would lose clicks; see job-pinger's CLAUDE.md).
+  one connection of an app, so a shared app would lose clicks; a lesson from the standalone notifier).
 - Contacting real Slack in tests or during this build.
 
 ## Decisions
@@ -42,14 +42,14 @@ for it never mentions Slack.
 | D4 | **Session source**, chosen by `[plugins] source = "auto"`: (a) the fleet server running in this daemon, reached over loopback HTTPS with a view token the daemon mints for itself (`plugins@<daemon>`); else (b) the fleet this machine joined as a view (`fleet/view.toml`); else (c) **local**: this machine's Claude Code directly, no fleet. Explicit `"fleet-server"`, `"view"`, `"local"` force one. | (a)/(b) use the fleet's public HTTP API, so the host is just another fleet client and needs no access to fleet internals (other teams are changing the registry and command delivery concurrently). (c) makes single-machine setups work with zero fleet setup, cheaply, by reusing the agent's Claude Code adapter. |
 | D5 | The host **diffs snapshots into events** (added / changed / removed / waiting / finished, machine online/offline) once and fans them out per subscription. | The fleet's event stream sends whole snapshots; every plugin re-diffing would duplicate logic and bugs. |
 | D6 | **Peek** (open question, latest assistant text, tool activity, presence hints) is a new fleet command `peek` (capability `peek`) answered by the agent from the transcript on its machine; route `POST /fleet/v1/sessions/{id}/peek` (body `{"tools": 12}`, optional) beside the other session actions. | Transcripts live on the session's machine. Additive: older agents don't list the capability, and the host then falls back to the `needs` line. |
-| D7 | New sessions may name a **model**: optional `model` on the fleet `dispatch` command and route (`claude --bg --model`). | job-pinger's launch modal has a model picker; additive; a new `model` capability keeps it from agents that would ignore it (review fix: never start on the wrong model silently). |
+| D7 | New sessions may name a **model**: optional `model` on the fleet `dispatch` command and route (`claude --bg --model`). | the standalone notifier's launch modal has a model picker; additive; a new `model` capability keeps it from agents that would ignore it (review fix: never start on the wrong model silently). |
 | D8 | **Capabilities** are declared in the plugin manifest, **granted** by the owner at `install`/`enable` time (stored in `config.toml` as `grant = [...]`) and **enforced by the host** on every call. A manifest asking for more than its grant does not start until re-granted. | A read-only plugin can't reply or stop; an update can't silently escalate. |
 | D9 | **Secrets by reference only**: `{ file = "…" }` or `{ keychain = { service, account } }` (macOS `security`). Inline values, and settings that look like tokens, are rejected at load. The plugin pulls them with `secrets.get`; the host never logs them and masks known token shapes in plugin logs. | Config files get pasted into issues; logs get shared. |
 | D10 | A **plugin-scoped KV store**: one JSON file per plugin (`plugins/<name>/kv.json`, 0600), 1 MiB per value, 16 MiB per plugin. | Card ids, thread ts, reminders must survive restarts; a file is enough at this scale and easy to inspect. |
 | D11 | **Claude Jobs is a separate workspace crate** (`crates/pooltime-plugin-slack`) that depends only on the SDK crate (`crates/pooltime-plugin`: protocol types + stdio client), **compiled into the pooltime binary** as the built-in plugin `slack`, run as `pooltime plugin exec slack` over stdio like any other plugin. | The compiler enforces that it uses only the public protocol (it cannot see pooltime internals), while users still get one binary and `pooltime plugin enable slack` with nothing else to install. The SDK crate is also the single source of truth for the protocol types the host uses. |
-| D12 | Slack Web API through **reqwest** (already a dependency); Socket Mode through **tokio-tungstenite** (new, no TLS features) over **tokio-rustls** (existing) with the platform verifier. | No `curl` subprocesses (job-pinger passed the token on stdin to curl); one TLS stack (rustls/aws-lc) instead of pulling OpenSSL/native-tls. |
-| D13 | Presence ("the owner is already in this session, don't ping") = the host machine had keyboard/mouse input in the last 3 min (`host.presence`, macOS HID idle) **and** either the session is attached somewhere (`claude attach` running on its machine, which is how fleet views open sessions over ssh) or the owner typed into it in the last 5 min. Off when HID idle is unknown (Linux, or a headless host) unless the session is attached *and* typed into. | job-pinger's heuristic, generalised: HID idle only means something on the machine the owner sits at (the host), attach and typing are per session and reported by the session's own machine. The fleet doesn't know which view has a session open beyond the attach process, so that is the "a view has it open" signal. |
-| D14 | `expired_trigger_id` fix: every modal opens **immediately** with a "Loading…" view using the trigger id, then is filled with `views.update` once the peek arrives. | Slack trigger ids expire after 3 s; job-pinger read the transcript first. |
+| D12 | Slack Web API through **reqwest** (already a dependency); Socket Mode through **tokio-tungstenite** (new, no TLS features) over **tokio-rustls** (existing) with the platform verifier. | No `curl` subprocesses (the standalone notifier passed the token on stdin to curl); one TLS stack (rustls/aws-lc) instead of pulling OpenSSL/native-tls. |
+| D13 | Presence ("the owner is already in this session, don't ping") = the host machine had keyboard/mouse input in the last 3 min (`host.presence`, macOS HID idle) **and** either the session is attached somewhere (`claude attach` running on its machine, which is how fleet views open sessions over ssh) or the owner typed into it in the last 5 min. Off when HID idle is unknown (Linux, or a headless host) unless the session is attached *and* typed into. | the standalone notifier's heuristic, generalised: HID idle only means something on the machine the owner sits at (the host), attach and typing are per session and reported by the session's own machine. The fleet doesn't know which view has a session open beyond the attach process, so that is the "a view has it open" signal. |
+| D14 | `expired_trigger_id` fix: every modal opens **immediately** with a "Loading…" view using the trigger id, then is filled with `views.update` once the peek arrives. | Slack trigger ids expire after 3 s; the standalone notifier read the transcript first. |
 
 ## Architecture
 
@@ -278,9 +278,9 @@ Idle`.
 - Dismissed → no card until the session asks something new (new signature).
 - Session removed → delete.
 
-### Parity with job-pinger
+### Parity with the standalone notifier
 
-| job-pinger | Claude Jobs plugin |
+| Standalone notifier | Claude Jobs plugin |
 |---|---|
 | One machine, `config_dirs` | Every fleet machine and each machine's Claude config dir (whatever its agent reports); card header carries the machine tag |
 | kqueue on `jobs/*/state.json` | host events (fleet stream or local poll) |
