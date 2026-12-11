@@ -22,6 +22,9 @@ Then create a code for the phone and scan it (or paste it) in the app:
 pooltime server add-view phone --admin --qr
 ```
 
+A `pooltime://join/<code>` link opens the app with the code filled in (you still tap **Join**), so
+a code can also be sent to the phone as a link.
+
 The code carries the server URL, the SHA-256 fingerprint of the server's self-signed certificate
 and a one-time secret (10 minutes). The app trusts exactly that certificate for this server, as
 `pooltime view join` does, and keeps the token in the Android Keystore / iOS Keychain. To remove a
@@ -57,10 +60,22 @@ pooltime server run --port 3470 --advertise 10.0.2.2 &
 pooltime server add-view phone --admin --url https://10.0.2.2:3470
 ```
 
+The list is pushed by the server (`/fleet/v1/events`, no polling) and shown from a cached copy at
+launch; the stream pauses while the app is in the background and resumes with a fresh snapshot.
+
+For an end-to-end check on the iOS simulator, `iosApp/iosAppUITests` joins a throwaway server
+through the join link and saves screenshots (see the comment at the top of `JoinFlowUITests.swift`).
+
+| | Android | iOS |
+|---|---|---|
+| Sessions | ![](img/mobile/android-sessions.png) | ![](img/mobile/ios-sessions.png) |
+| Detail | ![](img/mobile/android-session-detail.png) | ![](img/mobile/ios-session-detail.png) |
+| Dark | ![](img/mobile/android-sessions-dark.png) | ![](img/mobile/ios-sessions-dark.png) |
+
 ## Known gaps
 
 - **No push notifications.** Remote push needs Firebase (Android) and an APNs key (iOS) plus a
   relay holding device tokens; none is set up. The app notices sessions that start waiting only
   while it is open.
 - No live terminal attach (the terminal view's `Enter`): reply covers answering a waiting session.
-- No full transcript of a session yet (see the spec's "Later").
+- No full transcript of a session yet: the live transcript milestone (M2 in the plan) adds it.

@@ -8,8 +8,8 @@ host tests + iOS simulator tests on macOS) and the app builds.
 Public repo: no tokens, real hostnames, IPs, account names or `/Users/<name>` paths in code,
 fixtures or screenshots. Placeholders: `mini-1`, `fleet.example.lan`, `user@example.com`, `/Users/me`.
 
-Milestones ship as separate PRs (`feat/mobile-m1`, `feat/mobile-m2`, `feat/mobile-m3`), each branched
-from the previous one.
+Milestones ship as separate PRs (`feat/mobile-m1` … `feat/mobile-m4`), each branched from the
+previous one. M2 (live session) was added after M1 started; chat moved to M3, pool status to M4.
 
 ## M1: onboarding + sessions (PR 1)
 
@@ -67,7 +67,38 @@ haptics, pull to refresh, error states.
 Throwaway server in `$TMPDIR` with fake agent reports; emulator + simulator runs; screenshots in
 `docs/img/mobile/`; `.github/workflows/mobile.yml`; `docs/mobile.md`; PR.
 
-## M2: chat (PR 2)
+## M2: live session (PR 2)
+
+Rust work builds on PR #20's `src/fleet/claude/peek.rs` (branch from `origin/main` once #20 has
+merged, otherwise rebase onto it before the PR).
+
+### Task M2.1: transcript entries on the agent (TDD)
+- `proto.rs`: `TranscriptEntry`, `Block`, `TranscriptPage {entries, before, after}`; commands
+  `transcript`, `transcript_watch`, `list_commands`, `list_files` with capabilities.
+- `src/fleet/claude/transcript.rs` (next to `peek.rs`, sharing its lookup and `redact`): JSONL →
+  entries, caps, cursors, subagent files. Tests over generated anonymised JSONL (every block and
+  tool kind, sidechains, truncated lines, unknown shapes).
+
+### Task M2.2: server relay
+- `GET /fleet/v1/sessions/{id}/transcript` (SSE: history, entries, keepalive), watch leases in the
+  registry (renew while subscribed, expire otherwise), `POST /fleet/v1/sessions/{id}/transcript`
+  (machine role) fan-out. Agent runner: tail while leased, post batches.
+- Tests: `tests/it` with a fake agent: history page, live entries arrive, lease expiry, old agent
+  → 501 fallback. Mobile fixture `transcript.json` written by the fixture test.
+
+### Task M2.3: app transcript (TDD on models and repository)
+- Entry models, `TranscriptRepository` (SSE follow with resume `after=`, paging back, dedupe by
+  `uuid`), `SessionViewModel`.
+- Transcript UI: message list, tool cards, subagent blocks, question sheet, plan approval, "N new".
+
+### Task M2.4: composer and files
+- `/` and `@` completion (built-ins embedded from `cc_commands.json`; `list_commands`,
+  `list_files`), images, send via reply. File viewer for linked paths.
+
+### Task M2.5: verify (fake agent streaming a scripted transcript), measure event → frame time and
+dropped frames, screenshots, PR
+
+## M3: chat (PR 3)
 
 ### Task 12: Anthropic stream client (TDD)
 `MessagesApi.stream(request): Flow<StreamEvent>` over the passthrough; event assembly (message_start,
@@ -85,7 +116,7 @@ stop, copy/share, regenerate, edit last. Role check (admin) with an explanation 
 
 ### Task 16: verify (fake SSE server) + screenshots + PR
 
-## M3: pool status + polish (PR 3)
+## M4: pool status + polish (PR 4)
 
 ### Task 17: pool status models + repository (TDD against the dashboard fixtures)
 ### Task 18: Pool screen (summary, runway, per-account bars)

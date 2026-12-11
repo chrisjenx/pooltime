@@ -33,7 +33,7 @@ final class JoinFlowUITests: XCTestCase {
         XCTAssertTrue(join.waitForExistence(timeout: 5))
         join.tap()
 
-        XCTAssertTrue(app.staticTexts["Live"].waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Live")).firstMatch.waitForExistence(timeout: 20))
         sleep(1)
         shot(app, "ios-sessions")
 
