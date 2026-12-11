@@ -2,30 +2,22 @@
 //! docs/spikes.md S1 (Claude Code 2.1.319); the endpoints, client id and scopes come from
 //! [`AnthropicCfg`] because they go stale between Claude Code versions.
 //!
-//! One flow = one [`Flow`] shared by the expiry timer, the callback listener and the handle.
-//! The code can be spent exactly once: [`Flow::claim`] moves `Awaiting -> Exchanging` atomically,
-//! whichever source (callback or paste) gets there first wins, and expiry only fires from
-//! `Awaiting` (an exchange already in flight is allowed to finish).
+//! The flow state machine (one claim of the code, expiry only from `Awaiting`) is
+//! [`super::flow`]; this module supplies the authorize URL and the code exchange.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context};
-use futures_util::future::BoxFuture;
-use futures_util::FutureExt;
-use rand::RngExt;
 use serde::Deserialize;
 use time::OffsetDateTime;
-use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
-use super::callback::{self, page_html, CallbackEvent, Handler};
-use super::pkce::{random_token, state_eq, Pkce};
-use super::{
-    parse_submission, FlowControl, PendingSignIn, SignInFlow, SignInMode, SignInResult,
-    SubmitError, FLOW_TTL,
-};
+use super::callback;
+use super::flow::{merge, Exchange, Flow, FlowInit};
+use super::pkce::{random_token, Pkce};
+use super::{PendingSignIn, SignInFlow, SignInMode, SignInResult};
 use crate::accounts::{
-    fetch_profile, verify, AccountId, Credentials, Identity, Registry, StateBook, Verify,
+    fetch_profile, verify, AccountId, Credentials, Identity, Registry, StateBook,
 };
 use crate::config::AnthropicCfg;
 use crate::providers::anthropic::expiry_after_refresh;
@@ -143,98 +135,21 @@ impl SignInFlow for ClaudeSignIn {
         let authorize_url =
             self.authorize_url(&redirect_uri, &pkce.challenge, &oauth_state, hint)?;
 
-        let (tx, rx) = oneshot::channel();
-        let (done, _) = watch::channel(false);
-        let flow = Arc::new(Flow {
+        let (flow, rx) = Flow::new(FlowInit {
             account: account.clone(),
             cfg: self.cfg.clone(),
             registry: self.registry.clone(),
             state: self.state.clone(),
             upstream: self.upstream.clone(),
             verifier: pkce.verifier,
-            oauth_state: oauth_state.clone(),
+            oauth_state,
             redirect_uri,
-            phase: Mutex::new(Phase::Awaiting),
-            tx: Mutex::new(Some(tx)),
-            held: Mutex::new(None),
-            done,
         });
-
         if let Some(bound) = bound {
-            let f = flow.clone();
-            let handler: Handler = Arc::new(move |ev| {
-                let f = f.clone();
-                async move { f.on_callback(ev).await }.boxed()
-            });
-            let mut closed = flow.done.subscribe();
-            bound.serve(oauth_state, handler, async move {
-                let _ = closed.wait_for(|d| *d).await;
-            });
+            flow.serve(bound);
         }
-
-        // Expiry: only an unclaimed flow expires.
-        let f = flow.clone();
-        let mut closed = flow.done.subscribe();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = tokio::time::sleep(FLOW_TTL) => {
-                    if f.claim() {
-                        f.finish(SignInResult::Failed(
-                            "sign-in expired (no code received within 5 minutes)".into(),
-                        ));
-                    }
-                }
-                _ = async { let _ = closed.wait_for(|d| *d).await; } => {}
-            }
-        });
-
-        let id = hex::encode(rand::rng().random::<[u8; 16]>());
-        Ok(PendingSignIn::new(
-            id,
-            authorize_url,
-            OffsetDateTime::now_utc() + FLOW_TTL,
-            rx,
-            Arc::new(Ctl(flow)),
-        ))
+        Ok(flow.pending(authorize_url, rx))
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    /// Waiting for a code.
-    Awaiting,
-    /// A code was claimed; the exchange is running.
-    Exchanging,
-    /// Finished (result delivered).
-    Done,
-}
-
-/// Credentials exchanged for a not-yet-confirmed identity (`NeedsBinding`).
-struct Held {
-    creds: Credentials,
-    got: Identity,
-}
-
-struct Flow {
-    account: AccountId,
-    cfg: AnthropicCfg,
-    registry: Arc<Registry>,
-    state: Arc<StateBook>,
-    upstream: Arc<Upstream>,
-    verifier: String,
-    oauth_state: String,
-    /// The redirect URI of the authorize URL actually handed out (must be echoed to the token
-    /// endpoint).
-    redirect_uri: String,
-    phase: Mutex<Phase>,
-    tx: Mutex<Option<oneshot::Sender<SignInResult>>>,
-    held: Mutex<Option<Held>>,
-    /// Flips to true when the flow ends (stops the timer and the listener).
-    done: watch::Sender<bool>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Deserialize)]
@@ -275,92 +190,26 @@ impl TokenResponse {
     }
 }
 
-impl Flow {
-    /// Spend the right to submit a code (once).
-    fn claim(&self) -> bool {
-        let mut p = lock(&self.phase);
-        if *p == Phase::Awaiting {
-            *p = Phase::Exchanging;
-            true
+impl Exchange for AnthropicCfg {
+    const SUPERSEDE_CLOSES_LISTENER: bool = false;
+
+    fn denied(error: &str, on_hold: bool) -> String {
+        if on_hold {
+            "the account is on hold (see https://claude.ai/restricted)".to_string()
         } else {
-            false
+            format!("authorization was not granted ({error})")
         }
     }
 
-    /// Deliver the result, stop the timer and the listener. Idempotent.
-    fn finish(self: &Arc<Self>, r: SignInResult) {
-        {
-            let mut p = lock(&self.phase);
-            if *p == Phase::Done {
-                return;
-            }
-            *p = Phase::Done;
-        }
-        if matches!(r, SignInResult::NeedsBinding { .. }) {
-            // Held credentials are only good for one confirmation window.
-            let f = self.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(FLOW_TTL).await;
-                lock(&f.held).take();
-            });
-        }
-        if let Some(tx) = lock(&self.tx).take() {
-            let _ = tx.send(r);
-        }
-        self.done.send_replace(true);
+    fn exchange<'a>(
+        flow: &'a Flow<Self>,
+        code: &'a str,
+    ) -> impl std::future::Future<Output = SignInResult> + Send + 'a {
+        flow.exchange(code)
     }
+}
 
-    /// Exchange the (already claimed) code, verify the identity, finish.
-    async fn run(self: Arc<Self>, code: String) -> SignInResult {
-        let r = self.exchange(&code).await;
-        self.finish(r.clone());
-        r
-    }
-
-    /// The localhost redirect arrived (state already validated by the listener).
-    async fn on_callback(self: Arc<Self>, ev: CallbackEvent) -> (axum::http::StatusCode, String) {
-        use axum::http::StatusCode;
-        if !self.claim() {
-            return (
-                StatusCode::BAD_REQUEST,
-                page_html("This sign-in already finished or expired."),
-            );
-        }
-        let r = match ev {
-            CallbackEvent::Code(code) => self.clone().run(code).await,
-            CallbackEvent::Denied { error, on_hold } => {
-                let r = SignInResult::Failed(if on_hold {
-                    "the account is on hold (see https://claude.ai/restricted)".to_string()
-                } else {
-                    format!("authorization was not granted ({error})")
-                });
-                self.finish(r.clone());
-                r
-            }
-        };
-        match r {
-            SignInResult::Saved { .. } => (
-                StatusCode::OK,
-                page_html("Signed in. You can close this tab and return to pooltime."),
-            ),
-            SignInResult::NeedsBinding { .. } => (
-                StatusCode::OK,
-                page_html("Signed in. Return to pooltime to confirm which account this is."),
-            ),
-            SignInResult::Mismatch { .. } => (
-                StatusCode::CONFLICT,
-                page_html(
-                    "This is a different account than the one being re-logged in. \
-                     Nothing was saved; return to pooltime.",
-                ),
-            ),
-            SignInResult::Failed(_) => (
-                StatusCode::BAD_REQUEST,
-                page_html("Sign-in failed. Return to pooltime for details."),
-            ),
-        }
-    }
-
+impl Flow<AnthropicCfg> {
     fn token_request(&self, code: &str) -> anyhow::Result<reqwest::Request> {
         let url: reqwest::Url = self
             .cfg
@@ -475,13 +324,7 @@ impl Flow {
             return failed("could not verify the signed-in account: no identity reported".into());
         }
         // A re-login keeps what we already knew about the plan when the profile did not say.
-        let prev = {
-            let (reg, id) = (self.registry.clone(), self.account.clone());
-            tokio::task::spawn_blocking(move || reg.read_creds(&id).ok().flatten())
-                .await
-                .ok()
-                .flatten()
-        };
+        let prev = self.prev_creds().await;
         let creds = Credentials {
             provider: ProviderId::Anthropic,
             access_token: access,
@@ -495,128 +338,14 @@ impl Flow {
             openai_account_id: None,
         };
 
-        let Some(meta) = self.registry.get(&self.account) else {
-            return failed("the account was removed during sign-in".into());
-        };
-        match verify(&meta.identity, &got) {
-            Verify::Match => {
-                let identity = merge(&meta.identity, got);
-                match self.save(creds, identity.clone()).await {
-                    Ok(()) => SignInResult::Saved { identity },
-                    Err(e) => failed(format!("could not save the credentials: {e:#}")),
-                }
-            }
-            Verify::Mismatch => SignInResult::Mismatch {
-                expected: meta.identity,
-                got,
-            },
-            Verify::NoBaseline => {
-                *lock(&self.held) = Some(Held {
-                    creds,
-                    got: got.clone(),
-                });
-                SignInResult::NeedsBinding { got }
-            }
-        }
-    }
-
-    /// Persist new credentials (under the account lock), retire a stale dead-refresh marker and
-    /// record the identity baseline.
-    async fn save(&self, creds: Credentials, identity: Identity) -> anyhow::Result<()> {
-        // Credentials and identity under ONE held account lock: a concurrent delete waits for
-        // both, and nothing recreates `account.toml` after it. Refused before writing anything
-        // when the account is already gone.
-        let (reg, id) = (self.registry.clone(), self.account.clone());
-        let meta_saved = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            let _guard = reg.lock_existing(&id)?;
-            reg.write_creds_unlocked(&id, &creds)?;
-            let meta_saved = reg.get(&id).is_some_and(|mut m| {
-                m.identity = identity;
-                reg.upsert_unlocked(m).is_ok()
-            });
-            Ok(meta_saved)
-        })
-        .await
-        .context("saving credentials panicked")??;
-        // The binding constraint from Task 15: refresh never clears markers for tokens it did not
-        // spend, so a successful login must.
-        self.state
-            .clear_refresh_dead(&self.account, OffsetDateTime::now_utc());
-        // A first login turns `needs_login` into `ready` without any state change.
-        self.state.notify_changed();
-        if !meta_saved {
-            // The credentials are saved and usable; a missing baseline only means the next login
-            // asks for confirmation again.
-            tracing::warn!(account = %self.account, "signed in but could not update the account identity");
-        }
-        Ok(())
-    }
-
-    async fn bind(self: Arc<Self>) -> anyhow::Result<Identity> {
-        let held = lock(&self.held).take().ok_or_else(|| {
-            anyhow!("nothing to confirm: the sign-in did not need binding, was already bound, or the confirmation window passed")
-        })?;
-        match self.save(held.creds.clone(), held.got.clone()).await {
-            Ok(()) => Ok(held.got),
-            Err(e) => {
-                *lock(&self.held) = Some(held);
-                Err(e)
-            }
-        }
-    }
-}
-
-/// `got` over `old`: fresh values win, fields the profile did not report keep their old value.
-fn merge(old: &Identity, got: Identity) -> Identity {
-    Identity {
-        account_uuid: got.account_uuid.or_else(|| old.account_uuid.clone()),
-        email: got.email.or_else(|| old.email.clone()),
-        org_uuid: got.org_uuid.or_else(|| old.org_uuid.clone()),
-    }
-}
-
-struct Ctl(Arc<Flow>);
-
-impl FlowControl for Ctl {
-    fn submit_code(&self, pasted: &str) -> Result<(), SubmitError> {
-        let (code, state) = parse_submission(pasted)?;
-        if !state_eq(&state, &self.0.oauth_state) {
-            return Err(SubmitError::StateMismatch);
-        }
-        if !self.0.claim() {
-            return Err(SubmitError::AlreadyUsed);
-        }
-        let flow = self.0.clone();
-        tokio::spawn(async move {
-            flow.run(code).await;
-        });
-        Ok(())
-    }
-
-    fn bind(&self) -> BoxFuture<'static, anyhow::Result<Identity>> {
-        // Its own task: a confirm request that goes away mid-save must not drop the held
-        // credentials half-saved.
-        let task = tokio::spawn(self.0.clone().bind());
-        async move {
-            task.await
-                .map_err(|_| anyhow!("saving the confirmed sign-in failed"))?
-        }
-        .boxed()
-    }
-
-    /// A newer sign-in for the account replaces this one: an unclaimed flow fails as superseded
-    /// (which closes its listener); one already exchanging its code finishes on its own.
-    fn supersede(&self) {
-        if self.0.claim() {
-            self.0
-                .finish(SignInResult::Failed("superseded by a new sign-in".into()));
-        }
+        self.conclude(creds, got, verify).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signin::SubmitError;
     use std::convert::Infallible;
     use std::net::SocketAddr;
     use std::sync::Mutex;

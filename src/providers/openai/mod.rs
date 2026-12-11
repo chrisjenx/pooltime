@@ -16,6 +16,7 @@ use crate::accounts::{AccountId, Registry, StateBook};
 use crate::compress::{Codec, RequestCompression};
 use crate::config::OpenAiCfg;
 use crate::providers::anthropic::OverloadPolicy;
+use crate::providers::refresh::RefreshHub;
 use crate::upstream::Upstream;
 
 mod catalog;
@@ -59,10 +60,8 @@ pub struct OpenAiProvider {
     skew: time::Duration,
     /// Bound for one token-endpoint call (config default 30 s).
     refresh_timeout: Duration,
-    /// Serialises refresh tasks of one account within this process.
-    gates: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
-    /// Shared spawned refresh task per (account, force) (see [`oauth`]).
-    inflight: oauth::InFlightMap,
+    /// Single-flight refresh gates and in-flight tasks (see [`crate::providers::refresh`]).
+    refresh: RefreshHub,
     /// Same-account backoff for Codex 5xx (and pre-commit overload events).
     overload: OverloadPolicy,
     /// Bench length for a rate limit with no future window reset or `retry-after` (1 h).
@@ -99,8 +98,7 @@ impl OpenAiProvider {
             up,
             skew: time::Duration::seconds(300),
             refresh_timeout: Duration::from_secs(30),
-            gates: Mutex::new(HashMap::new()),
-            inflight: Arc::default(),
+            refresh: RefreshHub::default(),
             overload: OverloadPolicy::default(),
             rate_limit_cooldown: time::Duration::hours(1),
             keepalive: DEFAULT_KEEPALIVE,

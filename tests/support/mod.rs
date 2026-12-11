@@ -6,6 +6,7 @@ pub mod fake_anthropic;
 pub mod fake_openai;
 pub mod fake_provider;
 pub mod procs;
+pub mod shims;
 pub mod sockets;
 
 use std::collections::HashMap;
@@ -26,6 +27,37 @@ use time::OffsetDateTime;
 
 #[allow(unused_imports)]
 pub use fake_anthropic::{FakeAnthropic, Hold, Recorded, Reply, MESSAGES, TOKEN};
+
+/// Poll `f` every `every` until it returns `Some`, failing the test after `timeout`.
+pub async fn until<T>(
+    what: &str,
+    timeout: Duration,
+    every: Duration,
+    mut f: impl AsyncFnMut() -> Option<T>,
+) -> T {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// [`until`] `check` holds, polling every 100 ms for up to 15 s.
+pub async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    until(
+        what,
+        Duration::from_secs(15),
+        Duration::from_millis(100),
+        async || check().await.then_some(()),
+    )
+    .await
+}
 
 pub const ACCESS: &str = "acct-access-token-SECRET";
 pub const REFRESH: &str = "acct-refresh-token-SECRET";

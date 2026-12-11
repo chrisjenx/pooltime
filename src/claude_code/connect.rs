@@ -22,7 +22,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
-use rand::RngExt;
 use serde_json::Value;
 use tokio::task::JoinHandle;
 
@@ -103,7 +102,7 @@ fn existing_key(state: &AppState, stored: &Config) -> Option<String> {
 }
 
 fn generate_key() -> String {
-    hex::encode(rand::rng().random::<[u8; 32]>())
+    crate::util::random_hex(32)
 }
 
 /// Never-write-never-drop combination of the two files' outcomes.

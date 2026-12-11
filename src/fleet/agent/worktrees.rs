@@ -2,10 +2,12 @@
 //! policy may remove it. Everything here blocks (it runs git); call it off the async threads.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context};
+
+use crate::fleet::git::{git, git_out};
+use crate::util::human_duration;
 
 /// One linked worktree (never a repo's main checkout). Anything git could not answer is set to
 /// the value that keeps the worktree.
@@ -85,37 +87,6 @@ pub fn removal_reason(idle: Option<Duration>) -> String {
         "merged, clean, idle {}",
         idle.map_or_else(|| "?".to_owned(), human_duration)
     )
-}
-
-/// Coarse duration: `3d`, `5h`, `12m`, `40s`.
-pub fn human_duration(d: Duration) -> String {
-    let s = d.as_secs();
-    match s {
-        0..=59 => format!("{s}s"),
-        60..=3599 => format!("{}m", s / 60),
-        3600..=86_399 => format!("{}h", s / 3600),
-        _ => format!("{}d", s / 86_400),
-    }
-}
-
-fn git(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        // Never refresh the index (it would reset the idle clock) or prompt for credentials.
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-}
-
-/// Stdout of a successful git command.
-fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
-    git(dir, args)
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -219,9 +190,16 @@ fn inspect(
     default_branch: Option<String>,
 ) -> Worktree {
     let wt = &e.path;
-    let dirty = git_out(wt, &["status", "--porcelain", "--untracked-files=normal"])
-        .is_none_or(|s| !s.trim().is_empty())
-        || has_local_files(wt);
+    let dirty = git_out(
+        wt,
+        &[
+            "status",
+            "--porcelain",
+            "--ignored=matching",
+            "--untracked-files=normal",
+        ],
+    )
+    .is_none_or(|s| dirty_or_local(&s));
     let unpushed = git_out(
         wt,
         &["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"],
@@ -245,23 +223,14 @@ fn inspect(
     }
 }
 
-/// Git-ignored files that hold this machine's own setup or secrets (`.env*`, local Claude
-/// settings, `local.properties`): removing the worktree would lose them, so it is kept.
-fn has_local_files(wt: &Path) -> bool {
-    let Some(out) = git_out(
-        wt,
-        &[
-            "status",
-            "--porcelain",
-            "--ignored=matching",
-            "--untracked-files=normal",
-        ],
-    ) else {
-        return true;
-    };
-    out.lines()
-        .filter_map(|l| l.strip_prefix("!! "))
-        .any(is_local_file)
+/// Whether `git status --porcelain --ignored=matching` output means the worktree must be kept:
+/// any change or untracked file, or a git-ignored file that holds this machine's own setup or
+/// secrets (`.env*`, local Claude settings, `local.properties`), which removal would lose.
+fn dirty_or_local(status: &str) -> bool {
+    status
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .any(|l| l.strip_prefix("!! ").is_none_or(is_local_file))
 }
 
 fn is_local_file(path: &str) -> bool {
@@ -446,6 +415,16 @@ pub(crate) mod tests {
         assert_eq!(human_duration(Duration::from_secs(600)), "10m");
         assert_eq!(human_duration(Duration::from_secs(7200)), "2h");
         assert_eq!(removal_reason(Some(3 * DAY)), "merged, clean, idle 3d");
+    }
+
+    #[test]
+    fn status_lines_decide_dirty_or_local() {
+        assert!(!dirty_or_local(""));
+        assert!(!dirty_or_local("!! target/\n!! node_modules/\n"));
+        assert!(dirty_or_local("!! target/\n!! .env\n"));
+        assert!(dirty_or_local(" M src/a.rs\n!! target/\n"));
+        assert!(dirty_or_local("M  src/a.rs"));
+        assert!(dirty_or_local("?? new.txt\n"));
     }
 
     #[test]

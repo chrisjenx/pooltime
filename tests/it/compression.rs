@@ -147,6 +147,24 @@ async fn refused_coding_resends_identity_then_stays_off() {
 }
 
 #[tokio::test]
+async fn a_failed_plain_resend_leaves_compression_on() {
+    let fake = FakeAnthropic::start().await;
+    fake.route(MESSAGES, |r, _| match r.header("content-encoding") {
+        Some(_) => Reply::error(415, "invalid_request_error", "Unsupported Content-Encoding"),
+        None => Reply::error(400, "invalid_request_error", "max_tokens: too big"),
+    });
+    let pool = Pool::new();
+    let p = anthropic(&pool, &fake);
+    let big = inbound(&long_body(50_000), HeaderMap::new());
+
+    assert_eq!(status(&run(&p, &pool, &big).await), 400);
+    assert_eq!(status(&run(&p, &pool, &big).await), 400);
+    let got = fake.requests_to(MESSAGES);
+    let codings: Vec<_> = got.iter().map(|r| r.header("content-encoding")).collect();
+    assert_eq!(codings, vec![Some("gzip"), None, Some("gzip"), None]);
+}
+
+#[tokio::test]
 async fn an_ordinary_400_is_returned_without_a_resend() {
     let fake = FakeAnthropic::start().await;
     let msg = "max_tokens: must be at most 64000";

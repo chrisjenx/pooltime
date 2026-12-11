@@ -212,22 +212,24 @@ pub async fn read_json_limited(
         }
         buf.extend_from_slice(&chunk);
     }
-    let bytes = crate::compress::decode_inbound(headers, Bytes::from(buf), limit).map_err(|e| {
-        use crate::compress::DecodeError;
-        match e {
-            DecodeError::TooLarge => too_large(),
-            DecodeError::Unsupported => anthropic_error(
-                415,
-                "invalid_request_error",
-                "pooltime: unsupported Content-Encoding (send identity, gzip or zstd)",
-            ),
-            DecodeError::Corrupt => anthropic_error(
-                400,
-                "invalid_request_error",
-                "pooltime: request body does not match its Content-Encoding",
-            ),
-        }
-    })?;
+    let bytes = crate::compress::decode_inbound_off_thread(headers, Bytes::from(buf), limit)
+        .await
+        .map_err(|e| {
+            use crate::compress::DecodeError;
+            match e {
+                DecodeError::TooLarge => too_large(),
+                DecodeError::Unsupported => anthropic_error(
+                    415,
+                    "invalid_request_error",
+                    "pooltime: unsupported Content-Encoding (send identity, gzip or zstd)",
+                ),
+                DecodeError::Corrupt => anthropic_error(
+                    400,
+                    "invalid_request_error",
+                    "pooltime: request body does not match its Content-Encoding",
+                ),
+            }
+        })?;
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(v) => Ok((bytes, v)),
         Err(_) => Err(anthropic_error(

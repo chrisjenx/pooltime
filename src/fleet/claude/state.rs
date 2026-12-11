@@ -62,20 +62,15 @@ pub fn parse(text: &str) -> Option<JobState> {
 
 /// `None` when the file is absent, unreadable or not a JSON object.
 pub fn read(config_dir: &Path, job_id: &str) -> Option<JobState> {
-    if job_id.is_empty() || job_id.contains(['/', '\\']) || job_id == ".." {
-        return None;
-    }
-    let text =
-        std::fs::read_to_string(config_dir.join("jobs").join(job_id).join("state.json")).ok()?;
+    let job = super::jobfiles::job_path(config_dir, job_id)?;
+    let text = std::fs::read_to_string(job.join("state.json")).ok()?;
     parse(&text)
 }
 
 /// `jobs/<id>/stateOrder`: the millisecond stamp Claude Code lists a session by inside its group.
 pub fn read_order(config_dir: &Path, job_id: &str) -> Option<u64> {
-    if job_id.is_empty() || job_id.contains(['/', '\\']) || job_id == ".." {
-        return None;
-    }
-    std::fs::read_to_string(config_dir.join("jobs").join(job_id).join("stateOrder"))
+    let job = super::jobfiles::job_path(config_dir, job_id)?;
+    std::fs::read_to_string(job.join("stateOrder"))
         .ok()?
         .trim()
         .parse()
@@ -86,11 +81,8 @@ pub fn read_order(config_dir: &Path, job_id: &str) -> Option<u64> {
 /// (timelines grow large, so only the last `TIMELINE_TAIL` bytes are read).
 pub fn read_finished_at(config_dir: &Path, job_id: &str) -> Option<u64> {
     use std::io::{Read, Seek, SeekFrom};
-    if job_id.is_empty() || job_id.contains(['/', '\\']) || job_id == ".." {
-        return None;
-    }
-    let mut file =
-        std::fs::File::open(config_dir.join("jobs").join(job_id).join("timeline.jsonl")).ok()?;
+    let job = super::jobfiles::job_path(config_dir, job_id)?;
+    let mut file = std::fs::File::open(job.join("timeline.jsonl")).ok()?;
     let len = file.metadata().ok()?.len();
     let start = len.saturating_sub(TIMELINE_TAIL);
     file.seek(SeekFrom::Start(start)).ok()?;

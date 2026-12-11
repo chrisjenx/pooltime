@@ -108,22 +108,6 @@ pub fn dir_size(path: &Path) -> u64 {
     total
 }
 
-/// `1536 MiB` → `1.5 GB` (binary units, short labels).
-pub fn human_bytes(b: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = b as f64;
-    let mut unit = 0;
-    while v >= 1024.0 && unit < UNITS.len() - 1 {
-        v /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{b} B")
-    } else {
-        format!("{v:.1} {}", UNITS[unit])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,7 +146,7 @@ mod tests {
 
     #[test]
     fn human_sizes() {
-        assert_eq!(human_bytes(512), "512 B");
-        assert_eq!(human_bytes(1536 << 20), "1.5 GB");
+        assert_eq!(crate::util::human_bytes(512, false), "512 B");
+        assert_eq!(crate::util::human_bytes(1536 << 20, false), "1.5 GB");
     }
 }

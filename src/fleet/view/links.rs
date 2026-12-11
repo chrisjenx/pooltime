@@ -6,7 +6,7 @@
 use std::net::SocketAddr;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -22,7 +22,7 @@ const PATH_STARTS: &[&str] = &["/Users/", "/home/", "/tmp/", "/private/", "/var/
 pub async fn serve(client: Client) -> std::io::Result<String> {
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
     let port = listener.local_addr()?.port();
-    let token = hex::encode(rand::random::<[u8; 16]>());
+    let token = crate::util::random_hex(16);
     let app = Router::new()
         .route(&format!("/{token}/{{machine}}/{{*path}}"), get(fetch))
         .with_state(client);
@@ -47,14 +47,35 @@ async fn fetch(
     }
     let path = format!("/{path}");
     match client.file(&machine, &path).await {
-        Ok(bytes) => ([("content-type", content_type(&path, &bytes))], bytes).into_response(),
+        Ok(bytes) => (file_headers(content_type(&path, &bytes)), bytes).into_response(),
         Err(e) => (
             StatusCode::NOT_FOUND,
-            [("content-type", "text/plain; charset=utf-8")],
+            file_headers("text/plain; charset=utf-8"),
             format!("{path} on {machine}: {e:#}"),
         )
             .into_response(),
     }
+}
+
+/// Headers for a file from a machine. Every machine's files share this one origin, so a page
+/// must not run as it (its scripts could read other machines' files): `sandbox` gives HTML and
+/// SVG an opaque origin without scripts, and `nosniff` keeps text from being taken for HTML.
+/// PDFs are left unsandboxed because browsers refuse to show them so; their viewer runs in its
+/// own origin, not this one.
+fn file_headers(content_type: &'static str) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if content_type != "application/pdf" {
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox"),
+        );
+    }
+    h
 }
 
 fn content_type(path: &str, bytes: &[u8]) -> &'static str {
@@ -298,6 +319,23 @@ mod tests {
             out.ends_with("\x1b[0m \x1b]0;/Users/me/t.txt\x07"),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn served_files_are_sandboxed_and_never_sniffed() {
+        for ct in [
+            "text/html; charset=utf-8",
+            "image/svg+xml",
+            "text/plain; charset=utf-8",
+        ] {
+            let h = file_headers(ct);
+            assert_eq!(h[header::CONTENT_TYPE], ct);
+            assert_eq!(h[header::CONTENT_SECURITY_POLICY], "sandbox", "{ct}");
+            assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        }
+        let pdf = file_headers("application/pdf");
+        assert!(pdf.get(header::CONTENT_SECURITY_POLICY).is_none());
+        assert_eq!(pdf[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
 
     #[test]

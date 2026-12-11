@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod claude;
+pub mod git;
 pub mod join;
 pub mod proto;
 pub mod server;

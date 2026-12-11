@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 
@@ -12,6 +12,7 @@ use super::model::{
     NewSession, Suggestion, Targets, ViewMode,
 };
 use crate::fleet::proto::{FleetSession, SessionInfo, Snapshot};
+use crate::util::now_ms;
 
 const STATUS_SHOWN: Duration = Duration::from_secs(6);
 /// How long a first ctrl+x (or Esc on typed text) waits for the second.
@@ -57,12 +58,6 @@ fn ends_reply(key: &KeyEvent) -> bool {
 
 fn header_id(key: &str) -> String {
     format!("{HEADER}{key}")
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +118,52 @@ struct Starting {
     open: bool,
 }
 
+/// A new session (machine, job) waited for until a snapshot lists it or `ATTACH_WAIT` ends.
+#[derive(Clone)]
+struct Awaited {
+    machine: String,
+    job: String,
+    since: Instant,
+}
+
+impl Awaited {
+    fn listed<'a>(&self, snap: &'a Snapshot) -> Option<&'a FleetSession> {
+        snap.sessions
+            .iter()
+            .find(|s| s.machine == self.machine && s.info.job_id == self.job)
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        now.duration_since(self.since) > ATTACH_WAIT
+    }
+}
+
+/// Whether `at` was less than `window` before `now`.
+fn within(at: Option<Instant>, now: Instant, window: Duration) -> bool {
+    at.is_some_and(|at| now.duration_since(at) < window)
+}
+
+/// Keep each wanted value on its session while the snapshot differs and `GRACE` lasts; drop it
+/// once the snapshot agrees, the session is gone or the grace is over.
+fn keep_pending<T: Clone, V: PartialEq + From<T>>(
+    pending: &mut HashMap<String, (T, Instant)>,
+    all: &mut [FleetSession],
+    now: Instant,
+    field: fn(&mut SessionInfo) -> &mut V,
+) {
+    pending.retain(|id, (want, at)| {
+        let Some(s) = all.iter_mut().find(|s| s.info.session_id == *id) else {
+            return false;
+        };
+        let (want, have) = (V::from(want.clone()), field(&mut s.info));
+        if *have == want || !within(Some(*at), now, GRACE) {
+            return false;
+        }
+        *have = want;
+        true
+    });
+}
+
 /// Changes shown before the fleet reports them, each until a snapshot agrees or `GRACE` ends.
 #[derive(Default)]
 struct Pending {
@@ -179,26 +220,22 @@ pub struct App {
     /// Position of the cursor in the list, to pick a neighbour when its row disappears.
     sel_index: usize,
     pending: Pending,
+    /// This machine's name in the fleet, from its own agent config: never taken from a report.
     agent_machine: Option<String>,
-    hostname: String,
     armed: Option<(Vec<String>, Instant)>,
     esc_armed: Option<Instant>,
     /// When a ctrl+c on an empty prompt asked for a second one to quit.
     quit_armed: Option<Instant>,
-    pending_attach: Option<(String, String, Instant)>,
+    pending_attach: Option<Awaited>,
     /// A new session shown (and selectable) before the fleet lists it.
     starting: Option<Starting>,
     /// A new session (machine, job) to select once a snapshot lists it.
-    pending_select: Option<(String, String, Instant)>,
+    pending_select: Option<Awaited>,
     swallow: Option<Swallow>,
 }
 
-fn short(host: &str) -> &str {
-    host.split('.').next().unwrap_or(host)
-}
-
 impl App {
-    pub fn new(agent_machine: Option<String>, hostname: String) -> App {
+    pub fn new(agent_machine: Option<String>) -> App {
         App {
             snap: Snapshot::default(),
             connected: false,
@@ -229,7 +266,6 @@ impl App {
             sel_index: 0,
             pending: Pending::default(),
             agent_machine,
-            hostname,
             armed: None,
             esc_armed: None,
             quit_armed: None,
@@ -240,16 +276,11 @@ impl App {
         }
     }
 
-    /// The machine this view runs on: the agent's name, else the one whose host is ours.
+    /// The machine this view runs on: the name in this machine's own agent config. A reported
+    /// host is not trusted for this, since sessions here open by running the reported Claude
+    /// Code command locally; without an agent config every machine is opened over ssh.
     pub fn local_machine(&self) -> Option<&str> {
-        if let Some(m) = &self.agent_machine {
-            return Some(m);
-        }
-        self.snap
-            .machines
-            .iter()
-            .find(|m| short(&m.host).eq_ignore_ascii_case(short(&self.hostname)))
-            .map(|m| m.name.as_str())
+        self.agent_machine.as_deref()
     }
 
     /// Claude Code's version here: the local machine's report, else what `claude --version` said.
@@ -343,43 +374,19 @@ impl App {
         }
         let all = &mut self.snap.sessions;
         let p = &mut self.pending;
-        p.pins.retain(|id, (want, at)| match info(all, id) {
-            Some(i) if i.pinned != *want && now.duration_since(*at) < GRACE => {
-                i.pinned = *want;
-                true
-            }
-            _ => false,
-        });
-        p.names.retain(|id, (want, at)| match info(all, id) {
-            Some(i) if i.name != *want && now.duration_since(*at) < GRACE => {
-                i.name = want.clone();
-                true
-            }
-            _ => false,
-        });
-        p.orders.retain(|id, (want, at)| match info(all, id) {
-            Some(i) if i.order != Some(*want) && now.duration_since(*at) < GRACE => {
-                i.order = Some(*want);
-                true
-            }
-            _ => false,
-        });
-        p.pin_orders.retain(|id, (want, at)| match info(all, id) {
-            Some(i) if i.pin_order != Some(*want) && now.duration_since(*at) < GRACE => {
-                i.pin_order = Some(*want);
-                true
-            }
-            _ => false,
-        });
+        keep_pending(&mut p.pins, all, now, |i| &mut i.pinned);
+        keep_pending(&mut p.names, all, now, |i| &mut i.name);
+        keep_pending(&mut p.orders, all, now, |i| &mut i.order);
+        keep_pending(&mut p.pin_orders, all, now, |i| &mut i.pin_order);
         p.stopped.retain(|id, at| match info(all, id) {
-            Some(i) if i.status.is_some() && now.duration_since(*at) < GRACE => {
+            Some(i) if i.status.is_some() && within(Some(*at), now, GRACE) => {
                 i.status = None;
                 true
             }
             _ => false,
         });
         p.removed
-            .retain(|id, at| info(all, id).is_some() && now.duration_since(*at) < REMOVE_GRACE);
+            .retain(|id, at| info(all, id).is_some() && within(Some(*at), now, REMOVE_GRACE));
     }
 
     /// Keep the cursor on its row; if the row is gone, take the one now at its old position
@@ -390,10 +397,7 @@ impl App {
             return;
         }
         let items = self.items();
-        let found = self
-            .selected
-            .as_deref()
-            .and_then(|sel| items.iter().position(|(id, _)| id == sel));
+        let found = self.cursor_pos(&items);
         let was_session = self
             .selected
             .as_deref()
@@ -415,22 +419,33 @@ impl App {
                 .position(|(id, _)| !id.starts_with(HEADER))
                 .or((!items.is_empty()).then_some(0)),
         };
-        if let Some(i) = idx {
-            self.sel_index = i;
+        match idx {
+            Some(i) => self.set_cursor(&items, i),
+            None => self.selected = None,
         }
-        self.selected = idx.map(|i| items[i].0.clone());
         self.peek &= self.selected_session().is_some();
         if self.renaming.as_ref().map(|(id, _)| id) != self.selected.as_ref() {
             self.renaming = None;
         }
     }
 
+    /// Where the cursor's row is in `items` (from [`Self::items`]).
+    fn cursor_pos(&self, items: &[(String, String)]) -> Option<usize> {
+        let sel = self.selected.as_deref()?;
+        items.iter().position(|(id, _)| id == sel)
+    }
+
+    /// Put the cursor on row `i` of `items`.
+    fn set_cursor(&mut self, items: &[(String, String)], i: usize) {
+        self.selected = Some(items[i].0.clone());
+        self.sel_index = i;
+    }
+
     /// Put the cursor on a row by id (when it is listed).
     pub fn select(&mut self, id: &str) {
         let items = self.items();
         if let Some(i) = items.iter().position(|(x, _)| x == id) {
-            self.selected = Some(id.to_owned());
-            self.sel_index = i;
+            self.set_cursor(&items, i);
         }
     }
 
@@ -445,20 +460,19 @@ impl App {
     pub fn status_now(&self, now: Instant) -> Option<&Status> {
         self.status
             .as_ref()
-            .filter(|s| now.duration_since(s.at) < STATUS_SHOWN)
+            .filter(|s| within(Some(s.at), now, STATUS_SHOWN))
     }
 
     /// Sessions a first ctrl+x armed for removal.
     pub fn armed(&self, now: Instant) -> &[String] {
         match &self.armed {
-            Some((ids, at)) if now.duration_since(*at) < CONFIRM_WINDOW => ids,
+            Some((ids, at)) if within(Some(*at), now, CONFIRM_WINDOW) => ids,
             _ => &[],
         }
     }
 
     pub fn esc_armed(&self, now: Instant) -> bool {
-        self.esc_armed
-            .is_some_and(|at| now.duration_since(at) < CONFIRM_WINDOW)
+        within(self.esc_armed, now, CONFIRM_WINDOW)
     }
 
     /// Show the starting row until the session it stands for is listed (or never will be).
@@ -501,55 +515,50 @@ impl App {
 
     /// Open this session as soon as it shows up in the snapshot.
     pub fn attach_when_listed(&mut self, machine: String, job_id: String, now: Instant) {
-        self.pending_attach = Some((machine, job_id, now));
+        self.pending_attach = Some(Awaited {
+            machine,
+            job: job_id,
+            since: now,
+        });
     }
 
     /// Select this new session as soon as it shows up in the snapshot.
     pub fn select_when_listed(&mut self, machine: String, job_id: String, now: Instant) {
-        self.pending_select = Some((machine, job_id, now));
+        self.pending_select = Some(Awaited {
+            machine,
+            job: job_id,
+            since: now,
+        });
         self.select_pending(now);
     }
 
     fn select_pending(&mut self, now: Instant) {
-        let Some((machine, job, since)) = self.pending_select.clone() else {
+        let Some(want) = self.pending_select.clone() else {
             return;
         };
-        let found = self
-            .snap
-            .sessions
-            .iter()
-            .find(|s| s.machine == machine && s.info.job_id == job)
-            .map(|s| {
-                (
-                    s.info.session_id.clone(),
-                    super::model::section_key(s, self.mode),
-                )
-            });
+        let found = want.listed(&self.snap).map(|s| {
+            (
+                s.info.session_id.clone(),
+                super::model::section_key(s, self.mode),
+            )
+        });
         if let Some((id, group)) = found {
             self.pending_select = None;
             self.collapsed.remove(&group);
             self.selected = Some(id);
             self.fix_selection();
-        } else if now.duration_since(since) > ATTACH_WAIT {
+        } else if want.expired(now) {
             self.pending_select = None;
         }
     }
 
     pub fn take_pending_attach(&mut self, now: Instant) -> Option<FleetSession> {
-        let (machine, job, since) = self.pending_attach.clone()?;
-        if let Some(s) = self
-            .snap
-            .sessions
-            .iter()
-            .find(|s| s.machine == machine && s.info.job_id == job)
-        {
-            self.pending_attach = None;
-            return Some(s.clone());
-        }
-        if now.duration_since(since) > ATTACH_WAIT {
+        let want = self.pending_attach.as_ref()?;
+        let found = want.listed(&self.snap).cloned();
+        if found.is_some() || want.expired(now) {
             self.pending_attach = None;
         }
-        None
+        found
     }
 
     fn step(&mut self, delta: isize) {
@@ -557,11 +566,7 @@ impl App {
         if items.is_empty() {
             return;
         }
-        let cur = self
-            .selected
-            .as_deref()
-            .and_then(|sel| items.iter().position(|(id, _)| id == sel))
-            .unwrap_or(0);
+        let cur = self.cursor_pos(&items).unwrap_or(0);
         let mut next = (cur as isize)
             .saturating_add(delta)
             .clamp(0, items.len() as isize - 1) as usize;
@@ -576,8 +581,7 @@ impl App {
             };
             next = found.unwrap_or(cur);
         }
-        self.selected = Some(items[next].0.clone());
-        self.sel_index = next;
+        self.set_cursor(&items, next);
         self.peek &= self.selected_session().is_some();
     }
 
@@ -593,11 +597,7 @@ impl App {
     /// session, back goes to its own group's header first.
     fn jump_group(&mut self, forward: bool) {
         let items = self.items();
-        let Some(cur) = self
-            .selected
-            .as_deref()
-            .and_then(|sel| items.iter().position(|(id, _)| id == sel))
-        else {
+        let Some(cur) = self.cursor_pos(&items) else {
             return;
         };
         let is_head = |i: &usize| items[*i].0.starts_with(HEADER);
@@ -607,8 +607,7 @@ impl App {
             (0..cur).rev().find(is_head)
         };
         if let Some(i) = target {
-            self.selected = Some(items[i].0.clone());
-            self.sel_index = i;
+            self.set_cursor(&items, i);
             self.peek = false;
         }
     }
@@ -701,6 +700,7 @@ impl App {
         let pin = p.pins.remove(session_id);
         p.names.remove(session_id);
         p.orders.remove(session_id);
+        p.pin_orders.remove(session_id);
         p.stopped.remove(session_id);
         p.removed.remove(session_id);
         if let Some((want, _)) = pin {
@@ -776,7 +776,8 @@ impl App {
             _ => {}
         }
         self.cleared = false;
-        let esc_armed = self.esc_armed.take().filter(|_| key.code == KeyCode::Esc);
+        let second_esc = key.code == KeyCode::Esc && self.esc_armed(now);
+        self.esc_armed = None;
         if key.code != KeyCode::Char('x') || !ctrl {
             self.armed = None;
         }
@@ -788,7 +789,7 @@ impl App {
                 return a;
             }
         }
-        self.list_key(key, now, esc_armed)
+        self.list_key(key, now, second_esc)
     }
 
     fn rename_key(&mut self, key: KeyEvent, now: Instant) -> Action {
@@ -824,14 +825,8 @@ impl App {
     fn peek_key(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if is_newline(key) || (key.code == KeyCode::Enter && self.reply.continue_line()) {
-            if is_newline(key) {
-                self.reply.insert('\n');
-            }
-            return Some(Action::None);
-        }
-        if ctrl && key.code == KeyCode::Char('v') {
-            return Some(Action::PasteImage);
+        if let Some(a) = self.newline_or_paste(key) {
+            return Some(a);
         }
         Some(match key.code {
             KeyCode::Esc => {
@@ -862,6 +857,21 @@ impl App {
             }
             _ => return self.edit_key(key),
         })
+    }
+
+    /// Keys that add a line to what is being typed ([`is_newline`], or Enter after a `\\`), and
+    /// ctrl+v for an image; `None` for any other key.
+    fn newline_or_paste(&mut self, key: KeyEvent) -> Option<Action> {
+        let input = self.editing();
+        if is_newline(key) {
+            input.insert('\n');
+            return Some(Action::None);
+        }
+        if key.code == KeyCode::Enter && input.continue_line() {
+            return Some(Action::None);
+        }
+        let paste = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('v');
+        paste.then_some(Action::PasteImage)
     }
 
     /// Readline-style editing of the active field; `None` when `key` is not an edit.
@@ -968,7 +978,7 @@ impl App {
         Some(Action::None)
     }
 
-    fn list_key(&mut self, key: KeyEvent, now: Instant, esc_armed: Option<Instant>) -> Action {
+    fn list_key(&mut self, key: KeyEvent, now: Instant, second_esc: bool) -> Action {
         if let Some(a) = self.suggestion_key(key) {
             return a;
         }
@@ -976,19 +986,13 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let has_text = !self.editing().is_empty();
-        if !self.finding
-            && (is_newline(key) || (key.code == KeyCode::Enter && self.input.continue_line()))
-        {
-            if is_newline(key) {
-                self.input.insert('\n');
+        if !self.finding {
+            if let Some(a) = self.newline_or_paste(key) {
+                return a;
             }
-            return Action::None;
-        }
-        if ctrl && key.code == KeyCode::Char('v') && !self.finding {
-            return Action::PasteImage;
         }
         if self.mode == ViewMode::Machines {
-            return self.machines_key(key, now, esc_armed);
+            return self.machines_key(key, now, second_esc);
         }
         match key.code {
             KeyCode::Char('o') if ctrl => {
@@ -1052,10 +1056,7 @@ impl App {
             KeyCode::Enter if self.input.text.trim().is_empty() => self.attach_selected(now),
             KeyCode::Enter if EXIT_COMMANDS.contains(&self.input.text.trim()) => Action::Quit,
             KeyCode::Enter => self.dispatch(alt, now),
-            KeyCode::Esc => self.escape(
-                esc_armed.is_some_and(|at| now.duration_since(at) < CONFIRM_WINDOW),
-                now,
-            ),
+            KeyCode::Esc => self.escape(second_esc, now),
             KeyCode::Char(' ') if self.input.is_empty() && !self.finding => {
                 self.peek = self.selected_session().is_some();
                 self.help = false;
@@ -1107,10 +1108,7 @@ impl App {
             self.quit_armed = None;
             return Action::None;
         }
-        if self
-            .quit_armed
-            .is_some_and(|at| now.duration_since(at) < CONFIRM_WINDOW)
-        {
+        if within(self.quit_armed, now, CONFIRM_WINDOW) {
             return Action::Quit;
         }
         self.quit_armed = Some(now);
@@ -1349,7 +1347,7 @@ impl App {
     }
 
     /// Keys on the machines screen: typing a task still works; session keys do not apply.
-    fn machines_key(&mut self, key: KeyEvent, now: Instant, esc_armed: Option<Instant>) -> Action {
+    fn machines_key(&mut self, key: KeyEvent, now: Instant, second_esc: bool) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
@@ -1359,12 +1357,7 @@ impl App {
                 self.mode = ViewMode::State;
                 self.fix_selection();
             }
-            KeyCode::Esc => {
-                return self.escape(
-                    esc_armed.is_some_and(|at| now.duration_since(at) < CONFIRM_WINDOW),
-                    now,
-                )
-            }
+            KeyCode::Esc => return self.escape(second_esc, now),
             KeyCode::Char('?') if self.input.is_empty() => self.help = !self.help,
             KeyCode::Enter if EXIT_COMMANDS.contains(&self.input.text.trim()) => {
                 return Action::Quit
@@ -1548,7 +1541,7 @@ mod tests {
     }
 
     fn app() -> App {
-        let mut a = App::new(None, "a.local".into());
+        let mut a = App::new(Some("a".into()));
         a.set_snapshot(Snapshot {
             machines: vec![
                 machine("a", "a.local", &["app"]),
@@ -1671,13 +1664,15 @@ mod tests {
     }
 
     #[test]
-    fn local_machine_comes_from_the_agent_or_the_hostname() {
+    fn local_machine_comes_only_from_the_agent_config() {
         assert_eq!(app().local_machine(), Some("a"));
-        let mut a = App::new(Some("x".into()), "b.local".into());
+        let mut a = App::new(Some("x".into()));
         a.set_snapshot(app().snap);
         assert_eq!(a.local_machine(), Some("x"));
-        let mut b = App::new(None, "nope".into());
+        // A machine reporting this machine's host name is not taken as local.
+        let mut b = App::new(None);
         b.set_snapshot(app().snap);
+        assert_eq!(b.snap.machines[0].host, "a.local");
         assert_eq!(b.local_machine(), None);
     }
 
@@ -2043,11 +2038,53 @@ mod tests {
             state: "open".into(),
             ..Default::default()
         }];
-        let l = ui::links(&a, SIZE);
+        let l = ui::hit(&a, SIZE, now, 0).links;
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].url, "https://example.com/pr/42");
         a.handle_key(key(KeyCode::Char(' ')), now);
-        assert_eq!(ui::links(&a, SIZE).len(), 2, "the peek box links it too");
+        assert_eq!(
+            ui::hit(&a, SIZE, now, 0).links.len(),
+            2,
+            "the peek box links it too"
+        );
+    }
+
+    #[test]
+    fn only_plain_web_links_are_shown_or_clicked() {
+        let (mut a, now) = (app(), Instant::now());
+        for url in [
+            "file:///etc/passwd",
+            "-a Calculator",
+            "https://x/\x1b]8;;evil",
+            "https://x/a b",
+        ] {
+            a.snap.sessions[0].info.prs = vec![crate::fleet::proto::PrInfo {
+                number: 42,
+                url: url.into(),
+                state: "open".into(),
+                ..Default::default()
+            }];
+            a.peek = false;
+            let hit = ui::hit(&a, SIZE, now, 0);
+            assert!(hit.links.is_empty(), "{url:?}");
+            a.handle_key(key(KeyCode::Char(' ')), now);
+            let hit = ui::hit(&a, SIZE, now, 0);
+            assert!(hit.links.is_empty(), "peek: {url:?}");
+            for y in 0..SIZE.height {
+                for x in 0..SIZE.width {
+                    assert!(!matches!(hit.at(x, y), Pointer::Link(_)), "{url:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_change_drops_every_pending_value() {
+        let (mut a, now) = (app(), Instant::now());
+        a.pending.pin_orders.insert("1".into(), (5, now));
+        a.pending.orders.insert("1".into(), (5, now));
+        a.change_failed("1");
+        assert!(a.pending.pin_orders.is_empty() && a.pending.orders.is_empty());
     }
 
     #[test]

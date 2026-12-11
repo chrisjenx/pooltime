@@ -205,8 +205,7 @@ impl Env {
             bin,
             home,
             xdg_config_home: var("XDG_CONFIG_HOME").filter(|p| p.is_absolute()),
-            // SAFETY: getuid has no preconditions and cannot fail.
-            uid: unsafe { libc::getuid() },
+            uid: crate::fsutil::uid(),
             timing: Timing::default(),
         })
     }

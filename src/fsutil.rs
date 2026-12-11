@@ -265,11 +265,74 @@ pub fn ensure_mode(path: &Path, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Create `dir` (and parents) with mode 0700 and tighten it to 0700 if it already existed.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    ensure_mode(dir, 0o700)
+}
+
+/// This process's real user id.
+pub fn uid() -> u32 {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    unsafe { libc::getuid() }
+}
+
+/// `dir` is a real directory (not a symlink) owned by this user, and only they can use it.
+pub fn is_private_dir(dir: &Path) -> bool {
+    private_for(dir, uid())
+}
+
+fn private_for(dir: &Path, uid: u32) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
+}
+
+/// Create `dir` (and parents) with mode 0700 if missing, then [`is_private_dir`]. An existing
+/// folder is left as it is: one that is not private stays refused.
+pub fn ensure_private_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::DirBuilderExt;
+    let _ = fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir);
+    is_private_dir(dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_private_folder_must_be_ours_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("mux");
+        assert!(ensure_private_dir(&dir), "made 0700");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!ensure_private_dir(&dir), "others can read it");
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(t.path(), &link).unwrap();
+        assert!(!is_private_dir(&link), "a symlink");
+        let mine = t.path().join("mine");
+        assert!(ensure_private_dir(&mine));
+        assert!(!private_for(&mine, uid() + 1), "someone else's");
+        assert!(!is_private_dir(&t.path().join("missing")));
+    }
+
+    #[test]
+    fn create_private_dir_tightens_an_existing_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("a/b");
+        create_private_dir(&dir).unwrap();
+        assert_eq!(mode_of(&dir), 0o700);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir(&dir).unwrap();
+        assert_eq!(mode_of(&dir), 0o700);
+    }
 
     fn mode_of(p: &Path) -> u32 {
         fs::metadata(p).unwrap().permissions().mode() & 0o777

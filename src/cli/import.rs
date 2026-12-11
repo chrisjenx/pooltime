@@ -33,10 +33,7 @@ pub struct BroArgs {
 
 pub async fn run(paths: &Paths, cmd: ImportCmd) -> anyhow::Result<i32> {
     let ImportCmd::Bro(args) = cmd;
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .context("HOME is not set")?;
+    let home = crate::config::home_dir().context("HOME is not set")?;
     let pool = args
         .bro_pool
         .unwrap_or_else(|| home.join(".claude-max-pool"));

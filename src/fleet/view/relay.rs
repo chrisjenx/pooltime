@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::model::{shows_agent_view, strip_ansi};
+use crate::util::shell_quote;
 
 pub const DETACH_KEY: u8 = 0x1d;
 const LEFT_KEYS: [&[u8]; 2] = [b"\x1b[D", b"\x1bOD"];
@@ -44,37 +45,56 @@ const NUDGE_SETTLE: Duration = Duration::from_millis(200);
 const WARM_EVERY: Duration = Duration::from_secs(5 * 60);
 const RESET_MODES: &[u8] = b"\x1b[<9u\x1b[>4;0m\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1l\x1b[?25h\x1b[0m";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum End {
     /// Ctrl+] (or the input closed).
     Detached,
     /// `←` left the session: at an empty prompt at once, else once agent view showed (and Esc
     /// was sent to leave `claude attach`).
     Returned,
-    /// The child ended.
-    Exited,
+    /// The child ended, leaving this last line on screen (for explaining an attach that ended
+    /// at once: "No session matching …").
+    Exited(String),
 }
 
-/// `ssh [MUX] -t TARGET 'cd CWD 2>/dev/null; CLAUDE attach ID'`: the session's own directory
-/// first, since agent view opened in an untrusted directory asks for workspace trust. `mux` is
-/// [`ssh_mux_opts`].
+/// The words of a machine's reported Claude Code command, when each is plain
+/// (`[A-Za-z0-9_./=@:+%,-]`, single spaces between) and the first is not an option: an agent must
+/// not be able to slip shell syntax or options into what the viewer runs. `env A=1 claude` passes.
+pub fn claude_words(claude_cmd: &str) -> Option<Vec<&str>> {
+    let plain = |w: &str| {
+        w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./=@:+%,-".contains(c))
+    };
+    let words: Vec<&str> = claude_cmd.split(' ').filter(|w| !w.is_empty()).collect();
+    let first_ok = words.first().is_some_and(|w| !w.starts_with('-'));
+    (first_ok && words.iter().all(|w| plain(w))).then_some(words)
+}
+
+/// `ssh [MUX] -t TARGET 'cd CWD 2>/dev/null; CLAUDE attach ID'`, every word quoted: the session's
+/// own directory first, since agent view opened in an untrusted directory asks for workspace
+/// trust. `mux` is [`ssh_mux_opts`]. None when the command is not plain ([`claude_words`]).
 pub fn ssh_argv(
     mux: &[String],
     ssh: &str,
     cwd: &str,
     claude_cmd: &str,
     job_id: &str,
-) -> Vec<String> {
+) -> Option<Vec<String>> {
     let cwd = if cwd.is_empty() { "." } else { cwd };
+    let claude: Vec<String> = claude_words(claude_cmd)?
+        .into_iter()
+        .map(shell_quote)
+        .collect();
     let remote = format!(
-        "cd {} 2>/dev/null; {claude_cmd} attach {}",
+        "cd {} 2>/dev/null; {} attach {}",
         shell_quote(cwd),
+        claude.join(" "),
         shell_quote(job_id)
     );
     let mut argv = vec!["ssh".to_string()];
     argv.extend(mux.iter().cloned());
     argv.extend(["-t".into(), "--".into(), ssh.into(), remote]);
-    argv
+    Some(argv)
 }
 
 /// Whether a machine's reported ssh target is a plain `[user@]host`: an agent must not be able
@@ -93,11 +113,9 @@ pub fn ssh_target_ok(target: &str) -> bool {
 pub fn ssh_mux_opts() -> Vec<String> {
     static OPTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     OPTS.get_or_init(|| {
-        // SAFETY: getuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::getuid() };
         // Short and fixed: a control socket's path must fit in 104 bytes.
-        let dir = PathBuf::from(format!("/tmp/pooltime-ssh-{uid}"));
-        if !private_dir(&dir, uid) {
+        let dir = PathBuf::from(format!("/tmp/pooltime-ssh-{}", crate::fsutil::uid()));
+        if !crate::fsutil::ensure_private_dir(&dir) {
             return Vec::new();
         }
         [
@@ -110,14 +128,6 @@ pub fn ssh_mux_opts() -> Vec<String> {
         .collect()
     })
     .clone()
-}
-
-/// `dir` exists, is a real directory owned by `uid`, and only they can use it.
-pub fn private_dir(dir: &Path, uid: u32) -> bool {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
-    std::fs::symlink_metadata(dir)
-        .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
 }
 
 /// Open the shared ssh connection to `target` in the background, so the first attach there is
@@ -160,10 +170,14 @@ pub fn warm_ssh(target: &str) {
     });
 }
 
-pub fn local_argv(claude_cmd: &str, job_id: &str) -> Vec<String> {
-    let mut argv: Vec<String> = claude_cmd.split_whitespace().map(String::from).collect();
+/// `CLAUDE attach ID` run here; None when the command is not plain ([`claude_words`]).
+pub fn local_argv(claude_cmd: &str, job_id: &str) -> Option<Vec<String>> {
+    let mut argv: Vec<String> = claude_words(claude_cmd)?
+        .into_iter()
+        .map(String::from)
+        .collect();
     argv.extend(["attach".into(), job_id.into()]);
-    argv
+    Some(argv)
 }
 
 /// Ctrl+] as typed: the raw byte, or its kitty keyboard protocol form (`CSI 93;5u`, with any
@@ -173,10 +187,6 @@ fn is_detach(data: &[u8]) -> bool {
         || [&b"\x1b[93;5u"[..], b"\x1b[93;5:1u"]
             .iter()
             .any(|k| data.windows(k.len()).any(|w| w == *k))
-}
-
-pub fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 fn winsize(fd: RawFd) -> Option<libc::winsize> {
@@ -270,27 +280,19 @@ fn wait_readable(fds: &mut [libc::pollfd], timeout_ms: i32) {
 
 /// Run `argv` in a fresh PTY, copying `input` to it and its output to `output` until the user
 /// detaches, `←` returns to agent view, or the child ends. `size_from` is the terminal whose size
-/// the PTY follows (re-read when `winch` is set).
+/// the PTY follows (re-read when `winch` is set). `links` is where a remote session's file paths
+/// point ([`super::links::rewrite`]).
 pub fn run_pty(
     argv: &[String],
     cwd: Option<&Path>,
-    input: RawFd,
-    output: RawFd,
-    size_from: Option<RawFd>,
-    winch: Option<&AtomicBool>,
+    io: PtyIo,
     hold: bool,
+    links: Option<&str>,
 ) -> io::Result<End> {
-    let (master, slave) = open_pty(size_from.and_then(winsize))?;
+    let (master, slave) = open_pty(io.size_from.and_then(winsize))?;
     let mut child = spawn(argv, cwd, slave)?;
     let hold_until = hold.then(|| Instant::now() + HOLD_MAX);
-    let (end, leave) = match pump(
-        master.as_raw_fd(),
-        input,
-        output,
-        size_from,
-        winch,
-        hold_until,
-    ) {
+    let (end, leave) = match pump(master.as_raw_fd(), io, hold_until, links) {
         Ok((end, leave)) => (Ok(end), leave),
         Err(e) => (Err(e), None),
     };
@@ -336,14 +338,28 @@ fn drain_until(m: RawFd, child: &mut Child, deadline: Instant) {
 /// order, after the relay has returned. `None` hangs up at once.
 type Leave = Option<Vec<&'static [u8]>>;
 
+/// The relay's ends: keys come from `input`, the session goes to `output`; `size_from` is the
+/// terminal whose size the PTY follows (re-read when `winch` is set).
+#[derive(Clone, Copy)]
+pub struct PtyIo<'a> {
+    pub input: RawFd,
+    pub output: RawFd,
+    pub size_from: Option<RawFd>,
+    pub winch: Option<&'a AtomicBool>,
+}
+
 fn pump(
     m: RawFd,
-    input: RawFd,
-    output: RawFd,
-    size_from: Option<RawFd>,
-    winch: Option<&AtomicBool>,
+    io: PtyIo,
     mut hold_until: Option<Instant>,
+    links: Option<&str>,
 ) -> io::Result<(End, Leave)> {
+    let PtyIo {
+        input,
+        output,
+        size_from,
+        winch,
+    } = io;
     let (rows, cols) = size_from
         .and_then(winsize)
         .map_or((24, 80), |w| (w.ws_row, w.ws_col));
@@ -353,8 +369,7 @@ fn pump(
     let mut buf = vec![0u8; 65536];
     let mut carry: Vec<u8> = Vec::new();
     let mut cap = Capture::open();
-    let links = LINK_BASE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let point = |b: &[u8]| match &links {
+    let point = |b: &[u8]| match links {
         Some(base) => super::links::rewrite(b, base),
         None => b.to_vec(),
     };
@@ -454,11 +469,7 @@ fn pump(
         if fds[1].revents != 0 {
             let n = match read_fd(m, &mut buf) {
                 Ok(n) if n > 0 => n,
-                _ => {
-                    *EXIT_TEXT.lock().unwrap_or_else(|e| e.into_inner()) =
-                        last_line(screen.screen());
-                    return Ok((End::Exited, None));
-                }
+                _ => return Ok((End::Exited(last_line(screen.screen())), None)),
             };
             let out = &buf[..n];
             cap.child(out);
@@ -728,13 +739,6 @@ pub fn debug_log(line: &str) {
     }
 }
 
-/// The last line the child left on screen when it exited, for explaining an attach that ended
-/// at once ("No session matching …").
-static EXIT_TEXT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-
-/// While a remote session is open: where its file paths should point ([`super::links`]).
-static LINK_BASE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
 fn last_line(screen: &vt100::Screen) -> String {
     let (_, cols) = screen.size();
     screen
@@ -743,11 +747,6 @@ fn last_line(screen: &vt100::Screen) -> String {
         .filter(|r| !r.is_empty())
         .last()
         .unwrap_or_default()
-}
-
-/// What the child last printed before it exited (empty if it did not exit by itself).
-pub fn take_exit_text() -> String {
-    std::mem::take(&mut *EXIT_TEXT.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 static WINCH: AtomicBool = AtomicBool::new(false);
@@ -768,8 +767,7 @@ pub fn settle_input() {
 
 /// Attach on the real terminal: raw mode and window-size sync around `run_pty`, everything
 /// restored afterwards. The caller runs [`settle_input`] once it has redrawn.
-pub fn attach(argv: &[String], cwd: Option<&Path>, links: Option<String>) -> io::Result<End> {
-    *LINK_BASE.lock().unwrap_or_else(|e| e.into_inner()) = links;
+pub fn attach(argv: &[String], cwd: Option<&Path>, links: Option<&str>) -> io::Result<End> {
     // SAFETY: plain termios/sigaction calls on fd 0 with zeroed, then filled, structs.
     let (saved, old_winch) = unsafe {
         let mut saved: libc::termios = std::mem::zeroed();
@@ -786,7 +784,13 @@ pub fn attach(argv: &[String], cwd: Option<&Path>, links: Option<String>) -> io:
         (have_tty.then_some(saved), old)
     };
     let started = Instant::now();
-    let res = run_pty(argv, cwd, 0, 1, Some(0), Some(&WINCH), true);
+    let tty = PtyIo {
+        input: 0,
+        output: 1,
+        size_from: Some(0),
+        winch: Some(&WINCH),
+    };
+    let res = run_pty(argv, cwd, tty, true, links);
     debug_log(&format!(
         "attach {argv:?} cwd={cwd:?} -> {res:?} after {:?}",
         started.elapsed()
@@ -858,7 +862,16 @@ mod tests {
         input: RawFd,
         output: RawFd,
     ) -> std::thread::JoinHandle<io::Result<End>> {
-        std::thread::spawn(move || run_pty(&argv, None, input, output, None, None, false))
+        std::thread::spawn(move || run_pty(&argv, None, plain_io(input, output), false, None))
+    }
+
+    fn plain_io(input: RawFd, output: RawFd) -> PtyIo<'static> {
+        PtyIo {
+            input,
+            output,
+            size_from: None,
+            winch: None,
+        }
     }
 
     #[test]
@@ -883,7 +896,7 @@ mod tests {
         let (input, output) = (pipe(), pipe());
         let h = std::thread::spawn({
             let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
-            move || run_pty(&sh(&script), None, i, o, None, None, true)
+            move || run_pty(&sh(&script), None, plain_io(i, o), true, None)
         });
         let got = read_until(output.r.as_raw_fd(), "DONE");
         write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
@@ -907,7 +920,7 @@ mod tests {
         let (input, output) = (pipe(), pipe());
         let h = std::thread::spawn({
             let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
-            move || run_pty(&sh(&script), None, i, o, None, None, true)
+            move || run_pty(&sh(&script), None, plain_io(i, o), true, None)
         });
         let got = read_until(output.r.as_raw_fd(), "DONE");
         write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
@@ -940,7 +953,7 @@ mod tests {
         );
         write_all_fd(input.w.as_raw_fd(), b"hi\n").unwrap();
         assert!(read_until(output.r.as_raw_fd(), "got:hi").contains("got:hi"));
-        assert_eq!(h.join().unwrap().unwrap(), End::Exited);
+        assert_eq!(h.join().unwrap().unwrap(), End::Exited("got:hi".into()));
     }
 
     #[test]
@@ -1118,25 +1131,51 @@ mod tests {
     #[test]
     fn commands_are_built_for_local_and_ssh() {
         assert_eq!(
-            local_argv("env A=1 claude", "ab12"),
+            local_argv("env A=1 claude", "ab12").unwrap(),
             ["env", "A=1", "claude", "attach", "ab12"]
         );
         assert_eq!(
-            ssh_argv(&[], "me@mini", "/r/it's here", "claude", "ab12"),
+            ssh_argv(&[], "me@mini", "/r/it's here", "claude", "ab12").unwrap(),
             [
                 "ssh",
                 "-t",
                 "--",
                 "me@mini",
-                "cd '/r/it'\\''s here' 2>/dev/null; claude attach 'ab12'"
+                "cd '/r/it'\\''s here' 2>/dev/null; 'claude' attach 'ab12'"
             ]
         );
-        assert!(ssh_argv(&[], "h", "", "c", "j")[4].starts_with("cd '.' "));
+        assert!(ssh_argv(&[], "h", "", "c", "j").unwrap()[4].starts_with("cd '.' "));
         let mux = vec!["-o".to_string(), "ControlMaster=auto".into()];
         assert_eq!(
-            ssh_argv(&mux, "h", "/r", "c", "j")[..6],
+            ssh_argv(&mux, "h", "/r", "c", "j").unwrap()[..6],
             ["ssh", "-o", "ControlMaster=auto", "-t", "--", "h"]
         );
+        let cmd = "env CLAUDE_CONFIG_DIR=/Users/me/.claude-fleet /opt/bin/claude";
+        assert!(ssh_argv(&[], "h", "/r", cmd, "j").unwrap()[4].ends_with(
+            "; 'env' 'CLAUDE_CONFIG_DIR=/Users/me/.claude-fleet' '/opt/bin/claude' attach 'j'"
+        ));
+    }
+
+    #[test]
+    fn only_plain_claude_commands_are_run() {
+        assert_eq!(claude_words("  claude  --x "), Some(vec!["claude", "--x"]));
+        for bad in [
+            "",
+            "  ",
+            "-oops claude",
+            "claude; rm -rf /",
+            "claude $(id)",
+            "claude `id`",
+            "claude\nid",
+            "claude\tx",
+            "claude > /tmp/x",
+            "it's",
+            "~/bin/claude",
+        ] {
+            assert_eq!(claude_words(bad), None, "{bad:?}");
+            assert_eq!(local_argv(bad, "j"), None, "{bad:?}");
+            assert_eq!(ssh_argv(&[], "h", "/r", bad, "j"), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -1155,21 +1194,5 @@ mod tests {
         assert!(is_detach(b"x\x1b[93;5:1u"));
         assert!(!is_detach(b"\x1b[93u"));
         assert!(!is_detach(b"plain"));
-    }
-
-    #[test]
-    fn the_mux_folder_must_be_private_and_ours() {
-        use std::os::unix::fs::PermissionsExt;
-        // SAFETY: getuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::getuid() };
-        let t = tempfile::tempdir().unwrap();
-        let dir = t.path().join("mux");
-        assert!(private_dir(&dir, uid), "made 0700");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(!private_dir(&dir, uid), "others can read it");
-        let link = t.path().join("link");
-        std::os::unix::fs::symlink(t.path(), &link).unwrap();
-        assert!(!private_dir(&link, uid), "a symlink");
-        assert!(!private_dir(&t.path().join("x"), uid + 1), "someone else's");
     }
 }

@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::fleet::proto::ShareStatus;
+use crate::fsutil::{atomic_write, guarded_patch, Patch, WriteOutcome};
+use crate::util::now_ms;
 
 /// A rule for every Claude Code session on every machine (rules are shared): persisted paths
 /// that fit any machine, so nothing needs rewriting.
@@ -27,13 +29,16 @@ outside the repository. Never write an absolute path containing a home directory
 /// Stands for the home directory in shared copies, so paths fit every machine.
 pub const HOME_MARK: &str = "@@POOLTIME_HOME@@";
 
+/// The home directory as shared paths use it: UTF-8, without a trailing `/`, and neither empty
+/// nor `/` (an empty match would put a marker between every character).
+fn normalize_home(home: &Path) -> Option<String> {
+    let home = home.to_str()?.trim_end_matches('/');
+    (!home.is_empty()).then(|| home.to_owned())
+}
+
 /// `text` with each whole `home` path (not `/home/me` inside `/home/media`) swapped for
-/// [`HOME_MARK`]; unchanged when `home` is empty or `/`.
+/// [`HOME_MARK`]. `home` comes from [`normalize_home`].
 fn mark_home(text: &str, home: &str) -> String {
-    let home = home.trim_end_matches('/');
-    if home.is_empty() {
-        return text.to_owned();
-    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(home) {
@@ -125,20 +130,32 @@ pub struct SharedRepo {
 }
 
 impl Sharer {
-    /// `pooltime_dir` keeps the sync state and backups of what sharing replaced.
+    /// `pooltime_dir` keeps the sync state and backups of what sharing replaced. `None` when
+    /// `$HOME` is unset or unusable: home paths in shared files could not be swapped.
     pub fn new(
         cfg: ShareConfig,
         config_dir: PathBuf,
-        home: String,
         machine: String,
         pooltime_dir: &Path,
-    ) -> Sharer {
+    ) -> Option<Sharer> {
+        let home = crate::config::home_dir()?;
+        Self::with_home(cfg, config_dir, &home, machine, pooltime_dir)
+    }
+
+    fn with_home(
+        cfg: ShareConfig,
+        config_dir: PathBuf,
+        home: &Path,
+        machine: String,
+        pooltime_dir: &Path,
+    ) -> Option<Sharer> {
+        let home = normalize_home(home)?;
         let state_file = pooltime_dir.join("share-base.json");
         let state = std::fs::read_to_string(&state_file)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
-        Sharer {
+        Some(Sharer {
             cfg,
             config_dir,
             home,
@@ -146,7 +163,7 @@ impl Sharer {
             state_file,
             backup_dir: pooltime_dir.join("share-backup"),
             state,
-        }
+        })
     }
 
     /// Link and sync everything once.
@@ -274,11 +291,7 @@ impl Sharer {
         if let Some(p) = self.state_file.parent() {
             std::fs::create_dir_all(p)?;
         }
-        write_atomic(
-            &self.state_file,
-            &serde_json::to_vec_pretty(&self.state)?,
-            None,
-        )
+        write_atomic(&self.state_file, &serde_json::to_vec_pretty(&self.state)?)
     }
 
     /// Make `local` a symlink to `shared`. What `local` held is copied in first (never over
@@ -430,7 +443,7 @@ impl Sharer {
         if let Some(p) = ctx.shared.parent() {
             std::fs::create_dir_all(p)?;
         }
-        write_atomic(ctx.shared, text.as_bytes(), None)?;
+        write_atomic(ctx.shared, text.as_bytes())?;
         // Keep the edit's time, so a later conflict compares when each side was edited.
         if let Some(t) = mtime(ctx.local) {
             let _ = std::fs::File::options()
@@ -442,22 +455,26 @@ impl Sharer {
     }
 
     /// Write the shared copy here unless Claude Code changed the file since it was read (then
-    /// the next pass picks that change up): false when skipped.
+    /// the next pass picks that change up): false when skipped. An existing file keeps its mode.
     fn write_local(&self, ctx: &FileSync<'_>, shared: &str) -> Result<bool> {
-        let current = read_opt(ctx.local)?;
-        if current.as_deref() != ctx.read_local {
-            return Ok(false);
-        }
-        let text = self.shared_to_local(shared, current.as_deref(), ctx.json)?;
         if let Some(p) = ctx.local.parent() {
             std::fs::create_dir_all(p)?;
         }
-        let mode = std::fs::metadata(ctx.local).ok().map(|m| {
-            use std::os::unix::fs::PermissionsExt;
-            m.permissions().mode()
-        });
-        write_atomic(ctx.local, text.as_bytes(), mode)?;
-        Ok(true)
+        let mut skipped = false;
+        let outcome = guarded_patch(ctx.local, 0o600, 0, |current| {
+            let current = current
+                .map(std::str::from_utf8)
+                .transpose()
+                .with_context(|| format!("reading {}", ctx.local.display()))?;
+            if current != ctx.read_local {
+                skipped = true;
+                return Ok(Patch::Unchanged);
+            }
+            let text = self.shared_to_local(shared, current, ctx.json)?;
+            Ok(Patch::Write(text.into_bytes()))
+        })
+        .with_context(|| format!("writing {}", ctx.local.display()))?;
+        Ok(outcome != WriteOutcome::GaveUp && !skipped)
     }
 
     /// Keep a copy that lost to the other side under `conflicts/` in the share.
@@ -465,7 +482,7 @@ impl Sharer {
         let kept = format!("conflicts/{rel}.{}.{}", self.machine, now_ms());
         let at = self.cfg.dir.join(&kept);
         std::fs::create_dir_all(at.parent().unwrap_or(&self.cfg.dir))?;
-        write_atomic(&at, text.as_bytes(), None)?;
+        write_atomic(&at, text.as_bytes())?;
         Ok(kept)
     }
 
@@ -636,11 +653,10 @@ fn merge_text(base: &str, ours: &str, theirs: &str) -> Option<String> {
         write("base", base)?,
         write("theirs", theirs)?,
     );
-    let out = std::process::Command::new("git")
+    let out = crate::fleet::git::command()
         .arg("merge-file")
         .arg("-p")
         .args([&o, &b, &t])
-        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
@@ -661,9 +677,21 @@ enum Sync {
     Conflict(String),
 }
 
+/// A plugin id as `claude plugin install` takes it: `name@marketplace`, each part ASCII letters,
+/// digits, `-`, `_` or `.` and starting with a letter or digit, so it can never read as a flag.
+fn valid_plugin_id(id: &str) -> bool {
+    let part = |p: &str| {
+        p.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    id.split_once('@')
+        .is_some_and(|(name, market)| part(name) && part(market))
+}
+
 /// Plugins the (shared) settings enable that aren't installed here for the user, as
 /// `name@marketplace`: installing them is how plugins reach every machine, since installs record
-/// machine paths.
+/// machine paths. Ids come from settings other machines wrote, so malformed ones are dropped.
 pub fn missing_plugins(config_dir: &Path) -> Vec<String> {
     let read = |p: PathBuf| -> Value {
         std::fs::read_to_string(p)
@@ -682,7 +710,7 @@ pub fn missing_plugins(config_dir: &Path) -> Vec<String> {
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(id, on)| on.as_bool() == Some(true) && !has(id))
+        .filter(|(id, on)| on.as_bool() == Some(true) && valid_plugin_id(id) && !has(id))
         .map(|(id, _)| id.clone())
         .collect()
 }
@@ -709,27 +737,9 @@ fn mtime(p: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis())
-}
-
 /// Write via a temporary file in the same folder, so readers never see half a file.
-fn write_atomic(p: &Path, body: &[u8], mode: Option<u32>) -> Result<()> {
-    use std::io::Write;
-    let dir = p.parent().unwrap_or(Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(body)?;
-    if let Some(m) = mode {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(m))?;
-    }
-    tmp.persist(p)
-        .map_err(|e| e.error)
-        .with_context(|| format!("writing {}", p.display()))?;
-    Ok(())
+fn write_atomic(p: &Path, body: &[u8]) -> Result<()> {
+    atomic_write(p, body, 0o600).with_context(|| format!("writing {}", p.display()))
 }
 
 /// Copy files of `from` that `to` lacks (never overwriting), keeping the layout.
@@ -811,17 +821,18 @@ mod tests {
 
     fn sharer(f: &Fx, i: usize, seed: bool) -> Sharer {
         let home = &f.homes[i];
-        Sharer::new(
+        Sharer::with_home(
             ShareConfig {
                 dir: f.share.clone(),
                 seed,
                 ..Default::default()
             },
             home.join(".claude"),
-            home.to_string_lossy().into_owned(),
+            home,
             ["laptop", "mini"][i].into(),
             &home.join(".pooltime"),
         )
+        .unwrap()
     }
 
     fn write(p: &Path, t: &str) {
@@ -1055,7 +1066,7 @@ mod tests {
         let c = f.homes[1].join(".claude");
         write(
             &c.join("settings.json"),
-            r#"{"enabledPlugins":{"a@m":true,"b@m":true,"c@m":false,"d@m":true}}"#,
+            r#"{"enabledPlugins":{"a@m":true,"b@m":true,"c@m":false,"d@m":true,"-x@m":true,"e@-m":true,"bare":true,"":true,"f@m@n":true,"g h@m":true}}"#,
         );
         write(
             &c.join("plugins/installed_plugins.json"),
@@ -1088,9 +1099,39 @@ mod tests {
             mark_home("/home/me/x /home/media/y \"/home/me\"", "/home/me"),
             format!("{m}/x /home/media/y \"{m}\"")
         );
-        assert_eq!(mark_home("/home/me/x", "/home/me/"), format!("{m}/x"));
-        // No home: nothing to mark, rather than a marker between every character.
-        assert_eq!(mark_home("abc", ""), "abc");
-        assert_eq!(mark_home("abc", "/"), "abc");
+        // No usable home: no sharer, rather than a marker between every character.
+        assert_eq!(normalize_home(Path::new("")), None);
+        assert_eq!(normalize_home(Path::new("/")), None);
+        assert_eq!(normalize_home(Path::new("//")), None);
+        assert_eq!(
+            normalize_home(Path::new("/home/me/")).as_deref(),
+            Some("/home/me")
+        );
+        assert!(Sharer::with_home(
+            ShareConfig::default(),
+            "/c".into(),
+            Path::new("/"),
+            "m".into(),
+            Path::new("/p")
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_trailing_slash_home_round_trips_without_doubled_slashes() {
+        let f = fx();
+        let home = format!("{}/", f.homes[0].display());
+        let s = Sharer::with_home(
+            ShareConfig::default(),
+            f.homes[0].join(".claude"),
+            Path::new(&home),
+            "laptop".into(),
+            &f.homes[0].join(".pooltime"),
+        )
+        .unwrap();
+        let local = format!("{}/x", f.homes[0].display());
+        let shared = s.local_to_shared(&local, false).unwrap();
+        assert_eq!(shared, format!("{HOME_MARK}/x"));
+        assert_eq!(s.shared_to_local(&shared, None, false).unwrap(), local);
     }
 }

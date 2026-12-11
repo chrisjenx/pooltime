@@ -394,13 +394,9 @@ pub fn age(now_ms: u64, since: Option<u64>) -> String {
     let Some(start) = since else {
         return String::new();
     };
-    let secs = now_ms.saturating_sub(start) / 1000;
-    match secs {
-        0..=59 => format!("{secs}s"),
-        60..=3599 => format!("{}m", secs / 60),
-        3600..=86399 => format!("{}h", secs / 3600),
-        _ => format!("{}d", secs / 86400),
-    }
+    crate::util::human_duration(std::time::Duration::from_millis(
+        now_ms.saturating_sub(start),
+    ))
 }
 
 /// Colour family of a PR in the list and the peek box.

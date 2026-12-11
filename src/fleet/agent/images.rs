@@ -39,11 +39,7 @@ pub fn attach(dir: &Path, text: &str, images: &[PastedImage]) -> anyhow::Result<
         if bytes.len() > MAX_IMAGE {
             bail!("image #{} is over {} MB", img.id, MAX_IMAGE >> 20);
         }
-        let name = format!(
-            "{}-{}.{ext}",
-            hex::encode(rand::random::<[u8; 8]>()),
-            img.id
-        );
+        let name = format!("{}-{}.{ext}", crate::util::random_hex(8), img.id);
         let path = dir.join(name);
         crate::fsutil::atomic_write(&path, &bytes, 0o600)
             .with_context(|| format!("save image #{}", img.id))?;
@@ -53,19 +49,11 @@ pub fn attach(dir: &Path, text: &str, images: &[PastedImage]) -> anyhow::Result<
 }
 
 fn make_private(dir: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    let _ = std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir);
-    let meta =
-        std::fs::symlink_metadata(dir).with_context(|| format!("create {}", dir.display()))?;
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-        bail!("{} is not a private folder of this user", dir.display());
+    if crate::fsutil::ensure_private_dir(dir) {
+        return Ok(());
     }
-    Ok(())
+    std::fs::symlink_metadata(dir).with_context(|| format!("create {}", dir.display()))?;
+    bail!("{} is not a private folder of this user", dir.display());
 }
 
 #[cfg(test)]

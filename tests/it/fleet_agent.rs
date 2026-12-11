@@ -1,7 +1,6 @@
 //! The fleet agent against the real fleet server (own runtime, real TLS on loopback) and a fake
 //! `claude` shell script.
 
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +13,7 @@ use pooltime::fleet::server::{self, FleetState, Settings};
 use pooltime::fleet::tls;
 use serde_json::{json, Value};
 
-use crate::support::procs;
+use crate::support::{eventually, procs};
 
 struct Server {
     dir: Arc<tempfile::TempDir>,
@@ -152,20 +151,6 @@ impl View {
             .await
             .unwrap()
     }
-}
-
-async fn eventually<F, Fut>(what: &str, mut check: F)
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = bool>,
-{
-    for _ in 0..150 {
-        if check().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("timed out waiting for {what}");
 }
 
 const FAKE_CLAUDE: &str = r#"echo "$PWD|$*" >> "$FAKE_DIR/calls.log"

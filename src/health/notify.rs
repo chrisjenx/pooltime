@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, Context};
 
@@ -165,23 +165,13 @@ impl Notifier for SystemNotifier {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let mut child = spawn_retrying(&mut cmd).with_context(|| format!("running {name}"))?;
-        let deadline = Instant::now() + self.timeout;
-        loop {
-            if let Some(status) = child
-                .try_wait()
-                .with_context(|| format!("waiting for {name}"))?
-            {
-                if !status.success() {
-                    bail!("{name} exited with {status}");
-                }
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("{name} timed out after {:?}", self.timeout);
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        let status =
+            crate::util::wait_with_deadline(&mut child, self.timeout, Duration::from_millis(20))
+                .with_context(|| format!("waiting for {name}"))?;
+        match status {
+            None => bail!("{name} timed out after {:?}", self.timeout),
+            Some(status) if !status.success() => bail!("{name} exited with {status}"),
+            Some(_) => Ok(()),
         }
     }
 }
@@ -359,7 +349,7 @@ mod tests {
         std::fs::write(&p, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
         let mut n = SystemNotifier::new(bin.path(), false);
         n.timeout = Duration::from_millis(200);
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         let e = n.notify(&note()).unwrap_err();
         assert!(e.to_string().contains("timed out"), "{e}");
         assert!(started.elapsed() < Duration::from_secs(5));

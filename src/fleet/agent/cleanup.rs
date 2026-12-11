@@ -8,24 +8,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::bail;
 
 use super::config::{CacheConfig, CleanupConfig};
-use super::resources::{dir_size, disk_usage, human_bytes, mem_total};
+use super::resources::{dir_size, disk_usage, mem_total};
 use super::worktrees::{self, keep_reasons, removal_reason, Worktree};
 use crate::fleet::claude::ClaudeCli;
 use crate::fleet::proto::{Cleanup, Resources, SessionInfo, WorktreeInfo};
+use crate::util::human_bytes;
 
 /// Removals kept for the report, newest first.
 pub const MAX_CLEANED: usize = 20;
-
-pub fn unix_ms(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-}
 
 pub fn min_idle(policy: &CleanupConfig) -> Duration {
     Duration::from_secs(policy.worktree_idle_hours.saturating_mul(3600))
@@ -85,7 +75,7 @@ impl Tracker {
         policy: &CleanupConfig,
         now: SystemTime,
     ) -> Resources {
-        let disk = home().and_then(|h| disk_usage(&h));
+        let disk = crate::config::home_dir().and_then(|h| disk_usage(&h));
         let cwds = session_cwds(sessions);
         let min_idle = min_idle(policy);
         let worktrees: Vec<WorktreeInfo> = self
@@ -186,8 +176,7 @@ fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
 
 #[cfg(not(target_os = "linux"))]
 fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
-    // SAFETY: getuid has no preconditions.
-    let uid = unsafe { libc::getuid() };
+    let uid = crate::fsutil::uid();
     let out = std::process::Command::new("lsof")
         .args(["-w", "-a", "-u", &uid.to_string(), "-d", "cwd", "-Fn"])
         .stdin(std::process::Stdio::null())
@@ -269,7 +258,7 @@ pub fn run_pass(
             match remove_worktree(&wt, cwds.unwrap_or(&[]), min_idle) {
                 Ok(()) => {
                     let c = Cleanup {
-                        at: unix_ms(SystemTime::now()),
+                        at: crate::util::now_ms(),
                         path: wt.path.to_string_lossy().into_owned(),
                         bytes: bytes.unwrap_or(0),
                         reason: removal_reason(idle),
@@ -296,7 +285,7 @@ pub fn run_pass(
         });
     }
     for cache in &policy.caches {
-        match trim_cache(cache, home().as_deref(), dry_run) {
+        match trim_cache(cache, crate::config::home_dir().as_deref(), dry_run) {
             Ok(Some(c)) => {
                 if !dry_run {
                     for r in &c.removals {
@@ -469,7 +458,7 @@ pub fn trim_cache(
         }
         left = left.saturating_sub(bytes);
         removals.push(Cleanup {
-            at: unix_ms(SystemTime::now()),
+            at: crate::util::now_ms(),
             path: path.to_string_lossy().into_owned(),
             bytes,
             reason: reason.clone(),
@@ -489,7 +478,10 @@ pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
     let verb = if dry_run { "would remove" } else { "removed" };
     for v in &report.worktrees {
         let w = &v.worktree;
-        let size = v.bytes.map(human_bytes).unwrap_or_else(|| "?".into());
+        let size = v
+            .bytes
+            .map(|b| human_bytes(b, false))
+            .unwrap_or_else(|| "?".into());
         let branch = w.branch.as_deref().unwrap_or("(detached)");
         if v.keep.is_empty() {
             lines.push(format!(
@@ -511,14 +503,14 @@ pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
         lines.push(format!(
             "cache {}: {} over its {} cap",
             c.path.display(),
-            human_bytes(c.bytes),
-            human_bytes(c.max_bytes)
+            human_bytes(c.bytes, false),
+            human_bytes(c.max_bytes, false)
         ));
         for r in &c.removals {
             lines.push(format!(
                 "{verb}  {}  [{}]: {}",
                 r.path,
-                human_bytes(r.bytes),
+                human_bytes(r.bytes, false),
                 r.reason
             ));
         }

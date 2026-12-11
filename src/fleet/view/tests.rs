@@ -121,7 +121,10 @@ fn fleet() -> Snapshot {
 
 fn screen(app: &App, w: u16, h: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-    term.draw(|f| render(f, app, Instant::now(), NOW)).unwrap();
+    term.draw(|f| {
+        render(f, app, Instant::now(), NOW);
+    })
+    .unwrap();
     let buf = term.backend().buffer();
     (0..h)
         .map(|y| {
@@ -136,7 +139,7 @@ fn screen(app: &App, w: u16, h: u16) -> String {
 }
 
 fn app() -> App {
-    let mut a = App::new(Some("laptop".into()), "laptop.local".into());
+    let mut a = App::new(Some("laptop".into()));
     a.connected = true;
     a.local_cc = Some("2.1.333 (Claude Code)".into());
     a.set_snapshot(fleet());
@@ -181,7 +184,10 @@ fn list_screen_at_120x30() {
 
 fn rendered(app: &App, w: u16, h: u16) -> ratatui::buffer::Buffer {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-    term.draw(|f| render(f, app, Instant::now(), NOW)).unwrap();
+    term.draw(|f| {
+        render(f, app, Instant::now(), NOW);
+    })
+    .unwrap();
     term.backend().buffer().clone()
 }
 
@@ -428,14 +434,13 @@ fn a_long_quick_reply_wraps_inside_the_peek_box() {
 #[test]
 fn the_mouse_hovers_selects_opens_and_scrolls() {
     use super::app::{Action, Pointer};
-    use super::ui::pointer_at;
     use crossterm::event::{MouseButton, MouseEventKind};
     let size = ratatui::layout::Rect::new(0, 0, 120, 30);
     let mut a = app();
     let now = Instant::now();
     let buf = rendered(&a, 120, 30);
     let (_, y) = find(&buf, "api refactor");
-    let row = pointer_at(&a, size, 10, y);
+    let row = super::ui::hit(&a, size, now, NOW).at(10, y);
     assert_eq!(row, Pointer::Row("laptop-api refactor".into()));
 
     // Hovering shades the row; leaving the list clears it.
@@ -444,7 +449,11 @@ fn the_mouse_hovers_selects_opens_and_scrolls() {
         rendered(&a, 120, 30)[(10, y)].bg,
         Color::Rgb(0x30, 0x30, 0x30)
     );
-    a.handle_mouse(MouseEventKind::Moved, pointer_at(&a, size, 10, 0), now);
+    a.handle_mouse(
+        MouseEventKind::Moved,
+        super::ui::hit(&a, size, now, NOW).at(10, 0),
+        now,
+    );
     assert_eq!(a.hover, None);
 
     // A click selects; a click on the selected row opens it.
@@ -466,10 +475,35 @@ fn the_mouse_hovers_selects_opens_and_scrolls() {
     with_url.sessions[0].info.prs[0].url = "https://example.com/pr/3771".into();
     a.set_snapshot(with_url);
     assert_eq!(
-        a.handle_mouse(down, pointer_at(&a, size, x + 1, y), now),
+        a.handle_mouse(down, super::ui::hit(&a, size, now, NOW).at(x + 1, y), now),
         Action::OpenUrl("https://example.com/pr/3771".into())
     );
     // Blank lines between groups are not rows.
     let (_, working) = find(&buf, "Working");
-    assert_eq!(pointer_at(&a, size, 10, working - 1), Pointer::Nothing);
+    assert_eq!(
+        super::ui::hit(&a, size, now, NOW).at(10, working - 1),
+        Pointer::Nothing
+    );
+}
+
+#[test]
+fn suggestion_rows_are_not_list_rows_for_the_mouse_or_page_keys() {
+    use super::app::Pointer;
+    let mut a = app();
+    let full = super::ui::hit(
+        &a,
+        ratatui::layout::Rect::new(0, 0, 120, 30),
+        Instant::now(),
+        NOW,
+    )
+    .list_rows();
+    a.input.set("@");
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut hit = None;
+    term.draw(|f| hit = Some(render(f, &a, Instant::now(), NOW)))
+        .unwrap();
+    let hit = hit.unwrap();
+    let (_, y) = find(term.backend().buffer(), "  ❯ ");
+    assert_eq!(hit.at(10, y), Pointer::Nothing);
+    assert!(hit.list_rows() < full);
 }

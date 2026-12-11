@@ -14,6 +14,7 @@ use super::model::{
     summary, truncate, Entry, Head, PrTone, ViewMode,
 };
 use crate::fleet::proto::{FleetSession, PrInfo, SessionState};
+use crate::util::human_bytes;
 
 pub const ORANGE: Color = Color::Rgb(215, 119, 87);
 pub const GREY: Color = Color::Rgb(0x99, 0x99, 0x99);
@@ -235,6 +236,14 @@ pub struct Link {
     pub fg: Option<Color>,
 }
 
+/// Whether a PR link from an agent may be shown and opened: a plain web link only. Anything else
+/// could carry terminal escapes into the OSC 8 sequence, or hand the browser opener a `file://`
+/// URL or an option (`-…`).
+pub fn safe_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 /// Where `#N` sits in `line` (its column and colour), if it does.
 fn find_number(line: &Line, number: u64) -> Option<(usize, Option<Color>)> {
     let want = format!("#{number}");
@@ -249,12 +258,15 @@ fn find_number(line: &Line, number: u64) -> Option<(usize, Option<Color>)> {
 }
 
 /// The list as lines, with the row id each line belongs to (for mouse hits).
+#[derive(Default)]
 struct ListView {
-    /// (line, column, colour, PR) for each single-PR row.
-    links: Vec<(usize, usize, Option<Color>, PrInfo)>,
+    /// (line, column, colour, number, URL) for each single-PR row with a safe link.
+    links: Vec<(usize, usize, Option<Color>, u64, String)>,
     lines: Vec<Line<'static>>,
     ids: Vec<Option<String>>,
     selected_line: usize,
+    /// The group header under the cursor, for the footer.
+    selected_head: Option<Head>,
     /// Where the renamed name ends, for the terminal cursor: (line, column).
     rename_cursor: Option<(usize, usize)>,
 }
@@ -284,17 +296,10 @@ impl ListView {
     }
 }
 
-fn list_view(app: &App, width: usize, now_ms: u64) -> ListView {
+fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
     let entries = app.entries();
     let cols = columns(app, &entries, width);
-    let mut view = ListView {
-        lines: Vec::new(),
-        ids: Vec::new(),
-        selected_line: 0,
-        rename_cursor: None,
-        links: Vec::new(),
-    };
-    let now = Instant::now();
+    let mut view = ListView::default();
     let armed = app.armed(now);
     let focus = list_has_focus(app);
     for m in app.snap.machines.iter().filter(|m| !m.online) {
@@ -312,6 +317,7 @@ fn list_view(app: &App, width: usize, now_ms: u64) -> ListView {
                 let selected = app.selected.as_deref() == Some(id.as_str());
                 if selected {
                     view.selected_line = view.lines.len();
+                    view.selected_head = Some(h.clone());
                 }
                 let mut line = header_line(h, selected, selected && focus);
                 if !selected && app.hover.as_deref() == Some(id.as_str()) {
@@ -348,9 +354,10 @@ fn list_view(app: &App, width: usize, now_ms: u64) -> ListView {
                 }
                 if let [pr] = s.info.prs.as_slice() {
                     if let Some((col, fg)) =
-                        find_number(&line, pr.number).filter(|_| !pr.url.is_empty())
+                        find_number(&line, pr.number).filter(|_| safe_url(&pr.url))
                     {
-                        view.links.push((view.lines.len(), col, fg, pr.clone()));
+                        let at = view.lines.len();
+                        view.links.push((at, col, fg, pr.number, pr.url.clone()));
                     }
                 }
                 view.push(line, Some(id.clone()));
@@ -375,7 +382,7 @@ fn rule(width: u16) -> Line<'static> {
 }
 
 /// The hint line under the input, as Claude Code words it for each state.
-fn footer_text(app: &App, now: Instant) -> String {
+fn footer_text(app: &App, now: Instant, head: Option<&Head>) -> String {
     if !app.armed(now).is_empty() {
         return "ctrl+x to confirm".into();
     }
@@ -405,7 +412,7 @@ fn footer_text(app: &App, now: Instant) -> String {
     if app.mode == ViewMode::Machines {
         return "ctrl+s to switch views · ctrl+o to choose machine · esc to go back".into();
     }
-    if let Some(h) = app.selected_head() {
+    if let Some(h) = head {
         let fold = if h.collapsed {
             "enter to expand"
         } else {
@@ -420,7 +427,7 @@ fn footer_text(app: &App, now: Instant) -> String {
     "enter to open · space to reply · ctrl+x to remove · ? for shortcuts".into()
 }
 
-fn footer(app: &App, now: Instant) -> Line<'static> {
+fn footer(app: &App, now: Instant, head: Option<&Head>) -> Line<'static> {
     if let Some((name, machine)) = &app.opening {
         return Line::from(vec![
             Span::styled(
@@ -444,7 +451,7 @@ fn footer(app: &App, now: Instant) -> Line<'static> {
     if !app.connected {
         return Line::styled("  reconnecting…", Style::new().fg(AMBER));
     }
-    Line::styled(format!("  {}", footer_text(app, now)), grey())
+    Line::styled(format!("  {}", footer_text(app, now, head)), grey())
 }
 
 /// Claude Code's shortcut table (3 rows of 4), our additions folded in where it has room.
@@ -588,26 +595,6 @@ fn peek_block() -> Block<'static> {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(DARK_GREY))
         .padding(Padding::horizontal(1))
-}
-
-fn render_peek(frame: &mut Frame, area: Rect, s: &FleetSession, app: &App) {
-    let block = peek_block();
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let (lines, (line, col)) = reply_lines(app, inner.width);
-    let [text, _gap, reply] = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(1),
-        Constraint::Length(lines.len() as u16),
-    ])
-    .areas(inner);
-    frame.render_widget(Paragraph::new(peek_body(s, inner.width as usize)), text);
-    frame.render_widget(Paragraph::new(lines), reply);
-    let x = reply.x + col as u16;
-    frame.set_cursor_position((
-        x.min(reply.right().saturating_sub(1)),
-        reply.y + line as u16,
-    ));
 }
 
 /// The peek box's reply line, wrapped like the bottom input.
@@ -774,8 +761,8 @@ fn place_spans(app: &App, with_project: bool) -> Vec<Span<'static>> {
 }
 
 /// The hint row, with where a new session runs on its right while the bottom input shows.
-fn hint_row(app: &App, now: Instant, width: usize) -> Line<'static> {
-    let mut line = footer(app, now);
+fn hint_row(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'static> {
+    let mut line = footer(app, now, head);
     if app.peek || app.opening.is_some() {
         return line;
     }
@@ -813,24 +800,6 @@ fn share_text(sh: &crate::fleet::proto::ShareStatus) -> (String, bool) {
         text.push_str(&format!(" · {p}"));
     }
     (text, !sh.conflicts.is_empty() || !sh.problems.is_empty())
-}
-
-/// `1234567890` as `1.1 GB`.
-pub fn bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = n as f64;
-    let mut u = 0;
-    while v >= 1024.0 && u < UNITS.len() - 1 {
-        v /= 1024.0;
-        u += 1;
-    }
-    if u == 0 {
-        format!("{n} B")
-    } else if v >= 100.0 {
-        format!("{v:.0} {}", UNITS[u])
-    } else {
-        format!("{v:.1} {}", UNITS[u])
-    }
 }
 
 /// The machines screen: each machine's health, its sessions, worktrees and recent cleanups.
@@ -871,7 +840,7 @@ fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
         if let (Some(free), Some(total)) = (r.disk_free_bytes, r.disk_total_bytes) {
             let pct = free as f64 * 100.0 / total.max(1) as f64;
             disk_low = pct < 10.0;
-            health.push(format!("disk {} free ({pct:.0}%)", bytes(free)));
+            health.push(format!("disk {} free ({pct:.0}%)", human_bytes(free, true)));
         }
         let mut spans = vec![
             Span::styled(format!("  {glyph} "), Style::new().fg(color)),
@@ -921,7 +890,11 @@ fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
         if !r.worktrees.is_empty() {
             let total: u64 = r.worktrees.iter().filter_map(|w| w.bytes).sum();
             let removable: Vec<_> = r.worktrees.iter().filter(|w| w.removable).collect();
-            let mut text = format!("{indent}{} worktrees ({})", r.worktrees.len(), bytes(total));
+            let mut text = format!(
+                "{indent}{} worktrees ({})",
+                r.worktrees.len(),
+                human_bytes(total, true)
+            );
             if !removable.is_empty() {
                 let reclaim = r
                     .reclaimable_bytes
@@ -929,7 +902,7 @@ fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
                 text.push_str(&format!(
                     " · {} safe to remove ({})",
                     removable.len(),
-                    bytes(reclaim)
+                    human_bytes(reclaim, true)
                 ));
             }
             let dirty = r.worktrees.iter().filter(|w| w.dirty || w.unpushed).count();
@@ -951,7 +924,7 @@ fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
                 format!(
                     "{indent}cleaned {name} {} ago ({}, {})",
                     age(now_ms, Some(c.at)),
-                    bytes(c.bytes),
+                    human_bytes(c.bytes, true),
                     c.reason
                 ),
                 Style::new().fg(DARK_GREY),
@@ -976,7 +949,9 @@ fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
 
 struct Areas {
     head: Rect,
+    /// The list, without the rows the @-suggestions take from its bottom.
     list: Rect,
+    suggestions: Rect,
     peek: Rect,
     rule1: Rect,
     input: Rect,
@@ -984,22 +959,17 @@ struct Areas {
     foot: Rect,
 }
 
-fn layout(area: Rect, app: &App) -> Areas {
-    let foot = if app.help { HELP_ROWS } else { 1 };
-    let peeking = app.selected_session().filter(|_| app.peek);
+/// `peek` is the peek box's wanted height (when it shows), `input` the bottom input's line count,
+/// `suggestions` how many completions there are.
+fn layout(area: Rect, help: bool, peek: Option<u16>, input: usize, suggestions: usize) -> Areas {
+    let foot = if help { HELP_ROWS } else { 1 };
     // The peek box takes the input's place, as in Claude Code.
-    let (peek, input, rules) = match peeking {
-        Some(s) => {
-            let inner = area.width.saturating_sub(4);
-            let wanted =
-                (peek_body(s, inner as usize).len() + reply_lines(app, inner).0.len()) as u16 + 3;
+    let (peek, input, rules) = match peek {
+        Some(wanted) => {
             let room = area.height.saturating_sub(HEAD_HEIGHT + foot + 3);
             (wanted.min(room.max(5)), 0, 0)
         }
-        None => {
-            let lines = input_lines(app, area.width).0.len().min(INPUT_MAX_LINES) as u16;
-            (0, lines, 1)
-        }
+        None => (0, input.min(INPUT_MAX_LINES) as u16, 1),
     };
     let [head, list, peek, rule1, input, rule2, foot] = Layout::vertical([
         Constraint::Length(HEAD_HEIGHT),
@@ -1011,9 +981,14 @@ fn layout(area: Rect, app: &App) -> Areas {
         Constraint::Length(foot),
     ])
     .areas(area);
+    let shown = suggestions.min(SUGGESTIONS_SHOWN);
+    let rows = ((shown + usize::from(suggestions > shown)) as u16).min(list.height);
+    let [list, suggestions] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(rows)]).areas(list);
     Areas {
         head,
         list,
+        suggestions,
         peek,
         rule1,
         input,
@@ -1022,153 +997,233 @@ fn layout(area: Rect, app: &App) -> Areas {
     }
 }
 
-/// Every PR number on screen with its link: single-PR rows of the list and the peek box's PRs.
-pub fn links(app: &App, size: Rect) -> Vec<Link> {
-    let a = layout(size, app);
-    let mut out = Vec::new();
-    if app.mode == ViewMode::Machines {
-        return out;
-    }
-    let view = list_view(app, size.width as usize, 0);
-    let offset = scroll_offset(view.selected_line, view.lines.len(), a.list.height as usize);
-    for (line, col, fg, pr) in view.links {
-        let Some(y) = line
-            .checked_sub(offset)
-            .filter(|y| *y < a.list.height as usize)
-        else {
-            continue;
-        };
-        out.push(Link {
-            x: a.list.x + col as u16,
-            y: a.list.y + y as u16,
-            text: format!("#{}", pr.number),
-            url: pr.url,
-            fg,
-        });
-    }
-    if let Some(s) = app.selected_session().filter(|_| app.peek) {
-        let inner = peek_block().inner(a.peek);
-        let inner_w = inner.width as usize;
-        let body = peek_body(s, inner_w);
-        let text_rows = a.peek.height.saturating_sub(4) as usize;
-        for (i, line) in body.iter().enumerate().take(text_rows) {
-            for pr in &s.info.prs {
-                if pr.url.is_empty() {
-                    continue;
-                }
-                if let Some((col, fg)) = find_number(line, pr.number).filter(|(c, _)| *c == 0) {
-                    out.push(Link {
-                        x: inner.x + col as u16,
-                        y: inner.y + i as u16,
-                        text: format!("#{}", pr.number),
-                        url: pr.url.clone(),
-                        fg,
-                    });
-                }
-            }
+/// The peek box's parts: its text above, the reply line below.
+struct Peek {
+    body: Vec<Line<'static>>,
+    text: Rect,
+    reply: (Vec<Line<'static>>, (usize, usize)),
+    reply_area: Rect,
+}
+
+/// The list as drawn: its lines from `offset` on.
+struct List {
+    lines: Vec<Line<'static>>,
+    offset: usize,
+    rename_cursor: Option<(usize, usize)>,
+    selected_head: Option<Head>,
+}
+
+/// One frame, worked out once: what goes where, for drawing and for [`Hit`].
+struct Model {
+    areas: Areas,
+    suggestions: Vec<super::model::Suggestion>,
+    /// None on the machines screen.
+    list: Option<List>,
+    peek: Option<Peek>,
+    input: (Vec<Line<'static>>, (usize, usize)),
+}
+
+/// What the last frame showed where: the links on screen, and the list rows for the mouse and
+/// page keys.
+#[derive(Clone, Debug, Default)]
+pub struct Hit {
+    list: Rect,
+    offset: usize,
+    ids: Vec<Option<String>>,
+    pub links: Vec<Link>,
+}
+
+impl Hit {
+    /// What is at column `x`, row `y`: a PR number, a list row, or nothing.
+    pub fn at(&self, x: u16, y: u16) -> Pointer {
+        let on = |l: &&Link| y == l.y && x >= l.x && x < l.x + l.text.chars().count() as u16;
+        if let Some(l) = self.links.iter().find(on) {
+            return Pointer::Link(l.url.clone());
+        }
+        if y < self.list.y || y >= self.list.bottom() {
+            return Pointer::Nothing;
+        }
+        match self.ids.get(self.offset + (y - self.list.y) as usize) {
+            Some(Some(id)) => Pointer::Row(id.clone()),
+            _ => Pointer::Nothing,
         }
     }
-    out
-}
 
-/// What is at column `x`, row `y`: a PR number, a list row, or nothing.
-pub fn pointer_at(app: &App, size: Rect, x: u16, y: u16) -> Pointer {
-    let on = |l: &Link| y == l.y && x >= l.x && x < l.x + l.text.chars().count() as u16;
-    if let Some(l) = links(app, size).into_iter().find(on) {
-        return Pointer::Link(l.url);
-    }
-    if app.mode == ViewMode::Machines {
-        return Pointer::Nothing;
-    }
-    let mut list = layout(size, app).list;
-    list.height -= suggestion_rows(app, list.height);
-    if y < list.y || y >= list.bottom() {
-        return Pointer::Nothing;
-    }
-    let view = list_view(app, size.width as usize, 0);
-    let offset = scroll_offset(view.selected_line, view.lines.len(), list.height as usize);
-    match view.ids.get(offset + (y - list.y) as usize) {
-        Some(Some(id)) => Pointer::Row(id.clone()),
-        _ => Pointer::Nothing,
+    /// How many list rows show, for page keys.
+    pub fn list_rows(&self) -> usize {
+        self.list.height as usize
     }
 }
 
-/// Rows the @-suggestions take from the bottom of the list.
-fn suggestion_rows(app: &App, list_height: u16) -> u16 {
-    if app.peek {
-        return 0;
-    }
-    let n = app.suggestions().len();
-    let shown = n.min(SUGGESTIONS_SHOWN);
-    ((shown + usize::from(n > shown)) as u16).min(list_height)
-}
-
-/// How many list rows fit above the input, for page keys.
-pub fn list_height(app: &App, size: Rect) -> usize {
-    layout(size, app).list.height as usize
-}
-
-pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) {
-    let area = frame.area();
+fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let width = area.width as usize;
-    let mut a = layout(area, app);
-
-    frame.render_widget(Paragraph::new(header(app)), a.head);
-
-    let mut rename_cursor = None;
-    let mut offset = 0;
+    let peeking = app.selected_session().filter(|_| app.peek);
+    let inner_w = area.width.saturating_sub(4);
+    let peek_parts = peeking.map(|s| (peek_body(s, inner_w as usize), reply_lines(app, inner_w)));
+    let input = input_lines(app, area.width);
     let suggestions = if app.peek {
         Vec::new()
     } else {
         app.suggestions()
     };
-    if !suggestions.is_empty() {
-        let more = suggestions.len() - suggestions.len().min(SUGGESTIONS_SHOWN);
-        let rows = suggestion_rows(app, a.list.height);
-        let area = Rect::new(a.list.x, a.list.bottom() - rows, a.list.width, rows);
-        a.list.height -= rows;
+    let wanted = peek_parts
+        .as_ref()
+        .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + 3);
+    let areas = layout(area, app.help, wanted, input.0.len(), suggestions.len());
+    let mut hit = Hit {
+        list: areas.list,
+        ..Hit::default()
+    };
+    let list = (app.mode != ViewMode::Machines).then(|| {
+        let view = list_view(app, width, now, now_ms);
+        let offset = scroll_offset(
+            view.selected_line,
+            view.lines.len(),
+            areas.list.height as usize,
+        );
+        for (line, col, fg, number, url) in view.links {
+            let Some(y) = line
+                .checked_sub(offset)
+                .filter(|y| *y < areas.list.height as usize)
+            else {
+                continue;
+            };
+            hit.links.push(Link {
+                x: areas.list.x + col as u16,
+                y: areas.list.y + y as u16,
+                text: format!("#{number}"),
+                url,
+                fg,
+            });
+        }
+        hit.offset = offset;
+        hit.ids = view.ids;
+        List {
+            lines: view.lines,
+            offset,
+            rename_cursor: view.rename_cursor,
+            selected_head: view.selected_head,
+        }
+    });
+    let peek = peeking.zip(peek_parts).map(|(s, (body, reply))| {
+        let inner = peek_block().inner(areas.peek);
+        let [text, _gap, reply_area] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(reply.0.len() as u16),
+        ])
+        .areas(inner);
+        if list.is_some() {
+            for (i, line) in body.iter().enumerate().take(text.height as usize) {
+                for pr in s.info.prs.iter().filter(|pr| safe_url(&pr.url)) {
+                    if let Some((col, fg)) = find_number(line, pr.number).filter(|(c, _)| *c == 0) {
+                        hit.links.push(Link {
+                            x: text.x + col as u16,
+                            y: text.y + i as u16,
+                            text: format!("#{}", pr.number),
+                            url: pr.url.clone(),
+                            fg,
+                        });
+                    }
+                }
+            }
+        }
+        Peek {
+            body,
+            text,
+            reply,
+            reply_area,
+        }
+    });
+    let model = Model {
+        areas,
+        suggestions,
+        list,
+        peek,
+        input,
+    };
+    (model, hit)
+}
+
+/// What a frame of `area` would show where, without drawing it (for mouse events after a key
+/// changed the screen within one frame).
+pub fn hit(app: &App, area: Rect, now: Instant, now_ms: u64) -> Hit {
+    model(app, area, now, now_ms).1
+}
+
+/// Draw the screen; returns where things went, for links, the mouse and page keys.
+pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
+    let area = frame.area();
+    let width = area.width as usize;
+    let (m, hit) = model(app, area, now, now_ms);
+    let a = &m.areas;
+
+    frame.render_widget(Paragraph::new(header(app)), a.head);
+
+    if !m.suggestions.is_empty() {
+        let more = m.suggestions.len() - m.suggestions.len().min(SUGGESTIONS_SHOWN);
         frame.render_widget(
-            Paragraph::new(suggestion_lines(&suggestions, app.sugg_index, more, width)),
-            area,
+            Paragraph::new(suggestion_lines(
+                &m.suggestions,
+                app.sugg_index,
+                more,
+                width,
+            )),
+            a.suggestions,
         );
     }
-    if app.mode == ViewMode::Machines {
-        frame.render_widget(Paragraph::new(machine_lines(app, width, now_ms)), a.list);
-    } else {
-        let view = list_view(app, width, now_ms);
-        offset = scroll_offset(view.selected_line, view.lines.len(), a.list.height as usize);
-        rename_cursor = view.rename_cursor;
-        frame.render_widget(
-            Paragraph::new(view.lines).scroll((offset as u16, 0)),
-            a.list,
-        );
+    let mut selected_head = None;
+    match m.list {
+        None => frame.render_widget(Paragraph::new(machine_lines(app, width, now_ms)), a.list),
+        Some(list) => {
+            frame.render_widget(
+                Paragraph::new(list.lines).scroll((list.offset as u16, 0)),
+                a.list,
+            );
+            if let Some((line, col)) = list.rename_cursor {
+                if let Some(y) = line
+                    .checked_sub(list.offset)
+                    .filter(|y| *y < a.list.height as usize)
+                {
+                    frame.set_cursor_position((a.list.x + col as u16, a.list.y + y as u16));
+                }
+            }
+            selected_head = list.selected_head;
+        }
     }
 
-    if let Some(s) = app.selected_session().filter(|_| app.peek) {
-        render_peek(frame, a.peek, s, app);
-    } else {
-        frame.render_widget(Paragraph::new(rule(area.width)), a.rule1);
-        let (lines, (cl, cc)) = input_lines(app, area.width);
-        let skip = (cl + 1).saturating_sub(a.input.height as usize);
-        frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), a.input);
-        let cursor_x = a.input.x + cc as u16;
-        let cursor_y = a.input.y + cl.saturating_sub(skip) as u16;
-        frame.set_cursor_position((cursor_x.min(a.input.right().saturating_sub(1)), cursor_y));
-        frame.render_widget(Paragraph::new(rule(area.width)), a.rule2);
-    }
-    if let Some((line, col)) = rename_cursor {
-        if let Some(y) = line
-            .checked_sub(offset)
-            .filter(|y| *y < a.list.height as usize)
-        {
-            frame.set_cursor_position((a.list.x + col as u16, a.list.y + y as u16));
+    match m.peek {
+        Some(p) => {
+            frame.render_widget(peek_block(), a.peek);
+            frame.render_widget(Paragraph::new(p.body), p.text);
+            let (lines, (line, col)) = p.reply;
+            frame.render_widget(Paragraph::new(lines), p.reply_area);
+            let x = p.reply_area.x + col as u16;
+            frame.set_cursor_position((
+                x.min(p.reply_area.right().saturating_sub(1)),
+                p.reply_area.y + line as u16,
+            ));
+        }
+        None => {
+            frame.render_widget(Paragraph::new(rule(area.width)), a.rule1);
+            let (lines, (cl, cc)) = m.input;
+            let skip = (cl + 1).saturating_sub(a.input.height as usize);
+            frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), a.input);
+            let cursor_x = a.input.x + cc as u16;
+            let cursor_y = a.input.y + cl.saturating_sub(skip) as u16;
+            frame.set_cursor_position((cursor_x.min(a.input.right().saturating_sub(1)), cursor_y));
+            frame.render_widget(Paragraph::new(rule(area.width)), a.rule2);
         }
     }
     if app.help {
         frame.render_widget(Paragraph::new(help_lines(app, width)), a.foot);
     } else {
-        frame.render_widget(Paragraph::new(hint_row(app, now, width)), a.foot);
+        frame.render_widget(
+            Paragraph::new(hint_row(app, now, width, selected_head.as_ref())),
+            a.foot,
+        );
     }
+    hit
 }
 
 #[cfg(test)]
@@ -1177,7 +1232,7 @@ mod tests {
 
     #[test]
     fn a_long_prompt_wraps_at_spaces_and_the_cursor_follows() {
-        let mut app = App::new(None, "h".into());
+        let mut app = App::new(None);
         app.input.set("fix the slow login test\nthen ship");
         // 15 wide leaves 12 characters a row after the prompt.
         let (lines, cursor) = input_lines(&app, 15);

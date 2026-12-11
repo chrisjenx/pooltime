@@ -1,10 +1,8 @@
 //! OAuth for ChatGPT (Codex) accounts: the JSON refresh grant (INV §4), dead-refresh-token
 //! detection (INV §10.4, new vs bro), id_token claims and `~/.codex/auth.json` import.
 //!
-//! The refresh mirrors the Anthropic one (`providers::anthropic::oauth`, Ruling T15): one shared
-//! in-flight task per (account, force), a per-account async mutex, then the per-account `flock`,
-//! the credentials re-read after each layer, and the critical section (flock, POST, persist, state
-//! updates) running in a spawned task so a dropped caller can never lose a rotated refresh token.
+//! The refresh runs on the shared single-flight refresher (`providers::refresh`, Ruling T15);
+//! this module supplies its token-endpoint half.
 //!
 //! Dead detection: a 400/401 whose OAuth error code is `invalid_grant`, `refresh_token_reused`,
 //! `refresh_token_expired` or `refresh_token_invalidated` marks the refresh token we sent dead (fingerprint only). Transport errors, 5xx and every other
@@ -17,30 +15,22 @@
 //! Nothing here logs or persists a token or an upstream message: only the classified
 //! [`RefreshErrorKind`], the account and the upstream request id.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use bytes::Bytes;
-use futures_util::future::{BoxFuture, FutureExt, Shared};
 use serde::Deserialize;
 use serde_json::Value;
 use time::OffsetDateTime;
-use tokio::time::Instant;
 
 use super::OpenAiProvider;
-use crate::accounts::{
-    AccountId, AccountMeta, Credentials, ErrorRecord, Identity, Registry, StateBook,
-};
+use crate::accounts::{AccountId, AccountMeta, Credentials, Identity, StateBook};
 use crate::config::OpenAiCfg;
-use crate::errors::{FailReason, RefreshErrorKind};
-use crate::fsutil::FileLock;
+use crate::errors::RefreshErrorKind;
+use crate::providers::refresh::{Env, RefreshResult, TokenEndpoint};
 use crate::providers::ProviderId;
-use crate::upstream::{Limits, Upstream};
 
 /// Used when neither `expires_in` nor the access token's `exp` says (bro's default).
 const DEFAULT_EXPIRES_IN_SECS: i64 = 3600;
@@ -52,12 +42,6 @@ const AUTH_CLAIM: &str = "https://api.openai.com/auth";
 const PROFILE_CLAIM: &str = "https://api.openai.com/profile";
 /// `auth.json` is a few KB; refuse anything absurd.
 const MAX_AUTH_JSON_BYTES: u64 = 1024 * 1024;
-
-type RefreshResult = Result<String, RefreshErrorKind>;
-/// A refresh running (or just finished) in a spawned task, awaitable by any number of callers.
-pub(super) type InFlight = Shared<BoxFuture<'static, RefreshResult>>;
-/// Keyed by (account, force): a forced caller must not be satisfied by an unforced run.
-pub(super) type InFlightMap = Arc<Mutex<HashMap<(AccountId, bool), InFlight>>>;
 
 /// Token endpoint response (code exchange and refresh).
 #[derive(Deserialize)]
@@ -223,31 +207,6 @@ pub fn default_codex_auth_path(get: impl Fn(&str) -> Option<String>) -> Option<P
     var("HOME").map(|h| PathBuf::from(h).join(".codex").join("auth.json"))
 }
 
-/// Everything the spawned refresh task needs, owned.
-struct Ctx {
-    cfg: OpenAiCfg,
-    reg: Arc<Registry>,
-    state: Arc<StateBook>,
-    up: Arc<Upstream>,
-    skew: time::Duration,
-    timeout: Duration,
-}
-
-/// Removes the in-flight entry when the task ends, even by panic.
-struct Cleanup {
-    map: InFlightMap,
-    key: (AccountId, bool),
-}
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        self.map
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
-    }
-}
-
 impl OpenAiProvider {
     /// A usable access token for `acct`, refreshing when `force` or when it expires within the
     /// skew. A token without an expiry counts as fresh; an account without a refresh token returns
@@ -256,234 +215,82 @@ impl OpenAiProvider {
     ///
     /// Cancel-safe: dropping the returned future never loses an in-progress refresh.
     pub async fn access_token(&self, acct: &AccountMeta, force: bool) -> RefreshResult {
-        let id = &acct.id;
-        let creds = load(&self.reg, &self.state, id)?;
-        if let Some(r) = settled(&self.state, self.skew, id, &creds, force, None) {
-            return r;
-        }
-        // Refreshing early (inside the skew): if the token host does not resolve, the current
-        // token still works until it actually expires, so the request is not failed for it.
-        let (current, expires_at) = (creds.access_token.clone(), creds.expires_at);
-        let still_valid = || !force && expires_at.is_some_and(|e| e > OffsetDateTime::now_utc());
-        match self.in_flight(id, force, creds.access_token).await {
-            Err(k) if k.is_dns() && still_valid() => {
-                tracing::debug!(account = %id, "token host did not resolve: using the still-valid token");
-                Ok(current)
-            }
-            r => r,
-        }
-    }
-
-    /// The shared refresh task for `(id, force)`, starting it if none is running.
-    fn in_flight(&self, id: &AccountId, force: bool, seen: String) -> InFlight {
-        let key = (id.clone(), force);
-        let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(f) = map.get(&key) {
-            return f.clone();
-        }
-        let ctx = Ctx {
-            cfg: self.cfg.clone(),
-            reg: self.reg.clone(),
-            state: self.state.clone(),
-            up: self.up.clone(),
+        let env = Env {
+            reg: &self.reg,
+            state: &self.state,
+            up: &self.up,
             skew: self.skew,
             timeout: self.refresh_timeout,
         };
-        let gate = {
-            let mut g = self.gates.lock().unwrap_or_else(|e| e.into_inner());
-            g.entry(id.clone()).or_default().clone()
-        };
-        let cleanup = Cleanup {
-            map: self.inflight.clone(),
-            key: key.clone(),
-        };
-        let id = id.clone();
-        // Spawned while holding the map lock: the task's `Cleanup` cannot run before the entry
-        // below exists.
-        let handle = tokio::spawn(async move {
-            let _cleanup = cleanup;
-            ctx.run(&id, force, &seen, gate).await
-        });
-        let fut: InFlight = async move { handle.await.unwrap_or(Err(RefreshErrorKind::Other)) }
-            .boxed()
-            .shared();
-        map.insert(key, fut.clone());
-        fut
+        self.refresh
+            .access_token(env, acct, force, || self.cfg.clone())
+            .await
     }
 
     /// Wait for the refreshes running now (shutdown: a rotated refresh token must reach disk).
     pub async fn drain_refreshes(&self) {
-        let running: Vec<InFlight> = self
-            .inflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        futures_util::future::join_all(running).await;
+        self.refresh.drain().await;
     }
 }
 
-/// `Some(result)` when no refresh is needed (or possible) for `creds`.
-fn settled(
-    state: &StateBook,
-    skew: time::Duration,
-    id: &AccountId,
-    creds: &Credentials,
-    force: bool,
-    seen: Option<&str>,
-) -> Option<RefreshResult> {
-    let now = OffsetDateTime::now_utc();
-    let fresh = creds.expires_at.is_none_or(|e| e - now > skew);
-    // A forced refresh is satisfied by another caller's refresh (token changed since we looked).
-    let satisfied = !force || seen.is_some_and(|s| s != creds.access_token);
-    if fresh && satisfied {
-        return Some(Ok(creds.access_token.clone()));
-    }
-    if creds.refresh_token.is_none() {
-        return Some(if force {
-            Err(fail(state, id, RefreshErrorKind::Other, None))
-        } else {
-            Ok(creds.access_token.clone())
-        });
-    }
-    None
-}
+impl TokenEndpoint for OpenAiCfg {
+    const LABEL: &'static str = "openai oauth refresh";
 
-fn load(
-    reg: &Registry,
-    state: &StateBook,
-    id: &AccountId,
-) -> Result<Credentials, RefreshErrorKind> {
-    match reg.read_creds(id) {
-        Ok(Some(c)) => Ok(c),
-        // read_creds already logged the sanitized corruption reason (when corrupt).
-        Ok(None) | Err(_) => Err(fail(state, id, RefreshErrorKind::Other, None)),
-    }
-}
-
-/// Log the classified outcome, record it as the account's last error, return it. A token host
-/// that did not resolve (DNS) is not the account's fault: nothing is recorded (see the Anthropic
-/// `fail`).
-fn fail(
-    state: &StateBook,
-    id: &AccountId,
-    kind: RefreshErrorKind,
-    request_id: Option<String>,
-) -> RefreshErrorKind {
-    if kind.is_dns() {
-        tracing::debug!(account = %id, outcome = %kind.detail(), "openai oauth refresh failed: token host did not resolve");
-        return kind;
-    }
-    tracing::warn!(
-        account = %id,
-        outcome = %kind.detail(),
-        request_id = request_id.as_deref().unwrap_or("-"),
-        "openai oauth refresh failed"
-    );
-    state.record_error(
-        id,
-        ErrorRecord {
-            at: OffsetDateTime::now_utc(),
-            reason: FailReason::Refresh(kind),
-            upstream_request_id: request_id,
-        },
-    );
-    kind
-}
-
-impl Ctx {
-    /// The whole critical section; runs in a spawned task.
-    async fn run(
+    /// The JSON refresh grant (bro `refreshOpenAIToken`, INV §4).
+    fn build_request(
         &self,
-        id: &AccountId,
-        force: bool,
-        seen: &str,
-        gate: Arc<tokio::sync::Mutex<()>>,
-    ) -> RefreshResult {
-        let _in_process = gate.lock_owned().await;
-        let creds = load(&self.reg, &self.state, id)?;
-        if let Some(r) = settled(&self.state, self.skew, id, &creds, force, Some(seen)) {
-            return r;
-        }
-        // flock blocks the thread: acquire it off the async workers.
-        let flock = {
-            let (reg, lock_id) = (self.reg.clone(), id.clone());
-            tokio::task::spawn_blocking(move || reg.lock(&lock_id))
-                .await
-                .map_err(|_| RefreshErrorKind::Other)?
-                .map_err(|e| {
-                    tracing::warn!(account = %id, error_kind = ?e.kind(), "openai oauth refresh could not take the account lock");
-                    fail(&self.state, id, RefreshErrorKind::Other, None)
-                })?
-        };
-        let creds = load(&self.reg, &self.state, id)?;
-        if let Some(r) = settled(&self.state, self.skew, id, &creds, force, Some(seen)) {
-            return r;
-        }
-        self.refresh(id, creds, &flock).await
+        _cur: &Credentials,
+        refresh_token: &str,
+    ) -> Result<reqwest::Request, RefreshErrorKind> {
+        let url: reqwest::Url = self.token_url.parse().map_err(|_| {
+            tracing::error!("openai token_url is not a valid URL");
+            RefreshErrorKind::Other
+        })?;
+        let body = serde_json::json!({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": self.client_id,
+            "scope": self.scope,
+        });
+        let mut req = reqwest::Request::new(reqwest::Method::POST, url);
+        req.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        *req.body_mut() = Some(reqwest::Body::from(Bytes::from(body.to_string())));
+        Ok(req)
     }
 
-    /// One token-endpoint call. The caller holds the account flock.
-    async fn refresh(&self, id: &AccountId, cur: Credentials, _flock: &FileLock) -> RefreshResult {
-        let old_rt = cur
-            .refresh_token
-            .clone()
-            .ok_or_else(|| fail(&self.state, id, RefreshErrorKind::Other, None))?;
-        if self.state.is_refresh_dead(id, &old_rt) {
-            tracing::debug!(account = %id, "openai oauth refresh skipped: refresh token known dead");
-            return Err(RefreshErrorKind::InvalidGrant);
-        }
-        let req = self
-            .build_request(&old_rt)
-            .map_err(|k| fail(&self.state, id, k, None))?;
-        let lim = Limits {
-            header_wait: self.timeout,
-            idle: self.timeout,
-            deadline: Instant::now() + self.timeout,
-        };
-        let resp = match self.up.send(req, &lim).await {
-            Ok(r) => r,
-            Err(k) => return Err(fail(&self.state, id, RefreshErrorKind::Network(k), None)),
-        };
-        let status = resp.status.as_u16();
-        let request_id = ["x-request-id", "request-id"]
+    fn request_id(headers: &http::HeaderMap) -> Option<String> {
+        ["x-request-id", "request-id"]
             .iter()
-            .find_map(|h| resp.headers.get(*h))
+            .find_map(|h| headers.get(*h))
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let body = match resp.body.text().await {
-            Ok(b) => b,
-            Err(k) => {
-                return Err(fail(
-                    &self.state,
-                    id,
-                    RefreshErrorKind::Network(k),
-                    request_id,
-                ))
-            }
-        };
+            .map(str::to_owned)
+    }
 
-        if !(200..300).contains(&status) {
-            let kind = classify_failure(status, &body);
-            if matches!(
-                kind,
-                RefreshErrorKind::InvalidGrant | RefreshErrorKind::TokenReused
-            ) {
-                self.state
-                    .mark_refresh_dead(id, &old_rt, OffsetDateTime::now_utc());
-            }
-            return Err(fail(&self.state, id, kind, request_id));
+    fn classify_failure(status: u16, body: &str) -> RefreshErrorKind {
+        classify_failure(status, body)
+    }
+
+    fn on_rejected(state: &StateBook, id: &AccountId, old_rt: &str, kind: RefreshErrorKind) {
+        if matches!(
+            kind,
+            RefreshErrorKind::InvalidGrant | RefreshErrorKind::TokenReused
+        ) {
+            state.mark_refresh_dead(id, old_rt, OffsetDateTime::now_utc());
         }
+    }
 
-        let now = OffsetDateTime::now_utc();
-        let parsed: Option<TokenResponse> = serde_json::from_str(&body).ok();
-        let Some((access, parsed)) = parsed.and_then(|p| {
-            let a = p.access_token.clone().filter(|a| !a.is_empty())?;
-            Some((a, p))
-        }) else {
-            return Err(fail(&self.state, id, RefreshErrorKind::Other, request_id));
-        };
+    fn next_credentials(
+        id: &AccountId,
+        cur: Credentials,
+        old_rt: &str,
+        body: &str,
+        now: OffsetDateTime,
+    ) -> Option<(String, Credentials)> {
+        let parsed: TokenResponse = serde_json::from_str(body).ok()?;
+        let access = parsed.access_token.clone().filter(|a| !a.is_empty())?;
         let claims = parsed
             .id_token
             .as_deref()
@@ -497,7 +304,7 @@ impl Ctx {
                 parsed
                     .refresh_token
                     .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| old_rt.clone()),
+                    .unwrap_or_else(|| old_rt.to_owned()),
             ),
             plan: claims.plan.or(cur.plan.clone()),
             openai_account_id: match (cur.openai_account_id.clone(), claims.account_id) {
@@ -517,48 +324,7 @@ impl Ctx {
             ),
             ..cur
         };
-        // Persist (atomically, before anyone uses the new token). The old refresh token may now be
-        // dead server-side, so a failed write is retried once and otherwise reported loudly.
-        let persisted = {
-            let (reg, pid) = (self.reg.clone(), id.clone());
-            tokio::task::spawn_blocking(move || {
-                reg.write_creds_unlocked(&pid, &next)
-                    .or_else(|_| reg.write_creds_unlocked(&pid, &next))
-            })
-            .await
-        };
-        if !matches!(persisted, Ok(Ok(()))) {
-            tracing::error!(account = %id, "openai oauth refresh succeeded but persisting the rotated credentials failed");
-            return Err(fail(&self.state, id, RefreshErrorKind::Other, request_id));
-        }
-        if self.state.is_refresh_dead(id, &old_rt) {
-            self.state.clear_refresh_dead(id, now);
-        }
-        // A refresh that works also settles an account whose stored state was unreadable.
-        self.state.mark_verified(id, now);
-        tracing::info!(account = %id, request_id = request_id.as_deref().unwrap_or("-"), "openai oauth refresh ok");
-        Ok(access)
-    }
-
-    /// The JSON refresh grant (bro `refreshOpenAIToken`, INV §4).
-    fn build_request(&self, refresh_token: &str) -> Result<reqwest::Request, RefreshErrorKind> {
-        let url: reqwest::Url = self.cfg.token_url.parse().map_err(|_| {
-            tracing::error!("openai token_url is not a valid URL");
-            RefreshErrorKind::Other
-        })?;
-        let body = serde_json::json!({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": self.cfg.client_id,
-            "scope": self.cfg.scope,
-        });
-        let mut req = reqwest::Request::new(reqwest::Method::POST, url);
-        req.headers_mut().insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/json"),
-        );
-        *req.body_mut() = Some(reqwest::Body::from(Bytes::from(body.to_string())));
-        Ok(req)
+        Some((access, next))
     }
 }
 
@@ -745,13 +511,16 @@ mod tests {
     use super::testkit::*;
     use super::*;
     use std::sync::Arc;
+    use std::time::Duration;
 
-    use sha2::{Digest, Sha256};
+    use crate::accounts::status::fingerprint;
     use tokio::net::TcpListener;
 
-    use crate::accounts::AccountStatus;
+    use crate::accounts::{AccountStatus, Registry};
     use crate::config::Paths;
+    use crate::errors::FailReason;
     use crate::store::Store;
+    use crate::upstream::Upstream;
 
     const OLD_RT: &str = "old-openai-refresh-SECRET";
     const OLD_AT: &str = "old-openai-access-SECRET";
@@ -820,10 +589,6 @@ mod tests {
             state,
             meta,
         }
-    }
-
-    fn fingerprint(t: &str) -> String {
-        hex::encode(Sha256::digest(t.as_bytes()))[..16].to_string()
     }
 
     #[tokio::test]

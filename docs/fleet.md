@@ -80,7 +80,7 @@ pooltime server add-machine mini-1
 pooltime server add-view laptop
 pooltime server add-view me-admin --admin
 pooltime server tokens            # every token and pending join code
-pooltime server revoke mini-1     # takes the token away at once
+pooltime server revoke mini-1     # takes its tokens away at once; --role machine|view|admin for one
 ```
 
 A join code is one string. It carries the server URL, the certificate fingerprint and a secret. It
@@ -227,7 +227,8 @@ needs `gh` signed in there; without it, only linked PRs show.
 
 Opening runs `claude attach` in the session's own folder: locally on this machine, or over
 `ssh -t <ssh target>` for another machine, using that machine's own Claude Code command and config
-dir. You get the real Claude Code screen. `←` on an empty prompt returns to the list; `Ctrl+]`
+dir. "This machine" is the one named in the view's own `agent.toml`; a view without one opens
+every session over ssh. You get the real Claude Code screen. `←` on an empty prompt returns to the list; `Ctrl+]`
 leaves from anywhere. Neither stops the session. The server is never in this path: the terminal
 talks to the machine directly over SSH, so a server restart never freezes a session you are typing
 in.
@@ -264,7 +265,10 @@ A session on another machine shows paths on that machine. While you have it open
 its `file://` links and absolute file paths (`/Users/…`, `/home/…`, `/tmp/…` with an extension)
 become links to a small server the view runs on `127.0.0.1`. Click one (Cmd-click in most
 terminals) and your browser opens the file: images, HTML mocks (with their relative assets),
-PDFs and text show in place. The view fetches it through the fleet server from that machine's
+PDFs and text show in place. Every machine's files share the one loopback address, so they are
+served with `X-Content-Type-Options: nosniff` and, except PDFs (browsers show those in their own
+viewer and refuse them sandboxed), `Content-Security-Policy: sandbox`: an HTML mock's scripts
+don't run, so one machine's page can't read another's files. The view fetches it through the fleet server from that machine's
 agent, which only sends files under its repos, repo roots and temp folders, up to 25 MiB. Each
 view run uses a new random token in its links. Sessions on the view's own machine keep their
 paths as they are.
@@ -451,7 +455,11 @@ they stay as they are.
   or overlay (Tailscale, WireGuard) over the open internet.
 - **Opening sessions** uses your own SSH (keys, Tailscale SSH or OpenSSH). The server never sees
   that traffic. The view runs the SSH target and Claude Code command a machine reports, with your
-  keys: only join machines you trust. A target that isn't a plain `[user@]host` is refused.
+  keys: only join machines you trust. A target that isn't a plain `[user@]host` is refused, and so
+  is a Claude Code command that isn't plain words (letters, digits and `_./=@:+%,-`, the first not
+  starting with `-`); each word is quoted for the remote shell. Only the view's own `agent.toml`
+  makes a machine local: a machine reporting the view's host name is still opened over ssh.
+  PR links open only when they are plain `http(s)://` URLs.
 
 ### What leaves a machine
 

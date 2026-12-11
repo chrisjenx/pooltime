@@ -17,6 +17,30 @@ struct Entry {
     last_seen: Instant,
     queue: VecDeque<QueuedCommand>,
     notify: Arc<Notify>,
+    /// When this machine began its current unbroken run of reporting each session id; a run
+    /// breaks when the id leaves its report or the machine goes offline.
+    claimed: HashMap<String, Instant>,
+}
+
+impl Entry {
+    /// Carry over each still-reported id's claim time; new ids (all of them after an offline gap)
+    /// are claimed `now`.
+    fn reclaim(&mut self, fresh: bool, now: Instant) {
+        let old = if fresh {
+            HashMap::new()
+        } else {
+            std::mem::take(&mut self.claimed)
+        };
+        self.claimed = self
+            .report
+            .sessions
+            .iter()
+            .map(|s| {
+                let at = old.get(&s.session_id).copied().unwrap_or(now);
+                (s.session_id.clone(), at)
+            })
+            .collect();
+    }
 }
 
 struct Pending {
@@ -47,6 +71,16 @@ pub struct Registry {
     next_id: u64,
     round_robin: usize,
     stale_after: Duration,
+    /// Bumped by every change a snapshot can show (a report or a heartbeat).
+    version: u64,
+    cached: Option<CachedSnapshot>,
+}
+
+/// The last snapshot as JSON, valid while `version` and each machine's online state hold.
+struct CachedSnapshot {
+    version: u64,
+    online: Vec<bool>,
+    json: Arc<str>,
 }
 
 impl Registry {
@@ -57,6 +91,8 @@ impl Registry {
             next_id: 1,
             round_robin: 0,
             stale_after,
+            version: 0,
+            cached: None,
         }
     }
 
@@ -67,33 +103,42 @@ impl Registry {
     /// Record a report; the machine's name is the authenticated one, not the body's.
     pub fn report(&mut self, name: &str, mut report: MachineReport, now: Instant) {
         report.machine = name.to_string();
+        self.version = self.version.wrapping_add(1);
         // `FleetSession` sets `machine` beside the flattened info; a duplicate key breaks views.
         for s in &mut report.sessions {
             s.extra.remove("machine");
         }
+        let stale = self.stale_after;
         match self.machines.get_mut(name) {
             Some(e) => {
+                let was_offline = now.saturating_duration_since(e.last_seen) >= stale;
                 e.report = report;
                 e.last_seen = now;
+                e.reclaim(was_offline, now);
             }
             None => {
-                self.machines.insert(
-                    name.to_string(),
-                    Entry {
-                        report,
-                        last_seen: now,
-                        queue: VecDeque::new(),
-                        notify: Arc::new(Notify::new()),
-                    },
-                );
+                let mut e = Entry {
+                    report,
+                    last_seen: now,
+                    queue: VecDeque::new(),
+                    notify: Arc::new(Notify::new()),
+                    claimed: HashMap::new(),
+                };
+                e.reclaim(true, now);
+                self.machines.insert(name.to_string(), e);
             }
         }
     }
 
     /// An agent polling for commands: counts as a heartbeat. `None` until it has reported.
     pub fn touch(&mut self, name: &str, now: Instant) -> Option<Arc<Notify>> {
+        let stale = self.stale_after;
         let e = self.machines.get_mut(name)?;
+        if now.saturating_duration_since(e.last_seen) >= stale {
+            e.reclaim(true, now);
+        }
         e.last_seen = now;
+        self.version = self.version.wrapping_add(1);
         Some(e.notify.clone())
     }
 
@@ -129,20 +174,47 @@ impl Registry {
         }
     }
 
-    /// Sessions of online machines keyed by session id; when two machines report one id, the
-    /// one seen last holds it.
+    /// [`Registry::snapshot`] serialized, shared by every caller until the registry changes or a
+    /// machine goes on- or offline.
+    pub fn snapshot_json(&mut self, now: Instant) -> Arc<str> {
+        let online: Vec<bool> = self
+            .machines
+            .values()
+            .map(|e| self.online(e, now))
+            .collect();
+        if let Some(c) = &self.cached {
+            if c.version == self.version && c.online == online {
+                return c.json.clone();
+            }
+        }
+        let json: Arc<str> = serde_json::to_string(&self.snapshot(now))
+            .unwrap_or_default()
+            .into();
+        self.cached = Some(CachedSnapshot {
+            version: self.version,
+            online,
+            json: json.clone(),
+        });
+        json
+    }
+
+    /// Sessions of online machines keyed by session id. When two machines report one id, the one
+    /// that claimed it first holds it (and receives its commands) until it stops reporting the id
+    /// or goes offline, so a later reporter can't take over a live session. Ties go to the
+    /// machine whose name sorts first.
     fn sessions(&self, now: Instant) -> Vec<FleetSession> {
         let mut by_id: BTreeMap<&str, (Instant, FleetSession)> = BTreeMap::new();
         for (name, e) in self.machines.iter().filter(|(_, e)| self.online(e, now)) {
             for s in &e.report.sessions {
-                let newer = by_id
+                let claimed = e.claimed.get(&s.session_id).copied().unwrap_or(now);
+                let earlier = by_id
                     .get(s.session_id.as_str())
-                    .is_none_or(|(seen, _)| e.last_seen > *seen);
-                if newer {
+                    .is_none_or(|(at, _)| claimed < *at);
+                if earlier {
                     by_id.insert(
                         &s.session_id,
                         (
-                            e.last_seen,
+                            claimed,
                             FleetSession {
                                 machine: name.clone(),
                                 info: s.clone(),
@@ -304,14 +376,35 @@ mod tests {
     }
 
     #[test]
-    fn session_moving_machines_is_one_row_held_by_the_latest() {
+    fn session_moving_machines_is_one_row_held_by_the_first_claimant() {
         let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
         let mut r = Registry::new(Duration::from_secs(15));
-        r.report("a", report(&["s1"]), t0);
-        r.report("b", report(&["s1"]), t0 + Duration::from_secs(1));
-        let s = r.snapshot(t0 + Duration::from_secs(2)).sessions;
-        assert_eq!(s.len(), 1);
-        assert_eq!(s[0].machine, "b");
+        r.report("b", report(&["s1"]), s(0));
+        r.report("a", report(&["s1"]), s(1));
+        r.report("b", report(&["s1"]), s(2));
+        let rows = r.snapshot(s(3)).sessions;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].machine, "b");
+        assert_eq!(r.holder("s1", s(3)), Some("b".into()));
+        // b lets go of it: a holds it, and b reporting it again doesn't take it back.
+        r.report("b", report(&[]), s(4));
+        assert_eq!(r.holder("s1", s(4)), Some("a".into()));
+        r.report("b", report(&["s1"]), s(5));
+        assert_eq!(r.holder("s1", s(5)), Some("a".into()));
+    }
+
+    #[test]
+    fn a_holder_back_from_offline_claims_afresh() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", report(&["s1"]), s(0));
+        r.report("b", report(&["s1"]), s(1));
+        r.report("b", report(&["s1"]), s(14));
+        assert_eq!(r.holder("s1", s(20)), Some("b".into()));
+        r.report("a", report(&["s1"]), s(20));
+        assert_eq!(r.holder("s1", s(21)), Some("b".into()));
     }
 
     #[test]
@@ -391,6 +484,27 @@ mod tests {
         let text = serde_json::to_string(&r.snapshot(t0)).unwrap();
         let back: Snapshot = serde_json::from_str(&text).unwrap();
         assert_eq!(back.sessions[0].machine, "a");
+    }
+
+    #[test]
+    fn snapshot_json_is_shared_until_something_changes() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", report(&["s1"]), t0);
+        let first = r.snapshot_json(t0);
+        assert_eq!(*first, serde_json::to_string(&r.snapshot(t0)).unwrap());
+        assert!(Arc::ptr_eq(
+            &first,
+            &r.snapshot_json(t0 + Duration::from_secs(1))
+        ));
+        let late = t0 + Duration::from_secs(16);
+        let offline = r.snapshot_json(late);
+        assert_eq!(*offline, serde_json::to_string(&r.snapshot(late)).unwrap());
+        assert_ne!(first, offline, "going offline is a change");
+        r.report("a", report(&["s1", "s2"]), late);
+        let more = r.snapshot_json(late);
+        assert_eq!(*more, serde_json::to_string(&r.snapshot(late)).unwrap());
+        assert_ne!(offline, more);
     }
 
     #[test]

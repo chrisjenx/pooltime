@@ -278,9 +278,9 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Result<Respo
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(8);
     let mut changed = state.changed.subscribe();
     tokio::spawn(async move {
-        let mut last = String::new();
+        let mut last: Arc<str> = Arc::from("");
         loop {
-            let text = serde_json::to_string(&state.snapshot()).unwrap_or_default();
+            let text = state.snapshot_json();
             if text != last {
                 if tx
                     .send(Ok(crate::sse::encode("snapshot", &text)))

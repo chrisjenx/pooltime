@@ -86,6 +86,11 @@ impl FleetState {
     pub fn snapshot(&self) -> Snapshot {
         self.registry().snapshot(Instant::now())
     }
+
+    /// [`FleetState::snapshot`] as JSON, serialized once per change for all subscribers.
+    pub fn snapshot_json(&self) -> Arc<str> {
+        self.registry().snapshot_json(Instant::now())
+    }
 }
 
 /// The daemon's management API as the fleet server calls it.
@@ -95,6 +100,8 @@ pub struct Pool {
     /// The `Host` its guard expects.
     pub host: String,
 }
+
+const PORT_FILE: &str = "port";
 
 /// A fleet server ready to run: its tokens and keys, certificate and address.
 #[derive(Clone)]
@@ -112,6 +119,13 @@ impl Hosted {
     pub fn open(fleet_dir: &Path, cfg: &FleetCfg) -> anyhow::Result<Hosted> {
         let advertise = (!cfg.advertise.is_empty()).then_some(cfg.advertise.as_slice());
         let material = tls::load_or_create(&fleet_dir.join("tls"), advertise)?;
+        if cfg.port != 0 && Self::last_port(fleet_dir) != Some(cfg.port) {
+            crate::fsutil::atomic_write(
+                &fleet_dir.join(PORT_FILE),
+                cfg.port.to_string().as_bytes(),
+                0o600,
+            )?;
+        }
         Ok(Hosted {
             auth: FleetAuth::open(&fleet_dir.join("fleet.db"))?,
             addr: SocketAddr::new(cfg.bind, cfg.port),
@@ -123,6 +137,16 @@ impl Hosted {
             },
             pool: Arc::default(),
         })
+    }
+
+    /// The port the server under `fleet_dir` was last opened on, for join codes' default URL.
+    pub fn last_port(fleet_dir: &Path) -> Option<u16> {
+        std::fs::read_to_string(fleet_dir.join(PORT_FILE))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+            .filter(|p| *p != 0)
     }
 
     /// The pool this server runs in: admins' pool calls go to `router` with `mgmt_key`, as if
@@ -193,5 +217,24 @@ pub async fn serve(
                 .serve_connection(TokioIo::new(stream), service)
                 .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_remembers_the_port_for_join_codes() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(Hosted::last_port(d.path()), None);
+        let cfg = FleetCfg {
+            port: 4000,
+            ..FleetCfg::default()
+        };
+        Hosted::open(d.path(), &cfg).unwrap();
+        assert_eq!(Hosted::last_port(d.path()), Some(4000));
+        Hosted::open(d.path(), &FleetCfg { port: 0, ..cfg }).unwrap();
+        assert_eq!(Hosted::last_port(d.path()), Some(4000));
     }
 }

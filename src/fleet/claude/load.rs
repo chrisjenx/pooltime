@@ -45,30 +45,45 @@ async fn run(argv: &[String]) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 async fn platform_load() -> Load {
-    let sysctl = run(&[
-        "sysctl".into(),
-        "-n".into(),
-        "vm.loadavg".into(),
-        "hw.ncpu".into(),
-    ])
-    .await;
-    let (load1, cores) = match sysctl.as_deref().map(parse_macos_sysctl) {
-        Some((l, c)) => (l, c),
-        None => (None, None),
-    };
-    let vm = run(&["vm_stat".into()]).await;
-    let memsize = run(&["sysctl".into(), "-n".into(), "hw.memsize".into()]).await;
-    let swap = run(&["sysctl".into(), "-n".into(), "vm.swapusage".into()]).await;
+    let sysctl = ["sysctl", "-n", "vm.loadavg", "vm.swapusage"].map(String::from);
+    let vm_stat = ["vm_stat".to_owned()];
+    let (sysctl, vm) = tokio::join!(run(&sysctl), run(&vm_stat));
+    let (load1, swap_used_mb) = sysctl.as_deref().map_or((None, None), parse_macos_sysctl);
     Load {
-        cores: cores.unwrap_or(0),
+        cores: macos_cores(),
         load1,
         mem_free: vm
             .as_deref()
-            .zip(memsize.as_deref().and_then(|m| m.trim().parse().ok()))
+            .zip(crate::fleet::agent::resources::mem_total())
             .and_then(|(vm, total)| parse_vm_stat(vm, total)),
-        swap_used_mb: swap.as_deref().and_then(parse_swapusage),
+        swap_used_mb,
         custom: None,
     }
+}
+
+/// `hw.ncpu`; read once.
+#[cfg(target_os = "macos")]
+fn macos_cores() -> u32 {
+    static CORES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| {
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>();
+        // SAFETY: the name is NUL-terminated; `value`/`len` describe a writable c_int.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"hw.ncpu".as_ptr(),
+                (&mut value as *mut libc::c_int).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            u32::try_from(value).unwrap_or(0)
+        } else {
+            0
+        }
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -90,8 +105,9 @@ async fn platform_load() -> Load {
     }
 }
 
-/// `sysctl -n vm.loadavg hw.ncpu` prints `{ 1.52 1.80 1.90 }` then the core count.
-pub fn parse_macos_sysctl(s: &str) -> (Option<f64>, Option<u32>) {
+/// `sysctl -n vm.loadavg vm.swapusage` prints `{ 1.52 1.80 1.90 }` then the swap line:
+/// the 1-minute load and the swap used in MB.
+pub fn parse_macos_sysctl(s: &str) -> (Option<f64>, Option<f64>) {
     let mut lines = s.lines();
     let load1 = lines.next().and_then(|l| {
         l.trim()
@@ -100,8 +116,8 @@ pub fn parse_macos_sysctl(s: &str) -> (Option<f64>, Option<u32>) {
             .next()
             .and_then(|n| n.parse().ok())
     });
-    let cores = lines.find_map(|l| l.trim().parse().ok());
-    (load1, cores)
+    let swap = lines.find_map(parse_swapusage);
+    (load1, swap)
 }
 
 /// Free memory as Activity Monitor counts it, from `vm_stat` and `hw.memsize` (bytes): what is
@@ -183,8 +199,10 @@ mod tests {
     #[test]
     fn macos_sysctl() {
         assert_eq!(
-            parse_macos_sysctl("{ 1.52 1.80 1.90 }\n10\n"),
-            (Some(1.52), Some(10))
+            parse_macos_sysctl(
+                "{ 1.52 1.80 1.90 }\ntotal = 2048.00M  used = 12.50M  free = 2035.50M  (encrypted)\n"
+            ),
+            (Some(1.52), Some(12.5))
         );
         assert_eq!(parse_macos_sysctl("{ 0.5 0.4 0.3 }"), (Some(0.5), None));
         assert_eq!(parse_macos_sysctl("garbage"), (None, None));

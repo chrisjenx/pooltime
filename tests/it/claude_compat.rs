@@ -65,15 +65,8 @@ fn answer(stream: bool) -> Reply {
     ])
 }
 
-async fn until<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        if let Some(v) = f().await {
-            return v;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+async fn until<T>(what: &str, f: impl AsyncFnMut() -> Option<T>) -> T {
+    crate::support::until(what, Duration::from_secs(90), Duration::from_millis(500), f).await
 }
 
 /// Stops the background supervisor the config dir started, also when an assertion fails.
@@ -276,15 +269,13 @@ impl Term {
         });
         let repo = repo.to_path_buf();
         let relay = std::thread::spawn(move || {
-            let end = relay::run_pty(
-                &argv,
-                Some(&repo),
-                in_r.as_raw_fd(),
-                out_w.as_raw_fd(),
-                Some(size_fd as RawFd),
-                None,
-                false,
-            );
+            let io = relay::PtyIo {
+                input: in_r.as_raw_fd(),
+                output: out_w.as_raw_fd(),
+                size_from: Some(size_fd as RawFd),
+                winch: None,
+            };
+            let end = relay::run_pty(&argv, Some(&repo), io, false, None);
             drop((in_r, out_w));
             end
         });

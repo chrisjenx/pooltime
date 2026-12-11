@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use super::config::AgentConfig;
 use crate::fleet::proto::{
-    capability, Load, MachineReport, Repo, Resources, SessionInfo, WorktreeInfo, PROTOCOL_VERSION,
+    capability, Load, MachineReport, Repo, Resources, SessionInfo, PROTOCOL_VERSION,
 };
 
 /// Resend an unchanged report at least this often so the server sees a heartbeat.
@@ -62,26 +62,48 @@ pub fn build(
     }
 }
 
-/// The parts of a report that do not on their own make it due: the load, and resources except
-/// the cleanup log and which worktrees exist.
-fn without_jitter(mut report: MachineReport) -> MachineReport {
-    report.load = Load::default();
-    let r = std::mem::take(&mut report.resources);
-    report.resources = Resources {
-        worktrees: r
-            .worktrees
-            .into_iter()
-            .map(|w| WorktreeInfo {
-                repo: w.repo,
-                path: w.path,
-                branch: w.branch,
-                ..Default::default()
-            })
-            .collect(),
-        cleaned: r.cleaned,
-        ..Default::default()
-    };
-    report
+/// Whether `a` and `b` differ only in the parts of a report that do not on their own make it
+/// due: the load, and resources except the cleanup log and which worktrees exist.
+fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
+    // Destructured so a new field has to be placed on one side or the other.
+    let MachineReport {
+        protocol,
+        machine,
+        host,
+        user,
+        cc_version,
+        ssh,
+        claude_cmd,
+        capabilities,
+        repos,
+        load: _,
+        sessions,
+        resources,
+        pooltime_version,
+        max_sessions,
+    } = a;
+    *protocol == b.protocol
+        && *machine == b.machine
+        && *host == b.host
+        && *user == b.user
+        && *cc_version == b.cc_version
+        && *ssh == b.ssh
+        && *claude_cmd == b.claude_cmd
+        && *capabilities == b.capabilities
+        && *repos == b.repos
+        && *sessions == b.sessions
+        && *pooltime_version == b.pooltime_version
+        && *max_sessions == b.max_sessions
+        && same_worktrees_and_cleanups(resources, &b.resources)
+}
+
+fn same_worktrees_and_cleanups(a: &Resources, b: &Resources) -> bool {
+    a.cleaned == b.cleaned
+        && a.worktrees.len() == b.worktrees.len()
+        && a.worktrees
+            .iter()
+            .zip(&b.worktrees)
+            .all(|(x, y)| x.repo == y.repo && x.path == y.path && x.branch == y.branch)
 }
 
 /// What the server last heard.
@@ -92,10 +114,7 @@ pub struct Sent {
 
 impl Sent {
     pub fn new(report: MachineReport, at: Instant) -> Sent {
-        Sent {
-            report: without_jitter(report),
-            at,
-        }
+        Sent { report, at }
     }
 }
 
@@ -106,13 +125,13 @@ pub fn due(last: Option<&Sent>, report: &MachineReport, now: Instant) -> bool {
     if now.duration_since(last.at) >= HEARTBEAT {
         return true;
     }
-    without_jitter(report.clone()) != last.report
+    !same_ignoring_jitter(report, &last.report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::proto::SessionState;
+    use crate::fleet::proto::{SessionState, WorktreeInfo};
 
     fn cfg() -> AgentConfig {
         let mut c = AgentConfig::new("s".into(), "t".into(), "mini".into(), "/c".into());
@@ -224,7 +243,17 @@ mod tests {
         jitter.resources.worktrees[0].idle_secs = Some(12);
         jitter.resources.worktrees[0].bytes = Some(4096);
         jitter.resources.worktrees[0].removable = true;
+        jitter.resources.mem_total_bytes = Some(8 << 30);
+        jitter.resources.share = Some(Default::default());
+        jitter.load.mem_free = Some(0.5);
         assert!(!due(Some(&sent), &jitter, soon));
+
+        let mut renamed = base.clone();
+        renamed.resources.worktrees[0].branch = Some("b".into());
+        assert!(due(Some(&sent), &renamed, soon));
+        let mut versioned = base.clone();
+        versioned.cc_version = Some("9".into());
+        assert!(due(Some(&sent), &versioned, soon));
 
         let mut cleaned = base.clone();
         cleaned.resources.cleaned.push(Cleanup {

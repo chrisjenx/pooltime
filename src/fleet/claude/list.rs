@@ -14,25 +14,29 @@ impl ClaudeCli {
     pub async fn list(&self) -> Result<Vec<SessionInfo>> {
         let out = self.run(&["agents", "--json", "--all"], None).await?;
         let config_dir = self.resolved_config_dir();
-        let mut rows = parse_rows(&out, &config_dir)?;
         let scanner = self.prs.clone();
-        // A transcript's first scan can read tens of MB: keep it off the async workers.
+        // Job files are read per session and a transcript's first scan can read tens of MB:
+        // keep both off the async workers.
         let rows = tokio::task::spawn_blocking(move || {
+            let mut rows = parse_rows(&out, &config_dir)?;
             scanner.apply(&config_dir, &mut rows);
-            rows
+            anyhow::Ok(rows)
         })
         .await
-        .context("scanning transcripts")?;
+        .context("scanning transcripts")??;
         Ok(rows.into_iter().map(|(info, _)| info).collect())
     }
 
-    /// Job id for a session id, per `claude agents` on this machine.
+    /// Job id for a session id, per `claude agents` on this machine. Skips the PR scan.
     pub async fn job_id_for_session(&self, session_id: &str) -> Result<String> {
-        self.list()
-            .await?
+        let out = self.run(&["agents", "--json", "--all"], None).await?;
+        let config_dir = self.resolved_config_dir();
+        tokio::task::spawn_blocking(move || parse_rows(&out, &config_dir))
+            .await
+            .context("reading job files")??
             .into_iter()
-            .find(|s| s.session_id == session_id)
-            .map(|s| s.job_id)
+            .find(|(s, _)| s.session_id == session_id)
+            .map(|(s, _)| s.job_id)
             .with_context(|| format!("no session {session_id} on this machine"))
     }
 }

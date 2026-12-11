@@ -34,7 +34,12 @@ pub enum ServerCmd {
         target: Target,
     },
     /// Revoke a machine's or view's token (and any unused join code).
-    Revoke { name: String },
+    Revoke {
+        name: String,
+        /// Revoke only this role's token (default: every role of NAME).
+        #[arg(long, value_parser = parse_role)]
+        role: Option<Role>,
+    },
     /// List tokens and pending join codes.
     Tokens,
     /// Run the server as a background service (launchd or systemd) that starts at login.
@@ -70,9 +75,13 @@ pub struct Target {
     /// Server URL to put in the code (default: https://<first advertised host or 127.0.0.1>:PORT).
     #[arg(long)]
     pub url: Option<String>,
-    /// Port of the server, for the default URL.
-    #[arg(long, default_value_t = DEFAULT_PORT)]
-    pub port: u16,
+    /// Port of the server, for the default URL (default: the port it last ran on, else 3470).
+    #[arg(long)]
+    pub port: Option<u16>,
+}
+
+fn parse_role(s: &str) -> anyhow::Result<Role> {
+    Role::parse(s)
 }
 
 pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
@@ -92,14 +101,18 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             add(paths, role, &name, &target)?;
             Ok(0)
         }
-        ServerCmd::Revoke { name } => {
-            if open_auth(&dir)?.revoke(&name)? {
-                println!("revoked {name}");
-                Ok(0)
-            } else {
-                eprintln!("no active token named {name}");
-                Ok(1)
+        ServerCmd::Revoke { name, role } => {
+            let revoked = open_auth(&dir)?.revoke_roles(&name, role)?;
+            if revoked.is_empty() {
+                match role {
+                    Some(r) => eprintln!("no active {} token named {name}", r.as_str()),
+                    None => eprintln!("no active token named {name}"),
+                }
+                return Ok(1);
             }
+            let roles: Vec<&str> = revoked.iter().map(|r| r.as_str()).collect();
+            println!("revoked {name} ({})", roles.join(", "));
+            Ok(0)
         }
         ServerCmd::Service(ServiceCmd::Install(args)) => {
             let mut argv = vec![
@@ -161,11 +174,11 @@ fn add(paths: &Paths, role: Role, name: &str, target: &Target) -> anyhow::Result
         Some(u) => u.clone(),
         None => {
             let host = advertised_hosts(&dir).into_iter().next();
-            format!(
-                "https://{}:{}",
-                host.as_deref().unwrap_or("127.0.0.1"),
-                target.port
-            )
+            let port = target
+                .port
+                .or_else(|| Hosted::last_port(&dir))
+                .unwrap_or(DEFAULT_PORT);
+            join_url(host.as_deref().unwrap_or("127.0.0.1"), port)
         }
     };
     let code =
@@ -173,6 +186,15 @@ fn add(paths: &Paths, role: Role, name: &str, target: &Target) -> anyhow::Result
     println!("{code}");
     eprintln!("valid for 10 minutes, single use");
     Ok(())
+}
+
+/// `https://host:port`, bracketing a bare IPv6 address.
+fn join_url(host: &str, port: u16) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("https://[{host}]:{port}")
+    } else {
+        format!("https://{host}:{port}")
+    }
 }
 
 /// The persisted `--advertise` list, in the order given on the command line.
@@ -214,4 +236,17 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
         _ = tokio::signal::ctrl_c() => {}
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_url_brackets_ipv6_only() {
+        assert_eq!(join_url("mini.local", 3470), "https://mini.local:3470");
+        assert_eq!(join_url("10.0.0.5", 4000), "https://10.0.0.5:4000");
+        assert_eq!(join_url("fd00::5", 3470), "https://[fd00::5]:3470");
+        assert_eq!(join_url("[fd00::5]", 3470), "https://[fd00::5]:3470");
+    }
 }

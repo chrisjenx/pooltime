@@ -52,22 +52,16 @@ fn cert_der(pem: &str) -> anyhow::Result<CertificateDer<'static>> {
     CertificateDer::from_pem_slice(pem.as_bytes()).context("parse certificate PEM")
 }
 
-/// Create a directory (and parents) with mode 0700.
-pub fn private_dir(dir: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .with_context(|| format!("create {}", dir.display()))?;
-    fsutil::ensure_mode(dir, 0o700).with_context(|| format!("chmod {}", dir.display()))
+/// [`fsutil::create_private_dir`], naming `dir` on failure.
+pub fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
+    fsutil::create_private_dir(dir).with_context(|| format!("create {}", dir.display()))
 }
 
 /// Load the server certificate from `dir`, generating it when absent. `advertise` is the full
 /// list of extra hosts/IPs for the certificate's names: `Some` replaces the persisted list
 /// (regenerating the certificate when it changed), `None` keeps whatever was persisted.
 pub fn load_or_create(dir: &Path, advertise: Option<&[String]>) -> anyhow::Result<TlsMaterial> {
-    private_dir(dir)?;
+    create_private_dir(dir)?;
     let cert_path = dir.join("cert.pem");
     let key_path = dir.join("key.pem");
     let list_path = dir.join("advertise.json");
@@ -78,12 +72,17 @@ pub fn load_or_create(dir: &Path, advertise: Option<&[String]>) -> anyhow::Resul
         Some(a) => normalized(a),
         None => persisted.clone().unwrap_or_default(),
     };
-    if persisted.as_ref() == Some(&wanted) {
+    // The certificate's names are a set: a reordered list keeps the certificate, but the new order
+    // is saved because the first entry is the join URL's default host.
+    if let Some(p) = persisted.as_ref().filter(|p| same_set(p, &wanted)) {
         if let (Ok(cert_pem), Ok(key_pem)) = (
             std::fs::read_to_string(&cert_path),
             std::fs::read_to_string(&key_path),
         ) {
             if let Ok(der) = cert_der(&cert_pem) {
+                if *p != wanted {
+                    fsutil::atomic_write(&list_path, &serde_json::to_vec(&wanted)?, 0o600)?;
+                }
                 return Ok(TlsMaterial {
                     fingerprint: fingerprint(&der),
                     cert_pem,
@@ -104,21 +103,29 @@ pub fn load_or_create(dir: &Path, advertise: Option<&[String]>) -> anyhow::Resul
     })
 }
 
+/// Trimmed, blanks dropped, duplicates dropped keeping the first: the order given is kept.
 fn normalized(advertise: &[String]) -> Vec<String> {
-    let mut v: Vec<String> = advertise
-        .iter()
-        .map(|a| a.trim().to_string())
-        .filter(|a| !a.is_empty())
-        .collect();
-    v.sort();
-    v.dedup();
+    let mut v: Vec<String> = Vec::new();
+    for a in advertise.iter().map(|a| a.trim()).filter(|a| !a.is_empty()) {
+        if !v.iter().any(|x| x == a) {
+            v.push(a.to_string());
+        }
+    }
     v
+}
+
+fn same_set(a: &[String], b: &[String]) -> bool {
+    use std::collections::BTreeSet;
+    a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>()
 }
 
 fn generate(advertise: &[String]) -> anyhow::Result<(String, String)> {
     let mut names = vec!["127.0.0.1".to_string(), "localhost".to_string()];
-    names.extend(advertise.iter().cloned());
-    names.dedup();
+    for a in advertise {
+        if !names.contains(a) {
+            names.push(a.clone());
+        }
+    }
     let key = rcgen::KeyPair::generate().context("generate key")?;
     let mut params = rcgen::CertificateParams::new(names).context("certificate names")?;
     params
@@ -289,6 +296,15 @@ mod tests {
         );
         let same = load_or_create(&dir, Some(&["10.0.0.5".into(), "mini.local".into()])).unwrap();
         assert_eq!(same.fingerprint, b.fingerprint);
+        let saved: Vec<String> =
+            serde_json::from_slice(&std::fs::read(dir.join("advertise.json")).unwrap()).unwrap();
+        assert_eq!(saved, ["10.0.0.5", "mini.local"]);
+    }
+
+    #[test]
+    fn normalized_keeps_the_given_order() {
+        let v = normalized(&[" b ".into(), "a".into(), "".into(), "b".into()]);
+        assert_eq!(v, ["b", "a"]);
     }
 
     #[tokio::test]

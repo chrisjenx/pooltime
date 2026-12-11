@@ -5,10 +5,9 @@
 //! to their floors (see [`Config::normalize`]). Durations are humantime strings
 //! in TOML (`"15m"`, `"2500ms"`).
 
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -29,6 +28,13 @@ pub struct Paths {
     pub logs: PathBuf,
     /// pid file, `mgmt.key`
     pub run: PathBuf,
+}
+
+/// `$HOME`, unless unset or empty.
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
 }
 
 impl Paths {
@@ -67,8 +73,7 @@ impl Paths {
     /// Create the directory tree with mode 0700 (also tightens existing dirs).
     pub fn ensure(&self) -> io::Result<()> {
         for d in [&self.home, &self.accounts, &self.logs, &self.run] {
-            DirBuilder::new().recursive(true).mode(0o700).create(d)?;
-            fs::set_permissions(d, fs::Permissions::from_mode(0o700))?;
+            crate::fsutil::create_private_dir(d)?;
         }
         Ok(())
     }

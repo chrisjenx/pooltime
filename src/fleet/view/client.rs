@@ -68,7 +68,7 @@ pub async fn join(fleet_dir: &Path, code: &str) -> anyhow::Result<ViewConfig> {
             joined.role
         );
     }
-    tls::private_dir(fleet_dir)?;
+    tls::create_private_dir(fleet_dir)?;
     let cert = fleet_dir.join(CERT_FILE);
     atomic_write(&cert, joined.pem.as_bytes(), 0o600).context("write server certificate")?;
     let cfg = ViewConfig {
