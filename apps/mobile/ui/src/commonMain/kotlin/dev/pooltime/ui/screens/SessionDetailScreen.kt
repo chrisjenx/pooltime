@@ -1,5 +1,6 @@
 package dev.pooltime.ui.screens
 
+import dev.pooltime.core.util.webLink
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -112,7 +113,7 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
     val links = remember(s?.machine) {
         LinkHandler { t ->
             if (t.startsWith(FILE_LINK)) s?.machine?.let { onOpenFile(it, t.removePrefix(FILE_LINK)) }
-            else runCatching { uri.openUri(t) }
+            else webLink(t)?.let { runCatching { uri.openUri(it) } }
         }
     }
     var composer by remember { mutableStateOf(TextFieldValue(ui.reply)) }
@@ -292,7 +293,7 @@ private fun SessionInfo(s: FleetSession, ui: SessionDetailUi) {
             Surface(
                 shape = MaterialTheme.shapes.medium,
                 color = MaterialTheme.colorScheme.surfaceContainer,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { runCatching { uri.openUri(pr.url) } },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { webLink(pr.url)?.let { runCatching { uri.openUri(it) } } },
             ) {
                 Column(Modifier.padding(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -1,5 +1,6 @@
 package dev.pooltime.ui.screens
 
+import dev.pooltime.core.util.webLink
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,7 +48,7 @@ fun FileViewerScreen(machine: String, path: String, onBack: () -> Unit, onOpenFi
     val vm: FileViewerViewModel = koinViewModel(key = "$machine:$path") { parametersOf(machine, path) }
     val ui by vm.ui.collectAsStateWithLifecycle()
     val uri = LocalUriHandler.current
-    val links = remember { LinkHandler { t -> if (t.startsWith(FILE_LINK)) onOpenFile(t.removePrefix(FILE_LINK)) else runCatching { uri.openUri(t) } } }
+    val links = remember { LinkHandler { t -> if (t.startsWith(FILE_LINK)) onOpenFile(t.removePrefix(FILE_LINK)) else webLink(t)?.let { runCatching { uri.openUri(it) } } } }
     Scaffold(
         topBar = {
             TopAppBar(

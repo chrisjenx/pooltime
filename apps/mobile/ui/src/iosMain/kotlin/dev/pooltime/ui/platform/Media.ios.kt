@@ -27,6 +27,9 @@ import platform.UIKit.UIGraphicsImageRenderer
 import platform.UIKit.UIImage
 import platform.UIKit.UIImageJPEGRepresentation
 import platform.UIKit.UIViewController
+import platform.WebKit.WKNavigationAction
+import platform.WebKit.WKNavigationActionPolicy
+import platform.WebKit.WKNavigationDelegateProtocol
 import platform.WebKit.WKWebView
 import platform.WebKit.WKWebViewConfiguration
 import platform.darwin.NSObject
@@ -98,13 +101,30 @@ actual fun PdfView(bytes: ByteArray, modifier: Modifier) {
 @OptIn(ExperimentalForeignApi::class)
 @Composable
 actual fun HtmlView(html: String, modifier: Modifier) {
+    // The web view holds its navigation delegate weakly; this keeps it alive with the view.
+    val onlyFirstLoad = remember { OnlyFirstLoad() }
     UIKitView(
         factory = {
             val config = WKWebViewConfiguration().apply { defaultWebpagePreferences.allowsContentJavaScript = false }
             WKWebView(frame = CGRectZero.readValue(), configuration = config).apply {
+                navigationDelegate = onlyFirstLoad
                 loadHTMLString(sandboxed(html), baseURL = null)
             }
         },
         modifier = modifier,
     )
+}
+
+/** Allows the page's own load and cancels every navigation after it (a tapped link goes nowhere). */
+private class OnlyFirstLoad : NSObject(), WKNavigationDelegateProtocol {
+    private var loaded = false
+
+    override fun webView(
+        webView: WKWebView,
+        decidePolicyForNavigationAction: WKNavigationAction,
+        decisionHandler: (WKNavigationActionPolicy) -> Unit,
+    ) {
+        decisionHandler(if (loaded) WKNavigationActionPolicy.WKNavigationActionPolicyCancel else WKNavigationActionPolicy.WKNavigationActionPolicyAllow)
+        loaded = true
+    }
 }

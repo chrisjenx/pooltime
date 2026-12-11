@@ -72,9 +72,9 @@ Throwaway server in `$TMPDIR` with fake agent reports; emulator + simulator runs
 Rust work builds on PR #20's `src/fleet/claude/peek.rs` (branch from `origin/main` once #20 has
 merged, otherwise rebase onto it before the PR).
 
-Status: done. Rust in #25 (`feat/fleet-transcript`, on #20), app in `feat/mobile-m2`. The Kotlin
-transcript fixtures were generated from the Rust sample (`claude::transcript::sample`); once #24 and #25
-are both on main, `tests/it/mobile_fixtures.rs` should write them too (drift check).
+Status: done. Rust in #28 (`feat/fleet-transcript`, on #24), app in `feat/mobile-m2`. The Kotlin
+transcript fixtures are written by `tests/it/mobile_fixtures.rs` from the Rust sample
+(`claude::transcript::sample`), so they cannot drift.
 
 ### Task M2.1: transcript entries on the agent (TDD)
 - `proto.rs`: `TranscriptEntry`, `Block`, `TranscriptPage {entries, before, after}`; commands
