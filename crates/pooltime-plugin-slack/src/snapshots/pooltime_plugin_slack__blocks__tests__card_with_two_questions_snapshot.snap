@@ -1,0 +1,105 @@
+---
+source: crates/pooltime-plugin-slack/src/blocks.rs
+expression: blocks
+---
+[
+  {
+    "type": "section",
+    "text": {
+      "type": "mrkdwn",
+      "text": ":double_vertical_bar: *Fix login* · app · `mini-1` · _needs you_"
+    }
+  },
+  {
+    "type": "section",
+    "text": {
+      "type": "mrkdwn",
+      "text": "• *Fruit* Pick a fruit\n    *1.* Apple\n    *2.* Pear\n• *Size* Pick sizes\n    *1.* Small\n    *2.* Large"
+    }
+  },
+  {
+    "type": "actions",
+    "block_id": "answer",
+    "elements": [
+      {
+        "type": "button",
+        "text": {
+          "type": "plain_text",
+          "text": "Answer…",
+          "emoji": true
+        },
+        "action_id": "reply",
+        "value": "{\"s\":\"sess-1\"}",
+        "style": "primary"
+      }
+    ]
+  },
+  {
+    "type": "actions",
+    "block_id": "controls",
+    "elements": [
+      {
+        "type": "button",
+        "text": {
+          "type": "plain_text",
+          "text": "Watch",
+          "emoji": true
+        },
+        "action_id": "watch",
+        "value": "{\"s\":\"sess-1\"}"
+      },
+      {
+        "type": "button",
+        "text": {
+          "type": "plain_text",
+          "text": "Stop job",
+          "emoji": true
+        },
+        "action_id": "stop",
+        "value": "{\"s\":\"sess-1\"}",
+        "style": "danger",
+        "confirm": {
+          "title": {
+            "type": "plain_text",
+            "text": "Stop this job?",
+            "emoji": true
+          },
+          "text": {
+            "type": "mrkdwn",
+            "text": "Stops *Fix login* on `mini-1` (`claude stop job1`). Its conversation is kept."
+          },
+          "confirm": {
+            "type": "plain_text",
+            "text": "Stop",
+            "emoji": true
+          },
+          "deny": {
+            "type": "plain_text",
+            "text": "Cancel",
+            "emoji": true
+          },
+          "style": "danger"
+        }
+      },
+      {
+        "type": "button",
+        "text": {
+          "type": "plain_text",
+          "text": "Dismiss",
+          "emoji": true
+        },
+        "action_id": "dismiss",
+        "value": "{\"s\":\"sess-1\"}"
+      }
+    ]
+  },
+  {
+    "type": "context",
+    "elements": [
+      {
+        "type": "mrkdwn",
+        "text": "Reply in the thread to message this job · on `mini-1` · `claude attach job1`"
+      }
+    ]
+  }
+]

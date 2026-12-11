@@ -1,0 +1,141 @@
+---
+source: crates/pooltime-plugin-slack/src/blocks.rs
+expression: m
+---
+{
+  "type": "modal",
+  "callback_id": "answer_modal",
+  "private_metadata": "{\"s\":\"sess-1\",\"t\":\"tu1\"}",
+  "title": {
+    "type": "plain_text",
+    "text": "Answer",
+    "emoji": true
+  },
+  "submit": {
+    "type": "plain_text",
+    "text": "Send",
+    "emoji": true
+  },
+  "close": {
+    "type": "plain_text",
+    "text": "Cancel",
+    "emoji": true
+  },
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Fix login* · `mini-1`"
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Fruit* Pick a fruit\n    *1.* Apple\n    *2.* Pear\n"
+      }
+    },
+    {
+      "type": "input",
+      "block_id": "q0",
+      "optional": true,
+      "label": {
+        "type": "plain_text",
+        "text": "Pick one",
+        "emoji": true
+      },
+      "element": {
+        "type": "radio_buttons",
+        "action_id": "v",
+        "options": [
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "1. Apple",
+              "emoji": true
+            },
+            "value": "0"
+          },
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "2. Pear",
+              "emoji": true
+            },
+            "value": "1"
+          }
+        ]
+      }
+    },
+    {
+      "type": "input",
+      "block_id": "o0",
+      "optional": true,
+      "label": {
+        "type": "plain_text",
+        "text": "Or answer in your own words",
+        "emoji": true
+      },
+      "element": {
+        "type": "plain_text_input",
+        "action_id": "v",
+        "multiline": true
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Size* Pick sizes\n    *1.* Small\n    *2.* Large\n"
+      }
+    },
+    {
+      "type": "input",
+      "block_id": "q1",
+      "optional": true,
+      "label": {
+        "type": "plain_text",
+        "text": "Pick any",
+        "emoji": true
+      },
+      "element": {
+        "type": "checkboxes",
+        "action_id": "v",
+        "options": [
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "1. Small",
+              "emoji": true
+            },
+            "value": "0"
+          },
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "2. Large",
+              "emoji": true
+            },
+            "value": "1"
+          }
+        ]
+      }
+    },
+    {
+      "type": "input",
+      "block_id": "o1",
+      "optional": true,
+      "label": {
+        "type": "plain_text",
+        "text": "Or answer in your own words",
+        "emoji": true
+      },
+      "element": {
+        "type": "plain_text_input",
+        "action_id": "v",
+        "multiline": true
+      }
+    }
+  ]
+}

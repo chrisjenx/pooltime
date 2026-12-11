@@ -1,0 +1,194 @@
+---
+source: crates/pooltime-plugin-slack/src/blocks.rs
+expression: "home(&[other, session(\"blocked\"), done], \"10:00\")"
+---
+{
+  "type": "home",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "Claude jobs",
+        "emoji": true
+      }
+    },
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "Claude Code sessions on 2 machines · updated 10:00"
+        }
+      ]
+    },
+    {
+      "type": "actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Start a job…",
+            "emoji": true
+          },
+          "action_id": "launch",
+          "value": "{}",
+          "style": "primary"
+        }
+      ]
+    },
+    {
+      "type": "divider"
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": ":double_vertical_bar: *Fix login* · app · `mini-1`\nPick a mock"
+      }
+    },
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "Running tests"
+        }
+      ]
+    },
+    {
+      "type": "actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Reply…",
+            "emoji": true
+          },
+          "action_id": "reply",
+          "value": "{\"s\":\"sess-1\"}",
+          "style": "primary"
+        },
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Watch",
+            "emoji": true
+          },
+          "action_id": "watch",
+          "value": "{\"s\":\"sess-1\"}"
+        },
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Stop job",
+            "emoji": true
+          },
+          "action_id": "stop",
+          "value": "{\"s\":\"sess-1\"}",
+          "style": "danger",
+          "confirm": {
+            "title": {
+              "type": "plain_text",
+              "text": "Stop this job?",
+              "emoji": true
+            },
+            "text": {
+              "type": "mrkdwn",
+              "text": "Stops *Fix login* on `mini-1` (`claude stop job1`). Its conversation is kept."
+            },
+            "confirm": {
+              "type": "plain_text",
+              "text": "Stop",
+              "emoji": true
+            },
+            "deny": {
+              "type": "plain_text",
+              "text": "Cancel",
+              "emoji": true
+            },
+            "style": "danger"
+          }
+        }
+      ]
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": ":gear: *Refactor* · app · `laptop`\nworking"
+      }
+    },
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "Running tests"
+        }
+      ]
+    },
+    {
+      "type": "actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Reply…",
+            "emoji": true
+          },
+          "action_id": "reply",
+          "value": "{\"s\":\"sess-2\"}"
+        },
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Watch",
+            "emoji": true
+          },
+          "action_id": "watch",
+          "value": "{\"s\":\"sess-2\"}"
+        },
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Stop job",
+            "emoji": true
+          },
+          "action_id": "stop",
+          "value": "{\"s\":\"sess-2\"}",
+          "style": "danger",
+          "confirm": {
+            "title": {
+              "type": "plain_text",
+              "text": "Stop this job?",
+              "emoji": true
+            },
+            "text": {
+              "type": "mrkdwn",
+              "text": "Stops *Refactor* on `laptop` (`claude stop job1`). Its conversation is kept."
+            },
+            "confirm": {
+              "type": "plain_text",
+              "text": "Stop",
+              "emoji": true
+            },
+            "deny": {
+              "type": "plain_text",
+              "text": "Cancel",
+              "emoji": true
+            },
+            "style": "danger"
+          }
+        }
+      ]
+    }
+  ]
+}

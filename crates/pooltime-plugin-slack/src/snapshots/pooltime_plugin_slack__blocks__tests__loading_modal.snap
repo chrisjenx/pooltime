@@ -1,0 +1,26 @@
+---
+source: crates/pooltime-plugin-slack/src/blocks.rs
+expression: "loading_modal(\"Answer\")"
+---
+{
+  "type": "modal",
+  "title": {
+    "type": "plain_text",
+    "text": "Answer",
+    "emoji": true
+  },
+  "close": {
+    "type": "plain_text",
+    "text": "Cancel",
+    "emoji": true
+  },
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": ":hourglass_flowing_sand: Loading…"
+      }
+    }
+  ]
+}
