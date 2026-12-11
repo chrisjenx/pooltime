@@ -1174,6 +1174,9 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
         );
     }
     let mut selected_head = None;
+    // The terminal shows one cursor: the last position set wins, so the bottom input only takes
+    // it when no name is being renamed on screen.
+    let mut renaming_shown = false;
     match m.list {
         None => frame.render_widget(Paragraph::new(machine_lines(app, width, now_ms)), a.list),
         Some(list) => {
@@ -1187,6 +1190,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
                     .filter(|y| *y < a.list.height as usize)
                 {
                     frame.set_cursor_position((a.list.x + col as u16, a.list.y + y as u16));
+                    renaming_shown = true;
                 }
             }
             selected_head = list.selected_head;
@@ -1210,9 +1214,14 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
             let (lines, (cl, cc)) = m.input;
             let skip = (cl + 1).saturating_sub(a.input.height as usize);
             frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), a.input);
-            let cursor_x = a.input.x + cc as u16;
-            let cursor_y = a.input.y + cl.saturating_sub(skip) as u16;
-            frame.set_cursor_position((cursor_x.min(a.input.right().saturating_sub(1)), cursor_y));
+            if !renaming_shown {
+                let cursor_x = a.input.x + cc as u16;
+                let cursor_y = a.input.y + cl.saturating_sub(skip) as u16;
+                frame.set_cursor_position((
+                    cursor_x.min(a.input.right().saturating_sub(1)),
+                    cursor_y,
+                ));
+            }
             frame.render_widget(Paragraph::new(rule(area.width)), a.rule2);
         }
     }
