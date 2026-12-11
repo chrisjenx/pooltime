@@ -45,7 +45,7 @@ pub enum AgentCmd {
         claude: Option<String>,
         /// Claude Code config dir when it isn't `~/.claude` (set as `CLAUDE_CONFIG_DIR` for every
         /// `claude` the agent or a view runs here); `""` clears it.
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, value_name = "DIR", value_parser = crate::cli::path_or_empty())]
         claude_config_dir: Option<PathBuf>,
         /// `[user@]host` a view uses to attach to this machine.
         #[arg(long, value_name = "TARGET")]
@@ -89,9 +89,29 @@ pub enum AgentCmd {
 #[derive(Debug, Subcommand)]
 pub enum ServiceCmd {
     /// Install (or replace) the service and start it.
-    Install,
+    Install {
+        /// Run from boot without anyone logging in (a headless machine): on macOS a launchd
+        /// daemon in /Library/LaunchDaemons running as you (installed through sudo); on Linux
+        /// the user unit with `loginctl enable-linger`.
+        #[arg(long)]
+        headless: bool,
+        /// Suffix for the service's name, so a second agent (with its own POOLTIME_HOME) can
+        /// run beside the default one, e.g. `--name sandbox`.
+        #[arg(long, value_name = "NAME", value_parser = service::parse_name)]
+        name: Option<String>,
+        /// With --headless: don't run sudo; print the root steps to run instead.
+        #[arg(long, requires = "headless")]
+        print: bool,
+    },
     /// Stop the service and remove it.
-    Uninstall,
+    Uninstall {
+        /// The suffix it was installed with.
+        #[arg(long, value_name = "NAME", value_parser = service::parse_name)]
+        name: Option<String>,
+        /// Don't run sudo for a headless service; print the root steps to run instead.
+        #[arg(long)]
+        print: bool,
+    },
 }
 
 /// At join, on a terminal: share Claude files, and is this machine the seed?
@@ -283,7 +303,11 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             Ok(if pass.errors.is_empty() { 0 } else { 1 })
         }
-        AgentCmd::Service(ServiceCmd::Install) => {
+        AgentCmd::Service(ServiceCmd::Install {
+            headless,
+            name,
+            print,
+        }) => {
             let mut cfg = AgentConfig::load(&dir)?;
             // A service does not inherit this shell's Claude Code profile: keep it in agent.toml.
             if cfg.claude_config_dir.is_none() {
@@ -298,13 +322,41 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     );
                 }
             }
-            let at =
-                service::install(service::Role::Agent, &["agent".into(), "run".into()], paths)?;
-            println!("agent service installed and started ({})", at.display());
+            let job = service::Job::named(service::Role::Agent, name);
+            let opts = service::Options {
+                headless,
+                print_only: print,
+            };
+            match service::install(&job, &["agent".into(), "run".into()], paths, opts)? {
+                service::Installed::Started(at) => {
+                    println!("agent service installed and started ({})", at.display());
+                }
+                service::Installed::NeedsRoot { definition, steps } => {
+                    println!(
+                        "agent service written ({}); to finish, run as an administrator:",
+                        definition.display()
+                    );
+                    for step in &steps {
+                        println!("  {}", service::sudo_line(step));
+                    }
+                }
+            }
             Ok(0)
         }
-        AgentCmd::Service(ServiceCmd::Uninstall) => {
-            let had = service::uninstall(service::Role::Agent, paths)?;
+        AgentCmd::Service(ServiceCmd::Uninstall { name, print }) => {
+            let job = service::Job::named(service::Role::Agent, name);
+            let opts = service::Options {
+                headless: false,
+                print_only: print,
+            };
+            let (had, pending) = service::uninstall(&job, paths, opts)?;
+            if !pending.is_empty() {
+                println!("to finish removing the headless service, run as an administrator:");
+                for step in &pending {
+                    println!("  {}", service::sudo_line(step));
+                }
+                return Ok(0);
+            }
             println!(
                 "{}",
                 if had {

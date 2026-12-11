@@ -1,6 +1,11 @@
 //! The fleet agent and server as background services: a launchd user agent on macOS, a systemd
 //! user unit on Linux. Each runs `pooltime agent run` / `pooltime server run ...` with this
 //! `POOLTIME_HOME`, restarts when it exits, and starts at login.
+//!
+//! A headless machine (nobody logs in at the console after a reboot) has no launchd GUI session,
+//! so a user agent never starts there. With `headless` the service is instead a launchd daemon in
+//! `/Library/LaunchDaemons` that runs as this user from boot (installing it needs `sudo`), or on
+//! Linux the same user unit with lingering enabled, so the user's systemd starts at boot.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,29 +29,89 @@ impl Role {
             Role::Server => "fleet-server",
         }
     }
+}
 
-    fn label(self) -> String {
-        format!("dev.pooltime.{}", self.name())
+/// One installable service: a role, optionally suffixed so that several (e.g. a sandbox agent
+/// with its own `POOLTIME_HOME`) can coexist for one user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub role: Role,
+    pub name: Option<String>,
+}
+
+impl Job {
+    pub fn new(role: Role) -> Job {
+        Job { role, name: None }
     }
 
-    fn unit(self) -> String {
-        format!("pooltime-{}.service", self.name())
+    pub fn named(role: Role, name: Option<String>) -> Job {
+        Job { role, name }
+    }
+
+    /// `dev.pooltime.fleet-agent`, or `dev.pooltime.fleet-agent.NAME`.
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(n) => format!("dev.pooltime.{}.{n}", self.role.name()),
+            None => format!("dev.pooltime.{}", self.role.name()),
+        }
+    }
+
+    /// `pooltime-fleet-agent.service`, or `pooltime-fleet-agent-NAME.service`.
+    pub fn unit(&self) -> String {
+        match &self.name {
+            Some(n) => format!("pooltime-{}-{n}.service", self.role.name()),
+            None => format!("pooltime-{}.service", self.role.name()),
+        }
     }
 }
 
-/// Where the service definition lives.
-pub fn definition_path(role: Role, env: &Env) -> PathBuf {
+/// A service name suffix: letters, digits, `-` and `_` (it goes into a launchd label, a file
+/// name and a systemd unit name).
+pub fn parse_name(s: &str) -> Result<String, String> {
+    let ok = !s.is_empty()
+        && s.len() <= 40
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if ok {
+        Ok(s.to_owned())
+    } else {
+        Err("use 1-40 letters, digits, '-' or '_'".into())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Run from boot without anyone logging in (launchd daemon / systemd lingering).
+    pub headless: bool,
+    /// Only print the privileged steps instead of running them through `sudo`.
+    pub print_only: bool,
+}
+
+/// Where the (unprivileged) service definition lives.
+pub fn definition_path(job: &Job, env: &Env) -> PathBuf {
     if cfg!(target_os = "macos") {
         env.home
             .join("Library/LaunchAgents")
-            .join(format!("{}.plist", role.label()))
+            .join(format!("{}.plist", job.label()))
     } else {
         env.xdg_config_home
             .clone()
             .unwrap_or_else(|| env.home.join(".config"))
             .join("systemd/user")
-            .join(role.unit())
+            .join(job.unit())
     }
+}
+
+/// Where a headless macOS service's definition lives (root-owned).
+pub fn daemon_path(job: &Job) -> PathBuf {
+    PathBuf::from("/Library/LaunchDaemons").join(format!("{}.plist", job.label()))
+}
+
+/// The user a launchd daemon runs as, and the home it gets (a daemon starts with no `HOME`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunAs {
+    pub user: String,
+    pub home: PathBuf,
 }
 
 fn xml(s: &str) -> String {
@@ -56,12 +121,35 @@ fn xml(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-pub fn render_plist(role: Role, bin: &Path, args: &[String], paths: &Paths) -> String {
-    let log = paths.logs.join(format!("{}.log", role.name()));
+/// The launchd plist: a user agent, or with `run_as` a daemon running as that user.
+pub fn render_plist(
+    job: &Job,
+    bin: &Path,
+    args: &[String],
+    paths: &Paths,
+    run_as: Option<&RunAs>,
+) -> String {
+    let log = log_path(job, paths);
     let argv: String = std::iter::once(bin.to_string_lossy().into_owned())
         .chain(args.iter().cloned())
         .map(|a| format!("    <string>{}</string>\n", xml(&a)))
         .collect();
+    let entry = |k: &str, v: &str| format!("    <key>{k}</key>\n    <string>{}</string>\n", xml(v));
+    let (user, user_env) = match run_as {
+        Some(r) => (
+            format!(
+                "  <key>UserName</key>\n  <string>{}</string>\n  <key>InitGroups</key>\n  <true/>\n",
+                xml(&r.user)
+            ),
+            [
+                entry("HOME", &r.home.to_string_lossy()),
+                entry("USER", &r.user),
+                entry("LOGNAME", &r.user),
+            ]
+            .concat(),
+        ),
+        None => (String::new(), String::new()),
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -69,16 +157,12 @@ pub fn render_plist(role: Role, bin: &Path, args: &[String], paths: &Paths) -> S
 <dict>
   <key>Label</key>
   <string>{label}</string>
-  <key>ProgramArguments</key>
+{user}  <key>ProgramArguments</key>
   <array>
 {argv}  </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>POOLTIME_HOME</key>
-    <string>{home}</string>
-    <key>PATH</key>
-    <string>{path}</string>
-  </dict>
+{home}{path}{user_env}  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -92,28 +176,36 @@ pub fn render_plist(role: Role, bin: &Path, args: &[String], paths: &Paths) -> S
 </dict>
 </plist>
 "#,
-        label = role.label(),
-        home = xml(&paths.home.to_string_lossy()),
-        path = xml(&service_path()),
+        label = xml(&job.label()),
+        home = entry("POOLTIME_HOME", &paths.home.to_string_lossy()),
+        path = entry("PATH", &service_path()),
         log = xml(&log.to_string_lossy()),
     )
 }
 
-pub fn render_unit(role: Role, bin: &Path, args: &[String], paths: &Paths) -> String {
+pub fn render_unit(job: &Job, bin: &Path, args: &[String], paths: &Paths) -> String {
     let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let exec: Vec<String> = std::iter::once(bin.to_string_lossy().into_owned())
         .chain(args.iter().cloned())
         .map(|a| quote(&a))
         .collect();
+    let name = match &job.name {
+        Some(n) => format!("{} ({n})", job.role.name()),
+        None => job.role.name().to_owned(),
+    };
     format!(
         "[Unit]\nDescription=pooltime {name}\nAfter=network-online.target\n\n[Service]\n\
          ExecStart={exec}\nEnvironment={home}\nEnvironment={path}\nRestart=always\nRestartSec=10\n\n\
          [Install]\nWantedBy=default.target\n",
-        name = role.name(),
         exec = exec.join(" "),
         home = quote(&format!("POOLTIME_HOME={}", paths.home.display())),
         path = quote(&format!("PATH={}", service_path())),
     )
+}
+
+/// `logs/fleet-agent.log` (a named job keeps the role's log: it has its own `POOLTIME_HOME`).
+fn log_path(job: &Job, paths: &Paths) -> PathBuf {
+    paths.logs.join(format!("{}.log", job.role.name()))
 }
 
 /// The `PATH` the service runs with: this shell's, so `claude`, `git` and `ssh` resolve as they
@@ -129,21 +221,189 @@ fn run(program: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
         .with_context(|| format!("run {program}"))
 }
 
-/// Install (or replace) and start the service running `args`; returns the definition's path.
-pub fn install(role: Role, args: &[String], paths: &Paths) -> anyhow::Result<PathBuf> {
+/// The root steps that install a headless macOS service from its staged plist: replace whatever
+/// is loaded under the label, put the plist in place (root-owned, as launchd requires), load it.
+pub fn daemon_install_steps(job: &Job, staged: &Path) -> Vec<Vec<String>> {
+    let dest = daemon_path(job).to_string_lossy().into_owned();
+    let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    vec![
+        s(&["launchctl", "bootout", &format!("system/{}", job.label())]),
+        s(&[
+            "install",
+            "-m",
+            "0644",
+            "-o",
+            "root",
+            "-g",
+            "wheel",
+            &staged.to_string_lossy(),
+            &dest,
+        ]),
+        s(&["launchctl", "bootstrap", "system", &dest]),
+    ]
+}
+
+/// The root steps that stop and remove a headless macOS service.
+pub fn daemon_uninstall_steps(job: &Job) -> Vec<Vec<String>> {
+    let dest = daemon_path(job).to_string_lossy().into_owned();
+    vec![
+        vec![
+            "launchctl".into(),
+            "bootout".into(),
+            format!("system/{}", job.label()),
+        ],
+        vec!["rm".into(), "-f".into(), dest],
+    ]
+}
+
+/// A step as the line to paste into a shell.
+pub fn sudo_line(step: &[String]) -> String {
+    let quoted: Vec<String> = step
+        .iter()
+        .map(|w| {
+            if !w.is_empty()
+                && w.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./:=@".contains(c))
+            {
+                w.clone()
+            } else {
+                format!("'{}'", w.replace('\'', r"'\''"))
+            }
+        })
+        .collect();
+    format!("sudo {}", quoted.join(" "))
+}
+
+/// Run `steps` through `sudo` (asking for a password on a terminal), printing each first.
+/// `launchctl bootout` may fail (nothing loaded yet); `launchctl bootstrap` is retried briefly
+/// because it can race the teardown of the job it replaces.
+fn run_sudo(steps: &[Vec<String>]) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+    let interactive = std::io::stdin().is_terminal();
+    for step in steps {
+        println!("  {}", sudo_line(step));
+        let tolerate = step.get(1).is_some_and(|a| a == "bootout");
+        let tries = if step.get(1).is_some_and(|a| a == "bootstrap") {
+            5
+        } else {
+            1
+        };
+        let mut ok = false;
+        for attempt in 0..tries {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            let mut cmd = Command::new("sudo");
+            if !interactive {
+                cmd.arg("-n");
+            }
+            let quiet = tolerate.then(std::process::Stdio::null);
+            if let Some(q) = quiet {
+                cmd.stderr(q);
+            }
+            let status = cmd.args(step).status().context("run sudo")?;
+            if status.success() {
+                ok = true;
+                break;
+            }
+        }
+        if !ok && !tolerate {
+            bail!(
+                "`{}` failed; run the steps above by hand (or rerun with --print)",
+                sudo_line(step)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What `install` did.
+#[derive(Debug)]
+pub enum Installed {
+    /// Installed and started; the definition's path.
+    Started(PathBuf),
+    /// Written (a headless macOS daemon only staged), but these root steps still have to run.
+    NeedsRoot {
+        definition: PathBuf,
+        steps: Vec<Vec<String>>,
+    },
+}
+
+fn current_user() -> anyhow::Result<String> {
+    let out = run("id", &["-un"])?;
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !out.status.success() || name.is_empty() {
+        bail!("could not tell this user's name (`id -un`)");
+    }
+    Ok(name)
+}
+
+/// Install (or replace) and start the service running `args`.
+pub fn install(
+    job: &Job,
+    args: &[String],
+    paths: &Paths,
+    opts: Options,
+) -> anyhow::Result<Installed> {
     let env = Env::from_process(paths)?;
     let bin = stable_bin(&env.bin);
     std::fs::create_dir_all(&paths.logs).context("create the log directory")?;
-    let path = definition_path(role, &env);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    }
+    let path = definition_path(job, &env);
     if cfg!(target_os = "macos") {
-        let target = format!("gui/{}/{}", env.uid, role.label());
-        let _ = run("launchctl", &["bootout", &target]);
+        let gui_target = format!("gui/{}/{}", env.uid, job.label());
+        if opts.headless {
+            // The log is opened by launchd before it drops to the user: create it as the user.
+            let log = log_path(job, paths);
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log)
+                .with_context(|| format!("create {}", log.display()))?;
+            let run_as = RunAs {
+                user: current_user()?,
+                home: env.home.clone(),
+            };
+            let staged = paths.fleet_dir().join(format!("{}.plist", job.label()));
+            if let Some(dir) = staged.parent() {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("create {}", dir.display()))?;
+            }
+            atomic_write(
+                &staged,
+                render_plist(job, &bin, args, paths, Some(&run_as)).as_bytes(),
+                0o644,
+            )?;
+            // The login-session agent would run a second copy while someone is logged in.
+            if path.exists() {
+                let _ = run("launchctl", &["bootout", &gui_target]);
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("remove {}", path.display()))?;
+            }
+            let steps = daemon_install_steps(job, &staged);
+            if opts.print_only {
+                return Ok(Installed::NeedsRoot {
+                    definition: staged,
+                    steps,
+                });
+            }
+            println!("installing {} (needs sudo):", daemon_path(job).display());
+            run_sudo(&steps)?;
+            return Ok(Installed::Started(daemon_path(job)));
+        }
+        if daemon_path(job).exists() {
+            bail!(
+                "a headless service is installed ({}); run `pooltime agent service uninstall` \
+                 first, or install with --headless again to replace it",
+                daemon_path(job).display()
+            );
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let _ = run("launchctl", &["bootout", &gui_target]);
         atomic_write(
             &path,
-            render_plist(role, &bin, args, paths).as_bytes(),
+            render_plist(job, &bin, args, paths, None).as_bytes(),
             0o644,
         )?;
         let domain = format!("gui/{}", env.uid);
@@ -153,46 +413,92 @@ pub fn install(role: Role, args: &[String], paths: &Paths) -> anyhow::Result<Pat
         )?;
         if !out.status.success() {
             bail!(
-                "launchctl bootstrap failed: {}",
+                "launchctl bootstrap failed: {} (no one logged in at this Mac's console? \
+                 a headless machine needs `service install --headless`)",
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
     } else {
-        atomic_write(
-            &path,
-            render_unit(role, &bin, args, paths).as_bytes(),
-            0o644,
-        )?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        atomic_write(&path, render_unit(job, &bin, args, paths).as_bytes(), 0o644)?;
+        if opts.headless && !opts.print_only {
+            enable_linger()?;
+        }
         run("systemctl", &["--user", "daemon-reload"])?;
-        let out = run("systemctl", &["--user", "enable", "--now", &role.unit()])?;
+        let out = run("systemctl", &["--user", "enable", "--now", &job.unit()])?;
         if !out.status.success() {
             bail!(
                 "systemctl enable failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        let _ = run("systemctl", &["--user", "restart", &role.unit()]);
+        let _ = run("systemctl", &["--user", "restart", &job.unit()]);
+        if opts.headless && opts.print_only {
+            return Ok(Installed::NeedsRoot {
+                definition: path,
+                steps: vec![linger_step(&current_user()?)],
+            });
+        }
     }
-    Ok(path)
+    Ok(Installed::Started(path))
 }
 
-/// Stop the service and remove its definition; returns whether one was installed.
-pub fn uninstall(role: Role, paths: &Paths) -> anyhow::Result<bool> {
+/// `loginctl enable-linger USER`: the user's systemd (and so this unit) starts at boot.
+pub fn linger_step(user: &str) -> Vec<String> {
+    vec!["loginctl".into(), "enable-linger".into(), user.into()]
+}
+
+/// Enable lingering for this user: without sudo when polkit allows it, else through sudo.
+fn enable_linger() -> anyhow::Result<()> {
+    let user = current_user()?;
+    let out = run("loginctl", &["enable-linger", &user])?;
+    if out.status.success() {
+        return Ok(());
+    }
+    println!("enabling lingering for {user} (needs sudo):");
+    run_sudo(&[linger_step(&user)])
+}
+
+/// Stop the service and remove its definition (a headless one through `sudo`, or with
+/// `print_only` returned as steps); returns whether one was installed.
+pub fn uninstall(
+    job: &Job,
+    paths: &Paths,
+    opts: Options,
+) -> anyhow::Result<(bool, Vec<Vec<String>>)> {
     let env = Env::from_process(paths)?;
-    let path = definition_path(role, &env);
+    let path = definition_path(job, &env);
+    let mut had = false;
+    let mut pending = Vec::new();
     if cfg!(target_os = "macos") {
         let _ = run(
             "launchctl",
-            &["bootout", &format!("gui/{}/{}", env.uid, role.label())],
+            &["bootout", &format!("gui/{}/{}", env.uid, job.label())],
         );
+        let daemon = daemon_path(job);
+        if daemon.exists() {
+            had = true;
+            let steps = daemon_uninstall_steps(job);
+            if opts.print_only {
+                pending = steps;
+            } else {
+                println!("removing {} (needs sudo):", daemon.display());
+                run_sudo(&steps)?;
+            }
+        }
+        let staged = paths.fleet_dir().join(format!("{}.plist", job.label()));
+        let _ = std::fs::remove_file(staged);
     } else {
-        let _ = run("systemctl", &["--user", "disable", "--now", &role.unit()]);
+        let _ = run("systemctl", &["--user", "disable", "--now", &job.unit()]);
     }
     match std::fs::remove_file(&path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+        Ok(()) => had = true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
     }
+    Ok((had, pending))
 }
 
 #[cfg(test)]
@@ -211,20 +517,113 @@ mod tests {
             "--advertise".into(),
             "a&b".into(),
         ];
-        let p = render_plist(Role::Server, Path::new("/bin/pooltime"), &args, &paths());
+        let p = render_plist(
+            &Job::new(Role::Server),
+            Path::new("/bin/pooltime"),
+            &args,
+            &paths(),
+            None,
+        );
         assert!(p.contains("<string>dev.pooltime.fleet-server</string>"));
         assert!(p.contains("<string>/bin/pooltime</string>\n    <string>server</string>"));
         assert!(p.contains("<string>a&amp;b</string>"));
-        assert!(p.contains("<string>/h/.pooltime</string>"));
+        assert!(p.contains("<key>POOLTIME_HOME</key>\n    <string>/h/.pooltime</string>"));
         assert!(p.contains("fleet-server.log"));
+        assert!(!p.contains("UserName"), "a user agent names no user");
+        assert!(!p.contains("<key>HOME</key>"));
+    }
+
+    #[test]
+    fn a_headless_plist_runs_as_the_user_with_their_home() {
+        let run_as = RunAs {
+            user: "me".into(),
+            home: "/Users/me".into(),
+        };
+        let job = Job::named(Role::Agent, Some("sandbox".into()));
+        let args = vec!["agent".to_string(), "run".into()];
+        let p = render_plist(
+            &job,
+            Path::new("/bin/pooltime"),
+            &args,
+            &paths(),
+            Some(&run_as),
+        );
+        assert!(p.contains("<string>dev.pooltime.fleet-agent.sandbox</string>"));
+        assert!(p.contains("<key>UserName</key>\n  <string>me</string>"));
+        assert!(p.contains("<key>InitGroups</key>\n  <true/>"));
+        assert!(p.contains("<key>HOME</key>\n    <string>/Users/me</string>"));
+        assert!(p.contains("<key>USER</key>\n    <string>me</string>"));
+        assert!(p.contains("<key>LOGNAME</key>\n    <string>me</string>"));
+        assert!(p.contains("<key>POOLTIME_HOME</key>\n    <string>/h/.pooltime</string>"));
+        assert!(p.contains("<string>/h/.pooltime/logs/fleet-agent.log</string>"));
+        assert!(p.contains("<key>KeepAlive</key>\n  <true/>"));
     }
 
     #[test]
     fn the_unit_restarts_and_quotes_its_arguments() {
         let args = vec!["agent".to_string(), "run".into()];
-        let u = render_unit(Role::Agent, Path::new("/bin/pooltime"), &args, &paths());
+        let u = render_unit(
+            &Job::new(Role::Agent),
+            Path::new("/bin/pooltime"),
+            &args,
+            &paths(),
+        );
         assert!(u.contains("ExecStart=\"/bin/pooltime\" \"agent\" \"run\""));
         assert!(u.contains("Environment=\"POOLTIME_HOME=/h/.pooltime\""));
         assert!(u.contains("Restart=always"));
+        assert!(u.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    fn a_name_suffixes_the_label_and_unit() {
+        let plain = Job::new(Role::Agent);
+        assert_eq!(plain.label(), "dev.pooltime.fleet-agent");
+        assert_eq!(plain.unit(), "pooltime-fleet-agent.service");
+        let named = Job::named(Role::Agent, Some("sandbox".into()));
+        assert_eq!(named.label(), "dev.pooltime.fleet-agent.sandbox");
+        assert_eq!(named.unit(), "pooltime-fleet-agent-sandbox.service");
+        assert_eq!(
+            daemon_path(&named),
+            PathBuf::from("/Library/LaunchDaemons/dev.pooltime.fleet-agent.sandbox.plist")
+        );
+        assert!(parse_name("sandbox_2-b").is_ok());
+        for bad in ["", "a b", "a.b", "a/b", "ä", &"x".repeat(41)] {
+            assert!(parse_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_root_steps_replace_and_load_the_daemon() {
+        let job = Job::new(Role::Agent);
+        let steps = daemon_install_steps(&job, Path::new("/Users/me/.pooltime/fleet/x.plist"));
+        let lines: Vec<String> = steps.iter().map(|s| sudo_line(s)).collect();
+        assert_eq!(
+            lines,
+            [
+                "sudo launchctl bootout system/dev.pooltime.fleet-agent",
+                "sudo install -m 0644 -o root -g wheel /Users/me/.pooltime/fleet/x.plist \
+                 /Library/LaunchDaemons/dev.pooltime.fleet-agent.plist",
+                "sudo launchctl bootstrap system /Library/LaunchDaemons/dev.pooltime.fleet-agent.plist",
+            ]
+        );
+        let lines: Vec<String> = daemon_uninstall_steps(&job)
+            .iter()
+            .map(|s| sudo_line(s))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "sudo launchctl bootout system/dev.pooltime.fleet-agent",
+                "sudo rm -f /Library/LaunchDaemons/dev.pooltime.fleet-agent.plist",
+            ]
+        );
+        assert_eq!(
+            sudo_line(&linger_step("me")),
+            "sudo loginctl enable-linger me"
+        );
+        assert_eq!(
+            sudo_line(&["install".into(), "/a b/it's".into()]),
+            r"sudo install '/a b/it'\''s'"
+        );
     }
 }

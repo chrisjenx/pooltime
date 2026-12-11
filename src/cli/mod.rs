@@ -151,6 +151,13 @@ pub struct ServeFlags {
     pub reexec_probe: bool,
 }
 
+/// A path flag whose empty value (`--flag ""`, or a `default_missing_value = ""`) is accepted
+/// and means "clear" / "the default": clap's own `PathBuf` parser rejects an empty value.
+pub(crate) fn path_or_empty() -> impl clap::builder::TypedValueParser<Value = std::path::PathBuf> {
+    use clap::builder::TypedValueParser;
+    clap::builder::OsStringValueParser::new().map(std::path::PathBuf::from)
+}
+
 /// Parse `args` (including argv[0]) and run; returns the process exit code.
 pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
     let cli = match Cli::try_parse_from(args) {
@@ -278,5 +285,93 @@ mod tests {
         assert!(parse(&["accounts", "relogin"]).is_err());
         assert!(parse(&["accounts", "relogin", "--expiring"]).is_ok());
         assert!(parse(&["accounts", "add", "x", "--email", "a@b"]).is_ok());
+    }
+
+    #[test]
+    fn empty_path_values_parse_as_documented() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["pooltime"], args].concat());
+        // `agent set --claude-config-dir ""` clears the setting (docs/fleet.md).
+        let cli = parse(&["agent", "set", "--claude-config-dir", ""]).unwrap();
+        let Some(Command::Agent(agent::AgentCmd::Set {
+            claude_config_dir, ..
+        })) = cli.command
+        else {
+            panic!("not agent set");
+        };
+        assert_eq!(claude_config_dir, Some(std::path::PathBuf::new()));
+        let cli = parse(&["agent", "set", "--claude-config-dir", "/x/cc"]).unwrap();
+        let Some(Command::Agent(agent::AgentCmd::Set {
+            claude_config_dir, ..
+        })) = cli.command
+        else {
+            panic!("not agent set");
+        };
+        assert_eq!(claude_config_dir, Some("/x/cc".into()));
+        assert!(parse(&["agent", "set", "--ssh", "", "--probe", ""]).is_ok());
+        // A bare `--from-codex-auth` means the default auth.json (docs/accounts.md).
+        let cli = parse(&[
+            "accounts",
+            "add",
+            "c",
+            "--provider",
+            "openai",
+            "--from-codex-auth",
+        ]);
+        let Some(Command::Accounts(accounts::AccountsCmd::Add {
+            from_codex_auth, ..
+        })) = cli.unwrap().command
+        else {
+            panic!("not accounts add");
+        };
+        assert_eq!(from_codex_auth, Some(std::path::PathBuf::new()));
+    }
+
+    #[test]
+    fn agent_service_flags_parse() {
+        use agent::{AgentCmd, ServiceCmd};
+        let parse = |args: &[&str]| Cli::try_parse_from([&["pooltime"], args].concat());
+        let install = |args: &[&str]| match parse(args).map(|c| c.command) {
+            Ok(Some(Command::Agent(AgentCmd::Service(ServiceCmd::Install {
+                headless,
+                name,
+                print,
+            })))) => Ok((headless, name, print)),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e.to_string()),
+        };
+        assert_eq!(
+            install(&["agent", "service", "install"]),
+            Ok((false, None, false))
+        );
+        assert_eq!(
+            install(&[
+                "agent",
+                "service",
+                "install",
+                "--headless",
+                "--name",
+                "sandbox",
+                "--print"
+            ]),
+            Ok((true, Some("sandbox".into()), true))
+        );
+        assert!(install(&["agent", "service", "install", "--print"]).is_err());
+        assert!(install(&["agent", "service", "install", "--name", "a/b"]).is_err());
+        assert!(matches!(
+            parse(&[
+                "agent",
+                "service",
+                "uninstall",
+                "--name",
+                "sandbox",
+                "--print"
+            ])
+            .unwrap()
+            .command,
+            Some(Command::Agent(AgentCmd::Service(ServiceCmd::Uninstall {
+                name: Some(_),
+                print: true
+            })))
+        ));
     }
 }

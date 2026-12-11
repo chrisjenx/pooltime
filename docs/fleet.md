@@ -127,6 +127,67 @@ The service runs with the `PATH` of the shell that installed it, so `claude`, `g
 the same way. If `CLAUDE_CONFIG_DIR` is set and the agent has no `--claude-config-dir`, install saves
 it to the agent's config, since a service doesn't see your shell's environment.
 
+`--name NAME` gives the service its own name (`dev.pooltime.fleet-agent.NAME` on macOS,
+`pooltime-fleet-agent-NAME.service` on Linux), so a second agent with its own `POOLTIME_HOME`, e.g.
+a sandbox, can run beside the default one. Pass the same `--name` to `uninstall`.
+
+#### Headless machines
+
+The default service is a launchd *user agent* (macOS) or systemd *user unit* (Linux). It runs only
+while you are logged in: a Mac that reboots and sits at the login window runs no agent. On a
+machine nobody logs in to, such as a Mac mini in a cupboard, install it headless:
+
+```sh
+pooltime agent service install --headless
+```
+
+- **macOS:** the service becomes a launchd daemon in `/Library/LaunchDaemons`, running as you
+  (`UserName`, with your `HOME`, `USER` and `PATH`) from boot, with no login. Writing there needs
+  root, so install runs three steps through `sudo` (it asks for your password) and prints them
+  first. It also removes the login-session agent of the same name, so only one copy runs. With
+  `--print` it does everything that needs no root (it writes the plist to
+  `~/.pooltime/fleet/dev.pooltime.fleet-agent.plist`) and prints the root steps for you or your
+  provisioning to run:
+
+  ```sh
+  sudo launchctl bootout system/dev.pooltime.fleet-agent    # fails harmlessly when not loaded
+  sudo install -m 0644 -o root -g wheel /Users/me/.pooltime/fleet/dev.pooltime.fleet-agent.plist /Library/LaunchDaemons/dev.pooltime.fleet-agent.plist
+  sudo launchctl bootstrap system /Library/LaunchDaemons/dev.pooltime.fleet-agent.plist
+  ```
+
+  `pooltime agent service uninstall` removes it again (through `sudo`; `--print` prints the steps).
+  Run `install --headless` again after moving the pooltime binary or changing `PATH`.
+- **Linux:** the unit is the usual user unit, and install runs `loginctl enable-linger` for you
+  (through `sudo` when your distribution's policy asks for it; `--print` prints the command), so
+  your systemd user manager, and the agent, start at boot without a login.
+
+**FileVault.** A Mac with FileVault on stops at the unlock screen after every reboot, before any
+daemon runs. Unlock it at the screen, over SSH where your macOS supports unlocking FileVault that
+way (Remote Login on), or schedule planned restarts with `sudo fdesetup authrestart`. Once the disk
+is unlocked the headless agent starts even though nobody logs in.
+
+**What a headless agent can't use.** With no login session your login Keychain stays locked, so
+anything the agent runs that keeps its secret there fails:
+
+- **Claude Code** itself is fine when it uses a pool: `pooltime agent setup` puts
+  `ANTHROPIC_AUTH_TOKEN` in `settings.json`, which Claude Code prefers over a Keychain login.
+  A machine signed in with `/login` instead has its login in the Keychain and can't use it; set up
+  the pool, or sign in over SSH (with the Keychain locked, Claude Code stores the login in
+  `.credentials.json` in its config dir). MCP servers that signed in with OAuth keep their tokens
+  in the Keychain too and fail the same way.
+- **gh** keeps its token in the Keychain by default. Store it in gh's config file instead (once,
+  over SSH): `gh auth login --insecure-storage`, or `gh auth token | gh auth login --with-token
+  --insecure-storage` to move an existing login. `gh auth status` shows where it is kept.
+- **git over HTTPS** usually asks the `osxkeychain` credential helper. Use `gh auth setup-git` so
+  git asks gh (above), or SSH remotes.
+- **ssh / git over SSH** can't use a key whose passphrase is in the Keychain (`UseKeychain`), and
+  there is no login ssh-agent. Use a key without a passphrase (a deploy key, readable only by you)
+  for the remotes the agent pushes to.
+
+Check from an SSH session after a reboot, without logging in at the console:
+`sudo launchctl print system/dev.pooltime.fleet-agent` (macOS) or
+`systemctl --user status pooltime-fleet-agent` (Linux), and `logs/fleet-agent.log`.
+
 Point the machine's Claude Code at a pooltime for inference:
 
 ```sh

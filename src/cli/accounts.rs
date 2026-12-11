@@ -61,6 +61,7 @@ pub enum AccountsCmd {
             value_name = "PATH",
             num_args = 0..=1,
             default_missing_value = "",
+            value_parser = crate::cli::path_or_empty(),
             conflicts_with = "login"
         )]
         from_codex_auth: Option<std::path::PathBuf>,

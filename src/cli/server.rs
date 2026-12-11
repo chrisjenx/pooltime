@@ -126,7 +126,11 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             for a in &args.advertise {
                 argv.extend(["--advertise".to_string(), a.clone()]);
             }
-            let at = service::install(service::Role::Server, &argv, paths)?;
+            let job = service::Job::new(service::Role::Server);
+            let at = match service::install(&job, &argv, paths, Default::default())? {
+                service::Installed::Started(at)
+                | service::Installed::NeedsRoot { definition: at, .. } => at,
+            };
             println!(
                 "fleet server service installed and started ({})",
                 at.display()
@@ -134,7 +138,8 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             Ok(0)
         }
         ServerCmd::Service(ServiceCmd::Uninstall) => {
-            let had = service::uninstall(service::Role::Server, paths)?;
+            let job = service::Job::new(service::Role::Server);
+            let (had, _) = service::uninstall(&job, paths, Default::default())?;
             println!(
                 "{}",
                 if had {
