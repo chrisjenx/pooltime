@@ -231,11 +231,12 @@ code"; 401 → "This device's access was revoked". The Sessions list keeps showi
 
 - Only the pinned certificate is trusted for fleet traffic (D7); the join code's fingerprint is the
   root of trust, as in the terminal view.
-- The token never leaves secure storage except in the `Authorization` header; never logged (the
-  Ktor logger is not installed in release builds and redacts `Authorization` in debug).
+- The token never leaves secure storage except in the `Authorization` header and is never logged
+  (no HTTP logger is installed in any build).
 - `android:allowBackup="false"`; iOS Keychain item is this-device-only.
-- iOS ATS: `NSAllowsArbitraryLoads` is set because the server uses a self-signed certificate and an
-  IP or `.lan` host; the per-connection pin is stricter than ATS for the only traffic the app makes.
+- iOS ATS stays at its defaults (no `NSAllowsArbitraryLoads`): every request is HTTPS to the
+  server, whose self-signed certificate the app accepts through its own trust evaluation (the pin),
+  so no exception is needed.
 - Images and conversations stay on the device (SQLite in app-private storage).
 - iOS Keychain items survive an uninstall; the app wipes its own items on the first launch after an
   install (a UserDefaults marker, which does not survive an uninstall), so a reinstall starts unjoined.

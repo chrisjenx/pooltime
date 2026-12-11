@@ -31,10 +31,6 @@ targets:
         NSCameraUsageDescription: Scan the QR code of a fleet join code, and take photos to send in chat.
         NSPhotoLibraryUsageDescription: Attach photos to chat messages and session replies.
         NSLocalNetworkUsageDescription: Connect to your pooltime fleet server on the local network.
-        # The fleet server uses a self-signed certificate on a LAN/VPN address; every connection
-        # pins that exact certificate (see docs/specs/2026-12-11-mobile-app.md, D7).
-        NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.pooltime.app
