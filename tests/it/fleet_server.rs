@@ -1032,3 +1032,167 @@ async fn peek_routes_to_the_holder_needs_the_capability_and_returns_the_peek() {
     assert_eq!(out["machine"], "new");
     assert_eq!(out["result"]["peek"]["last_text"], "done?");
 }
+
+/// The phone app's chat: an admin's `POST /fleet/v1/pool/v1/messages` reaches the pool's real
+/// inference route as the fleet client `view:<name>` (past its proxy key, without the management
+/// key or the fleet token), and the SSE answer streams back before upstream ends its body.
+#[tokio::test]
+async fn an_admin_streams_chat_through_the_pool_passthrough() {
+    use crate::support::fake_anthropic::{FakeAnthropic, Hold, Reply, MESSAGES};
+    use futures_util::StreamExt;
+
+    let fake = FakeAnthropic::start().await;
+    let frame =
+        |name: &str, data: Value| (Duration::ZERO, format!("event: {name}\ndata: {data}\n\n"));
+    fake.script(
+        MESSAGES,
+        vec![Reply::sse(vec![
+            frame(
+                "message_start",
+                json!({"type": "message_start", "message": {"id": "msg_p", "type": "message",
+                       "role": "assistant", "model": "claude", "content": [],
+                       "usage": {"input_tokens": 1, "output_tokens": 1}}}),
+            ),
+            frame(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": 0,
+                       "delta": {"type": "text_delta", "text": "hello from the pool"}}),
+            ),
+            frame("message_stop", json!({"type": "message_stop"})),
+        ])
+        // Upstream keeps the body open: only a streamed passthrough delivers the events now.
+        .hold(Hold::For(Duration::from_secs(10)))],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let hosted = server::Hosted::open(dir.path(), &pooltime::config::FleetCfg::default()).unwrap();
+    let pool = crate::support::Pool::new();
+    let (policy, _) = crate::support::fast_policy();
+    let booted = pool
+        .boot(crate::support::Boot {
+            fleet: Some(hosted.clone()),
+            proxy_key: Some("pool-proxy-key".into()),
+            ..crate::support::Boot::default()
+                .provider(std::sync::Arc::new(pool.provider(&fake, policy)))
+        })
+        .await;
+    hosted.set_pool(
+        pooltime::server::router(booted.app.clone()),
+        booted.app.mgmt_key.clone(),
+        booted.addr.port(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let fleet = tokio::spawn(hosted.clone().serve_on(listener));
+    let pem = std::fs::read_to_string(dir.path().join("tls").join("cert.pem")).unwrap();
+    let http = tls::pinned_client(&pem).unwrap();
+    let token = |role, name| {
+        let code = hosted
+            .auth
+            .create_join_code(role, name, JOIN_TTL, &base, &hosted.fingerprint)
+            .unwrap();
+        hosted
+            .auth
+            .redeem(&JoinCode::decode(&code).unwrap().code)
+            .unwrap()
+            .0
+    };
+    let body = json!({"model": "claude-sonnet-4-5", "max_tokens": 64, "stream": true,
+                      "messages": [{"role": "user", "content": "hi"}]});
+    let chat = |t: &str| {
+        http.post(format!("{base}/fleet/v1/pool/v1/messages"))
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .header("anthropic-version", "2023-06-01")
+            .bearer_auth(t)
+            .json(&body)
+            .send()
+    };
+
+    // A plain view token may not spend pool quota.
+    let view = token(Role::View, "laptop");
+    assert_eq!(chat(&view).await.unwrap().status(), 403);
+    assert!(fake.requests_to(MESSAGES).is_empty());
+
+    let admin = token(Role::Admin, "me");
+    let resp = chat(&admin).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/event-stream"));
+    let mut stream = resp.bytes_stream();
+    let mut got = String::new();
+    while !got.contains("event: message_stop") {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("events stream back while upstream is still open")
+            .expect("more body")
+            .unwrap();
+        got.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(got.contains("hello from the pool"), "{got}");
+    drop(stream);
+
+    // Upstream got the account's credential, never the fleet token, the management key or the
+    // fleet protocol header.
+    let sent = &fake.requests_to(MESSAGES)[0];
+    let headers = format!("{:?}", sent.headers);
+    assert!(!headers.contains(&admin), "{headers}");
+    assert!(!headers.contains(&booted.app.mgmt_key), "{headers}");
+    assert!(sent.header(VERSION_HEADER).is_none(), "{headers}");
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {}", crate::support::ACCESS).as_str())
+    );
+    // The journal names the phone like a fleet machine.
+    crate::support::eventually("journal row with the fleet client", async || {
+        pool.store
+            .read(|c| pooltime::store::journal::list(c, false, 10))
+            .unwrap()
+            .iter()
+            .any(|r| r.request.client.as_deref() == Some("view:me"))
+    })
+    .await;
+
+    // The model list too (the route has no proxy-key guard; the view is refused all the same).
+    let models = |t: &str| {
+        http.get(format!("{base}/fleet/v1/pool/v1/models"))
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .bearer_auth(t)
+            .send()
+    };
+    assert_eq!(models(&view).await.unwrap().status(), 403);
+    let list: Value = models(&admin).await.unwrap().json().await.unwrap();
+    assert!(list["data"].is_array(), "{list}");
+    fleet.abort();
+}
+
+#[tokio::test]
+async fn an_idle_event_stream_sends_keepalive_comments() {
+    use futures_util::StreamExt;
+    let f = start(Settings {
+        sse_keepalive: Duration::from_millis(300),
+        ..Settings::default()
+    })
+    .await;
+    let v = f.join(Role::View, "phone").await;
+    let resp = f.req("GET", "/fleet/v1/events", Some(&v), None).await;
+    let mut stream = resp.bytes_stream();
+    let mut parser = pooltime::sse::SseParser::new(pooltime::sse::DEFAULT_MAX_LINE);
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("bytes on an idle stream")
+            .unwrap()
+            .unwrap()
+    };
+    let first = parser.push(&next().await).unwrap();
+    assert_eq!(first[0].event.as_deref(), Some("snapshot"));
+    // Nothing changes: a comment follows, which SSE parsers (the view's) skip.
+    let idle = next().await;
+    assert_eq!(&idle[..], b": keepalive\n\n");
+    let events = parser.push(&idle).unwrap();
+    assert!(events.is_empty(), "{events:?}");
+}

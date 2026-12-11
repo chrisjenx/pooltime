@@ -1,0 +1,127 @@
+package dev.pooltime.ui.screens
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.pooltime.core.repo.ThemeMode
+import dev.pooltime.core.vm.SettingsViewModel
+import dev.pooltime.ui.components.Gap
+import dev.pooltime.ui.components.SectionLabel
+import dev.pooltime.ui.theme.Mono
+import org.koin.compose.viewmodel.koinViewModel
+
+const val APP_VERSION = "0.1.0"
+
+@Composable
+fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = koinViewModel()) {
+    val creds by vm.credentials.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    var confirmLeave by remember { mutableStateOf(false) }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Settings") },
+                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+            )
+        },
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+            SectionLabel("Fleet server")
+            Gap(8)
+            creds?.let { c ->
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text(c.server.removePrefix("https://"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Gap(4)
+                        Text("Joined as ${c.name} (${c.role})", style = MaterialTheme.typography.bodyMedium)
+                        Gap(8)
+                        Text("Certificate SHA-256", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(c.fingerprint.chunked(4).joinToString(" "), style = Mono)
+                        if (!c.isAdmin) {
+                            Gap(8)
+                            Text(
+                                "Chat and pool status need an admin view: re-join with a code from `pooltime server add-view NAME --admin`.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+            Gap(24)
+            SectionLabel("Appearance")
+            Gap(8)
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                ThemeMode.entries.forEachIndexed { i, t ->
+                    SegmentedButton(
+                        selected = settings.theme == t,
+                        onClick = { vm.setTheme(t) },
+                        shape = SegmentedButtonDefaults.itemShape(i, ThemeMode.entries.size),
+                    ) { Text(t.name) }
+                }
+            }
+            Gap(16)
+            Toggle("Haptic feedback", settings.haptics, vm::setHaptics)
+            Gap(24)
+            OutlinedButton(onClick = { confirmLeave = true }, modifier = Modifier.fillMaxWidth()) {
+                Text("Leave this fleet", color = MaterialTheme.colorScheme.error)
+            }
+            Gap(24)
+            Text("pooltime $APP_VERSION", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+    if (confirmLeave) {
+        AlertDialog(
+            onDismissRequest = { confirmLeave = false },
+            title = { Text("Leave this fleet?") },
+            text = { Text("This device forgets its token. To come back you need a new join code. (Revoke it on the server too: `pooltime server revoke NAME`.)") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmLeave = false
+                    vm.leave()
+                }) { Text("Leave", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmLeave = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun Toggle(label: String, on: Boolean, set: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        Switch(on, set)
+    }
+}

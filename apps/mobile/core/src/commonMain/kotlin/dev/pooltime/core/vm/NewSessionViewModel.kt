@@ -1,0 +1,106 @@
+package dev.pooltime.core.vm
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dev.pooltime.core.proto.Capability
+import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.repo.SessionsRepository
+import dev.pooltime.core.sessions.NewSessionRequest
+import dev.pooltime.core.sessions.RepoChoice
+import dev.pooltime.core.sessions.Targets
+import dev.pooltime.core.sessions.repoChoices
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class MachineChoice(val name: String, val online: Boolean, val canDispatch: Boolean)
+
+data class NewSessionUi(
+    val prompt: String = "",
+    /** A repo picked in the list (`project` or name); `@repo` in the prompt wins over it. */
+    val repo: String? = null,
+    val subdir: String = "",
+    /** null = let the server place it. */
+    val machine: String? = null,
+    val name: String = "",
+    val images: List<PastedImage> = emptyList(),
+    val repos: List<RepoChoice> = emptyList(),
+    val machines: List<MachineChoice> = emptyList(),
+    val sending: Boolean = false,
+    val error: String? = null,
+) {
+    val canSend: Boolean get() = prompt.isNotBlank() && !sending
+}
+
+class NewSessionViewModel(private val repo: SessionsRepository) : ViewModel() {
+    private val local = MutableStateFlow(NewSessionUi())
+    private val _started = MutableSharedFlow<String>(extraBufferCapacity = 1)
+
+    /** The started session's machine, once the server placed it. */
+    val started: SharedFlow<String> = _started
+
+    val ui: StateFlow<NewSessionUi> = combine(repo.state, local) { s, l ->
+        val snap = s.snapshot
+        l.copy(
+            repos = snap?.let { repoChoices(it, l.machine) }.orEmpty(),
+            machines = snap?.machines?.map { MachineChoice(it.name, it.online, Capability.DISPATCH in it.capabilities) }.orEmpty(),
+        )
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, NewSessionUi())
+
+    fun setPrompt(t: String) = local.update { it.copy(prompt = t, error = null) }
+    fun setRepo(r: String?) = local.update { it.copy(repo = r, error = null) }
+    fun setSubdir(t: String) = local.update { it.copy(subdir = t) }
+    fun setMachine(m: String?) = local.update { it.copy(machine = m, error = null) }
+    fun setName(t: String) = local.update { it.copy(name = t) }
+
+    fun addImage(ext: String, base64: String) = local.update {
+        val id = (it.images.maxOfOrNull { i -> i.id } ?: 0) + 1
+        it.copy(images = it.images + PastedImage(id, ext, base64), prompt = (it.prompt.trimEnd() + " [Image #$id]").trimStart())
+    }
+
+    fun removeImage(id: Int) = local.update {
+        it.copy(images = it.images.filterNot { i -> i.id == id }, prompt = it.prompt.replace("[Image #$id]", "").trim())
+    }
+
+    /** What would be sent: mentions in the prompt override the pickers. */
+    fun resolve(): Result<Resolved> {
+        val l = local.value
+        val snap = repo.state.value.snapshot ?: return Result.failure(IllegalStateException("not connected yet"))
+        val req = NewSessionRequest.parse(l.prompt, Targets.of(snap))
+        val repoName = req.repo ?: l.repo ?: repoChoices(snap, req.machine ?: l.machine).singleOrNull()?.target
+            ?: return Result.failure(IllegalStateException("pick a repo"))
+        val subdir = req.subdir ?: l.subdir.trim().trim('/').ifEmpty { null }
+        if (req.prompt.isBlank()) return Result.failure(IllegalStateException("write a prompt"))
+        val name = l.name.trim().ifEmpty { req.name() }
+        return Result.success(Resolved(repoName, subdir, req.machine ?: l.machine, name, req.prompt))
+    }
+
+    data class Resolved(val repo: String, val subdir: String?, val machine: String?, val name: String, val prompt: String)
+
+    fun start() {
+        if (!local.value.canSend) return
+        val r = resolve().getOrElse { e ->
+            local.update { it.copy(error = e.message) }
+            return
+        }
+        local.update { it.copy(sending = true, error = null) }
+        viewModelScope.launch {
+            try {
+                val out = repo.dispatch(r.repo, r.name, r.prompt, r.machine, r.subdir, local.value.images)
+                local.value = NewSessionUi()
+                _started.tryEmit(out.machine)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                local.update { it.copy(sending = false, error = e.message ?: "could not start the session") }
+            }
+        }
+    }
+}

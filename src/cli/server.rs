@@ -27,9 +27,12 @@ pub enum ServerCmd {
     /// Print a join code for a view.
     AddView {
         name: String,
-        /// Also allow managing the fleet.
+        /// Also allow managing the fleet (and, inside a pool, chat and pool status).
         #[arg(long)]
         admin: bool,
+        /// Also show the code as a QR code (on stderr), for the phone app to scan.
+        #[arg(long)]
+        qr: bool,
         #[command(flatten)]
         target: Target,
     },
@@ -89,16 +92,17 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
     match cmd {
         ServerCmd::Run(args) => run_server(paths, args).await,
         ServerCmd::AddMachine { name, target } => {
-            add(paths, Role::Machine, &name, &target)?;
+            add(paths, Role::Machine, &name, &target, false)?;
             Ok(0)
         }
         ServerCmd::AddView {
             name,
             admin,
+            qr,
             target,
         } => {
             let role = if admin { Role::Admin } else { Role::View };
-            add(paths, role, &name, &target)?;
+            add(paths, role, &name, &target, qr)?;
             Ok(0)
         }
         ServerCmd::Revoke { name, role } => {
@@ -172,7 +176,7 @@ fn open_auth(dir: &std::path::Path) -> anyhow::Result<FleetAuth> {
     FleetAuth::open(&dir.join("fleet.db"))
 }
 
-fn add(paths: &Paths, role: Role, name: &str, target: &Target) -> anyhow::Result<()> {
+fn add(paths: &Paths, role: Role, name: &str, target: &Target, qr: bool) -> anyhow::Result<()> {
     let dir = paths.fleet_dir();
     let material = tls::load_or_create(&dir.join("tls"), None)?;
     let url = match &target.url {
@@ -189,8 +193,26 @@ fn add(paths: &Paths, role: Role, name: &str, target: &Target) -> anyhow::Result
     let code =
         open_auth(&dir)?.create_join_code(role, name, JOIN_TTL, &url, &material.fingerprint)?;
     println!("{code}");
+    // stdout keeps only the code, so `$(pooltime server add-view …)` still captures it.
+    if qr {
+        eprintln!("\n{}", qr_text(&code)?);
+    }
     eprintln!("valid for 10 minutes, single use");
     Ok(())
+}
+
+/// `code` as a terminal QR code: Unicode half blocks (two modules per character row) with a
+/// quiet zone. Light modules are drawn as blocks, so it scans on a dark terminal background.
+fn qr_text(code: &str) -> anyhow::Result<String> {
+    use qrcode::render::unicode::Dense1x2;
+    let qr = qrcode::QrCode::with_error_correction_level(code, qrcode::EcLevel::L)
+        .context("join code too long for a QR code")?;
+    Ok(qr
+        .render::<Dense1x2>()
+        .dark_color(Dense1x2::Light)
+        .light_color(Dense1x2::Dark)
+        .quiet_zone(true)
+        .build())
 }
 
 /// `https://host:port`, bracketing a bare IPv6 address.
@@ -253,5 +275,26 @@ mod tests {
         assert_eq!(join_url("10.0.0.5", 4000), "https://10.0.0.5:4000");
         assert_eq!(join_url("fd00::5", 3470), "https://[fd00::5]:3470");
         assert_eq!(join_url("[fd00::5]", 3470), "https://[fd00::5]:3470");
+    }
+
+    #[test]
+    fn qr_text_is_a_block_of_half_blocks_with_a_quiet_zone() {
+        let code = crate::fleet::server::auth::JoinCode {
+            url: "https://fleet.example.lan:3470".into(),
+            fingerprint: "ab".repeat(32),
+            code: "0123456789abcdef0123456789abcdef".into(),
+        }
+        .encode();
+        let text = qr_text(&code).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.len() > 10, "{text}");
+        assert!(text.contains('▀') || text.contains('▄'), "{text}");
+        let width = lines[0].chars().count();
+        assert!(lines.iter().all(|l| l.chars().count() == width), "{text}");
+        // Quiet zone: the first row and the edges are all light modules (full blocks here).
+        assert!(lines[0].chars().all(|c| c == '█'), "{text}");
+        assert!(lines[1..lines.len() - 1]
+            .iter()
+            .all(|l| l.starts_with("████") && l.ends_with("████")));
     }
 }

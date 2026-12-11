@@ -1,0 +1,49 @@
+package dev.pooltime.core.net
+
+/** Everything that can go wrong talking to the fleet server, in words a person can act on. */
+sealed class ApiError(message: String, cause: Throwable? = null) : Exception(message, cause) {
+    /** No TCP/TLS connection: wrong network, VPN down, server stopped, or a timeout. */
+    class Unreachable(cause: Throwable? = null) :
+        ApiError(
+            "Server not reachable: is the phone on the same network or VPN as the fleet server?" +
+                (cause?.let { c -> rootMessage(c)?.let { " ($it)" } } ?: ""),
+            cause,
+        )
+
+    /** The server presented a certificate other than the one the join code pinned. */
+    class CertificateMismatch(cause: Throwable? = null) :
+        ApiError("The server's certificate does not match this device's pin: join again with a new code.", cause)
+
+    /** 401: the token is unknown or was revoked (`pooltime server revoke`). */
+    class Unauthorized(detail: String) :
+        ApiError("This device's access was revoked or is invalid ($detail): join again with a new code.")
+
+    /** 403: the token's role does not allow this (a plain view asking for an admin route). */
+    class Forbidden(val detail: String) : ApiError(detail)
+
+    /** 426: the server speaks another fleet protocol version. */
+    class VersionMismatch(detail: String) : ApiError("The fleet server speaks another protocol version: update pooltime or the app. ($detail)")
+
+    /** Any other non-2xx: the server's own `{ "error": ... }` text. */
+    class Server(val status: Int, detail: String) : ApiError(detail)
+
+    /** A 2xx whose body this build cannot read. */
+    class Decode(cause: Throwable) : ApiError("Could not read the server's answer: ${cause.message}", cause)
+
+    /** The server runs standalone, without a pool (`pooltime server run`). */
+    class NoPool(detail: String) :
+        ApiError("This fleet server runs without a pool, so chat and pool status are unavailable. Run the server inside `pooltime serve` with [fleet] enabled. ($detail)")
+}
+
+/** Maps a platform network exception to [ApiError]; null when it is not a network failure. */
+expect fun platformNetworkError(e: Throwable): ApiError?
+
+/** Walks the cause chain. */
+internal fun Throwable.causes(): Sequence<Throwable> = generateSequence(this) { it.cause?.takeIf { c -> c !== it } }
+
+/** The innermost cause's message, short, for showing next to a friendly explanation. */
+internal fun rootMessage(e: Throwable): String? {
+    val root = e.causes().last()
+    val msg = root.message?.takeIf { it.isNotBlank() } ?: return root::class.simpleName
+    return msg.lineSequence().first().take(120)
+}

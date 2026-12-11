@@ -1,0 +1,14 @@
+package dev.pooltime.core
+
+import dev.pooltime.core.store.KeystoreStore
+import dev.pooltime.core.store.SecureStore
+import dev.pooltime.core.store.FileCache
+import dev.pooltime.core.store.AndroidFileCache
+import org.koin.android.ext.koin.androidContext
+import org.koin.core.module.Module
+import org.koin.dsl.module
+
+actual fun platformModule(): Module = module {
+    single<FileCache> { AndroidFileCache(androidContext()) }
+    single<SecureStore> { KeystoreStore(androidContext()) }
+}

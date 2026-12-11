@@ -1,0 +1,143 @@
+package dev.pooltime.core
+
+import dev.pooltime.core.net.ApiError
+import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.proto.JoinCode
+import dev.pooltime.core.proto.PastedImage
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.MockRequestHandleScope
+import io.ktor.client.engine.mock.respond
+import io.ktor.client.engine.mock.toByteArray
+import io.ktor.client.request.HttpRequestData
+import io.ktor.client.request.HttpResponseData
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
+import io.ktor.utils.io.ByteReadChannel
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class FleetApiTest {
+    private val json = headersOf(HttpHeaders.ContentType, "application/json")
+    private val seen = mutableListOf<Pair<HttpRequestData, String>>()
+
+    private fun api(
+        token: String? = "ptf_test",
+        handler: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData,
+    ) = FleetApi(
+        MockEngine { req ->
+            seen += req to req.body.toByteArray().decodeToString()
+            handler(req)
+        },
+        "https://fleet.example.lan:3470/",
+        token,
+    )
+
+    @Test
+    fun everyRequestCarriesVersionAndToken() = runTest {
+        val a = api { respond("""{"machines":[],"sessions":[]}""", HttpStatusCode.OK, json) }
+        a.snapshot()
+        val (req, _) = seen.single()
+        assertEquals("https://fleet.example.lan:3470/fleet/v1/sessions", req.url.toString())
+        assertEquals("1", req.headers["x-pooltime-fleet"])
+        assertEquals("Bearer ptf_test", req.headers[HttpHeaders.Authorization])
+    }
+
+    @Test
+    fun joinSendsTheSecretOnlyAndNoToken() = runTest {
+        val a = api(token = null) { respond("""{"token":"ptf_x","role":"view","name":"phone"}""", HttpStatusCode.OK, json) }
+        val resp = a.join(JoinCode("https://fleet.example.lan:3470", "ab".repeat(32), "s3cret"))
+        assertEquals("view", resp.role)
+        val (req, body) = seen.single()
+        assertEquals(HttpMethod.Post, req.method)
+        assertNull(req.headers[HttpHeaders.Authorization])
+        assertEquals("s3cret", Json.parseToJsonElement(body).jsonObject["code"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun refusedJoinSaysWhy() = runTest {
+        val a = api(token = null) { respond("""{"error":"invalid, used or expired join code"}""", HttpStatusCode.Forbidden, json) }
+        val e = assertFailsWith<ApiError.Forbidden> { a.join(JoinCode("https://x:1", "ab".repeat(32), "c")) }
+        assertTrue(e.message!!.contains("invalid, used or expired join code"))
+    }
+
+    @Test
+    fun statusesMapToErrors() = runTest {
+        for ((status, type) in listOf(401 to ApiError.Unauthorized::class, 403 to ApiError.Forbidden::class, 426 to ApiError.VersionMismatch::class, 500 to ApiError.Server::class)) {
+            val a = api { respond("""{"error":"nope"}""", HttpStatusCode.fromValue(status), json) }
+            val e = assertFailsWith<ApiError> { a.snapshot() }
+            assertEquals(type, e::class, "status $status")
+        }
+        val a = api { respond("not json", HttpStatusCode.OK, json) }
+        assertFailsWith<ApiError.Decode> { a.snapshot() }
+    }
+
+    @Test
+    fun dispatchSendsTheViewsBody() = runTest {
+        val a = api { respond("""{"machine":"mini-1","result":{"ok":true,"job_id":"a1b2c3d4"}}""", HttpStatusCode.OK, json) }
+        val out = a.dispatch("example/app", "fix it", "fix it [Image #1]", machine = null, subdir = "api", images = listOf(PastedImage(1, "jpg", "aGk=")))
+        assertEquals("mini-1", out.machine)
+        val (req, body) = seen.single()
+        assertEquals("/fleet/v1/dispatch", req.url.encodedPath)
+        val o = Json.parseToJsonElement(body).jsonObject
+        assertEquals("example/app", o["repo"]!!.jsonPrimitive.content)
+        assertEquals("api", o["subdir"]!!.jsonPrimitive.content)
+        assertEquals("false", o["attach"]!!.jsonPrimitive.content)
+        assertEquals(1, o["images"]!!.jsonArray.size)
+    }
+
+    @Test
+    fun sessionActionsUseTheirPathsAndAFailedResultIsAnError() = runTest {
+        val a = api { req ->
+            if (req.url.encodedPath.endsWith("/stop")) {
+                respond("""{"machine":"mini-1","result":{"ok":false,"error":"no such session"}}""", HttpStatusCode.OK, json)
+            } else {
+                respond("""{"machine":"mini-1","result":{"ok":true}}""", HttpStatusCode.OK, json)
+            }
+        }
+        a.pin("s 1", true)
+        a.rename("s1", "  new name ")
+        a.reply("s1", "yes, do it")
+        a.remove("s1")
+        val e = assertFailsWith<ApiError.Server> { a.stop("s1") }
+        assertTrue(e.message!!.contains("mini-1: no such session"))
+        assertEquals(
+            listOf("/fleet/v1/sessions/s%201/pin", "/fleet/v1/sessions/s1/rename", "/fleet/v1/sessions/s1/reply", "/fleet/v1/sessions/s1/remove", "/fleet/v1/sessions/s1/stop"),
+            seen.map { it.first.url.encodedPath },
+        )
+        assertEquals("""{"pinned":true}""", seen[0].second)
+        assertEquals("""{"name":"new name"}""", seen[1].second)
+        assertFailsWith<IllegalArgumentException> { a.reply("s1", "  ") }
+    }
+
+    @Test
+    fun eventsStreamSnapshotsAndSkipsOtherEvents() = runTest {
+        val body = "event: snapshot\ndata: {\"machines\":[],\"sessions\":[{\"session_id\":\"a\",\"machine\":\"m\",\"state\":\"blocked\"}]}\n\n" +
+            ": keepalive\n\nevent: other\ndata: {}\n\nevent: snapshot\ndata: {\"machines\":[],\"sessions\":[]}\n\n"
+        val a = api { respond(ByteReadChannel(body), HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream")) }
+        val snaps = a.events().toList()
+        assertEquals(2, snaps.size)
+        assertEquals("a", snaps[0].sessions.single().sessionId)
+        assertTrue(snaps[1].sessions.isEmpty())
+    }
+
+    @Test
+    fun poolCallsExplainAStandaloneServer() = runTest {
+        val a = api {
+            respond("""{"error":"this fleet server does not run inside a pool (`pooltime serve` with [fleet])"}""", HttpStatusCode.NotFound, json)
+        }
+        assertIs<ApiError.NoPool>(assertFailsWith<ApiError> { a.poolGet("api/v1/status") })
+        assertEquals("/fleet/v1/pool/api/v1/status", seen.single().first.url.encodedPath)
+    }
+}

@@ -1,0 +1,41 @@
+package dev.pooltime.core
+
+import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.net.pinnedHttpEngine
+import dev.pooltime.core.repo.ConnectionRepository
+import dev.pooltime.core.repo.FleetApiFactory
+import dev.pooltime.core.repo.SessionsRepository
+import dev.pooltime.core.repo.SettingsRepository
+import dev.pooltime.core.store.CredentialStore
+import dev.pooltime.core.store.Preferences
+import dev.pooltime.core.util.debugLog
+import dev.pooltime.core.vm.NewSessionViewModel
+import dev.pooltime.core.vm.OnboardingViewModel
+import dev.pooltime.core.vm.SessionDetailViewModel
+import dev.pooltime.core.vm.SessionsViewModel
+import dev.pooltime.core.vm.SettingsViewModel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import org.koin.core.module.Module
+import org.koin.core.module.dsl.viewModel
+import org.koin.core.module.dsl.viewModelOf
+import org.koin.dsl.module
+
+/** Platform bindings: a `SecureStore` (and on Android the context). */
+expect fun platformModule(): Module
+
+val coreModule: Module = module {
+    single { CoroutineScope(SupervisorJob() + Dispatchers.Default) }
+    single { CredentialStore(get()) }
+    single { Preferences(get()) }
+    single<FleetApiFactory> { FleetApiFactory { server, fp, token -> FleetApi(pinnedHttpEngine(fp), server, token) } }
+    single { ConnectionRepository(get(), get()) }
+    single { SessionsRepository(get(), get(), cache = get(), log = ::debugLog) }
+    single { SettingsRepository(get()) }
+    viewModelOf(::OnboardingViewModel)
+    viewModelOf(::SessionsViewModel)
+    viewModelOf(::NewSessionViewModel)
+    viewModelOf(::SettingsViewModel)
+    viewModel { (id: String) -> SessionDetailViewModel(id, get()) }
+}

@@ -1,0 +1,9 @@
+{
+  "machine": "mini-1",
+  "result": {
+    "ok": true,
+    "error": null,
+    "job_id": "a1b2c3d4",
+    "session_id": "a1b2c3d4-8b4d-4c7a-9e21-5d0b7a9c3f6c"
+  }
+}

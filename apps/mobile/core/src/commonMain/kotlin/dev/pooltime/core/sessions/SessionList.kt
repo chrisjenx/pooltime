@@ -1,0 +1,245 @@
+package dev.pooltime.core.sessions
+
+import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.proto.PrInfo
+import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.proto.Snapshot
+
+/**
+ * What the session list shows: grouping, ordering, filters and ages. A port of
+ * `src/fleet/view/model.rs` so the phone lists sessions exactly as `pooltime view` does.
+ */
+enum class Group(val title: String) {
+    Pinned("Pinned"),
+    NeedsInput("Needs input"),
+    Working("Working"),
+    Completed("Completed"),
+}
+
+/** How the list is grouped: by state, or by the folder (project) a session was started in. */
+enum class ViewMode { State, Folder }
+
+fun stateGroup(state: SessionState): Group = when (state) {
+    SessionState.Blocked -> Group.NeedsInput
+    SessionState.Done, SessionState.Failed, SessionState.Stopped -> Group.Completed
+    SessionState.Working, SessionState.Unknown -> Group.Working
+}
+
+/** The group a session is listed in: pinned ones first whatever their state. */
+fun groupOf(s: FleetSession): Group = if (s.pinned) Group.Pinned else stateGroup(s.state)
+
+data class Counts(val blocked: Int = 0, val working: Int = 0, val completed: Int = 0)
+
+fun counts(snap: Snapshot): Counts {
+    var b = 0
+    var w = 0
+    var c = 0
+    for (s in snap.sessions) {
+        when (stateGroup(s.state)) {
+            Group.NeedsInput -> b++
+            Group.Working, Group.Pinned -> w++
+            Group.Completed -> c++
+        }
+    }
+    return Counts(b, w, c)
+}
+
+/** Search terms: plain words match name or summary; `s:<state>` and `n:<text>` narrow. */
+data class Filter(val text: String = "", val state: String? = null, val name: String? = null) {
+    val isEmpty: Boolean get() = text.isEmpty() && state == null && name == null
+
+    fun matches(s: FleetSession): Boolean {
+        val n = s.name.lowercase()
+        if (name != null && !n.contains(name)) return false
+        if (state != null) {
+            val ok = when (state) {
+                "needs", "input", "waiting" -> s.state == SessionState.Blocked
+                else -> s.state.wire.startsWith(state)
+            }
+            if (!ok) return false
+        }
+        return text.isEmpty() || n.contains(text) || summary(s).lowercase().contains(text)
+    }
+
+    companion object {
+        fun parse(input: String): Filter {
+            var state: String? = null
+            var name: String? = null
+            val words = mutableListOf<String>()
+            for (tok in input.split(Regex("\\s+")).filter { it.isNotEmpty() }) {
+                when {
+                    tok.startsWith("s:") && tok.length > 2 -> state = tok.substring(2).lowercase()
+                    tok.startsWith("n:") && tok.length > 2 -> name = tok.substring(2).lowercase()
+                    else -> words += tok.lowercase()
+                }
+            }
+            return Filter(words.joinToString(" "), state, name)
+        }
+    }
+}
+
+/** The row summary: the question a waiting session asks, else what it is doing. */
+fun summary(s: FleetSession): String {
+    val text = if (s.state == SessionState.Blocked) s.needs ?: s.detail else s.detail
+    return (text ?: "").split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+}
+
+/** When the session was created; the start time stands in for older reports. */
+fun created(s: FleetSession): Long? = s.createdAt ?: s.startedAt
+
+/** A folder as Claude Code shows it: under the home directory as `~/…`. */
+fun tilde(path: String): String {
+    val parts = path.split('/', limit = 4)
+    return when {
+        parts.size == 4 && parts[0] == "" && (parts[1] == "Users" || parts[1] == "home") -> "~/${parts[3]}"
+        parts.size == 3 && parts[0] == "" && (parts[1] == "Users" || parts[1] == "home") -> "~"
+        else -> path
+    }
+}
+
+/** The folder a session was started in (older agents report only where it runs). */
+fun startDir(s: FleetSession): String = s.projectDir.ifEmpty { s.cwd }
+
+data class Section(
+    /** Stable identity, for collapsing. */
+    val key: String,
+    val title: String,
+    val sessions: List<FleetSession>,
+    /** Whether removing the whole group is offered (state groups only, as in Claude Code). */
+    val removable: Boolean,
+    val group: Group?,
+)
+
+fun groupKey(g: Group): String = "group:${g.title}"
+
+private val stateOrder = listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed)
+
+/** Order inside a group: pinned follow the pin list; the rest Claude Code's `stateOrder`, then newest. */
+private val listOrder: Comparator<FleetSession> = Comparator { a, b ->
+    val byCreated = compareValues(created(b) ?: Long.MIN_VALUE, created(a) ?: Long.MIN_VALUE)
+        .let { if (it != 0) it else a.name.compareTo(b.name) }
+    if (a.pinned && b.pinned) {
+        val p = compareValues(a.pinOrder ?: Int.MAX_VALUE, b.pinOrder ?: Int.MAX_VALUE)
+        return@Comparator if (p != 0) p else byCreated
+    }
+    // Unstamped (new) sessions list first: a missing stamp counts as the largest.
+    val sa = a.order?.toULong() ?: ULong.MAX_VALUE
+    val sb = b.order?.toULong() ?: ULong.MAX_VALUE
+    val o = sb.compareTo(sa)
+    if (o != 0) o else byCreated
+}
+
+/** Folder view order inside a project: oldest created first, as Claude Code lists it. */
+private val folderOrder: Comparator<FleetSession> = Comparator { a, b ->
+    val c = compareValues(created(a) ?: Long.MIN_VALUE, created(b) ?: Long.MIN_VALUE)
+    if (c != 0) c else a.name.compareTo(b.name)
+}
+
+private data class SectionOf(val key: String, val title: String, val removable: Boolean, val group: Group?)
+
+private fun sectionOf(s: FleetSession, mode: ViewMode): SectionOf {
+    val g = groupOf(s)
+    if (mode != ViewMode.Folder || g == Group.Pinned) {
+        return SectionOf(groupKey(g), g.title, mode != ViewMode.Folder, g)
+    }
+    val key = if (s.project.isEmpty()) "folder:${s.machine}:${startDir(s)}" else "project:${s.project}"
+    return SectionOf(key, tilde(startDir(s)), false, null)
+}
+
+/** A project's title: the folder most of its sessions started in, alphabetically first on a tie. */
+private fun commonTitle(sessions: List<FleetSession>): String =
+    sessions.groupingBy { tilde(startDir(it)) }.eachCount().entries
+        .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+        .firstOrNull()?.key.orEmpty()
+
+/** The list: sections in display order, sessions in `hidden` left out. */
+fun sections(
+    snap: Snapshot,
+    filter: Filter = Filter(),
+    mode: ViewMode = ViewMode.State,
+    hidden: Set<String> = emptySet(),
+): List<Section> {
+    val order = LinkedHashMap<String, Pair<SectionOf, MutableList<FleetSession>>>()
+    for (s in snap.sessions) {
+        if (!filter.matches(s) || s.sessionId in hidden) continue
+        val sec = sectionOf(s, mode)
+        order.getOrPut(sec.key) { sec to mutableListOf() }.second += s
+    }
+    val pinnedKey = groupKey(Group.Pinned)
+    var out = order.values.map { (sec, list) ->
+        val cmp = if (mode == ViewMode.Folder && sec.key != pinnedKey) folderOrder else listOrder
+        val sorted = list.sortedWith(cmp)
+        val title = if (mode == ViewMode.Folder && sec.key.startsWith("project:")) commonTitle(sorted) else sec.title
+        Section(sec.key, title, sorted, sec.removable, sec.group)
+    }
+    out = when (mode) {
+        ViewMode.State -> out.sortedBy { s -> stateOrder.indexOfFirst { groupKey(it) == s.key } }
+        ViewMode.Folder -> {
+            val sorted = out.sortedWith(
+                compareBy<Section> { it.key != pinnedKey }.thenBy { it.title }.thenBy { it.key },
+            )
+            val seen = sorted.groupingBy { it.title }.eachCount()
+            sorted.map { if ((seen[it.title] ?: 0) > 1) it.copy(title = "${it.title} · ${it.sessions[0].machine}") else it }
+        }
+    }
+    return out
+}
+
+/** The state word shown before a summary. */
+fun stateLabel(s: FleetSession): String = when (s.state) {
+    SessionState.Blocked -> "Needs input"
+    SessionState.Working -> "Working"
+    SessionState.Done -> "Done"
+    SessionState.Failed -> "Failed"
+    SessionState.Stopped -> "Stopped"
+    SessionState.Unknown -> "Idle"
+}
+
+/** Whether the session's Claude Code process still runs (`claude agents` reports a status only then). */
+fun processAlive(s: FleetSession): Boolean = s.status != null
+
+/** Age a row shows: since creation while working or waiting, since it finished once done. */
+fun rowAge(s: FleetSession): Long? = when (s.state) {
+    SessionState.Done, SessionState.Failed, SessionState.Stopped -> s.finishedAt ?: created(s)
+    else -> created(s)
+}
+
+/** `42s`, `5m`, `3h`, `2d` (as `util::human_duration`). */
+fun humanDuration(ms: Long): String {
+    val s = (ms / 1000).coerceAtLeast(0)
+    return when {
+        s < 60 -> "${s}s"
+        s < 3600 -> "${s / 60}m"
+        s < 86_400 -> "${s / 3600}h"
+        else -> "${s / 86_400}d"
+    }
+}
+
+fun age(nowMs: Long, since: Long?): String = since?.let { humanDuration(nowMs - it) }.orEmpty()
+
+/** Colour family of a PR. */
+enum class PrTone { Merged, Attention, Passing, Muted }
+
+fun prTone(pr: PrInfo): PrTone = when {
+    pr.state == "merged" -> PrTone.Merged
+    pr.state == "open" && (pr.checksFailed > 0 || pr.checksPending > 0) -> PrTone.Attention
+    pr.state == "open" -> PrTone.Passing
+    else -> PrTone.Muted
+}
+
+/** A session's PRs, newest first, with the legacy single badge standing in for older agents. */
+fun prsOf(s: FleetSession): List<PrInfo> =
+    s.prs.ifEmpty { listOfNotNull(s.pr?.let { PrInfo(number = it.number, url = it.url, state = it.state) }) }
+
+/** Agent colour names Claude Code uses, as RGB. */
+fun badgeRgb(name: String): Long? = when (name.lowercase()) {
+    "green" -> 0x16a34a
+    "yellow" -> 0xca8a04
+    "pink" -> 0xc46686
+    "blue" -> 0x6a9bcc
+    "red" -> 0xdc2626
+    "purple" -> 0x9333ea
+    "orange" -> 0xea580c
+    "cyan" -> 0x0891b2
+    else -> null
+}
