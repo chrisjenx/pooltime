@@ -514,7 +514,6 @@ mod tests {
     use std::time::Duration;
 
     use crate::accounts::status::fingerprint;
-    use tokio::net::TcpListener;
 
     use crate::accounts::{AccountStatus, Registry};
     use crate::config::Paths;
@@ -1015,12 +1014,11 @@ mod tests {
         }
         // Connection refused.
         let fx = fx(creds_expiring_in(10));
-        let dead_url = {
-            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            format!("http://{}/oauth/token", l.local_addr().unwrap())
-        };
+        // Port 0: nothing can listen there, so the connect is always refused (a port freed by
+        // a test listener can be taken by a concurrently running test).
+        let dead_url = "http://127.0.0.1:0/oauth/token";
         let err = fx
-            .provider(&dead_url)
+            .provider(dead_url)
             .access_token(&fx.meta, false)
             .await
             .unwrap_err();

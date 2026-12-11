@@ -567,11 +567,10 @@ mod tests {
     async fn network_error_is_classified_not_dead() {
         let fx = fx(creds_expiring_in(10));
         // A port nobody listens on.
-        let dead_url = {
-            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            format!("http://{}/v1/oauth/token", l.local_addr().unwrap())
-        };
-        let p = fx.provider(&dead_url);
+        // Port 0: nothing can listen there, so the connect is always refused (a port freed by
+        // a test listener can be taken by a concurrently running test).
+        let dead_url = "http://127.0.0.1:0/v1/oauth/token";
+        let p = fx.provider(dead_url);
         let err = p.access_token(&fx.meta, false).await.unwrap_err();
         assert_eq!(
             err,
