@@ -1,0 +1,293 @@
+package dev.pooltime.ui.screens
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.pooltime.core.proto.Capability
+import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.sessions.age
+import dev.pooltime.core.sessions.prsOf
+import dev.pooltime.core.sessions.rowAge
+import dev.pooltime.core.sessions.startDir
+import dev.pooltime.core.sessions.stateLabel
+import dev.pooltime.core.sessions.tilde
+import dev.pooltime.core.util.nowMs
+import dev.pooltime.core.vm.SessionDetailViewModel
+import dev.pooltime.ui.components.CenteredMessage
+import dev.pooltime.ui.components.Gap
+import dev.pooltime.ui.components.LinkBanner
+import dev.pooltime.ui.components.Pill
+import dev.pooltime.ui.components.SectionLabel
+import dev.pooltime.ui.components.StateGlyph
+import dev.pooltime.ui.components.prColor
+import dev.pooltime.ui.components.rememberHaptics
+import dev.pooltime.ui.components.stateColor
+import dev.pooltime.ui.theme.Mono
+import org.koin.compose.viewmodel.koinViewModel
+import org.koin.core.parameter.parametersOf
+
+@Composable
+fun SessionDetailScreen(sessionId: String, onBack: () -> Unit) {
+    val vm: SessionDetailViewModel = koinViewModel(key = sessionId) { parametersOf(sessionId) }
+    val ui by vm.ui.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+    val haptics = rememberHaptics()
+    var menu by remember { mutableStateOf(false) }
+    var renaming by remember { mutableStateOf(false) }
+    var confirmRemove by remember { mutableStateOf(false) }
+    LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
+    LaunchedEffect(vm) { vm.closed.collect { onBack() } }
+    val s = ui.session
+    Scaffold(
+        topBar = {
+            Column {
+                TopAppBar(
+                    title = { Text(s?.name ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } },
+                    actions = {
+                        if (s != null) {
+                            IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "Actions") }
+                            DropdownMenu(menu, { menu = false }) {
+                                DropdownMenuItem(text = { Text(if (s.pinned) "Unpin" else "Pin") }, onClick = {
+                                    menu = false
+                                    vm.togglePin()
+                                })
+                                DropdownMenuItem(text = { Text("Rename") }, onClick = {
+                                    menu = false
+                                    renaming = true
+                                })
+                                DropdownMenuItem(text = { Text("Stop") }, onClick = {
+                                    menu = false
+                                    vm.stop()
+                                })
+                                DropdownMenuItem(text = { Text("Remove", color = MaterialTheme.colorScheme.error) }, onClick = {
+                                    menu = false
+                                    confirmRemove = true
+                                })
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+                )
+                LinkBanner(ui.link) {}
+            }
+        },
+        snackbarHost = { SnackbarHost(snackbar) },
+        bottomBar = {
+            if (s != null) {
+                val canReply = ui.machine?.capabilities?.contains(Capability.REPLY) != false
+                ReplyBar(
+                    text = ui.reply,
+                    onText = vm::setReply,
+                    busy = ui.busy,
+                    enabled = canReply && !ui.gone,
+                    hint = when {
+                        ui.gone -> "This session is no longer in the fleet"
+                        !canReply -> "This machine's agent can't take replies (update pooltime there)"
+                        s.state == SessionState.Blocked -> "Answer ${s.name}…"
+                        else -> "Message ${s.name}…"
+                    },
+                    onSend = {
+                        haptics.confirm()
+                        vm.sendReply()
+                    },
+                )
+            }
+        },
+    ) { pad ->
+        if (s == null) {
+            CenteredMessage(if (ui.gone) "Session gone" else "Loading…", if (ui.gone) "It was removed or its machine went offline." else null, loading = !ui.gone)
+            return@Scaffold
+        }
+        Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+            Header(s)
+            if (s.state == SessionState.Blocked) {
+                Gap(16)
+                Card(colors = CardDefaults.cardColors(containerColor = stateColor(s).copy(alpha = 0.12f))) {
+                    Column(Modifier.padding(16.dp).fillMaxWidth()) {
+                        Text("Waiting for you", style = MaterialTheme.typography.labelLarge, color = stateColor(s), fontWeight = FontWeight.SemiBold)
+                        Gap(6)
+                        Text(s.needs ?: s.waitingFor ?: "This session needs input.", style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+            }
+            s.detail?.takeIf { it.isNotBlank() && it != s.needs }?.let {
+                Gap(20)
+                SectionLabel("Doing")
+                Gap(6)
+                Text(it, style = MaterialTheme.typography.bodyLarge)
+            }
+            val prs = prsOf(s)
+            if (prs.isNotEmpty()) {
+                Gap(20)
+                SectionLabel("Pull requests")
+                Gap(6)
+                val uri = LocalUriHandler.current
+                prs.forEach { pr ->
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { runCatching { uri.openUri(pr.url) } },
+                    ) {
+                        Column(Modifier.padding(12.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("#${pr.number}", fontWeight = FontWeight.SemiBold)
+                                Pill(pr.state.ifEmpty { "unknown" }, prColor(pr))
+                            }
+                            if (pr.title.isNotEmpty()) Text(pr.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            val checks = listOfNotNull(
+                                pr.checksPassed.takeIf { it > 0 }?.let { "$it passed" },
+                                pr.checksFailed.takeIf { it > 0 }?.let { "$it failed" },
+                                pr.checksPending.takeIf { it > 0 }?.let { "$it pending" },
+                            )
+                            if (checks.isNotEmpty()) Text("Checks: " + checks.joinToString(", "), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(pr.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+            Gap(20)
+            SectionLabel("Details")
+            Gap(6)
+            Detail("Machine", s.machine + (ui.machine?.let { if (it.online) "" else " (offline)" } ?: ""))
+            Detail("Folder", tilde(startDir(s)))
+            if (s.cwd != startDir(s)) Detail("Runs in", tilde(s.cwd))
+            s.worktreeBranch?.let { Detail("Branch", it) }
+            if (s.project.isNotEmpty()) Detail("Project", s.project)
+            Detail("Session", s.sessionId, mono = true)
+            if (s.degraded) {
+                Gap(8)
+                Text(
+                    "Claude Code's job file was unreadable on ${s.machine}; only basic fields are shown.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Gap(24)
+        }
+    }
+    if (renaming && s != null) {
+        var name by remember { mutableStateOf(s.name) }
+        AlertDialog(
+            onDismissRequest = { renaming = false },
+            title = { Text("Rename session") },
+            text = { OutlinedTextField(name, { name = it }, singleLine = true) },
+            confirmButton = {
+                TextButton(enabled = name.isNotBlank(), onClick = {
+                    renaming = false
+                    vm.rename(name)
+                }) { Text("Rename") }
+            },
+            dismissButton = { TextButton(onClick = { renaming = false }) { Text("Cancel") } },
+        )
+    }
+    if (confirmRemove && s != null) {
+        AlertDialog(
+            onDismissRequest = { confirmRemove = false },
+            title = { Text("Remove ${s.name}?") },
+            text = { Text("This stops the session if it runs and removes it from ${s.machine}'s list.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRemove = false
+                    vm.remove()
+                }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun Header(s: FleetSession) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        StateGlyph(s, size = 14)
+        Spacer(Modifier.width(10.dp))
+        Text(stateLabel(s), style = MaterialTheme.typography.titleMedium, color = stateColor(s), fontWeight = FontWeight.SemiBold)
+        if (s.pinned) {
+            Spacer(Modifier.width(8.dp))
+            Pill("Pinned", MaterialTheme.colorScheme.primary)
+        }
+        Spacer(Modifier.weight(1f))
+        Text(age(nowMs(), rowAge(s)), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    Gap(8)
+    Text(s.name.ifEmpty { s.sessionId.take(8) }, style = MaterialTheme.typography.headlineSmall)
+}
+
+@Composable
+private fun Detail(label: String, value: String, mono: Boolean = false) {
+    Row(Modifier.padding(vertical = 3.dp)) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(88.dp))
+        Text(value, style = if (mono) Mono else MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+fun ReplyBar(text: String, onText: (String) -> Unit, busy: Boolean, enabled: Boolean, hint: String, onSend: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
+        Row(
+            Modifier.fillMaxWidth().imePadding().padding(horizontal = 12.dp, vertical = 8.dp).padding(bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedTextField(
+                value = text,
+                onValueChange = onText,
+                placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                enabled = enabled,
+                maxLines = 6,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            FilledIconButton(onClick = onSend, enabled = enabled && !busy && text.isNotBlank()) {
+                if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Default.Send, "Send")
+            }
+        }
+    }
+}

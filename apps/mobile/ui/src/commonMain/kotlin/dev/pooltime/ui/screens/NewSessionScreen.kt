@@ -1,0 +1,157 @@
+package dev.pooltime.ui.screens
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.pooltime.core.vm.NewSessionViewModel
+import dev.pooltime.ui.components.Gap
+import dev.pooltime.ui.components.rememberHaptics
+import org.koin.compose.viewmodel.koinViewModel
+
+@Composable
+fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit, vm: NewSessionViewModel = koinViewModel()) {
+    val ui by vm.ui.collectAsStateWithLifecycle()
+    val haptics = rememberHaptics()
+    LaunchedEffect(vm) {
+        vm.started.collect {
+            haptics.confirm()
+            onStarted(it)
+        }
+    }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("New session") },
+                navigationIcon = { IconButton(onClick = onClose) { Icon(Icons.Default.Close, "Close") } },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+            )
+        },
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(16.dp)) {
+            OutlinedTextField(
+                value = ui.prompt,
+                onValueChange = vm::setPrompt,
+                label = { Text("What should Claude Code do?") },
+                minLines = 5,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                "Tip: @machine and @repo/sub/folder in the prompt pick where it runs.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp, start = 4.dp),
+            )
+            Gap(16)
+            Picker(
+                label = "Repo",
+                value = ui.repos.firstOrNull { it.target == ui.repo }?.label ?: if (ui.repos.size == 1) ui.repos[0].label else "Choose…",
+                options = ui.repos.map { it.label + "  ·  " + it.machines.joinToString(", ") to it.target },
+                onPick = vm::setRepo,
+            )
+            Gap(12)
+            OutlinedTextField(
+                value = ui.subdir,
+                onValueChange = vm::setSubdir,
+                label = { Text("Folder in the repo (optional)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Gap(12)
+            Picker(
+                label = "Machine",
+                value = ui.machine ?: "Automatic (most headroom)",
+                options = listOf("Automatic (most headroom)" to null) +
+                    ui.machines.filter { it.online && it.canDispatch }.map { it.name to it.name },
+                onPick = vm::setMachine,
+            )
+            Gap(12)
+            OutlinedTextField(
+                value = ui.name,
+                onValueChange = vm::setName,
+                label = { Text("Name (optional)") },
+                placeholder = { Text(vm.resolve().getOrNull()?.name ?: "first words of the prompt") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ui.error?.let {
+                Gap(12)
+                Text(it, color = MaterialTheme.colorScheme.error)
+            }
+            Gap(24)
+            Button(
+                onClick = {
+                    haptics.tap()
+                    vm.start()
+                },
+                enabled = ui.canSend,
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+            ) {
+                if (ui.sending) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.size(12.dp))
+                    Text("Starting…")
+                } else {
+                    Text("Start session")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun <T> Picker(label: String, value: String, options: List<Pair<String, T>>, onPick: (T) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth()) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = {},
+            readOnly = true,
+            label = { Text(label) },
+            trailingIcon = { Icon(Icons.Default.ArrowDropDown, null) },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        // A transparent layer over the read-only field opens the menu (a read-only field eats taps).
+        Box(Modifier.matchParentSize().clickable { open = true })
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            options.forEach { (text, v) ->
+                DropdownMenuItem(text = { Text(text) }, onClick = {
+                    open = false
+                    onPick(v)
+                })
+            }
+        }
+    }
+}

@@ -1,0 +1,206 @@
+package dev.pooltime.core.proto
+
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.Json
+
+/** Wire types of the fleet server (`src/fleet/proto.rs`), JSON snake_case. Only what a view reads. */
+const val PROTOCOL_VERSION: Int = 1
+const val VERSION_HEADER: String = "x-pooltime-fleet"
+
+/** Lenient: unknown fields from a newer server are ignored, missing ones take defaults. */
+val FleetJson: Json = Json {
+    ignoreUnknownKeys = true
+    explicitNulls = false
+    coerceInputValues = true
+    encodeDefaults = true
+}
+
+@Serializable(with = SessionStateSerializer::class)
+enum class SessionState(val wire: String) {
+    Working("working"),
+    Blocked("blocked"),
+    Done("done"),
+    Failed("failed"),
+    Stopped("stopped"),
+    Unknown("unknown"),
+}
+
+@Serializable(with = SessionStatusSerializer::class)
+enum class SessionStatus(val wire: String) {
+    Busy("busy"),
+    Waiting("waiting"),
+    Idle("idle"),
+    Unknown("unknown"),
+}
+
+/** Like Rust's `#[serde(other)]`: a value this build doesn't know decodes to `Unknown`. */
+object SessionStateSerializer : KSerializer<SessionState> {
+    override val descriptor = PrimitiveSerialDescriptor("SessionState", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: SessionState) = encoder.encodeString(value.wire)
+    override fun deserialize(decoder: Decoder): SessionState {
+        val s = decoder.decodeString()
+        return SessionState.entries.firstOrNull { it.wire == s } ?: SessionState.Unknown
+    }
+}
+
+object SessionStatusSerializer : KSerializer<SessionStatus> {
+    override val descriptor = PrimitiveSerialDescriptor("SessionStatus", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: SessionStatus) = encoder.encodeString(value.wire)
+    override fun deserialize(decoder: Decoder): SessionStatus {
+        val s = decoder.decodeString()
+        return SessionStatus.entries.firstOrNull { it.wire == s } ?: SessionStatus.Unknown
+    }
+}
+
+@Serializable
+data class Repo(
+    val name: String = "",
+    val path: String = "",
+    /** `owner/repo` of its GitHub origin. */
+    val project: String? = null,
+)
+
+@Serializable
+data class Load(
+    val cores: Int = 0,
+    val load1: Double? = null,
+    @SerialName("mem_free") val memFree: Double? = null,
+    @SerialName("swap_used_mb") val swapUsedMb: Double? = null,
+    val custom: Double? = null,
+)
+
+@Serializable
+data class CommandInfo(
+    val name: String = "",
+    /** `command` or `skill`. */
+    val kind: String = "",
+    val description: String = "",
+    val repo: String? = null,
+)
+
+@Serializable
+data class WorktreeInfo(
+    val repo: String = "",
+    val path: String = "",
+    val branch: String? = null,
+    val bytes: Long? = null,
+    val merged: Boolean = false,
+    val dirty: Boolean = false,
+    val unpushed: Boolean = false,
+    @SerialName("in_use") val inUse: Boolean = false,
+    @SerialName("idle_secs") val idleSecs: Long? = null,
+    val removable: Boolean = false,
+)
+
+@Serializable
+data class Resources(
+    @SerialName("disk_free_bytes") val diskFreeBytes: Long? = null,
+    @SerialName("disk_total_bytes") val diskTotalBytes: Long? = null,
+    @SerialName("mem_total_bytes") val memTotalBytes: Long? = null,
+    val worktrees: List<WorktreeInfo> = emptyList(),
+    val commands: List<CommandInfo> = emptyList(),
+)
+
+@Serializable
+data class PrBadge(val number: Long = 0, val url: String = "", val state: String = "")
+
+@Serializable
+data class PrInfo(
+    val number: Long = 0,
+    val url: String = "",
+    val title: String = "",
+    /** `open`, `merged`, `closed`, `draft`, or empty when unknown. */
+    val state: String = "",
+    @SerialName("checks_passed") val checksPassed: Int = 0,
+    @SerialName("checks_failed") val checksFailed: Int = 0,
+    @SerialName("checks_pending") val checksPending: Int = 0,
+)
+
+/** A session as the server lists it: the machine holding it plus `SessionInfo` (flattened). */
+@Serializable
+data class FleetSession(
+    val machine: String = "",
+    @SerialName("session_id") val sessionId: String = "",
+    @SerialName("job_id") val jobId: String = "",
+    val name: String = "",
+    val cwd: String = "",
+    @SerialName("project_dir") val projectDir: String = "",
+    val project: String = "",
+    val kind: String = "",
+    val state: SessionState = SessionState.Unknown,
+    val status: SessionStatus? = null,
+    @SerialName("waiting_for") val waitingFor: String? = null,
+    @SerialName("started_at") val startedAt: Long? = null,
+    val detail: String? = null,
+    val needs: String? = null,
+    val pr: PrBadge? = null,
+    val prs: List<PrInfo> = emptyList(),
+    @SerialName("created_at") val createdAt: Long? = null,
+    val pinned: Boolean = false,
+    @SerialName("pin_order") val pinOrder: Int? = null,
+    val order: Long? = null,
+    @SerialName("finished_at") val finishedAt: Long? = null,
+    val color: String? = null,
+    @SerialName("worktree_branch") val worktreeBranch: String? = null,
+    val degraded: Boolean = false,
+)
+
+@Serializable
+data class MachineInfo(
+    val name: String = "",
+    val host: String = "",
+    val user: String = "",
+    val ssh: String? = null,
+    @SerialName("claude_cmd") val claudeCmd: String? = null,
+    @SerialName("cc_version") val ccVersion: String? = null,
+    val online: Boolean = false,
+    val repos: List<Repo> = emptyList(),
+    val load: Load = Load(),
+    val capabilities: List<String> = emptyList(),
+    val resources: Resources = Resources(),
+    @SerialName("pooltime_version") val pooltimeVersion: String? = null,
+)
+
+@Serializable
+data class Snapshot(
+    val machines: List<MachineInfo> = emptyList(),
+    val sessions: List<FleetSession> = emptyList(),
+)
+
+/** An image sent with a new session's prompt or a reply; `[Image #id]` in the text refers to it. */
+@Serializable
+data class PastedImage(val id: Int, val ext: String, val data: String)
+
+@Serializable
+data class CommandResult(
+    val ok: Boolean = false,
+    val error: String? = null,
+    @SerialName("job_id") val jobId: String? = null,
+    @SerialName("session_id") val sessionId: String? = null,
+)
+
+@Serializable
+data class CommandOutcome(val machine: String = "", val result: CommandResult = CommandResult())
+
+@Serializable
+data class JoinResponse(val token: String, val role: String, val name: String)
+
+@Serializable
+data class ErrorBody(val error: String? = null)
+
+/** Capability names an agent lists (`proto::capability`). */
+object Capability {
+    const val DISPATCH = "dispatch"
+    const val STOP = "stop"
+    const val REMOVE = "remove"
+    const val PIN = "pin"
+    const val RENAME = "rename"
+    const val REPLY = "reply"
+    const val IMAGES = "images"
+}

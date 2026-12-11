@@ -1,0 +1,213 @@
+package dev.pooltime.core
+
+import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.PrInfo
+import dev.pooltime.core.proto.Repo
+import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.sessions.Counts
+import dev.pooltime.core.sessions.Filter
+import dev.pooltime.core.sessions.NewSessionRequest
+import dev.pooltime.core.sessions.PrTone
+import dev.pooltime.core.sessions.Section
+import dev.pooltime.core.sessions.Targets
+import dev.pooltime.core.sessions.ViewMode
+import dev.pooltime.core.sessions.age
+import dev.pooltime.core.sessions.counts
+import dev.pooltime.core.sessions.pickRepo
+import dev.pooltime.core.sessions.prTone
+import dev.pooltime.core.sessions.repoChoices
+import dev.pooltime.core.sessions.rowAge
+import dev.pooltime.core.sessions.sections
+import dev.pooltime.core.sessions.summary
+import dev.pooltime.core.sessions.tilde
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+/** Ported from the tests of `src/fleet/view/model.rs`. */
+class SessionListTest {
+    private fun sess(name: String, state: SessionState, started: Long) =
+        FleetSession(machine = "m", sessionId = name, name = name, state = state, startedAt = started)
+
+    private fun snap(vararg s: FleetSession) = Snapshot(sessions = s.toList())
+
+    private fun names(secs: List<Section>) = secs.flatMap { listOf("# ${it.title}") + it.sessions.map { s -> s.name } }
+
+    @Test
+    fun groupsAreOrderedAndNewestFirst() {
+        val s = snap(
+            sess("old-work", SessionState.Working, 1),
+            sess("fin", SessionState.Done, 5),
+            sess("ask", SessionState.Blocked, 2),
+            sess("new-work", SessionState.Working, 9),
+            sess("odd", SessionState.Unknown, 3),
+            sess("pin", SessionState.Done, 0).copy(pinned = true),
+        )
+        assertEquals(
+            listOf("# Pinned", "pin", "# Needs input", "ask", "# Working", "new-work", "odd", "old-work", "# Completed", "fin"),
+            names(sections(s)),
+        )
+        assertEquals(Counts(blocked = 1, working = 3, completed = 2), counts(s))
+    }
+
+    @Test
+    fun createdAtOrdersAheadOfTheStartTime() {
+        val s = snap(sess("old", SessionState.Working, 100).copy(createdAt = 1), sess("new", SessionState.Working, 50))
+        assertEquals(listOf("# Working", "new", "old"), names(sections(s)))
+    }
+
+    @Test
+    fun stampedSessionsFollowTheStampAndUnstampedComeFirst() {
+        val s = snap(
+            sess("a", SessionState.Working, 1).copy(order = 5),
+            sess("b", SessionState.Working, 2).copy(order = 9),
+            sess("c", SessionState.Working, 0),
+        )
+        assertEquals(listOf("# Working", "c", "b", "a"), names(sections(s)))
+    }
+
+    @Test
+    fun pinnedFollowThePinList() {
+        val s = snap(
+            sess("p2", SessionState.Done, 9).copy(pinned = true, pinOrder = 1),
+            sess("p1", SessionState.Working, 1).copy(pinned = true, pinOrder = 0),
+        )
+        assertEquals(listOf("# Pinned", "p1", "p2"), names(sections(s)))
+    }
+
+    @Test
+    fun hiddenSessionsAreLeftOut() {
+        val s = snap(sess("a", SessionState.Done, 1), sess("w", SessionState.Working, 1))
+        assertEquals(listOf("# Working", "w"), names(sections(s, hidden = setOf("a"))))
+    }
+
+    @Test
+    fun folderViewGroupsByFolderAfterPinned() {
+        val s = snap(
+            sess("a", SessionState.Done, 1).copy(cwd = "/Users/me/git/app"),
+            sess("b", SessionState.Working, 2).copy(cwd = "/srv/tool"),
+            sess("c", SessionState.Blocked, 3).copy(cwd = "/Users/me/git/app", machine = "other"),
+            sess("p", SessionState.Done, 4).copy(pinned = true),
+        )
+        val secs = sections(s, mode = ViewMode.Folder)
+        assertEquals(
+            listOf("# Pinned", "p", "# /srv/tool", "b", "# ~/git/app · m", "a", "# ~/git/app · other", "c"),
+            names(secs),
+        )
+        assertTrue(secs.none { it.removable })
+    }
+
+    @Test
+    fun folderViewGroupsOneProjectAcrossMachinesAndWorktrees() {
+        fun at(name: String, machine: String, dir: String, project: String, created: Long) =
+            sess(name, SessionState.Working, 0).copy(
+                machine = machine,
+                createdAt = created,
+                projectDir = dir,
+                cwd = "$dir/.claude/worktrees/$name",
+                project = project,
+            )
+        val s = snap(
+            at("new", "laptop", "/Users/me/git/app", "acme/app", 30),
+            at("old", "mini", "/Users/ci/work/app", "acme/app", 10),
+            at("mid", "laptop", "/Users/me/git/app", "acme/app", 20),
+            at("scout", "laptop", "/Users/me/git", "~/git", 5),
+        )
+        assertEquals(
+            listOf("# ~/git", "scout", "# ~/git/app", "old", "mid", "new"),
+            names(sections(s, mode = ViewMode.Folder)),
+        )
+    }
+
+    @Test
+    fun filterParsesPrefixesAndMatches() {
+        val f = Filter.parse("s:needs n:Fix  login")
+        assertEquals(Filter("login", "needs", "fix"), f)
+        val blocked = sess("fix-login", SessionState.Blocked, 1).copy(needs = "which login page?")
+        assertTrue(f.matches(blocked))
+        assertTrue(!f.matches(blocked.copy(state = SessionState.Working)))
+        assertTrue(Filter.parse("s:done").matches(sess("x", SessionState.Done, 1)))
+        assertTrue(Filter().isEmpty)
+    }
+
+    @Test
+    fun summaryPrefersNeedsOnlyWhenBlocked() {
+        val s = sess("x", SessionState.Blocked, 1).copy(needs = "pick  one", detail = "editing")
+        assertEquals("pick one", summary(s))
+        assertEquals("editing", summary(s.copy(state = SessionState.Working)))
+    }
+
+    @Test
+    fun agesRunFromCreationUntilFinishedThenFromTheFinish() {
+        val s = sess("x", SessionState.Working, 1_000).copy(createdAt = 500, finishedAt = 9_000)
+        assertEquals(500L, rowAge(s))
+        assertEquals(9_000L, rowAge(s.copy(state = SessionState.Done)))
+        assertEquals("", age(10_000, null))
+        assertEquals("59s", age(59_000, 0))
+        assertEquals("2m", age(120_000, 0))
+        assertEquals("3h", age(3 * 3_600_000L, 0))
+        assertEquals("2d", age(2 * 86_400_000L, 0))
+    }
+
+    @Test
+    fun prTonesFollowStateAndChecks() {
+        assertEquals(PrTone.Merged, prTone(PrInfo(state = "merged")))
+        assertEquals(PrTone.Attention, prTone(PrInfo(state = "open", checksFailed = 1)))
+        assertEquals(PrTone.Attention, prTone(PrInfo(state = "open", checksPending = 2)))
+        assertEquals(PrTone.Passing, prTone(PrInfo(state = "open", checksPassed = 3)))
+        assertEquals(PrTone.Muted, prTone(PrInfo(state = "draft")))
+    }
+
+    @Test
+    fun tildeShortensHomes() {
+        assertEquals("~/git/app", tilde("/Users/me/git/app"))
+        assertEquals("~/x", tilde("/home/me/x"))
+        assertEquals("~", tilde("/Users/me"))
+        assertEquals("/srv/x", tilde("/srv/x"))
+    }
+
+    private val fleet = Snapshot(
+        machines = listOf(
+            MachineInfo(
+                name = "mini-1",
+                online = true,
+                repos = listOf(Repo("app", "/Users/me/app", "example/app"), Repo("tools", "/Users/me/tools")),
+            ),
+            MachineInfo(name = "mini-2", online = false, repos = listOf(Repo("other", "/home/me/other"))),
+        ),
+    )
+
+    @Test
+    fun mentionsPickMachineAndRepoWithSubfolder() {
+        val t = Targets.of(fleet)
+        val r = NewSessionRequest.parse("@MINI-1 fix the @app/backend/api tests @nobody please", t)
+        assertEquals("mini-1", r.machine)
+        assertEquals("example/app", r.repo)
+        assertEquals("backend/api", r.subdir)
+        assertEquals("fix the tests @nobody please", r.prompt)
+        assertEquals("fix the tests @nobody please", r.name())
+        assertEquals("example/app" to null, t.repo("example/app"))
+        assertEquals("example/app" to null, t.repo("APP/"))
+        assertEquals("tools" to "x", t.repo("tools/x"))
+        assertEquals(null, t.repo("other"))
+    }
+
+    @Test
+    fun nameSkipsImageTagsAndKeepsFiveWords() {
+        val r = NewSessionRequest(prompt = "[Image #1] one two [Image #12] three four five six")
+        assertEquals("one two three four five", r.name())
+    }
+
+    @Test
+    fun repoPickingNeedsAChoiceWhenThereAreSeveral() {
+        assertTrue(pickRepo(NewSessionRequest(prompt = "x"), fleet).exceptionOrNull()!!.message!!.contains("app, tools"))
+        assertEquals("tools" to "sub", pickRepo(NewSessionRequest(repo = "tools", subdir = "sub"), fleet).getOrThrow())
+        val one = fleet.copy(machines = listOf(fleet.machines[0].copy(repos = listOf(Repo("solo", "/x")))))
+        assertEquals("solo" to null, pickRepo(NewSessionRequest(), one).getOrThrow())
+        val choices = repoChoices(fleet)
+        assertEquals(listOf("example/app", "tools"), choices.map { it.target })
+        assertEquals(listOf("mini-1"), choices[0].machines)
+    }
+}

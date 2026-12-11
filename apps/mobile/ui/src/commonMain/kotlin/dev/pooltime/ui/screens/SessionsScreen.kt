@@ -1,0 +1,304 @@
+package dev.pooltime.ui.screens
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.repo.Link
+import dev.pooltime.core.sessions.ViewMode
+import dev.pooltime.core.sessions.age
+import dev.pooltime.core.sessions.prsOf
+import dev.pooltime.core.sessions.rowAge
+import dev.pooltime.core.sessions.startDir
+import dev.pooltime.core.sessions.stateLabel
+import dev.pooltime.core.sessions.summary
+import dev.pooltime.core.sessions.tilde
+import dev.pooltime.core.util.nowMs
+import dev.pooltime.core.vm.SessionsUi
+import dev.pooltime.core.vm.SessionsViewModel
+import dev.pooltime.ui.components.CenteredMessage
+import dev.pooltime.ui.components.LinkBanner
+import dev.pooltime.ui.components.NameBadge
+import dev.pooltime.ui.components.Pill
+import dev.pooltime.ui.components.StateGlyph
+import dev.pooltime.ui.components.prColor
+import dev.pooltime.ui.components.rememberHaptics
+import dev.pooltime.ui.components.stateColor
+import dev.pooltime.ui.theme.LocalStatusColors
+import kotlinx.coroutines.delay
+import org.koin.compose.viewmodel.koinViewModel
+
+@Composable
+fun SessionsScreen(
+    onOpen: (FleetSession) -> Unit,
+    onNew: () -> Unit,
+    onSettings: () -> Unit,
+    vm: SessionsViewModel = koinViewModel(),
+) {
+    val ui by vm.ui.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+    val haptics = rememberHaptics()
+    var searching by remember { mutableStateOf(false) }
+    // Ages tick without a new snapshot.
+    var now by remember { mutableStateOf(nowMs()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(15_000)
+            now = nowMs()
+        }
+    }
+    LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
+    Scaffold(
+        topBar = {
+            Column {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text("Sessions")
+                            Text(linkText(ui), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = { searching = !searching }) { Icon(Icons.Default.Search, "Search") }
+                        IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+                )
+                LinkBanner(ui.link, vm::reconnect)
+            }
+        },
+        floatingActionButton = {
+            ExtendedFloatingActionButton(
+                onClick = {
+                    haptics.tap()
+                    onNew()
+                },
+                icon = { Icon(Icons.Default.Add, null) },
+                text = { Text("New session") },
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbar) },
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            if (searching) {
+                OutlinedTextField(
+                    value = ui.query,
+                    onValueChange = vm::setQuery,
+                    placeholder = { Text("Search  ·  s:needs  n:name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Counts(ui, Modifier.weight(1f))
+                SingleChoiceSegmentedButtonRow {
+                    ViewMode.entries.forEachIndexed { i, m ->
+                        SegmentedButton(
+                            selected = ui.mode == m,
+                            onClick = {
+                                haptics.tap()
+                                vm.setMode(m)
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(i, ViewMode.entries.size),
+                            icon = {},
+                        ) { Text(if (m == ViewMode.State) "State" else "Folder", style = MaterialTheme.typography.labelMedium) }
+                    }
+                }
+            }
+            PullToRefreshBox(isRefreshing = ui.refreshing, onRefresh = vm::refresh, modifier = Modifier.fillMaxSize()) {
+                when {
+                    !ui.loaded && ui.link is Link.Failed ->
+                        CenteredMessage("Can't reach the fleet", (ui.link as Link.Failed).error.message, "Try again", vm::reconnect)
+                    !ui.loaded && ui.link is Link.Reconnecting ->
+                        CenteredMessage(
+                            "Can't reach the fleet",
+                            (ui.link as Link.Reconnecting).error?.message ?: "Retrying…",
+                            "Try now",
+                            vm::reconnect,
+                        )
+                    !ui.loaded -> CenteredMessage("Connecting…", loading = true)
+                    ui.sections.isEmpty() && ui.query.isNotEmpty() -> CenteredMessage("No matches", "Nothing matches “${ui.query}”.")
+                    ui.sections.isEmpty() ->
+                        CenteredMessage(
+                            "No sessions yet",
+                            "${ui.machinesOnline} of ${ui.machinesTotal} machines online. Start one with New session.",
+                        )
+                    else -> SessionList(ui, now, onOpen, vm)
+                }
+            }
+        }
+    }
+}
+
+private fun linkText(ui: SessionsUi): String = when (ui.link) {
+    Link.Live -> "Live · ${ui.machinesOnline}/${ui.machinesTotal} machines"
+    Link.Connecting, Link.Idle -> "Connecting…"
+    is Link.Reconnecting -> "Reconnecting…"
+    is Link.Failed -> "Disconnected"
+}
+
+@Composable
+private fun Counts(ui: SessionsUi, modifier: Modifier) {
+    val c = LocalStatusColors.current
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (ui.counts.blocked > 0) Pill("${ui.counts.blocked} need input", c.needsInput)
+        if (ui.counts.working > 0) Pill("${ui.counts.working} working", c.working)
+        if (ui.counts.completed > 0) Pill("${ui.counts.completed} done", c.muted)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SessionList(ui: SessionsUi, now: Long, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
+        for (sec in ui.sections) {
+            val folded = sec.key in ui.collapsed
+            item(key = "h:${sec.key}") {
+                Row(
+                    Modifier.fillMaxWidth().combinedClickable(onClick = { vm.toggle(sec.key) }).padding(start = 12.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        if (folded) Icons.AutoMirroredKeyboardArrowRight else Icons.Default.KeyboardArrowDown,
+                        null,
+                        Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(sec.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text("${sec.sessions.size}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (!folded) {
+                items(sec.sessions, key = { "s:${sec.key}:${it.sessionId}" }) { s ->
+                    SessionRow(s, now, ui.mode == ViewMode.Folder, onOpen, vm)
+                }
+            }
+        }
+    }
+}
+
+private val Icons.AutoMirroredKeyboardArrowRight get() = Icons.Default.KeyboardArrowRight
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel) {
+    var menu by remember { mutableStateOf(false) }
+    val haptics = rememberHaptics()
+    Box {
+        Row(
+            Modifier.fillMaxWidth()
+                .combinedClickable(onClick = { onOpen(s) }, onLongClick = {
+                    haptics.confirm()
+                    menu = true
+                })
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+        ) {
+            StateGlyph(s, Modifier.padding(top = 6.dp))
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    NameBadge(s)
+                    if (s.color != null) Spacer(Modifier.width(6.dp))
+                    Text(
+                        s.name.ifEmpty { s.sessionId.take(8) },
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(age(now, rowAge(s)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                val sum = summary(s)
+                val line = if (folderMode) "${stateLabel(s)}${if (sum.isNotEmpty()) " · $sum" else ""}" else sum
+                if (line.isNotEmpty()) {
+                    Text(
+                        line,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (s.state == dev.pooltime.core.proto.SessionState.Blocked) stateColor(s) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (folderMode) s.machine else "${s.machine} · ${tilde(startDir(s))}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    val prs = prsOf(s)
+                    if (prs.size == 1) Pill("#${prs[0].number}", prColor(prs[0]))
+                    if (prs.size > 1) Pill("${prs.size} PRs", prColor(prs[0]))
+                }
+            }
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(text = { Text(if (s.pinned) "Unpin" else "Pin") }, onClick = {
+                menu = false
+                vm.togglePin(s)
+            })
+            DropdownMenuItem(text = { Text("Stop") }, onClick = {
+                menu = false
+                vm.stop(s)
+            })
+            DropdownMenuItem(text = { Text("Remove", color = MaterialTheme.colorScheme.error) }, onClick = {
+                menu = false
+                vm.remove(s)
+            })
+        }
+    }
+    HorizontalDivider(Modifier.padding(start = 40.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+}

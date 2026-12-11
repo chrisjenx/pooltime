@@ -1,0 +1,134 @@
+package dev.pooltime.core.sessions
+
+import dev.pooltime.core.proto.Snapshot
+
+private const val NAME_WORDS = 5
+
+/** What `@words` can name: machines, and repos by folder name or GitHub project. */
+class Targets private constructor(
+    val machines: List<String>,
+    /** (what the user types, what placement goes by: the project when there is one). */
+    private val repos: List<Pair<String, String>>,
+) {
+    /** `repo`, `owner/repo` or either followed by `/sub/folder`: the longest leading repo wins. */
+    fun repo(word: String): Pair<String, String?>? {
+        val w = word.trimEnd('/')
+        var end: Int? = w.length
+        while (end != null) {
+            val head = w.substring(0, end)
+            val hit = repos.firstOrNull { it.first.equals(head, ignoreCase = true) }
+            if (hit != null) {
+                val sub = w.substring(end).trim('/')
+                return hit.second to sub.ifEmpty { null }
+            }
+            end = head.lastIndexOf('/').takeIf { it >= 0 }
+        }
+        return null
+    }
+
+    companion object {
+        fun of(snap: Snapshot): Targets {
+            val repos = mutableListOf<Pair<String, String>>()
+            for (r in snap.machines.filter { it.online }.flatMap { it.repos }) {
+                val target = r.project ?: r.name
+                repos += r.name to target
+                r.project?.let { p ->
+                    repos += p to target
+                    if ('/' in p) repos += p.substringAfter('/') to target
+                }
+            }
+            return Targets(snap.machines.map { it.name }, repos)
+        }
+    }
+}
+
+/** A new-session request: `@machine` and `@repo[/sub]` pulled out of the prompt. */
+data class NewSessionRequest(
+    val machine: String? = null,
+    val repo: String? = null,
+    val subdir: String? = null,
+    val prompt: String = "",
+) {
+    /** The session name: the first few words of the prompt, `[Image #n]` tags skipped. */
+    fun name(): String {
+        val words = prompt.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val kept = mutableListOf<String>()
+        var i = 0
+        while (i < words.size) {
+            if (words[i] == "[Image" && words.getOrNull(i + 1)?.let(::isImageNumber) == true) {
+                i += 2
+                continue
+            }
+            kept += words[i]
+            i++
+        }
+        return kept.take(NAME_WORDS).joinToString(" ")
+    }
+
+    companion object {
+        fun parse(text: String, t: Targets): NewSessionRequest {
+            var machine: String? = null
+            var repo: String? = null
+            var subdir: String? = null
+            val words = mutableListOf<String>()
+            for (tok in text.split(Regex("\\s+")).filter { it.isNotEmpty() }) {
+                if (tok.startsWith('@')) {
+                    val w = tok.substring(1)
+                    if (machine == null) {
+                        val m = t.machines.firstOrNull { it.equals(w, ignoreCase = true) }
+                        if (m != null) {
+                            machine = m
+                            continue
+                        }
+                    }
+                    if (repo == null) {
+                        val r = t.repo(w)
+                        if (r != null) {
+                            repo = r.first
+                            subdir = r.second
+                            continue
+                        }
+                    }
+                }
+                words += tok
+            }
+            return NewSessionRequest(machine, repo, subdir, words.joinToString(" "))
+        }
+    }
+}
+
+private fun isImageNumber(w: String): Boolean {
+    if (!w.startsWith('#') || !w.endsWith(']')) return false
+    val n = w.substring(1, w.length - 1)
+    return n.isNotEmpty() && n.all { it.isDigit() }
+}
+
+/** A repo choice in the new-session picker: what to send as `repo` and how to show it. */
+data class RepoChoice(val target: String, val label: String, val machines: List<String>)
+
+/** Repos the online machines (all, or one) offer, one entry per project/name, sorted by label. */
+fun repoChoices(snap: Snapshot, machine: String? = null): List<RepoChoice> {
+    val by = LinkedHashMap<String, MutableList<String>>()
+    val labels = HashMap<String, String>()
+    for (m in snap.machines.filter { it.online && (machine == null || it.name == machine) }) {
+        for (r in m.repos) {
+            val target = r.project ?: r.name
+            labels.getOrPut(target) { r.project ?: r.name }
+            val list = by.getOrPut(target) { mutableListOf() }
+            if (m.name !in list) list += m.name
+        }
+    }
+    return by.map { (t, ms) -> RepoChoice(t, labels[t] ?: t, ms) }.sortedBy { it.label.lowercase() }
+}
+
+/** The repo (and folder) a request goes to: the one named, else the only one there is. */
+fun pickRepo(req: NewSessionRequest, snap: Snapshot): Result<Pair<String, String?>> {
+    req.repo?.let { return Result.success(it to req.subdir) }
+    val names = snap.machines.filter { it.online && (req.machine == null || it.name == req.machine) }
+        .flatMap { m -> m.repos.map { it.name } }.distinct().sorted()
+    return when (names.size) {
+        1 -> Result.success(names[0] to null)
+        0 -> Result.failure(IllegalStateException("no machine reports a repo to start a session in"))
+        else -> Result.failure(IllegalStateException("pick a repo: ${names.joinToString(", ")}"))
+    }
+}

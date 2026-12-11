@@ -1,0 +1,270 @@
+package dev.pooltime.core.net
+
+import dev.pooltime.core.proto.CommandOutcome
+import dev.pooltime.core.proto.ErrorBody
+import dev.pooltime.core.proto.FleetJson
+import dev.pooltime.core.proto.JoinCode
+import dev.pooltime.core.proto.JoinResponse
+import dev.pooltime.core.proto.PROTOCOL_VERSION
+import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.proto.VERSION_HEADER
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.HttpClientEngine
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.HttpTimeoutConfig
+import io.ktor.client.plugins.timeout
+import io.ktor.client.request.HttpRequestBuilder
+import io.ktor.client.request.header
+import io.ktor.client.request.prepareRequest
+import io.ktor.client.request.request
+import io.ktor.client.request.setBody
+import io.ktor.client.request.url
+import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
+import io.ktor.http.contentType
+import io.ktor.http.encodeURLPathPart
+import io.ktor.http.isSuccess
+import io.ktor.utils.io.readUTF8Line
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+/** The fleet server's HTTP API as a view uses it (`src/fleet/view/client.rs`). */
+class FleetApi(
+    engine: HttpClientEngine,
+    baseUrl: String,
+    private val token: String?,
+) {
+    val baseUrl: String = baseUrl.trimEnd('/')
+
+    internal val http: HttpClient = HttpClient(engine) {
+        expectSuccess = false
+        install(HttpTimeout) {
+            connectTimeoutMillis = CONNECT_TIMEOUT
+            requestTimeoutMillis = COMMAND_TIMEOUT
+            socketTimeoutMillis = COMMAND_TIMEOUT
+        }
+    }
+
+    fun close() = http.close()
+
+    private fun HttpRequestBuilder.fleet(method: HttpMethod, path: String) {
+        this.method = method
+        url("$baseUrl/fleet/v1$path")
+        header(VERSION_HEADER, PROTOCOL_VERSION.toString())
+        token?.let { header(HttpHeaders.Authorization, "Bearer $it") }
+    }
+
+    internal suspend fun <T> call(block: suspend () -> T): T = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: ApiError) {
+        throw e
+    } catch (e: Throwable) {
+        throw mapNetworkError(e)
+    }
+
+    /** Redeem a join code (no token yet). */
+    suspend fun join(code: JoinCode): JoinResponse = call {
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/join")
+            contentType(ContentType.Application.Json)
+            setBody(FleetJson.encodeToString(JoinRequest.serializer(), JoinRequest(code.code)))
+        }
+        if (!resp.status.isSuccess()) {
+            val msg = errorText(resp)
+            throw if (resp.status.value == 403) ApiError.Forbidden("The server refused the join code: $msg") else statusError(resp.status.value, msg)
+        }
+        decode(resp.bodyAsText(), JoinResponse.serializer())
+    }
+
+    suspend fun snapshot(): Snapshot = call {
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/sessions")
+            timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
+        }
+        decode(checked(resp).bodyAsText(), Snapshot.serializer())
+    }
+
+    /**
+     * The live stream: each `snapshot` event, until the connection ends. The read timeout catches a
+     * dead connection (servers send a keepalive comment while idle; older ones simply reconnect).
+     * A channel flow: Ktor may run the body on another dispatcher than the collector's.
+     */
+    fun events(): Flow<Snapshot> = channelFlow {
+        call {
+            http.prepareRequest {
+                fleet(HttpMethod.Get, "/events")
+                timeout {
+                    requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
+                    socketTimeoutMillis = EVENTS_IDLE_TIMEOUT
+                }
+            }.execute { resp ->
+                checked(resp)
+                val ch = resp.bodyAsChannel()
+                val parser = SseParser()
+                while (true) {
+                    val line = ch.readUTF8Line() ?: break
+                    for (ev in parser.push(line + "\n")) {
+                        if (ev.event == "snapshot") send(decode(ev.data, Snapshot.serializer()))
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun dispatch(
+        repo: String,
+        name: String,
+        prompt: String,
+        machine: String? = null,
+        subdir: String? = null,
+        images: List<PastedImage> = emptyList(),
+    ): CommandOutcome = command(
+        "/dispatch",
+        FleetJson.encodeToString(
+            DispatchRequest.serializer(),
+            DispatchRequest(repo, subdir, name, prompt, machine, false, images),
+        ),
+    )
+
+    suspend fun stop(sessionId: String) = command("/sessions/${seg(sessionId)}/stop", null)
+    suspend fun remove(sessionId: String) = command("/sessions/${seg(sessionId)}/remove", null)
+    suspend fun pin(sessionId: String, pinned: Boolean) =
+        command("/sessions/${seg(sessionId)}/pin", buildJsonObject { put("pinned", pinned) }.toString())
+
+    suspend fun rename(sessionId: String, name: String): CommandOutcome {
+        require(name.isNotBlank()) { "a session name cannot be empty" }
+        return command("/sessions/${seg(sessionId)}/rename", buildJsonObject { put("name", name.trim()) }.toString())
+    }
+
+    suspend fun reply(sessionId: String, text: String, images: List<PastedImage> = emptyList()): CommandOutcome {
+        require(text.isNotBlank()) { "a reply cannot be empty" }
+        return command(
+            "/sessions/${seg(sessionId)}/reply",
+            FleetJson.encodeToString(ReplyRequest.serializer(), ReplyRequest(text, images)),
+        )
+    }
+
+    /** A command the server hands to an agent; a failed agent result becomes an [ApiError.Server]. */
+    private suspend fun command(path: String, body: String?): CommandOutcome = call {
+        val resp = http.request {
+            fleet(HttpMethod.Post, path)
+            if (body != null) {
+                contentType(ContentType.Application.Json)
+                setBody(body)
+            }
+        }
+        val out = decode(checked(resp).bodyAsText(), CommandOutcome.serializer())
+        if (!out.result.ok) {
+            throw ApiError.Server(200, "${out.machine}: ${out.result.error ?: "the command failed"}")
+        }
+        out
+    }
+
+    /** A pool call through `/fleet/v1/pool/…` (admin tokens; the server must run inside a pool). */
+    suspend fun poolGet(path: String): String = call {
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/pool/${path.trimStart('/')}")
+            timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
+        }
+        checkedPool(resp).bodyAsText()
+    }
+
+    /** Opens a streaming pool POST (chat) and hands the response to [block]. */
+    suspend fun <T> poolStream(path: String, body: String, headers: Map<String, String>, block: suspend (HttpResponse) -> T): T = call {
+        http.prepareRequest {
+            fleet(HttpMethod.Post, "/pool/${path.trimStart('/')}")
+            headers.forEach { (k, v) -> header(k, v) }
+            contentType(ContentType.Application.Json)
+            setBody(body)
+            timeout {
+                requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
+                socketTimeoutMillis = STREAM_IDLE_TIMEOUT
+            }
+        }.execute { resp -> block(checkedPool(resp)) }
+    }
+
+    private suspend fun checkedPool(resp: HttpResponse): HttpResponse {
+        if (resp.status.isSuccess()) return resp
+        val msg = errorText(resp)
+        if (resp.status.value == 404 && msg.contains("does not run inside a pool")) throw ApiError.NoPool(msg)
+        throw statusError(resp.status.value, msg)
+    }
+
+    private suspend fun checked(resp: HttpResponse): HttpResponse {
+        if (resp.status.isSuccess()) return resp
+        throw statusError(resp.status.value, errorText(resp))
+    }
+
+    companion object {
+        const val CONNECT_TIMEOUT = 10_000L
+        const val COMMAND_TIMEOUT = 75_000L
+        const val SNAPSHOT_TIMEOUT = 15_000L
+        const val EVENTS_IDLE_TIMEOUT = 45_000L
+        const val STREAM_IDLE_TIMEOUT = 120_000L
+
+        internal fun seg(s: String): String = s.encodeURLPathPart()
+
+        internal suspend fun errorText(resp: HttpResponse): String {
+            val text = runCatching { resp.bodyAsText() }.getOrDefault("")
+            val parsed = runCatching { FleetJson.decodeFromString(ErrorBody.serializer(), text).error }.getOrNull()
+            // Anthropic-shaped errors from the pool: {"type":"error","error":{"type":..,"message":..}}
+            val anthropic = runCatching {
+                (Json.parseToJsonElement(text) as JsonObject)["error"]?.let { e ->
+                    (e as? JsonObject)?.get("message")?.toString()?.trim('"')
+                }
+            }.getOrNull()
+            return parsed ?: anthropic ?: text.take(200).ifBlank { "HTTP ${resp.status.value}" }
+        }
+
+        internal fun statusError(status: Int, msg: String): ApiError = when (status) {
+            401 -> ApiError.Unauthorized(msg)
+            403 -> ApiError.Forbidden(msg)
+            426 -> ApiError.VersionMismatch(msg)
+            else -> ApiError.Server(status, msg)
+        }
+
+        internal fun <T> decode(text: String, s: kotlinx.serialization.KSerializer<T>): T = try {
+            FleetJson.decodeFromString(s, text)
+        } catch (e: Exception) {
+            throw ApiError.Decode(e)
+        }
+
+        fun mapNetworkError(e: Throwable): ApiError {
+            platformNetworkError(e)?.let { return it }
+            if (e.causes().any { it is PinMismatchException }) return ApiError.CertificateMismatch(e)
+            // Timeouts (HttpRequestTimeoutException, ConnectTimeoutException, SocketTimeoutException)
+            // and every other I/O failure read as "not reachable".
+            return ApiError.Unreachable(e)
+        }
+    }
+}
+
+@Serializable
+private data class JoinRequest(val code: String)
+
+@Serializable
+private data class DispatchRequest(
+    val repo: String,
+    val subdir: String?,
+    val name: String,
+    val prompt: String,
+    val machine: String?,
+    val attach: Boolean,
+    val images: List<PastedImage>,
+)
+
+@Serializable
+private data class ReplyRequest(val text: String, val images: List<PastedImage>)
