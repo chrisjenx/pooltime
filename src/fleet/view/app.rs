@@ -40,6 +40,8 @@ pub fn is_starting(id: &str) -> bool {
 }
 /// How long that row waits for the fleet to list the session.
 const STARTING_MAX: Duration = Duration::from_secs(90);
+/// How far another machine's clock may be behind this one's, for a new session's `created_at`.
+const CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
 const EXIT_COMMANDS: [&str; 2] = ["/exit", "/quit"];
 
 /// A string reply from the terminal that crossterm surfaced as keys: `ESC P` (DCS) and `ESC ]`
@@ -130,6 +132,8 @@ struct Starting {
     real: Option<FleetSession>,
     /// Open it as soon as it can be (→ was pressed on its row).
     open: bool,
+    /// The sessions listed when it was started: none of them is it.
+    listed_before: HashSet<String>,
 }
 
 impl Starting {
@@ -140,6 +144,24 @@ impl Starting {
                 .job
                 .as_ref()
                 .is_some_and(|(m, j)| *m == s.machine && *j == s.info.job_id)
+    }
+
+    /// Whether `s`, which no start claims by ref, session or job, is most likely this one's
+    /// session. The agent's jobs-folder watcher reports a new session while `claude --bg` is
+    /// still running, before the agent knows its job id and so without the ref; until the
+    /// answer says which session it is, a session new since the start, on its machine and
+    /// under the name it was started with, is taken for it. Once answered, only an exact match
+    /// counts.
+    fn likely(&self, s: &FleetSession) -> bool {
+        self.job.is_none()
+            && self.session_id.is_none()
+            && s.info.client_ref.is_none()
+            && (self.row.machine.is_empty() || self.row.machine == s.machine)
+            && s.info.name == crate::fleet::claude::actions::dispatch_name(&self.row.info.name)
+            && !self.listed_before.contains(&s.info.session_id)
+            && s.info.created_at.is_none_or(|c| {
+                c.saturating_add(CLOCK_SKEW_MS) >= self.row.info.created_at.unwrap_or(0)
+            })
     }
 }
 
@@ -278,6 +300,8 @@ pub struct App {
     pending_attach: Option<Awaited>,
     /// New sessions shown (and selectable) before the fleet lists them.
     starting: Vec<Starting>,
+    /// Sessions a start took by name ([`Starting::likely`]), so no later start takes them too.
+    taken_by_name: HashMap<String, Instant>,
     /// Random per view run, in every `client_ref` it sends.
     ref_prefix: String,
     next_ref: u64,
@@ -324,6 +348,7 @@ impl App {
             quit_armed: None,
             pending_attach: None,
             starting: Vec::new(),
+            taken_by_name: HashMap::new(),
             ref_prefix: format!("v{:08x}", rand::random::<u32>()),
             next_ref: 1,
             pending_select: None,
@@ -549,9 +574,41 @@ impl App {
     fn keep_starting(&mut self, now: Instant) {
         let mut found = Vec::new();
         let snap = &self.snap;
+        self.taken_by_name
+            .retain(|_, at| now.duration_since(*at) <= STARTING_MAX);
+        // Exact matches first, so a guess by name never takes a session another start owns.
+        let exact: Vec<Option<usize>> = self
+            .starting
+            .iter()
+            .map(|st| snap.sessions.iter().position(|s| st.is(s)))
+            .collect();
+        let mut claimed: HashSet<usize> = exact.iter().flatten().copied().collect();
+        let mut guessed = Vec::with_capacity(exact.len());
+        for (st, hit) in self.starting.iter().zip(&exact) {
+            let guess = hit.is_none().then(|| {
+                (0..snap.sessions.len()).find(|i| {
+                    let s = &snap.sessions[*i];
+                    !claimed.contains(i)
+                        && !self.taken_by_name.contains_key(&s.info.session_id)
+                        && st.likely(s)
+                })
+            });
+            let guess = guess.flatten();
+            if let Some(i) = guess {
+                claimed.insert(i);
+                self.taken_by_name
+                    .insert(snap.sessions[i].info.session_id.clone(), now);
+            }
+            guessed.push(guess);
+        }
+        let mut hits = exact.iter().zip(&guessed).map(|(e, g)| e.or(*g));
         self.starting.retain(|st| {
-            if let Some(s) = snap.sessions.iter().find(|s| st.is(s)) {
-                found.push((st.row.info.session_id.clone(), st.open, s.clone()));
+            if let Some(i) = hits.next().flatten() {
+                found.push((
+                    st.row.info.session_id.clone(),
+                    st.open,
+                    snap.sessions[i].clone(),
+                ));
                 return false;
             }
             now.duration_since(st.since) <= STARTING_MAX
@@ -1554,6 +1611,13 @@ impl App {
         now: Instant,
     ) {
         let id = format!("{STARTING_ID}{client_ref}");
+        let listed_before = self
+            .snap
+            .sessions
+            .iter()
+            .map(|s| s.info.session_id.clone())
+            .filter(|id| !is_starting(id))
+            .collect();
         let row = FleetSession {
             machine: machine.unwrap_or_default(),
             info: SessionInfo {
@@ -1576,6 +1640,7 @@ impl App {
             session_id: None,
             real: None,
             open: false,
+            listed_before,
         });
         self.selected = Some(RowId::session(&id));
         self.fix_selection();
@@ -2691,18 +2756,148 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_for_a_session_already_listed_without_a_ref_drops_the_placeholder_at_once() {
+    fn a_session_reported_before_its_answer_without_a_ref_is_one_row() {
+        // The agent's jobs-folder watcher reports the session while `claude --bg` is still
+        // running: it has no job id yet, so the row carries no ref. It is the placeholder's row
+        // (same machine and name, new since the start), never a second one.
+        for attach in [false, true] {
+            let (mut a, t0) = (app(), Instant::now());
+            let before = rows(&a);
+            type_text(&mut a, "fix the login @b", t0);
+            let enter = if attach {
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)
+            } else {
+                key(KeyCode::Enter)
+            };
+            let Action::Dispatch { client_ref, .. } = a.handle_key(enter, t0) else {
+                panic!("no dispatch");
+            };
+            let id = format!("{STARTING_ID}{client_ref}");
+            let s = real("9", "job-9", "b");
+            a.set_snapshot(served(&a, vec![s.clone()]));
+            assert_eq!(count(&a, &id), 0, "the placeholder is gone");
+            assert_eq!(rows(&a), before + 1);
+            assert_eq!(a.selected, sid("9"), "the cursor followed it");
+            // The answer, then the tagged report, add nothing; an open happens once.
+            let mut tagged = s.clone();
+            tagged.info.client_ref = Some(client_ref.clone());
+            a.started(&client_ref, answer(Some(tagged.clone()), attach), t0);
+            assert_eq!(rows(&a), before + 1);
+            assert_eq!(a.take_pending_attach(t0).is_some(), attach);
+            a.set_snapshot(served(&a, vec![tagged]));
+            assert_eq!(rows(&a), before + 1);
+            assert!(a.take_pending_attach(t0).is_none());
+        }
+    }
+
+    #[test]
+    fn an_answer_before_the_report_is_one_row_at_every_step() {
         let (mut a, t0) = (app(), Instant::now());
         let before = rows(&a);
         let (cref, id) = start(&mut a, "fix the login @b", t0);
-        // An older agent's report beat the answer: both rows show until the answer says which.
+        let mut s = real("9", "job-9", "b");
+        s.info.client_ref = Some(cref.clone());
+        a.started(&cref, answer(Some(s.clone()), false), t0);
+        assert_eq!(rows(&a), before + 1);
+        // A snapshot from before the answer reached the server.
+        a.set_snapshot(served(&a, vec![]));
+        assert_eq!((rows(&a), count(&a, &id)), (before + 1, 1));
+        // The server's provisional row (tagged), then a report without the ref.
+        a.set_snapshot(served(&a, vec![s.clone()]));
+        assert_eq!((rows(&a), count(&a, &id)), (before + 1, 0));
         a.set_snapshot(served(&a, vec![real("9", "job-9", "b")]));
-        assert_eq!(rows(&a), before + 2);
-        // No further snapshot needed: the answer itself swaps them.
-        a.started(&cref, answer(None, false), t0);
-        assert_eq!(count(&a, &id), 0);
         assert_eq!(rows(&a), before + 1);
         assert_eq!(a.selected, sid("9"));
+    }
+
+    #[test]
+    fn a_provisional_row_before_the_report_is_one_row() {
+        let (mut a, t0) = (app(), Instant::now());
+        let before = rows(&a);
+        let (cref, id) = start(&mut a, "fix the login @b", t0);
+        // The server lists the answer's row before the view has the answer itself.
+        let mut s = real("9", "job-9", "b");
+        s.info.client_ref = Some(cref.clone());
+        a.set_snapshot(served(&a, vec![s.clone()]));
+        assert_eq!((rows(&a), count(&a, &id)), (before + 1, 0));
+        a.started(&cref, answer(Some(s.clone()), false), t0);
+        assert_eq!(rows(&a), before + 1);
+        a.set_snapshot(served(&a, vec![s]));
+        assert_eq!(rows(&a), before + 1);
+        assert_eq!(a.selected, sid("9"));
+    }
+
+    #[test]
+    fn two_starts_reported_before_their_answers_each_get_their_own_row() {
+        let (mut a, t0) = (app(), Instant::now());
+        let before = rows(&a);
+        let (r1, id1) = start(&mut a, "first @b", t0);
+        let (r2, id2) = start(&mut a, "second @b", t0);
+        let named = |id: &str, name: &str| {
+            let mut s = real(id, &format!("job-{id}"), "b");
+            s.info.name = name.into();
+            s
+        };
+        // The second is reported first, untagged: it takes the second's row only.
+        a.set_snapshot(served(&a, vec![named("n2", "second")]));
+        assert_eq!((count(&a, &id1), count(&a, &id2)), (1, 0));
+        assert_eq!(rows(&a), before + 2);
+        a.set_snapshot(served(
+            &a,
+            vec![named("n2", "second"), named("n1", "first")],
+        ));
+        assert_eq!((count(&a, &id1), count(&a, &id2)), (0, 0));
+        assert_eq!(rows(&a), before + 2);
+        for (r, id) in [(&r1, "n1"), (&r2, "n2")] {
+            let n = &a.snap.sessions.iter().find(|s| s.info.session_id == id);
+            let new = Started {
+                job_id: format!("job-{id}"),
+                session_id: Some(id.into()),
+                row: n.cloned(),
+                ..answer(None, false).unwrap()
+            };
+            a.started(r, Some(new), t0);
+            assert_eq!(rows(&a), before + 2);
+        }
+    }
+
+    #[test]
+    fn two_starts_with_the_same_name_take_one_session_each() {
+        let (mut a, t0) = (app(), Instant::now());
+        let before = rows(&a);
+        let (_, id1) = start(&mut a, "fix the login @b", t0);
+        let (_, id2) = start(&mut a, "fix the login @b", t0);
+        let one = real("n1", "job-n1", "b");
+        a.set_snapshot(served(&a, vec![one.clone()]));
+        assert_eq!((count(&a, &id1), count(&a, &id2)), (0, 1));
+        assert_eq!(rows(&a), before + 2);
+        // The same session in the next snapshot is still the first start's only.
+        a.set_snapshot(served(&a, vec![one.clone()]));
+        assert_eq!((count(&a, &id1), count(&a, &id2)), (0, 1));
+        a.set_snapshot(served(&a, vec![one, real("n2", "job-n2", "b")]));
+        assert_eq!((count(&a, &id1), count(&a, &id2)), (0, 0));
+        assert_eq!(rows(&a), before + 2);
+    }
+
+    #[test]
+    fn a_session_listed_before_the_start_or_named_otherwise_is_not_taken() {
+        let (mut a, t0) = (app(), Instant::now());
+        let mut old = real("old", "job-old", "b");
+        old.info.name = "fix the login".into();
+        a.set_snapshot(served(&a, vec![old.clone()]));
+        let before = rows(&a);
+        let (cref, id) = start(&mut a, "fix the login @b", t0);
+        let mut other = real("x", "job-x", "b");
+        other.info.name = "something else".into();
+        let mut elsewhere = real("y", "job-y", "c");
+        elsewhere.info.name = "fix the login".into();
+        let mut theirs = real("z", "job-z", "b");
+        theirs.info.client_ref = Some("someone-else".into());
+        a.set_snapshot(served(&a, vec![old, other, elsewhere, theirs]));
+        assert_eq!(count(&a, &id), 1, "the placeholder stays");
+        assert_eq!(rows(&a), before + 4);
+        a.started(&cref, None, t0);
+        assert_eq!(count(&a, &id), 0);
     }
 
     #[test]

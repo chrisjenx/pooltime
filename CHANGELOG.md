@@ -7,6 +7,12 @@
 - Fleet view: `/` commands and skills are suggested after `@machine` / `@repo` targets too
   (`@app /resume`), not only at the very start of the prompt; the targets are taken out when the
   session starts, so the command is still the prompt's first word.
+- Fleet view: a session just started from the prompt (Enter or Opt+Enter) no longer shows twice
+  for a moment. The agent's jobs-folder watcher can report the new session while `claude --bg`
+  is still running (Claude Code writes the session's file 0.06-0.23 s before `--bg` returns), so
+  that report cannot carry the start's ref yet. Until the start is answered, the view now takes
+  a session that is new since the start, on its machine and under the name it was started with,
+  as the starting row's session, so one row shows at every step.
 
 ## 1.8.1 - 2026-12-12
 
