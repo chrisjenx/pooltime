@@ -84,7 +84,7 @@ impl Fleet {
         v["token"].as_str().unwrap().to_string()
     }
 
-    async fn req(
+    pub(crate) async fn req(
         &self,
         method: &str,
         path: &str,

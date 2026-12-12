@@ -1,0 +1,403 @@
+//! Which snapshot changes deserve a push, and how often a device may get one.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use crate::config::PushEvent;
+use crate::fleet::proto::{FleetSession, SessionState, SessionStatus, Snapshot};
+
+/// A session that has just started needing input, or just finished.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transition {
+    pub session_id: String,
+    /// What the session is called (its name, else project, else the start of its id).
+    pub name: String,
+    pub event: PushEvent,
+}
+
+/// A session that has vanished (its machine went offline, say) is remembered this long, so it
+/// coming back unchanged is no news.
+const FORGET_AFTER: Duration = Duration::from_secs(3600);
+
+/// Waiting for an answer: blocked, or working with Claude Code's status `waiting`. Mirrors the
+/// phone app's `WaitingWatcher` (which looks at `blocked`).
+pub fn needs_input(s: &FleetSession) -> bool {
+    s.info.state == SessionState::Blocked
+        || (s.info.state == SessionState::Working && s.info.status == Some(SessionStatus::Waiting))
+}
+
+#[derive(Clone, Copy)]
+struct Seen {
+    waiting: bool,
+    state: SessionState,
+    at: Instant,
+}
+
+/// Turns the stream of snapshots into transitions. What the server knows is not persisted, so each
+/// machine's first report (after the server starts, or after the machine was gone for
+/// [`FORGET_AFTER`]) only sets that machine's baseline: restarting or upgrading the server, or a
+/// machine coming back, never announces sessions that were already waiting or finished.
+#[derive(Default)]
+pub struct Detector {
+    known: HashMap<String, Seen>,
+    /// Machines whose reports have been seen, and when last.
+    machines: HashMap<String, Instant>,
+}
+
+impl Detector {
+    pub fn next(&mut self, snap: &Snapshot, now: Instant) -> Vec<Transition> {
+        let present: Vec<&str> = snap
+            .machines
+            .iter()
+            .filter(|m| m.online)
+            .map(|m| m.name.as_str())
+            .chain(snap.sessions.iter().map(|s| s.machine.as_str()))
+            .collect();
+        let mut out = Vec::new();
+        for s in &snap.sessions {
+            let seen = Seen {
+                waiting: needs_input(s),
+                state: s.info.state,
+                at: now,
+            };
+            let before = self.known.insert(s.info.session_id.clone(), seen);
+            if !self.machines.contains_key(&s.machine) {
+                continue;
+            }
+            let event = if seen.waiting && !before.is_some_and(|b| b.waiting) {
+                Some(PushEvent::NeedsInput)
+            } else if matches!(seen.state, SessionState::Done | SessionState::Failed)
+                && before.is_some_and(|b| b.state == SessionState::Working)
+            {
+                Some(PushEvent::Finished)
+            } else {
+                None
+            };
+            if let Some(event) = event {
+                out.push(Transition {
+                    session_id: s.info.session_id.clone(),
+                    name: display_name(s),
+                    event,
+                });
+            }
+        }
+        for m in present {
+            self.machines.insert(m.to_owned(), now);
+        }
+        self.known
+            .retain(|_, s| now.duration_since(s.at) < FORGET_AFTER);
+        self.machines
+            .retain(|_, at| now.duration_since(*at) < FORGET_AFTER);
+        out
+    }
+}
+
+fn display_name(s: &FleetSession) -> String {
+    [&s.info.name, &s.info.project]
+        .into_iter()
+        .map(|n| n.trim())
+        .find(|n| !n.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| s.info.session_id.chars().take(8).collect())
+}
+
+/// At most this many pushes per device in [`GLOBAL_WINDOW`].
+pub const GLOBAL_CAP: usize = 20;
+pub const GLOBAL_WINDOW: Duration = Duration::from_secs(600);
+
+/// Per device: one push per session and event each `min_interval`, and at most [`GLOBAL_CAP`] in
+/// any [`GLOBAL_WINDOW`].
+pub struct Limiter {
+    min_interval: Duration,
+    last: HashMap<(String, String, PushEvent), Instant>,
+    recent: HashMap<String, VecDeque<Instant>>,
+}
+
+impl Limiter {
+    pub fn new(min_interval: Duration) -> Limiter {
+        Limiter {
+            min_interval,
+            last: HashMap::new(),
+            recent: HashMap::new(),
+        }
+    }
+
+    /// Whether `device` may get a push about `session`'s `event` now; counts it when so.
+    pub fn allow(&mut self, device: &str, session: &str, event: PushEvent, now: Instant) -> bool {
+        let key = (device.to_owned(), session.to_owned(), event);
+        if self
+            .last
+            .get(&key)
+            .is_some_and(|t| now.duration_since(*t) < self.min_interval)
+        {
+            return false;
+        }
+        let recent = self.recent.entry(device.to_owned()).or_default();
+        while recent
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= GLOBAL_WINDOW)
+        {
+            recent.pop_front();
+        }
+        if recent.len() >= GLOBAL_CAP {
+            return false;
+        }
+        recent.push_back(now);
+        self.last.insert(key, now);
+        self.prune(now);
+        true
+    }
+
+    fn prune(&mut self, now: Instant) {
+        if self.last.len() > 4096 {
+            let keep = self.min_interval;
+            self.last.retain(|_, t| now.duration_since(*t) < keep);
+        }
+        self.recent.retain(|_, q| {
+            q.back()
+                .is_some_and(|t| now.duration_since(*t) < GLOBAL_WINDOW)
+        });
+    }
+
+    /// Forget a device (its token was dropped).
+    pub fn forget(&mut self, device: &str) {
+        self.recent.remove(device);
+        self.last.retain(|k, _| k.0 != device);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::proto::SessionInfo;
+
+    fn sess(id: &str, state: SessionState) -> FleetSession {
+        FleetSession {
+            machine: "mini-1".into(),
+            info: SessionInfo {
+                session_id: id.into(),
+                name: format!("name-{id}"),
+                state,
+                ..SessionInfo::default()
+            },
+        }
+    }
+
+    fn snap(sessions: Vec<FleetSession>) -> Snapshot {
+        Snapshot {
+            machines: vec![],
+            sessions,
+        }
+    }
+
+    fn events(t: &[Transition]) -> Vec<(&str, PushEvent)> {
+        t.iter().map(|t| (t.session_id.as_str(), t.event)).collect()
+    }
+
+    #[test]
+    fn the_first_snapshot_is_only_a_baseline() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        let s = snap(vec![
+            sess("a", SessionState::Blocked),
+            sess("b", SessionState::Done),
+        ]);
+        assert!(d.next(&s, now).is_empty());
+        assert!(d.next(&s, now).is_empty(), "unchanged is no news");
+    }
+
+    #[test]
+    fn blocking_and_finishing_are_announced_once() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        d.next(
+            &snap(vec![
+                sess("a", SessionState::Working),
+                sess("b", SessionState::Working),
+                sess("c", SessionState::Working),
+                sess("d", SessionState::Blocked),
+            ]),
+            now,
+        );
+        let mut waiting = sess("c", SessionState::Working);
+        waiting.info.status = Some(SessionStatus::Waiting);
+        let next = snap(vec![
+            sess("a", SessionState::Blocked),
+            sess("b", SessionState::Done),
+            waiting,
+            sess("d", SessionState::Failed),
+            sess("e", SessionState::Blocked),
+            sess("f", SessionState::Done),
+        ]);
+        let t = d.next(&next, now);
+        assert_eq!(
+            events(&t),
+            [
+                ("a", PushEvent::NeedsInput),
+                ("b", PushEvent::Finished),
+                ("c", PushEvent::NeedsInput),
+                ("e", PushEvent::NeedsInput),
+            ],
+            "blocked->failed and new-and-done are not 'finished'"
+        );
+        assert_eq!(t[0].name, "name-a");
+        assert!(d.next(&next, now).is_empty());
+    }
+
+    #[test]
+    fn a_session_that_vanishes_and_returns_unchanged_is_no_news() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        d.next(&snap(vec![sess("a", SessionState::Working)]), now);
+        assert_eq!(
+            d.next(&snap(vec![sess("a", SessionState::Blocked)]), now)
+                .len(),
+            1
+        );
+        assert!(d.next(&snap(vec![]), now).is_empty());
+        assert!(d
+            .next(&snap(vec![sess("a", SessionState::Blocked)]), now)
+            .is_empty());
+        // Unblocked then blocked again is a new wait.
+        d.next(&snap(vec![sess("a", SessionState::Working)]), now);
+        assert_eq!(
+            d.next(&snap(vec![sess("a", SessionState::Blocked)]), now)
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_machine_s_first_report_is_its_baseline() {
+        // The server just started (nothing persisted): an empty snapshot, then mini-1 reports
+        // sessions that were already blocked. No push for those; one when another turns blocked.
+        let mut d = Detector::default();
+        let now = Instant::now();
+        assert!(d.next(&snap(vec![]), now).is_empty());
+        let first = snap(vec![
+            sess("a", SessionState::Blocked),
+            sess("b", SessionState::Working),
+        ]);
+        assert!(d.next(&first, now).is_empty(), "already blocked: no push");
+        let t = d.next(
+            &snap(vec![
+                sess("a", SessionState::Blocked),
+                sess("b", SessionState::Blocked),
+            ]),
+            now,
+        );
+        assert_eq!(events(&t), [("b", PushEvent::NeedsInput)]);
+
+        // A second machine joining later starts with its own baseline too.
+        let mut other = sess("c", SessionState::Blocked);
+        other.machine = "studio-2".into();
+        let mut both = snap(vec![
+            sess("a", SessionState::Blocked),
+            sess("b", SessionState::Blocked),
+        ]);
+        both.sessions.push(other);
+        assert!(d.next(&both, now).is_empty());
+    }
+
+    #[test]
+    fn a_machine_back_after_being_forgotten_starts_a_new_baseline() {
+        let mut d = Detector::default();
+        let t0 = Instant::now();
+        d.next(&snap(vec![sess("a", SessionState::Working)]), t0);
+        let later = t0 + FORGET_AFTER + Duration::from_secs(1);
+        assert!(d.next(&snap(vec![]), later).is_empty());
+        assert!(
+            d.next(&snap(vec![sess("a", SessionState::Blocked)]), later)
+                .is_empty(),
+            "the machine's first report after being forgotten is a baseline"
+        );
+    }
+
+    #[test]
+    fn an_online_machine_with_no_sessions_has_a_baseline() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        let mut s = snap(vec![]);
+        s.machines.push(crate::fleet::proto::MachineInfo {
+            name: "mini-1".into(),
+            online: true,
+            ..Default::default()
+        });
+        d.next(&s, now);
+        let t = d.next(&snap(vec![sess("a", SessionState::Blocked)]), now);
+        assert_eq!(
+            events(&t),
+            [("a", PushEvent::NeedsInput)],
+            "a new session that blocks"
+        );
+    }
+
+    #[test]
+    fn the_name_falls_back_to_project_then_id() {
+        let mut s = sess("0123456789ab", SessionState::Blocked);
+        s.info.name = " ".into();
+        s.info.project = "example/app".into();
+        assert_eq!(display_name(&s), "example/app");
+        s.info.project.clear();
+        assert_eq!(display_name(&s), "01234567");
+    }
+
+    #[test]
+    fn the_limiter_spaces_repeats_and_caps_each_device() {
+        let mut l = Limiter::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert!(l.allow("dev", "s1", PushEvent::NeedsInput, t0));
+        assert!(!l.allow(
+            "dev",
+            "s1",
+            PushEvent::NeedsInput,
+            t0 + Duration::from_secs(59)
+        ));
+        assert!(
+            l.allow("dev", "s1", PushEvent::Finished, t0),
+            "another event"
+        );
+        assert!(
+            l.allow("other", "s1", PushEvent::NeedsInput, t0),
+            "another device"
+        );
+        assert!(l.allow(
+            "dev",
+            "s1",
+            PushEvent::NeedsInput,
+            t0 + Duration::from_secs(60)
+        ));
+        // 3 so far for `dev`; the cap stops it at 20 in ten minutes.
+        let mut sent = 3;
+        for i in 0..30 {
+            if l.allow(
+                "dev",
+                &format!("x{i}"),
+                PushEvent::NeedsInput,
+                t0 + Duration::from_secs(61),
+            ) {
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, GLOBAL_CAP);
+        assert!(!l.allow(
+            "dev",
+            "y",
+            PushEvent::NeedsInput,
+            t0 + Duration::from_secs(599)
+        ));
+        assert!(l.allow(
+            "dev",
+            "y",
+            PushEvent::NeedsInput,
+            t0 + Duration::from_secs(661)
+        ));
+        l.forget("dev");
+        assert!(l.allow(
+            "dev",
+            "s1",
+            PushEvent::NeedsInput,
+            t0 + Duration::from_secs(662)
+        ));
+    }
+}

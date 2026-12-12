@@ -28,6 +28,9 @@ import org.koin.dsl.module
 /** Platform bindings: a `SecureStore` (and on Android the context). */
 expect fun platformModule(): Module
 
+/** iOS: the token the Swift shell gets from Firebase; Android: none here (the app module adds FCM). */
+expect fun defaultPushProvider(): dev.pooltime.core.push.PushProvider
+
 val coreModule: Module = module {
     single { CoroutineScope(SupervisorJob() + Dispatchers.Default) }
     single { CredentialStore(get()) }
@@ -39,6 +42,9 @@ val coreModule: Module = module {
     single { dev.pooltime.core.notify.WaitingNotifications(get(), get(), get(), get()) }
     single { dev.pooltime.core.chat.ChatRepository(get(), get(), get(), get()) }
     // Drafts are written on the main thread: small rows, and one thread owns the pending map.
+    // Remote push (M5b): a platform module or the Android app replaces NoPush.
+    single<dev.pooltime.core.push.PushProvider> { defaultPushProvider() }
+    single { dev.pooltime.core.push.PushRegistrar(get(), get(), get(), get(), get()) }
     single { dev.pooltime.core.drafts.DraftStore(get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
     viewModelOf(::ChatListViewModel)
     viewModel { (id: String) -> dev.pooltime.core.vm.ChatViewModel(id, get(), get()) }

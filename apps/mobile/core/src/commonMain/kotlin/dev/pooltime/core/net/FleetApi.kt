@@ -235,6 +235,43 @@ class FleetApi(
         out
     }
 
+    /** `GET /fleet/v1/push`: whether the server sends pushes, and Android's Firebase identifiers. */
+    suspend fun pushConfig(): dev.pooltime.core.push.PushConfig = call {
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/push")
+            timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
+        }
+        decode(checked(resp).bodyAsText(), dev.pooltime.core.push.PushConfig.serializer())
+    }
+
+    /** Register this device's push token for this view (stored even while push is off on the server). */
+    suspend fun pushRegister(token: String, platform: String): Unit = call {
+        val body = kotlinx.serialization.json.buildJsonObject {
+            put("token", kotlinx.serialization.json.JsonPrimitive(token))
+            put("platform", kotlinx.serialization.json.JsonPrimitive(platform))
+        }.toString()
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/push/register")
+            timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
+            contentType(ContentType.Application.Json)
+            setBody(body)
+        }
+        checked(resp)
+        Unit
+    }
+
+    suspend fun pushUnregister(token: String): Unit = call {
+        val body = kotlinx.serialization.json.buildJsonObject { put("token", kotlinx.serialization.json.JsonPrimitive(token)) }.toString()
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/push/unregister")
+            timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
+            contentType(ContentType.Application.Json)
+            setBody(body)
+        }
+        checked(resp)
+        Unit
+    }
+
     /** A pool call through `/fleet/v1/pool/…` (admin tokens; the server must run inside a pool). */
     suspend fun poolGet(path: String): String = call {
         val resp = http.request {

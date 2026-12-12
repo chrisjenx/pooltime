@@ -8,6 +8,7 @@ import dev.pooltime.core.repo.SettingsRepository
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.core.store.Credentials
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
 class SettingsViewModel(
     private val connection: ConnectionRepository,
@@ -15,7 +16,15 @@ class SettingsViewModel(
     private val settingsRepo: SettingsRepository,
     private val chat: dev.pooltime.core.chat.ChatRepository,
     private val drafts: dev.pooltime.core.drafts.DraftStore,
+    private val pushRegistrar: dev.pooltime.core.push.PushRegistrar,
+    private val appScope: kotlinx.coroutines.CoroutineScope,
 ) : ViewModel() {
+    val push: StateFlow<dev.pooltime.core.push.PushStatus> = pushRegistrar.status
+
+    fun retryPush() {
+        appScope.launch { pushRegistrar.sync() }
+    }
+
     val credentials: StateFlow<Credentials?> = connection.credentials
     val settings: StateFlow<AppSettings> = settingsRepo.settings
 
@@ -26,9 +35,16 @@ class SettingsViewModel(
     /** Forget the token and the fleet (and everything kept from it: the cached session list and
      *  the chat history and drafts); the app returns to the join screen. */
     fun leave() {
-        sessions.reset()
-        chat.clearAll()
-        drafts.clearAll()
-        connection.leave()
+        // The server forgets this phone's push token first (it needs the token we are about to drop);
+        // a server that cannot be reached does not keep the phone from leaving.
+        appScope.launch {
+            runCatching { kotlinx.coroutines.withTimeout(3_000) { pushRegistrar.unregisterNow() } }
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                sessions.reset()
+                chat.clearAll()
+                drafts.clearAll()
+                connection.leave()
+            }
+        }
     }
 }

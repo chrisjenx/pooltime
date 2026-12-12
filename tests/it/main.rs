@@ -23,6 +23,7 @@ mod compression;
 mod count_tokens;
 mod docs;
 mod fleet_agent;
+mod fleet_push;
 mod fleet_server;
 mod fleet_view;
 mod import_bro;

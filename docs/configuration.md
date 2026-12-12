@@ -106,6 +106,20 @@ The fleet server inside the daemon. See [Fleet mode](fleet.md#running-the-server
 | `advertise` | `[]` | hosts or IPs machines reach the server by; go into its certificate. Empty keeps the last list |
 | `inference_url` | (none) | this pool's inference URL as machines reach it. Set: each joining machine gets its own proxy key and its Claude Code is pointed here |
 
+### `[fleet.push]`
+
+Push notifications to the phone app through your own Firebase project. See
+[Push notifications](fleet.md#push-notifications).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | send pushes when a session needs input or finishes |
+| `service_account` | (none) | path of the Firebase service account JSON (never its contents) |
+| `events` | `["needs_input", "finished"]` | which transitions to announce |
+| `include_names` | `false` | put the session name in the notification instead of generic wording |
+| `min_interval` | `60s` | at most one push per device, session and event this often |
+| `android` | (none) | table with the Firebase Android app's `app_id`, `api_key`, `project_id`, `sender_id`, served to views |
+
 ## `[plugins]`
 
 Plugins: out-of-process programs that see the Claude Code sessions (of every fleet machine, or

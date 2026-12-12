@@ -45,6 +45,8 @@ pub enum ServerCmd {
     },
     /// List tokens and pending join codes.
     Tokens,
+    /// Send a test push notification to every device VIEW registered (`[fleet.push]`).
+    PushTest { view: String },
     /// Run the server as a background service (launchd or systemd) that starts at login.
     #[command(subcommand)]
     Service(ServiceCmd),
@@ -165,6 +167,21 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             );
             Ok(0)
         }
+        ServerCmd::PushTest { view } => {
+            // The same file the fleet server reads (`push_cfg`), but a broken one is an error here.
+            let cfg = crate::config::Config::load_file(paths)?.fleet.push;
+            let auth = open_auth(&dir)?;
+            match crate::fleet::server::push::send_test(&cfg, &auth, &view).await {
+                Ok(tally) => {
+                    println!("{tally}");
+                    Ok(if tally.sent > 0 { 0 } else { 1 })
+                }
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    Ok(1)
+                }
+            }
+        }
         ServerCmd::Tokens => {
             let auth = open_auth(&dir)?;
             for t in auth.list()? {
@@ -270,6 +287,17 @@ fn advertised_hosts(dir: &std::path::Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// `[fleet.push]` from `config.toml`; a broken config only turns pushes off.
+fn push_cfg(paths: &Paths) -> crate::config::PushCfg {
+    match crate::config::Config::load_file(paths) {
+        Ok(c) => c.fleet.push,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "config unreadable; fleet push notifications are off");
+            Default::default()
+        }
+    }
+}
+
 async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -286,6 +314,7 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
             port: args.port,
             advertise: args.advertise,
             inference_url: None,
+            push: push_cfg(paths),
         },
     )?;
     let addr = hosted.addr;

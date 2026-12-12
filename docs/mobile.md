@@ -122,7 +122,6 @@ and on iOS, streaming in:
 
 ## Known gaps
 
-- **No push notifications.** Remote push needs Firebase (Android) and an APNs key (iOS) plus a
-  relay holding device tokens; none is set up. The app notices sessions that start waiting only
-  while it is open.
+- **Remote push needs your own Firebase project** ([push.md](push.md)); without it the app notices
+  sessions that start waiting only while it is open.
 - No live terminal attach (the terminal view's `Enter`): reply covers answering a waiting session.

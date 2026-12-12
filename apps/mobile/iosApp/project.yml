@@ -1,5 +1,8 @@
 # Generate iosApp.xcodeproj with `xcodegen generate` (the generated project is committed).
 name: iosApp
+include:
+  - path: firebase.yml
+    enable: ${POOLTIME_FIREBASE}
 options:
   bundleIdPrefix: dev.pooltime
   deploymentTarget:

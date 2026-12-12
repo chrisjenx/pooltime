@@ -170,6 +170,53 @@ impl JoinCode {
     }
 }
 
+/// A view keeps at most this many push tokens (its newest).
+pub const PUSH_TOKENS_PER_VIEW: i64 = 10;
+
+/// The platform of a device registered for pushes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    Android,
+    Ios,
+}
+
+impl Platform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Platform::Android => "android",
+            Platform::Ios => "ios",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Platform> {
+        match s {
+            "android" => Some(Platform::Android),
+            "ios" => Some(Platform::Ios),
+            _ => None,
+        }
+    }
+}
+
+/// A device's push registration. `Debug` leaves the token out: it must never reach a log.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PushToken {
+    pub token: String,
+    /// The view it belongs to.
+    pub name: String,
+    pub platform: Platform,
+}
+
+impl std::fmt::Debug for PushToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushToken")
+            .field("token", &"<redacted>")
+            .field("name", &self.name)
+            .field("platform", &self.platform)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenRow {
     pub name: String,
@@ -247,6 +294,13 @@ impl FleetAuth {
                  name TEXT NOT NULL,
                  created_at INTEGER NOT NULL,
                  revoked_at INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS push_tokens (
+                 token TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 role TEXT NOT NULL,
+                 platform TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
              );",
         )?;
         Ok(FleetAuth {
@@ -323,6 +377,11 @@ impl FleetAuth {
         tx.execute(
             "UPDATE tokens SET revoked_at = ?1 WHERE name = ?2 AND role = ?3 AND revoked_at IS NULL",
             params![now, name, role.as_str()],
+        )?;
+        // A replaced view's phones stop getting pushes until the new one registers.
+        tx.execute(
+            "DELETE FROM push_tokens WHERE name = ?1 AND role = ?2",
+            params![name, role.as_str()],
         )?;
         tx.execute(
             "INSERT INTO tokens (token_hash, role, name, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -462,7 +521,95 @@ impl FleetAuth {
             "DELETE FROM join_codes WHERE name = ?1 AND used_at IS NULL AND (?2 IS NULL OR role = ?2)",
             params![name, role],
         )?;
+        conn.execute(
+            "DELETE FROM push_tokens WHERE name = ?1 AND (?2 IS NULL OR role = ?2)",
+            params![name, role],
+        )?;
         Ok(roles)
+    }
+
+    /// Store the push `token` of a view's device (`p`), moving it from any other view, and keep
+    /// only that view's [`PUSH_TOKENS_PER_VIEW`] newest.
+    pub fn push_register(
+        &self,
+        p: &Principal,
+        token: &str,
+        platform: Platform,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        // REPLACE deletes and re-inserts, so the rowid orders tokens by their last registration.
+        tx.execute(
+            "INSERT OR REPLACE INTO push_tokens (token, name, role, platform, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                token,
+                p.name,
+                p.role.as_str(),
+                platform.as_str(),
+                now_secs()
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM push_tokens WHERE name = ?1 AND role = ?2 AND rowid NOT IN
+             (SELECT rowid FROM push_tokens WHERE name = ?1 AND role = ?2
+              ORDER BY rowid DESC LIMIT ?3)",
+            params![p.name, p.role.as_str(), PUSH_TOKENS_PER_VIEW],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Forget the push `token` of `p`'s device; nothing when it is not theirs.
+    pub fn push_unregister(&self, p: &Principal, token: &str) -> anyhow::Result<()> {
+        self.conn().execute(
+            "DELETE FROM push_tokens WHERE token = ?1 AND name = ?2 AND role = ?3",
+            params![token, p.name, p.role.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Forget a push token whatever view it belongs to (FCM says it is no longer valid).
+    pub fn push_drop(&self, token: &str) -> anyhow::Result<()> {
+        self.conn()
+            .execute("DELETE FROM push_tokens WHERE token = ?1", [token])?;
+        Ok(())
+    }
+
+    /// How many devices `p` has registered for pushes.
+    pub fn push_count(&self, p: &Principal) -> anyhow::Result<usize> {
+        let n: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM push_tokens WHERE name = ?1 AND role = ?2",
+            params![p.name, p.role.as_str()],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
+    /// Every registered push token, or only those of the views called `name`, oldest first.
+    pub fn push_tokens(&self, name: Option<&str>) -> anyhow::Result<Vec<PushToken>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT token, name, platform FROM push_tokens
+             WHERE ?1 IS NULL OR name = ?1 ORDER BY rowid",
+        )?;
+        let rows = st
+            .query_map([name], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|(token, name, platform)| PushToken {
+                token,
+                name,
+                platform: Platform::parse(&platform).unwrap_or(Platform::Android),
+            })
+            .collect())
     }
 
     pub fn list(&self) -> anyhow::Result<Vec<TokenRow>> {
@@ -783,6 +930,79 @@ mod tests {
         a.revoke("mini").unwrap();
         assert_eq!(a.proxy_key_owner(&new), None);
         assert_eq!(a.proxy_key_owner("nope"), None);
+    }
+
+    fn principal(role: Role, name: &str) -> Principal {
+        Principal {
+            role,
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn push_tokens_upsert_cap_and_move_between_views() {
+        let (_d, a) = auth();
+        let phone = principal(Role::View, "phone");
+        let tab = principal(Role::Admin, "tab");
+        for i in 0..12 {
+            a.push_register(&phone, &format!("tok-{i}"), Platform::Android)
+                .unwrap();
+        }
+        assert_eq!(a.push_count(&phone).unwrap(), 10);
+        let toks: Vec<String> = a
+            .push_tokens(Some("phone"))
+            .unwrap()
+            .into_iter()
+            .map(|t| t.token)
+            .collect();
+        assert_eq!(
+            toks.first().map(String::as_str),
+            Some("tok-2"),
+            "oldest dropped"
+        );
+        // Re-registering refreshes it, so the next overflow drops another.
+        a.push_register(&phone, "tok-2", Platform::Ios).unwrap();
+        a.push_register(&phone, "tok-new", Platform::Android)
+            .unwrap();
+        let toks = a.push_tokens(Some("phone")).unwrap();
+        assert!(toks
+            .iter()
+            .any(|t| t.token == "tok-2" && t.platform == Platform::Ios));
+        assert!(!toks.iter().any(|t| t.token == "tok-3"));
+        // The same device under another view moves.
+        a.push_register(&tab, "tok-2", Platform::Ios).unwrap();
+        assert_eq!(a.push_count(&phone).unwrap(), 9);
+        assert_eq!(a.push_count(&tab).unwrap(), 1);
+        // Unregister only touches one's own; dropping touches anyone's.
+        a.push_unregister(&phone, "tok-2").unwrap();
+        assert_eq!(a.push_count(&tab).unwrap(), 1);
+        a.push_drop("tok-2").unwrap();
+        assert_eq!(a.push_count(&tab).unwrap(), 0);
+        assert!(!format!("{:?}", toks[0]).contains("tok-"));
+    }
+
+    #[test]
+    fn revoking_or_rejoining_a_view_drops_its_push_tokens() {
+        let (_d, a) = auth();
+        let (_, phone) = a.redeem(&make(&a, Role::View, "phone")).unwrap();
+        let (_, mini) = a.redeem(&make(&a, Role::Machine, "phone")).unwrap();
+        a.push_register(&phone, "t1", Platform::Android).unwrap();
+        a.revoke_roles("phone", Some(Role::Machine)).unwrap();
+        assert_eq!(
+            a.push_count(&phone).unwrap(),
+            1,
+            "a machine revoke keeps them"
+        );
+        let _ = mini;
+        a.redeem(&make(&a, Role::View, "phone")).unwrap();
+        assert_eq!(
+            a.push_count(&phone).unwrap(),
+            0,
+            "rejoining replaces the device"
+        );
+        a.push_register(&phone, "t2", Platform::Android).unwrap();
+        a.revoke("phone").unwrap();
+        assert!(a.push_tokens(None).unwrap().is_empty());
     }
 
     #[test]
