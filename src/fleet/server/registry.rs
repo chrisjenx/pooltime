@@ -6,6 +6,9 @@
 //! or it has gone out [`MAX_DELIVERIES`] times. The agent drops ids it has already seen, so a
 //! command still runs once. An agent that does not ack ([`Registry::take_commands`]) gets each
 //! command once.
+//!
+//! A dispatch's answer carries the new session's row; it is listed at once, before the machine's
+//! next report, for up to [`PROVISIONAL_FOR`] or until a report lists it.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -15,13 +18,19 @@ use tokio::sync::{oneshot, Notify};
 
 use super::placement::{self, Candidate, PlacementError};
 use crate::fleet::proto::{
-    Command, CommandResult, FleetSession, MachineInfo, MachineReport, QueuedCommand, Snapshot,
+    Command, CommandResult, FleetSession, MachineInfo, MachineReport, QueuedCommand, SessionInfo,
+    Snapshot,
 };
 
 /// Times one command is handed out to an agent that never acks it before the server stops
 /// trying (its caller then times out). An agent acks on its next poll, so a working one needs
 /// two at most; the cap only keeps a broken one from polling in a tight loop.
 pub const MAX_DELIVERIES: u32 = 5;
+
+/// How long a new session from a dispatch's answer is listed without the machine's report
+/// listing it. Reports follow within a second or two; one that still lacks it after this (the
+/// session ended and was removed at once) has the last word.
+pub const PROVISIONAL_FOR: Duration = Duration::from_secs(30);
 
 struct InFlight {
     command: QueuedCommand,
@@ -38,6 +47,8 @@ struct Entry {
     /// When this machine began its current unbroken run of reporting each session id; a run
     /// breaks when the id leaves its report or the machine goes offline.
     claimed: HashMap<String, Instant>,
+    /// New sessions from dispatch answers that no report has listed yet, with when they came.
+    provisional: Vec<(SessionInfo, Instant)>,
 }
 
 impl Entry {
@@ -64,6 +75,8 @@ impl Entry {
 struct Pending {
     machine: String,
     tx: oneshot::Sender<CommandResult>,
+    /// A dispatch, whose answer may list the new session.
+    starts: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -137,6 +150,11 @@ impl Registry {
                 e.report = report;
                 e.last_seen = now;
                 e.reclaim(was_offline, now);
+                let listed = &e.report.sessions;
+                e.provisional.retain(|(s, at)| {
+                    now.saturating_duration_since(*at) < PROVISIONAL_FOR
+                        && !listed.iter().any(|r| r.session_id == s.session_id)
+                });
             }
             None => {
                 let mut e = Entry {
@@ -146,6 +164,7 @@ impl Registry {
                     in_flight: Vec::new(),
                     notify: Arc::new(Notify::new()),
                     claimed: HashMap::new(),
+                    provisional: Vec::new(),
                 };
                 e.reclaim(true, now);
                 self.machines.insert(name.to_string(), e);
@@ -265,8 +284,24 @@ impl Registry {
     fn sessions(&self, now: Instant) -> Vec<FleetSession> {
         let mut by_id: BTreeMap<&str, (Instant, FleetSession)> = BTreeMap::new();
         for (name, e) in self.machines.iter().filter(|(_, e)| self.online(e, now)) {
-            for s in &e.report.sessions {
-                let claimed = e.claimed.get(&s.session_id).copied().unwrap_or(now);
+            let reported = e
+                .report
+                .sessions
+                .iter()
+                .map(|s| (s, e.claimed.get(&s.session_id).copied().unwrap_or(now)));
+            let provisional = e
+                .provisional
+                .iter()
+                .filter(|(s, at)| {
+                    now.saturating_duration_since(*at) < PROVISIONAL_FOR
+                        && !e
+                            .report
+                            .sessions
+                            .iter()
+                            .any(|r| r.session_id == s.session_id)
+                })
+                .map(|(s, at)| (s, *at));
+            for (s, claimed) in reported.chain(provisional) {
                 let earlier = by_id
                     .get(s.session_id.as_str())
                     .is_none_or(|(at, _)| claimed < *at);
@@ -350,6 +385,7 @@ impl Registry {
         }
         let id = format!("c{}-{}", self.boot, self.next_id);
         self.next_id += 1;
+        let starts = matches!(command, Command::Dispatch { .. });
         e.queue.push_back(QueuedCommand {
             id: id.clone(),
             command,
@@ -361,17 +397,43 @@ impl Registry {
             Pending {
                 machine: machine.to_string(),
                 tx,
+                starts,
             },
         );
         Ok((id, rx))
     }
 
     /// Deliver an agent's result; false when the command is unknown, already answered or
-    /// belongs to another machine.
-    pub fn complete(&mut self, machine: &str, id: &str, result: CommandResult) -> bool {
-        match self.pending.get(id) {
-            Some(p) if p.machine == machine => {}
+    /// belongs to another machine. A new session in it is listed from `now` on.
+    pub fn complete(
+        &mut self,
+        machine: &str,
+        id: &str,
+        result: CommandResult,
+        now: Instant,
+    ) -> bool {
+        let starts = match self.pending.get(id) {
+            Some(p) if p.machine == machine => p.starts,
             _ => return false,
+        };
+        if let (true, true, Some(new), Some(e)) = (
+            starts,
+            result.ok,
+            result.session.as_ref(),
+            self.machines.get_mut(machine),
+        ) {
+            let known = e
+                .report
+                .sessions
+                .iter()
+                .chain(e.provisional.iter().map(|(s, _)| s))
+                .any(|s| s.session_id == new.session_id);
+            if !known && !new.session_id.is_empty() {
+                let mut new = new.clone();
+                new.extra.remove("machine");
+                e.provisional.push((new, now));
+                self.version = self.version.wrapping_add(1);
+            }
         }
         if let Some(p) = self.pending.remove(id) {
             let _ = p.tx.send(result);
@@ -510,17 +572,18 @@ mod tests {
         r.report("a", report(&[]), t0);
         r.report("b", report(&[]), t0);
         let (id, rx) = r.enqueue("a", stop("s"), t0).unwrap();
-        assert!(!r.complete("b", &id, CommandResult::default()));
+        assert!(!r.complete("b", &id, CommandResult::default(), t0));
         assert!(r.complete(
             "a",
             &id,
             CommandResult {
                 ok: true,
                 ..Default::default()
-            }
+            },
+            t0
         ));
         assert!(rx.await.unwrap().ok);
-        assert!(!r.complete("a", &id, CommandResult::default()));
+        assert!(!r.complete("a", &id, CommandResult::default(), t0));
     }
 
     #[test]
@@ -531,7 +594,7 @@ mod tests {
         let (id, _rx) = r.enqueue("a", stop("s"), t0).unwrap();
         r.cancel(&id);
         assert!(r.take_commands("a").is_empty());
-        assert!(!r.complete("a", &id, CommandResult::default()));
+        assert!(!r.complete("a", &id, CommandResult::default(), t0));
     }
 
     #[test]
@@ -608,7 +671,7 @@ mod tests {
         let (c1, _rx1) = r.enqueue("a", stop("s1"), t0).unwrap();
         let (c2, _rx2) = r.enqueue("a", stop("s2"), t0).unwrap();
         assert_eq!(r.deliver("a").len(), 2);
-        assert!(r.complete("a", &c1, CommandResult::default()));
+        assert!(r.complete("a", &c1, CommandResult::default(), t0));
         r.cancel(&c2);
         assert!(r.deliver("a").is_empty());
     }
@@ -664,5 +727,102 @@ mod tests {
             "a restarted server must not reuse an id an agent remembers"
         );
         assert!(x.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
+    }
+
+    fn dispatch() -> Command {
+        Command::Dispatch {
+            repo: "app".into(),
+            name: "n".into(),
+            prompt: "p".into(),
+            attach: false,
+            subdir: None,
+            images: vec![],
+            model: None,
+            client_ref: None,
+        }
+    }
+
+    fn started(id: &str) -> CommandResult {
+        CommandResult {
+            ok: true,
+            job_id: Some("job".into()),
+            session_id: Some(id.into()),
+            session: Some(SessionInfo {
+                session_id: id.into(),
+                job_id: "job".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn listed(r: &Registry, now: Instant) -> Vec<String> {
+        r.snapshot(now)
+            .sessions
+            .into_iter()
+            .map(|s| s.info.session_id)
+            .collect()
+    }
+
+    #[test]
+    fn a_dispatched_session_is_listed_from_the_answer_until_a_report_lists_it() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", report(&["s1"]), t0);
+        let (id, _rx) = r.enqueue("a", dispatch(), t0).unwrap();
+        let before = r.snapshot_json(t0);
+        assert!(r.complete("a", &id, started("new"), t0));
+        assert_eq!(listed(&r, t0), ["new", "s1"]);
+        assert_ne!(
+            before,
+            r.snapshot_json(t0),
+            "the cached snapshot is refreshed"
+        );
+        assert_eq!(r.holder("new", t0), Some("a".into()));
+        // A report built before the session started does not drop it.
+        r.report("a", report(&["s1"]), s(1));
+        assert_eq!(listed(&r, s(1)), ["new", "s1"]);
+        // Once a report lists it, that row is the only one; leaving the report later ends it.
+        r.report("a", report(&["s1", "new"]), s(2));
+        assert_eq!(listed(&r, s(2)), ["new", "s1"]);
+        r.report("a", report(&["s1"]), s(3));
+        assert_eq!(listed(&r, s(3)), ["s1"]);
+    }
+
+    #[test]
+    fn a_dispatched_session_no_report_lists_leaves_after_a_while() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(60));
+        r.report("a", report(&[]), t0);
+        let (id, _rx) = r.enqueue("a", dispatch(), t0).unwrap();
+        assert!(r.complete("a", &id, started("new"), t0));
+        let late = t0 + PROVISIONAL_FOR + Duration::from_secs(1);
+        assert!(listed(&r, late).is_empty());
+        r.report("a", report(&[]), late);
+        assert!(r.machines["a"].provisional.is_empty());
+    }
+
+    #[test]
+    fn an_answer_for_a_session_already_reported_or_failed_adds_no_row() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", report(&["new"]), t0);
+        let (id, _rx) = r.enqueue("a", dispatch(), t0).unwrap();
+        assert!(r.complete("a", &id, started("new"), t0));
+        assert_eq!(listed(&r, t0), ["new"]);
+        assert!(r.machines["a"].provisional.is_empty());
+        let (id, _rx) = r.enqueue("a", dispatch(), t0).unwrap();
+        let mut failed = started("other");
+        failed.ok = false;
+        assert!(r.complete("a", &id, failed, t0));
+        // Only a dispatch's answer lists a session.
+        let (id, _rx) = r.enqueue("a", stop("new"), t0).unwrap();
+        assert!(r.complete("a", &id, started("odd"), t0));
+        // Another machine cannot answer for it either.
+        r.report("b", report(&[]), t0);
+        let (id, _rx) = r.enqueue("a", dispatch(), t0).unwrap();
+        assert!(!r.complete("b", &id, started("spoof"), t0));
+        assert_eq!(listed(&r, t0), ["new"]);
     }
 }

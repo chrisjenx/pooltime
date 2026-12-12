@@ -41,6 +41,20 @@ impl ClaudeCli {
         )
     }
 
+    /// Session id for a job id, per `claude agents` on this machine. Skips the PR scan.
+    pub(crate) async fn session_for_job(&self, job_id: &str) -> Result<Option<String>> {
+        let out = self.run(&["agents", "--json", "--all"], None).await?;
+        let config_dir = self.resolved_config_dir();
+        Ok(
+            tokio::task::spawn_blocking(move || parse_rows(&out, &config_dir))
+                .await
+                .context("reading job files")??
+                .into_iter()
+                .find(|(s, _)| s.job_id == job_id)
+                .map(|(s, _)| s.session_id),
+        )
+    }
+
     /// Job id for a session id, per `claude agents` on this machine. Skips the PR scan.
     pub async fn job_id_for_session(&self, session_id: &str) -> Result<String> {
         let out = self.run(&["agents", "--json", "--all"], None).await?;
@@ -53,6 +67,25 @@ impl ClaudeCli {
             .map(|(s, _)| s.job_id)
             .with_context(|| format!("no session {session_id} on this machine"))
     }
+}
+
+/// The row `claude agents` will list for a job `claude --bg` just started, read from the job's
+/// `state.json` (which `--bg` writes before it returns), so a new session is known without a
+/// listing. `None` while that file does not name the session. PRs and `project` are not filled
+/// in.
+pub fn started_row(config_dir: &Path, job_id: &str) -> Option<SessionInfo> {
+    let job = state::read(config_dir, job_id)?;
+    let item = serde_json::json!({
+        "id": job_id,
+        "sessionId": job.session_id?,
+        "kind": "background",
+        "cwd": job.cwd,
+        "name": job.name,
+        "state": job.state.as_deref().unwrap_or("working"),
+        "status": "busy",
+        "startedAt": job.created_at,
+    });
+    entry(&item, config_dir, &pins::read(config_dir)).map(|(info, _)| info)
 }
 
 /// Entries without a session id are skipped (they cannot be keyed), and so are interactive
@@ -142,6 +175,7 @@ fn entry(
         color: job_field(|j| &j.color),
         worktree_branch: job_field(|j| &j.worktree_branch),
         degraded: job.is_none(),
+        client_ref: None,
         extra: serde_json::Map::new(),
     };
     Some((info, transcript))

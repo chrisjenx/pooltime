@@ -341,7 +341,7 @@ impl PrScanner {
 impl PrScanner {
     /// `owner/repo` plus the folder inside the checkout for a GitHub checkout, so the same
     /// project matches on every machine wherever it is cloned; else the folder as `~/…`.
-    fn project_of(&self, dir: &str) -> String {
+    pub(crate) fn project_of(&self, dir: &str) -> String {
         if dir.is_empty() {
             return String::new();
         }

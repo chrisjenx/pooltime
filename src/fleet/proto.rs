@@ -226,6 +226,10 @@ pub struct SessionInfo {
     pub worktree_branch: Option<String>,
     /// Claude Code's internal job file was missing or unreadable; only documented fields are set.
     pub degraded: bool,
+    /// The `client_ref` of the dispatch that started this session, for a while after it
+    /// started, so the view that asked can swap its placeholder row for this one exactly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_ref: Option<String>,
     /// Fields from a newer agent this build doesn't know; kept so a server passes them through.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -257,6 +261,7 @@ impl Default for SessionInfo {
             color: None,
             worktree_branch: None,
             degraded: false,
+            client_ref: None,
             extra: serde_json::Map::new(),
         }
     }
@@ -337,6 +342,10 @@ pub enum Command {
         /// `claude --bg --model`; older agents ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// The view's own id for this start ([`valid_client_ref`]), echoed in the new session's
+        /// [`SessionInfo::client_ref`]; older agents ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_ref: Option<String>,
     },
     Stop {
         session_id: String,
@@ -494,6 +503,18 @@ pub struct CommandResult {
     /// [`Command::ListFiles`]'s answer: paths relative to the folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<String>>,
+    /// [`Command::Dispatch`]'s new session, as the agent's next report will list it, so the
+    /// server lists it at once and a view can open it without waiting for that report. Older
+    /// agents leave it out; older servers drop it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionInfo>,
+}
+
+/// A dispatch's `client_ref`: 1-64 ASCII letters, digits, `-` or `_`.
+pub fn valid_client_ref(r: &str) -> bool {
+    (1..=64).contains(&r.len())
+        && r.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 impl CommandResult {
@@ -646,6 +667,7 @@ mod tests {
                 subdir: Some("backend".into()),
                 images: vec![],
                 model: Some("opus".into()),
+                client_ref: Some("v1-7".into()),
             },
             Command::Stop {
                 session_id: "s".into(),
@@ -715,6 +737,7 @@ mod tests {
             subdir: None,
             images: vec![img],
             model: None,
+            client_ref: None,
         };
         assert_eq!(dispatch.capability(), Some("images"));
     }
@@ -808,6 +831,7 @@ mod tests {
             subdir: None,
             images: vec![],
             model: Some("haiku".into()),
+            client_ref: None,
         };
         assert_eq!(with_model.capability(), Some("model"));
     }
@@ -876,5 +900,56 @@ mod tests {
         })
         .unwrap();
         assert_eq!(v, json!({"wait": 5, "ack": "c1"}));
+    }
+
+    #[test]
+    fn a_dispatch_ref_and_the_new_session_are_optional_both_ways() {
+        // An older agent's decoding: the ref is an unknown field of the variant, ignored.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum OldCommand {
+            Dispatch { repo: String },
+        }
+        let cmd = Command::Dispatch {
+            repo: "r".into(),
+            name: "n".into(),
+            prompt: "p".into(),
+            attach: false,
+            subdir: None,
+            images: vec![],
+            model: None,
+            client_ref: Some("v1-1".into()),
+        };
+        let v = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(v["client_ref"], "v1-1");
+        let OldCommand::Dispatch { repo } = serde_json::from_value(v).unwrap();
+        assert_eq!(repo, "r");
+        // A result with the new session round-trips; one without looks as before.
+        let r = CommandResult {
+            ok: true,
+            job_id: Some("37278fab".into()),
+            session: Some(sample_session()),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["session"]["job_id"], "37278fab");
+        assert_eq!(serde_json::from_value::<CommandResult>(v).unwrap(), r);
+        assert!(serde_json::to_value(CommandResult::default())
+            .unwrap()
+            .get("session")
+            .is_none());
+        assert!(serde_json::to_value(sample_session())
+            .unwrap()
+            .get("client_ref")
+            .is_none());
+    }
+
+    #[test]
+    fn client_refs_are_plain() {
+        assert!(valid_client_ref("v3f2a-12"));
+        assert!(valid_client_ref("a_b"));
+        for bad in ["", "a b", "a/b", "../x", &"a".repeat(65)] {
+            assert!(!valid_client_ref(bad), "{bad:?}");
+        }
     }
 }

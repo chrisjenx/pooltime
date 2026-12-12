@@ -25,11 +25,17 @@ const LIST_WAIT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(5)
 };
 const LIST_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+/// How long a dispatch looks for the new session in its job's `state.json` (which `claude --bg`
+/// writes before it returns) before it falls back to listing.
+const STATE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+const STATE_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Dispatched {
     pub job_id: String,
     pub session_id: String,
+    /// The new session's row, read from its job file; `None` when it was found by listing.
+    pub session: Option<crate::fleet::proto::SessionInfo>,
 }
 
 impl ClaudeCli {
@@ -65,8 +71,44 @@ impl ClaudeCli {
         let Some(job_id) = parse_backgrounded(&out) else {
             bail!("could not find the job id in claude --bg output");
         };
+        if let Some(row) = self.started_row(&job_id).await {
+            return Ok(Dispatched {
+                job_id,
+                session_id: row.session_id.clone(),
+                session: Some(row),
+            });
+        }
         let session_id = self.job_id_session(&job_id).await?;
-        Ok(Dispatched { job_id, session_id })
+        Ok(Dispatched {
+            job_id,
+            session_id,
+            session: None,
+        })
+    }
+
+    /// The new job's row from its `state.json`, looked for up to [`STATE_WAIT`]: no `claude
+    /// agents` listing (which scans every session) in the way of a new session.
+    async fn started_row(&self, job_id: &str) -> Option<crate::fleet::proto::SessionInfo> {
+        let deadline = tokio::time::Instant::now() + STATE_WAIT;
+        loop {
+            let (dir, job, prs) = (
+                self.resolved_config_dir(),
+                job_id.to_owned(),
+                self.prs.clone(),
+            );
+            let row = tokio::task::spawn_blocking(move || {
+                let mut row = super::list::started_row(&dir, &job)?;
+                row.project = prs.project_of(&row.project_dir);
+                Some(row)
+            })
+            .await
+            .ok()
+            .flatten();
+            if row.is_some() || tokio::time::Instant::now() + STATE_RETRY > deadline {
+                return row;
+            }
+            tokio::time::sleep(STATE_RETRY).await;
+        }
     }
 
     pub async fn stop(&self, job_id: &str) -> Result<()> {
@@ -199,13 +241,7 @@ impl ClaudeCli {
     async fn job_id_session(&self, job_id: &str) -> Result<String> {
         let deadline = tokio::time::Instant::now() + LIST_WAIT;
         loop {
-            let found = self
-                .list()
-                .await?
-                .into_iter()
-                .find(|s| s.job_id == job_id)
-                .map(|s| s.session_id);
-            if let Some(id) = found {
+            if let Some(id) = self.session_for_job(job_id).await? {
                 return Ok(id);
             }
             if tokio::time::Instant::now() + LIST_RETRY > deadline {
@@ -392,7 +428,8 @@ esac
             got,
             Dispatched {
                 job_id: "e32fa35d".into(),
-                session_id: "e32fa35d-1111-2222-3333-444444444444".into()
+                session_id: "e32fa35d-1111-2222-3333-444444444444".into(),
+                session: None,
             }
         );
         let first = fake.calls()[0].clone();
@@ -403,6 +440,46 @@ esac
         );
         // `--` keeps a prompt that starts with a dash from being read as a claude flag.
         assert_eq!(args, "--bg --name=my-task -- -p do the thing");
+    }
+
+    #[tokio::test]
+    async fn dispatch_reads_the_new_session_from_its_job_file_without_listing() {
+        let fake = Fake::new();
+        let repo = tempfile::tempdir().unwrap();
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        let cwd = repo.path().display().to_string();
+        std::fs::write(
+            job.join("state.json"),
+            serde_json::json!({
+                "sessionId": "e32fa35d-9999-2222-3333-444444444444",
+                "name": "my-task", "state": "working", "cwd": cwd,
+                "createdAt": "2026-12-11T06:17:52.372Z",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Listing would say otherwise: it must not be asked.
+        std::fs::write(fake.dir.path().join("hidden"), "99").unwrap();
+        let got = fake
+            .cli()
+            .dispatch(repo.path(), "my-task", "go")
+            .await
+            .unwrap();
+        assert_eq!(got.session_id, "e32fa35d-9999-2222-3333-444444444444");
+        let row = got.session.unwrap();
+        assert_eq!(
+            (row.job_id.as_str(), row.name.as_str(), row.kind.as_str()),
+            ("e32fa35d", "my-task", "background")
+        );
+        assert_eq!((row.cwd.as_str(), row.project_dir.as_str()), (&*cwd, &*cwd));
+        assert_eq!(row.state, crate::fleet::proto::SessionState::Working);
+        assert_eq!(row.created_at, Some(1_796_969_872_372));
+        assert!(
+            !row.project.is_empty(),
+            "grouped with the folder's other sessions"
+        );
+        assert!(!fake.calls().iter().any(|c| c.contains("|agents ")));
     }
 
     #[tokio::test]

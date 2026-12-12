@@ -165,6 +165,10 @@ case "$1" in
   agents) cat "$FAKE_DIR/agents.json" ;;
   --bg)
     cp "$FAKE_DIR/agents-after.json" "$FAKE_DIR/agents.json"
+    if [ -f "$FAKE_DIR/write-state" ]; then
+      mkdir -p "$FAKE_DIR/config/jobs/bbbb2222"
+      printf '{"sessionId":"bbbb2222-0000-0000-0000-000000000002","name":"new","state":"working","cwd":"%s"}' "$PWD" > "$FAKE_DIR/config/jobs/bbbb2222/state.json"
+    fi
     printf 'backgrounded · bbbb2222 · placed\n  claude agents ...\n' ;;
   stop|rm) true ;;
 esac
@@ -865,4 +869,132 @@ async fn a_view_link_serves_a_remote_repo_file_and_refuses_others() {
     let r = get(std::path::PathBuf::from("/etc/hosts")).await;
     assert_eq!(r.status(), 404, "outside the repos and temp folders");
     agent.stop().await;
+}
+
+#[tokio::test]
+async fn a_dispatch_answers_with_its_new_session_which_reports_carry_its_ref() {
+    let server = Server::new();
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    std::fs::write(fake.dir.path().join("write-state"), "").unwrap();
+    let cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    let agent = spawn_agent(cfg, &fake);
+    let view = View::new(&server).await;
+    eventually("agent report", || async {
+        has_session(&view, "aaaa1111-0000-0000-0000-000000000001").await
+    })
+    .await;
+    let out = view
+        .post(
+            "/fleet/v1/dispatch",
+            json!({"repo": "app", "name": "new", "prompt": "go", "client_ref": "v1-7"}),
+        )
+        .await;
+    assert_eq!(out["result"]["ok"], true, "{out}");
+    let row = &out["result"]["session"];
+    assert_eq!(row["session_id"], "bbbb2222-0000-0000-0000-000000000002");
+    assert_eq!(row["job_id"], "bbbb2222");
+    assert_eq!(row["client_ref"], "v1-7");
+    // Listed at once, and the agent's own reports (the fake lists it in `/r`) keep the ref.
+    let snap = view.snapshot().await.unwrap();
+    let new = snap
+        .sessions
+        .iter()
+        .find(|s| s.info.session_id == "bbbb2222-0000-0000-0000-000000000002")
+        .expect("listed from the answer");
+    assert_eq!(new.info.client_ref.as_deref(), Some("v1-7"));
+    eventually("a report carrying the ref", || async {
+        view.snapshot().await.is_some_and(|snap| {
+            snap.sessions
+                .iter()
+                .any(|s| s.info.client_ref.as_deref() == Some("v1-7") && s.info.cwd == "/r")
+        })
+    })
+    .await;
+    // A bad ref is refused before anything runs.
+    let out = view
+        .post(
+            "/fleet/v1/dispatch",
+            json!({"repo": "app", "name": "n", "prompt": "p", "client_ref": "../x"}),
+        )
+        .await;
+    assert!(
+        out["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("client_ref")),
+        "{out}"
+    );
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn a_dispatch_handed_out_again_after_a_restart_is_answered_not_run_again() {
+    let server = Server::new();
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    // A first agent run reports the machine, then stops.
+    let first = spawn_agent(cfg.clone(), &fake);
+    let view = View::new(&server).await;
+    eventually("agent report", || async {
+        has_session(&view, "aaaa1111-0000-0000-0000-000000000001").await
+    })
+    .await;
+    first.stop().await;
+
+    // A dispatch goes out to a poll (the agent that took it is gone without answering).
+    let pending = {
+        let view = View {
+            client: view.client.clone(),
+            base: view.base.clone(),
+            token: view.token.clone(),
+        };
+        tokio::spawn(async move {
+            view.post(
+                "/fleet/v1/dispatch",
+                json!({"repo": "app", "name": "n", "prompt": "p", "machine": "mini"}),
+            )
+            .await
+        })
+    };
+    let machine = tls::pinned_client(&std::fs::read_to_string(&cfg.cert).unwrap()).unwrap();
+    let mut taken = Vec::new();
+    for _ in 0..50 {
+        taken = machine
+            .get(format!("{}/fleet/v1/commands?wait=1&ack=", server.base))
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .bearer_auth(&cfg.token)
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<pooltime::fleet::proto::QueuedCommand>>()
+            .await
+            .unwrap();
+        if !taken.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(taken.len(), 1);
+    // ... after it had started the session and kept the answer in its ledger.
+    let ledger = agent::ledger::Ledger::new(fleet.path());
+    assert_eq!(ledger.claim(&taken[0].id), agent::ledger::Claim::Run);
+    let kept = pooltime::fleet::proto::CommandResult {
+        ok: true,
+        job_id: Some("cccc3333".into()),
+        session_id: Some("cccc3333-0000-0000-0000-000000000003".into()),
+        ..Default::default()
+    };
+    ledger.record(&taken[0].id, &kept);
+
+    // The restarted agent gets it again (never acked) and answers from the ledger.
+    let second = spawn_agent(cfg, &fake);
+    let out = tokio::time::timeout(Duration::from_secs(20), pending)
+        .await
+        .expect("answered")
+        .unwrap();
+    assert_eq!(out["result"]["job_id"], "cccc3333", "{out}");
+    assert!(!fake.calls().contains("--bg"), "{}", fake.calls());
+    second.stop().await;
 }

@@ -6,6 +6,7 @@ pub mod config;
 pub mod files;
 pub mod images;
 pub mod inbox;
+pub mod ledger;
 pub mod report;
 pub mod resources;
 pub mod runner;

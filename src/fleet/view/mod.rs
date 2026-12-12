@@ -59,8 +59,13 @@ enum Msg {
         /// Machine and job of a new session to select once it is listed, and whether to open it.
         open: Option<(String, String, bool)>,
     },
-    /// A new session's answer: `Done` for the session the starting row stands for.
-    Started(Box<Msg>),
+    /// The answer to the start `client_ref`: the new session, none when it did not start.
+    Started {
+        client_ref: String,
+        text: String,
+        error: bool,
+        new: Option<Box<app::Started>>,
+    },
 }
 
 /// Puts the terminal back however the loop ends.
@@ -251,9 +256,11 @@ fn ui_loop(
                 machine,
                 attach,
                 images,
+                client_ref,
             } => {
                 let (c, tx) = (client.clone(), tx.clone());
                 rt.spawn(async move {
+                    let asked = Instant::now();
                     let r = match clipboard::load(&images) {
                         Ok(images) => {
                             c.dispatch(&client::NewSession {
@@ -264,19 +271,17 @@ fn ui_loop(
                                 machine: machine.as_deref(),
                                 attach,
                                 images: &images,
+                                client_ref: Some(&client_ref),
                             })
                             .await
                         }
                         Err(e) => Err(e),
                     };
-                    let _ = tx.send(Msg::Started(Box::new(finished(
-                        "start a session",
-                        r,
-                        |m, r| {
-                            let new = r.job_id.clone().map(|j| (m.to_owned(), j, attach));
-                            (format!("started on {m}"), new)
-                        },
-                    ))));
+                    relay::debug_log(&format!(
+                        "start {client_ref} answered after {:?}",
+                        asked.elapsed()
+                    ));
+                    let _ = tx.send(started_msg(client_ref, r, attach));
                 });
             }
             Action::Pin(s, pinned) => {
@@ -351,6 +356,42 @@ fn ui_loop(
         if let Some(s) = attach {
             attach_session(&mut term, &mut app, &s)?;
         }
+    }
+}
+
+/// The message for the answer to the start `client_ref`.
+fn started_msg(
+    client_ref: String,
+    r: anyhow::Result<(String, CommandResult)>,
+    attach: bool,
+) -> Msg {
+    let mut new = None;
+    let done = finished("start a session", r, |m, res| {
+        new = res.job_id.clone().map(|job_id| app::Started {
+            machine: m.to_owned(),
+            session_id: res.session_id.clone(),
+            // Only a row that is this job's, from a newer agent through a newer server.
+            row: res
+                .session
+                .clone()
+                .filter(|s| s.job_id == job_id && !s.session_id.is_empty())
+                .map(|info| FleetSession {
+                    machine: m.to_owned(),
+                    info,
+                }),
+            job_id,
+            attach,
+        });
+        (format!("started on {m}"), None)
+    });
+    let Msg::Done { text, error, .. } = done else {
+        unreachable!("finished answers Done")
+    };
+    Msg::Started {
+        client_ref,
+        text,
+        error,
+        new: new.filter(|_| !error).map(Box::new),
     }
 }
 
@@ -467,11 +508,14 @@ fn drain(app: &mut App, rx: &Receiver<Msg>, now: Instant) {
                     None => {}
                 }
             }
-            Msg::Started(done) => {
-                if let Msg::Done { text, error, open } = *done {
-                    app.set_status(text, error, now);
-                    app.started(open, now);
-                }
+            Msg::Started {
+                client_ref,
+                text,
+                error,
+                new,
+            } => {
+                app.set_status(text, error, now);
+                app.started(&client_ref, new.map(|n| *n), now);
             }
         }
     }
