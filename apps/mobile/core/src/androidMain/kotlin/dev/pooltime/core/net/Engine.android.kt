@@ -59,6 +59,11 @@ actual fun platformNetworkError(e: Throwable): ApiError? {
     if (chain.any { it is ConnectException || it is UnknownHostException || it is NoRouteToHostException || it is SocketTimeoutException }) {
         return ApiError.Unreachable(e)
     }
+    // A certificate the system trust store rejects, or one not for this host name (system trust;
+    // a pinned engine's refusals carry PinMismatchException, handled above).
+    if (chain.any { it is CertificateException || it is java.security.cert.CertPathValidatorException || it is javax.net.ssl.SSLPeerUnverifiedException }) {
+        return ApiError.CertificateUntrusted(e)
+    }
     if (chain.any { it is SSLException }) return ApiError.Unreachable(e)
     return null
 }

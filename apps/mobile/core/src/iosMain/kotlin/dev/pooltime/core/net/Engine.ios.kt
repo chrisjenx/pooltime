@@ -71,18 +71,21 @@ private fun certSha256(cert: platform.Security.SecCertificateRef): String? {
     }
 }
 
-private val certificateCodes = setOf(
-    NSURLErrorCancelled,
+/** The pinned engine cancels a challenge whose certificate is not the pin. */
+private val pinCodes = setOf(NSURLErrorCancelled, NSURLErrorSecureConnectionFailed)
+
+/** The system's own trust evaluation failed: only the system-trust engine gets these. */
+private val untrustedCodes = setOf(
     NSURLErrorServerCertificateUntrusted,
     NSURLErrorServerCertificateHasUnknownRoot,
     NSURLErrorServerCertificateHasBadDate,
     NSURLErrorServerCertificateNotYetValid,
-    NSURLErrorSecureConnectionFailed,
 )
 
 actual fun platformNetworkError(e: Throwable): ApiError? {
     val darwin = e.causes().filterIsInstance<DarwinHttpRequestException>().firstOrNull() ?: return null
     val err = darwin.origin
-    if (err.domain == NSURLErrorDomain && err.code in certificateCodes) return ApiError.CertificateMismatch(e)
+    if (err.domain == NSURLErrorDomain && err.code in untrustedCodes) return ApiError.CertificateUntrusted(e)
+    if (err.domain == NSURLErrorDomain && err.code in pinCodes) return ApiError.CertificateMismatch(e)
     return ApiError.Unreachable(e)
 }

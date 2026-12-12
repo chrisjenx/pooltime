@@ -101,7 +101,9 @@ Such a code (it starts `ptj2.` instead of `ptj1.`) carries no fingerprint: the a
 phone checks the server like any HTTPS client, against the system's certificate authorities and
 the URL's host name, and saves `trust = "system"` in `agent.toml` / `view.toml`. `--url` must be
 `https://` with a host name. Older pooltime versions and app builds refuse `ptj2.` codes ("not a
-pooltime join code" / "update the app"); pinned codes are unchanged. A proxy that passes TLS through
+pooltime join code" / "update the app"); pinned codes are unchanged. System trust is only as strong as
+the device's trust store: it also honours locally installed root certificates (such as a corporate
+TLS-inspection proxy's), which could then read the token, so prefer pinned codes where you can. A proxy that passes TLS through
 unchanged (SNI routing) needs none of this: the default pinned code keeps working.
 
 **Phone app.** The pooltime phone app joins as a view: `pooltime server add-view phone --qr` also
@@ -601,7 +603,9 @@ picked at each server start, so an id from before a server restart is never reus
   authority. A system-trust code (`--trust system`, for a server behind a reverse proxy) is
   the one exception: it carries no fingerprint, and joiners verify the proxy's public certificate
   and host name with the system trust store instead. A pinned (`ptj1.`) code is never treated as
-  a system-trust one.
+  a system-trust one. The trade-off: system trust also accepts root certificates installed locally on
+  the device (a corporate TLS-inspection proxy's, for example), and whoever holds such a root can
+  read the token and the traffic; a pinned code accepts only the server's own certificate.
 - **Join codes and tokens.** A join code is single-use and expires after 10 minutes. Joining
   exchanges it for a bearer token. The server stores codes and tokens only as SHA-256 hashes in
   `fleet.db` and compares them in constant time. Agents and views keep their token in `agent.toml`

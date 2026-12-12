@@ -191,7 +191,11 @@ pub fn system_client() -> anyhow::Result<reqwest::Client> {
 /// [`system_client`], also trusting the CA certificates in `extra_pems` (tests use a throwaway
 /// CA, so no real network or system store is involved).
 pub fn system_client_with_roots(extra_pems: &[&str]) -> anyhow::Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder().https_only(true);
+    let mut b = reqwest::Client::builder()
+        .https_only(true)
+        // A redirect would replay the request (a join's one-time secret, a bearer token) to
+        // whatever host it names; the fleet API never redirects.
+        .redirect(reqwest::redirect::Policy::none());
     if !extra_pems.is_empty() {
         let certs = extra_pems
             .iter()
@@ -209,6 +213,7 @@ pub fn pinned_client(pem: &str) -> anyhow::Result<reqwest::Client> {
         reqwest::Certificate::from_pem(pem.as_bytes()).context("parse pinned certificate")?;
     reqwest::Client::builder()
         .tls_certs_only([cert])
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build client")
 }
@@ -503,6 +508,78 @@ mod tests {
         let missing = d.path().join("none.pem");
         assert!(client_for(Trust::Pinned, &missing).is_err());
         assert!(client_for(Trust::System, &missing).is_ok());
+    }
+
+    /// An HTTPS server presenting `m` that answers everything with a 307 to `to`, and one at `to`
+    /// counting the requests that reach it.
+    async fn redirecting_pair(
+        m: &TlsMaterial,
+        host: &str,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        let target = axum::Router::new().fallback(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { "reached" }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = format!(
+            "https://{host}:{}/fleet/v1/join",
+            l.local_addr().unwrap().port()
+        );
+        tokio::spawn(crate::fleet::server::serve(
+            l,
+            server_config(m).unwrap(),
+            target,
+        ));
+        let loc = to.clone();
+        let redirect = axum::Router::new().fallback(move || {
+            let loc = loc.clone();
+            async move {
+                (
+                    axum::http::StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, loc)],
+                )
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let from = format!(
+            "https://{host}:{}/fleet/v1/join",
+            l.local_addr().unwrap().port()
+        );
+        tokio::spawn(crate::fleet::server::serve(
+            l,
+            server_config(m).unwrap(),
+            redirect,
+        ));
+        (from, hits)
+    }
+
+    #[tokio::test]
+    async fn fleet_clients_never_follow_redirects() {
+        use std::sync::atomic::Ordering;
+        // System trust: both hosts carry valid certificates, so a followed 307 would replay the
+        // body (a join's secret) to the second one.
+        let ca = test_ca::TestCa::new();
+        let (from, hits) = redirecting_pair(&ca.leaf(&["localhost"]), "localhost").await;
+        let client = system_client_with_roots(&[&ca.pem]).unwrap();
+        let resp = client.post(&from).body("secret").send().await.unwrap();
+        assert_eq!(resp.status(), 307);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "redirect followed");
+        // Pinned: the same certificate on both, so only the policy stops it.
+        let d = tempfile::tempdir().unwrap();
+        let own = load_or_create(d.path(), None).unwrap();
+        let (from, hits) = redirecting_pair(&own, "127.0.0.1").await;
+        let resp = pinned_client(&own.cert_pem)
+            .unwrap()
+            .post(&from)
+            .body("secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 307);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "redirect followed");
     }
 
     #[test]

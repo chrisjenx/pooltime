@@ -119,12 +119,19 @@ fun OnboardingScreen(vm: OnboardingViewModel = koinViewModel()) {
                             Text(p.hostPort, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                             Gap(6)
                             Text("Certificate", style = MaterialTheme.typography.labelMedium)
-                            Text(p.fingerprint.chunked(4).take(4).joinToString(" ") + " …", style = Mono)
-                            Gap(4)
-                            Text(
-                                "Only this certificate will be trusted for this server.",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
+                            if (p.systemTrust) {
+                                Text(
+                                    "Verified by this device's certificate authorities; host name checked.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            } else {
+                                Text(p.fingerprint.chunked(4).take(4).joinToString(" ") + " …", style = Mono)
+                                Gap(4)
+                                Text(
+                                    "Only this certificate will be trusted for this server.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
                         }
                     }
                 }

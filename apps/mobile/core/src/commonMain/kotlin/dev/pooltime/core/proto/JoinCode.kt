@@ -21,6 +21,10 @@ data class JoinCode(val url: String, val fingerprint: String = "", val code: Str
     val systemTrust: Boolean
         get() = trust == TRUST_SYSTEM
 
+    /** How to trust the server this code names. */
+    val serverTrust: dev.pooltime.core.net.ServerTrust
+        get() = if (systemTrust) dev.pooltime.core.net.ServerTrust.System else dev.pooltime.core.net.ServerTrust.Pinned(fingerprint)
+
     companion object {
         const val PREFIX = "ptj1."
         const val PREFIX_V2 = "ptj2."

@@ -2,6 +2,8 @@ package dev.pooltime.core
 
 import dev.pooltime.core.fixtures.Fixtures
 import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.net.ServerTrust
+import dev.pooltime.core.net.fleetHttpEngine
 import dev.pooltime.core.proto.JoinCode
 import dev.pooltime.core.proto.JoinCodeException
 import dev.pooltime.core.repo.ConnectionRepository
@@ -75,15 +77,45 @@ class JoinCodeTest {
     @Test
     fun joiningWithASystemTrustCodeAsksForSystemTrust() = runTest {
         val engine = testEngine(testScheduler) { respond("""{"token":"ptf_new","role":"view","name":"phone"}""", HttpStatusCode.OK) }
-        val pins = mutableListOf<String>()
-        val factory = FleetApiFactory { s, fp, t -> pins += fp; FleetApi(engine, s, t) }
+        val trusts = mutableListOf<ServerTrust>()
+        val factory = FleetApiFactory { s, trust, t -> trusts += trust; FleetApi(engine, s, t) }
         val store = CredentialStore(MemoryStore())
-        val c = ConnectionRepository(store, factory).join(Fixtures.joinCodeSystemTxt)
-        // An empty fingerprint is what selects the system-trust engine (fleetHttpEngine).
-        assertEquals(listOf(""), pins)
-        assertEquals("", c.fingerprint)
+        val conn = ConnectionRepository(store, factory)
+        val c = conn.join(Fixtures.joinCodeSystemTxt)
+        assertEquals(listOf<ServerTrust>(ServerTrust.System), trusts)
+        assertEquals("system", c.trust)
+        assertEquals(ServerTrust.System, c.serverTrust)
         assertEquals("https://fleet.example.com", c.server)
         assertEquals(c, store.load())
+        // The stored trust is what later connections use.
+        conn.api()
+        assertEquals(ServerTrust.System, trusts.last())
+    }
+
+    @Test
+    fun storedCredentialsWithoutTrustArePinned() {
+        // A record saved before system trust existed: no `trust` key.
+        val store = MemoryStore()
+        store.write("fleet.credentials", """{"server":"https://fleet.example.lan:3470","fingerprint":"$fp","token":"ptf_t","name":"phone","role":"admin"}""")
+        val c = CredentialStore(store).load()!!
+        assertEquals(null, c.trust)
+        assertEquals(ServerTrust.Pinned(fp), c.serverTrust)
+        // An empty fingerprint without an explicit system trust stays pinned, and pins nothing.
+        val broken = c.copy(fingerprint = "")
+        assertEquals(ServerTrust.Pinned(""), broken.serverTrust)
+        assertFailsWith<IllegalArgumentException> { fleetHttpEngine(broken.serverTrust) }
+        assertFailsWith<IllegalArgumentException> { fleetHttpEngine(ServerTrust.Pinned("abc")) }
+    }
+
+    @Test
+    fun aPinnedJoinStoresItsPin() = runTest {
+        val engine = testEngine(testScheduler) { respond("""{"token":"ptf_new","role":"view","name":"phone"}""", HttpStatusCode.OK) }
+        val trusts = mutableListOf<ServerTrust>()
+        val conn = ConnectionRepository(CredentialStore(MemoryStore())) { s, trust, t -> trusts += trust; FleetApi(engine, s, t) }
+        val c = conn.join(Fixtures.joinCodeTxt)
+        assertEquals(null, c.trust)
+        assertTrue(trusts.single() is ServerTrust.Pinned)
+        assertEquals(ServerTrust.Pinned(c.fingerprint), c.serverTrust)
     }
 
     @Test

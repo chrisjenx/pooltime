@@ -32,7 +32,7 @@ val coreModule: Module = module {
     single { CoroutineScope(SupervisorJob() + Dispatchers.Default) }
     single { CredentialStore(get()) }
     single { Preferences(get()) }
-    single<FleetApiFactory> { FleetApiFactory { server, fp, token -> FleetApi(fleetHttpEngine(fp), server, token) } }
+    single<FleetApiFactory> { FleetApiFactory { server, trust, token -> FleetApi(fleetHttpEngine(trust), server, token) } }
     single { ConnectionRepository(get(), get()) }
     single { SessionsRepository(get(), get(), cache = get(), log = ::debugLog) }
     single { SettingsRepository(get()) }

@@ -17,13 +17,31 @@ expect fun pinnedHttpEngine(fingerprint: String): HttpClientEngine
  */
 expect fun systemTrustHttpEngine(): HttpClientEngine
 
+/** How the app trusts a fleet server: one pinned certificate, or the system trust store. */
+sealed interface ServerTrust {
+    /** Exactly the certificate whose DER SHA-256 is [fingerprint] (64 lowercase hex). */
+    data class Pinned(val fingerprint: String) : ServerTrust
+
+    /** The system trust store and the URL's host name. */
+    data object System : ServerTrust
+
+    companion object {
+        const val SYSTEM = "system"
+    }
+}
+
 /**
- * The engine for a joined server: pinned to [fingerprint], or system trust when it is empty. Only
- * a system-trust join code yields an empty fingerprint ([dev.pooltime.core.proto.JoinCode.decode]
- * refuses a pinned code without a valid one).
+ * The engine for a server. System trust only when asked for explicitly: a pinned trust without a
+ * valid fingerprint is refused, never treated as "no pin".
  */
-fun fleetHttpEngine(fingerprint: String): HttpClientEngine =
-    if (fingerprint.isEmpty()) systemTrustHttpEngine() else pinnedHttpEngine(fingerprint)
+fun fleetHttpEngine(trust: ServerTrust): HttpClientEngine = when (trust) {
+    ServerTrust.System -> systemTrustHttpEngine()
+    is ServerTrust.Pinned -> {
+        val fp = trust.fingerprint.lowercase()
+        require(fp.length == 64 && fp.all { it in "0123456789abcdef" }) { "no valid certificate pin for this server: join again" }
+        pinnedHttpEngine(fp)
+    }
+}
 
 /** Thrown by the trust check when the presented certificate is not the pinned one. */
 class PinMismatchException(val presented: String) : Exception("certificate pin mismatch")
