@@ -10,7 +10,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
+import dev.pooltime.ui.theme.Spacing
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfo
 import androidx.compose.material3.adaptive.navigation3.ListDetailSceneStrategy
@@ -215,10 +223,14 @@ private fun Main() {
 
     val info = currentWindowAdaptiveInfo()
     val wide = info.windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND)
+    val short = !info.windowSizeClass.isHeightAtLeastBreakpoint(WindowSizeClass.HEIGHT_DP_MEDIUM_LOWER_BOUND)
     val top = nav.visible.last()
     val atRoot = Tab.entries.any { it.root == top }
     // Phones: tabs on the top-level screens only, and not while typing. Wide windows: a rail, always.
+    // A phone in landscape (wide but short) gets the rail too: a bottom bar there takes a fifth of
+    // the height from the list and the conversation. Tabletop keeps Material's choice.
     val chrome = when {
+        wide && short && !info.windowPosture.isTabletop -> NavigationSuiteType.NavigationRail
         wide -> NavigationSuiteScaffoldDefaults.calculateFromAdaptiveInfo(info)
         atRoot && !imeVisible() -> NavigationSuiteType.NavigationBar
         else -> NavigationSuiteType.None
@@ -264,16 +276,20 @@ private fun ShareChooser(shared: Shared, onPick: (NewTarget) -> Unit, onDismiss:
         if (shared.text.isNotBlank()) add(shared.text.lineSequence().first().take(80))
         if (shared.images.isNotEmpty()) add(if (shared.images.size == 1) "1 image" else "${shared.images.size} images")
     }.joinToString(" · ")
+    // The two choices are full-width buttons in the body: three buttons in the dialog's button row
+    // overflow it at a large font scale.
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Share to pooltime") },
-        text = { Text(what, maxLines = 3) },
-        confirmButton = {
-            Row {
-                TextButton(onClick = { onPick(NewTarget.Chat) }) { Text("New chat") }
-                TextButton(onClick = { onPick(NewTarget.Session) }) { Text("New session") }
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                Text(what, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(Spacing.xs))
+                FilledTonalButton(onClick = { onPick(NewTarget.Chat) }, modifier = Modifier.fillMaxWidth()) { Text("New chat") }
+                FilledTonalButton(onClick = { onPick(NewTarget.Session) }, modifier = Modifier.fillMaxWidth()) { Text("New session") }
             }
         },
+        confirmButton = {},
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }

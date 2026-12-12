@@ -55,6 +55,8 @@ import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.components.MarkdownText
 import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Mono
+import dev.pooltime.ui.theme.Spacing
+import androidx.compose.foundation.layout.BoxWithConstraints
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 
@@ -151,8 +153,9 @@ fun ToolCard(call: ToolCall, onLink: LinkHandler, subagents: Subagents, depth: I
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StatusDot(call)
                 Spacer(Modifier.width(8.dp))
-                Text(label(kind, call), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.width(8.dp))
+                // Capped so a long MCP name cannot push the summary off the card.
+                Text(label(kind, call), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 200.dp))
+                Spacer(Modifier.width(Spacing.s))
                 Text(
                     call.summary,
                     style = MaterialTheme.typography.bodyMedium,
@@ -266,7 +269,7 @@ private fun TodoList(call: ToolCall) {
             else -> "☐" to MaterialTheme.colorScheme.onSurfaceVariant
         }
         Row {
-            Text(mark, color = color, modifier = Modifier.width(22.dp))
+            Text(mark, color = color, maxLines = 1, softWrap = false, modifier = Modifier.widthIn(min = 22.dp).padding(end = Spacing.xs))
             Text(
                 if (t.status == "in_progress") t.activeForm ?: t.content else t.content,
                 style = MaterialTheme.typography.bodyMedium,
@@ -282,7 +285,10 @@ fun DiffView(old: String, new: String) {
     val lines = remember(old, new) { lineDiff(old, new).take(300) }
     val c = LocalStatusColors.current
     Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerHighest, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 6.dp)) {
+        // Added and removed lines are tinted across the whole card (or the longest line, when wider).
+        BoxWithConstraints {
+        val minWidth = maxWidth
+        Column(Modifier.horizontalScroll(rememberScrollState()).widthIn(min = minWidth).width(IntrinsicSize.Max).padding(vertical = 6.dp)) {
             for (l in lines) {
                 val (prefix, bg) = when (l.op) {
                     DiffOp.Add -> "+ " to c.done.copy(alpha = 0.16f)
@@ -292,9 +298,11 @@ fun DiffView(old: String, new: String) {
                 Text(
                     prefix + l.text,
                     style = Mono,
-                    modifier = (if (bg != null) Modifier.background(bg) else Modifier).padding(horizontal = 10.dp),
+                    softWrap = false,
+                    modifier = Modifier.fillMaxWidth().then(if (bg != null) Modifier.background(bg) else Modifier).padding(horizontal = 10.dp),
                 )
             }
+        }
         }
     }
 }

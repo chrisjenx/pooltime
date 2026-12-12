@@ -1,5 +1,8 @@
 package dev.pooltime.ui.screens
 
+import dev.pooltime.ui.components.scaffoldTopAndSides
+import dev.pooltime.ui.theme.Spacing
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -59,7 +62,10 @@ fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = koinViewModel()) 
             )
         },
     ) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        Column(
+            Modifier.scaffoldTopAndSides(pad).fillMaxSize().verticalScroll(rememberScrollState())
+                .padding(Spacing.l).padding(bottom = pad.calculateBottomPadding()),
+        ) {
             SectionLabel("Fleet server")
             Gap(8)
             creds?.let { c ->
@@ -96,7 +102,7 @@ fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = koinViewModel()) 
                         selected = settings.theme == t,
                         onClick = { vm.setTheme(t) },
                         shape = SegmentedButtonDefaults.itemShape(i, ThemeMode.entries.size),
-                    ) { Text(t.name) }
+                    ) { Text(t.name, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
             }
             Gap(16)
@@ -136,7 +142,7 @@ fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = koinViewModel()) 
 @Composable
 private fun Toggle(label: String, on: Boolean, set: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f).padding(end = Spacing.m))
         Switch(on, set)
     }
 }

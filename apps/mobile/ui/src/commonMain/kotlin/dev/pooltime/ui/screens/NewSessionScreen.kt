@@ -1,5 +1,8 @@
 package dev.pooltime.ui.screens
 
+import dev.pooltime.ui.components.scaffoldTopAndSides
+import dev.pooltime.ui.theme.Spacing
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,7 +63,12 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit, vm: NewSe
             )
         },
     ) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        // Edge to edge: the form scrolls under the navigation bar and above the keyboard (the
+        // scaffold's insets are consumed first, so the keyboard's padding is not added twice).
+        Column(
+            Modifier.scaffoldTopAndSides(pad).fillMaxSize().imePadding().verticalScroll(rememberScrollState())
+                .padding(Spacing.l).padding(bottom = pad.calculateBottomPadding()),
+        ) {
             OutlinedTextField(
                 value = ui.prompt,
                 onValueChange = vm::setPrompt,
@@ -117,7 +125,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit, vm: NewSe
                     vm.start()
                 },
                 enabled = ui.canSend,
-                modifier = Modifier.fillMaxWidth().height(52.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
             ) {
                 if (ui.sending) {
                     CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)

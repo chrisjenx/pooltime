@@ -126,6 +126,26 @@ private fun typography(): Typography {
 
 val Mono = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 19.sp)
 
+/**
+ * The one spacing scale for paddings and gaps (multiples of 4 dp). Screens use these rather than
+ * ad-hoc numbers so edges line up across screens.
+ */
+object Spacing {
+    val xxs = 2.dp
+    val xs = 4.dp
+    val s = 8.dp
+    val m = 12.dp
+    val l = 16.dp
+    val xl = 24.dp
+    val xxl = 32.dp
+
+    /** Horizontal edge of screen content. */
+    val edge = l
+
+    /** Room under a list's last row so an extended FAB (56 dp + its 16 dp margin) never covers it. */
+    val fabClearance = 88.dp
+}
+
 private val AppShapes = Shapes(
     extraSmall = RoundedCornerShape(6.dp),
     small = RoundedCornerShape(10.dp),

@@ -1,5 +1,9 @@
 package dev.pooltime.ui.screens
 
+import dev.pooltime.ui.components.BarTitle
+import dev.pooltime.ui.components.barHeight
+import dev.pooltime.ui.components.scaffoldTopAndSides
+import dev.pooltime.ui.theme.Spacing
 import dev.pooltime.core.util.relativeFileLink
 import dev.pooltime.core.util.webLink
 import androidx.compose.foundation.Image
@@ -60,18 +64,16 @@ fun FileViewerScreen(machine: String, path: String, onBack: () -> Unit, onOpenFi
     Scaffold(
         topBar = {
             TopAppBar(
-                title = {
-                    Column {
-                        Text(basename(path), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("$machine · $path", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                },
+                title = { BarTitle(basename(path), "$machine · $path") },
+                expandedHeight = barHeight(),
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },
     ) { pad ->
-        Box(Modifier.padding(pad).fillMaxSize()) {
+        // Scrolling content runs under the navigation bar, ending above it.
+        val bottom = pad.calculateBottomPadding()
+        Box(Modifier.scaffoldTopAndSides(pad).fillMaxSize()) {
             when (val u = ui) {
                 FileUi.Loading -> CenteredMessage("Loading…", null, loading = true)
                 is FileUi.Failed -> CenteredMessage("Couldn't open the file", u.message, "Try again", vm::load)
@@ -80,15 +82,15 @@ fun FileViewerScreen(machine: String, path: String, onBack: () -> Unit, onOpenFi
                         val bmp = remember(u) { runCatching { u.bytes.decodeToImageBitmap() }.getOrNull() }
                         if (bmp == null) CenteredMessage("Not an image this device can show", null)
                         else Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                            Image(bmp, basename(path), Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
+                            Image(bmp, basename(path), Modifier.fillMaxWidth().padding(bottom = bottom), contentScale = ContentScale.FillWidth)
                         }
                     }
-                    FileKind.Pdf -> PdfView(u.bytes, Modifier.fillMaxSize())
-                    FileKind.Html -> HtmlView(u.text, Modifier.fillMaxSize())
-                    FileKind.Markdown -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                    FileKind.Pdf -> PdfView(u.bytes, Modifier.fillMaxSize().padding(bottom = bottom))
+                    FileKind.Html -> HtmlView(u.text, Modifier.fillMaxSize().padding(bottom = bottom))
+                    FileKind.Markdown -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Spacing.l).padding(bottom = bottom)) {
                         MarkdownText(u.text, links)
                     }
-                    FileKind.Text -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
+                    FileKind.Text -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Spacing.m).padding(bottom = bottom)) {
                         CodeBlock(u.text, path.substringAfterLast('.', ""))
                     }
                 }
