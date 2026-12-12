@@ -1,0 +1,268 @@
+//! Session transcripts for views: a live SSE stream (`GET …/transcript`), pages of history
+//! (`GET …/transcript_page`), files for `@` mentions (`GET …/files`), and the route agents post
+//! new entries to while a view watches (`POST /fleet/v1/transcript/{session_id}`).
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use bytes::Bytes;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::{authorize, run_command, ApiError, Shared};
+use crate::fleet::proto::{Command, CommandResult};
+use crate::fleet::server::auth::Role;
+use crate::fleet::transcript::{TranscriptPage, TranscriptPush};
+
+/// The agent tails a watched session for this long after each renewal.
+const LEASE_SECS: u32 = 60;
+const RENEW_EVERY: Duration = Duration::from_secs(20);
+const KEEPALIVE: Duration = Duration::from_secs(15);
+/// Forward pages fetched to catch a reconnecting view up before it streams.
+const MAX_CATCH_UP_PAGES: usize = 20;
+/// Largest batch an agent may post.
+pub const PUSH_LIMIT: usize = 1 << 20;
+
+#[derive(Deserialize)]
+struct After {
+    after: u64,
+}
+
+#[derive(Deserialize, Default)]
+pub struct TranscriptQuery {
+    before: Option<u64>,
+    after: Option<u64>,
+    limit: Option<u32>,
+    agent: Option<String>,
+    #[serde(default)]
+    q: String,
+}
+
+fn holder(state: &Shared, session_id: &str) -> Result<(String, String), ApiError> {
+    state
+        .snapshot()
+        .sessions
+        .into_iter()
+        .find(|s| s.info.session_id == session_id)
+        .map(|s| {
+            let dir = if s.info.cwd.is_empty() {
+                s.info.project_dir.clone()
+            } else {
+                s.info.cwd.clone()
+            };
+            (s.machine, dir)
+        })
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no online machine has that session"))
+}
+
+fn ok_result(result: CommandResult) -> Result<CommandResult, ApiError> {
+    if result.ok {
+        Ok(result)
+    } else {
+        Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            result.error.unwrap_or_else(|| "the agent refused".into()),
+        ))
+    }
+}
+
+async fn page(state: &Shared, machine: &str, command: Command) -> Result<TranscriptPage, ApiError> {
+    let Json(out) = run_command(state, machine.to_owned(), command).await?;
+    Ok(ok_result(out.result)?.transcript.unwrap_or_default())
+}
+
+/// `GET /fleet/v1/sessions/{id}/{transcript|transcript_page|files}`.
+pub async fn session_get(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((session_id, action)): Path<(String, String)>,
+    Query(q): Query<TranscriptQuery>,
+) -> Result<Response, ApiError> {
+    authorize(&state, &headers, Role::View)?;
+    let (machine, dir) = holder(&state, &session_id)?;
+    match action.as_str() {
+        "transcript" => stream(state, session_id, machine, q).await,
+        "transcript_page" => {
+            let p = page(
+                &state,
+                &machine,
+                Command::Transcript {
+                    session_id,
+                    before: q.before,
+                    after: q.after,
+                    limit: q.limit,
+                    agent_id: q.agent.filter(|a| !a.is_empty()),
+                },
+            )
+            .await?;
+            Ok(Json(p).into_response())
+        }
+        "files" => {
+            if dir.is_empty() {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "the session has no folder",
+                ));
+            }
+            let Json(out) =
+                run_command(&state, machine, Command::ListFiles { dir, query: q.q }).await?;
+            let files = ok_result(out.result)?.files.unwrap_or_default();
+            Ok(Json(json!({ "files": files })).into_response())
+        }
+        _ => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "unknown session action",
+        )),
+    }
+}
+
+fn watch(state: &Shared, machine: &str, session_id: &str, after: u64) {
+    let (state, machine, session_id) = (state.clone(), machine.to_owned(), session_id.to_owned());
+    tokio::spawn(async move {
+        let cmd = Command::TranscriptWatch {
+            session_id,
+            after,
+            lease_secs: LEASE_SECS,
+        };
+        if let Err(e) = run_command(&state, machine, cmd).await {
+            tracing::debug!("transcript watch: {}", e.1);
+        }
+    });
+}
+
+/// History first (the newest page, or from `after` for a reconnecting view), then each batch
+/// the agent posts, as SSE `history` / `entries` events with keepalive comments.
+async fn stream(
+    state: Shared,
+    session_id: String,
+    machine: String,
+    q: TranscriptQuery,
+) -> Result<Response, ApiError> {
+    // Subscribe before reading history: whatever the agent posts meanwhile is not lost.
+    let mut live = state.transcripts.subscribe(&session_id);
+    let first = page(
+        &state,
+        &machine,
+        Command::Transcript {
+            session_id: session_id.clone(),
+            before: None,
+            after: q.after,
+            limit: q.limit,
+            agent_id: None,
+        },
+    )
+    .await?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(16);
+    tokio::spawn(async move {
+        let send = |event: &'static str, data: String| {
+            let tx = tx.clone();
+            async move { tx.send(Ok(crate::sse::encode(event, &data))).await.is_ok() }
+        };
+        let mut after = first.after;
+        let mut more = first.more;
+        let Ok(text) = serde_json::to_string(&first) else {
+            return;
+        };
+        if !send("history", text).await {
+            return;
+        }
+        // A reconnecting view catches up page by page before the live stream.
+        let mut pages = 0;
+        while more && pages < MAX_CATCH_UP_PAGES {
+            pages += 1;
+            let cmd = Command::Transcript {
+                session_id: session_id.clone(),
+                before: None,
+                after: Some(after),
+                limit: None,
+                agent_id: None,
+            };
+            let Ok(p) = page(&state, &machine, cmd).await else {
+                break;
+            };
+            after = p.after;
+            more = p.more;
+            let push = TranscriptPush {
+                entries: p.entries,
+                after,
+            };
+            let Ok(text) = serde_json::to_string(&push) else {
+                break;
+            };
+            if !send("entries", text).await {
+                return;
+            }
+        }
+        watch(&state, &machine, &session_id, after);
+        let mut renew = tokio::time::interval(RENEW_EVERY);
+        renew.tick().await;
+        let mut keepalive = tokio::time::interval(KEEPALIVE);
+        keepalive.tick().await;
+        loop {
+            tokio::select! {
+                msg = live.recv() => match msg {
+                    Ok(text) => {
+                        if let Ok(a) = serde_json::from_str::<After>(&text) {
+                            after = a.after;
+                        }
+                        if !send("entries", text.to_string()).await {
+                            return;
+                        }
+                        keepalive.reset();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Too slow to keep up: the view reconnects with its last `after`.
+                        return;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                },
+                _ = renew.tick() => watch(&state, &machine, &session_id, after),
+                _ = keepalive.tick() => {
+                    if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                        return;
+                    }
+                }
+                _ = tx.closed() => return,
+            }
+        }
+    });
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }));
+    let mut resp = Response::new(body);
+    resp.headers_mut().insert(
+        "content-type",
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-cache"));
+    Ok(resp)
+}
+
+/// `POST /fleet/v1/transcript/{session_id}`: an agent's new entries for the views watching.
+pub async fn push(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let p = authorize(&state, &headers, Role::Machine)?;
+    let (machine, _) = holder(&state, &session_id)?;
+    if machine != p.name {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "that session is on another machine",
+        ));
+    }
+    let push: TranscriptPush = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "expected a transcript push"))?;
+    let text: Arc<str> = Arc::from(serde_json::to_string(&push).unwrap_or_default());
+    state.transcripts.publish(&session_id, text);
+    Ok(StatusCode::NO_CONTENT)
+}

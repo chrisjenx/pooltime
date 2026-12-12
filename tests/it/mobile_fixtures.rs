@@ -358,3 +358,26 @@ fn pool_fixtures() {
     check("pool_status.json", &pretty(&status));
     check("pool_burn.json", &pretty(&burn));
 }
+
+/// A transcript page and a live push (a subagent's entries), from the anonymised sample session.
+#[test]
+fn transcript_fixtures() {
+    use pooltime::fleet::claude::transcript::{page_after, sample};
+    use pooltime::fleet::transcript::TranscriptPush;
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir
+        .path()
+        .join("00000000-0000-4000-8000-000000000001.jsonl");
+    std::fs::write(&main, sample::jsonl(&sample::session())).unwrap();
+    let sub = dir.path().join("agent-a0000000000000001.jsonl");
+    std::fs::write(&sub, sample::jsonl(&sample::subagent())).unwrap();
+    let page = page_after(&main, 0, None, None).unwrap();
+    let push = TranscriptPush {
+        entries: page_after(&sub, 0, None, Some("a0000000000000001"))
+            .unwrap()
+            .entries,
+        after: page.after,
+    };
+    check("transcript_page.json", &pretty(&page));
+    check("transcript_push.json", &pretty(&push));
+}

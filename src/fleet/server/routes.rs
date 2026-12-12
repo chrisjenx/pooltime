@@ -25,6 +25,8 @@ use crate::fleet::proto::{
 };
 use crate::server::auth::{bearer_of, FleetClient};
 
+mod transcript;
+
 type Shared = Arc<FleetState>;
 
 pub struct ApiError(StatusCode, String);
@@ -80,7 +82,14 @@ pub fn router(state: Shared) -> Router {
         )
         .route(
             "/fleet/v1/sessions/{session_id}/{action}",
-            post(session_action).layer(axum::extract::DefaultBodyLimit::max(PASTE_LIMIT)),
+            post(session_action)
+                .layer(axum::extract::DefaultBodyLimit::max(PASTE_LIMIT))
+                .get(transcript::session_get),
+        )
+        .route(
+            "/fleet/v1/transcript/{session_id}",
+            post(transcript::push)
+                .layer(axum::extract::DefaultBodyLimit::max(transcript::PUSH_LIMIT)),
         )
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
@@ -360,10 +369,18 @@ async fn run_command(
     machine: String,
     command: Command,
 ) -> Result<Json<CommandOutcome>, ApiError> {
+    // Reads (transcript pages, the 20 s transcript lease renewals, file lists) change nothing a
+    // view shows, so they do not wake every `/events` stream.
+    let reads = matches!(
+        command,
+        Command::Transcript { .. } | Command::TranscriptWatch { .. } | Command::ListFiles { .. }
+    );
     let (id, rx) = state
         .registry()
         .enqueue(&machine, command, Instant::now())?;
-    state.bump();
+    if !reads {
+        state.bump();
+    }
     // Cancels on timeout and also when the caller disconnects and this future is dropped.
     let guard = CancelOnDrop {
         state,

@@ -9,4 +9,5 @@ pub mod proto;
 pub mod server;
 pub mod service;
 pub mod tls;
+pub mod transcript;
 pub mod view;

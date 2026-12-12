@@ -1,0 +1,453 @@
+{
+  "entries": [
+    {
+      "offset": 54,
+      "uuid": "u1",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "text",
+          "text": "Fix the login redirect and add a test"
+        }
+      ]
+    },
+    {
+      "offset": 415,
+      "uuid": "a1",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "thinking",
+          "text": "The redirect handler drops the next parameter."
+        },
+        {
+          "type": "text",
+          "text": "I'll look at the **redirect handler** first."
+        }
+      ]
+    },
+    {
+      "offset": 813,
+      "uuid": "a-tool-0",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_00",
+          "name": "Bash",
+          "input": {
+            "command": "cargo test auth",
+            "description": "Run the auth tests"
+          }
+        }
+      ]
+    },
+    {
+      "offset": 1172,
+      "uuid": "u-tool-0",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_00",
+          "text": "test result: ok. 12 passed"
+        }
+      ]
+    },
+    {
+      "offset": 1485,
+      "uuid": "a-tool-1",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_01",
+          "name": "Read",
+          "input": {
+            "file_path": "/Users/me/src/app/src/auth.rs"
+          }
+        }
+      ]
+    },
+    {
+      "offset": 1825,
+      "uuid": "u-tool-1",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_01",
+          "text": "fn redirect() {}"
+        }
+      ]
+    },
+    {
+      "offset": 2128,
+      "uuid": "a-tool-2",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_02",
+          "name": "Edit",
+          "input": {
+            "file_path": "/Users/me/src/app/src/auth.rs",
+            "old_string": "fn redirect() {}",
+            "new_string": "fn redirect(next: &str) {}"
+          }
+        }
+      ]
+    },
+    {
+      "offset": 2542,
+      "uuid": "u-tool-2",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_02",
+          "text": "The file has been updated."
+        }
+      ]
+    },
+    {
+      "offset": 2855,
+      "uuid": "a-tool-3",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_03",
+          "name": "Write",
+          "input": {
+            "file_path": "/Users/me/src/app/tests/redirect.rs",
+            "content": "#[test]\nfn keeps_next() {}\n"
+          }
+        }
+      ]
+    },
+    {
+      "offset": 3244,
+      "uuid": "u-tool-3",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_03",
+          "text": "File created"
+        }
+      ]
+    },
+    {
+      "offset": 3543,
+      "uuid": "a-tool-4",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_04",
+          "name": "Grep",
+          "input": {
+            "pattern": "redirect",
+            "path": "src"
+          }
+        }
+      ]
+    },
+    {
+      "offset": 3873,
+      "uuid": "u-tool-4",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_04",
+          "text": "src/auth.rs\nsrc/routes.rs"
+        }
+      ]
+    },
+    {
+      "offset": 4186,
+      "uuid": "a-tool-5",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_05",
+          "name": "Glob",
+          "input": {
+            "pattern": "**/*.rs"
+          }
+        }
+      ]
+    },
+    {
+      "offset": 4502,
+      "uuid": "u-tool-5",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_05",
+          "text": "src/auth.rs"
+        }
+      ]
+    },
+    {
+      "offset": 4800,
+      "uuid": "a-tool-6",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_06",
+          "name": "WebFetch",
+          "input": {
+            "url": "https://example.com/docs",
+            "prompt": "summarise"
+          }
+        }
+      ]
+    },
+    {
+      "offset": 5154,
+      "uuid": "u-tool-6",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_06",
+          "text": "The docs say ..."
+        }
+      ]
+    },
+    {
+      "offset": 5457,
+      "uuid": "a-tool-7",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_07",
+          "name": "WebSearch",
+          "input": {
+            "query": "oauth redirect next parameter"
+          }
+        }
+      ]
+    },
+    {
+      "offset": 5798,
+      "uuid": "u-tool-7",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_07",
+          "text": "Results ..."
+        }
+      ]
+    },
+    {
+      "offset": 6096,
+      "uuid": "a-tool-8",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_08",
+          "name": "TodoWrite",
+          "input": {
+            "todos": [
+              {
+                "content": "Fix redirect",
+                "status": "completed",
+                "activeForm": "Fixing redirect"
+              },
+              {
+                "content": "Add test",
+                "status": "in_progress",
+                "activeForm": "Adding test"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "offset": 6559,
+      "uuid": "u-tool-8",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_08",
+          "text": "Todos updated"
+        }
+      ]
+    },
+    {
+      "offset": 6859,
+      "uuid": "a-agent",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_agent",
+          "name": "Agent",
+          "input": {
+            "description": "Find callers",
+            "prompt": "Find every caller of redirect",
+            "subagent_type": "Explore"
+          }
+        }
+      ]
+    },
+    {
+      "offset": 7254,
+      "uuid": "u-agent",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_agent",
+          "text": "Two callers: login and logout.",
+          "agent_id": "a0000000000000001"
+        }
+      ]
+    },
+    {
+      "offset": 7667,
+      "uuid": "a-fail",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_fail",
+          "name": "Bash",
+          "input": {
+            "command": "curl -H 'Authorization: Bearer •••' https://example.com"
+          }
+        }
+      ]
+    },
+    {
+      "offset": 8040,
+      "uuid": "u-fail",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_fail",
+          "text": "Exit code 7",
+          "is_error": true
+        }
+      ]
+    },
+    {
+      "offset": 8354,
+      "uuid": "u-image",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "image",
+          "media_type": "image/png"
+        },
+        {
+          "type": "text",
+          "text": "This is what I see"
+        }
+      ]
+    },
+    {
+      "offset": 8714,
+      "uuid": "a-ask",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_ask",
+          "name": "AskUserQuestion",
+          "input": {
+            "questions": [
+              {
+                "question": "Which redirect should win?",
+                "header": "Redirect",
+                "multiSelect": false,
+                "options": [
+                  {
+                    "label": "The next parameter (Recommended)",
+                    "description": "Keeps deep links working"
+                  },
+                  {
+                    "label": "The home page",
+                    "description": "Simplest"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "offset": 9264,
+      "uuid": "a-plan",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_plan",
+          "name": "ExitPlanMode",
+          "input": {
+            "plan": "1. Keep `next`\n2. Add a test"
+          }
+        }
+      ]
+    },
+    {
+      "offset": 9607,
+      "uuid": "a-mcp",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_mcp",
+          "name": "mcp__example__lookup",
+          "input": {
+            "id": 7
+          }
+        }
+      ]
+    }
+  ],
+  "after": 9924
+}

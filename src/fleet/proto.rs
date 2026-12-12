@@ -28,6 +28,10 @@ pub mod capability {
     /// Starts sessions on a given model ([`super::Command::Dispatch`]'s `model`); an agent
     /// without it would start them on its default model, so it is not sent one.
     pub const MODEL: &str = "model";
+    /// Answers [`super::Command::Transcript`] and [`super::Command::TranscriptWatch`].
+    pub const TRANSCRIPT: &str = "transcript";
+    /// Answers [`super::Command::ListFiles`].
+    pub const LIST_FILES: &str = "list_files";
 }
 
 /// An image pasted into a prompt or reply, sent with it. `[Image #id]` in the text refers to it;
@@ -377,6 +381,34 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tools: Option<u32>,
     },
+    /// A page of the session's transcript ([`crate::fleet::transcript`]): the newest entries
+    /// before `before` (default: the end), or the ones from `after` on. `agent_id` reads that
+    /// subagent's transcript instead.
+    Transcript {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+    },
+    /// Post the session's new transcript entries from `after` on to
+    /// `/fleet/v1/transcript/{session_id}` as they are written, for `lease_secs`; a repeat
+    /// extends the lease.
+    TranscriptWatch {
+        session_id: String,
+        after: u64,
+        lease_secs: u32,
+    },
+    /// Files under `dir` (a session's folder) whose path contains `query`, for `@` mentions.
+    ListFiles {
+        dir: String,
+        #[serde(default)]
+        query: String,
+    },
     #[serde(other)]
     Unsupported,
 }
@@ -401,6 +433,10 @@ impl Command {
             Command::MovePin { .. } => Some(capability::PIN),
             Command::ReadFile { .. } => Some(capability::FILES),
             Command::Peek { .. } => Some(capability::PEEK),
+            Command::Transcript { .. } | Command::TranscriptWatch { .. } => {
+                Some(capability::TRANSCRIPT)
+            }
+            Command::ListFiles { .. } => Some(capability::LIST_FILES),
             Command::Unsupported => None,
         }
     }
@@ -452,6 +488,12 @@ pub struct CommandResult {
     /// [`Command::Peek`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peek: Option<pooltime_plugin::Peek>,
+    /// [`Command::Transcript`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<super::transcript::TranscriptPage>,
+    /// [`Command::ListFiles`]'s answer: paths relative to the folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<String>>,
 }
 
 impl CommandResult {

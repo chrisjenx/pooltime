@@ -1,0 +1,35 @@
+{
+  "entries": [
+    {
+      "offset": 0,
+      "uuid": "s1",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "agent_id": "a0000000000000001",
+      "blocks": [
+        {
+          "type": "text",
+          "text": "Find every caller of redirect"
+        }
+      ]
+    },
+    {
+      "offset": 279,
+      "uuid": "s2",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "agent_id": "a0000000000000001",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_s1",
+          "name": "Grep",
+          "input": {
+            "pattern": "redirect("
+          }
+        }
+      ]
+    }
+  ],
+  "after": 9924
+}

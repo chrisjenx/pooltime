@@ -14,7 +14,7 @@ use tokio::task::JoinSet;
 use super::cleanup::{self, Tracker};
 use super::config::AgentConfig;
 use super::report::{self, Identity, Sent};
-use crate::fleet::claude::{ClaudeCli, LoadSampler};
+use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
     Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER, PROTOCOL_VERSION,
     VERSION_HEADER,
@@ -58,6 +58,7 @@ impl Backoff {
     }
 }
 
+#[derive(Clone)]
 struct Link {
     http: reqwest::Client,
     server: String,
@@ -449,8 +450,25 @@ async fn command_loop(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, resend: &
     }
 }
 
+/// Concurrent transcript pages and file listings on this machine.
+static HEAVY_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 async fn execute(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, queued: QueuedCommand) {
-    let result = match handle(cfg, cli, &queued.command).await {
+    let result = match &queued.command {
+        Command::TranscriptWatch {
+            session_id,
+            after,
+            lease_secs,
+        } => watch_transcript(cli, link, session_id, *after, *lease_secs).await,
+        // File reads (transcript pages scan up to 16 MiB, file lists walk a tree) are limited to
+        // a few at a time, however many views ask.
+        command @ (Command::Transcript { .. } | Command::ListFiles { .. }) => {
+            let _permit = HEAVY_READS.acquire().await;
+            handle(cfg, cli, command).await
+        }
+        command => handle(cfg, cli, command).await,
+    };
+    let result = match result {
         Ok(r) => r,
         Err(e) => CommandResult::err(format!("{e:#}")),
     };
@@ -469,6 +487,57 @@ async fn execute(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, queued: Queued
     {
         tracing::warn!("could not return result of {}: {e:#}", queued.id);
     }
+}
+
+/// Start (or extend) the live tail of a session's transcript; entries go to
+/// `/fleet/v1/transcript/{session_id}` until the lease runs out.
+async fn watch_transcript(
+    cli: &ClaudeCli,
+    link: &Link,
+    session_id: &str,
+    after: u64,
+    lease_secs: u32,
+) -> anyhow::Result<CommandResult> {
+    if !super::tail::lease(session_id, lease_secs, Instant::now()) {
+        return Ok(done(session_id));
+    }
+    let main = match cli.transcript_file(session_id, None).await {
+        Ok(p) => p,
+        Err(e) => {
+            super::tail::release(session_id);
+            return Err(e);
+        }
+    };
+    let link = link.clone();
+    let path = format!("/fleet/v1/transcript/{session_id}");
+    let cursor = super::tail::Cursor::new(main, after);
+    let tail = tokio::spawn(super::tail::run(
+        session_id.to_owned(),
+        cursor,
+        move |push| {
+            let (link, path) = (link.clone(), path.clone());
+            async move {
+                match link
+                    .send(reqwest::Method::POST, &path, Some(&push), CALL_TIMEOUT)
+                    .await
+                {
+                    Ok(_) => true,
+                    Err(e) => {
+                        tracing::debug!("transcript push failed: {e:#}");
+                        false
+                    }
+                }
+            }
+        },
+    ));
+    // A tail that dies (a panic) gives its lease up, so the next renewal starts a new one.
+    let sid = session_id.to_owned();
+    tokio::spawn(async move {
+        if tail.await.is_err() {
+            super::tail::release(&sid);
+        }
+    });
+    Ok(done(session_id))
 }
 
 async fn handle(
@@ -568,6 +637,41 @@ async fn handle(
                 ..Default::default()
             })
         }
+        Command::Transcript {
+            session_id,
+            before,
+            after,
+            limit,
+            agent_id,
+        } => {
+            let path = cli.transcript_file(session_id, agent_id.as_deref()).await?;
+            let (before, after, limit, agent) = (*before, *after, *limit, agent_id.clone());
+            let page = tokio::task::spawn_blocking(move || match after {
+                Some(a) => transcript::page_after(&path, a, limit, agent.as_deref()),
+                None => transcript::page_before(&path, before, limit, agent.as_deref()),
+            })
+            .await??;
+            Ok(CommandResult {
+                ok: true,
+                session_id: Some(session_id.clone()),
+                transcript: Some(page),
+                ..Default::default()
+            })
+        }
+        Command::TranscriptWatch { .. } => bail!("transcript watches run in execute"),
+        Command::ListFiles { dir, query } => {
+            let roots = super::files::roots(cfg);
+            let (dir, query) = (dir.clone(), query.clone());
+            let files =
+                tokio::task::spawn_blocking(move || super::files::list(&roots, &dir, &query))
+                    .await?
+                    .map_err(anyhow::Error::msg)?;
+            Ok(CommandResult {
+                ok: true,
+                files: Some(files),
+                ..Default::default()
+            })
+        }
         Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
         )),
@@ -578,7 +682,12 @@ async fn handle(
 fn changes_sessions(command: &Command) -> bool {
     !matches!(
         command,
-        Command::ReadFile { .. } | Command::Peek { .. } | Command::Unsupported
+        Command::ReadFile { .. }
+            | Command::Peek { .. }
+            | Command::Transcript { .. }
+            | Command::TranscriptWatch { .. }
+            | Command::ListFiles { .. }
+            | Command::Unsupported
     )
 }
 
@@ -594,6 +703,9 @@ fn kind_of(command: &Command) -> &'static str {
         Command::MovePin { .. } => "move_pin",
         Command::ReadFile { .. } => "read_file",
         Command::Peek { .. } => "peek",
+        Command::Transcript { .. } => "transcript",
+        Command::TranscriptWatch { .. } => "transcript_watch",
+        Command::ListFiles { .. } => "list_files",
         Command::Unsupported => "unsupported",
     }
 }
@@ -616,6 +728,7 @@ fn target_of(command: &Command) -> &str {
     match command {
         Command::Dispatch { repo, .. } => repo,
         Command::ReadFile { path } => path,
+        Command::ListFiles { dir, .. } => dir,
         Command::Stop { session_id }
         | Command::Remove { session_id }
         | Command::Pin { session_id, .. }
@@ -623,7 +736,9 @@ fn target_of(command: &Command) -> &str {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::MovePin { session_id, .. }
-        | Command::Peek { session_id, .. } => session_id,
+        | Command::Peek { session_id, .. }
+        | Command::Transcript { session_id, .. }
+        | Command::TranscriptWatch { session_id, .. } => session_id,
         Command::Unsupported => "",
     }
 }

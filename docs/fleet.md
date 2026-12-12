@@ -381,6 +381,28 @@ agent, which only sends files under its repos, repo roots and temp folders, up t
 view run uses a new random token in its links. Sessions on the view's own machine keep their
 paths as they are.
 
+## Session transcripts
+
+A view can read a session's whole conversation, live (the phone app does; see `docs/mobile.md`).
+`GET /fleet/v1/sessions/{id}/transcript` (view token) is a Server-Sent Events stream: a `history`
+event with the newest page of messages, then an `entries` event each time the session writes more,
+and a `: keepalive` comment every 15 s. While at least one view streams a session, the server holds
+a 60-second lease on its agent (renewed every 20 s); the agent checks the session's transcript
+file (and its subagents' files) every 250 ms on its own disk and posts what is new. When the
+last view closes, the lease runs out and the agent stops reading. Pass `?after=` (the `after` of
+the last page or batch) to resume after a reconnect without gaps.
+
+`GET /fleet/v1/sessions/{id}/transcript_page?before=` pages back through older messages
+(`?agent=ID` reads a subagent's transcript), and `GET /fleet/v1/sessions/{id}/files?q=` lists
+files in the session's folder for `@` mentions (git's files, 200 at most).
+
+Messages arrive in a small fixed shape (text, thinking, tool calls with their input, tool results;
+pasted images as placeholders, never their data), with the same credential masking as peek and
+each string capped at 16 KiB. Agents older than this answer 409 and views fall back to peek.
+Limits keep a busy machine responsive: an agent's live post is at most about 512 KiB (the server
+refuses more than 1 MiB), paging back reads at most the last 16 MiB of a transcript, and an agent
+runs at most four page or file-list reads at a time.
+
 ## Targeting and grouping
 
 A project is identified by its GitHub `owner/repo` (from `git remote get-url origin`), plus the
@@ -599,7 +621,10 @@ An agent sends the server, and the server passes to every view:
   numbers, links and check status, colour, branch and times.
 
 Never sent on its own: transcripts, file contents, or the model's output. The agent reads a
-session's transcript on the machine only to find its PR links; only the links leave. A file goes
+session's transcript on the machine to find its PR links; only the links leave. A transcript
+leaves only while a view asks for it (a peek, or a session it has open; see
+[Session transcripts](#session-transcripts)), masked and capped, through the server, which keeps
+it in memory only while passing it on. A file goes
 to a view only when that view asks for it (a clicked link), through the server, which keeps it in
 memory only while passing it on. An image pasted into a prompt or reply goes the other way, from
 the view to the session's machine with that prompt; the agent saves it in a private folder in its
