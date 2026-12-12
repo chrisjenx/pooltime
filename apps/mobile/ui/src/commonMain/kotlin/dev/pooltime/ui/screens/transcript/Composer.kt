@@ -68,10 +68,24 @@ fun QuestionCard(call: ToolCall, busy: Boolean, onAnswer: (String) -> Unit) {
     val chosen = remember(call.id) { mutableStateMapOf<Int, Set<String>>() }
     val other = remember(call.id) { mutableStateMapOf<Int, String>() }
     val accent = LocalStatusColors.current.needsInput
+    // Folds to one line so the conversation above can be read before answering.
+    var folded by rememberSaveable(call.id) { mutableStateOf(false) }
     Surface(shape = MaterialTheme.shapes.medium, color = accent.copy(alpha = 0.10f), modifier = Modifier.fillMaxWidth()) {
+        if (folded) {
+            Row(Modifier.fillMaxWidth().clickable { folded = false }.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Claude is asking", style = MaterialTheme.typography.labelLarge, color = accent, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.width(8.dp))
+                Text(questions.firstOrNull()?.question.orEmpty(), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Text(" ▴", color = accent)
+            }
+            return@Surface
+        }
         // Capped so the conversation above stays in view; long question sets scroll.
-        Column(Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Claude is asking", style = MaterialTheme.typography.labelLarge, color = accent, fontWeight = FontWeight.SemiBold)
+        Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth().clickable { folded = true }, verticalAlignment = Alignment.CenterVertically) {
+                Text("Claude is asking", style = MaterialTheme.typography.labelLarge, color = accent, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Text("Hide ▾", style = MaterialTheme.typography.labelMedium, color = accent)
+            }
             questions.forEachIndexed { i, q ->
                 q.header?.takeIf { it.isNotBlank() && questions.size > 1 }?.let {
                     Text(it.uppercase(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

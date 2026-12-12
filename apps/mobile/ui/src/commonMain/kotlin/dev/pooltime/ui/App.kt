@@ -157,6 +157,9 @@ private fun Main() {
     }
     val shown = if (nav.tab == NavState.START) decorated.getValue(NavState.START) else decorated.getValue(NavState.START) + decorated.getValue(nav.tab)
 
+    // The visible stack in the log (route kinds only), so a scripted back walk can check where it is.
+    LaunchedEffect(nav) { dev.pooltime.core.util.debugLog("nav: " + nav.visible.joinToString(" > ") { it::class.simpleName ?: "?" }) }
+
     val info = currentWindowAdaptiveInfo()
     val wide = info.windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND)
     val top = nav.visible.last()

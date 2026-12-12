@@ -64,7 +64,8 @@ fun TranscriptList(
     val scope = rememberCoroutineScope()
     var stick by remember { mutableStateOf(true) }
     var unread by remember { mutableIntStateOf(0) }
-    var lastCount by remember { mutableIntStateOf(ui.items.size) }
+    // The newest item seen: only items after it are new (older pages prepend and are not news).
+    var lastKey by remember { mutableStateOf(ui.items.lastOrNull()?.key) }
     val canOlder by rememberUpdatedState(ui.canLoadOlder)
     val count by rememberUpdatedState(ui.rows.size)
     val loadOlder by rememberUpdatedState(onLoadOlder)
@@ -97,8 +98,9 @@ fun TranscriptList(
         snapshotFlow { list.firstVisibleItemIndex }.distinctUntilChanged().filter { it == 0 }.collect { if (canOlder) loadOlder() }
     }
     LaunchedEffect(ui.items.size) {
-        val added = ui.items.size - lastCount
-        lastCount = ui.items.size
+        val at = ui.items.indexOfLast { it.key == lastKey }
+        val added = if (lastKey == null) ui.items.size else if (at < 0) 0 else ui.items.size - 1 - at
+        lastKey = ui.items.lastOrNull()?.key
         if (added <= 0) return@LaunchedEffect
         if (stick) list.animateScrollToItem(ui.rows.size + 1) else unread += added
     }
