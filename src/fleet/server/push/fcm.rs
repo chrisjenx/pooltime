@@ -36,10 +36,30 @@ impl std::fmt::Debug for ServiceAccount {
     }
 }
 
+/// Whether `path` can be read by its group or others (the service account holds a private key).
+pub fn loose_permissions(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 impl ServiceAccount {
     /// Read the service account at `path`. Errors name the file and the problem, never its
     /// content.
     pub fn load(path: &Path) -> anyhow::Result<ServiceAccount> {
+        if loose_permissions(path) {
+            tracing::warn!(
+                path = %path.display(),
+                "the Firebase service account is readable by group or others; chmod 600 it"
+            );
+        }
         let bytes = std::fs::read(path)
             .with_context(|| format!("cannot read the service account {}", path.display()))?;
         let sa: ServiceAccount = serde_json::from_slice(&bytes).map_err(|_| {
@@ -264,12 +284,16 @@ pub fn classify(status: u16, retry_after: Option<Duration>, body: &[u8]) -> Outc
         d["fieldViolations"]
             .as_array()
             .is_some_and(|v| v.iter().any(|f| f["field"] == "message.token"))
-    }) || err["message"]
-        .as_str()
-        .is_some_and(|m| m.contains("registration token"));
+    });
+    // Only an answer about this token drops it. Any other 404 (a wrong project id or endpoint)
+    // is a configuration error that would otherwise wipe every device.
     match (status, fcm_code.as_deref()) {
-        (_, Some("UNREGISTERED")) | (404, _) => Outcome::Unregistered,
+        (_, Some("UNREGISTERED")) => Outcome::Unregistered,
         (400, _) if names_token => Outcome::Unregistered,
+        (404, _) => Outcome::Failed(
+            "FCM answered HTTP 404: check the service account's project_id and the FCM endpoint"
+                .into(),
+        ),
         (429, _) => Outcome::RetryLater(Some(retry_after.unwrap_or(Duration::from_secs(60)))),
         (500..=599, _) => Outcome::RetryLater(retry_after),
         _ => Outcome::Failed(format!(
@@ -362,6 +386,19 @@ mod tests {
         assert!(Fcm::load(&d.path().join("missing.json"), "x").is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_service_account_readable_by_others_is_flagged() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("sa.json");
+        std::fs::write(&p, "{}").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(loose_permissions(&p));
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!loose_permissions(&p));
+    }
+
     #[test]
     fn fcm_answers_are_classified() {
         assert_eq!(classify(200, None, b"{}"), Outcome::Sent);
@@ -384,5 +421,11 @@ mod tests {
         );
         assert_eq!(classify(500, None, b""), Outcome::RetryLater(None));
         assert!(matches!(classify(403, None, b""), Outcome::Failed(m) if m.contains("403")));
+        // A 404 without UNREGISTERED is a wrong project or endpoint: keep the tokens.
+        let not_found = br#"{"error":{"code":404,"status":"NOT_FOUND","message":"Requested entity was not found."}}"#;
+        assert!(
+            matches!(classify(404, None, not_found), Outcome::Failed(m) if m.contains("project_id"))
+        );
+        assert!(matches!(classify(404, None, b""), Outcome::Failed(_)));
     }
 }

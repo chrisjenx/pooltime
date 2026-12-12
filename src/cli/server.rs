@@ -168,7 +168,8 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             Ok(0)
         }
         ServerCmd::PushTest { view } => {
-            let cfg = crate::config::Config::load(paths)?.fleet.push;
+            // The same file the fleet server reads (`push_cfg`), but a broken one is an error here.
+            let cfg = crate::config::Config::load_file(paths)?.fleet.push;
             let auth = open_auth(&dir)?;
             match crate::fleet::server::push::send_test(&cfg, &auth, &view).await {
                 Ok(tally) => {

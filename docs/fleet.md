@@ -462,17 +462,22 @@ sender_id = "123456789012"
 | `min_interval` | `60s` | at most one push per device, session and event this often |
 | `android` | (none) | `app_id`, `api_key`, `project_id`, `sender_id` of the Firebase Android app, served to views |
 
-The daemon's fleet server (`pooltime serve` with `[fleet]`) and `pooltime server run` both read
-`[fleet.push]` from `config.toml`. A missing or broken service account logs one warning and the
+The daemon's fleet server (`pooltime serve` with `[fleet]`), `pooltime server run` and
+`pooltime server push-test` all read `[fleet.push]` from `config.toml`. A missing or broken service account logs one warning and the
 fleet server runs on without pushes.
 
 **Behaviour.** The server watches the same snapshots `/fleet/v1/events` streams. The first one
-after it starts only sets a baseline, so a restart never announces old waits. Each transition is
+of each machine after the server starts (or after the machine was gone for an hour) only sets
+that machine's baseline, so a restart, an upgrade or a machine coming back never announces old
+waits. Each transition is
 one push to every registered device of every view. Each device gets at most one push per session
 and event per `min_interval`, and at most 20 in any 10 minutes. A push tapped on the phone opens
 `pooltime://session/<id>`; a newer push for the same session replaces the older one. When FCM
-says a device token is unregistered or invalid, the server forgets it. A 429 or 5xx answer pauses
-sending (for `Retry-After`, else an exponential backoff up to 10 minutes). Logs show only counts
+says a device token is unregistered or invalid, the server forgets it. Any other 404 is taken as
+a configuration error (wrong `project_id` or endpoint): it is logged once and no token is dropped.
+A 429 or 5xx answer pauses sending (for `Retry-After`, else an exponential backoff up to 10
+minutes); transitions that happen during the pause are dropped, not queued. The server warns when
+the service account file is readable by group or others. Logs show only counts
 and outcomes, never device tokens.
 
 **Routes** (view or admin token; machine tokens get 403; errors are `{"error": "..."}`):

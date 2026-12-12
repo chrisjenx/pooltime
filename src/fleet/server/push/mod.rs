@@ -194,6 +194,8 @@ pub struct Dispatcher {
     fcm: Arc<Fcm>,
     until: Option<Instant>,
     step: Duration,
+    /// The last failure logged: the same one again (a configuration error, every send) is not.
+    last_failure: Option<String>,
 }
 
 impl Dispatcher {
@@ -202,6 +204,7 @@ impl Dispatcher {
             fcm,
             until: None,
             step: Duration::ZERO,
+            last_failure: None,
         }
     }
 
@@ -213,7 +216,10 @@ impl Dispatcher {
     pub async fn send(&mut self, auth: &FleetAuth, notice: &Notice, device: &PushToken) -> Outcome {
         let outcome = self.fcm.send(&notice.message(&device.token)).await;
         match &outcome {
-            Outcome::Sent => self.step = Duration::ZERO,
+            Outcome::Sent => {
+                self.step = Duration::ZERO;
+                self.last_failure = None;
+            }
             Outcome::Unregistered => {
                 if let Err(e) = auth.push_drop(&device.token) {
                     tracing::warn!(error = %e, "could not forget an unregistered push token");
@@ -233,7 +239,12 @@ impl Dispatcher {
                     "fcm asked to back off; pushes paused"
                 );
             }
-            Outcome::Failed(why) => tracing::warn!(error = %why, "push failed"),
+            Outcome::Failed(why) => {
+                if self.last_failure.as_deref() != Some(why) {
+                    tracing::warn!(error = %why, "push failed");
+                    self.last_failure = Some(why.clone());
+                }
+            }
         }
         outcome
     }
@@ -250,7 +261,18 @@ fn count(t: &mut Tally, o: &Outcome) {
 
 /// `pooltime server push-test`: a test notification to every device of view `name`.
 pub async fn send_test(cfg: &PushCfg, auth: &FleetAuth, name: &str) -> anyhow::Result<Tally> {
-    let fcm = Arc::new(load(cfg)?);
+    if let Some(p) = cfg.service_account.as_ref() {
+        let p = crate::fleet::agent::config::expand_home(&p.to_string_lossy());
+        if fcm::loose_permissions(&p) {
+            eprintln!(
+                "warning: {} is readable by group or others; chmod 600 it",
+                p.display()
+            );
+        }
+    }
+    // Reading the key file is blocking I/O.
+    let cfg_owned = cfg.clone();
+    let fcm = Arc::new(tokio::task::spawn_blocking(move || load(&cfg_owned)).await??);
     let devices = auth.push_tokens(Some(name))?;
     if devices.is_empty() {
         anyhow::bail!(
