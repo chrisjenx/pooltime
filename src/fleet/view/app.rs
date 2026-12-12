@@ -1050,13 +1050,25 @@ impl App {
             return mention_suggestions(&self.snap, prefix);
         }
         match word.strip_prefix('/') {
-            Some(prefix) if start == 0 => {
+            // The prompt's first word: at the start, or after only `@machine`/`@repo` targets
+            // (`@app /resume`), which are taken out of the prompt when the session starts.
+            Some(prefix) if self.only_targets_before(start) => {
                 let repo = self.target().map(|(r, _)| r);
                 let machine = self.placement();
                 command_suggestions(&self.snap, machine.as_deref(), repo.as_deref(), prefix)
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Whether the text before byte `start` of the input is empty or only `@machine`/`@repo`
+    /// targets, so a word at `start` is the first word of the prompt the session gets.
+    fn only_targets_before(&self, start: usize) -> bool {
+        let before = self.input.text.get(..start).unwrap_or_default();
+        before.trim().is_empty()
+            || NewSession::parse(before, &Targets::of(&self.snap))
+                .prompt
+                .is_empty()
     }
 
     /// Keys while completions are shown: ↑/↓ pick, Tab/Enter take, Esc dismisses.
@@ -2422,6 +2434,17 @@ mod tests {
         a.input.set("/cmpct");
         assert_eq!(a.suggestions()[0].text, "/compact");
         a.input.set("fix /c");
+        assert!(a.suggestions().is_empty());
+        // After only targets, `/` is still the prompt's first word: `@app /dep` offers the
+        // repo's commands, `@b /tid` machine b's; an unknown `@word` is prompt text.
+        a.input.set("@app /dep");
+        assert_eq!(a.suggestions()[0].text, "/deploy");
+        a.input.set("@b  /tid");
+        let s: Vec<String> = a.suggestions().into_iter().map(|s| s.text).collect();
+        assert_eq!(s, ["/tidy-b"]);
+        a.input.set("@b @app /cmpct");
+        assert_eq!(a.suggestions()[0].text, "/compact");
+        a.input.set("@nobody /c");
         assert!(a.suggestions().is_empty());
     }
 

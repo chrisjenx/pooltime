@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Fleet view: `/` commands and skills are suggested after `@machine` / `@repo` targets too
+  (`@app /resume`), not only at the very start of the prompt; the targets are taken out when the
+  session starts, so the command is still the prompt's first word.
+
 ## 1.8.1 - 2026-12-12
 
 ### Fixed
