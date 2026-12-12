@@ -64,7 +64,7 @@ class ProtocolFixturesTest {
     fun snapshotGroupsLikeTheTerminalView() {
         val secs = sections(snap)
         assertEquals(
-            listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Idle, Group.Completed, Group.Scheduled),
+            listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed, Group.Idle, Group.Scheduled),
             secs.map { it.group },
         )
         assertEquals(snap.sessions.size, secs.sumOf { it.sessions.size })

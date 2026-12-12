@@ -50,12 +50,6 @@ fn count(n: u32, (one, many): (&str, &str)) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// A session with only MCP tasks pending whose transcript has been quiet this long is idle:
-/// an MCP task can outlive any real work (a server that never answers).
-pub const MCP_IDLE_AFTER_MS: u64 = 15 * 60_000;
-/// The same for tasks of kinds this build does not know.
-pub const UNKNOWN_IDLE_AFTER_MS: u64 = 60 * 60_000;
-
 /// What [`derive`] reads.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Signals<'a> {
@@ -151,27 +145,8 @@ pub fn derive(sig: Signals<'_>) -> Option<Activity> {
             }
             if !work.is_empty() || (kinds.is_empty() && tasks > 0) || monitors > 0 {
                 let label = background_label(&work, tasks, !wake.is_empty(), monitors);
-                // Tasks nothing seems to come of: MCP tasks only, or unknown kinds only, with
-                // the transcript quiet for long.
-                let mcp_only = monitors == 0
-                    && !work.is_empty()
-                    && work.iter().all(|k| k.to_ascii_lowercase().contains("mcp"));
-                let unknown_only = monitors == 0
-                    && work
-                        .iter()
-                        .all(|k| noun(k) == ("background task", "background tasks"));
-                let stale_after = if mcp_only {
-                    Some(MCP_IDLE_AFTER_MS)
-                } else if unknown_only {
-                    Some(UNKNOWN_IDLE_AFTER_MS)
-                } else {
-                    None
-                };
-                if let (Some(after), Some(t)) = (stale_after, transcript_ms) {
-                    if quiet_for(t) >= after {
-                        return make(ActivityKind::Idle, label, transcript_ms);
-                    }
-                }
+                // Pending background work (subagents, shells, MCP tasks such as a CI watch,
+                // kinds this build does not know) is work however quiet the transcript is.
                 return Some(Activity {
                     kind: ActivityKind::Background,
                     label: if wake.is_empty() {
@@ -574,30 +549,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mcp_tasks_alone_go_idle_once_the_transcript_is_quiet_for_long() {
+    fn mcp_tasks_are_background_however_quiet() {
+        // An MCP task (a CI watch, say) can run for hours without the transcript moving.
         let j = job("working", "idle", 1, 0, &["mcp_task"]);
         assert_eq!(
             kind_label(of(Working, Some(StIdle), Some(&j), Some(600))),
             Some((Background, "waiting on 1 MCP task".into()))
         );
-        // Quiet 40 minutes, as seen on a real machine: nothing is coming of it.
-        let a = of(Working, Some(StIdle), Some(&j), Some(2400)).unwrap();
         assert_eq!(
-            (a.kind, a.label.as_str(), a.since),
-            (Idle, "waiting on 1 MCP task", quiet(2400))
-        );
-        // Not with a subagent alongside.
-        let j = job("working", "idle", 2, 0, &["mcp_task", "local_agent"]);
-        assert_eq!(
-            of(Working, Some(StIdle), Some(&j), Some(2400))
-                .unwrap()
-                .kind,
-            Background
+            kind_label(of(Working, Some(StIdle), Some(&j), Some(4 * 3600))),
+            Some((Background, "waiting on 1 MCP task".into()))
         );
     }
 
     #[test]
-    fn unknown_kinds_and_bare_counts_are_background_until_quiet_an_hour() {
+    fn unknown_kinds_and_bare_counts_are_background() {
         let j = job("working", "idle", 1, 0, &["teleport_job"]);
         assert_eq!(
             kind_label(of(Working, Some(StIdle), Some(&j), Some(900))),
@@ -607,7 +573,7 @@ pub(crate) mod tests {
             of(Working, Some(StIdle), Some(&j), Some(3700))
                 .unwrap()
                 .kind,
-            Idle
+            Background
         );
         let j = job("working", "idle", 2, 0, &[]);
         assert_eq!(

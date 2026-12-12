@@ -16,8 +16,8 @@ enum class Group(val title: String) {
     NeedsInput("Needs input"),
     Working("Working"),
     /** Claude Code says working, but nothing runs or is scheduled. */
-    Idle("Idle"),
     Completed("Completed"),
+    Idle("Idle"),
     /** Done for now, but a wake-up (cron, loop) brings it back: out of the way, below Completed. */
     Scheduled("Scheduled"),
 }
@@ -171,7 +171,7 @@ data class Section(
 fun groupKey(g: Group): String = "group:${g.title}"
 
 private val stateOrder =
-    listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Idle, Group.Completed, Group.Scheduled)
+    listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed, Group.Idle, Group.Scheduled)
 
 /** Order inside a group: pinned follow the pin list; the rest Claude Code's `stateOrder`, then newest. */
 private val listOrder: Comparator<FleetSession> = Comparator { a, b ->
