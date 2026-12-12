@@ -10,5 +10,20 @@ import io.ktor.client.engine.HttpClientEngine
  */
 expect fun pinnedHttpEngine(fingerprint: String): HttpClientEngine
 
+/**
+ * An HTTP engine that verifies the server with the platform's system trust store and checks the
+ * host name, as any HTTPS client does: for a fleet server behind a reverse proxy with a public
+ * certificate (a `ptj2.` system-trust join code).
+ */
+expect fun systemTrustHttpEngine(): HttpClientEngine
+
+/**
+ * The engine for a joined server: pinned to [fingerprint], or system trust when it is empty. Only
+ * a system-trust join code yields an empty fingerprint ([dev.pooltime.core.proto.JoinCode.decode]
+ * refuses a pinned code without a valid one).
+ */
+fun fleetHttpEngine(fingerprint: String): HttpClientEngine =
+    if (fingerprint.isEmpty()) systemTrustHttpEngine() else pinnedHttpEngine(fingerprint)
+
 /** Thrown by the trust check when the presented certificate is not the pinned one. */
 class PinMismatchException(val presented: String) : Exception("certificate pin mismatch")

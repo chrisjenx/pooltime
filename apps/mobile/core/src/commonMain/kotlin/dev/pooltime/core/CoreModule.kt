@@ -1,7 +1,7 @@
 package dev.pooltime.core
 
 import dev.pooltime.core.net.FleetApi
-import dev.pooltime.core.net.pinnedHttpEngine
+import dev.pooltime.core.net.fleetHttpEngine
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.FleetApiFactory
 import dev.pooltime.core.repo.SessionsRepository
@@ -32,7 +32,7 @@ val coreModule: Module = module {
     single { CoroutineScope(SupervisorJob() + Dispatchers.Default) }
     single { CredentialStore(get()) }
     single { Preferences(get()) }
-    single<FleetApiFactory> { FleetApiFactory { server, fp, token -> FleetApi(pinnedHttpEngine(fp), server, token) } }
+    single<FleetApiFactory> { FleetApiFactory { server, fp, token -> FleetApi(fleetHttpEngine(fp), server, token) } }
     single { ConnectionRepository(get(), get()) }
     single { SessionsRepository(get(), get(), cache = get(), log = ::debugLog) }
     single { SettingsRepository(get()) }

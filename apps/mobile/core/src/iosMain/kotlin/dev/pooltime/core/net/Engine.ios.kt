@@ -52,6 +52,9 @@ actual fun pinnedHttpEngine(fingerprint: String): HttpClientEngine = Darwin.crea
     }
 }
 
+/** NSURLSession's default handling: the system trust store and host name verification. */
+actual fun systemTrustHttpEngine(): HttpClientEngine = Darwin.create {}
+
 @OptIn(ExperimentalForeignApi::class)
 private fun certSha256(cert: platform.Security.SecCertificateRef): String? {
     val data = SecCertificateCopyData(cert) ?: return null

@@ -45,6 +45,14 @@ actual fun pinnedHttpEngine(fingerprint: String): HttpClientEngine = OkHttp.crea
     }
 }
 
+actual fun systemTrustHttpEngine(): HttpClientEngine = OkHttp.create {
+    config {
+        // OkHttp's defaults: the system trust store and host name verification.
+        readTimeout(0, TimeUnit.MILLISECONDS)
+        retryOnConnectionFailure(true)
+    }
+}
+
 actual fun platformNetworkError(e: Throwable): ApiError? {
     val chain = e.causes().toList()
     if (chain.any { it is PinMismatchException }) return ApiError.CertificateMismatch(e)
