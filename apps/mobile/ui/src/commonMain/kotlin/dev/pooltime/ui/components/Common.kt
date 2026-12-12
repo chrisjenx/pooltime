@@ -192,3 +192,15 @@ fun SectionLabel(text: String, modifier: Modifier = Modifier) {
 fun Gap(h: Int) = Spacer(Modifier.height(h.dp))
 
 val RowSpacing = Arrangement.spacedBy(8.dp)
+
+/** The empty detail pane beside a list on a wide window, until something is picked. */
+@Composable
+fun DetailPlaceholder(text: String) {
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerLow), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            PoolMark(56.dp, ring = MaterialTheme.colorScheme.outlineVariant, wave = MaterialTheme.colorScheme.outline)
+            Spacer(Modifier.height(16.dp))
+            Text(text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        }
+    }
+}

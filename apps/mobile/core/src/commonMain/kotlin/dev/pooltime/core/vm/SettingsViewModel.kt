@@ -14,6 +14,7 @@ class SettingsViewModel(
     private val sessions: SessionsRepository,
     private val settingsRepo: SettingsRepository,
     private val chat: dev.pooltime.core.chat.ChatRepository,
+    private val drafts: dev.pooltime.core.drafts.DraftStore,
 ) : ViewModel() {
     val credentials: StateFlow<Credentials?> = connection.credentials
     val settings: StateFlow<AppSettings> = settingsRepo.settings
@@ -23,10 +24,11 @@ class SettingsViewModel(
     fun setNotifications(on: Boolean) = settingsRepo.setNotifications(on)
 
     /** Forget the token and the fleet (and everything kept from it: the cached session list and
-     *  the chat history); the app returns to the join screen. */
+     *  the chat history and drafts); the app returns to the join screen. */
     fun leave() {
         sessions.reset()
         chat.clearAll()
+        drafts.clearAll()
         connection.leave()
     }
 }

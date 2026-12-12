@@ -40,6 +40,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.pooltime.core.transcript.DiffOp
 import dev.pooltime.core.transcript.Item
+import dev.pooltime.core.transcript.Row
+import dev.pooltime.core.transcript.groupSummary
+import dev.pooltime.core.transcript.groupTools
 import dev.pooltime.core.transcript.ToolCall
 import dev.pooltime.core.transcript.ToolKind
 import dev.pooltime.core.transcript.editsOf
@@ -241,7 +244,12 @@ private fun AgentBody(call: ToolCall, onLink: LinkHandler, subagents: Subagents,
             Column(Modifier.weight(1f)) {
                 val shown = rows.takeLast(40)
                 if (rows.size > shown.size) Text("${rows.size - shown.size} earlier steps", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                for (it in shown) ItemRow(it, onLink, subagents, depth + 1)
+                for (r in groupTools(shown)) {
+                    when (r) {
+                        is Row.One -> ItemRow(r.item, onLink, subagents, depth + 1)
+                        is Row.Group -> ToolGroupRow(r, onLink, subagents, depth + 1)
+                    }
+                }
             }
         }
     }
@@ -286,6 +294,67 @@ fun DiffView(old: String, new: String) {
                     style = Mono,
                     modifier = (if (bg != null) Modifier.background(bg) else Modifier).padding(horizontal = 10.dp),
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Back-to-back tool calls as one compact row (D54): a dot per call and "6 tool calls · Bash ×3, …";
+ * a running call shows what it does. Tapping opens the individual cards, which keep their own
+ * open state. Keyed by the group's first call, so calls streaming in keep an open group open.
+ */
+@Composable
+fun ToolGroupRow(group: Row.Group, onLink: LinkHandler, subagents: Subagents, depth: Int = 0) {
+    var open by rememberSaveable(group.key) { mutableStateOf(false) }
+    val c = LocalStatusColors.current
+    Surface(
+        onClick = { open = !open },
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).animateContentSize(),
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                    for (call in group.calls.takeLast(10)) {
+                        val color = when {
+                            call.running -> c.working
+                            call.result!!.isError -> c.failed
+                            else -> c.done
+                        }
+                        Box(Modifier.size(7.dp).clip(CircleShape).background(color))
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    groupSummary(group.calls),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(if (open) "▾" else "▸", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            val running = group.running
+            if (running != null && !open) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        running.shortName + (running.summary.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (open) {
+                Column {
+                    for (m in group.members) ItemRow(m, onLink, subagents, depth)
+                }
             }
         }
     }

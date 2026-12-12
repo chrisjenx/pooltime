@@ -12,3 +12,7 @@
 /deploy/ansible/secrets/
 /deploy/ansible/.vault-pass*
 /deploy/ansible/.venv/
+
+# Python bytecode (apps/mobile/tools)
+__pycache__/
+*.pyc

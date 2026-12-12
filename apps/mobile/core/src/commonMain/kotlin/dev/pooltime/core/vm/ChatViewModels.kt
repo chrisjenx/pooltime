@@ -10,6 +10,10 @@ import dev.pooltime.core.chat.ModelInfo
 import dev.pooltime.core.chat.Streaming
 import dev.pooltime.core.chat.defaultModel
 import dev.pooltime.core.repo.ConnectionRepository
+import dev.pooltime.core.drafts.Draft
+import dev.pooltime.core.drafts.DraftImage
+import dev.pooltime.core.drafts.DraftKeys
+import dev.pooltime.core.drafts.DraftStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -80,8 +84,23 @@ data class ChatUi(
 class ChatViewModel(
     private val conversationId: String,
     private val chat: ChatRepository,
+    private val drafts: DraftStore,
 ) : ViewModel() {
-    private val local = MutableStateFlow(ChatUi())
+    private val draftKey = DraftKeys.chat(conversationId)
+    private val local = MutableStateFlow(
+        drafts.load(draftKey).let { d -> ChatUi(draft = d.text, images = d.images.map { ChatImage(it.type, it.data) }) },
+    )
+
+    private fun saveDraft() {
+        val l = local.value
+        // An edit of the last message is not a draft: it is the message, still in the conversation.
+        if (l.editing) return
+        drafts.update(draftKey, Draft(l.draft, l.images.mapIndexed { i, img -> DraftImage(i + 1, img.mediaType, img.data) }))
+    }
+
+    override fun onCleared() {
+        drafts.flush()
+    }
 
     val messages: StateFlow<List<ChatMessage>> = chat.messages(conversationId).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -110,16 +129,35 @@ class ChatViewModel(
         }
     }
 
-    fun setDraft(text: String) = local.update { it.copy(draft = text) }
+    fun setDraft(text: String) {
+        local.update { it.copy(draft = text) }
+        saveDraft()
+    }
 
-    fun addImage(base64: String) = local.update { it.copy(images = it.images + ChatImage("image/jpeg", base64)) }
-    fun removeImage(index: Int) = local.update { it.copy(images = it.images.filterIndexed { i, _ -> i != index }) }
+    fun addImage(base64: String) {
+        local.update { it.copy(images = it.images + ChatImage("image/jpeg", base64)) }
+        saveDraft()
+    }
+
+    fun removeImage(index: Int) {
+        local.update { it.copy(images = it.images.filterIndexed { i, _ -> i != index }) }
+        saveDraft()
+    }
 
     fun send() {
         val l = local.value
         if (l.draft.isBlank() && l.images.isEmpty()) return
-        if (l.editing) chat.editLast(conversationId, l.draft) else chat.send(conversationId, l.draft, l.images)
-        local.value = ChatUi()
+        if (l.editing) {
+            chat.editLast(conversationId, l.draft)
+            // Back to the draft that was put aside for the edit, if any.
+            val d = drafts.load(draftKey)
+            local.value = ChatUi(draft = d.text, images = d.images.map { ChatImage(it.type, it.data) })
+        } else {
+            // The message is stored in the conversation now; its draft is done.
+            chat.send(conversationId, l.draft, l.images)
+            local.value = ChatUi()
+            drafts.clear(draftKey)
+        }
     }
 
     fun stop() = chat.stop(conversationId)
@@ -129,8 +167,13 @@ class ChatViewModel(
     /** Put the last user message back in the box to edit and resend. */
     fun editLast() {
         val last = messages.value.lastOrNull { it.role == "user" } ?: return
+        drafts.flush()
         local.value = ChatUi(draft = last.text, images = last.images, editing = true)
     }
 
-    fun cancelEdit() = local.update { ChatUi() }
+    /** Stop editing: the draft that was there before comes back. */
+    fun cancelEdit() {
+        val d = drafts.load(draftKey)
+        local.value = ChatUi(draft = d.text, images = d.images.map { ChatImage(it.type, it.data) })
+    }
 }

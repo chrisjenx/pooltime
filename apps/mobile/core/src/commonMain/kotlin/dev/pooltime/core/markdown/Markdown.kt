@@ -186,3 +186,13 @@ fun plainText(spans: List<Span>): String = spans.joinToString("") {
         is Span.Link -> it.text
     }
 }
+
+/**
+ * A reply that quotes [quoted]: its lines as a markdown quote (`> `), then a blank line, after what
+ * was already typed ([draft]), with the cursor meant to go at the end.
+ */
+fun quoteReply(draft: String, quoted: String): String {
+    val q = quoted.trim().lines().joinToString("\n") { if (it.isBlank()) ">" else "> $it" }
+    val before = draft.trimEnd()
+    return (if (before.isEmpty()) "" else "$before\n\n") + q + "\n\n"
+}

@@ -1,9 +1,11 @@
 //! Files a view asks for (a screenshot or mock a session points at): only from under the
-//! machine's repos, repo roots and temp dirs, never its home at large.
+//! machine's repos, repo roots, temp dirs and its sessions' own job folders, never its home or
+//! Claude config dir at large.
 
 use std::path::{Path, PathBuf};
 
 use super::config::{expand_home, AgentConfig};
+use crate::fleet::claude::jobfiles::job_path;
 
 /// The largest file sent back.
 pub const MAX_FILE: u64 = 25 << 20;
@@ -17,10 +19,37 @@ pub fn roots(cfg: &AgentConfig) -> Vec<PathBuf> {
     roots
 }
 
+/// The job folders (`<config dir>/jobs/<id>/`, resolved) of `job_ids` in `config_dir`, where
+/// Claude Code background sessions keep their scratch files (`$CLAUDE_JOB_DIR`). Only a real
+/// folder directly in that `jobs/` counts: an invalid id, a missing folder, or one that is a
+/// symlink elsewhere (or would contain the config dir itself) is left out. Nothing else in the
+/// config dir is ever a root.
+pub fn job_roots<'a>(
+    config_dir: &Path,
+    job_ids: impl IntoIterator<Item = &'a str>,
+) -> Vec<PathBuf> {
+    let (Ok(config), Ok(jobs)) = (
+        config_dir.canonicalize(),
+        config_dir.join("jobs").canonicalize(),
+    ) else {
+        return Vec::new();
+    };
+    job_ids
+        .into_iter()
+        .filter_map(|id| {
+            let real = job_path(config_dir, id)?.canonicalize().ok()?;
+            let direct = real.parent() == Some(jobs.as_path())
+                && real.file_name() == Some(std::ffi::OsStr::new(id));
+            (direct && real.is_dir() && !config.starts_with(&real)).then_some(real)
+        })
+        .collect()
+}
+
 /// The content of the regular file at `path` when it lies under one of `roots` (symlinks
 /// resolved on both sides) and is at most [`MAX_FILE`].
 pub fn read(roots: &[PathBuf], path: &str) -> Result<Vec<u8>, String> {
-    let refuse = || format!("{path} is not under this machine's repos or temp folders");
+    let refuse =
+        || format!("{path} is not under this machine's repos, temp folders or session job folders");
     let real = Path::new(path)
         .canonicalize()
         .map_err(|_| format!("no file at {path}"))?;
@@ -162,5 +191,77 @@ mod tests {
         assert!(read(&roots, &p(&repo.join("build"))).is_err());
         std::os::unix::fs::symlink(&secret, repo.join("link")).unwrap();
         assert!(read(&roots, &p(&repo.join("link"))).is_err());
+    }
+
+    /// A config dir with a current job `cur` (holding `tmp/shot.png`), a stale job `old`, and
+    /// credentials and settings at its top.
+    fn config_dir() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("claude");
+        for id in ["cur", "old"] {
+            std::fs::create_dir_all(cfg.join("jobs").join(id).join("tmp")).unwrap();
+            std::fs::write(cfg.join("jobs").join(id).join("tmp/shot.png"), b"png").unwrap();
+        }
+        std::fs::write(cfg.join(".credentials.json"), b"secret").unwrap();
+        std::fs::write(cfg.join("settings.json"), b"{}").unwrap();
+        (d, cfg)
+    }
+
+    fn s(p: &Path) -> String {
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_current_sessions_job_folder_is_read() {
+        let (_d, cfg) = config_dir();
+        let roots = job_roots(&cfg, ["cur"]);
+        let shot = cfg.join("jobs/cur/tmp/shot.png");
+        assert_eq!(read(&roots, &s(&shot)).unwrap(), b"png");
+    }
+
+    #[test]
+    fn a_stale_or_unknown_job_is_refused() {
+        let (_d, cfg) = config_dir();
+        let roots = job_roots(&cfg, ["cur", "gone", "../jobs/old", ""]);
+        assert_eq!(roots.len(), 1);
+        let err = read(&roots, &s(&cfg.join("jobs/old/tmp/shot.png"))).unwrap_err();
+        assert!(
+            err.ends_with("is not under this machine's repos, temp folders or session job folders")
+        );
+        // `jobs/` itself is never a root.
+        assert!(read(&roots, &s(&cfg.join("jobs"))).is_err());
+    }
+
+    #[test]
+    fn nothing_else_in_the_config_dir_is_read() {
+        let (_d, cfg) = config_dir();
+        let roots = job_roots(&cfg, ["cur"]);
+        assert!(read(&roots, &s(&cfg.join(".credentials.json"))).is_err());
+        assert!(read(&roots, &s(&cfg.join("settings.json"))).is_err());
+        let escape = cfg.join("jobs/cur/../../.credentials.json");
+        assert!(read(&roots, &s(&escape)).is_err());
+        let escape = cfg.join("jobs/cur/tmp/../../old/tmp/shot.png");
+        assert!(read(&roots, &s(&escape)).is_err());
+    }
+
+    #[test]
+    fn a_symlink_out_of_a_job_folder_is_refused() {
+        let (_d, cfg) = config_dir();
+        let job = cfg.join("jobs/cur");
+        std::os::unix::fs::symlink(cfg.join(".credentials.json"), job.join("tmp/creds")).unwrap();
+        std::os::unix::fs::symlink(&cfg, job.join("tmp/up")).unwrap();
+        let roots = job_roots(&cfg, ["cur"]);
+        assert!(read(&roots, &s(&job.join("tmp/creds"))).is_err());
+        assert!(read(&roots, &s(&job.join("tmp/up/settings.json"))).is_err());
+    }
+
+    #[test]
+    fn a_job_folder_that_links_elsewhere_is_not_a_root() {
+        let (_d, cfg) = config_dir();
+        std::os::unix::fs::symlink(&cfg, cfg.join("jobs/home")).unwrap();
+        std::os::unix::fs::symlink(cfg.join("jobs/cur"), cfg.join("jobs/alias")).unwrap();
+        assert!(job_roots(&cfg, ["home", "alias"]).is_empty());
+        let roots = job_roots(&cfg, ["home"]);
+        assert!(read(&roots, &s(&cfg.join("jobs/home/.credentials.json"))).is_err());
     }
 }

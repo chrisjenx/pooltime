@@ -77,6 +77,8 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.compose.LifecycleStartEffect
 import dev.pooltime.ui.components.CenteredMessage
+import dev.pooltime.ui.components.TabletopSplit
+import dev.pooltime.ui.components.imeVisible
 import dev.pooltime.ui.components.Gap
 import dev.pooltime.ui.components.LinkBanner
 import dev.pooltime.ui.components.Pill
@@ -122,11 +124,55 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
             else webLink(t)?.let { runCatching { uri.openUri(it) } }
         }
     }
-    var composer by remember { mutableStateOf(TextFieldValue(ui.reply)) }
+    var composer by remember { mutableStateOf(TextFieldValue(ui.reply, TextRange(ui.reply.length))) }
     LaunchedEffect(ui.reply) {
         if (ui.reply != composer.text) composer = TextFieldValue(ui.reply, TextRange(ui.reply.length))
     }
     val pickImage = rememberImagePicker { vm.addImage(it.ext, it.base64) }
+    val typing = imeVisible()
+    val composerBox: @Composable (Modifier) -> Unit = { mod ->
+        if (s != null) {
+            val canReply = ui.machine?.capabilities?.contains(Capability.REPLY) != false
+            val canImages = ui.machine?.capabilities?.contains(Capability.IMAGES) == true
+            Composer(
+                value = composer,
+                onValue = {
+                    composer = it
+                    vm.onComposer(it.text, it.selection.end)
+                },
+                suggestions = ui.suggestions,
+                onPick = { sug -> vm.pick(sug)?.let { (t, c) -> composer = TextFieldValue(t, TextRange(c)) } },
+                images = ui.images,
+                onRemoveImage = vm::removeImage,
+                onAttach = if (canImages) pickImage else null,
+                busy = ui.busy,
+                enabled = canReply && !ui.gone,
+                hint = when {
+                    ui.gone -> "This session is no longer in the fleet"
+                    !canReply -> "This machine's agent can't take replies (update pooltime there)"
+                    s.state == SessionState.Blocked -> "Answer ${s.name}…"
+                    else -> "Message, / for commands, @ for files"
+                },
+                onSend = {
+                    haptics.confirm()
+                    vm.sendReply()
+                },
+                title = "Reply to ${s.name}",
+                modifier = mod,
+                top = {
+                    val q = transcript.question
+                    val p = transcript.plan
+                    if (q != null || p != null) {
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            if (q != null) QuestionCard(q, ui.busy) { haptics.confirm(); vm.answer(it) }
+                            else if (p != null) PlanCard(p, ui.busy, links) { haptics.confirm(); vm.answer(it) }
+                        }
+                    }
+                },
+            )
+        }
+    }
+    val screen: @Composable (Boolean) -> Unit = { withComposer ->
     Scaffold(
         topBar = {
             Column {
@@ -134,7 +180,8 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                     title = {
                         Column {
                             Text(s?.name ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (s != null) {
+                            // Compact while typing (D52): one line, a lower bar, no banner.
+                            if (s != null && !typing) {
                                 Text(
                                     stateLabel(s) + " · " + s.machine + " · " + tilde(startDir(s)),
                                     style = MaterialTheme.typography.labelMedium,
@@ -170,52 +217,14 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                             }
                         }
                     },
+                    expandedHeight = if (typing) 48.dp else TopAppBarDefaults.TopAppBarExpandedHeight,
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
-                LinkBanner(if (transcript.unsupported) ui.link else transcript.link) {}
+                if (!typing) LinkBanner(if (transcript.unsupported) ui.link else transcript.link) {}
             }
         },
         snackbarHost = { SnackbarHost(snackbar) },
-        bottomBar = {
-            if (s != null) {
-                val canReply = ui.machine?.capabilities?.contains(Capability.REPLY) != false
-                val canImages = ui.machine?.capabilities?.contains(Capability.IMAGES) == true
-                Composer(
-                    value = composer,
-                    onValue = {
-                        composer = it
-                        vm.onComposer(it.text, it.selection.end)
-                    },
-                    suggestions = ui.suggestions,
-                    onPick = { sug -> vm.pick(sug)?.let { (t, c) -> composer = TextFieldValue(t, TextRange(c)) } },
-                    images = ui.images,
-                    onRemoveImage = vm::removeImage,
-                    onAttach = if (canImages) pickImage else null,
-                    busy = ui.busy,
-                    enabled = canReply && !ui.gone,
-                    hint = when {
-                        ui.gone -> "This session is no longer in the fleet"
-                        !canReply -> "This machine's agent can't take replies (update pooltime there)"
-                        s.state == SessionState.Blocked -> "Answer ${s.name}…"
-                        else -> "Message, / for commands, @ for files"
-                    },
-                    onSend = {
-                        haptics.confirm()
-                        vm.sendReply()
-                    },
-                    top = {
-                        val q = transcript.question
-                        val p = transcript.plan
-                        if (q != null || p != null) {
-                            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                                if (q != null) QuestionCard(q, ui.busy) { haptics.confirm(); vm.answer(it) }
-                                else if (p != null) PlanCard(p, ui.busy, links) { haptics.confirm(); vm.answer(it) }
-                            }
-                        }
-                    },
-                )
-            }
-        },
+        bottomBar = { if (withComposer) composerBox(Modifier) },
     ) { pad ->
         if (s == null) {
             CenteredMessage(if (ui.gone) "Session gone" else "Loading…", if (ui.gone) "It was removed or its machine went offline." else null, loading = !ui.gone)
@@ -232,6 +241,8 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
         }
         TranscriptList(transcript, links, vm::loadOlder, vm::loadSubagent, Modifier.padding(pad).fillMaxSize())
     }
+    }
+    TabletopSplit(normal = { screen(true) }, top = { screen(false) }, bottom = { composerBox(Modifier.fillMaxSize()) })
     if (info && s != null) {
         ModalBottomSheet(onDismissRequest = { info = false }) {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) { SessionInfo(s, ui) }

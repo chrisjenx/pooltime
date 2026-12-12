@@ -75,4 +75,10 @@ class MarkdownTest {
         assertEquals("let x = \"hi\"; // note\n42", t.joinToString("") { it.text })
         assertEquals("# c\necho \"x", highlight("# c\necho \"x", "sh").joinToString("") { it.text })
     }
+
+    @Test
+    fun quoteReplyQuotesEachLineAfterTheDraft() {
+        assertEquals("> one\n>\n> two\n\n", dev.pooltime.core.markdown.quoteReply("", "one\n\ntwo\n"))
+        assertEquals("hi\n\n> a\n\n", dev.pooltime.core.markdown.quoteReply("hi  \n", "a"))
+    }
 }

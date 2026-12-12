@@ -1,0 +1,187 @@
+package dev.pooltime.ui.components
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.adaptive.currentWindowAdaptiveInfo
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.navigationevent.NavigationEventInfo
+import androidx.navigationevent.compose.NavigationBackHandler
+import androidx.navigationevent.compose.rememberNavigationEventState
+
+/** Whether the soft keyboard is up (to tighten the chrome around a composer, D52). */
+@Composable
+fun imeVisible(): Boolean = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+/** A composer can grow to this share of the window's height, then it scrolls (D52). */
+private const val COMPOSER_MAX_FRACTION = 0.4f
+
+/**
+ * The text box of a composer: no outline or label padding, grows with its text up to 40 % of the
+ * window height, then scrolls; [onExpand] (shown once there are a few lines) opens the full-screen
+ * editor on the same text.
+ */
+@Composable
+fun ComposerField(
+    value: TextFieldValue,
+    onValue: (TextFieldValue) -> Unit,
+    hint: String,
+    enabled: Boolean,
+    onExpand: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val maxHeight = with(density) { (LocalWindowInfo.current.containerSize.height * COMPOSER_MAX_FRACTION).toDp() }.coerceAtLeast(96.dp)
+    var lines by remember { mutableIntStateOf(1) }
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = modifier,
+    ) {
+        Box {
+            BasicTextField(
+                value = value,
+                onValueChange = onValue,
+                enabled = enabled,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                onTextLayout = { lines = it.lineCount },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp, max = maxHeight)
+                    .padding(start = 14.dp, end = if (onExpand != null && lines >= 3) 40.dp else 14.dp, top = 10.dp, bottom = 10.dp),
+                decorationBox = { inner ->
+                    Box(contentAlignment = Alignment.CenterStart) {
+                        if (value.text.isEmpty()) {
+                            Text(hint, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        inner()
+                    }
+                },
+            )
+            if (onExpand != null && lines >= 3) {
+                TextButton(
+                    onClick = onExpand,
+                    modifier = Modifier.align(Alignment.TopEnd).semantics { contentDescription = "Expand the editor" },
+                ) { Text("⤢", style = MaterialTheme.typography.titleMedium) }
+            }
+        }
+    }
+}
+
+/**
+ * The full-screen editor for long replies (D52), on the same text and cursor as the composer it
+ * came from. Closing it keeps the text in the composer; [onSend] sends from here.
+ */
+@Composable
+fun FullScreenEditor(
+    title: String,
+    value: TextFieldValue,
+    onValue: (TextFieldValue) -> Unit,
+    canSend: Boolean,
+    onSend: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false)) {
+        Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onClose) { Icon(Icons.Default.Close, "Close the editor") }
+                    Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = onSend, enabled = canSend) { Text("Send") }
+                }
+                val focus = remember { FocusRequester() }
+                LaunchedEffect(Unit) { focus.requestFocus() }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValue,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp).focusRequester(focus),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Tabletop posture (a foldable half open and lying flat, D47): [top] above the fold and [bottom]
+ * (the composer) below it, so the conversation is read on the upright half and typed on the flat
+ * half. Anywhere else: [normal].
+ */
+@Composable
+fun TabletopSplit(
+    normal: @Composable () -> Unit,
+    top: @Composable () -> Unit,
+    bottom: @Composable () -> Unit,
+) {
+    val posture = currentWindowAdaptiveInfo().windowPosture
+    val hinge = posture.hingeList.firstOrNull { !it.isVertical && it.isSeparating }
+    if (!posture.isTabletop || hinge == null) {
+        normal()
+        return
+    }
+    var originY by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    val above = with(density) { (hinge.bounds.top - originY).coerceAtLeast(0f).toDp() }
+    val gap = with(density) { hinge.bounds.height.toDp() }
+    Column(Modifier.fillMaxSize().onGloballyPositioned { originY = it.positionInWindow().y.toInt() }) {
+        Box(Modifier.fillMaxWidth().height(above)) { top() }
+        Spacer(Modifier.height(gap))
+        Box(Modifier.fillMaxWidth().weight(1f)) { bottom() }
+    }
+}
+
+/**
+ * Back (system back, predictive back, iOS swipe) closes something on this screen first while
+ * [enabled], such as an open search (D49). Composed last wins, like any back handler.
+ */
+@Composable
+fun BackPress(enabled: Boolean, onBack: () -> Unit) {
+    val state = rememberNavigationEventState(NavigationEventInfo.None)
+    NavigationBackHandler(state = state, isBackEnabled = enabled, onBackCompleted = onBack)
+}

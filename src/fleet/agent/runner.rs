@@ -612,7 +612,17 @@ async fn handle(
             Ok(done(session_id))
         }
         Command::ReadFile { path } => {
-            let roots = super::files::roots(cfg);
+            let mut roots = super::files::roots(cfg);
+            // Plus the job folders of the sessions this machine reports now. An agent runs
+            // sessions in one Claude config dir; `job_roots` takes the dir, so more would each
+            // add their own.
+            match cli.job_ids().await {
+                Ok(ids) => roots.extend(super::files::job_roots(
+                    &cli.resolved_config_dir(),
+                    ids.iter().map(String::as_str),
+                )),
+                Err(e) => tracing::warn!("claude agents failed: {e:#}"),
+            }
             let path = path.clone();
             let bytes = tokio::task::spawn_blocking(move || super::files::read(&roots, &path))
                 .await?

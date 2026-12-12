@@ -1,0 +1,24 @@
+-- What the user was typing in a composer, so it survives navigation, rotation and process death.
+-- key: "session:<id>", "chat:<id>" or "new-session". Deleted only when a send succeeds.
+CREATE TABLE draft (
+    key TEXT NOT NULL PRIMARY KEY,
+    text TEXT NOT NULL,
+    -- JSON array of {"id", "type", "data"} (base64, downscaled on the device).
+    images TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL
+);
+
+draft:
+SELECT * FROM draft WHERE key = ?;
+
+saveDraft:
+INSERT OR REPLACE INTO draft(key, text, images, updated_at) VALUES (?, ?, ?, ?);
+
+deleteDraft:
+DELETE FROM draft WHERE key = ?;
+
+deleteAllDrafts:
+DELETE FROM draft;
+
+draftKeys:
+SELECT key FROM draft ORDER BY key;

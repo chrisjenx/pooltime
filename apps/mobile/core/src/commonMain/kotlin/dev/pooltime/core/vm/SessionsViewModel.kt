@@ -10,8 +10,11 @@ import dev.pooltime.core.sessions.Filter
 import dev.pooltime.core.sessions.Section
 import dev.pooltime.core.sessions.ViewMode
 import dev.pooltime.core.sessions.counts
+import dev.pooltime.core.sessions.freeze
 import dev.pooltime.core.sessions.sections
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -54,10 +57,23 @@ class SessionsViewModel(private val repo: SessionsRepository) : ViewModel() {
     /** One-off messages for a snackbar (command results and failures). */
     val messages: SharedFlow<String> = _messages
 
-    val ui: StateFlow<SessionsUi> = combine(repo.state, prefs) { s, p ->
+    /** True while a finger is on the list, it scrolls, or did so in the last [THAW_MS] (D50). */
+    private val holding = MutableStateFlow(false)
+    private var thaw: Job? = null
+    private var shown: List<Section> = emptyList()
+    private var shownFor: Triple<ViewMode, String, Set<String>>? = null
+
+    val ui: StateFlow<SessionsUi> = combine(repo.state, prefs, holding) { s, p, hold ->
         val snap = s.snapshot
+        val fresh = snap?.let { sections(it, Filter.parse(p.query), p.mode) }.orEmpty()
+        // Rows never move under the finger: frozen, the shown layout stays and only row data updates.
+        // A change the user made (grouping, search) always applies at once.
+        val key = Triple(p.mode, p.query, p.collapsed)
+        val secs = freeze(shown, fresh, frozen = hold && key == shownFor)
+        shown = secs
+        shownFor = key
         SessionsUi(
-            sections = snap?.let { sections(it, Filter.parse(p.query), p.mode) }.orEmpty(),
+            sections = secs,
             counts = snap?.let(::counts) ?: Counts(),
             link = s.link,
             loaded = snap != null,
@@ -74,6 +90,22 @@ class SessionsViewModel(private val repo: SessionsRepository) : ViewModel() {
 
     init {
         repo.start()
+    }
+
+    /**
+     * The list is being touched or scrolled ([active]), or was released: the order freezes at once
+     * and thaws [THAW_MS] after the last release, so a tap lands on the row that was on screen.
+     */
+    fun onListInteraction(active: Boolean) {
+        thaw?.cancel()
+        if (active) {
+            holding.value = true
+        } else {
+            thaw = viewModelScope.launch {
+                delay(THAW_MS)
+                holding.value = false
+            }
+        }
     }
 
     fun setMode(m: ViewMode) = prefs.update { it.copy(mode = m) }
@@ -119,4 +151,8 @@ class SessionsViewModel(private val repo: SessionsRepository) : ViewModel() {
 
     /** The row goes at once (the repository applies it); it comes back if the server refuses. */
     fun remove(s: FleetSession) = act("Removed ${s.name}") { repo.removeSession(s.sessionId) }
+
+    companion object {
+        const val THAW_MS = 1_500L
+    }
 }
