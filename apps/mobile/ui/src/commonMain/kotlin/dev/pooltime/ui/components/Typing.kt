@@ -77,12 +77,12 @@ fun windowShare(fraction: Float, max: Dp, min: Dp = 72.dp): Dp {
     return h.coerceIn(min, max.coerceAtLeast(min))
 }
 
-/** A composer can grow to this share of the window's height, then it scrolls (D52). */
+/** A composer can grow to this share of the window's height above the keyboard, then it scrolls (D52). */
 private const val COMPOSER_MAX_FRACTION = 0.4f
 
 /**
  * The text box of a composer: no outline or label padding, grows with its text up to 40 % of the
- * window height, then scrolls; [onExpand] (shown once there are a few lines) opens the full-screen
+ * window height above the keyboard, then scrolls; [onExpand] (shown once there are a few lines) opens the full-screen
  * editor on the same text.
  */
 @Composable
@@ -94,8 +94,9 @@ fun ComposerField(
     onExpand: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    val density = LocalDensity.current
-    val maxHeight = with(density) { (LocalWindowInfo.current.containerSize.height * COMPOSER_MAX_FRACTION).toDp() }.coerceAtLeast(96.dp)
+    // Of the height above the keyboard: with the keyboard up (and large fonts) 40 % of the whole
+    // window left the conversation a sliver.
+    val maxHeight = windowShare(COMPOSER_MAX_FRACTION, max = Dp.Infinity, min = 96.dp)
     var lines by remember { mutableIntStateOf(1) }
     Surface(
         shape = MaterialTheme.shapes.large,
