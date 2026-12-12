@@ -573,3 +573,58 @@ fn a_start_answer_offers_its_row_only_when_it_is_that_session() {
     other_job.job_id = "ffff0000".into();
     assert!(msg(Some("s1"), other_job).is_none(), "another job's row");
 }
+
+fn opening_screen(app: &App, s: &FleetSession, w: &super::relay::Waiting) -> String {
+    let (width, height) = (100, 24);
+    let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+    term.draw(|f| super::ui::render_opening(f, app, s, w))
+        .unwrap();
+    let buf = term.backend().buffer();
+    (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn the_opening_screen_shows_what_is_known_and_how_the_opening_goes() {
+    use super::relay::{Phase, Waiting};
+    use std::time::Duration;
+    let a = app();
+    let mut s = a.snap.sessions[0].clone();
+    s.info.cwd = "/r/app".into();
+    let quick = Waiting {
+        since: Duration::from_millis(300),
+        phase: Phase::Connecting,
+    };
+    let got = opening_screen(&a, &s, &quick);
+    for want in [
+        "SSE:RVRoutes",
+        "laptop · /r/app",
+        "Needs input",
+        "Do you approve the design?",
+        "#3771",
+        "Connecting to laptop…",
+        "esc to go back",
+    ] {
+        assert!(got.contains(want), "{want:?} in\n{got}");
+    }
+    assert!(!got.contains("0s"), "no time before a second:\n{got}");
+    let slow = Waiting {
+        since: Duration::from_millis(3400),
+        phase: Phase::Attaching,
+    };
+    let got = opening_screen(&a, &s, &slow);
+    assert!(got.contains("Attaching on laptop… 3s"), "{got}");
+    let fitting = Waiting {
+        phase: Phase::Fitting,
+        ..slow
+    };
+    assert!(opening_screen(&a, &s, &fitting).contains("Fitting it to this window…"));
+}

@@ -57,7 +57,7 @@ pub fn whole_len(buf: &[u8]) -> usize {
 
 /// `buf` in pieces: each escape sequence alone, text between them; the last piece may be an
 /// unfinished sequence.
-fn pieces(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub fn pieces(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut i = 0;
     std::iter::from_fn(move || {
         if i >= buf.len() {
@@ -93,9 +93,13 @@ pub enum Kind {
     Osc,
     /// A DCS reply such as XTVERSION's `DCS > | name ST` (asked with `CSI > q`, `DCS + q`, …).
     Dcs,
+    /// A window or cell size in pixels or cells, `CSI 4|6|8 ; … t` (asked with `CSI 14|16|18 t`).
+    Window,
+    /// A kitty graphics reply, `APC G … ST` (asked with a kitty graphics query, `a=q`).
+    Apc,
 }
 
-const KINDS: usize = 7;
+const KINDS: usize = 9;
 
 /// A CSI's parameter bytes and final byte; None for anything else (or one cut short).
 fn csi(seq: &[u8]) -> Option<(&[u8], u8)> {
@@ -117,21 +121,19 @@ pub fn reply_kind(seq: &[u8]) -> Option<Kind> {
     if seq.starts_with(b"\x1bP") {
         return Some(Kind::Dcs);
     }
+    if seq.starts_with(b"\x1b_") {
+        return Some(Kind::Apc);
+    }
     let (params, fin) = csi(seq)?;
     let private = params.first() == Some(&b'?');
+    let numbers = |p: &[u8]| p.iter().all(|c| c.is_ascii_digit() || *c == b';');
     match fin {
         b'c' if private => Some(Kind::Da1),
         b'c' if params.first() == Some(&b'>') => Some(Kind::Da2),
         b'u' if private => Some(Kind::Kitty),
         b'y' if private && params.ends_with(b"$") => Some(Kind::Mode),
-        b'R' if params
-            .strip_prefix(b"?")
-            .unwrap_or(params)
-            .iter()
-            .all(|c| c.is_ascii_digit() || *c == b';') =>
-        {
-            Some(Kind::Cpr)
-        }
+        b'R' if numbers(params.strip_prefix(b"?").unwrap_or(params)) => Some(Kind::Cpr),
+        b't' if numbers(params) && params.contains(&b';') => Some(Kind::Window),
         _ => None,
     }
 }
@@ -147,6 +149,13 @@ fn query_kind(seq: &[u8]) -> Option<Kind> {
     if let Some(body) = seq.strip_prefix(b"\x1bP") {
         return (body.starts_with(b"$q") || body.starts_with(b"+q")).then_some(Kind::Dcs);
     }
+    if let Some(body) = seq.strip_prefix(b"\x1b_G") {
+        let keys = body.split(|&b| b == b';').next().unwrap_or_default();
+        return keys
+            .split(|&b| b == b',')
+            .any(|kv| kv == b"a=q")
+            .then_some(Kind::Apc);
+    }
     let (params, fin) = csi(seq)?;
     match (fin, params) {
         (b'c', b"" | b"0") => Some(Kind::Da1),
@@ -155,8 +164,16 @@ fn query_kind(seq: &[u8]) -> Option<Kind> {
         (b'u', b"?") => Some(Kind::Kitty),
         (b'p', p) if p.ends_with(b"$") => Some(Kind::Mode),
         (b'q', b">" | b">0") => Some(Kind::Dcs),
+        (b't', b"14" | b"16" | b"18" | b"14;2") => Some(Kind::Window),
         _ => None,
     }
+}
+
+/// Whether `seq` (one whole sequence a session wrote) is a terminal query whose answer does
+/// not depend on what is on screen, so it can go to the terminal ahead of output held back:
+/// every query [`Queries`] knows except the cursor position.
+pub fn early_query(seq: &[u8]) -> bool {
+    query_kind(seq).is_some_and(|k| k != Kind::Cpr)
 }
 
 /// How long after a session asks something its reply is let through to it, even while
@@ -365,6 +382,35 @@ mod tests {
     }
 
     #[test]
+    fn only_queries_answered_whatever_the_screen_go_early() {
+        for q in [
+            &b"\x1b[c"[..],
+            b"\x1b[>c",
+            b"\x1b[>q",
+            b"\x1b[?u",
+            b"\x1b[?2026$p",
+            b"\x1b]11;?\x1b\\",
+            b"\x1b]7501;?\x07",
+            b"\x1bP+q544e\x1b\\",
+            b"\x1b[16t",
+            b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
+        ] {
+            assert!(early_query(q), "{q:?}");
+        }
+        for not in [
+            &b"\x1b[6n"[..],
+            b"\x1b[?6n",
+            b"\x1b[?2026h",
+            b"\x1b]11;rgb:0/0/0\x07",
+            b"\x1b[38;2;1;2;3m",
+            b"\x1b_Gi=31,a=T;AAAA\x1b\\",
+            b"\x1b[8;24;80t",
+        ] {
+            assert!(!early_query(not), "{not:?}");
+        }
+    }
+
+    #[test]
     fn queries_are_read_off_the_output_even_when_cut() {
         let t = Instant::now();
         let mut q = Queries::default();
@@ -382,6 +428,8 @@ mod tests {
             assert!(q.asked(k, t), "{k:?}");
         }
         assert!(!q.asked(Kind::Da2, t));
+        q.saw(b"\x1b[16t\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\", t);
+        assert!(q.asked(Kind::Window, t) && q.asked(Kind::Apc, t));
         // Setting a colour, a title or a mode asks nothing.
         let mut q = Queries::default();
         q.saw(
@@ -407,6 +455,8 @@ mod tests {
         (b"\x1bP>|iTerm2 3.6.1\x1b\\", true),
         (b"\x1b[>0;95;0c", true),
         (b"\x1b[?2026;2$y", true),
+        (b"\x1b[6;18;9t", true),
+        (b"\x1b_Gi=31;OK\x1b\\", true),
         (b"\x1b[3~", false),
         (b"\x1b[13;2u", false),
         (b"\x1b", false),
@@ -458,7 +508,8 @@ mod tests {
         let t = Instant::now();
         let mut q = Queries::default();
         q.saw(
-            b"\x1b]11;?\x1b\\\x1b]10;?\x07\x1b[c\x1b[>c\x1b[6n\x1b[?u\x1b[>q\x1b[?2026$p",
+            b"\x1b]11;?\x1b\\\x1b]10;?\x07\x1b[c\x1b[>c\x1b[6n\x1b[?u\x1b[>q\x1b[?2026$p\
+              \x1b[16t\x1b_Gi=31,a=q;AAAA\x1b\\",
             t,
         );
         for cut in 0..=data.len() {

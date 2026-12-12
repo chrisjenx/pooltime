@@ -615,17 +615,13 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         ui::render(f, app, Instant::now(), now_ms());
     })?;
     app.opening = None;
-    // The session sets its own keyboard modes.
+    // The session sets its own keyboard modes. Mouse reporting goes off first: reports sent
+    // while the terminal is not raw would be echoed onto the screen.
     enhance_keys(false);
+    execute!(io::stdout(), DisableMouseCapture)?;
     disable_raw_mode()?;
-    // The list stays on screen until the session has drawn (the relay ends this update).
-    io::stdout().write_all(relay::SYNC_BEGIN)?;
-    execute!(
-        io::stdout(),
-        DisableMouseCapture,
-        LeaveAlternateScreen,
-        cursor::Show
-    )?;
+    // The list, then the opening screen, stays up until the session has drawn; the relay
+    // shows it in one synchronized frame.
     let started = Instant::now();
     let launch = match spare {
         Some(spare) => relay::Launch::Spare {
@@ -642,7 +638,11 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     let session = format!("{}/{}", s.machine, s.info.job_id);
     // An earlier attach of this session that never left is not left beside the new one.
     relay::reap_stuck(&session);
-    let res = relay::attach(launch, &session, links.as_deref());
+    let mut opening = |w: &relay::Waiting| -> io::Result<()> {
+        term.draw(|f| ui::render_opening(f, app, s, w))?;
+        Ok(())
+    };
+    let res = relay::attach(launch, &session, links.as_deref(), Some(&mut opening));
     let back = Instant::now();
     // A session that ends at once could not be opened: say why instead of flashing back.
     let quick_exit = match &res {
