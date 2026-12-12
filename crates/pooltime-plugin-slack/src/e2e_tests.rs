@@ -339,6 +339,9 @@ async fn a_waiting_session_gets_a_card_and_a_button_answers_it() {
         h.replies.lock().unwrap()[0],
         ("s1".to_string(), "B (Recommended)".to_string())
     );
+    // The plugin acks before it handles the click, but the fake socket records that ack on its
+    // own task, so the reply can be seen first.
+    until("the ack", || !h.acks.lock().unwrap().is_empty()).await;
     assert!(h.acks.lock().unwrap()[0].contains("\"e1\""));
     until("the card's deletion", || {
         h.slack

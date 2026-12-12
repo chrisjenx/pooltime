@@ -543,7 +543,9 @@ async fn a_failed_restart_keeps_the_old_generation_serving() {
         wait_for("generation 1 to become active", || {
             h.state().is_some_and(|s| s["generation"] == 1)
         });
-        // The next generation cannot open the database (generation 1 keeps its open file).
+        // The next generation cannot open the database (generation 1 keeps its open file). The
+        // header check in `Store::open` makes this deterministic: SQLite alone would open the junk
+        // through generation 1's live `-wal` whenever that holds page 1.
         let junk = h.pt().join("junk.db");
         std::fs::write(&junk, vec![0x5a; 8192]).unwrap();
         std::fs::rename(&junk, h.pt().join("pooltime.db")).unwrap();

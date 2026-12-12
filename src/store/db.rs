@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::fs::OpenOptions;
+use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,27 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// The 16 bytes every SQLite database file starts with.
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// Refuse a file at the db path that is not a SQLite database before SQLite sees it. SQLite only
+/// checks the header when it reads page 1 from the main file: if a `-wal` from the database that
+/// used to be at this path is still live (another process has it open) and holds page 1, the
+/// foreign file opens and migrates "fine" through that WAL, and a later checkpoint writes pages
+/// into it. An empty file (new database) and a never-written, all-zero header pass.
+fn check_header(path: &Path) -> anyhow::Result<()> {
+    let mut f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut head = Vec::with_capacity(SQLITE_MAGIC.len());
+    f.by_ref()
+        .take(SQLITE_MAGIC.len() as u64)
+        .read_to_end(&mut head)
+        .with_context(|| format!("read {}", path.display()))?;
+    if head.is_empty() || head == SQLITE_MAGIC || head.iter().all(|&b| b == 0) {
+        return Ok(());
+    }
+    bail!("{} is not a SQLite database", path.display())
+}
+
 /// Tighten the db and its `-wal`/`-shm` files to 0600 (those that exist).
 fn lock_down(path: &Path) -> anyhow::Result<()> {
     for p in [
@@ -62,6 +84,7 @@ impl Store {
             .mode(0o600)
             .open(path)
             .with_context(|| format!("create {}", path.display()))?;
+        check_header(path)?;
 
         let mut conn =
             Connection::open(path).with_context(|| format!("open database {}", path.display()))?;
@@ -378,6 +401,29 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!((row.cwd_hash, row.client), (None, None));
+    }
+
+    #[test]
+    fn open_refuses_a_foreign_file_even_while_a_live_wal_covers_it() {
+        // A file that is not a SQLite database replaced the db while another store still has it
+        // open. SQLite would read page 1 (and every other page the live writer has in its WAL)
+        // from the old `-wal`, so the foreign file opened "fine", and a later checkpoint would have
+        // written pages into it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pooltime.db");
+        let live = Store::open(&path).unwrap();
+        assert!(sidecar(&path, "-wal").metadata().unwrap().len() > 0);
+        let junk = dir.path().join("junk.db");
+        std::fs::write(&junk, vec![0x5a; 8192]).unwrap();
+        std::fs::rename(&junk, &path).unwrap();
+        let err = Store::open(&path)
+            .err()
+            .expect("a foreign file must not open");
+        assert!(
+            format!("{err:#}").contains("not a SQLite database"),
+            "{err:#}"
+        );
+        drop(live);
     }
 
     #[test]
