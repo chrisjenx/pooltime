@@ -73,6 +73,30 @@ final class JoinFlowUITests: XCTestCase {
         }
     }
 
+    /// With `POOLTIME_UITEST_QUICK_ACTION` set (an already joined app): the home-screen quick action
+    /// "New chat" opens a chat.
+    func testQuickActionNewChat() throws {
+        guard env["POOLTIME_UITEST_QUICK_ACTION"] != nil else { throw XCTSkip("POOLTIME_UITEST_QUICK_ACTION is not set") }
+        let app = XCUIApplication()
+        app.launch()
+        allowNotifications()
+        XCUIDevice.shared.press(.home)
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        // A fresh install may sit only in the App Library (the last page); look page by page.
+        func hittableIcon() -> XCUIElement? {
+            springboard.descendants(matching: .icon).matching(identifier: "pooltime").allElementsBoundByIndex.first { $0.isHittable }
+        }
+        var icon = hittableIcon()
+        for _ in 0..<4 where icon == nil { springboard.swipeLeft(); sleep(1); icon = hittableIcon() }
+        guard let icon else { return XCTFail("pooltime icon not found on the home screen") }
+        icon.press(forDuration: 1.5)
+        let action = springboard.buttons["New chat"].firstMatch
+        XCTAssertTrue(action.waitForExistence(timeout: 5), "no New chat quick action")
+        action.tap()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        XCTAssertTrue(app.staticTexts["Ask anything"].waitForExistence(timeout: 10), "the quick action did not open a new chat")
+    }
+
     /// With `POOLTIME_UITEST_CHAT` (a message) set, open the Chat tab, start a conversation, send
     /// the message and wait for the streamed answer (the server must be inside a pool, or fake one).
     private func chat(_ app: XCUIApplication) throws {
