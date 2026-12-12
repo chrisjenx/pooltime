@@ -40,7 +40,6 @@ import dev.pooltime.core.Incoming
 import dev.pooltime.core.NewTarget
 import dev.pooltime.core.Shared
 import dev.pooltime.core.chat.ChatRepository
-import dev.pooltime.core.drafts.Draft
 import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.withShared
 import dev.pooltime.core.drafts.DraftStore
@@ -142,7 +141,7 @@ private fun Main() {
             }
             NewTarget.Chat -> {
                 val id = newChat()
-                shared?.let { drafts.update(DraftKeys.chat(id), Draft().withShared(it, session = false)) }
+                shared?.let { drafts.update(DraftKeys.chat(id), drafts.load(DraftKeys.chat(id)).withShared(it, session = false)) }
                 drafts.flush()
                 go(Route.Chat(id))
             }

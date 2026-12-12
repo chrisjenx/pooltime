@@ -162,4 +162,21 @@ class ChatTest {
         assertEquals(listOf(b), chat.search("lookahead").map { it.id })
         assertEquals(emptyList(), chat.search("nothing like this"))
     }
+
+    @Test
+    fun anUntouchedNewChatIsReusedInsteadOfPilingUp() = runTest {
+        val store = CredentialStore(MemoryStore()).apply { save(creds) }
+        val conn = ConnectionRepository(store) { s, _, t -> FleetApi(testEngine(testScheduler) { respond("", HttpStatusCode.NotFound) }, s, t) }
+        var n = 0
+        val chat = ChatRepository(testDriver(), conn, Preferences(MemoryStore()), backgroundScope, clock = { 1_000L + n }, newId = { "id${n++}" })
+        val a = chat.newConversation("m1")
+        assertEquals(a, chat.newConversation("m2"))
+        assertEquals("m2", chat.conversation(a)!!.model)
+        chat.send(a, "hello")
+        runCurrent()
+        val b = chat.newConversation("m2")
+        assertTrue(b != a)
+        chat.rename(b, "Kept")
+        assertTrue(chat.newConversation("m2") !in listOf(a, b))
+    }
 }

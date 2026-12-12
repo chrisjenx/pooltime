@@ -105,10 +105,19 @@ class ChatRepository(
         return parseModels(api.poolGet("v1/models"))
     }
 
+    /**
+     * A new conversation, or the newest untouched one (nothing sent, not renamed), brought to the
+     * top: tapping "New chat" or the shortcut again does not pile up empty chats.
+     */
     fun newConversation(model: String): String {
-        val id = newId()
         val now = clock()
-        q.insertConversation(id, "New chat", model, now, now)
+        q.untouchedConversation(NEW_TITLE).executeAsOneOrNull()?.let { id ->
+            q.setModel(model, id)
+            q.touchConversation(now, id)
+            return id
+        }
+        val id = newId()
+        q.insertConversation(id, NEW_TITLE, model, now, now)
         return id
     }
 
@@ -235,5 +244,9 @@ class ChatRepository(
                 if (jobs[conversationId] === me) jobs.remove(conversationId)
             }
         }
+    }
+
+    private companion object {
+        const val NEW_TITLE = "New chat"
     }
 }

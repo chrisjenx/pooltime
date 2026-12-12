@@ -38,6 +38,12 @@ UPDATE conversation SET pinned = ? WHERE id = ?;
 conversation:
 SELECT * FROM conversation WHERE id = ?;
 
+-- The newest untouched "New chat" (no messages, not renamed or pinned): starting another reuses it.
+untouchedConversation:
+SELECT id FROM conversation
+WHERE title = :title AND pinned = 0 AND id NOT IN (SELECT conversation_id FROM message)
+ORDER BY updated_at DESC LIMIT 1;
+
 insertConversation:
 INSERT INTO conversation(id, title, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?);
 
