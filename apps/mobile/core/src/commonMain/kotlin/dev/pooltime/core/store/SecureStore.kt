@@ -1,6 +1,7 @@
 package dev.pooltime.core.store
 
 import dev.pooltime.core.proto.FleetJson
+import dev.pooltime.core.net.ServerTrust
 import kotlinx.serialization.Serializable
 
 /** Small secrets on the device: Android Keystore-backed on Android, the Keychain on iOS. */
@@ -26,14 +27,20 @@ class MemoryStore : SecureStore {
 @Serializable
 data class Credentials(
     val server: String,
-    /** Lowercase hex SHA-256 of the server certificate's DER: the only certificate trusted. */
+    /** Lowercase hex SHA-256 of the server certificate's DER: the only certificate trusted. Empty under system trust. */
     val fingerprint: String,
     val token: String,
     val name: String,
     /** `view` or `admin`. */
     val role: String,
+    /** `system` for a system-trust join code; absent (records from before it too) means pinned. */
+    val trust: String? = null,
 ) {
     val isAdmin: Boolean get() = role == "admin"
+
+    /** How this server is trusted; anything but an explicit `system` pins [fingerprint]. */
+    val serverTrust: ServerTrust
+        get() = if (trust == ServerTrust.SYSTEM) ServerTrust.System else ServerTrust.Pinned(fingerprint)
 
     override fun toString(): String = "Credentials(server=$server, name=$name, role=$role, token=<redacted>)"
 }

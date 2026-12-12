@@ -14,8 +14,11 @@ pub struct AgentConfig {
     /// A credential: never logged (see `Debug`).
     pub token: String,
     pub machine: String,
-    /// Pinned server certificate.
+    /// Pinned server certificate (read only under `trust = "pinned"`; its folder is the fleet dir).
     pub cert: PathBuf,
+    /// How the server is trusted: absent (pinned to `cert`) unless the join code said `system`.
+    #[serde(default, skip_serializing_if = "crate::fleet::tls::Trust::is_pinned")]
+    pub trust: crate::fleet::tls::Trust,
     #[serde(default = "default_claude")]
     pub claude: Vec<String>,
     /// Claude Code config dir when it isn't `~/.claude`; passed as `CLAUDE_CONFIG_DIR`.
@@ -113,6 +116,7 @@ impl AgentConfig {
             token,
             machine,
             cert,
+            trust: Default::default(),
             claude: default_claude(),
             claude_config_dir: None,
             ssh: None,
@@ -294,6 +298,27 @@ mod tests {
         assert!(c.enabled);
         assert_eq!((c.worktree_idle_hours, c.interval_minutes), (72, 30));
         assert_eq!(c.caches[0].max_gb, 20.0);
+    }
+
+    #[test]
+    fn trust_is_pinned_unless_saved_as_system_and_old_files_stay_pinned() {
+        use crate::fleet::tls::Trust;
+        let dir = tempfile::tempdir().unwrap();
+        let c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        c.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
+        // A pinned agent.toml is byte-for-byte what earlier versions wrote: no `trust` key.
+        assert!(!text.contains("trust"), "{text}");
+        assert_eq!(AgentConfig::load(dir.path()).unwrap().trust, Trust::Pinned);
+        AgentConfig {
+            trust: Trust::System,
+            ..c
+        }
+        .save(dir.path())
+        .unwrap();
+        let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
+        assert!(text.contains(r#"trust = "system""#), "{text}");
+        assert_eq!(AgentConfig::load(dir.path()).unwrap().trust, Trust::System);
     }
 
     #[test]

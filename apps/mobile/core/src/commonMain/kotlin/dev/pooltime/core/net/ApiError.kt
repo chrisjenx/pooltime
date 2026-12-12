@@ -10,9 +10,25 @@ sealed class ApiError(message: String, cause: Throwable? = null) : Exception(mes
             cause,
         )
 
-    /** The server presented a certificate other than the one the join code pinned. */
-    class CertificateMismatch(cause: Throwable? = null) :
-        ApiError("The server's certificate does not match this device's pin: join again with a new code.", cause)
+    /**
+     * The server presented a certificate other than the one the join code pinned. A certificate
+     * failure is final (no retry); [CertificateUntrusted] is the system-trust kind.
+     */
+    open class CertificateMismatch protected constructor(message: String, cause: Throwable?) : ApiError(message, cause) {
+        constructor(cause: Throwable? = null) :
+            this("The server's certificate does not match this device's pin: join again with a new code.", cause)
+    }
+
+    /**
+     * System trust (a `ptj2.` join code): the certificate is not trusted by this device's
+     * certificate authorities, has expired, or is not for the server's host name.
+     */
+    class CertificateUntrusted(cause: Throwable? = null) :
+        CertificateMismatch(
+            "The server's certificate is not trusted by this device or is not for this host name: check the certificate of the proxy in front of the fleet server." +
+                (cause?.let { c -> rootMessage(c)?.let { " ($it)" } } ?: ""),
+            cause,
+        )
 
     /** 401: the token is unknown or was revoked (`pooltime server revoke`). */
     class Unauthorized(detail: String) :

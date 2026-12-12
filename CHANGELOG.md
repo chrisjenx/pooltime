@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Fleet: system-trust join codes for a server behind a TLS-terminating reverse proxy with a public
+  certificate. `pooltime server add-machine/add-view --trust system --url https://HOST` prints a
+  `ptj2.` code without a certificate fingerprint; `agent join`, `view join` and the phone app then
+  verify the server with the system trust store and the host name, and save `trust = "system"`.
+  Pinned (`ptj1.`) codes, files and behaviour are unchanged, a pinned code never decodes as a
+  system-trust one, and older clients refuse `ptj2.` codes instead of joining another way.
+
 ## 1.6.0 - 2026-12-12
 
 ### Added

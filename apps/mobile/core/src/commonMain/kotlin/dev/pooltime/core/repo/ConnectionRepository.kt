@@ -2,6 +2,7 @@ package dev.pooltime.core.repo
 
 import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.net.ServerTrust
 import dev.pooltime.core.proto.JoinCode
 import dev.pooltime.core.store.CredentialStore
 import dev.pooltime.core.store.Credentials
@@ -9,9 +10,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/** Makes a [FleetApi] for a server, trusting only the certificate [fingerprint]; `token` null for join. */
+/** Makes a [FleetApi] for a server, trusting it as [trust] says; `token` null for join. */
 fun interface FleetApiFactory {
-    fun create(server: String, fingerprint: String, token: String?): FleetApi
+    fun create(server: String, trust: ServerTrust, token: String?): FleetApi
 }
 
 /** The device's membership of one fleet: joining, the stored credentials, leaving. */
@@ -28,13 +29,13 @@ class ConnectionRepository(
     fun api(): FleetApi? {
         val c = _credentials.value ?: return null
         cached?.let { (cc, api) -> if (cc == c) return api else api.close() }
-        return factory.create(c.server, c.fingerprint, c.token).also { cached = c to it }
+        return factory.create(c.server, c.serverTrust, c.token).also { cached = c to it }
     }
 
-    /** Redeem [text] (a `ptj1.` code) and keep the token. Views and admins only. */
+    /** Redeem [text] (a `ptj1.` or `ptj2.` code) and keep the token. Views and admins only. */
     suspend fun join(text: String): Credentials {
         val code = JoinCode.decode(text)
-        val api = factory.create(code.url, code.fingerprint, null)
+        val api = factory.create(code.url, code.serverTrust, null)
         val resp = try {
             api.join(code)
         } finally {
@@ -45,7 +46,7 @@ class ConnectionRepository(
                 "This join code is for a ${resp.role}, not a view: create one with `pooltime server add-view NAME`.",
             )
         }
-        val c = Credentials(code.url, code.fingerprint, resp.token, resp.name, resp.role)
+        val c = Credentials(code.url, code.fingerprint, resp.token, resp.name, resp.role, trust = code.trust)
         store.save(c)
         _credentials.value = c
         return c

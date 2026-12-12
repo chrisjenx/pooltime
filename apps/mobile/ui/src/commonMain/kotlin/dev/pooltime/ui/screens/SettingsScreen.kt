@@ -67,8 +67,13 @@ fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = koinViewModel()) 
                         Gap(4)
                         Text("Joined as ${c.name} (${c.role})", style = MaterialTheme.typography.bodyMedium)
                         Gap(8)
-                        Text("Certificate SHA-256", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(c.fingerprint.chunked(4).joinToString(" "), style = Mono)
+                        if (c.serverTrust == dev.pooltime.core.net.ServerTrust.System) {
+                            Text("Certificate", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Verified by this device's certificate authorities; host name checked.", style = MaterialTheme.typography.bodyMedium)
+                        } else {
+                            Text("Certificate SHA-256", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(c.fingerprint.chunked(4).joinToString(" "), style = Mono)
+                        }
                         if (!c.isAdmin) {
                             Gap(8)
                             Text(

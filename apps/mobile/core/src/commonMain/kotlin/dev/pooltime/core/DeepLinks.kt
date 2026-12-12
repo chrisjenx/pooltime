@@ -51,6 +51,6 @@ object DeepLinks {
         if (!rest.startsWith("join")) return null
         val q = rest.substringAfter("code=", "").substringBefore('&')
         val path = rest.removePrefix("join").trimStart('/').substringBefore('?')
-        return (q.ifEmpty { path }).takeIf { it.startsWith("ptj1.") }
+        return (q.ifEmpty { path }).takeIf { dev.pooltime.core.proto.JoinCode.looksLikeCode(it) }
     }
 }

@@ -24,7 +24,11 @@ pub struct ViewConfig {
     /// A credential: never logged (see `Debug`).
     pub token: String,
     pub name: String,
+    /// Pinned server certificate (read only under pinned trust).
     pub cert: PathBuf,
+    /// How the server is trusted: absent (pinned to `cert`) unless the join code said `system`.
+    #[serde(default, skip_serializing_if = "tls::Trust::is_pinned")]
+    pub trust: tls::Trust,
 }
 
 impl std::fmt::Debug for ViewConfig {
@@ -70,12 +74,13 @@ pub async fn join(fleet_dir: &Path, code: &str) -> anyhow::Result<ViewConfig> {
     }
     tls::create_private_dir(fleet_dir)?;
     let cert = fleet_dir.join(CERT_FILE);
-    atomic_write(&cert, joined.pem.as_bytes(), 0o600).context("write server certificate")?;
+    crate::fleet::agent::save_cert(&cert, joined.pem.as_deref())?;
     let cfg = ViewConfig {
         server: joined.server,
         token: joined.token,
         name: joined.name,
         cert,
+        trust: joined.trust,
     };
     cfg.save(fleet_dir)?;
     Ok(cfg)
@@ -108,10 +113,8 @@ pub struct Client {
 
 impl Client {
     pub fn new(cfg: &ViewConfig) -> anyhow::Result<Client> {
-        let pem = std::fs::read_to_string(&cfg.cert)
-            .with_context(|| format!("read {}", cfg.cert.display()))?;
         Ok(Client {
-            http: tls::pinned_client(&pem)?,
+            http: tls::client_for(cfg.trust, &cfg.cert)?,
             server: cfg.server.trim_end_matches('/').to_owned(),
             token: cfg.token.clone(),
         })

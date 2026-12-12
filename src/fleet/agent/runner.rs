@@ -67,10 +67,8 @@ struct Link {
 
 impl Link {
     fn new(cfg: &AgentConfig) -> anyhow::Result<Link> {
-        let pem = std::fs::read_to_string(&cfg.cert)
-            .with_context(|| format!("read {}", cfg.cert.display()))?;
         Ok(Link {
-            http: tls::pinned_client(&pem)?,
+            http: tls::client_for(cfg.trust, &cfg.cert)?,
             server: cfg.server.trim_end_matches('/').to_owned(),
             token: cfg.token.clone(),
         })
@@ -211,7 +209,7 @@ async fn report_loop(
 
 /// Keep the shared Claude Code files linked and in step. Never returns.
 async fn share_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Tracker>) {
-    // The fleet dir, where the pinned certificate lives.
+    // The fleet dir, where the pinned certificate lives (or would, under system trust).
     let state_dir = cfg
         .cert
         .parent()

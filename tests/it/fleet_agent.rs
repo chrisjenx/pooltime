@@ -8,7 +8,7 @@ use std::time::Duration;
 use pooltime::fleet::agent::{self, AgentConfig};
 use pooltime::fleet::claude::ClaudeCli;
 use pooltime::fleet::proto::{Snapshot, PROTOCOL_VERSION, VERSION_HEADER};
-use pooltime::fleet::server::auth::{FleetAuth, Role, JOIN_TTL};
+use pooltime::fleet::server::auth::{CodeTrust, FleetAuth, Role, JOIN_TTL};
 use pooltime::fleet::server::{self, FleetState, Settings};
 use pooltime::fleet::tls;
 use serde_json::{json, Value};
@@ -73,7 +73,13 @@ impl Server {
     fn code(&self, role: Role, name: &str) -> String {
         self.state
             .auth
-            .create_join_code(role, name, JOIN_TTL, &self.base, &self.fingerprint)
+            .create_join_code(
+                role,
+                name,
+                JOIN_TTL,
+                &self.base,
+                CodeTrust::Pinned(&self.fingerprint),
+            )
             .unwrap()
     }
 
@@ -708,12 +714,22 @@ async fn join_refuses_a_view_code_and_a_bad_fingerprint() {
     assert!(err.to_string().contains("not a machine"), "{err:#}");
     assert!(!AgentConfig::path(fleet.path()).exists());
 
-    let jc = pooltime::fleet::server::auth::JoinCode {
-        url: server.base.clone(),
-        fingerprint: "00".repeat(32),
-        code: "x".into(),
-    };
+    let jc = pooltime::fleet::server::auth::JoinCode::pinned(&server.base, &"00".repeat(32), "x");
     assert!(agent::join(fleet.path(), &jc.encode()).await.is_err());
+    assert!(!AgentConfig::path(fleet.path()).exists());
+
+    // A system-trust code for a server that presents its own self-signed certificate is refused
+    // at the handshake: the secret never reaches it and nothing is saved.
+    let secret =
+        pooltime::fleet::server::auth::JoinCode::decode(&server.code(Role::Machine, "mini"))
+            .unwrap()
+            .code;
+    let jc = pooltime::fleet::server::auth::JoinCode::system(
+        &server.base.replace("127.0.0.1", "localhost"),
+        &secret,
+    );
+    let err = agent::join(fleet.path(), &jc.encode()).await.unwrap_err();
+    assert!(format!("{err:#}").contains("certificate"), "{err:#}");
     assert!(!AgentConfig::path(fleet.path()).exists());
 }
 
@@ -832,6 +848,7 @@ async fn a_view_link_serves_a_remote_repo_file_and_refuses_others() {
             token: server.view_token("laptop").await,
             name: "laptop".into(),
             cert,
+            trust: Default::default(),
         })
         .unwrap();
     let base = pooltime::fleet::view::links::serve(client).await.unwrap();

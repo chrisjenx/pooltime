@@ -8,7 +8,7 @@ use pooltime::fleet::proto::{
     QueuedCommand, Repo, Resources, SessionInfo, SessionState, ShareStatus, Snapshot, WorktreeInfo,
     ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
 };
-use pooltime::fleet::server::auth::{FleetAuth, JoinCode, Role, JOIN_TTL};
+use pooltime::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
 use pooltime::fleet::server::{self, FleetState, Settings};
 use pooltime::fleet::tls;
 use serde_json::{json, Value};
@@ -57,7 +57,13 @@ impl Fleet {
         let s = self
             .auth
             .auth
-            .create_join_code(role, name, JOIN_TTL, &self.base, &self.fingerprint)
+            .create_join_code(
+                role,
+                name,
+                JOIN_TTL,
+                &self.base,
+                CodeTrust::Pinned(&self.fingerprint),
+            )
             .unwrap();
         JoinCode::decode(&s).unwrap().code
     }
@@ -890,6 +896,43 @@ fn server_commands_print_join_codes_and_list_tokens() {
         "{tokens}"
     );
     assert_eq!(run(&["server", "revoke", "mini"]).status.code(), Some(1));
+
+    // System trust: a `ptj2.` code with no fingerprint, only for an https host name.
+    let out = run(&[
+        "server",
+        "add-view",
+        "phone",
+        "--trust",
+        "system",
+        "--url",
+        "https://fleet.example.com",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("ptj2."), "{text}");
+    let code = JoinCode::decode(text.trim()).unwrap();
+    assert_eq!(code.url, "https://fleet.example.com");
+    assert_eq!(
+        code.trust_mode(),
+        pooltime::fleet::server::auth::CodeTrust::System
+    );
+    let out = run(&["server", "add-machine", "m2", "--trust", "system"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("needs --url"));
+    let out = run(&[
+        "server",
+        "add-machine",
+        "m2",
+        "--trust",
+        "system",
+        "--url",
+        "https://203.0.113.7",
+    ]);
+    assert!(!out.status.success());
 }
 
 #[tokio::test]
@@ -902,7 +945,13 @@ async fn a_joining_machine_gets_its_own_pool_key_and_a_view_does_not() {
     let code = |role, name| {
         f.auth
             .auth
-            .create_join_code(role, name, JOIN_TTL, &f.base, &f.fingerprint)
+            .create_join_code(
+                role,
+                name,
+                JOIN_TTL,
+                &f.base,
+                CodeTrust::Pinned(&f.fingerprint),
+            )
             .unwrap()
     };
     let machine = pooltime::fleet::join::redeem(&code(Role::Machine, "mini"))
@@ -943,7 +992,13 @@ async fn an_admin_reaches_the_pools_status_and_sign_in_through_the_fleet() {
     let token = |role, name| {
         let code = hosted
             .auth
-            .create_join_code(role, name, JOIN_TTL, &base, &hosted.fingerprint)
+            .create_join_code(
+                role,
+                name,
+                JOIN_TTL,
+                &base,
+                CodeTrust::Pinned(&hosted.fingerprint),
+            )
             .unwrap();
         hosted
             .auth
@@ -1091,7 +1146,13 @@ async fn an_admin_streams_chat_through_the_pool_passthrough() {
     let token = |role, name| {
         let code = hosted
             .auth
-            .create_join_code(role, name, JOIN_TTL, &base, &hosted.fingerprint)
+            .create_join_code(
+                role,
+                name,
+                JOIN_TTL,
+                &base,
+                CodeTrust::Pinned(&hosted.fingerprint),
+            )
             .unwrap();
         hosted
             .auth

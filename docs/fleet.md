@@ -23,7 +23,8 @@ enabled = true` is set. The fleet server runs either inside `pooltime serve` (be
 process (`pooltime server run`).
 
 Fleet files live in `~/.pooltime/fleet/` (or `$POOLTIME_HOME/fleet/`): `fleet.db` and `tls/` on the
-server, `agent.toml` on agents, `view.toml` on views, plus each one's pinned server certificate.
+server, `agent.toml` on agents, `view.toml` on views, plus each one's pinned server certificate
+(none under `--trust system`).
 
 ## Setup
 
@@ -86,6 +87,24 @@ pooltime server revoke mini-1     # takes its tokens away at once; --role machin
 A join code is one string. It carries the server URL, the certificate fingerprint and a secret. It
 works once and expires after 10 minutes. The URL defaults to `https://<first advertised host>:3470`;
 `--url URL` sets it, `--port` changes the port in the default.
+
+**Behind a reverse proxy with a public certificate.** A proxy that terminates TLS presents its own
+certificate, not the server's, so a pinned code can't verify it. For that setup make the code with
+`--trust system` and the public URL:
+
+```sh
+pooltime server add-machine mini-1 --trust system --url https://fleet.example.com
+pooltime server add-view phone --admin --qr --trust system --url https://fleet.example.com
+```
+
+Such a code (it starts `ptj2.` instead of `ptj1.`) carries no fingerprint: the agent, view or
+phone checks the server like any HTTPS client, against the system's certificate authorities and
+the URL's host name, and saves `trust = "system"` in `agent.toml` / `view.toml`. `--url` must be
+`https://` with a host name. Older pooltime versions and app builds refuse `ptj2.` codes ("not a
+pooltime join code" / "update the app"); pinned codes are unchanged. System trust is only as strong as
+the device's trust store: it also honours locally installed root certificates (such as a corporate
+TLS-inspection proxy's), which could then read the token, so prefer pinned codes where you can. A proxy that passes TLS through
+unchanged (SNI routing) needs none of this: the default pinned code keeps working.
 
 **Phone app.** The pooltime phone app joins as a view: `pooltime server add-view phone --qr` also
 draws the code as a QR code (on stderr, so `$(pooltime server add-view …)` still captures only the
@@ -581,7 +600,12 @@ picked at each server start, so an id from before a server restart is never reus
 - **TLS with a pinned certificate.** The server speaks only HTTPS, with a self-signed certificate.
   A join code carries the certificate's SHA-256 fingerprint; joining checks it, then saves the
   certificate. From then on agents and views trust only that certificate, no certificate
-  authority.
+  authority. A system-trust code (`--trust system`, for a server behind a reverse proxy) is
+  the one exception: it carries no fingerprint, and joiners verify the proxy's public certificate
+  and host name with the system trust store instead. A pinned (`ptj1.`) code is never treated as
+  a system-trust one. The trade-off: system trust also accepts root certificates installed locally on
+  the device (a corporate TLS-inspection proxy's, for example), and whoever holds such a root can
+  read the token and the traffic; a pinned code accepts only the server's own certificate.
 - **Join codes and tokens.** A join code is single-use and expires after 10 minutes. Joining
   exchanges it for a bearer token. The server stores codes and tokens only as SHA-256 hashes in
   `fleet.db` and compares them in constant time. Agents and views keep their token in `agent.toml`

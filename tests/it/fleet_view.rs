@@ -7,7 +7,7 @@ use pooltime::fleet::proto::{
     Command as FleetCommand, CommandResult, QueuedCommand, Snapshot, PROTOCOL_VERSION,
     VERSION_HEADER,
 };
-use pooltime::fleet::server::auth::Role;
+use pooltime::fleet::server::auth::{CodeTrust, Role};
 use pooltime::fleet::server::Settings;
 use pooltime::fleet::view::client::Client;
 
@@ -38,7 +38,7 @@ async fn join_then_json_prints_the_snapshot() {
             "laptop",
             pooltime::fleet::server::auth::JOIN_TTL,
             &f.base,
-            &f.fingerprint,
+            CodeTrust::Pinned(&f.fingerprint),
         )
         .unwrap();
 
@@ -81,7 +81,7 @@ async fn a_machine_code_is_not_a_view_code_and_json_needs_a_join() {
             "mini",
             pooltime::fleet::server::auth::JOIN_TTL,
             &f.base,
-            &f.fingerprint,
+            CodeTrust::Pinned(&f.fingerprint),
         )
         .unwrap();
     let out = view(home.path(), &["join", &code]);
@@ -108,7 +108,7 @@ async fn the_client_pins_through_the_server_to_the_machine() {
             "laptop",
             pooltime::fleet::server::auth::JOIN_TTL,
             &f.base,
-            &f.fingerprint,
+            CodeTrust::Pinned(&f.fingerprint),
         )
         .unwrap();
     let cfg = pooltime::fleet::view::join(home.path(), &code)
