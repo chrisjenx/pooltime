@@ -1,6 +1,7 @@
 package dev.pooltime.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -34,7 +35,15 @@ import dev.pooltime.ui.screens.transcript.TranscriptList
 import dev.pooltime.ui.theme.PooltimeTheme
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.TextLayoutResult
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -59,21 +68,33 @@ class LayoutTest {
     private fun shot(name: String) = rule.onRoot().captureRoboImage("build/outputs/roborazzi/$name.png")
 
     @Test
-    fun topBarFitsTitleAndSubtitle() {
+    fun topBarKeepsTitleAndSubtitleOnOneLineEach() {
         show {
             TopAppBar(
                 title = { BarTitle("Sessions", "Live · 2/2 machines") },
+                actions = {
+                    IconButton(onClick = {}) { Icon(Icons.Default.Search, "Search") }
+                    IconButton(onClick = {}) { Icon(Icons.Default.Settings, "Settings") }
+                },
                 expandedHeight = barHeight(),
+                windowInsets = WindowInsets(0, 0, 0, 0),
                 modifier = Modifier.testTag("bar"),
             )
         }
         val bar = rule.onNodeWithTag("bar").getUnclippedBoundsInRoot()
         val title = rule.onNodeWithText("Sessions").getUnclippedBoundsInRoot()
         val sub = rule.onNodeWithText("Live · 2/2 machines").getUnclippedBoundsInRoot()
-        assertTrue("title starts inside the bar: $title in $bar", title.top >= bar.top)
-        assertTrue("subtitle ends inside the bar: $sub in $bar", sub.bottom <= bar.bottom)
-        assertTrue("the bar grew past Material's 64 dp at this font scale", (bar.bottom - bar.top) > 64.dp)
+        // A wrapped subtitle pushed the bar's content into the list below it.
+        assertEquals("subtitle lines", 1, lineCount("Live · 2/2 machines"))
+        assertTrue("title starts inside the bar with a margin: $title in $bar", title.top - bar.top >= 4.dp)
+        assertTrue("subtitle ends inside the bar with a margin: $sub in $bar", bar.bottom - sub.bottom >= 4.dp)
         shot("top-bar-fs2")
+    }
+
+    private fun lineCount(text: String): Int {
+        val layouts = mutableListOf<TextLayoutResult>()
+        rule.onNodeWithText(text).fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(layouts)
+        return layouts.first().lineCount
     }
 
     @Test

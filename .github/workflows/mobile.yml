@@ -32,6 +32,8 @@ jobs:
         run: (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;37.0.0" > /dev/null
       - name: tests
         run: ./gradlew :core:testAndroidHostTest --stacktrace
+      - name: UI layout tests (Robolectric)
+        run: ./gradlew :ui:testAndroidHostTest --stacktrace
       - name: debug APK
         run: ./gradlew :androidApp:assembleDebug --stacktrace
       - uses: actions/upload-artifact@v4

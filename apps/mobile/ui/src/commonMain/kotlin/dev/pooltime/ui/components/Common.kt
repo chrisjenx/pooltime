@@ -30,6 +30,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.max
 import dev.pooltime.ui.theme.Spacing
 import androidx.compose.foundation.shape.CircleShape
@@ -248,20 +250,26 @@ fun DetailPlaceholder(text: String) {
 }
 
 /**
- * The height of a top app bar whose title has [lines] lines (a title and a subtitle), so that
- * neither line is clipped at a large font scale: Material's fixed 64 dp (48 dp when [compact],
- * while typing, D52) or what the text needs, whichever is taller. Text sizes go through the
- * density's font scaling, so Android 14's non-linear scaling is respected.
+ * The height of a top app bar whose title has [lines] lines (a title and a subtitle): Material's
+ * 64 dp (48 dp when [compact], while typing, D52) or what the text needs plus a margin, whichever is
+ * taller. Material's bar grows to fit a taller title on its own, but then the lines touch its edges
+ * and the content below; this keeps a margin at large font scales.
  */
 @Composable
 fun barHeight(lines: Int = 2, compact: Boolean = false): Dp {
     val t = MaterialTheme.typography
     val need = with(LocalDensity.current) {
-        t.titleLarge.lineHeight.toDp() + (if (lines > 1) t.labelMedium.lineHeight.toDp() + Spacing.xs else 0.dp)
+        lineHeightDp(t.titleLarge) + (if (lines > 1) lineHeightDp(t.labelMedium) + Spacing.xs else 0.dp)
     } + Spacing.l
     val base = if (compact) 48.dp else TopAppBarDefaults.TopAppBarExpandedHeight
     return max(base, need)
 }
+
+/**
+ * A line of [style] in dp. Under Android 14's non-linear font scaling the line height grows in
+ * proportion to the font size (not by the smaller factor its own sp value would get).
+ */
+private fun Density.lineHeightDp(style: TextStyle): Dp = style.fontSize.toDp() * (style.lineHeight.value / style.fontSize.value)
 
 /** A top bar title with an optional one-line subtitle; both ellipsize rather than wrap. */
 @Composable
