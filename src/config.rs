@@ -412,6 +412,9 @@ pub struct FleetCfg {
     /// key and its Claude Code is pointed here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inference_url: Option<String>,
+    /// `[fleet.push]`: remote push notifications to the phone app (`docs/fleet.md`).
+    #[serde(skip_serializing_if = "PushCfg::is_default")]
+    pub push: PushCfg,
 }
 
 impl Default for FleetCfg {
@@ -422,8 +425,88 @@ impl Default for FleetCfg {
             port: 3470,
             advertise: Vec::new(),
             inference_url: None,
+            push: PushCfg::default(),
         }
     }
+}
+
+/// What a push notification announces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushEvent {
+    /// A session became blocked (waiting for an answer or an approval).
+    NeedsInput,
+    /// A working session ended done or failed.
+    Finished,
+}
+
+impl PushEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PushEvent::NeedsInput => "needs_input",
+            PushEvent::Finished => "finished",
+        }
+    }
+}
+
+/// The FCM HTTP v1 API.
+pub const FCM_ENDPOINT: &str = "https://fcm.googleapis.com";
+
+/// `[fleet.push]`: the fleet server sends Firebase Cloud Messaging pushes to the phones of
+/// views. Off by default; each owner uses their own Firebase project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PushCfg {
+    pub enabled: bool,
+    /// Path of the Firebase service account JSON (never its contents).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_account: Option<PathBuf>,
+    pub events: Vec<PushEvent>,
+    /// Put the session name in the notification (default: generic, lock-screen-safe wording).
+    pub include_names: bool,
+    /// At most one push per device, session and event this often.
+    #[serde(with = "humantime_serde")]
+    pub min_interval: Duration,
+    /// Public Firebase client identifiers for Android, served to views.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub android: Option<AndroidPushCfg>,
+    /// FCM base URL (tests point it at a fake).
+    #[serde(skip_serializing_if = "PushCfg::is_default_endpoint")]
+    pub endpoint: String,
+}
+
+impl Default for PushCfg {
+    fn default() -> Self {
+        PushCfg {
+            enabled: false,
+            service_account: None,
+            events: vec![PushEvent::NeedsInput, PushEvent::Finished],
+            include_names: false,
+            min_interval: SECS(60),
+            android: None,
+            endpoint: FCM_ENDPOINT.into(),
+        }
+    }
+}
+
+impl PushCfg {
+    fn is_default(&self) -> bool {
+        *self == PushCfg::default()
+    }
+
+    fn is_default_endpoint(e: &str) -> bool {
+        e == FCM_ENDPOINT
+    }
+}
+
+/// `[fleet.push.android]`: the Firebase app's public client identifiers (not secrets: they ship
+/// inside every Android app), so a prebuilt app can start Firebase without google-services.json.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AndroidPushCfg {
+    pub app_id: String,
+    pub api_key: String,
+    pub project_id: String,
+    pub sender_id: String,
 }
 
 impl Config {
@@ -801,6 +884,42 @@ mod tests {
         assert!(Config::load_with_env(&p, no_env).is_err());
         let c = Config::load_with_env(&p, env_of(&[("POOLTIME_PROXY_KEY", "k")])).unwrap();
         assert_eq!(c.host.to_string(), "0.0.0.0");
+    }
+
+    #[test]
+    fn fleet_push_parses_and_stays_out_of_a_saved_config_by_default() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [fleet.push]
+            enabled = true
+            service_account = "/etc/sa.json"
+            events = ["needs_input"]
+            include_names = true
+            min_interval = "5m"
+            [fleet.push.android]
+            app_id = "1:123:android:abc"
+            api_key = "AIza-example"
+            project_id = "my-project"
+            sender_id = "123"
+            "#,
+        )
+        .unwrap();
+        let p = &cfg.fleet.push;
+        assert!(p.enabled && p.include_names);
+        assert_eq!(
+            p.service_account.as_deref(),
+            Some(Path::new("/etc/sa.json"))
+        );
+        assert_eq!(p.events, [PushEvent::NeedsInput]);
+        assert_eq!(p.min_interval, SECS(300));
+        assert_eq!(p.android.as_ref().unwrap().sender_id, "123");
+        assert_eq!(p.endpoint, FCM_ENDPOINT);
+        let d = PushCfg::default();
+        assert!(!d.enabled && !d.include_names);
+        assert_eq!(d.events, [PushEvent::NeedsInput, PushEvent::Finished]);
+        assert_eq!(d.min_interval, SECS(60));
+        let saved = toml::to_string(&Config::default()).unwrap();
+        assert!(!saved.contains("push"), "{saved}");
     }
 
     #[test]

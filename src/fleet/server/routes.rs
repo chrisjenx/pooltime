@@ -16,8 +16,9 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::auth::{Principal, Role};
+use super::auth::{Platform, Principal, Role};
 use super::placement::PlacementError;
+use super::push::PushConfigView;
 use super::FleetState;
 use crate::fleet::proto::{
     capability, Command, CommandPoll, CommandResult, MachineReport, PastedImage, Snapshot,
@@ -91,6 +92,9 @@ pub fn router(state: Shared) -> Router {
             post(transcript::push)
                 .layer(axum::extract::DefaultBodyLimit::max(transcript::PUSH_LIMIT)),
         )
+        .route("/fleet/v1/push", get(push_get))
+        .route("/fleet/v1/push/register", post(push_register))
+        .route("/fleet/v1/push/unregister", post(push_unregister))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
         .layer(middleware::from_fn(version_gate))
@@ -674,6 +678,86 @@ async fn pool(
     }
     use tower::ServiceExt;
     Ok(pool.router.clone().oneshot(req).await.into_response())
+}
+
+fn internal(e: anyhow::Error) -> ApiError {
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+/// `GET /fleet/v1/push`: whether pushes are on, what they announce, and the Firebase client
+/// identifiers an app needs.
+async fn push_get(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<PushConfigView>, ApiError> {
+    let p = authorize(&state, &headers, Role::View)?;
+    Ok(Json(PushConfigView {
+        enabled: state.push.active(),
+        events: state.push.cfg.events.clone(),
+        android: state.push.cfg.android.clone(),
+        registered: state.auth.push_count(&p).map_err(internal)?,
+    }))
+}
+
+#[derive(Deserialize)]
+struct PushRegister {
+    token: String,
+    platform: String,
+}
+
+#[derive(Deserialize)]
+struct PushUnregister {
+    token: String,
+}
+
+/// An FCM registration token as a device reports it: 1 to 4096 printable ASCII characters.
+fn valid_push_token(token: &str) -> Result<(), ApiError> {
+    if token.is_empty() || token.len() > 4096 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "token must be 1-4096 printable ASCII characters",
+        ));
+    }
+    Ok(())
+}
+
+/// `POST /fleet/v1/push/register`: remember this view's device token (also while pushes are off,
+/// so turning them on later needs nothing from the phone).
+async fn push_register(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let p = authorize(&state, &headers, Role::View)?;
+    let req: PushRegister = json_body(&body, r#"{"token": "...", "platform": "android"}"#)?;
+    valid_push_token(&req.token)?;
+    let platform = Platform::parse(&req.platform).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "platform must be \"android\" or \"ios\"",
+        )
+    })?;
+    state
+        .auth
+        .push_register(&p, &req.token, platform)
+        .map_err(internal)?;
+    Ok(Json(json!({ "enabled": state.push.active() })))
+}
+
+/// `POST /fleet/v1/push/unregister`: forget this view's device token (idempotent).
+async fn push_unregister(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let p = authorize(&state, &headers, Role::View)?;
+    let req: PushUnregister = json_body(&body, r#"{"token": "..."}"#)?;
+    valid_push_token(&req.token)?;
+    state
+        .auth
+        .push_unregister(&p, &req.token)
+        .map_err(internal)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn blobs() -> ApiError {

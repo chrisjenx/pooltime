@@ -1,0 +1,14 @@
+{
+  "enabled": true,
+  "events": [
+    "needs_input",
+    "finished"
+  ],
+  "android": {
+    "app_id": "1:123456789012:android:0123456789abcdef",
+    "api_key": "example-firebase-api-key",
+    "project_id": "pooltime-example",
+    "sender_id": "123456789012"
+  },
+  "registered": 1
+}

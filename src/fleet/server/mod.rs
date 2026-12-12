@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod placement;
+pub mod push;
 pub mod registry;
 pub mod routes;
 pub mod transcripts;
@@ -39,6 +40,8 @@ pub struct Settings {
     /// An idle `/events` stream sends an SSE comment this often, so clients that time out
     /// silent reads (the phone app, after a network switch) see the connection is alive.
     pub sse_keepalive: Duration,
+    /// `[fleet.push]`: remote push notifications.
+    pub push: crate::config::PushCfg,
 }
 
 /// Default [`Settings::sse_keepalive`].
@@ -51,6 +54,7 @@ impl Default for Settings {
             command_wait: Duration::from_secs(60),
             inference_url: None,
             sse_keepalive: SSE_KEEPALIVE,
+            push: Default::default(),
         }
     }
 }
@@ -64,6 +68,8 @@ pub struct FleetState {
     changed: watch::Sender<u64>,
     /// Live transcript batches for the views streaming a session.
     pub transcripts: transcripts::Hubs,
+    /// Push notifications ([`FleetState::start_push`]).
+    pub push: push::Push,
 }
 
 impl FleetState {
@@ -79,11 +85,18 @@ impl FleetState {
         Arc::new(FleetState {
             auth,
             pool,
+            push: push::Push::from_cfg(&settings.push),
             registry: Mutex::new(Registry::new(settings.stale_after)),
             settings,
             changed: watch::channel(0).0,
             transcripts: Default::default(),
         })
+    }
+
+    /// Start sending push notifications for session changes, when `[fleet.push]` is on and its
+    /// service account loaded. Needs a tokio runtime.
+    pub fn start_push(self: &Arc<Self>) {
+        push::spawn(self);
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -144,6 +157,7 @@ impl Hosted {
             tls: tls::server_config(&material)?,
             settings: Settings {
                 inference_url: cfg.inference_url.clone(),
+                push: cfg.push.clone(),
                 ..Settings::default()
             },
             pool: Arc::default(),
@@ -173,6 +187,7 @@ impl Hosted {
     /// Serve on `listener` until the task is dropped.
     pub async fn serve_on(self, listener: TcpListener) -> std::io::Result<()> {
         let state = FleetState::in_pool(self.auth, self.settings, self.pool);
+        state.start_push();
         serve(listener, self.tls, router(state)).await
     }
 

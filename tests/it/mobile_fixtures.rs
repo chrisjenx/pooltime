@@ -389,3 +389,24 @@ fn transcript_fixtures() {
     check("transcript_page.json", &pretty(&page));
     check("transcript_push.json", &pretty(&push));
 }
+
+/// `GET /fleet/v1/push` with the Android Firebase identifiers set.
+#[test]
+fn push_config_fixture() {
+    use pooltime::config::{AndroidPushCfg, PushCfg};
+    use pooltime::fleet::server::push::PushConfigView;
+    let v = PushConfigView {
+        enabled: true,
+        events: PushCfg::default().events,
+        android: Some(AndroidPushCfg {
+            app_id: "1:123456789012:android:0123456789abcdef".into(),
+            api_key: "example-firebase-api-key".into(),
+            project_id: "pooltime-example".into(),
+            sender_id: "123456789012".into(),
+        }),
+        registered: 1,
+    };
+    let text = pretty(&v);
+    assert_eq!(serde_json::from_str::<PushConfigView>(&text).unwrap(), v);
+    check("push_config.json", &text);
+}
