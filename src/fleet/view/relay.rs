@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::escapes::{whole_len, Queries, Replies};
+use super::escapes::{early_query, pieces, reply_kind, whole_len, Queries, Replies};
 use crate::util::shell_quote;
 
 pub const DETACH_KEY: u8 = 0x1d;
@@ -64,6 +64,12 @@ const INTERSTITIAL_AFTER: Duration = Duration::from_millis(100);
 const INTERSTITIAL_EVERY: Duration = Duration::from_millis(80);
 /// Most of a session's output held back while it is not shown yet; past this it is shown.
 const PENDING_MAX: usize = 8 << 20;
+/// A session that has drawn a screen without a prompt box (a dialog) that never goes quiet
+/// is shown after this, instead of waiting out [`HOLD_LONG`].
+const DRAWN_MAX: Duration = Duration::from_secs(3);
+/// After a session replaced the opening screen, an Esc for a while still means "go back":
+/// it was likely pressed at the opening screen, and must not reach the session.
+const REVEAL_GRACE: Duration = Duration::from_millis(300);
 /// A session showing no prompt box (a permission question, a menu) is shown once it has drawn
 /// at least [`SHOW_ROWS`] lines and then gone quiet this long, instead of after [`HOLD_MAX`].
 const SHOW_IDLE: Duration = Duration::from_millis(120);
@@ -561,11 +567,6 @@ impl<'a> Launch<'a> {
     }
 }
 
-/// Esc as typed: the raw byte, or its kitty keyboard protocol form.
-fn is_cancel(data: &[u8]) -> bool {
-    data == ESC || data.starts_with(b"\x1b[27u") || data.starts_with(b"\x1b[27;1")
-}
-
 /// Ctrl+] as typed: the raw byte, or its kitty keyboard protocol form (`CSI 93;5u`, with any
 /// event type) when the session turned that protocol on.
 fn is_detach(data: &[u8]) -> bool {
@@ -781,6 +782,91 @@ impl Opening {
             phase,
         }
     }
+}
+
+/// What typed input does around the opening screen: while it is up only Esc (go back) and
+/// terminal replies count, and for [`REVEAL_GRACE`] after the session replaced it an Esc
+/// still goes back instead of reaching the session.
+#[derive(Default)]
+struct Gate {
+    drawn: bool,
+    grace_until: Option<Instant>,
+    revealed: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Gated {
+    /// Go back to the list.
+    Cancel,
+    /// Only the terminal replies in it go on.
+    Replies,
+    /// It goes on as usual.
+    Pass,
+}
+
+impl Gate {
+    /// The opening screen was drawn.
+    fn drew(&mut self) {
+        self.drawn = true;
+    }
+
+    /// The session is shown (from `now`); once.
+    fn shown(&mut self, now: Instant) {
+        if !std::mem::replace(&mut self.revealed, true) && self.drawn {
+            self.grace_until = Some(now + REVEAL_GRACE);
+        }
+    }
+
+    /// What `data`, typed at `now`, does; `waiting`: the session was not shown yet when the
+    /// relay started waiting for it.
+    fn judge(&self, data: &[u8], waiting: bool, now: Instant) -> Gated {
+        let grace = self.grace_until.is_some_and(|t| now < t);
+        if !(waiting || grace) {
+            Gated::Pass
+        } else if has_esc(data) {
+            Gated::Cancel
+        } else if waiting {
+            Gated::Replies
+        } else {
+            Gated::Pass
+        }
+    }
+}
+
+/// Whether typed `data` holds an Esc press: a lone ESC (at the end, before another ESC, or
+/// before a plain key, as Esc then a key quickly), or its kitty keyboard form. An ESC that
+/// starts a sequence (an arrow, a reply) is not one; nor is a trailing ESC after a reply (the
+/// next reply's start).
+fn has_esc(data: &[u8]) -> bool {
+    let mut after_reply = false;
+    for p in pieces(data) {
+        if p[0] != 0x1b {
+            after_reply = false;
+            continue;
+        }
+        if p == ESC {
+            return !after_reply;
+        }
+        if p.starts_with(b"\x1b[27u") || p.starts_with(b"\x1b[27;") && p.ends_with(b"u") {
+            return true;
+        }
+        match p[1] {
+            b'[' | b'O' | b']' | b'P' | b'_' => {}
+            // ESC ESC is parsed as one piece; ESC and a plain key is Esc then the key.
+            _ => return true,
+        }
+        after_reply = reply_kind(p).is_some();
+    }
+    false
+}
+
+/// Only the terminal replies in `keys`.
+fn only_replies(keys: &[u8]) -> Vec<u8> {
+    pieces(keys)
+        .filter(|p| p[0] == 0x1b && reply_kind(p).is_some())
+        .flatten()
+        .copied()
+        .collect()
 }
 
 /// [`run_pty`] for a child already started. `session` names it for [`reap_stuck`].
@@ -1159,8 +1245,19 @@ fn pump(
     let mut out = Shown::new(output, lead, links);
     let mut queries = Queries::default();
     let mut replies = Replies::new();
+    let mut gate = Gate::default();
     loop {
         let now = Instant::now();
+        if !out.waiting() {
+            gate.shown(now);
+        }
+        // Judged as of now: keys typed at the opening screen and read in the pass that shows
+        // the session are still the opening screen's.
+        let waiting = out.waiting();
+        if waiting {
+            // Replies cut across reads are put together while nothing typed but them goes on.
+            replies.expect(now + START_REPLIES);
+        }
         if nudge.restore_due(now) {
             if let Some(ws) = size_from.and_then(winsize) {
                 set_size(m, &ws);
@@ -1194,7 +1291,11 @@ fn pump(
         let now = Instant::now();
         // An unfinished sequence typed in that waited long enough (a lone Esc) goes on.
         if let Some(keys) = replies.flush(now, &queries) {
-            write_all_fd(m, &keys)?;
+            match gate.judge(&keys, waiting || out.waiting(), now) {
+                Gated::Cancel => return Ok((End::Returned, false)),
+                Gated::Replies => write_all_fd(m, &only_replies(&keys))?,
+                Gated::Pass => write_all_fd(m, &keys)?,
+            }
         }
         if reveal.tick(now, screen.screen(), &nudge) {
             if let Some(mut ws) = size_from.and_then(winsize).filter(|w| w.ws_col > 2) {
@@ -1221,6 +1322,7 @@ fn pump(
                     Phase::Connecting
                 };
                 draw(&opening.waiting(now, phase))?;
+                gate.drew();
             }
         }
         if fds[0].revents != 0 {
@@ -1228,12 +1330,17 @@ fn pump(
             if n == 0 || is_detach(&buf[..n]) {
                 return Ok((End::Detached, false));
             }
-            // Esc while the session is not shown yet goes back to the list.
-            if out.waiting() && is_cancel(&buf[..n]) {
+            let gated = gate.judge(&buf[..n], waiting || out.waiting(), now);
+            if gated == Gated::Cancel {
+                // Esc at the opening screen (or just after it gave way) goes back to the list.
                 debug_log(&format!("attach cancelled at {}ms", reveal.ms(now)));
                 return Ok((End::Returned, false));
             }
-            let keys = replies.input(&buf[..n], now, &queries);
+            let mut keys = replies.input(&buf[..n], now, &queries);
+            if gated == Gated::Replies {
+                // Nothing typed acts on a screen not shown yet.
+                keys = only_replies(&keys);
+            }
             match typed(keys, screen.screen()) {
                 Typed::Leave(end) => return Ok((end, false)),
                 Typed::Nothing => continue,
@@ -1344,7 +1451,9 @@ impl Reveal {
             ));
         }
         let quiet = self.last_out.is_some_and(|t| now - t >= SHOW_IDLE);
-        if self.hold_until.is_some() && self.drawn && quiet {
+        // A screen without a box that keeps changing (an animated dialog) is no start-up.
+        let long = now - self.started >= DRAWN_MAX;
+        if self.hold_until.is_some() && self.drawn && (quiet || long) {
             self.hold_until = None;
             debug_log(&format!(
                 "attach shown at {}ms: drawn, no prompt box",
@@ -1543,7 +1652,19 @@ impl<'a> Shown<'a> {
         };
         self.cap.term(&shown);
         if let Some(p) = self.pending.as_mut() {
-            p.extend_from_slice(&shown);
+            // Queries whose answer does not depend on the screen go to the terminal now: the
+            // session's start-up may wait on them, and late replies would arrive as keys.
+            let mut early = Vec::new();
+            for piece in pieces(&shown) {
+                if piece[0] == 0x1b && early_query(piece) {
+                    early.extend_from_slice(piece);
+                } else {
+                    p.extend_from_slice(piece);
+                }
+            }
+            if !early.is_empty() {
+                write_all_fd(self.fd, &early)?;
+            }
             if p.len() > PENDING_MAX {
                 // Too much to hold back: show it, and the rest as it comes.
                 let p = self.pending.take().unwrap_or_default();
@@ -2021,20 +2142,32 @@ mod tests {
 
     #[test]
     fn the_session_is_shown_once_its_prompt_box_is_drawn() {
-        // The child draws in frames of its own; ours ends only when the box is there. (Kept
-        // well inside the hold's time limit, which a loaded machine stretches a short sleep to.)
+        // The child draws in frames of its own; ours ends only when the box is there. Each
+        // step waits for the last to be seen, never for a time.
+        let dir = tempfile::tempdir().unwrap();
+        let shown = dir.path().join("shown");
         let script = format!(
-            "printf 'loading\\033[?2026l'; sleep 0.05; printf '\\r\\n{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n'; sleep 0.3; echo DONE; sleep 2",
-            rule = "─".repeat(10).replace('─', "\\342\\224\\200")
+            "printf 'loading\\033[?2026l'; {}; {}; {}; echo DONE",
+            wait_for(&dir.path().join("go")),
+            box_draw(),
+            wait_for(&shown)
         );
-        let (input, output) = (pipe(), pipe());
-        let h = std::thread::spawn({
-            let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
-            move || run_pty(&sh(&script), None, plain_io(i, o), true, None)
-        });
-        let got = read_until(output.r.as_raw_fd(), "DONE");
-        write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
+        let ((in_r, in_w), (out_r, out_w)) = (cloexec_pipe().unwrap(), cloexec_pipe().unwrap());
+        let (i, o) = (in_r.as_raw_fd(), out_w.as_raw_fd());
+        let h = std::thread::spawn(move || run_pty(&sh(&script), None, plain_io(i, o), true, None));
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        let mut got = String::new();
+        let mut buf = [0u8; 4096];
+        while !got.contains("DONE") {
+            let n = read_fd(out_r.as_raw_fd(), &mut buf).unwrap();
+            assert!(n > 0, "{got:?}");
+            got.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if got.contains("\x1b[?2026l") {
+                let _ = std::fs::write(&shown, "");
+            }
+        }
         h.join().unwrap().unwrap();
+        drop((in_r, in_w, out_w));
         let end = got.find("\x1b[?2026l").expect("hold ended");
         assert!(got.find("loading").unwrap() < end);
         assert!(got.find('❯').unwrap() < end, "ended after the box: {got:?}");
@@ -2527,6 +2660,74 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_that_never_goes_quiet_is_shown_without_waiting_out_the_long_hold() {
+        let t0 = Instant::now();
+        let dialog =
+            "\x1b[2J\x1b[HBash command\r\n  ls\r\nDo you want to proceed?\r\n 1. Yes\r\n 2. No";
+        let mut r = Reveal::new(t0, Some(t0 + HOLD_LONG));
+        let mut t = t0;
+        // It redraws (a spinner) more often than it would ever be quiet.
+        while t < t0 + DRAWN_MAX {
+            r.output(t, screen_of(dialog).screen());
+            r.timeouts(t);
+            assert!(r.hold_until.is_some());
+            t += SHOW_IDLE / 2;
+        }
+        r.output(t, screen_of(dialog).screen());
+        r.timeouts(t);
+        assert_eq!(r.hold_until, None);
+        // Still starting ("Attaching…"): the long hold stands.
+        let mut r = Reveal::new(t0, Some(t0 + HOLD_LONG));
+        r.output(t0, screen_of("Attaching…").screen());
+        r.timeouts(t0 + DRAWN_MAX * 2);
+        assert!(r.hold_until.is_some());
+    }
+
+    #[test]
+    fn the_gate_takes_esc_as_going_back_around_the_opening_screen_only() {
+        let t0 = Instant::now();
+        let mut g = Gate::default();
+        for esc in [
+            &b"\x1b"[..],
+            b"\x1b\x1b",
+            b"\x1bx",
+            b"x\x1b",
+            b"\x1b[27u",
+            b"\x1b[27;1:1u",
+        ] {
+            assert_eq!(g.judge(esc, true, t0), Gated::Cancel, "{esc:?}");
+            assert_eq!(g.judge(esc, false, t0), Gated::Pass, "{esc:?}");
+        }
+        for not in [
+            &b"\r"[..],
+            b"\x1b[B",
+            b"\x1bOA",
+            b"\x1b[<65;1;1M",
+            b"\x1b[?62;22c",
+            b"\x1b]11;rgb:0/0/0\x1b\\",
+            // A reply, then the start of the next.
+            b"\x1b[?62;22c\x1b",
+        ] {
+            assert_eq!(g.judge(not, true, t0), Gated::Replies, "{not:?}");
+        }
+        assert_eq!(
+            only_replies(b"\r\x1b[B\x1b[?62;22ck\x1b]11;rgb:0/0/0\x07"),
+            b"\x1b[?62;22c\x1b]11;rgb:0/0/0\x07"
+        );
+        // Shown without an opening screen: no grace.
+        let mut quick = Gate::default();
+        quick.shown(t0);
+        assert_eq!(quick.judge(ESC, false, t0), Gated::Pass);
+        // Shown after one: an Esc goes back for a while, other keys go on.
+        g.drew();
+        g.shown(t0);
+        g.shown(t0 + REVEAL_GRACE);
+        assert_eq!(g.judge(ESC, false, t0 + REVEAL_GRACE / 2), Gated::Cancel);
+        assert_eq!(g.judge(b"k", false, t0 + REVEAL_GRACE / 2), Gated::Pass);
+        assert_eq!(g.judge(ESC, false, t0 + REVEAL_GRACE), Gated::Pass);
+    }
+
+    #[test]
     fn reveal_shows_a_screen_without_a_box_once_it_is_quiet() {
         let t0 = Instant::now();
         let dialog =
@@ -2766,16 +2967,35 @@ mod tests {
 
     /// Run `script` held until it ends (or Esc ends the relay), with an opening screen that
     /// sends what it was asked to show to `step`, which runs on the test's thread and may type
-    /// keys. Returns how it ended, what the opening screen showed, and what reached the
-    /// terminal.
+    /// keys. Once the session is shown, `dir/shown` is created and `after_shown` typed.
+    /// Returns how it ended, what the opening screen showed, and what reached the terminal.
     fn run_opening(
         script: &str,
+        dir: &Path,
+        after_shown: &'static [u8],
         mut step: impl FnMut(&Waiting, RawFd),
     ) -> (io::Result<End>, Vec<Waiting>, String) {
         // Close-on-exec, so only the relay holds the terminal's end: it ends when the relay does.
         let ((in_r, in_w), (out_r, out_w)) = (cloexec_pipe().unwrap(), cloexec_pipe().unwrap());
-        let (i, o) = (in_r.as_raw_fd(), out_w.as_raw_fd());
-        let reader = std::thread::spawn(move || read_all(out_r));
+        let (i, o, keys) = (in_r.as_raw_fd(), out_w.as_raw_fd(), in_w.as_raw_fd());
+        let shown = dir.join("shown");
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut marked = false;
+            while let Ok(n) = read_fd(out_r.as_raw_fd(), &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+                if !marked && got.windows(SYNC_END.len()).any(|w| w == SYNC_END) {
+                    marked = true;
+                    let _ = write_all_fd(keys, after_shown);
+                    std::fs::write(&shown, "").unwrap();
+                }
+            }
+            got
+        });
         let (tx, rx) = std::sync::mpsc::channel();
         let script = script.to_owned();
         let h = std::thread::spawn(move || {
@@ -2792,29 +3012,41 @@ mod tests {
         });
         let mut seen = Vec::new();
         for w in rx {
-            step(&w, in_w.as_raw_fd());
+            step(&w, keys);
             seen.push(w);
         }
         let end = h.join().unwrap();
         drop((in_r, out_w));
         let got = String::from_utf8_lossy(&reader.join().unwrap()).into_owned();
+        drop(in_w);
         (end, seen, got)
+    }
+
+    /// Shell that waits for `f` to exist.
+    fn wait_for(f: &Path) -> String {
+        format!("while [ ! -e {} ]; do sleep 0.01; done", f.display())
+    }
+
+    /// An empty prompt box, as `printf` escapes.
+    fn box_draw() -> String {
+        let rule = "─".repeat(10).replace('─', "\\342\\224\\200");
+        format!("printf '\\r\\n{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n'")
     }
 
     #[test]
     fn a_slow_session_shows_the_opening_screen_then_itself_in_one_frame() {
         let dir = tempfile::tempdir().unwrap();
         let (go1, go2) = (dir.path().join("go1"), dir.path().join("go2"));
-        let rule = "─".repeat(10).replace('─', "\\342\\224\\200");
-        let wait = |f: &Path| format!("while [ ! -e {} ]; do sleep 0.01; done", f.display());
-        // It draws only once the opening screen is up, and its box once that saw it drawing.
+        // It draws only once the opening screen is up, its box once that saw it drawing, and
+        // it ends only once shown.
         let script = format!(
-            "{}; printf 'Attaching'; {}; \
-             printf '\\r\\n{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n'; sleep 0.3",
-            wait(&go1),
-            wait(&go2)
+            "{}; printf 'Attaching'; {}; {}; {}",
+            wait_for(&go1),
+            wait_for(&go2),
+            box_draw(),
+            wait_for(&dir.path().join("shown"))
         );
-        let (end, seen, got) = run_opening(&script, |w, _| {
+        let (end, seen, got) = run_opening(&script, dir.path(), b"", |w, _| {
             let go = match w.phase {
                 Phase::Connecting => &go1,
                 _ => &go2,
@@ -2831,14 +3063,127 @@ mod tests {
         assert!(got.find('❯').unwrap() < end, "{got:?}");
     }
 
+    /// A session that records the first key it gets in `dir/got` (hex), drawing `draw` first
+    /// once `dir/go` exists.
+    fn recording(dir: &Path, draw: &str) -> String {
+        format!(
+            "stty raw -echo; printf 'Attaching'; {}; {draw}; \
+             dd bs=1 count=1 2>/dev/null | od -An -tx1 > {}; sleep 0.5",
+            wait_for(&dir.join("go")),
+            dir.join("got").display()
+        )
+    }
+
     #[test]
-    fn esc_while_opening_goes_back_and_shows_nothing_of_the_session() {
-        let (end, seen, got) = run_opening("printf 'Attaching'; sleep 5", |_, keys| {
-            let _ = write_all_fd(keys, ESC);
-        });
+    fn esc_while_opening_goes_back_and_never_reaches_the_session() {
+        // Esc alone, twice in one read, followed by a key, or in its kitty form.
+        for esc in [&b"\x1b"[..], b"\x1b\x1b", b"\x1bx", b"\x1b[27u"] {
+            let dir = tempfile::tempdir().unwrap();
+            let go = dir.path().join("go");
+            let mut sent = false;
+            // Four lines drawn: the key that takes it out goes at once.
+            let lines = "printf 'a\\r\\nb\\r\\nc\\r\\nd'";
+            let (end, seen, got) =
+                run_opening(&recording(dir.path(), lines), dir.path(), b"", |_, keys| {
+                    if !std::mem::replace(&mut sent, true) {
+                        write_all_fd(keys, esc).unwrap();
+                        std::fs::write(&go, "").unwrap();
+                    }
+                });
+            assert_eq!(end.unwrap(), End::Returned, "{esc:?}");
+            assert!(!seen.is_empty());
+            assert!(!got.contains("Attaching"), "{got:?}");
+            // The session gets only the key that takes it out (Ctrl+Z), never the Esc.
+            let first = wait_for_file(&dir.path().join("got"));
+            assert_eq!(first, "1a", "{esc:?}");
+        }
+    }
+
+    #[test]
+    fn esc_as_the_session_is_shown_still_goes_back() {
+        // The box and the Esc race: read before, with, or after the frame that shows the
+        // session, the Esc goes back and never reaches it.
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        let mut sent = false;
+        let (end, _, _) = run_opening(
+            &recording(dir.path(), &box_draw()),
+            dir.path(),
+            b"",
+            |_, keys| {
+                if !std::mem::replace(&mut sent, true) {
+                    std::fs::write(&go, "").unwrap();
+                    write_all_fd(keys, ESC).unwrap();
+                }
+            },
+        );
         assert_eq!(end.unwrap(), End::Returned);
-        assert!(!seen.is_empty());
-        assert!(!got.contains("Attaching"), "{got:?}");
+        assert_eq!(wait_for_file(&dir.path().join("got")), "1a");
+    }
+
+    #[test]
+    fn keys_at_the_opening_screen_do_nothing_and_keys_after_it_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        let mut sent = false;
+        let (end, _, _) = run_opening(
+            &recording(dir.path(), &box_draw()),
+            dir.path(),
+            b"k",
+            |_, keys| {
+                if !std::mem::replace(&mut sent, true) {
+                    // Enter, an arrow and a wheel step on an unseen screen.
+                    write_all_fd(keys, b"\r\x1b[B\x1b[<65;1;1M").unwrap();
+                    std::thread::sleep(Duration::from_millis(50));
+                    std::fs::write(&go, "").unwrap();
+                }
+            },
+        );
+        assert!(matches!(end.unwrap(), End::Exited(_)));
+        assert_eq!(wait_for_file(&dir.path().join("got")), "6b");
+    }
+
+    #[test]
+    fn the_sessions_start_up_queries_reach_the_terminal_while_it_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies: &[u8] = b"\x1b[?62;22c\x1b]11;rgb:0/0/0\x1b\\";
+        // Asks, waits until the terminal answered (shown as `go`), then draws its box.
+        let script = format!(
+            "stty raw -echo; printf 'Attaching\\033[c\\033]11;?\\033\\\\\\033[6n'; \
+             dd bs=1 count={} 2>/dev/null > {}; touch {}; {}; {}",
+            replies.len(),
+            dir.path().join("answer").display(),
+            dir.path().join("go").display(),
+            box_draw(),
+            wait_for(&dir.path().join("shown"))
+        );
+        let ((in_r, in_w), (out_r, out_w)) = (cloexec_pipe().unwrap(), cloexec_pipe().unwrap());
+        let (i, o) = (in_r.as_raw_fd(), out_w.as_raw_fd());
+        let h = std::thread::spawn(move || run_pty(&sh(&script), None, plain_io(i, o), true, None));
+        // The terminal sees the position-free queries before anything else, and answers.
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !got.ends_with(b"\x1b]11;?\x1b\\") {
+            let n = read_fd(out_r.as_raw_fd(), &mut buf).unwrap();
+            assert!(n > 0, "{got:?}");
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"\x1b[c\x1b]11;?\x1b\\");
+        write_all_fd(in_w.as_raw_fd(), replies).unwrap();
+        wait_until(|| dir.path().join("go").exists());
+        // The session asked, so its replies reach it, though nothing typed would yet.
+        assert_eq!(std::fs::read(dir.path().join("answer")).unwrap(), replies);
+        while !got.windows(SYNC_END.len()).any(|w| w == SYNC_END) {
+            let n = read_fd(out_r.as_raw_fd(), &mut buf).unwrap();
+            assert!(n > 0, "{got:?}");
+            got.extend_from_slice(&buf[..n]);
+        }
+        std::fs::write(dir.path().join("shown"), "").unwrap();
+        h.join().unwrap().unwrap();
+        drop((in_r, out_w, in_w));
+        let got = String::from_utf8_lossy(&got).into_owned();
+        // The cursor position query waits for the frame, with the screen it asks about.
+        assert!(got.contains("\x1b[?2026hAttaching\x1b[6n"), "{got:?}");
     }
 
     #[test]
