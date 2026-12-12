@@ -7,7 +7,7 @@ use anyhow::Context;
 use clap::{Args, Subcommand};
 
 use crate::config::{FleetCfg, Paths};
-use crate::fleet::server::auth::{FleetAuth, Role, JOIN_TTL};
+use crate::fleet::server::auth::{CodeTrust, FleetAuth, Role, JOIN_TTL};
 use crate::fleet::server::Hosted;
 use crate::fleet::service;
 use crate::fleet::tls;
@@ -81,6 +81,17 @@ pub struct Target {
     /// Port of the server, for the default URL (default: the port it last ran on, else 3470).
     #[arg(long)]
     pub port: Option<u16>,
+    /// How the joiner trusts the server: `pinned` to this server's own certificate, or `system`
+    /// (needs --url) for a server behind a reverse proxy with a publicly trusted certificate:
+    /// the system's certificate authorities and the URL's host name.
+    #[arg(long, value_enum, default_value_t = TrustArg::Pinned)]
+    pub trust: TrustArg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum TrustArg {
+    Pinned,
+    System,
 }
 
 fn parse_role(s: &str) -> anyhow::Result<Role> {
@@ -178,6 +189,12 @@ fn open_auth(dir: &std::path::Path) -> anyhow::Result<FleetAuth> {
 
 fn add(paths: &Paths, role: Role, name: &str, target: &Target, qr: bool) -> anyhow::Result<()> {
     let dir = paths.fleet_dir();
+    if target.trust == TrustArg::System {
+        let Some(url) = &target.url else {
+            anyhow::bail!("--trust system needs --url: the public https URL the proxy serves (e.g. https://fleet.example.com)");
+        };
+        check_system_url(url)?;
+    }
     let material = tls::load_or_create(&dir.join("tls"), None)?;
     let url = match &target.url {
         Some(u) => u.clone(),
@@ -190,8 +207,11 @@ fn add(paths: &Paths, role: Role, name: &str, target: &Target, qr: bool) -> anyh
             join_url(host.as_deref().unwrap_or("127.0.0.1"), port)
         }
     };
-    let code =
-        open_auth(&dir)?.create_join_code(role, name, JOIN_TTL, &url, &material.fingerprint)?;
+    let trust = match target.trust {
+        TrustArg::Pinned => CodeTrust::Pinned(&material.fingerprint),
+        TrustArg::System => CodeTrust::System,
+    };
+    let code = open_auth(&dir)?.create_join_code(role, name, JOIN_TTL, &url, trust)?;
     println!("{code}");
     // stdout keeps only the code, so `$(pooltime server add-view …)` still captures it.
     if qr {
@@ -213,6 +233,24 @@ fn qr_text(code: &str) -> anyhow::Result<String> {
         .light_color(Dense1x2::Dark)
         .quiet_zone(true)
         .build())
+}
+
+/// A system-trust URL must be https with a host name: public certificate authorities don't
+/// certify bare IPs in practice, and host name verification is the whole check.
+fn check_system_url(url: &str) -> anyhow::Result<()> {
+    let u = reqwest::Url::parse(url).with_context(|| format!("invalid --url {url:?}"))?;
+    if u.scheme() != "https" {
+        anyhow::bail!("--trust system needs an https:// URL");
+    }
+    if u.host_str().is_none() {
+        anyhow::bail!("--url has no host");
+    }
+    if u.domain().is_none() {
+        anyhow::bail!(
+            "--trust system needs a host name in --url, not an IP address (use the default pinned trust for an IP)"
+        );
+    }
+    Ok(())
 }
 
 /// `https://host:port`, bracketing a bare IPv6 address.
@@ -278,12 +316,22 @@ mod tests {
     }
 
     #[test]
+    fn system_trust_urls_need_https_and_a_host_name() {
+        assert!(check_system_url("https://fleet.example.com").is_ok());
+        assert!(check_system_url("https://fleet.example.com:8443/").is_ok());
+        assert!(check_system_url("http://fleet.example.com").is_err());
+        assert!(check_system_url("https://203.0.113.7").is_err());
+        assert!(check_system_url("https://[2001:db8::1]").is_err());
+        assert!(check_system_url("fleet.example.com").is_err());
+    }
+
+    #[test]
     fn qr_text_is_a_block_of_half_blocks_with_a_quiet_zone() {
-        let code = crate::fleet::server::auth::JoinCode {
-            url: "https://fleet.example.lan:3470".into(),
-            fingerprint: "ab".repeat(32),
-            code: "0123456789abcdef0123456789abcdef".into(),
-        }
+        let code = crate::fleet::server::auth::JoinCode::pinned(
+            "https://fleet.example.lan:3470",
+            &"ab".repeat(32),
+            "0123456789abcdef0123456789abcdef",
+        )
         .encode();
         let text = qr_text(&code).unwrap();
         let lines: Vec<&str> = text.lines().collect();

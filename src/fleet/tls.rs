@@ -3,6 +3,10 @@
 //! The server persists `tls/cert.pem` and `tls/key.pem` (key 0600, directory 0700). A join code
 //! carries the certificate's SHA-256 fingerprint; `join_trust` fetches the certificate without
 //! any trust, checks it against that fingerprint and returns the PEM the client then pins.
+//!
+//! A server behind a TLS-terminating reverse proxy presents the proxy's public certificate
+//! instead; its join codes say [`Trust::System`], and clients then verify the system trust store
+//! and the host name like any HTTPS client ([`system_client`]).
 
 use std::net::IpAddr;
 use std::path::Path;
@@ -15,6 +19,7 @@ use rustls::crypto::{aws_lc_rs, CryptoProvider};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -146,6 +151,58 @@ pub fn server_config(m: &TlsMaterial) -> anyhow::Result<Arc<ServerConfig>> {
     Ok(Arc::new(cfg))
 }
 
+/// How an agent or view trusts its server, saved in `agent.toml` / `view.toml` at join time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trust {
+    /// Only the certificate saved at join time (the server's own self-signed one).
+    #[default]
+    Pinned,
+    /// The system trust store and the URL's host name (a server behind a reverse proxy with a
+    /// public certificate).
+    System,
+}
+
+impl Trust {
+    pub fn is_pinned(&self) -> bool {
+        *self == Trust::Pinned
+    }
+}
+
+/// The HTTP client for a joined server: pinned to the certificate at `cert`, or the system
+/// trust store.
+pub fn client_for(trust: Trust, cert: &Path) -> anyhow::Result<reqwest::Client> {
+    match trust {
+        Trust::Pinned => {
+            let pem = std::fs::read_to_string(cert)
+                .with_context(|| format!("read {}", cert.display()))?;
+            pinned_client(&pem)
+        }
+        Trust::System => system_client(),
+    }
+}
+
+/// A client that verifies the server against the system trust store and checks its host name,
+/// over HTTPS only.
+pub fn system_client() -> anyhow::Result<reqwest::Client> {
+    system_client_with_roots(&[])
+}
+
+/// [`system_client`], also trusting the CA certificates in `extra_pems` (tests use a throwaway
+/// CA, so no real network or system store is involved).
+pub fn system_client_with_roots(extra_pems: &[&str]) -> anyhow::Result<reqwest::Client> {
+    let mut b = reqwest::Client::builder().https_only(true);
+    if !extra_pems.is_empty() {
+        let certs = extra_pems
+            .iter()
+            .map(|p| reqwest::Certificate::from_pem(p.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+            .context("parse CA certificate")?;
+        b = b.tls_certs_merge(certs);
+    }
+    b.build().context("build client")
+}
+
 /// A client that trusts only `pem` (no system roots).
 pub fn pinned_client(pem: &str) -> anyhow::Result<reqwest::Client> {
     let cert =
@@ -248,6 +305,65 @@ pub fn check_fingerprint(der: &[u8], expected: &str) -> anyhow::Result<()> {
     }
 }
 
+/// A throwaway certificate authority and the leaf certificates it signs, standing in for a
+/// public CA in tests (nothing touches the system trust store or the network).
+#[cfg(test)]
+pub(crate) mod test_ca {
+    use super::TlsMaterial;
+
+    pub struct TestCa {
+        pub pem: String,
+        params: rcgen::CertificateParams,
+        key: rcgen::KeyPair,
+    }
+
+    fn validity(p: &mut rcgen::CertificateParams) {
+        // Short-lived, like a real CA's: some platform verifiers refuse very long validity.
+        let now = time::OffsetDateTime::now_utc();
+        p.not_before = now - time::Duration::days(1);
+        p.not_after = now + time::Duration::days(30);
+    }
+
+    impl TestCa {
+        pub fn new() -> TestCa {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "pooltime test CA");
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::CrlSign,
+                rcgen::KeyUsagePurpose::DigitalSignature,
+            ];
+            validity(&mut params);
+            let pem = params.self_signed(&key).unwrap().pem();
+            TestCa { pem, params, key }
+        }
+
+        /// A server certificate for `names`, signed by this CA.
+        pub fn leaf(&self, names: &[&str]) -> TlsMaterial {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let mut params = rcgen::CertificateParams::new(names).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "fleet.example.com");
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+            validity(&mut params);
+            let issuer = rcgen::Issuer::from_params(&self.params, &self.key);
+            let cert = params.signed_by(&key, &issuer).unwrap();
+            TlsMaterial {
+                fingerprint: super::fingerprint(cert.der()),
+                cert_pem: cert.pem(),
+                key_pem: key.serialize_pem(),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +433,103 @@ mod tests {
         assert_eq!(cert_der(&pem).unwrap(), cert_der(&m.cert_pem).unwrap());
         let err = join_trust(&url, &"0".repeat(64)).await.unwrap_err();
         assert!(err.to_string().contains("does not match"), "{err}");
+    }
+
+    /// Whether a GET to `url` got through the TLS handshake: the echo server speaks no HTTP, so
+    /// success or a protocol error means yes, a certificate error means no.
+    async fn handshake_ok(client: &reqwest::Client, url: &str) -> bool {
+        match client.get(url).send().await {
+            Ok(_) => true,
+            Err(e) => {
+                let text = format!("{e:?}").to_lowercase();
+                !(text.contains("certificate")
+                    || text.contains("invalid peer")
+                    || text.contains("unknownissuer")
+                    || text.contains("notvalidforname"))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn system_trust_checks_the_ca_chain_and_the_host_name() {
+        let ca = test_ca::TestCa::new();
+        let other_ca = test_ca::TestCa::new();
+        let leaf = ca.leaf(&["localhost"]);
+        let port = tls_echo(&leaf).await;
+        let by_name = format!("https://localhost:{port}/");
+        let by_ip = format!("https://127.0.0.1:{port}/");
+        let trusting = system_client_with_roots(&[&ca.pem]).unwrap();
+        assert!(
+            handshake_ok(&trusting, &by_name).await,
+            "CA-signed, right name"
+        );
+        // The certificate names `localhost` only: the host name is checked.
+        assert!(
+            !handshake_ok(&trusting, &by_ip).await,
+            "wrong name accepted"
+        );
+        // A CA the client doesn't trust (not in the system store either) is refused.
+        let wrong_ca = system_client_with_roots(&[&other_ca.pem]).unwrap();
+        assert!(
+            !handshake_ok(&wrong_ca, &by_name).await,
+            "untrusted CA accepted"
+        );
+        assert!(!handshake_ok(&system_client().unwrap(), &by_name).await);
+        // The server's own self-signed certificate is not trusted by system trust.
+        let d = tempfile::tempdir().unwrap();
+        let own = load_or_create(d.path(), None).unwrap();
+        let own_port = tls_echo(&own).await;
+        let own_url = format!("https://localhost:{own_port}/");
+        assert!(
+            !handshake_ok(&trusting, &own_url).await,
+            "self-signed accepted"
+        );
+        // Plain http is refused outright.
+        assert!(trusting.get("http://localhost:1/").send().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn client_for_picks_the_trust_the_config_names() {
+        let d = tempfile::tempdir().unwrap();
+        // Pinned: reads the saved certificate, the server's own self-signed one.
+        let own = load_or_create(&d.path().join("tls"), None).unwrap();
+        let own_url = format!("https://localhost:{}/", tls_echo(&own).await);
+        let cert = d.path().join("server.pem");
+        std::fs::write(&cert, &own.cert_pem).unwrap();
+        assert!(handshake_ok(&client_for(Trust::Pinned, &cert).unwrap(), &own_url).await);
+        // System trust ignores that file and refuses the self-signed certificate.
+        assert!(!handshake_ok(&client_for(Trust::System, &cert).unwrap(), &own_url).await);
+        // A missing certificate file is an error under pinned trust, ignored under system trust.
+        let missing = d.path().join("none.pem");
+        assert!(client_for(Trust::Pinned, &missing).is_err());
+        assert!(client_for(Trust::System, &missing).is_ok());
+    }
+
+    #[test]
+    fn trust_serializes_as_snake_case_and_defaults_to_pinned() {
+        #[derive(Serialize, Deserialize)]
+        struct C {
+            #[serde(default, skip_serializing_if = "Trust::is_pinned")]
+            trust: Trust,
+        }
+        assert_eq!(
+            toml::to_string(&C {
+                trust: Trust::Pinned
+            })
+            .unwrap(),
+            ""
+        );
+        assert_eq!(
+            toml::to_string(&C {
+                trust: Trust::System
+            })
+            .unwrap()
+            .trim(),
+            r#"trust = "system""#
+        );
+        let c: C = toml::from_str("").unwrap();
+        assert_eq!(c.trust, Trust::Pinned);
+        assert!(toml::from_str::<C>(r#"trust = "nope""#).is_err());
     }
 
     #[tokio::test]

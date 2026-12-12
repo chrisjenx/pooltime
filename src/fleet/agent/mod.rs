@@ -29,8 +29,8 @@ use crate::fsutil::atomic_write;
 
 const CERT_FILE: &str = "agent-server.pem";
 
-/// Redeem a join code over a connection pinned to the code's certificate fingerprint and store
-/// the result as `agent.toml` (keeping the settings of an earlier one, if any). When the server
+/// Redeem a join code (over a connection pinned to the code's certificate fingerprint, or with
+/// system trust for a `ptj2.` system-trust code) and store the result as `agent.toml` (keeping the settings of an earlier one, if any). When the server
 /// hands out this machine's pool key, Claude Code here is pointed at the pool; returns the
 /// settings file written then.
 pub async fn join(
@@ -46,7 +46,7 @@ pub async fn join(
     }
     tls::create_private_dir(fleet_dir)?;
     let cert = fleet_dir.join(CERT_FILE);
-    atomic_write(&cert, joined.pem.as_bytes(), 0o600).context("write server certificate")?;
+    save_cert(&cert, joined.pem.as_deref())?;
     // Everything an earlier agent.toml set is kept; only the server identity is new.
     let cfg = match AgentConfig::load(fleet_dir) {
         Ok(old) => AgentConfig {
@@ -54,9 +54,13 @@ pub async fn join(
             token: joined.token,
             machine: joined.name,
             cert,
+            trust: joined.trust,
             ..old
         },
-        Err(_) => AgentConfig::new(joined.server, joined.token, joined.name, cert),
+        Err(_) => AgentConfig {
+            trust: joined.trust,
+            ..AgentConfig::new(joined.server, joined.token, joined.name, cert)
+        },
     };
     cfg.save(fleet_dir)?;
     let gateway = match &joined.inference {
@@ -71,6 +75,20 @@ pub async fn join(
         None => None,
     };
     Ok((cfg, gateway))
+}
+
+/// Save the pinned certificate, or, under system trust, remove one left by an earlier join so
+/// nothing can pin it by mistake.
+pub(crate) fn save_cert(path: &Path, pem: Option<&str>) -> anyhow::Result<()> {
+    match pem {
+        Some(pem) => atomic_write(path, pem.as_bytes(), 0o600).context("write server certificate"),
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("remove {}", path.display()))
+            }
+            _ => Ok(()),
+        },
+    }
 }
 
 /// Write `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` into `env` in `config_dir/settings.json`,
@@ -111,5 +129,26 @@ pub fn setup_claude_env(
         crate::fsutil::WriteOutcome::Written => Ok(true),
         crate::fsutil::WriteOutcome::Unchanged => Ok(false),
         _ => bail!("{} kept changing; try again", path.display()),
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    #[test]
+    fn save_cert_writes_a_pin_and_removes_a_stale_one_under_system_trust() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(CERT_FILE);
+        save_cert(&p, Some("PEM")).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "PEM");
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        save_cert(&p, None).unwrap();
+        assert!(!p.exists());
+        save_cert(&p, None).unwrap();
     }
 }

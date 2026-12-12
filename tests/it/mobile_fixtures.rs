@@ -283,11 +283,11 @@ fn snapshot() -> Snapshot {
 }
 
 fn join_code() -> JoinCode {
-    JoinCode {
-        url: "https://fleet.example.lan:3470".into(),
-        fingerprint: hex::encode(Sha256::digest(b"pooltime-mobile-fixture")),
-        code: "0123456789abcdef0123456789abcdef".into(),
-    }
+    JoinCode::pinned(
+        "https://fleet.example.lan:3470",
+        &hex::encode(Sha256::digest(b"pooltime-mobile-fixture")),
+        "0123456789abcdef0123456789abcdef",
+    )
 }
 
 /// `tests/support/fixtures/dashboard.json`: the dashboard's whole state document.
@@ -313,6 +313,14 @@ fn join_code_fixtures() {
     assert_eq!(JoinCode::decode(&encoded).unwrap().code, code.code);
     check("join_code.txt", &format!("{encoded}\n"));
     check("join_code.json", &pretty(&code));
+    // A system-trust code (server behind a reverse proxy with a public certificate).
+    let system = JoinCode::system(
+        "https://fleet.example.com",
+        "0123456789abcdef0123456789abcdef",
+    );
+    let encoded = system.encode();
+    assert_eq!(JoinCode::decode(&encoded).unwrap(), system);
+    check("join_code_system.txt", &format!("{encoded}\n"));
 }
 
 #[test]

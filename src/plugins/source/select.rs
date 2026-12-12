@@ -74,6 +74,7 @@ impl FleetServerRef {
             token: token.clone(),
             name: name.to_owned(),
             cert: self.cert.clone(),
+            trust: Default::default(),
         })?;
         let minted = Minted {
             auth: self.auth.clone(),
@@ -197,7 +198,13 @@ mod tests {
         });
         let code = server
             .auth
-            .create_join_code(Role::Machine, "mini-1", Duration::from_secs(60), "", "")
+            .create_join_code(
+                Role::Machine,
+                "mini-1",
+                Duration::from_secs(60),
+                "",
+                crate::fleet::server::auth::CodeTrust::Pinned("ab"),
+            )
             .unwrap();
         let (token, _) = server
             .auth

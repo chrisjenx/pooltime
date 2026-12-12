@@ -15,7 +15,13 @@ use subtle::ConstantTimeEq;
 
 use crate::util::{now_secs, random_hex};
 
+/// A join code that pins the server's certificate by its fingerprint.
 pub const JOIN_PREFIX: &str = "ptj1.";
+/// A join code that names its trust mode (`trust`); today only `system`: verify the server with
+/// the system trust store and its host name, for a server behind a proxy with a public
+/// certificate. Its own prefix, so a client that predates it refuses the code instead of
+/// joining some other way.
+pub const JOIN_PREFIX_V2: &str = "ptj2.";
 pub const JOIN_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,33 +62,111 @@ pub struct Principal {
     pub name: String,
 }
 
-/// What a join code string carries: where the server is, which certificate it must present, and
-/// the one-time secret.
+/// What a join code string carries: where the server is, how to trust it, and the one-time
+/// secret. Pinned codes (`ptj1.`) carry the certificate's fingerprint and no `trust`; system-trust
+/// codes (`ptj2.`) carry `trust: "system"` and no fingerprint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinCode {
     pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fingerprint: String,
     pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<String>,
 }
 
+/// How a join code says to trust the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeTrust<'a> {
+    /// Exactly the certificate with this SHA-256 fingerprint.
+    Pinned(&'a str),
+    /// The system trust store, with host name verification.
+    System,
+}
+
+pub const TRUST_SYSTEM: &str = "system";
+
 impl JoinCode {
+    pub fn pinned(url: &str, fingerprint: &str, code: &str) -> JoinCode {
+        JoinCode {
+            url: url.to_string(),
+            fingerprint: fingerprint.to_string(),
+            code: code.to_string(),
+            trust: None,
+        }
+    }
+
+    pub fn system(url: &str, code: &str) -> JoinCode {
+        JoinCode {
+            url: url.to_string(),
+            fingerprint: String::new(),
+            code: code.to_string(),
+            trust: Some(TRUST_SYSTEM.to_string()),
+        }
+    }
+
+    /// The trust this code asks for. Only meaningful on a code from [`JoinCode::decode`] or one
+    /// of the constructors.
+    pub fn trust_mode(&self) -> CodeTrust<'_> {
+        match self.trust.as_deref() {
+            Some(TRUST_SYSTEM) => CodeTrust::System,
+            _ => CodeTrust::Pinned(&self.fingerprint),
+        }
+    }
+
     pub fn encode(&self) -> String {
         let json = serde_json::to_vec(self).unwrap_or_default();
+        let prefix = match self.trust_mode() {
+            CodeTrust::Pinned(_) => JOIN_PREFIX,
+            CodeTrust::System => JOIN_PREFIX_V2,
+        };
         format!(
-            "{JOIN_PREFIX}{}",
+            "{prefix}{}",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
         )
     }
 
+    /// Parse a code. A `ptj1.` code always pins: it must carry a fingerprint, and any `trust`
+    /// in it is refused rather than obeyed, so a pinned code can never turn into a weaker one.
+    /// A `ptj2.` code must name a trust mode this version knows.
     pub fn decode(s: &str) -> anyhow::Result<JoinCode> {
-        let body = s
-            .trim()
-            .strip_prefix(JOIN_PREFIX)
-            .ok_or_else(|| anyhow!("not a pooltime join code (expected `{JOIN_PREFIX}...`)"))?;
+        let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        let (v2, body) = if let Some(b) = s.strip_prefix(JOIN_PREFIX) {
+            (false, b)
+        } else if let Some(b) = s.strip_prefix(JOIN_PREFIX_V2) {
+            (true, b)
+        } else if s.starts_with("ptj") {
+            bail!("this join code is from a newer pooltime; upgrade pooltime to use it")
+        } else {
+            bail!("not a pooltime join code (expected `{JOIN_PREFIX}...` or `{JOIN_PREFIX_V2}...`)")
+        };
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(body)
             .context("join code is not valid base64")?;
-        serde_json::from_slice(&bytes).context("join code content is malformed")
+        let jc: JoinCode =
+            serde_json::from_slice(&bytes).context("join code content is malformed")?;
+        if !v2 {
+            if jc.trust.is_some() {
+                bail!("join code content is malformed (a `{JOIN_PREFIX}` code always pins its certificate)");
+            }
+            if jc.fingerprint.trim().is_empty() {
+                bail!("join code has no certificate fingerprint");
+            }
+            return Ok(jc);
+        }
+        if !jc.url.starts_with("https://") {
+            bail!("join code has no https server URL");
+        }
+        match jc.trust.as_deref() {
+            Some(TRUST_SYSTEM) if jc.fingerprint.is_empty() => Ok(jc),
+            Some(TRUST_SYSTEM) => {
+                bail!("join code content is malformed (system trust with a fingerprint)")
+            }
+            Some(other) => bail!(
+                "this join code asks for trust mode {other:?}, which this pooltime does not know; upgrade pooltime"
+            ),
+            None => bail!("join code content is malformed (no trust mode)"),
+        }
     }
 }
 
@@ -181,7 +265,7 @@ impl FleetAuth {
         name: &str,
         ttl: Duration,
         url: &str,
-        fingerprint: &str,
+        trust: CodeTrust<'_>,
     ) -> anyhow::Result<String> {
         if !valid_name(name) {
             bail!("name must be 1-64 characters of letters, digits, `-`, `_` or `.`");
@@ -196,10 +280,9 @@ impl FleetAuth {
                 now_secs() + ttl.as_secs() as i64
             ],
         )?;
-        Ok(JoinCode {
-            url: url.to_string(),
-            fingerprint: fingerprint.to_string(),
-            code,
+        Ok(match trust {
+            CodeTrust::Pinned(fp) => JoinCode::pinned(url, fp, &code),
+            CodeTrust::System => JoinCode::system(url, &code),
         }
         .encode())
     }
@@ -491,24 +574,99 @@ mod tests {
 
     fn make(a: &FleetAuth, role: Role, name: &str) -> String {
         let s = a
-            .create_join_code(role, name, JOIN_TTL, "https://127.0.0.1:3470", "ab")
+            .create_join_code(
+                role,
+                name,
+                JOIN_TTL,
+                "https://127.0.0.1:3470",
+                CodeTrust::Pinned("ab"),
+            )
             .unwrap();
         code_of(&s)
     }
 
     #[test]
     fn join_code_round_trips_and_rejects_garbage() {
-        let jc = JoinCode {
-            url: "https://h:3470".into(),
-            fingerprint: "ff".into(),
-            code: "c0de".into(),
-        };
+        let jc = JoinCode::pinned("https://h:3470", "ff", "c0de");
         let s = jc.encode();
         assert!(s.starts_with("ptj1."));
         assert_eq!(JoinCode::decode(&s).unwrap(), jc);
+        assert_eq!(jc.trust_mode(), CodeTrust::Pinned("ff"));
+        // Line breaks from copying are ignored.
+        let wrapped: String = s
+            .as_bytes()
+            .chunks(20)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(JoinCode::decode(&format!(" {wrapped} ")).unwrap(), jc);
         assert!(JoinCode::decode("abc").is_err());
         assert!(JoinCode::decode("ptj1.!!!").is_err());
         assert!(JoinCode::decode("ptj1.e30").is_err());
+    }
+
+    fn raw(prefix: &str, json: &str) -> String {
+        format!(
+            "{prefix}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+        )
+    }
+
+    #[test]
+    fn pinned_codes_keep_the_old_wire_format() {
+        // What every earlier pooltime and the phone app read: no `trust` key, `ptj1.` prefix.
+        let s = JoinCode::pinned("https://h:3470", "ff", "c0de").encode();
+        let body = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(s.strip_prefix("ptj1.").unwrap())
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            r#"{"url":"https://h:3470","fingerprint":"ff","code":"c0de"}"#
+        );
+    }
+
+    #[test]
+    fn system_trust_codes_round_trip_under_their_own_prefix() {
+        let jc = JoinCode::system("https://fleet.example.com", "c0de");
+        let s = jc.encode();
+        assert!(s.starts_with("ptj2."), "{s}");
+        let back = JoinCode::decode(&s).unwrap();
+        assert_eq!(back, jc);
+        assert_eq!(back.trust_mode(), CodeTrust::System);
+        assert!(back.fingerprint.is_empty());
+    }
+
+    #[test]
+    fn a_pinned_code_never_decodes_as_a_weaker_one() {
+        // A ptj1 code with `trust: system` (hand-made) is refused, not obeyed.
+        let s = raw(
+            "ptj1.",
+            r#"{"url":"https://h","fingerprint":"ff","code":"c","trust":"system"}"#,
+        );
+        assert!(JoinCode::decode(&s).is_err());
+        // And a ptj1 code must carry its fingerprint.
+        let s = raw("ptj1.", r#"{"url":"https://h","code":"c"}"#);
+        let e = JoinCode::decode(&s).unwrap_err().to_string();
+        assert!(e.contains("fingerprint"), "{e}");
+    }
+
+    #[test]
+    fn v2_codes_refuse_unknown_or_ambiguous_trust() {
+        let unknown = raw("ptj2.", r#"{"url":"https://h","code":"c","trust":"dane"}"#);
+        let e = JoinCode::decode(&unknown).unwrap_err().to_string();
+        assert!(e.contains("upgrade pooltime"), "{e}");
+        let both = raw(
+            "ptj2.",
+            r#"{"url":"https://h","fingerprint":"ff","code":"c","trust":"system"}"#,
+        );
+        assert!(JoinCode::decode(&both).is_err());
+        let none = raw("ptj2.", r#"{"url":"https://h","code":"c"}"#);
+        assert!(JoinCode::decode(&none).is_err());
+        let http = raw("ptj2.", r#"{"url":"http://h","code":"c","trust":"system"}"#);
+        assert!(JoinCode::decode(&http).is_err());
+        let future = raw("ptj3.", r#"{}"#);
+        let e = JoinCode::decode(&future).unwrap_err().to_string();
+        assert!(e.contains("newer pooltime"), "{e}");
     }
 
     #[test]
@@ -542,7 +700,7 @@ mod tests {
         let (_d, a) = auth();
         assert!(a.redeem("0123").is_err());
         assert!(a
-            .create_join_code(Role::View, "a b", JOIN_TTL, "u", "f")
+            .create_join_code(Role::View, "a b", JOIN_TTL, "u", CodeTrust::Pinned("f"))
             .is_err());
     }
 

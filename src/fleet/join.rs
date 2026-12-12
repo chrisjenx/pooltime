@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::proto::{PROTOCOL_VERSION, VERSION_HEADER};
-use super::server::auth::JoinCode;
+use super::server::auth::{CodeTrust, JoinCode};
 use super::tls;
 
 #[derive(Serialize)]
@@ -26,8 +26,11 @@ struct JoinResponse {
 
 pub struct Joined {
     pub server: String,
-    /// The server certificate, trusted only because its fingerprint matched the code's.
-    pub pem: String,
+    /// How the client trusts the server from now on.
+    pub trust: tls::Trust,
+    /// Under [`tls::Trust::Pinned`], the server certificate, trusted only because its fingerprint
+    /// matched the code's; `None` under system trust.
+    pub pem: Option<String>,
     pub token: String,
     pub role: String,
     pub name: String,
@@ -36,17 +39,34 @@ pub struct Joined {
 }
 
 pub async fn redeem(code: &str) -> anyhow::Result<Joined> {
+    redeem_with_roots(code, &[]).await
+}
+
+/// [`redeem`], also trusting the CA certificates in `extra_roots` for a system-trust code
+/// (tests' throwaway CA). A pinned code ignores them: it trusts its fingerprint only.
+pub async fn redeem_with_roots(code: &str, extra_roots: &[&str]) -> anyhow::Result<Joined> {
     let jc = JoinCode::decode(code)?;
-    let pem = tls::join_trust(&jc.url, &jc.fingerprint).await?;
+    let (trust, pem, http) = match jc.trust_mode() {
+        CodeTrust::Pinned(fp) => {
+            let pem = tls::join_trust(&jc.url, fp).await?;
+            let http = tls::pinned_client(&pem)?;
+            (tls::Trust::Pinned, Some(pem), http)
+        }
+        CodeTrust::System => (
+            tls::Trust::System,
+            None,
+            tls::system_client_with_roots(extra_roots)?,
+        ),
+    };
     let body = serde_json::to_vec(&JoinRequest { code: &jc.code })?;
-    let resp = tls::pinned_client(&pem)?
+    let resp = http
         .post(format!("{}/fleet/v1/join", jc.url.trim_end_matches('/')))
         .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
         .header("content-type", "application/json")
         .body(body)
         .send()
         .await
-        .context("reach the fleet server")?;
+        .map_err(|e| reach_error(e, trust))?;
     let status = resp.status();
     let bytes = resp.bytes().await?;
     if !status.is_success() {
@@ -59,10 +79,115 @@ pub async fn redeem(code: &str) -> anyhow::Result<Joined> {
     let joined: JoinResponse = serde_json::from_slice(&bytes).context("decode join response")?;
     Ok(Joined {
         server: jc.url,
+        trust,
         pem,
         token: joined.token,
         role: joined.role,
         name: joined.name,
         inference: joined.inference_url.zip(joined.proxy_key),
     })
+}
+
+/// "reach the fleet server", with the TLS cause spelled out (reqwest's `Display` hides it).
+fn reach_error(e: reqwest::Error, trust: tls::Trust) -> anyhow::Error {
+    let mut cause = String::new();
+    let mut src: Option<&dyn std::error::Error> = Some(&e);
+    while let Some(s) = src {
+        cause = s.to_string();
+        src = s.source();
+    }
+    let hint = if trust == tls::Trust::System && cause.to_lowercase().contains("certificate") {
+        " (this join code trusts the system's certificate authorities: the server, or the proxy in front of it, must present a publicly trusted certificate for the URL's host name)"
+    } else {
+        ""
+    };
+    anyhow::Error::new(e).context(format!("reach the fleet server: {cause}{hint}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::server::auth::{FleetAuth, Role, JOIN_TTL};
+    use crate::fleet::server::{self, FleetState, Settings};
+    use crate::fleet::tls::test_ca::TestCa;
+
+    /// A fleet server presenting `material` (as a reverse proxy with a public certificate
+    /// would), on loopback.
+    async fn fleet_with(material: &tls::TlsMaterial) -> (tempfile::TempDir, FleetAuth, u16) {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
+        let state = FleetState::new(auth.clone(), Settings::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg = tls::server_config(material).unwrap();
+        tokio::spawn(server::serve(listener, cfg, server::router(state)));
+        (dir, auth, port)
+    }
+
+    fn code(auth: &FleetAuth, url: &str, trust: CodeTrust<'_>) -> String {
+        auth.create_join_code(Role::View, "phone", JOIN_TTL, url, trust)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_system_trust_code_joins_a_server_with_a_ca_signed_certificate() {
+        let ca = TestCa::new();
+        let (_d, auth, port) = fleet_with(&ca.leaf(&["localhost"])).await;
+        let url = format!("https://localhost:{port}");
+        let joined = redeem_with_roots(&code(&auth, &url, CodeTrust::System), &[&ca.pem])
+            .await
+            .unwrap();
+        assert_eq!(joined.trust, tls::Trust::System);
+        assert!(joined.pem.is_none());
+        assert_eq!(joined.server, url);
+        assert_eq!(joined.role, "view");
+        assert!(joined.token.starts_with("ptf_"));
+    }
+
+    #[tokio::test]
+    async fn a_system_trust_code_refuses_an_untrusted_or_misnamed_certificate() {
+        let ca = TestCa::new();
+        let (_d, auth, port) = fleet_with(&ca.leaf(&["localhost"])).await;
+        // Without the CA (the system store doesn't have it): refused, with a hint.
+        let url = format!("https://localhost:{port}");
+        let err = redeem(&code(&auth, &url, CodeTrust::System))
+            .await
+            .err()
+            .expect("refused");
+        let text = format!("{err:#}");
+        assert!(text.contains("publicly trusted certificate"), "{text}");
+        // A name the certificate doesn't carry: refused even with the CA trusted.
+        let by_ip = format!("https://127.0.0.1:{port}");
+        assert!(
+            redeem_with_roots(&code(&auth, &by_ip, CodeTrust::System), &[&ca.pem])
+                .await
+                .is_err()
+        );
+        // Neither attempt spent a code: the secret never got past the handshake.
+        assert_eq!(auth.pending_codes().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_code_ignores_extra_roots_and_still_pins() {
+        // A pinned code for the server's own certificate works as before...
+        let d = tempfile::tempdir().unwrap();
+        let own = tls::load_or_create(d.path(), None).unwrap();
+        let (_d, auth, port) = fleet_with(&own).await;
+        let url = format!("https://127.0.0.1:{port}");
+        let joined = redeem(&code(&auth, &url, CodeTrust::Pinned(&own.fingerprint)))
+            .await
+            .unwrap();
+        assert_eq!(joined.trust, tls::Trust::Pinned);
+        assert_eq!(joined.pem.as_deref(), Some(own.cert_pem.as_str()));
+        // ...and a wrong fingerprint is refused even when the caller trusts some CA.
+        let ca = TestCa::new();
+        let err = redeem_with_roots(
+            &code(&auth, &url, CodeTrust::Pinned(&"0".repeat(64))),
+            &[&ca.pem],
+        )
+        .await
+        .err()
+        .expect("refused");
+        assert!(err.to_string().contains("does not match"), "{err:#}");
+    }
 }
