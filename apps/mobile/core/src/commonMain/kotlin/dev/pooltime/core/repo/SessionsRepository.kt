@@ -2,6 +2,8 @@ package dev.pooltime.core.repo
 
 import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.proto.Activity
+import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.FleetSession
@@ -206,7 +208,7 @@ class SessionsRepository(
 
     /** A reply moves a waiting session back to work at once (what Claude Code does with it). */
     suspend fun reply(id: String, text: String, images: List<PastedImage> = emptyList()) =
-        optimistic(id, { it.copy(state = SessionState.Working, needs = null, waitingFor = null) }) { it.reply(id, text, images) }
+        optimistic(id, { it.copy(state = SessionState.Working, needs = null, waitingFor = null, activity = Activity(ActivityKind.Active)) }) { it.reply(id, text, images) }
 
     suspend fun dispatch(
         repo: String,

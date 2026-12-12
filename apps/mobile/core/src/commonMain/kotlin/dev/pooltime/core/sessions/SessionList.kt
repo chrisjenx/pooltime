@@ -1,8 +1,10 @@
 package dev.pooltime.core.sessions
 
+import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.PrInfo
 import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
 
 /**
@@ -13,35 +15,81 @@ enum class Group(val title: String) {
     Pinned("Pinned"),
     NeedsInput("Needs input"),
     Working("Working"),
+    /** Claude Code says working, but nothing runs or is scheduled. */
+    Idle("Idle"),
     Completed("Completed"),
+    /** Done for now, but a wake-up (cron, loop) brings it back: out of the way, below Completed. */
+    Scheduled("Scheduled"),
 }
 
 /** How the list is grouped: by state, or by the folder (project) a session was started in. */
 enum class ViewMode { State, Folder }
 
-fun stateGroup(state: SessionState): Group = when (state) {
-    SessionState.Blocked -> Group.NeedsInput
-    SessionState.Done, SessionState.Failed, SessionState.Stopped -> Group.Completed
-    SessionState.Working, SessionState.Unknown -> Group.Working
+/**
+ * What the session is really doing, by the agent's reading; null from older agents (which are
+ * grouped by state alone) or for a kind this build does not know.
+ */
+fun activityOf(s: FleetSession): ActivityKind? = s.activity?.kind?.takeIf { it != ActivityKind.Unknown }
+
+/** Waiting for an answer: blocked, or working with status `waiting` (as the server's "needs input" push). */
+fun needsInput(s: FleetSession): Boolean =
+    s.state == SessionState.Blocked || (s.state == SessionState.Working && s.status == SessionStatus.Waiting)
+
+/** The group a session's state and activity put it in, pins aside. */
+fun stateGroup(s: FleetSession): Group {
+    if (needsInput(s)) return Group.NeedsInput
+    val activity = activityOf(s)
+    return when (s.state) {
+        SessionState.Blocked -> Group.NeedsInput
+        SessionState.Done -> if (activity == ActivityKind.Scheduled) Group.Scheduled else Group.Completed
+        SessionState.Failed, SessionState.Stopped -> Group.Completed
+        SessionState.Working, SessionState.Unknown -> when (activity) {
+            ActivityKind.Idle -> Group.Idle
+            ActivityKind.Scheduled -> Group.Scheduled
+            else -> Group.Working
+        }
+    }
+}
+
+/** Why a session is not simply working (`waiting on 2 subagents`, `idle`); null while it runs a turn. */
+fun activityLabel(s: FleetSession): String? {
+    val kind = activityOf(s) ?: return null
+    if (kind == ActivityKind.Active) return null
+    val label = s.activity?.label?.trim()?.takeIf { it.isNotEmpty() }
+    return label ?: when (kind) {
+        ActivityKind.Idle -> "idle"
+        ActivityKind.Scheduled -> "next wake-up scheduled"
+        else -> null
+    }
 }
 
 /** The group a session is listed in: pinned ones first whatever their state. */
-fun groupOf(s: FleetSession): Group = if (s.pinned) Group.Pinned else stateGroup(s.state)
+fun groupOf(s: FleetSession): Group = if (s.pinned) Group.Pinned else stateGroup(s)
 
-data class Counts(val blocked: Int = 0, val working: Int = 0, val completed: Int = 0)
+data class Counts(
+    val blocked: Int = 0,
+    val working: Int = 0,
+    val completed: Int = 0,
+    val idle: Int = 0,
+    val scheduled: Int = 0,
+)
 
 fun counts(snap: Snapshot): Counts {
     var b = 0
     var w = 0
     var c = 0
+    var i = 0
+    var sc = 0
     for (s in snap.sessions) {
-        when (stateGroup(s.state)) {
+        when (stateGroup(s)) {
             Group.NeedsInput -> b++
             Group.Working, Group.Pinned -> w++
+            Group.Idle -> i++
             Group.Completed -> c++
+            Group.Scheduled -> sc++
         }
     }
-    return Counts(b, w, c)
+    return Counts(b, w, c, i, sc)
 }
 
 /** Search terms: plain words match name or summary; `s:<state>` and `n:<text>` narrow. */
@@ -52,9 +100,14 @@ data class Filter(val text: String = "", val state: String? = null, val name: St
         val n = s.name.lowercase()
         if (name != null && !n.contains(name)) return false
         if (state != null) {
-            val ok = when (state) {
-                "needs", "input", "waiting" -> s.state == SessionState.Blocked
-                else -> s.state.wire.startsWith(state)
+            val g = stateGroup(s)
+            val ok = when {
+                state == "needs" || state == "input" || state == "waiting" -> g == Group.NeedsInput
+                // Working means the Working group: not idle, scheduled or waiting ones.
+                "working".startsWith(state) -> g == Group.Working
+                else -> s.state.wire.startsWith(state) ||
+                    ("idle".startsWith(state) && g == Group.Idle) ||
+                    ("scheduled".startsWith(state) && g == Group.Scheduled)
             }
             if (!ok) return false
         }
@@ -78,10 +131,15 @@ data class Filter(val text: String = "", val state: String? = null, val name: St
     }
 }
 
-/** The row summary: the question a waiting session asks, else what it is doing. */
+/**
+ * The row summary: the question a waiting session asks, else what it is doing, led by why it is
+ * not simply working when it is not (`waiting on 2 subagents · Running the tests`).
+ */
 fun summary(s: FleetSession): String {
-    val text = if (s.state == SessionState.Blocked) s.needs ?: s.detail else s.detail
-    return (text ?: "").split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+    val raw = if (needsInput(s)) s.needs ?: s.detail else s.detail
+    val text = (raw ?: "").split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+    val why = activityLabel(s) ?: return text
+    return if (text.isEmpty()) why else "$why · $text"
 }
 
 /** When the session was created; the start time stands in for older reports. */
@@ -112,7 +170,8 @@ data class Section(
 
 fun groupKey(g: Group): String = "group:${g.title}"
 
-private val stateOrder = listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed)
+private val stateOrder =
+    listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Idle, Group.Completed, Group.Scheduled)
 
 /** Order inside a group: pinned follow the pin list; the rest Claude Code's `stateOrder`, then newest. */
 private val listOrder: Comparator<FleetSession> = Comparator { a, b ->
@@ -186,7 +245,14 @@ fun sections(
 }
 
 /** The state word shown before a summary. */
-fun stateLabel(s: FleetSession): String = when (s.state) {
+fun stateLabel(s: FleetSession): String = when {
+    stateGroup(s) == Group.NeedsInput -> "Needs input"
+    stateGroup(s) == Group.Idle -> "Idle"
+    stateGroup(s) == Group.Scheduled -> "Scheduled"
+    else -> stateWord(s.state)
+}
+
+private fun stateWord(state: SessionState): String = when (state) {
     SessionState.Blocked -> "Needs input"
     SessionState.Working -> "Working"
     SessionState.Done -> "Done"
@@ -198,8 +264,18 @@ fun stateLabel(s: FleetSession): String = when (s.state) {
 /** Whether the session's Claude Code process still runs (`claude agents` reports a status only then). */
 fun processAlive(s: FleetSession): Boolean = s.status != null
 
-/** Age a row shows: since creation while working or waiting, since it finished once done. */
-fun rowAge(s: FleetSession): Long? = when (s.state) {
+/**
+ * Age a row shows: since creation while working or waiting, since it finished once done, since
+ * it last did anything while idle or waiting on a wake-up.
+ */
+fun rowAge(s: FleetSession): Long? {
+    val g = stateGroup(s)
+    val since = s.activity?.since
+    if ((g == Group.Idle || g == Group.Scheduled) && since != null) return since
+    return finishedOrCreated(s)
+}
+
+private fun finishedOrCreated(s: FleetSession): Long? = when (s.state) {
     SessionState.Done, SessionState.Failed, SessionState.Stopped -> s.finishedAt ?: created(s)
     else -> created(s)
 }

@@ -166,6 +166,57 @@ pub enum SessionStatus {
     Unknown,
 }
 
+/// What a session is really doing, which Claude Code's `state` does not say: a session it calls
+/// working may be running a turn, waiting on background work it started, parked until a
+/// scheduled wake-up, or doing nothing at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    /// Running a turn (or wrote to its transcript moments ago).
+    Active,
+    /// No turn running, but subagents, background shells or other tasks it started are.
+    Background,
+    /// Nothing running; only a scheduled wake-up (cron, loop) is pending.
+    Scheduled,
+    /// Claude Code says working, but nothing runs, nothing is scheduled and the transcript is
+    /// quiet.
+    Idle,
+    #[serde(other)]
+    Unknown,
+}
+
+/// The agent's reading of a session's activity ([`ActivityKind`]), with words for the list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Activity {
+    pub kind: ActivityKind,
+    /// Why, in a few words: `waiting on 2 subagents`, `next wake-up daily 08:17`, `idle`.
+    pub label: String,
+    /// The schedule of its latest wake-up as a cron expression, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake: Option<String>,
+    /// Unix milliseconds its transcript was last written; only set when not active (so the
+    /// report stays unchanged while a turn writes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+    /// The agent's own note that a wake-up is pending, so the schedule can be named once the
+    /// transcript is read. Not sent.
+    #[serde(skip)]
+    pub wake_pending: bool,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Activity {
+            kind: ActivityKind::Unknown,
+            label: String::new(),
+            wake: None,
+            since: None,
+            wake_pending: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PrBadge {
     pub number: u64,
@@ -226,6 +277,10 @@ pub struct SessionInfo {
     pub worktree_branch: Option<String>,
     /// Claude Code's internal job file was missing or unreadable; only documented fields are set.
     pub degraded: bool,
+    /// What the session is really doing; `None` from older agents, and for sessions that need
+    /// input or have finished (unless a wake-up is scheduled).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Activity>,
     /// The `client_ref` of the dispatch that started this session, for a while after it
     /// started, so the view that asked can swap its placeholder row for this one exactly.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -261,6 +316,7 @@ impl Default for SessionInfo {
             color: None,
             worktree_branch: None,
             degraded: false,
+            activity: None,
             client_ref: None,
             extra: serde_json::Map::new(),
         }
@@ -766,6 +822,48 @@ mod tests {
         assert_eq!(report.sessions[0].status, Some(SessionStatus::Unknown));
         assert_eq!(report.load.cores, 4);
         assert!(report.capabilities.is_empty());
+    }
+
+    #[test]
+    fn activity_is_optional_and_unknown_kinds_are_tolerated() {
+        // An older agent: no activity field.
+        let s: SessionInfo =
+            serde_json::from_value(json!({"session_id": "s", "state": "working"})).unwrap();
+        assert_eq!(s.activity, None);
+        // None is left out, so older views and servers see the same JSON as before.
+        assert!(serde_json::to_value(&s).unwrap().get("activity").is_none());
+        let s: SessionInfo = serde_json::from_value(json!({
+            "session_id": "s", "state": "working",
+            "activity": {"kind": "scheduled", "label": "next wake-up daily 08:17",
+                         "wake": "17 8 * * *", "since": 5, "future": 1}
+        }))
+        .unwrap();
+        let a = s.activity.clone().unwrap();
+        assert_eq!(a.kind, ActivityKind::Scheduled);
+        assert_eq!(a.wake.as_deref(), Some("17 8 * * *"));
+        assert_eq!(a.since, Some(5));
+        let back = serde_json::to_value(&s).unwrap();
+        assert_eq!(back["activity"]["kind"], "scheduled");
+        let s: SessionInfo = serde_json::from_value(json!({
+            "session_id": "s", "activity": {"kind": "hibernating"}
+        }))
+        .unwrap();
+        assert_eq!(s.activity.unwrap().kind, ActivityKind::Unknown);
+    }
+
+    #[test]
+    fn an_older_build_passes_activity_through_as_an_unknown_field() {
+        // What a server or view without `activity` keeps: it lands in `extra` and goes back out.
+        let mut extra = serde_json::Map::new();
+        extra.insert("activity".into(), json!({"kind": "idle", "label": "idle"}));
+        let s = SessionInfo {
+            session_id: "s".into(),
+            extra,
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&s).unwrap();
+        let s: SessionInfo = serde_json::from_value(v).unwrap();
+        assert_eq!(s.activity.unwrap().kind, ActivityKind::Idle);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 package dev.pooltime.core
 
 import dev.pooltime.core.fixtures.Fixtures
+import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.ErrorBody
 import dev.pooltime.core.proto.FleetJson
@@ -13,6 +14,7 @@ import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.groupOf
 import dev.pooltime.core.sessions.prsOf
 import dev.pooltime.core.sessions.sections
+import dev.pooltime.core.sessions.summary
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -61,10 +63,32 @@ class ProtocolFixturesTest {
     @Test
     fun snapshotGroupsLikeTheTerminalView() {
         val secs = sections(snap)
-        assertEquals(listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed), secs.map { it.group })
+        assertEquals(
+            listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Idle, Group.Completed, Group.Scheduled),
+            secs.map { it.group },
+        )
         assertEquals(snap.sessions.size, secs.sumOf { it.sessions.size })
         assertTrue(secs[0].sessions.all { groupOf(it) == Group.Pinned })
         assertTrue(snap.sessions.all { prsOf(it).size >= it.prs.size })
+    }
+
+    @Test
+    fun snapshotActivityParsesAndOlderAgentsFallBack() {
+        val parked = snap.sessions.single { it.name == "morning triage" }
+        assertEquals(ActivityKind.Scheduled, parked.activity?.kind)
+        assertEquals("17 8 * * *", parked.activity?.wake)
+        assertTrue(parked.activity?.since != null)
+        assertEquals(Group.Scheduled, groupOf(parked))
+        assertEquals("next wake-up daily 08:17 · Triaged 4 new issues", summary(parked))
+        val fanOut = snap.sessions.single { it.name == "fan out review" }
+        assertEquals(Group.Working, groupOf(fanOut))
+        // An older agent: no activity, grouped by state alone.
+        val old = snap.sessions.single { it.name == "tidy scripts" }
+        assertEquals(null, old.activity)
+        assertEquals(Group.Working, groupOf(old))
+        val stalled = snap.sessions.single { it.name == "stalled refactor" }
+        assertEquals(Group.Idle, groupOf(stalled))
+        assertEquals("idle", summary(stalled))
     }
 
     @Test

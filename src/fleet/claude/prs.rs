@@ -161,6 +161,8 @@ struct FileScan {
     mtime: Option<SystemTime>,
     /// Oldest mention first.
     urls: Vec<String>,
+    /// Crons the session scheduled and has not cancelled.
+    crons: super::activity::CronTracker,
 }
 
 impl PrScanner {
@@ -308,6 +310,9 @@ impl PrScanner {
             let Some(path) = transcript else { continue };
             let scan = files.entry(path.clone()).or_default();
             scan.refresh(path);
+            if let (Some(a), Some(cron)) = (info.activity.as_mut(), scan.crons.current()) {
+                super::activity::add_schedule(a, cron);
+            }
             if scan.urls.is_empty() {
                 continue;
             }
@@ -464,6 +469,8 @@ impl FileScan {
                     self.offset += n as u64;
                     if let Some(url) = pr_link(&line) {
                         self.mention(url);
+                    } else {
+                        self.crons.feed(&line);
                     }
                 }
             }
@@ -618,6 +625,50 @@ mod tests {
 
     fn urls_of(s: &[(SessionInfo, Option<PathBuf>)]) -> Vec<String> {
         s[0].0.prs.iter().map(|p| p.url.clone()).collect()
+    }
+
+    #[test]
+    fn a_scheduled_session_names_its_live_cron() {
+        use crate::fleet::claude::activity::tests::lines::{create, delete, result};
+        use crate::fleet::proto::{Activity, ActivityKind};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let ls = [
+            create("u1", "17 8 * * *"),
+            result(
+                "u1",
+                "Scheduled recurring job aaaa1111 (17 8 * * *).",
+                None,
+                false,
+            ),
+        ];
+        append(&path, &format!("{}\n", ls.join("\n")));
+        let scheduled = || {
+            let mut s = sessions(&path);
+            s[0].0.activity = Some(Activity {
+                kind: ActivityKind::Scheduled,
+                label: "next wake-up scheduled".into(),
+                wake_pending: true,
+                ..Activity::default()
+            });
+            s
+        };
+        let scanner = PrScanner::with_lookup(|_, _| None);
+        let mut s = scheduled();
+        scanner.apply(dir.path(), &mut s);
+        let a = s[0].0.activity.clone().unwrap();
+        assert_eq!(a.label, "next wake-up daily 08:17");
+        assert_eq!(a.wake.as_deref(), Some("17 8 * * *"));
+        // Cancelled: back to the plain words, read from the appended lines only.
+        let ls = [
+            delete("u2", "aaaa1111"),
+            result("u2", "Cancelled job aaaa1111.", None, false),
+        ];
+        append(&path, &format!("{}\n", ls.join("\n")));
+        let mut s = scheduled();
+        scanner.apply(dir.path(), &mut s);
+        let a = s[0].0.activity.clone().unwrap();
+        assert_eq!((a.label.as_str(), a.wake), ("next wake-up scheduled", None));
     }
 
     #[test]
