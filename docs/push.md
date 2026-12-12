@@ -1,0 +1,181 @@
+# Push notifications with your own Firebase project
+
+The phone app can be told "a session needs your input" (or "a session finished") while it is
+closed. Your fleet server sends these pushes through **Firebase Cloud Messaging (FCM)** with **your
+own** Firebase project: there are no shared keys and no pooltime relay. Without this setup
+everything else works; the app then notices waiting sessions only while it is open.
+
+What you end up with:
+
+| Piece | Where it lives | Secret? |
+|---|---|---|
+| Firebase project | your Google account | |
+| Android app config `google-services.json` | `apps/mobile/androidApp/` when you build the app (git-ignored), or its identifiers in the server config | no (public client identifiers) |
+| iOS app config `GoogleService-Info.plist` | `apps/mobile/iosApp/iosApp/` (git-ignored) | no |
+| APNs key (`.p8`) | uploaded to Firebase only | yes: keep it out of git |
+| Service account JSON | on the fleet server, referenced by path in `config.toml` | **yes**: mode 0600, never commit or paste it |
+
+Server reference (keys, routes, behaviour): [fleet.md, Push notifications](fleet.md#push-notifications).
+
+## 1. Create the Firebase project
+
+1. Open <https://console.firebase.google.com>, **Add project**, any name (for example
+   `pooltime-<you>`). Google Analytics is not needed; turn it off.
+2. In the project, **Build > Cloud Messaging** needs nothing to enable: the FCM HTTP v1 API is on for
+   new projects. (If you reuse an old project, enable "Firebase Cloud Messaging API" in the Google
+   Cloud console under APIs & Services.)
+
+## 2. Android
+
+1. **Project settings > General > Your apps > Add app > Android**. Package name:
+   `dev.pooltime.app` (the app's id; change both if you build under your own id). Nickname: anything.
+   No SHA-1 is needed for messaging.
+2. Download **`google-services.json`**. Either:
+   - **build the app with it**: put it at `apps/mobile/androidApp/google-services.json` (git-ignored)
+     and run `./gradlew :androidApp:installDebug`. The Google services Gradle plugin is applied only
+     when this file exists, so builds without it keep working; or
+   - **keep one APK for any server**: leave the file out and copy four values from it into the
+     server config instead (step 5): `client[0].client_info.mobilesdk_app_id` → `app_id`,
+     `client[0].api_key[0].current_key` → `api_key`, `project_info.project_id` → `project_id`,
+     `project_info.project_number` → `sender_id`. The app reads them from `GET /fleet/v1/push` and
+     starts Firebase itself.
+3. On Android 13 and later the app asks for the notification permission when notifications are on
+   in its Settings.
+
+## 3. iOS
+
+iOS pushes need an Apple Developer account (paid), because FCM delivers through Apple's APNs.
+
+1. **APNs key**: at <https://developer.apple.com/account/resources/authkeys/list> create a key with
+   **Apple Push Notifications service (APNs)** enabled. Download the `.p8` (only once) and note the
+   **Key ID** and your **Team ID**.
+2. In Firebase: **Project settings > General > Add app > Apple**, bundle id `dev.pooltime.app` (or
+   your own). Download **`GoogleService-Info.plist`** and put it in `apps/mobile/iosApp/iosApp/`
+   (git-ignored).
+3. **Project settings > Cloud Messaging > Apple app configuration > APNs Authentication Key >
+   Upload**: the `.p8`, Key ID and Team ID.
+4. Generate the Xcode project with Firebase (the committed project has none, so CI and other
+   builders need no Firebase):
+
+   ```sh
+   cd apps/mobile/iosApp
+   POOLTIME_FIREBASE=YES xcodegen generate
+   open iosApp.xcodeproj
+   ```
+
+   This adds the `FirebaseMessaging` Swift package, the **Push Notifications** capability
+   (`aps-environment` in `iosApp.entitlements`) and the `remote-notification` background mode.
+   In Xcode, **Signing & Capabilities**: pick your team (push needs a real signing identity and a
+   real device; the simulator does not get remote pushes), then add `GoogleService-Info.plist` to
+   the iosApp target if Xcode did not pick it up. Build and run on your iPhone.
+5. Don't commit the regenerated project with Firebase in it: `git checkout iosApp.xcodeproj` (or
+   `xcodegen generate` without the variable) puts the default back.
+
+## 4. Service account for the fleet server
+
+1. **Project settings > Service accounts > Firebase Admin SDK > Generate new private key**. This
+   downloads a JSON with a private key: it lets anyone send pushes as your project.
+2. Put it on the machine that runs the fleet server, readable only by you:
+
+   ```sh
+   mv ~/Downloads/pooltime-*-firebase-adminsdk-*.json ~/.pooltime/firebase-service-account.json
+   chmod 600 ~/.pooltime/firebase-service-account.json
+   ```
+
+## 5. Configure the fleet server
+
+In the fleet server's `config.toml` (`~/.pooltime/config.toml`, or `$POOLTIME_HOME/config.toml`):
+
+```toml
+[fleet.push]
+enabled = true
+service_account = "~/.pooltime/firebase-service-account.json"
+events = ["needs_input", "finished"]   # or just ["needs_input"]
+include_names = false                  # true: "fix-login needs your input" instead of "A session ..."
+min_interval = "60s"
+
+# Only for the "one APK for any server" option in step 2:
+[fleet.push.android]
+app_id = "1:123456789012:android:0123456789abcdef"
+api_key = "your-firebase-web-api-key"
+project_id = "pooltime-you"
+sender_id = "123456789012"
+```
+
+Restart the fleet server (`pooltime service restart`, or restart `pooltime server run`). A missing or
+broken service account is logged once and the server runs on without pushes.
+
+## 6. Register the phone and test
+
+1. In the app: **Settings > Notify when a session waits for you** on. The line under it says
+   "Pushed by your fleet server" once the phone's token is registered (it registers on every start,
+   when Firebase rotates the token, and unregisters when you turn notifications off or leave the
+   fleet).
+2. On the server, with the view's name (the one you gave `add-view`):
+
+   ```sh
+   pooltime server push-test phone
+   # sent 1
+   ```
+
+3. Lock the phone and let a session ask a question: the lock screen shows "A session needs your
+   input"; tapping it opens that session.
+
+Troubleshooting:
+
+| Symptom | Fix |
+|---|---|
+| Settings says "This build has no Firebase configuration" | Android: add `google-services.json` and rebuild, or set `[fleet.push.android]`. iOS: steps 3.2–3.4 |
+| Settings says "enable [fleet.push] on the fleet server" | `enabled = true` and a readable `service_account`, then restart the server |
+| `push-test` says VIEW has no registered devices | open the app once with notifications on (and allowed by the OS) |
+| `push-test`: "dropped 1 unregistered token" | the app was reinstalled or its data cleared; open it again to register a fresh token |
+| Nothing arrives on iOS | a real device, signed with your team, the APNs key uploaded in Firebase, notifications allowed |
+| Revoked a phone | `pooltime server revoke phone` also drops its push tokens |
+
+What a push contains: the title "pooltime", the body "A session needs your input" / "A session
+finished" (or the session name with `include_names`), and data `{session, event, url}`. Never
+transcript, question or file text.
+
+## For a Claude Code agent doing this setup
+
+An agent can do most of the work with the Firebase CLI and `gcloud`; a human has to log in, click
+through Apple's site, and sign the iOS app. Do the steps below in order, stop at each **Human**
+step and tell the person exactly what to do (and what to paste back), never print key material,
+and keep every downloaded file out of git (`apps/mobile/.gitignore` already ignores the two app
+config files).
+
+1. **Human**: `firebase login` and `gcloud auth login` (interactive browser sign-in). Check with
+   `firebase projects:list`.
+2. Create the project and apps (pick a unique id):
+
+   ```sh
+   firebase projects:create pooltime-<suffix> --display-name pooltime
+   firebase apps:create android pooltime -a dev.pooltime.app --project pooltime-<suffix>
+   firebase apps:create ios pooltime -b dev.pooltime.app --project pooltime-<suffix>
+   firebase apps:sdkconfig android --project pooltime-<suffix> -o apps/mobile/androidApp/google-services.json
+   firebase apps:sdkconfig ios --project pooltime-<suffix> -o apps/mobile/iosApp/iosApp/GoogleService-Info.plist
+   ```
+
+   If `projects:create` is refused (organisation policy, terms not accepted), hand step 1 of the
+   console guide above to the human and continue from `apps:create`.
+3. Service account key, straight to its final place with mode 0600 (the Firebase Admin SDK
+   account is created with the project; find it with
+   `gcloud iam service-accounts list --project pooltime-<suffix>`):
+
+   ```sh
+   umask 077
+   gcloud iam service-accounts keys create ~/.pooltime/firebase-service-account.json \
+     --iam-account firebase-adminsdk-<id>@pooltime-<suffix>.iam.gserviceaccount.com
+   ```
+
+   If key creation is disabled by policy: **Human** downloads it from the console (step 4) and
+   moves it there.
+4. Write the `[fleet.push]` block (step 5) into the fleet server's `config.toml`, restart the
+   server, and confirm `GET /fleet/v1/push` (as the phone would) or the server log reports push on.
+5. **Human** (iOS only): create the APNs key on developer.apple.com and upload it in the Firebase
+   console (step 3.1 and 3.3); choose the signing team in Xcode and run on a device. The agent can
+   run `POOLTIME_FIREBASE=YES xcodegen generate` and the builds.
+6. Build and install the Android app (`./gradlew :androidApp:installDebug`); **Human** turns on
+   notifications in the app and allows them when Android asks.
+7. Run `pooltime server push-test <view>` and report the result line. Afterwards make sure
+   `git status` shows no config files or keys, and restore the default Xcode project.
