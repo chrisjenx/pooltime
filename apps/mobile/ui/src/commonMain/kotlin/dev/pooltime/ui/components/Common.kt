@@ -61,10 +61,12 @@ import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.PrInfo
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.repo.Link
+import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.PrTone
 import dev.pooltime.core.sessions.badgeRgb
 import dev.pooltime.core.sessions.processAlive
 import dev.pooltime.core.sessions.prTone
+import dev.pooltime.core.sessions.stateGroup
 import dev.pooltime.ui.theme.LocalStatusColors
 import org.koin.compose.koinInject
 import dev.pooltime.core.repo.SettingsRepository
@@ -73,6 +75,11 @@ import androidx.compose.runtime.collectAsState
 @Composable
 fun stateColor(s: FleetSession): Color {
     val c = LocalStatusColors.current
+    when (stateGroup(s)) {
+        Group.Idle -> return c.muted
+        Group.Scheduled -> return c.done
+        else -> {}
+    }
     return when (s.state) {
         SessionState.Blocked -> c.needsInput
         SessionState.Working, SessionState.Unknown -> c.working
@@ -82,11 +89,15 @@ fun stateColor(s: FleetSession): Color {
     }
 }
 
-/** The state dot: pulses while the session works, hollow once its process has exited. */
+/**
+ * The state dot: pulses while the session works, hollow once its process has exited. Idle
+ * sessions and ones waiting on a scheduled wake-up hold still.
+ */
 @Composable
 fun StateGlyph(s: FleetSession, modifier: Modifier = Modifier, size: Int = 12) {
     val color = stateColor(s)
-    val live = processAlive(s) && (s.state == SessionState.Working || s.state == SessionState.Unknown)
+    val live = processAlive(s) && (s.state == SessionState.Working || s.state == SessionState.Unknown) &&
+        stateGroup(s) == Group.Working
     val pulse = if (live) {
         val t = rememberInfiniteTransition(label = "pulse")
         val a by t.animateFloat(0.35f, 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "a")

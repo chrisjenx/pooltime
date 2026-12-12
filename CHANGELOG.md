@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Fleet view and phone app: a session Claude Code calls working while it does nothing no longer
+  spins under Working. The agent reads the session's status, `tempo`, pending tasks (`inFlight`)
+  and how recently its transcript was written, and reports what it is really doing: running a
+  turn, waiting on background work (`waiting on 2 subagents`), parked until a scheduled wake-up
+  (`next wake-up daily 08:17`, from its latest `CronCreate`), or idle. Sessions waiting on a
+  wake-up list in a new Scheduled group below Completed (also done sessions that will wake up
+  again), idle ones in a new Idle group between Working and Completed; both show in the counts
+  and match `s:idle` / `s:scheduled`. Older agents keep working: a working session whose process
+  is idle lists as idle.
+
 ## 1.8.0 - 2026-12-12
 
 ### Fixed

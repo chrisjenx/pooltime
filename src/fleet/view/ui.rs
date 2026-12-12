@@ -10,8 +10,8 @@ use ratatui::Frame;
 
 use super::app::{App, Pointer};
 use super::model::{
-    age, badge_rgb, counts, glyph, pad, pr_cell, pr_tone, row_age, scroll_offset, state_label,
-    summary, truncate, Entry, Head, PrTone, RowId, ViewMode,
+    age, badge_rgb, counts, glyph, pad, pr_cell, pr_tone, row_age, scroll_offset, state_group,
+    state_label, summary, truncate, Entry, Group, Head, PrTone, RowId, ViewMode,
 };
 use crate::fleet::proto::{FleetSession, PrInfo, SessionState};
 use crate::util::human_bytes;
@@ -42,12 +42,16 @@ fn grey() -> Style {
     Style::new().fg(GREY)
 }
 
-fn glyph_style(state: SessionState) -> Style {
-    Style::new().fg(match state {
-        SessionState::Blocked => AMBER,
-        SessionState::Failed => RED,
-        SessionState::Done => GREEN,
-        SessionState::Stopped | SessionState::Working | SessionState::Unknown => GREY,
+fn glyph_style(info: &crate::fleet::proto::SessionInfo) -> Style {
+    Style::new().fg(match state_group(info) {
+        Group::Idle => DARK_GREY,
+        Group::Scheduled => GREEN,
+        _ => match info.state {
+            SessionState::Blocked => AMBER,
+            SessionState::Failed => RED,
+            SessionState::Done => GREEN,
+            SessionState::Stopped | SessionState::Working | SessionState::Unknown => GREY,
+        },
     })
 }
 
@@ -62,10 +66,18 @@ fn tone_color(tone: PrTone) -> Color {
 
 fn counts_line(app: &App) -> String {
     let c = counts(&app.snap);
-    format!(
-        "{} awaiting input · {} working · {} completed",
-        c.blocked, c.working, c.completed
-    )
+    let mut parts = vec![
+        format!("{} awaiting input", c.blocked),
+        format!("{} working", c.working),
+    ];
+    if c.idle > 0 {
+        parts.push(format!("{} idle", c.idle));
+    }
+    parts.push(format!("{} completed", c.completed));
+    if c.scheduled > 0 {
+        parts.push(format!("{} scheduled", c.scheduled));
+    }
+    parts.join(" · ")
 }
 
 fn header(app: &App) -> Vec<Line<'static>> {
@@ -164,7 +176,7 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         ),
         Span::styled(
             format!("{} ", glyph(&s.info, app.tick)),
-            glyph_style(s.info.state),
+            glyph_style(&s.info),
         ),
         Span::styled(name.clone(), name_style),
         Span::raw(" ".repeat(cols.name.saturating_sub(name.chars().count()) + 2)),
@@ -825,7 +837,12 @@ fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
             .iter()
             .filter(|s| s.machine == m.name)
             .collect();
-        let count = |st: SessionState| sessions.iter().filter(|s| s.info.state == st).count();
+        let count = |gs: &[Group]| {
+            sessions
+                .iter()
+                .filter(|s| gs.contains(&state_group(&s.info)))
+                .count()
+        };
         let mut health = Vec::new();
         if m.load.cores > 0 {
             match m.load.load1 {
@@ -878,14 +895,23 @@ fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
         out.push(Line::from(spans));
         let indent = " ".repeat(name_w + 6);
         out.push(Line::styled(
-            format!(
-                "{indent}{} working · {} waiting · {} done",
-                count(SessionState::Working),
-                count(SessionState::Blocked),
-                count(SessionState::Done)
-                    + count(SessionState::Stopped)
-                    + count(SessionState::Failed),
-            ),
+            {
+                let mut line = format!(
+                    "{indent}{} working · {} waiting",
+                    count(&[Group::Working]),
+                    count(&[Group::NeedsInput]),
+                );
+                let idle = count(&[Group::Idle]);
+                if idle > 0 {
+                    line.push_str(&format!(" · {idle} idle"));
+                }
+                line.push_str(&format!(" · {} done", count(&[Group::Completed])));
+                let scheduled = count(&[Group::Scheduled]);
+                if scheduled > 0 {
+                    line.push_str(&format!(" · {scheduled} scheduled"));
+                }
+                line
+            },
             grey(),
         ));
         if !r.worktrees.is_empty() {
@@ -1247,10 +1273,7 @@ pub fn opening_lines(
     let room = width.saturating_sub(4).max(10);
     let tick = (waiting.since.as_millis() / 80) as u64;
     let mut lines = vec![Line::from(vec![
-        Span::styled(
-            format!("  {} ", glyph(&s.info, tick)),
-            glyph_style(s.info.state),
-        ),
+        Span::styled(format!("  {} ", glyph(&s.info, tick)), glyph_style(&s.info)),
         Span::styled(
             truncate(&s.info.name, room),
             Style::new().add_modifier(Modifier::BOLD),
@@ -1267,7 +1290,7 @@ pub fn opening_lines(
     }
     lines.push(Line::styled(
         format!("    {}", truncate(&state, room)),
-        glyph_style(s.info.state),
+        glyph_style(&s.info),
     ));
     let text = summary(s);
     if !text.is_empty() {

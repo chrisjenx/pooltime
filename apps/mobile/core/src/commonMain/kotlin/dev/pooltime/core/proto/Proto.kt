@@ -58,6 +58,41 @@ object SessionStatusSerializer : KSerializer<SessionStatus> {
     }
 }
 
+/** What a session is really doing, which its `state` does not say (Rust `ActivityKind`). */
+@Serializable(with = ActivityKindSerializer::class)
+enum class ActivityKind(val wire: String) {
+    /** Running a turn. */
+    Active("active"),
+    /** No turn running, but subagents or other background tasks it started are. */
+    Background("background"),
+    /** Nothing running; only a scheduled wake-up (cron, loop) is pending. */
+    Scheduled("scheduled"),
+    /** Claude Code says working, but nothing runs or is scheduled. */
+    Idle("idle"),
+    Unknown("unknown"),
+}
+
+object ActivityKindSerializer : KSerializer<ActivityKind> {
+    override val descriptor = PrimitiveSerialDescriptor("ActivityKind", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: ActivityKind) = encoder.encodeString(value.wire)
+    override fun deserialize(decoder: Decoder): ActivityKind {
+        val s = decoder.decodeString()
+        return ActivityKind.entries.firstOrNull { it.wire == s } ?: ActivityKind.Unknown
+    }
+}
+
+/** The agent's reading of a session's activity, with words for the list. Absent from older agents. */
+@Serializable
+data class Activity(
+    val kind: ActivityKind = ActivityKind.Unknown,
+    /** Why, in a few words: `waiting on 2 subagents`, `next wake-up daily 08:17`, `idle`. */
+    val label: String = "",
+    /** The schedule of its latest wake-up as a cron expression, when known. */
+    val wake: String? = null,
+    /** Unix ms its transcript was last written; only set when not active. */
+    val since: Long? = null,
+)
+
 @Serializable
 data class Repo(
     val name: String = "",
@@ -149,6 +184,7 @@ data class FleetSession(
     val color: String? = null,
     @SerialName("worktree_branch") val worktreeBranch: String? = null,
     val degraded: Boolean = false,
+    val activity: Activity? = null,
 )
 
 @Serializable

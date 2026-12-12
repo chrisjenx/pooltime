@@ -628,3 +628,56 @@ fn the_opening_screen_shows_what_is_known_and_how_the_opening_goes() {
     };
     assert!(opening_screen(&a, &s, &fitting).contains("Fitting it to this window…"));
 }
+
+#[test]
+fn sessions_doing_nothing_list_apart_from_working_and_say_why() {
+    use crate::fleet::proto::{Activity, ActivityKind};
+    let act = |kind, label: &str, since_s: u64| {
+        Some(Activity {
+            kind,
+            label: label.into(),
+            since: Some(NOW - since_s * 1000),
+            ..Default::default()
+        })
+    };
+    let mut snap = fleet();
+    snap.sessions.truncate(3);
+    let mut bg = sess("laptop", "fan out", SessionState::Working, 600, "Reviewing");
+    bg.info.status = Some(SessionStatus::Idle);
+    bg.info.activity = act(ActivityKind::Background, "waiting on 2 subagents", 60);
+    let mut parked = sess("laptop", "nightly check", SessionState::Working, 7200, "");
+    parked.info.status = Some(SessionStatus::Idle);
+    parked.info.activity = act(ActivityKind::Scheduled, "next wake-up daily 08:17", 300);
+    let mut stalled = sess(
+        "mini-1",
+        "stalled",
+        SessionState::Working,
+        3600,
+        "Ran the tests",
+    );
+    stalled.info.status = Some(SessionStatus::Idle);
+    stalled.info.activity = act(ActivityKind::Idle, "idle", 1200);
+    snap.sessions.extend([bg, parked, stalled]);
+    let mut a = App::new(Some("laptop".into()));
+    a.connected = true;
+    a.set_snapshot(snap);
+    let text = screen(&a, 120, 30);
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let at = |prefix: &str| {
+        lines
+            .iter()
+            .position(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no {prefix:?} in\n{text}"))
+    };
+    assert!(text.contains("1 awaiting input · 3 working · 1 idle · 0 completed · 1 scheduled"));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("fan out") && l.contains("waiting on 2 subagents · Reviewing")));
+    assert!(at("Idle") > at("Working"));
+    assert!(lines[at("Idle") + 1].starts_with("◦ stalled"));
+    assert!(lines[at("Idle") + 1].contains("idle · Ran the tests"));
+    assert!(lines[at("Idle") + 1].ends_with("20m"));
+    assert!(at("Scheduled") > at("Idle"));
+    assert!(lines[at("Scheduled") + 1].starts_with("↻ nightly check"));
+    assert!(lines[at("Scheduled") + 1].contains("next wake-up daily 08:17"));
+}

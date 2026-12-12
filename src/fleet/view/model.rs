@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::fleet::proto::{CommandInfo, FleetSession, PrInfo, SessionInfo, SessionState, Snapshot};
+use crate::fleet::proto::{
+    ActivityKind, CommandInfo, FleetSession, PrInfo, SessionInfo, SessionState, SessionStatus,
+    Snapshot,
+};
 
 const NAME_WORDS: usize = 5;
 pub const SCROLL_PAD: usize = 2;
@@ -13,8 +16,22 @@ pub enum Group {
     Pinned,
     NeedsInput,
     Working,
+    /// Claude Code says working, but nothing runs or is scheduled.
+    Idle,
     Completed,
+    /// Done for now, but a wake-up (cron, loop) brings it back: out of the way, below Completed.
+    Scheduled,
 }
+
+/// State groups in list order.
+pub const GROUP_ORDER: [Group; 6] = [
+    Group::Pinned,
+    Group::NeedsInput,
+    Group::Working,
+    Group::Idle,
+    Group::Completed,
+    Group::Scheduled,
+];
 
 impl Group {
     pub fn title(self) -> &'static str {
@@ -22,7 +39,9 @@ impl Group {
             Group::Pinned => "Pinned",
             Group::NeedsInput => "Needs input",
             Group::Working => "Working",
+            Group::Idle => "Idle",
             Group::Completed => "Completed",
+            Group::Scheduled => "Scheduled",
         }
     }
 }
@@ -32,15 +51,53 @@ pub fn group_of(info: &SessionInfo) -> Group {
     if info.pinned {
         Group::Pinned
     } else {
-        state_group(info.state)
+        state_group(info)
     }
 }
 
-pub fn state_group(state: SessionState) -> Group {
-    match state {
+/// What the session is really doing: the agent's reading, or for an older agent that sends
+/// none, idle when Claude Code says working while the process is idle.
+pub fn activity_of(info: &SessionInfo) -> Option<ActivityKind> {
+    match &info.activity {
+        Some(a) if a.kind != ActivityKind::Unknown => Some(a.kind),
+        Some(_) => None,
+        None => (info.state == SessionState::Working && info.status == Some(SessionStatus::Idle))
+            .then_some(ActivityKind::Idle),
+    }
+}
+
+/// The group a session's state and activity put it in, pins aside.
+pub fn state_group(info: &SessionInfo) -> Group {
+    let activity = activity_of(info);
+    match info.state {
         SessionState::Blocked => Group::NeedsInput,
+        SessionState::Done if activity == Some(ActivityKind::Scheduled) => Group::Scheduled,
         SessionState::Done | SessionState::Failed | SessionState::Stopped => Group::Completed,
-        SessionState::Working | SessionState::Unknown => Group::Working,
+        SessionState::Working | SessionState::Unknown => match activity {
+            Some(ActivityKind::Idle) => Group::Idle,
+            Some(ActivityKind::Scheduled) => Group::Scheduled,
+            _ => Group::Working,
+        },
+    }
+}
+
+/// The agent's words for why a session is not simply working (`waiting on 2 subagents`,
+/// `next wake-up daily 08:17`, `idle`); none while it runs a turn.
+pub fn activity_label(info: &SessionInfo) -> Option<String> {
+    let kind = activity_of(info)?;
+    if kind == ActivityKind::Active {
+        return None;
+    }
+    let label = info
+        .activity
+        .as_ref()
+        .map(|a| a.label.trim())
+        .filter(|l| !l.is_empty());
+    match (kind, label) {
+        (_, Some(l)) => Some(l.to_owned()),
+        (ActivityKind::Idle, None) => Some("idle".to_owned()),
+        (ActivityKind::Scheduled, None) => Some("next wake-up scheduled".to_owned()),
+        _ => None,
     }
 }
 
@@ -136,16 +193,20 @@ pub enum Entry {
 pub struct Counts {
     pub blocked: usize,
     pub working: usize,
+    pub idle: usize,
     pub completed: usize,
+    pub scheduled: usize,
 }
 
 pub fn counts(snap: &Snapshot) -> Counts {
     let mut c = Counts::default();
     for s in &snap.sessions {
-        match state_group(s.info.state) {
+        match state_group(&s.info) {
             Group::NeedsInput => c.blocked += 1,
             Group::Working | Group::Pinned => c.working += 1,
+            Group::Idle => c.idle += 1,
             Group::Completed => c.completed += 1,
+            Group::Scheduled => c.scheduled += 1,
         }
     }
     c
@@ -191,6 +252,12 @@ impl Filter {
         if let Some(want) = &self.state {
             let ok = match want.as_str() {
                 "needs" | "input" | "waiting" => s.info.state == SessionState::Blocked,
+                w if "idle".starts_with(w) || "scheduled".starts_with(w) => {
+                    let g = state_group(&s.info);
+                    ("idle".starts_with(w) && g == Group::Idle)
+                        || ("scheduled".starts_with(w) && g == Group::Scheduled)
+                        || state_word(s.info.state).starts_with(w)
+                }
                 w => state_word(s.info.state).starts_with(w),
             };
             if !ok {
@@ -214,16 +281,24 @@ fn state_word(state: SessionState) -> &'static str {
     }
 }
 
+/// The row's text: the question a waiting session asks, else what it is doing, led by why it
+/// is not simply working when it is not (`waiting on 2 subagents · Running the tests`).
 pub fn summary(s: &FleetSession) -> String {
     let text = if s.info.state == SessionState::Blocked {
         s.info.needs.as_deref().or(s.info.detail.as_deref())
     } else {
         s.info.detail.as_deref()
     };
-    text.unwrap_or("")
+    let text = text
+        .unwrap_or("")
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    match activity_label(&s.info) {
+        Some(why) if text.is_empty() => why,
+        Some(why) => format!("{why} · {text}"),
+        None => text,
+    }
 }
 
 /// When the session was created; the start time stands in for older reports.
@@ -314,16 +389,8 @@ pub fn entries(
         }
     }
     match mode {
-        ViewMode::State | ViewMode::Machines => sections.sort_by_key(|(key, ..)| {
-            [
-                Group::Pinned,
-                Group::NeedsInput,
-                Group::Working,
-                Group::Completed,
-            ]
-            .iter()
-            .position(|g| GroupKey::State(*g) == *key)
-        }),
+        ViewMode::State | ViewMode::Machines => sections
+            .sort_by_key(|(key, ..)| GROUP_ORDER.iter().position(|g| GroupKey::State(*g) == *key)),
         ViewMode::Folder => {
             // Pinned first, then folders by path.
             sections.sort_by(|a, b| {
@@ -407,6 +474,11 @@ fn folder_order(a: &SessionInfo, b: &SessionInfo) -> std::cmp::Ordering {
 
 /// The state word the folder view puts before a session's summary.
 pub fn state_label(info: &SessionInfo) -> &'static str {
+    match state_group(info) {
+        Group::Idle => return "Idle",
+        Group::Scheduled => return "Scheduled",
+        _ => {}
+    }
     match info.state {
         SessionState::Blocked => "Needs input",
         SessionState::Working => "Working",
@@ -428,9 +500,14 @@ pub fn process_alive(info: &SessionInfo) -> bool {
 }
 
 /// Glyph for a session: the shape follows the process (`✻` alive, `∙` exited), running ones
-/// cycle with `tick` (one tick per animation frame). Colour, which follows the state, is the
-/// caller's.
+/// cycle with `tick` (one tick per animation frame); idle ones show `◦` and ones waiting on a
+/// wake-up `↻`. Colour, which follows the state, is the caller's.
 pub fn glyph(info: &SessionInfo, tick: u64) -> char {
+    match state_group(info) {
+        Group::Scheduled => return '↻',
+        Group::Idle if process_alive(info) => return '◦',
+        _ => {}
+    }
     if !process_alive(info) && info.state != SessionState::Blocked {
         return '∙';
     }
@@ -441,8 +518,13 @@ pub fn glyph(info: &SessionInfo, tick: u64) -> char {
 }
 
 /// The age a row shows: since creation while the session works or waits, since it finished once
-/// done, failed or stopped.
+/// done, failed or stopped, since it last did anything while idle or waiting on a wake-up.
 pub fn row_age(info: &SessionInfo) -> Option<u64> {
+    if matches!(state_group(info), Group::Idle | Group::Scheduled) {
+        if let Some(since) = info.activity.as_ref().and_then(|a| a.since) {
+            return Some(since);
+        }
+    }
     match info.state {
         SessionState::Done | SessionState::Failed | SessionState::Stopped => {
             info.finished_at.or_else(|| created(info))
@@ -932,7 +1014,8 @@ mod tests {
             Counts {
                 blocked: 1,
                 working: 3,
-                completed: 2
+                completed: 2,
+                ..Counts::default()
             }
         );
     }
@@ -1093,6 +1176,140 @@ mod tests {
             status: alive.then_some(SessionStatus::Busy),
             ..Default::default()
         }
+    }
+
+    fn doing(
+        name: &str,
+        state: SessionState,
+        kind: ActivityKind,
+        label: &str,
+        started: u64,
+    ) -> FleetSession {
+        let mut s = sess(name, state, started);
+        s.info.status = Some(SessionStatus::Idle);
+        s.info.activity = Some(crate::fleet::proto::Activity {
+            kind,
+            label: label.into(),
+            since: Some(7),
+            ..Default::default()
+        });
+        s
+    }
+
+    #[test]
+    fn idle_and_scheduled_sessions_leave_working() {
+        use ActivityKind::*;
+        let mut busy = sess("busy", SessionState::Working, 9);
+        busy.info.status = Some(SessionStatus::Busy);
+        let mut bg = doing(
+            "fan-out",
+            SessionState::Working,
+            Background,
+            "waiting on 2 subagents",
+            8,
+        );
+        bg.info.detail = Some("Reviewing the  diff".into());
+        let parked = doing(
+            "nightly",
+            SessionState::Working,
+            Scheduled,
+            "next wake-up daily 08:17",
+            7,
+        );
+        let rewakes = doing(
+            "rewakes",
+            SessionState::Done,
+            Scheduled,
+            "next wake-up scheduled",
+            6,
+        );
+        let stalled = doing("stalled", SessionState::Working, Idle, "idle", 5);
+        // An older agent: no activity, but an idle process under working.
+        let mut old = sess("old-agent", SessionState::Working, 4);
+        old.info.status = Some(SessionStatus::Idle);
+        let fin = sess("fin", SessionState::Done, 3);
+        let ask = sess("ask", SessionState::Blocked, 2);
+        // A kind from a newer agent: as before.
+        let future = doing("future", SessionState::Working, Unknown, "?", 1);
+        let s = snap(vec![
+            busy, bg, parked, rewakes, stalled, old, fin, ask, future,
+        ]);
+        assert_eq!(
+            names(&s, &all(&s)),
+            [
+                "# Needs input",
+                "ask",
+                "# Working",
+                "busy",
+                "fan-out",
+                "future",
+                "# Idle",
+                "stalled",
+                "old-agent",
+                "# Completed",
+                "fin",
+                "# Scheduled",
+                "nightly",
+                "rewakes",
+            ]
+        );
+        assert_eq!(
+            counts(&s),
+            Counts {
+                blocked: 1,
+                working: 3,
+                idle: 2,
+                completed: 1,
+                scheduled: 2,
+            }
+        );
+        let by = |n: &str| s.sessions.iter().find(|x| x.info.name == n).unwrap();
+        assert_eq!(
+            summary(by("fan-out")),
+            "waiting on 2 subagents · Reviewing the diff"
+        );
+        assert_eq!(summary(by("nightly")), "next wake-up daily 08:17");
+        assert_eq!(summary(by("old-agent")), "idle");
+        assert_eq!(summary(by("busy")), "");
+        assert_eq!(state_label(&by("nightly").info), "Scheduled");
+        assert_eq!(state_label(&by("rewakes").info), "Scheduled");
+        assert_eq!(state_label(&by("stalled").info), "Idle");
+        assert_eq!(state_label(&by("fan-out").info), "Working");
+        // Only work in progress spins.
+        assert_eq!(glyph(&by("fan-out").info, 1), '✽');
+        assert_eq!(glyph(&by("stalled").info, 1), '◦');
+        assert_eq!(glyph(&by("nightly").info, 1), '↻');
+        assert_eq!(glyph(&by("rewakes").info, 1), '↻');
+        // Idle and scheduled rows age from their last activity.
+        assert_eq!(row_age(&by("stalled").info), Some(7));
+        assert_eq!(row_age(&by("old-agent").info), Some(4));
+        assert!(Filter::parse("s:idle").matches(by("stalled")));
+        assert!(!Filter::parse("s:idle").matches(by("busy")));
+        assert!(Filter::parse("s:sched").matches(by("nightly")));
+        assert!(Filter::parse("s:stopped").matches(&{
+            let mut x = sess("x", SessionState::Stopped, 1);
+            x.info.status = None;
+            x
+        }));
+        assert!(Filter::parse("s:work").matches(by("fan-out")));
+    }
+
+    #[test]
+    fn pinned_idle_sessions_stay_pinned_and_folders_keep_them() {
+        let mut p = doing("p", SessionState::Working, ActivityKind::Idle, "idle", 1);
+        p.info.pinned = true;
+        let q = doing("q", SessionState::Working, ActivityKind::Scheduled, "", 2);
+        let s = snap(vec![p, q]);
+        assert_eq!(names(&s, &all(&s)), ["# Pinned", "p", "# Scheduled", "q"]);
+        assert_eq!(summary(&s.sessions[1]), "next wake-up scheduled");
+        let e = entries(
+            &s,
+            &Filter::default(),
+            ViewMode::Folder,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(names(&s, &e), ["# Pinned", "p", "# ", "q"]);
     }
 
     #[test]

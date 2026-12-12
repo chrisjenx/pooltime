@@ -26,6 +26,46 @@ pub struct JobState {
     pub transcript: Option<PathBuf>,
     /// The session's id, written by `claude --bg` before it returns.
     pub session_id: Option<String>,
+    /// `inFlight`: what the session started that is still pending.
+    pub in_flight: Option<InFlight>,
+}
+
+/// `inFlight` of `state.json`: background work and wake-ups a session has pending.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct InFlight {
+    /// Pending tasks of every kind (subagents, shells, MCP tasks, crons…).
+    pub tasks: u32,
+    /// Messages queued for the session's next turn.
+    pub queued: u32,
+    /// `drainableMonitors`: monitors still streaming events in.
+    pub monitors: u32,
+    /// Kinds of the pending tasks (`local_agent`, `local_bash`, `mcp_task`, `session_cron`…).
+    pub kinds: Vec<String>,
+}
+
+fn in_flight(v: &Value) -> Option<InFlight> {
+    let obj = v.as_object()?;
+    let n = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_u64)
+            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
+    };
+    Some(InFlight {
+        tasks: n("tasks"),
+        queued: n("queued"),
+        monitors: n("drainableMonitors"),
+        kinds: obj
+            .get("kinds")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|k| !k.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
 }
 
 /// `2026-11-30T21:42:11.123Z` (any RFC 3339 offset) → unix milliseconds; `None` before 1970 or
@@ -60,6 +100,7 @@ pub fn parse(text: &str) -> Option<JobState> {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute()),
         session_id: s("sessionId"),
+        in_flight: obj.get("inFlight").and_then(in_flight),
     })
 }
 
@@ -127,6 +168,35 @@ mod tests {
         assert_eq!(s.cli_version.as_deref(), Some("2.1.33"));
         assert_eq!(s.state.as_deref(), Some("blocked"));
         assert_eq!(s.tempo.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn in_flight_is_read_and_tolerates_missing_or_odd_fields() {
+        let s = parse(
+            r#"{"inFlight":{"tasks":3,"queued":1,"kinds":["local_bash","local_agent"],
+                "drainableMonitors":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.in_flight,
+            Some(InFlight {
+                tasks: 3,
+                queued: 1,
+                monitors: 0,
+                kinds: vec!["local_bash".into(), "local_agent".into()],
+            })
+        );
+        // Older Claude Code leaves out drainableMonitors; junk entries are skipped.
+        let s = parse(r#"{"inFlight":{"tasks":"x","kinds":["session_cron",4,""]}}"#).unwrap();
+        assert_eq!(
+            s.in_flight,
+            Some(InFlight {
+                kinds: vec!["session_cron".into()],
+                ..InFlight::default()
+            })
+        );
+        assert_eq!(parse(r#"{"inFlight":null}"#).unwrap().in_flight, None);
+        assert_eq!(parse(r#"{"inFlight":[1]}"#).unwrap().in_flight, None);
     }
 
     #[test]

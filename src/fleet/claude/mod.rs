@@ -5,6 +5,7 @@
 //! `degraded` instead of failing.
 
 pub mod actions;
+pub mod activity;
 pub mod commands;
 pub mod jobfiles;
 pub mod list;

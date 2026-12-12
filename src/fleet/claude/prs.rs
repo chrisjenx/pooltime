@@ -161,6 +161,8 @@ struct FileScan {
     mtime: Option<SystemTime>,
     /// Oldest mention first.
     urls: Vec<String>,
+    /// Schedule of the latest `CronCreate` call.
+    cron: Option<String>,
 }
 
 impl PrScanner {
@@ -308,6 +310,9 @@ impl PrScanner {
             let Some(path) = transcript else { continue };
             let scan = files.entry(path.clone()).or_default();
             scan.refresh(path);
+            if let (Some(a), Some(cron)) = (info.activity.as_mut(), scan.cron.as_ref()) {
+                add_schedule(a, cron);
+            }
             if scan.urls.is_empty() {
                 continue;
             }
@@ -464,6 +469,8 @@ impl FileScan {
                     self.offset += n as u64;
                     if let Some(url) = pr_link(&line) {
                         self.mention(url);
+                    } else if let Some(cron) = super::activity::cron_create(&line) {
+                        self.cron = Some(cron);
                     }
                 }
             }
@@ -479,6 +486,28 @@ impl FileScan {
             self.urls.remove(0);
         }
     }
+}
+
+/// Name the schedule of a session waiting on a wake-up, from its latest `CronCreate`.
+fn add_schedule(a: &mut crate::fleet::proto::Activity, cron: &str) {
+    use crate::fleet::claude::activity::scheduled_label;
+    use crate::fleet::proto::ActivityKind;
+    const PENDING: &str = "wake-up scheduled";
+    let pending = match a.kind {
+        ActivityKind::Scheduled => true,
+        ActivityKind::Background => a.label.ends_with(PENDING),
+        _ => false,
+    };
+    if !pending {
+        return;
+    }
+    a.wake = Some(cron.to_owned());
+    a.label = if a.kind == ActivityKind::Scheduled {
+        scheduled_label(cron)
+    } else {
+        let work = a.label.trim_end_matches(PENDING).trim_end_matches(" · ");
+        format!("{work} · {}", scheduled_label(cron))
+    };
 }
 
 fn is_name_char(c: char) -> bool {
@@ -618,6 +647,51 @@ mod tests {
 
     fn urls_of(s: &[(SessionInfo, Option<PathBuf>)]) -> Vec<String> {
         s[0].0.prs.iter().map(|p| p.url.clone()).collect()
+    }
+
+    fn cron_call(cron: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"CronCreate","id":"t","input":{{"cron":"{cron}","prompt":"p","recurring":true}}}}]}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_scheduled_session_names_its_latest_cron() {
+        use crate::fleet::proto::{Activity, ActivityKind};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        append(
+            &path,
+            &format!("{}\n{}\n", cron_call("0 7 * * *"), cron_call("17 8 * * *")),
+        );
+        let scheduled = |kind, label: &str| {
+            let mut s = sessions(&path);
+            s[0].0.activity = Some(Activity {
+                kind,
+                label: label.into(),
+                ..Activity::default()
+            });
+            s
+        };
+        let scanner = PrScanner::with_lookup(|_, _| None);
+        let mut s = scheduled(ActivityKind::Scheduled, "next wake-up scheduled");
+        scanner.apply(dir.path(), &mut s);
+        let a = s[0].0.activity.clone().unwrap();
+        assert_eq!(a.label, "next wake-up daily 08:17");
+        assert_eq!(a.wake.as_deref(), Some("17 8 * * *"));
+        let mut s = scheduled(
+            ActivityKind::Background,
+            "waiting on 1 subagent · wake-up scheduled",
+        );
+        scanner.apply(dir.path(), &mut s);
+        assert_eq!(
+            s[0].0.activity.as_ref().unwrap().label,
+            "waiting on 1 subagent · next wake-up daily 08:17"
+        );
+        // Sessions not waiting on a wake-up are left alone.
+        let mut s = scheduled(ActivityKind::Idle, "idle");
+        scanner.apply(dir.path(), &mut s);
+        assert_eq!(s[0].0.activity.as_ref().unwrap().wake, None);
     }
 
     #[test]

@@ -1,10 +1,13 @@
 package dev.pooltime.core
 
+import dev.pooltime.core.proto.Activity
+import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.PrInfo
 import dev.pooltime.core.proto.Repo
 import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.sessions.Counts
 import dev.pooltime.core.sessions.Filter
@@ -20,6 +23,7 @@ import dev.pooltime.core.sessions.prTone
 import dev.pooltime.core.sessions.repoChoices
 import dev.pooltime.core.sessions.rowAge
 import dev.pooltime.core.sessions.sections
+import dev.pooltime.core.sessions.stateLabel
 import dev.pooltime.core.sessions.summary
 import dev.pooltime.core.sessions.tilde
 import kotlin.test.Test
@@ -50,6 +54,43 @@ class SessionListTest {
             names(sections(s)),
         )
         assertEquals(Counts(blocked = 1, working = 3, completed = 2), counts(s))
+    }
+
+    private fun doing(name: String, state: SessionState, kind: ActivityKind, label: String, started: Long) =
+        sess(name, state, started).copy(status = SessionStatus.Idle, activity = Activity(kind, label, since = 7))
+
+    @Test
+    fun idleAndScheduledSessionsLeaveWorking() {
+        val busy = sess("busy", SessionState.Working, 9).copy(status = SessionStatus.Busy)
+        val bg = doing("fan-out", SessionState.Working, ActivityKind.Background, "waiting on 2 subagents", 8)
+            .copy(detail = "Reviewing the  diff")
+        val parked = doing("nightly", SessionState.Working, ActivityKind.Scheduled, "next wake-up daily 08:17", 7)
+        val rewakes = doing("rewakes", SessionState.Done, ActivityKind.Scheduled, "", 6)
+        val stalled = doing("stalled", SessionState.Working, ActivityKind.Idle, "idle", 5)
+        val old = sess("old-agent", SessionState.Working, 4).copy(status = SessionStatus.Idle)
+        val fin = sess("fin", SessionState.Done, 3)
+        val ask = sess("ask", SessionState.Blocked, 2)
+        val future = doing("future", SessionState.Working, ActivityKind.Unknown, "?", 1)
+        val s = snap(busy, bg, parked, rewakes, stalled, old, fin, ask, future)
+        assertEquals(
+            listOf(
+                "# Needs input", "ask", "# Working", "busy", "fan-out", "future", "# Idle", "stalled", "old-agent",
+                "# Completed", "fin", "# Scheduled", "nightly", "rewakes",
+            ),
+            names(sections(s)),
+        )
+        assertEquals(Counts(blocked = 1, working = 3, completed = 1, idle = 2, scheduled = 2), counts(s))
+        assertEquals("waiting on 2 subagents · Reviewing the diff", summary(bg))
+        assertEquals("next wake-up scheduled", summary(rewakes))
+        assertEquals("idle", summary(old))
+        assertEquals("Scheduled", stateLabel(parked))
+        assertEquals("Idle", stateLabel(stalled))
+        assertEquals("Working", stateLabel(bg))
+        assertEquals(7L, rowAge(stalled))
+        assertEquals(4L, rowAge(old))
+        assertTrue(Filter.parse("s:idle").matches(stalled))
+        assertTrue(!Filter.parse("s:idle").matches(busy))
+        assertTrue(Filter.parse("s:sched").matches(parked))
     }
 
     @Test

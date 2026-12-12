@@ -268,12 +268,33 @@ machine tag. The right of the hint line says where the next new session runs
 
 `Ctrl+S` cycles through three screens:
 
-- **State**: Pinned, Needs input, Working, Completed, as in Claude Code.
+- **State**: Pinned, Needs input, Working, Idle, Completed, Scheduled (see
+  [What a session is doing](#what-a-session-is-doing)).
 - **Folder**: sessions grouped by project across machines, oldest first, as `claude agents` groups
   by folder.
 - **Machines**: each machine's load, memory, free disk, Claude Code and pooltime versions, session
   counts, worktrees (how many are safe to remove, how many hold unsaved work), recent cleanups and
   the state of its shared Claude files. `Esc` goes back to the list. You can still type a task here.
+
+### What a session is doing
+
+Claude Code keeps calling a session *working* while it only waits: for subagents or background
+shells it started, for a scheduled wake-up (`CronCreate`, `/loop`), or for nothing at all. The
+agent reads more than that state and reports an `activity` with each session:
+
+| Activity | When | Listed under |
+|---|---|---|
+| active | a turn runs (`status` busy or `tempo` active), or the transcript was written in the last 90 s | Working, spinner |
+| background | no turn, but `inFlight` names work: `local_agent` (subagents), `local_bash` (background shells), `mcp_task`, monitors, or a kind this build does not know | Working, spinner; the text says what it waits on (`waiting on 2 subagents`) |
+| scheduled | nothing runs; the only pending task is a wake-up (`session_cron`) | Scheduled, `↻`, below Completed; the text names the schedule from the session's latest `CronCreate` (`next wake-up daily 08:17`) |
+| idle | Claude Code says working, nothing runs or is scheduled and the transcript has been quiet 90 s; also a question pending under working (`waiting for input`) or a process that exited (`not running`) | Idle, dim `◦` |
+
+Needs input, failed and stopped keep their state. A done session whose live process still has a
+wake-up pending is listed under Scheduled too. Idle and scheduled rows show how long ago the
+session last wrote to its transcript. Agents that report no activity (older ones) are read the
+old way, except a working session whose process is idle, which lists under Idle. `s:idle` and
+`s:scheduled` in the find box filter on them. The phone app groups and counts sessions the same
+way.
 
 ### Keys
 

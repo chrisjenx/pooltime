@@ -203,7 +203,9 @@ private fun Counts(ui: SessionsUi, modifier: Modifier) {
     FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(Spacing.s), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
         if (ui.counts.blocked > 0) Pill("${ui.counts.blocked} need input", c.needsInput)
         if (ui.counts.working > 0) Pill("${ui.counts.working} working", c.working)
+        if (ui.counts.idle > 0) Pill("${ui.counts.idle} idle", c.muted)
         if (ui.counts.completed > 0) Pill("${ui.counts.completed} done", c.muted)
+        if (ui.counts.scheduled > 0) Pill("↻ ${ui.counts.scheduled} scheduled", c.done)
     }
 }
 

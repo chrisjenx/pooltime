@@ -143,7 +143,11 @@
       "finished_at": null,
       "color": null,
       "worktree_branch": null,
-      "degraded": false
+      "degraded": false,
+      "activity": {
+        "kind": "active",
+        "label": "working"
+      }
     },
     {
       "machine": "mini-1",
@@ -403,6 +407,68 @@
       "degraded": false,
       "future_field": {
         "x": 1
+      }
+    },
+    {
+      "machine": "mini-1",
+      "session_id": "a1b2000b-8b4d-4c7a-9e21-5d0b7a9c3f6c",
+      "job_id": "a1b2000b",
+      "name": "morning triage",
+      "cwd": "/Users/me/src/app",
+      "project_dir": "",
+      "project": "",
+      "kind": "background",
+      "state": "working",
+      "status": "idle",
+      "waiting_for": null,
+      "started_at": 1796069156760,
+      "detail": "Triaged 4 new issues",
+      "needs": null,
+      "pr": null,
+      "prs": [],
+      "created_at": 1796069154760,
+      "pinned": false,
+      "pin_order": null,
+      "order": null,
+      "finished_at": null,
+      "color": null,
+      "worktree_branch": null,
+      "degraded": false,
+      "activity": {
+        "kind": "scheduled",
+        "label": "next wake-up daily 08:17",
+        "wake": "17 8 * * *",
+        "since": 1796072576760
+      }
+    },
+    {
+      "machine": "mini-2",
+      "session_id": "a1b2000c-8b4d-4c7a-9e21-5d0b7a9c3f6c",
+      "job_id": "a1b2000c",
+      "name": "fan out review",
+      "cwd": "/Users/me/src/app",
+      "project_dir": "",
+      "project": "",
+      "kind": "background",
+      "state": "working",
+      "status": "idle",
+      "waiting_for": null,
+      "started_at": 1796068736760,
+      "detail": null,
+      "needs": null,
+      "pr": null,
+      "prs": [],
+      "created_at": 1796068734760,
+      "pinned": false,
+      "pin_order": null,
+      "order": null,
+      "finished_at": null,
+      "color": null,
+      "worktree_branch": null,
+      "degraded": false,
+      "activity": {
+        "kind": "background",
+        "label": "waiting on 2 subagents"
       }
     }
   ]

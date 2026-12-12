@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::{pins, state, ClaudeCli};
+use super::{activity, pins, state, ClaudeCli};
 use crate::fleet::proto::{SessionInfo, SessionState, SessionStatus};
 
 impl ClaudeCli {
@@ -149,6 +149,14 @@ fn entry(
     let name = job_field(|j| &j.name)
         .or_else(|| text("name"))
         .unwrap_or_default();
+    let status = text("status").map(|s| status_of(&s));
+    let activity = activity::derive(
+        state,
+        status,
+        job.as_ref(),
+        transcript.as_deref().and_then(modified_ms),
+        now_ms(),
+    );
     let info = SessionInfo {
         session_id,
         pinned: pin_order.is_some(),
@@ -164,7 +172,7 @@ fn entry(
         cwd: text("cwd").unwrap_or_default(),
         kind: text("kind").unwrap_or_default(),
         state,
-        status: text("status").map(|s| status_of(&s)),
+        status,
         waiting_for: text("waitingFor"),
         started_at: obj.get("startedAt").and_then(Value::as_u64),
         detail: job_field(|j| &j.detail),
@@ -175,10 +183,23 @@ fn entry(
         color: job_field(|j| &j.color),
         worktree_branch: job_field(|j| &j.worktree_branch),
         degraded: job.is_none(),
+        activity,
         client_ref: None,
         extra: serde_json::Map::new(),
     };
     Some((info, transcript))
+}
+
+/// When a file was last written, in unix milliseconds.
+fn modified_ms(path: &Path) -> Option<u64> {
+    let t = std::fs::metadata(path).ok()?.modified().ok()?;
+    u64::try_from(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn state_of(s: &str) -> SessionState {
@@ -192,6 +213,7 @@ fn status_of(s: &str) -> SessionStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::proto::ActivityKind;
 
     const REAL: &str = r#"[
       {"pid":65667,"id":"37278fab","cwd":"/Users/x/repo","kind":"background","startedAt":1796073776760,
@@ -327,6 +349,86 @@ mod tests {
         assert_eq!(list[1].name, "waiter");
         assert_eq!(list[1].pin_order, Some(1));
         assert_eq!(list[1].order, None);
+    }
+
+    #[test]
+    fn activity_comes_from_status_tempo_in_flight_and_the_transcript() {
+        // Shapes of real `claude agents --json` rows and `state.json` files (sanitised).
+        let json = r#"[
+          {"pid":1,"id":"cron0001","cwd":"/Users/me/a","kind":"background","startedAt":1,
+           "sessionId":"s-cron","name":"nightly check","status":"idle","state":"working"},
+          {"pid":2,"id":"agent001","cwd":"/Users/me/b","kind":"background","startedAt":2,
+           "sessionId":"s-agents","name":"fan out","status":"idle","state":"working"},
+          {"pid":3,"id":"idle0001","cwd":"/Users/me/c","kind":"background","startedAt":3,
+           "sessionId":"s-idle","name":"stalled","status":"idle","state":"working"},
+          {"pid":4,"id":"busy0001","cwd":"/Users/me/d","kind":"background","startedAt":4,
+           "sessionId":"s-busy","name":"running","status":"busy","state":"working"},
+          {"id":"block001","cwd":"/Users/me/e","kind":"background","startedAt":5,
+           "sessionId":"s-block","name":"asks","state":"blocked"}
+        ]"#;
+        let dir = tempfile::tempdir().unwrap();
+        let old_transcript = dir.path().join("old.jsonl");
+        std::fs::write(&old_transcript, "{}\n").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(&old_transcript)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let job = |id: &str, tempo: &str, tasks: u32, kinds: &str| {
+            let d = dir.path().join("jobs").join(id);
+            std::fs::create_dir_all(&d).unwrap();
+            let body = format!(
+                r#"{{"state":"working","tempo":"{tempo}","linkScanPath":"{}",
+                    "updatedAt":"2026-12-12T10:00:00.000Z",
+                    "inFlight":{{"tasks":{tasks},"queued":0,"kinds":[{kinds}],"drainableMonitors":0}}}}"#,
+                old_transcript.display()
+            );
+            std::fs::write(d.join("state.json"), body).unwrap();
+        };
+        job("cron0001", "idle", 1, r#""session_cron""#);
+        job("agent001", "idle", 2, r#""local_agent""#);
+        job("idle0001", "idle", 0, "");
+        job("busy0001", "active", 0, "");
+        let list = parse_agents(json, dir.path()).unwrap();
+        let got: Vec<(String, Option<ActivityKind>, String)> = list
+            .iter()
+            .map(|s| {
+                let a = s.activity.as_ref();
+                (
+                    s.name.clone(),
+                    a.map(|a| a.kind),
+                    a.map(|a| a.label.clone()).unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "nightly check".into(),
+                    Some(ActivityKind::Scheduled),
+                    "next wake-up scheduled".into()
+                ),
+                (
+                    "fan out".into(),
+                    Some(ActivityKind::Background),
+                    "waiting on 2 subagents".into()
+                ),
+                ("stalled".into(), Some(ActivityKind::Idle), "idle".into()),
+                (
+                    "running".into(),
+                    Some(ActivityKind::Active),
+                    "working".into()
+                ),
+                ("asks".into(), None, String::new()),
+            ]
+        );
+        // Not active: the last transcript write is reported for the view's age column.
+        let since = list[2].activity.as_ref().unwrap().since.unwrap();
+        assert!(since <= now_ms() - 590_000);
+        assert_eq!(list[3].activity.as_ref().unwrap().since, None);
     }
 
     #[test]

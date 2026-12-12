@@ -7,8 +7,9 @@
 use std::path::PathBuf;
 
 use pooltime::fleet::proto::{
-    capability, CommandInfo, CommandResult, FleetSession, Load, MachineInfo, PrBadge, PrInfo, Repo,
-    Resources, SessionInfo, SessionState, SessionStatus, Snapshot, WorktreeInfo,
+    capability, Activity, ActivityKind, CommandInfo, CommandResult, FleetSession, Load,
+    MachineInfo, PrBadge, PrInfo, Repo, Resources, SessionInfo, SessionState, SessionStatus,
+    Snapshot, WorktreeInfo,
 };
 use pooltime::fleet::server::auth::{JoinCode, Role};
 use serde::Serialize;
@@ -169,6 +170,11 @@ fn snapshot() -> Snapshot {
     );
     working.info.status = Some(SessionStatus::Busy);
     working.info.detail = Some("Editing src/auth/login.ts".into());
+    working.info.activity = Some(Activity {
+        kind: ActivityKind::Active,
+        label: "working".into(),
+        ..Activity::default()
+    });
 
     let mut blocked = session(
         "mini-1",
@@ -274,10 +280,31 @@ fn snapshot() -> Snapshot {
         .extra
         .insert("future_field".into(), json!({"x": 1}));
 
+    // Claude Code says working, but it only waits for its next cron wake-up.
+    let mut scheduled = session("mini-1", 11, "morning triage", app, SessionState::Working);
+    scheduled.info.status = Some(SessionStatus::Idle);
+    scheduled.info.activity = Some(Activity {
+        kind: ActivityKind::Scheduled,
+        label: "next wake-up daily 08:17".into(),
+        wake: Some("17 8 * * *".into()),
+        since: Some(T - 20 * MIN),
+    });
+    scheduled.info.detail = Some("Triaged 4 new issues".into());
+
+    // Waiting on subagents it started: still working.
+    let mut background = session("mini-2", 12, "fan out review", app, SessionState::Working);
+    background.info.status = Some(SessionStatus::Idle);
+    background.info.activity = Some(Activity {
+        kind: ActivityKind::Background,
+        label: "waiting on 2 subagents".into(),
+        ..Activity::default()
+    });
+
     Snapshot {
         machines: vec![mini1, mini2],
         sessions: vec![
             working, blocked, done, failed, stopped, pinned, ordered, remote, degraded, future,
+            scheduled, background,
         ],
     }
 }
