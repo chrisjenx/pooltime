@@ -666,13 +666,32 @@ answer (a network drop, or the agent restarting mid-poll): the server keeps each
 handed out until the agent confirms receipt (it lists the ids on its next poll) or sends the
 result, and hands it out again on every poll until then. The agent remembers the ids it has taken
 and runs each command once, even when it arrives twice. If the agent never confirms, the server
-stops after 5 tries, and the view's request times out as before.
+stops after 5 tries, and the view's request times out as before. A start or a reply is also noted
+on disk (`commands/` in the agent's fleet folder, kept for a day), so one handed out again after
+the agent restarted, or to a second agent running on the same pooltime home, is not run again: a
+finished one is answered with its first result. One left unfinished by an agent that stopped
+midway is answered with an error saying so (it may have started a session), not run again.
+
+### Starting a session
+
+A new session shows in the view at once, as a placeholder row. The agent runs `claude --bg`, reads
+the new session from its job file (no `claude agents` listing in the way) and answers with the
+session's row. If the job file doesn't name the session within 300 ms (a Claude Code release that
+writes it differently), the agent falls back to `claude agents`, waiting up to 5 seconds for the
+job to be listed. The server lists that row straight away, before the machine's next report, and the
+view swaps its placeholder for it: by the id the view gave the start (`client_ref`, which the
+agent also puts on the session in its reports for a few minutes), else by session or job id. So
+each new session is one row however the answer and the reports race, and `Opt+Enter` opens it as
+soon as the answer is in. A session the answer did not describe (an older agent or server) is
+opened once it is listed, waiting up to 30 seconds, after which the view says so.
 
 Agents and servers of older versions still work together. An older agent doesn't confirm, so the
 server hands it each command once, as before. An older server ignores the confirmations and hands
 out each command once; the agent sees that the server doesn't track receipts (no
 `x-pooltime-fleet-acks` header) and runs whatever it sends. Command ids include a random part
-picked at each server start, so an id from before a server restart is never reused.
+picked at each server start, so an id from before a server restart is never reused. An older
+agent or server leaves the new session out of a start's answer; the view then waits for the
+machine's report as before.
 
 ## Security model
 

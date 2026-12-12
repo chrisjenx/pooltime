@@ -102,6 +102,8 @@ pub struct NewSession<'a> {
     pub machine: Option<&'a str>,
     pub attach: bool,
     pub images: &'a [PastedImage],
+    /// The caller's id for this start, which the new session's row carries back.
+    pub client_ref: Option<&'a str>,
 }
 
 #[derive(Clone)]
@@ -205,6 +207,9 @@ impl Client {
         });
         if let Some(m) = model {
             body["model"] = json!(m);
+        }
+        if let Some(r) = new.client_ref {
+            body["client_ref"] = json!(r);
         }
         let o = self.command("/dispatch", Some(body)).await?;
         Ok((o.machine, o.result))

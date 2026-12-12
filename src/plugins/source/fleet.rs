@@ -155,6 +155,7 @@ impl Source for FleetSource {
             machine: p.machine.as_deref().filter(|m| !m.is_empty()),
             attach: false,
             images: &[],
+            client_ref: None,
         };
         let (machine, r) = self
             .client

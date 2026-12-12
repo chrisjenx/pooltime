@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Fleet view: starting a session is as quick as in `claude agents` and shows one row. The agent
+  reads the new session from its job file instead of a full `claude agents` listing (which scans
+  every session's transcript) and answers with its row; the server lists that row at once and the
+  view swaps its placeholder for it by the start's own id (`client_ref`). `Opt+Enter` opens the
+  session as soon as the answer is in: about 0.3 s after the key on a test machine, against 4.5 s
+  before when `claude agents` took 4 s. Several starts at once each keep their own row. A start
+  or reply handed out again after an agent restart, or to a second agent on the same home, runs
+  once. A session the view can't open yet is waited for up to 30 s (8 s before) and then named in
+  the status line instead of dropped silently. Snapshots go out as soon as something changes
+  (still at most 4 a second). Older agents, servers and views keep working as before.
+
 ## 1.7.0 - 2026-12-12
 
 ### Added

@@ -1,6 +1,7 @@
 //! The agent's two loops: report this machine to the server, and run the commands it queues.
 //! Server and network errors only back off; nothing here returns on them.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use tokio::task::JoinSet;
 
 use super::cleanup::{self, Tracker};
 use super::config::AgentConfig;
+use super::ledger::{Claim, Ledger};
 use super::report::{self, Identity, Sent};
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
@@ -40,6 +42,39 @@ const FIRST_CLEANUP_AFTER: Duration = Duration::from_secs(120);
 const RESOURCE_TICK: Duration = Duration::from_secs(15);
 /// How often shared Claude Code files are linked and synced (and the setting re-read).
 pub const SHARE_EVERY: Duration = Duration::from_secs(3);
+/// How long a session this agent started carries its dispatch's `client_ref` in reports.
+const CLIENT_REF_FOR: Duration = Duration::from_secs(600);
+
+/// The `client_ref` of each session this agent started lately, by job id.
+#[derive(Default)]
+struct ClientRefs(Mutex<HashMap<String, (String, Instant)>>);
+
+impl ClientRefs {
+    fn add(&self, job_id: &str, client_ref: &str) {
+        let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        m.retain(|_, (_, at)| at.elapsed() < CLIENT_REF_FOR);
+        m.insert(job_id.to_owned(), (client_ref.to_owned(), Instant::now()));
+    }
+
+    /// Mark each listed session with its dispatch's ref while that is recent.
+    fn apply(&self, sessions: &mut [crate::fleet::proto::SessionInfo]) {
+        let m = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        for s in sessions {
+            if let Some((r, at)) = m.get(&s.job_id) {
+                if at.elapsed() < CLIENT_REF_FOR {
+                    s.client_ref = Some(r.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The agent's own folder, beside its pinned certificate.
+fn state_dir(cfg: &AgentConfig) -> PathBuf {
+    cfg.cert
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
 
 struct Backoff(Duration);
 
@@ -111,11 +146,14 @@ pub async fn run(
     let link = Arc::new(Link::new(&cfg)?);
     let resend = Arc::new(Notify::new());
     let tracker = Mutex::new(Tracker::default());
+    let refs = Arc::new(ClientRefs::default());
+    let ledger = Arc::new(Ledger::new(&state_dir(&cfg)));
+    ledger.prune(super::ledger::KEEP, SystemTime::now());
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
-        _ = report_loop(&cfg, &cli, &link, &resend, &tracker) => {}
-        _ = command_loop(&cfg, &cli, &link, &resend) => {}
+        _ = report_loop(&cfg, &cli, &link, &resend, &tracker, &refs) => {}
+        _ = command_loop(&cfg, &cli, &link, &resend, &refs, &ledger) => {}
         _ = resource_loop(&cfg, &cli, &tracker) => {}
         _ = share_loop(&cfg, &cli, &tracker) => {}
         _ = super::update::update_loop(cfg.auto_update) => {}
@@ -130,6 +168,7 @@ async fn report_loop(
     link: &Link,
     resend: &Notify,
     tracker: &Mutex<Tracker>,
+    refs: &ClientRefs,
 ) {
     let identity = Identity {
         host: hostname(&cfg.machine).await,
@@ -158,7 +197,8 @@ async fn report_loop(
         }
         let cc_version = version.as_ref().and_then(|(v, _)| v.clone());
         match cli.list().await {
-            Ok(sessions) => {
+            Ok(mut sessions) => {
+                refs.apply(&mut sessions);
                 let resources = lock(tracker).resources(&sessions, &cfg.cleanup, SystemTime::now());
                 let mut report = report::build(
                     cfg,
@@ -210,10 +250,7 @@ async fn report_loop(
 /// Keep the shared Claude Code files linked and in step. Never returns.
 async fn share_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Tracker>) {
     // The fleet dir, where the pinned certificate lives (or would, under system trust).
-    let state_dir = cfg
-        .cert
-        .parent()
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let state_dir = state_dir(cfg);
     let make = |share: super::share::ShareConfig| {
         super::share::Sharer::new(
             share,
@@ -395,7 +432,14 @@ async fn post_report(link: &Link, report: &MachineReport) -> anyhow::Result<()> 
     .map(drop)
 }
 
-async fn command_loop(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, resend: &Arc<Notify>) {
+async fn command_loop(
+    cfg: &AgentConfig,
+    cli: &ClaudeCli,
+    link: &Link,
+    resend: &Arc<Notify>,
+    refs: &Arc<ClientRefs>,
+    ledger: &Arc<Ledger>,
+) {
     let mut backoff = Backoff::new();
     let mut running = JoinSet::new();
     let mut inbox = super::inbox::Inbox::default();
@@ -423,12 +467,12 @@ async fn command_loop(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, resend: &
                         server: link.server.clone(),
                         token: link.token.clone(),
                     };
-                    let resend = resend.clone();
+                    let (resend, refs, ledger) = (resend.clone(), refs.clone(), ledger.clone());
                     running.spawn(async move {
                         let changes = changes_sessions(&queued.command);
-                        execute(&cfg, &cli, &link, queued).await;
-                        // The view waits for the change (a new session to open, say) in a
-                        // report; send one now instead of on the next tick.
+                        execute(&cfg, &cli, &link, queued, &refs, &ledger).await;
+                        // Report the change now instead of on the next tick (a new session's
+                        // answer already lists it, but its state comes from the reports).
                         if changes {
                             resend.notify_one();
                         }
@@ -451,7 +495,77 @@ async fn command_loop(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, resend: &
 /// Concurrent transcript pages and file listings on this machine.
 static HEAVY_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
-async fn execute(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, queued: QueuedCommand) {
+async fn execute(
+    cfg: &AgentConfig,
+    cli: &ClaudeCli,
+    link: &Link,
+    queued: QueuedCommand,
+    refs: &ClientRefs,
+    ledger: &Ledger,
+) {
+    // A dispatch or reply runs once even when handed out again after a restart, or to a second
+    // agent process on this home; a finished one is answered again as before.
+    let once = matches!(
+        queued.command,
+        Command::Dispatch { .. } | Command::Reply { .. }
+    );
+    // A file create or read: too small to move off this thread.
+    let claim = if once {
+        ledger.claim(&queued.id)
+    } else {
+        Claim::Run
+    };
+    let result = match claim {
+        Claim::Run => run_command(cfg, cli, link, &queued, refs).await,
+        Claim::Done(result) => {
+            tracing::info!(command = %queued.id, "command already ran: sending its answer again");
+            // After a restart the refs are gone: put this start's back on its session.
+            if let (
+                Command::Dispatch {
+                    client_ref: Some(r),
+                    ..
+                },
+                true,
+                Some(job),
+            ) = (&queued.command, result.ok, result.job_id.as_deref())
+            {
+                refs.add(job, r);
+            }
+            *result
+        }
+        Claim::Running => {
+            tracing::info!(command = %queued.id, "command already running: not starting it again");
+            return;
+        }
+        // Running it again could start a second session: say so instead.
+        Claim::Interrupted => {
+            tracing::warn!(command = %queued.id, "command was interrupted: not running it again");
+            CommandResult::err(
+                "it was interrupted (the agent stopped while running it): check the list \
+                 before trying again",
+            )
+        }
+    };
+    if once {
+        ledger.record(&queued.id, &result);
+    }
+    let path = format!("/fleet/v1/commands/{}/result", queued.id);
+    if let Err(e) = link
+        .send(reqwest::Method::POST, &path, Some(&result), CALL_TIMEOUT)
+        .await
+    {
+        tracing::warn!("could not return result of {}: {e:#}", queued.id);
+    }
+}
+
+async fn run_command(
+    cfg: &AgentConfig,
+    cli: &ClaudeCli,
+    link: &Link,
+    queued: &QueuedCommand,
+    refs: &ClientRefs,
+) -> CommandResult {
+    let started = Instant::now();
     let result = match &queued.command {
         Command::TranscriptWatch {
             session_id,
@@ -466,25 +580,32 @@ async fn execute(cfg: &AgentConfig, cli: &ClaudeCli, link: &Link, queued: Queued
         }
         command => handle(cfg, cli, command).await,
     };
-    let result = match result {
+    let mut result = match result {
         Ok(r) => r,
         Err(e) => CommandResult::err(format!("{e:#}")),
     };
+    if let Command::Dispatch {
+        client_ref: Some(r),
+        ..
+    } = &queued.command
+    {
+        if let (true, Some(job)) = (result.ok, result.job_id.as_deref()) {
+            refs.add(job, r);
+            if let Some(s) = &mut result.session {
+                s.client_ref = Some(r.clone());
+            }
+        }
+    }
     tracing::info!(
         command = %queued.id,
         kind = kind_of(&queued.command),
         target = %target_of(&queued.command),
         ok = result.ok,
         error = result.error.as_deref().unwrap_or(""),
+        took_ms = started.elapsed().as_millis() as u64,
         "command done"
     );
-    let path = format!("/fleet/v1/commands/{}/result", queued.id);
-    if let Err(e) = link
-        .send(reqwest::Method::POST, &path, Some(&result), CALL_TIMEOUT)
-        .await
-    {
-        tracing::warn!("could not return result of {}: {e:#}", queued.id);
-    }
+    result
 }
 
 /// Start (or extend) the live tail of a session's transcript; entries go to
@@ -575,6 +696,7 @@ async fn handle(
                 ok: true,
                 job_id: Some(d.job_id),
                 session_id: Some(d.session_id),
+                session: d.session,
                 ..Default::default()
             })
         }

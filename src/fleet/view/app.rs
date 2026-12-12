@@ -17,7 +17,9 @@ use crate::util::now_ms;
 const STATUS_SHOWN: Duration = Duration::from_secs(6);
 /// How long a first ctrl+x (or Esc on typed text) waits for the second.
 const CONFIRM_WINDOW: Duration = Duration::from_millis(1500);
-const ATTACH_WAIT: Duration = Duration::from_secs(8);
+/// How long a new session to open waits to be listed when its answer did not carry its row
+/// (an older agent or server).
+const ATTACH_WAIT: Duration = Duration::from_secs(30);
 /// How long a change the server has not confirmed yet overrides the snapshots.
 const GRACE: Duration = Duration::from_secs(5);
 /// How long a removed session stays hidden while the fleet catches up.
@@ -28,8 +30,14 @@ const DISPLACED_FOR: Duration = Duration::from_secs(60);
 /// after this long or this many keys.
 const REPLY_MAX_AGE: Duration = Duration::from_secs(1);
 const REPLY_MAX_KEYS: usize = 256;
-/// The id of the row a new session shows under until the fleet lists it.
+/// The id prefix of the rows new sessions show under until the fleet lists them; each row adds
+/// its dispatch's `client_ref`.
 pub const STARTING_ID: &str = "\u{2}starting";
+
+/// Whether `id` is a starting row's.
+pub fn is_starting(id: &str) -> bool {
+    id.starts_with(STARTING_ID)
+}
 /// How long that row waits for the fleet to list the session.
 const STARTING_MAX: Duration = Duration::from_secs(90);
 const EXIT_COMMANDS: [&str; 2] = ["/exit", "/quit"];
@@ -70,6 +78,8 @@ pub enum Action {
         attach: bool,
         /// Pasted images the prompt refers to (`[Image #id]`), by id.
         images: Vec<(u32, PathBuf)>,
+        /// This start's id, which the new session's row carries back ([`App::started`]).
+        client_ref: String,
     },
     Stop(FleetSession),
     Remove(Vec<FleetSession>),
@@ -106,12 +116,43 @@ pub struct Status {
 
 /// A new session the fleet does not list yet.
 struct Starting {
+    /// The placeholder row, id [`STARTING_ID`] + `client_ref`.
     row: FleetSession,
+    /// The dispatch's own id: a listed session carrying it is this one.
+    client_ref: String,
     since: Instant,
     /// Machine and job, once the agent has answered.
     job: Option<(String, String)>,
-    /// Open it as soon as it is listed (→ was pressed on its row).
+    /// The session's id, once the agent has answered.
+    session_id: Option<String>,
+    /// The session's row from the answer (newer agents and servers): enough to open it before
+    /// it is listed.
+    real: Option<FleetSession>,
+    /// Open it as soon as it can be (→ was pressed on its row).
     open: bool,
+}
+
+impl Starting {
+    fn is(&self, s: &FleetSession) -> bool {
+        s.info.client_ref.as_deref() == Some(self.client_ref.as_str())
+            || self.session_id.as_deref() == Some(s.info.session_id.as_str())
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|(m, j)| *m == s.machine && *j == s.info.job_id)
+    }
+}
+
+/// What the fleet answered for a started session ([`App::started`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Started {
+    pub machine: String,
+    pub job_id: String,
+    pub session_id: Option<String>,
+    /// Its row, when the answer carried one.
+    pub row: Option<FleetSession>,
+    /// Open it now (Opt+Enter).
+    pub attach: bool,
 }
 
 /// A new session (machine, job) waited for until a snapshot lists it or `ATTACH_WAIT` ends.
@@ -120,13 +161,20 @@ struct Awaited {
     machine: String,
     job: String,
     since: Instant,
+    /// Its row from the dispatch's answer: open that rather than wait for a snapshot.
+    row: Option<FleetSession>,
 }
 
 impl Awaited {
-    fn listed<'a>(&self, snap: &'a Snapshot) -> Option<&'a FleetSession> {
+    fn listed<'a>(&'a self, snap: &'a Snapshot) -> Option<&'a FleetSession> {
         snap.sessions
             .iter()
-            .find(|s| s.machine == self.machine && s.info.job_id == self.job)
+            .find(|s| {
+                !is_starting(&s.info.session_id)
+                    && s.machine == self.machine
+                    && s.info.job_id == self.job
+            })
+            .or(self.row.as_ref())
     }
 
     fn expired(&self, now: Instant) -> bool {
@@ -228,8 +276,11 @@ pub struct App {
     /// When a ctrl+c on an empty prompt asked for a second one to quit.
     quit_armed: Option<Instant>,
     pending_attach: Option<Awaited>,
-    /// A new session shown (and selectable) before the fleet lists it.
-    starting: Option<Starting>,
+    /// New sessions shown (and selectable) before the fleet lists them.
+    starting: Vec<Starting>,
+    /// Random per view run, in every `client_ref` it sends.
+    ref_prefix: String,
+    next_ref: u64,
     /// A new session (machine, job) to select once a snapshot lists it.
     pending_select: Option<Awaited>,
     swallow: Option<Swallow>,
@@ -272,7 +323,9 @@ impl App {
             esc_armed: None,
             quit_armed: None,
             pending_attach: None,
-            starting: None,
+            starting: Vec::new(),
+            ref_prefix: format!("v{:08x}", rand::random::<u32>()),
+            next_ref: 1,
             pending_select: None,
             swallow: None,
         }
@@ -490,41 +543,83 @@ impl App {
         within(self.esc_armed, now, CONFIRM_WINDOW)
     }
 
-    /// Show the starting row until the session it stands for is listed (or never will be).
+    /// Show each starting row until the session it stands for is listed (or never will be). The
+    /// snapshot must hold no starting rows yet. A cursor on a row whose session is now listed
+    /// moves to that session, and one asked to open opens.
     fn keep_starting(&mut self, now: Instant) {
-        let Some(st) = &self.starting else { return };
-        let listed = st.job.as_ref().is_some_and(|(m, j)| {
-            self.snap
-                .sessions
-                .iter()
-                .any(|s| &s.machine == m && &s.info.job_id == j)
+        let mut found = Vec::new();
+        let snap = &self.snap;
+        self.starting.retain(|st| {
+            if let Some(s) = snap.sessions.iter().find(|s| st.is(s)) {
+                found.push((st.row.info.session_id.clone(), st.open, s.clone()));
+                return false;
+            }
+            now.duration_since(st.since) <= STARTING_MAX
         });
-        if listed || now.duration_since(st.since) > STARTING_MAX {
-            self.starting = None;
-        } else {
+        for st in &self.starting {
             self.snap.sessions.push(st.row.clone());
+        }
+        for (placeholder, open, s) in found {
+            let on_it = self.selected.as_ref().and_then(RowId::session_id) == Some(&placeholder);
+            let awaited = Awaited {
+                machine: s.machine.clone(),
+                job: s.info.job_id.clone(),
+                since: now,
+                row: None,
+            };
+            if open && self.pending_attach.is_none() {
+                self.pending_attach = Some(awaited.clone());
+            }
+            if on_it {
+                self.pending_select = Some(awaited);
+            }
         }
     }
 
-    /// The fleet answered a new session: `open` is its machine and job (and whether it was
-    /// asked to open), none when it could not start.
-    pub fn started(&mut self, open: Option<(String, String, bool)>, now: Instant) {
-        let Some((machine, job, attach)) = open else {
-            self.starting = None;
-            self.snap
-                .sessions
-                .retain(|s| s.info.session_id != STARTING_ID);
-            self.fix_selection();
+    /// Take the starting rows out of the snapshot and put back those still waiting.
+    fn refresh_starting(&mut self, now: Instant) {
+        self.snap
+            .sessions
+            .retain(|s| !is_starting(&s.info.session_id));
+        self.keep_starting(now);
+        self.select_pending(now);
+        self.fix_selection();
+    }
+
+    /// The fleet answered the start `client_ref`: `new` is the session, none when it could not
+    /// start.
+    pub fn started(&mut self, client_ref: &str, new: Option<Started>, now: Instant) {
+        let at = self
+            .starting
+            .iter()
+            .position(|s| s.client_ref == client_ref);
+        let Some(new) = new else {
+            if let Some(i) = at {
+                self.starting.remove(i);
+            }
+            self.refresh_starting(now);
             return;
         };
-        let wants_open = attach || self.starting.as_ref().is_some_and(|s| s.open);
-        if let Some(st) = &mut self.starting {
-            st.job = Some((machine.clone(), job.clone()));
+        let mut open = new.attach;
+        if let Some(st) = at.map(|i| &mut self.starting[i]) {
+            st.job = Some((new.machine.clone(), new.job_id.clone()));
+            st.session_id = new.session_id.clone();
+            st.real = new.row.clone();
+            open |= st.open;
+            // The open is handed to `pending_attach` below: a later snapshot listing the
+            // session must not open it again.
+            st.open = false;
         }
-        if wants_open {
-            self.attach_when_listed(machine, job, now);
-        } else {
-            self.select_when_listed(machine, job, now);
+        // Listed already (its report beat the answer): the placeholder goes now, and the cursor
+        // on it moves to the session. Otherwise that happens when a snapshot lists it.
+        self.refresh_starting(now);
+        if open {
+            self.pending_attach = Some(Awaited {
+                machine: new.machine,
+                job: new.job_id,
+                since: now,
+                row: new.row,
+            });
         }
     }
 
@@ -534,6 +629,7 @@ impl App {
             machine,
             job: job_id,
             since: now,
+            row: None,
         });
     }
 
@@ -543,6 +639,7 @@ impl App {
             machine,
             job: job_id,
             since: now,
+            row: None,
         });
         self.select_pending(now);
     }
@@ -570,7 +667,14 @@ impl App {
     pub fn take_pending_attach(&mut self, now: Instant) -> Option<FleetSession> {
         let want = self.pending_attach.as_ref()?;
         let found = want.listed(&self.snap).cloned();
-        if found.is_some() || want.expired(now) {
+        if found.is_none() && want.expired(now) {
+            self.pending_attach = None;
+            self.set_status(
+                "the new session is not listed yet: open it from the list once it shows",
+                true,
+                now,
+            );
+        } else if found.is_some() {
             self.pending_attach = None;
         }
         found
@@ -1157,14 +1261,21 @@ impl App {
     }
 
     fn attach_selected(&mut self, now: Instant) -> Action {
-        if self.selected.as_ref().and_then(RowId::session_id) == Some(STARTING_ID) {
-            if let Some(st) = &mut self.starting {
-                st.open = true;
-                if let Some((m, j)) = st.job.clone() {
-                    self.attach_when_listed(m, j, now);
-                }
-                self.set_status("opening it once it has started…", false, now);
+        let sel = self.selected.as_ref().and_then(RowId::session_id);
+        if let Some(st) = self
+            .starting
+            .iter_mut()
+            .find(|st| Some(st.row.info.session_id.as_str()) == sel)
+        {
+            if let Some(real) = st.real.clone() {
+                return Action::Attach(real);
             }
+            // Before the answer, the answer opens it; after, `pending_attach` does (once).
+            match st.job.clone() {
+                None => st.open = true,
+                Some((m, j)) => self.attach_when_listed(m, j, now),
+            }
+            self.set_status("opening it once it has started…", false, now);
             return Action::None;
         }
         match self.selected_session().cloned() {
@@ -1397,7 +1508,9 @@ impl App {
                 self.input.clear();
                 self.set_status("starting…", false, now);
                 let machine = req.machine.clone().or_else(|| self.place.clone());
-                self.show_starting(&req.name(), &repo, machine.clone(), now);
+                let client_ref = format!("{}-{}", self.ref_prefix, self.next_ref);
+                self.next_ref += 1;
+                self.show_starting(&req.name(), &repo, machine.clone(), &client_ref, now);
                 let images = referenced(&req.prompt, std::mem::take(&mut self.input_images));
                 Action::Dispatch {
                     repo,
@@ -1407,6 +1520,7 @@ impl App {
                     machine,
                     attach,
                     images,
+                    client_ref,
                 }
             }
             Err(e) => {
@@ -1417,14 +1531,19 @@ impl App {
     }
 
     /// Put the new session in the list at once, selected, as Claude Code's agent view does.
-    fn show_starting(&mut self, name: &str, repo: &str, machine: Option<String>, now: Instant) {
-        self.snap
-            .sessions
-            .retain(|s| s.info.session_id != STARTING_ID);
+    fn show_starting(
+        &mut self,
+        name: &str,
+        repo: &str,
+        machine: Option<String>,
+        client_ref: &str,
+        now: Instant,
+    ) {
+        let id = format!("{STARTING_ID}{client_ref}");
         let row = FleetSession {
             machine: machine.unwrap_or_default(),
             info: SessionInfo {
-                session_id: STARTING_ID.into(),
+                session_id: id.clone(),
                 name: name.into(),
                 project: repo.into(),
                 state: crate::fleet::proto::SessionState::Working,
@@ -1435,13 +1554,16 @@ impl App {
             },
         };
         self.snap.sessions.push(row.clone());
-        self.starting = Some(Starting {
+        self.starting.push(Starting {
             row,
+            client_ref: client_ref.to_owned(),
             since: now,
             job: None,
+            session_id: None,
+            real: None,
             open: false,
         });
-        self.selected = Some(RowId::session(STARTING_ID));
+        self.selected = Some(RowId::session(&id));
         self.fix_selection();
     }
 
@@ -2392,6 +2514,7 @@ mod tests {
         let (mut a, now) = (app(), Instant::now());
         type_text(&mut a, "fix the login @b", now);
         let act = a.handle_key(key(KeyCode::Enter), now);
+        let client_ref = format!("{}-1", a.ref_prefix);
         assert_eq!(
             act,
             Action::Dispatch {
@@ -2402,6 +2525,7 @@ mod tests {
                 machine: Some("b".into()),
                 attach: false,
                 images: vec![],
+                client_ref,
             }
         );
         assert!(a.input.is_empty());
@@ -2440,55 +2564,259 @@ mod tests {
         assert_eq!(a.take_pending_attach(t0).unwrap().info.session_id, "9");
         assert!(a.take_pending_attach(t0).is_none());
         a.attach_when_listed("a".into(), "nope".into(), t0);
-        assert!(a.take_pending_attach(t0 + Duration::from_secs(9)).is_none());
+        assert!(a
+            .take_pending_attach(t0 + ATTACH_WAIT + Duration::from_secs(1))
+            .is_none());
         assert!(a.pending_attach.is_none());
+    }
+
+    /// Start a session from the prompt: its `client_ref` and starting row id.
+    fn start(a: &mut App, text: &str, t0: Instant) -> (String, String) {
+        type_text(a, text, t0);
+        let Action::Dispatch { client_ref, .. } = a.handle_key(key(KeyCode::Enter), t0) else {
+            panic!("no dispatch");
+        };
+        let id = format!("{STARTING_ID}{client_ref}");
+        (client_ref, id)
+    }
+
+    fn real(id: &str, job: &str, machine: &str) -> FleetSession {
+        let mut s = sess(id, "fix the login", SessionState::Working, 9);
+        s.info.job_id = job.into();
+        s.machine = machine.into();
+        s
+    }
+
+    fn answer(row: Option<FleetSession>, attach: bool) -> Option<Started> {
+        Some(Started {
+            machine: "b".into(),
+            job_id: "job-9".into(),
+            session_id: Some("9".into()),
+            row,
+            attach,
+        })
+    }
+
+    /// The snapshot as the server sends it: without starting rows.
+    fn served(a: &App, extra: Vec<FleetSession>) -> Snapshot {
+        let mut snap = a.snap.clone();
+        snap.sessions.retain(|s| {
+            !is_starting(&s.info.session_id)
+                && !extra.iter().any(|x| x.info.session_id == s.info.session_id)
+        });
+        snap.sessions.extend(extra);
+        snap
+    }
+
+    fn count(a: &App, id: &str) -> usize {
+        a.snap
+            .sessions
+            .iter()
+            .filter(|s| s.info.session_id == id)
+            .count()
+    }
+
+    fn rows(a: &App) -> usize {
+        a.snap.sessions.len()
     }
 
     #[test]
     fn a_new_session_is_listed_and_selected_at_once_and_right_opens_it_once_started() {
         let (mut a, t0) = (app(), Instant::now());
-        type_text(&mut a, "fix the login @b", t0);
-        assert!(matches!(
-            a.handle_key(key(KeyCode::Enter), t0),
-            Action::Dispatch { .. }
-        ));
-        assert_eq!(a.selected, sid(STARTING_ID));
+        let before = rows(&a);
+        let (cref, id) = start(&mut a, "fix the login @b", t0);
+        assert_eq!(a.selected, sid(&id));
         let row = a.selected_session().unwrap().clone();
         assert_eq!(
             (row.machine.as_str(), row.info.name.as_str()),
             ("b", "fix the login")
         );
         // A snapshot from before the agent answered keeps the row.
-        a.set_snapshot(a.snap.clone());
-        assert_eq!(a.selected, sid(STARTING_ID));
+        a.set_snapshot(served(&a, vec![]));
+        assert_eq!(a.selected, sid(&id));
         assert_eq!(a.handle_key(key(KeyCode::Right), t0), Action::None);
-        a.started(Some(("b".into(), "job-9".into(), false)), t0);
-        let mut snap = a.snap.clone();
-        snap.sessions.retain(|s| s.info.session_id != STARTING_ID);
-        let mut real = sess("9", "fix the login", SessionState::Working, 9);
-        real.machine = "b".into();
-        snap.sessions.push(real);
-        a.set_snapshot(snap);
+        // An older agent: the answer has no row, so it opens once listed.
+        a.started(&cref, answer(None, false), t0);
+        assert!(a.take_pending_attach(t0).is_none());
+        a.set_snapshot(served(&a, vec![real("9", "job-9", "b")]));
         assert_eq!(a.take_pending_attach(t0).unwrap().info.session_id, "9");
-        assert!(!a
-            .snap
-            .sessions
-            .iter()
-            .any(|s| s.info.session_id == STARTING_ID));
+        assert_eq!(count(&a, &id), 0);
+        assert_eq!(rows(&a), before + 1);
+        assert_eq!(a.selected, sid("9"));
+    }
+
+    #[test]
+    fn a_session_listed_before_its_answer_is_one_row_matched_by_its_ref() {
+        let (mut a, t0) = (app(), Instant::now());
+        let before = rows(&a);
+        let (cref, id) = start(&mut a, "fix the login @b", t0);
+        // The agent's report lists the session (carrying the ref) before the dispatch answers.
+        let mut s = real("9", "job-9", "b");
+        s.info.client_ref = Some(cref.clone());
+        a.set_snapshot(served(&a, vec![s.clone()]));
+        assert_eq!(count(&a, &id), 0, "the placeholder is gone");
+        assert_eq!(rows(&a), before + 1);
+        assert_eq!(a.selected, sid("9"), "the cursor followed it");
+        // The answer, arriving later, adds nothing.
+        a.started(&cref, answer(Some(s.clone()), false), t0);
+        assert_eq!(rows(&a), before + 1);
+        a.set_snapshot(served(&a, vec![s]));
+        assert_eq!(rows(&a), before + 1);
+        assert!(a.take_pending_attach(t0).is_none());
+    }
+
+    #[test]
+    fn an_answer_for_a_session_already_listed_without_a_ref_drops_the_placeholder_at_once() {
+        let (mut a, t0) = (app(), Instant::now());
+        let before = rows(&a);
+        let (cref, id) = start(&mut a, "fix the login @b", t0);
+        // An older agent's report beat the answer: both rows show until the answer says which.
+        a.set_snapshot(served(&a, vec![real("9", "job-9", "b")]));
+        assert_eq!(rows(&a), before + 2);
+        // No further snapshot needed: the answer itself swaps them.
+        a.started(&cref, answer(None, false), t0);
+        assert_eq!(count(&a, &id), 0);
+        assert_eq!(rows(&a), before + 1);
+        assert_eq!(a.selected, sid("9"));
+    }
+
+    #[test]
+    fn start_and_open_opens_the_answered_session_before_it_is_listed() {
+        let (mut a, t0) = (app(), Instant::now());
+        type_text(&mut a, "fix the login @b", t0);
+        let alt = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+        let Action::Dispatch {
+            client_ref, attach, ..
+        } = a.handle_key(alt, t0)
+        else {
+            panic!("no dispatch");
+        };
+        assert!(attach);
+        let s = real("9", "job-9", "b");
+        a.started(&client_ref, answer(Some(s.clone()), true), t0);
+        assert_eq!(a.take_pending_attach(t0), Some(s.clone()));
+        assert!(a.take_pending_attach(t0).is_none(), "opened once");
+        // → on a starting row whose answer has come opens it at once too.
+        let (cref, id) = start(&mut a, "another @b", t0);
+        let mut other = real("10", "job-10", "b");
+        other.info.name = "another".into();
+        a.started(
+            &cref,
+            Some(Started {
+                job_id: "job-10".into(),
+                session_id: Some("10".into()),
+                row: Some(other.clone()),
+                ..answer(None, false).unwrap()
+            }),
+            t0,
+        );
+        assert_eq!(a.selected, sid(&id));
+        assert_eq!(a.handle_key(key(KeyCode::Right), t0), Action::Attach(other));
+    }
+
+    #[test]
+    fn right_then_answer_then_listed_opens_once() {
+        let (mut a, t0) = (app(), Instant::now());
+        let (cref, id) = start(&mut a, "fix the login @b", t0);
+        assert_eq!(a.selected, sid(&id));
+        assert_eq!(a.handle_key(key(KeyCode::Right), t0), Action::None);
+        let mut s = real("9", "job-9", "b");
+        s.info.client_ref = Some(cref.clone());
+        a.started(&cref, answer(Some(s.clone()), false), t0);
+        assert_eq!(a.take_pending_attach(t0), Some(s.clone()));
+        // The user leaves the session; the snapshot listing it opens nothing more.
+        a.set_snapshot(served(&a, vec![s.clone()]));
+        assert!(a.take_pending_attach(t0).is_none());
+        a.set_snapshot(served(&a, vec![s]));
+        assert!(a.take_pending_attach(t0).is_none());
+    }
+
+    #[test]
+    fn start_and_open_then_right_before_the_answer_opens_once() {
+        let (mut a, t0) = (app(), Instant::now());
+        type_text(&mut a, "fix the login @b", t0);
+        let alt = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+        let Action::Dispatch { client_ref, .. } = a.handle_key(alt, t0) else {
+            panic!("no dispatch");
+        };
+        assert_eq!(a.handle_key(key(KeyCode::Right), t0), Action::None);
+        let mut s = real("9", "job-9", "b");
+        s.info.client_ref = Some(client_ref.clone());
+        a.started(&client_ref, answer(Some(s.clone()), true), t0);
+        assert_eq!(a.take_pending_attach(t0), Some(s.clone()));
+        a.set_snapshot(served(&a, vec![s]));
+        assert!(a.take_pending_attach(t0).is_none());
+    }
+
+    #[test]
+    fn right_after_an_answer_without_a_row_opens_once_listed() {
+        let (mut a, t0) = (app(), Instant::now());
+        let (cref, _) = start(&mut a, "fix the login @b", t0);
+        a.started(&cref, answer(None, false), t0);
+        assert_eq!(a.handle_key(key(KeyCode::Right), t0), Action::None);
+        assert!(a.take_pending_attach(t0).is_none());
+        let s = real("9", "job-9", "b");
+        a.set_snapshot(served(&a, vec![s.clone()]));
+        assert_eq!(a.take_pending_attach(t0), Some(s.clone()));
+        a.set_snapshot(served(&a, vec![s]));
+        assert!(a.take_pending_attach(t0).is_none());
+    }
+
+    #[test]
+    fn two_sessions_started_together_each_keep_their_own_row() {
+        let (mut a, t0) = (app(), Instant::now());
+        let before = rows(&a);
+        let (r1, id1) = start(&mut a, "first @b", t0);
+        let (r2, id2) = start(&mut a, "second @b", t0);
+        assert_ne!(r1, r2);
+        assert_eq!(rows(&a), before + 2);
+        assert_eq!(a.selected, sid(&id2));
+        // The second answers first; the first's placeholder stays.
+        a.started(
+            &r2,
+            Some(Started {
+                job_id: "job-2".into(),
+                session_id: Some("new-2".into()),
+                ..answer(None, false).unwrap()
+            }),
+            t0,
+        );
+        a.set_snapshot(served(&a, vec![real("new-2", "job-2", "b")]));
+        assert_eq!((count(&a, &id1), count(&a, &id2)), (1, 0));
+        assert_eq!(rows(&a), before + 2);
+        a.started(&r1, None, t0);
+        assert_eq!(count(&a, &id1), 0);
+        assert_eq!(rows(&a), before + 1);
+    }
+
+    #[test]
+    fn a_session_that_never_lists_stops_the_wait_with_a_message() {
+        let (mut a, t0) = (app(), Instant::now());
+        let (cref, _) = start(&mut a, "fix it @b", t0);
+        a.started(&cref, answer(None, true), t0);
+        assert!(a.take_pending_attach(t0 + Duration::from_secs(9)).is_none());
+        assert!(
+            a.pending_attach.is_some(),
+            "still waiting after the old 8 s"
+        );
+        let late = t0 + ATTACH_WAIT + Duration::from_secs(1);
+        assert!(a.take_pending_attach(late).is_none());
+        assert!(a.pending_attach.is_none());
+        let st = a.status_now(late).unwrap();
+        assert!(
+            st.error && st.text.contains("not listed yet"),
+            "{}",
+            st.text
+        );
     }
 
     #[test]
     fn a_session_that_could_not_start_drops_its_row() {
         let (mut a, t0) = (app(), Instant::now());
-        type_text(&mut a, "fix it @a", t0);
-        a.handle_key(key(KeyCode::Enter), t0);
-        a.started(None, t0);
-        assert!(!a
-            .snap
-            .sessions
-            .iter()
-            .any(|s| s.info.session_id == STARTING_ID));
-        assert_ne!(a.selected, sid(STARTING_ID));
+        let (cref, id) = start(&mut a, "fix it @b", t0);
+        a.started(&cref, None, t0);
+        assert_eq!(count(&a, &id), 0);
+        assert_ne!(a.selected, sid(&id));
     }
 
     fn alt(code: KeyCode) -> KeyEvent {

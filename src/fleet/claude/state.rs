@@ -24,6 +24,8 @@ pub struct JobState {
     pub cwd: Option<String>,
     /// The session transcript (`linkScanPath`), when absolute.
     pub transcript: Option<PathBuf>,
+    /// The session's id, written by `claude --bg` before it returns.
+    pub session_id: Option<String>,
 }
 
 /// `2026-11-30T21:42:11.123Z` (any RFC 3339 offset) → unix milliseconds; `None` before 1970 or
@@ -57,6 +59,7 @@ pub fn parse(text: &str) -> Option<JobState> {
         transcript: s("linkScanPath")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute()),
+        session_id: s("sessionId"),
     })
 }
 

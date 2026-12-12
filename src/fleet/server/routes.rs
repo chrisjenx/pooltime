@@ -60,6 +60,9 @@ impl From<super::registry::EnqueueError> for ApiError {
     }
 }
 
+/// The shortest time between two snapshots on one `/events` stream.
+const SNAPSHOT_GAP: Duration = Duration::from_millis(250);
+
 /// A command result can carry a file (base64 of up to the agent's 25 MiB).
 const RESULT_LIMIT: usize = 40 << 20;
 /// A new session or reply can carry pasted images (base64 of a few screenshots).
@@ -249,7 +252,18 @@ async fn command_result(
     Json(result): Json<CommandResult>,
 ) -> Result<StatusCode, ApiError> {
     let p = authorize(&state, &headers, Role::Machine)?;
-    if state.registry().complete(&p.name, &id, result) {
+    // A new session in the answer is listed at once (or a stopped one's early row goes): wake
+    // the views.
+    let (done, changed) = {
+        let mut reg = state.registry();
+        let before = reg.version();
+        let done = reg.complete(&p.name, &id, result, Instant::now());
+        (done, reg.version() != before)
+    };
+    if done {
+        if changed {
+            state.bump();
+        }
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::new(
@@ -325,7 +339,9 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Result<Respo
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 _ = tx.closed() => return,
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            // At most one snapshot per gap, so a burst of changes goes out as one; the first
+            // change after a quiet spell goes at once (a new session shows without delay).
+            tokio::time::sleep(SNAPSHOT_GAP.saturating_sub(sent_at.elapsed())).await;
         }
     });
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
@@ -419,6 +435,9 @@ struct DispatchRequest {
     images: Vec<PastedImage>,
     #[serde(default)]
     model: Option<String>,
+    /// The view's id for this start, echoed in the new session's row (`SessionInfo::client_ref`).
+    #[serde(default)]
+    client_ref: Option<String>,
 }
 
 async fn dispatch(
@@ -433,6 +452,11 @@ async fn dispatch(
     if let Some(m) = req.model.as_deref().filter(|m| !m.trim().is_empty()) {
         if !valid_model(m) {
             return Err(bad(format!("invalid model name {m:?}")));
+        }
+    }
+    if let Some(r) = req.client_ref.as_deref() {
+        if !crate::fleet::proto::valid_client_ref(r) {
+            return Err(bad(format!("invalid client_ref {r:?}")));
         }
     }
     let (machine, repo) = {
@@ -457,6 +481,7 @@ async fn dispatch(
         subdir: req.subdir,
         images: req.images,
         model: req.model.filter(|m| !m.trim().is_empty()),
+        client_ref: req.client_ref,
     };
     run_command(&state, machine, command).await
 }
