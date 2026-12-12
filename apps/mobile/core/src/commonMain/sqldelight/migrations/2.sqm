@@ -1,0 +1,2 @@
+-- v2 -> v3: pinned conversations (M5).
+ALTER TABLE conversation ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;

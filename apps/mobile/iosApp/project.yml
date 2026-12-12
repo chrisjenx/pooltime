@@ -31,6 +31,14 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: dev.pooltime.app.join
             CFBundleURLSchemes: [pooltime]
+        # Home-screen quick actions (D60), handled in iOSApp.swift.
+        UIApplicationShortcutItems:
+          - UIApplicationShortcutItemType: dev.pooltime.app.new-session
+            UIApplicationShortcutItemTitle: New session
+            UIApplicationShortcutItemIconSymbolName: terminal
+          - UIApplicationShortcutItemType: dev.pooltime.app.new-chat
+            UIApplicationShortcutItemTitle: New chat
+            UIApplicationShortcutItemIconSymbolName: bubble.left
         NSCameraUsageDescription: Scan the QR code of a fleet join code, and take photos to send in chat.
         NSPhotoLibraryUsageDescription: Attach photos to chat messages and session replies.
         NSLocalNetworkUsageDescription: Connect to your pooltime fleet server on the local network.

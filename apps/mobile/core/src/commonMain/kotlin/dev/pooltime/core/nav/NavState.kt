@@ -57,12 +57,19 @@ data class NavState(
      */
     fun navigate(r: Route): NavState {
         Tab.entries.firstOrNull { it.root == r }?.let { return copy(tab = it) }
-        val cur = stack(tab)
+        // A session or chat opens in its own tab (a shortcut may open a chat from Sessions), over
+        // that tab's list.
+        val home = when (r) {
+            is Route.Session -> Tab.Sessions
+            is Route.Chat -> Tab.Chat
+            else -> tab
+        }
+        val cur = stack(home)
         val next = when (r) {
-            is Route.Session, is Route.Chat -> listOf(tab.root, r)
+            is Route.Session, is Route.Chat -> listOf(home.root, r)
             else -> if (cur.last() == r) cur else cur + r
         }
-        return copy(stacks = stacks + (tab to next))
+        return copy(tab = home, stacks = stacks + (home to next))
     }
 
     /** Tap on a tab: switch to it, or pop it to its root when it is already shown. */

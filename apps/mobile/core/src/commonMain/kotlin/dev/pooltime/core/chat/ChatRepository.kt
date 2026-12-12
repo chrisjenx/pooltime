@@ -28,7 +28,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
 import kotlin.random.Random
 
-data class Conversation(val id: String, val title: String, val model: String, val updatedAt: Long)
+data class Conversation(val id: String, val title: String, val model: String, val updatedAt: Long, val pinned: Boolean = false)
 
 enum class MessageStatus { Done, Streaming, Stopped, Error }
 
@@ -73,7 +73,7 @@ class ChatRepository(
     }
 
     val conversations: Flow<List<Conversation>> = q.conversations().asFlow().mapToList(Dispatchers.Default).map { rows ->
-        rows.map { Conversation(it.id, it.title, it.model, it.updated_at) }
+        rows.map { Conversation(it.id, it.title, it.model, it.updated_at, it.pinned != 0L) }
     }
 
     fun messages(conversationId: String): Flow<List<ChatMessage>> =
@@ -94,7 +94,7 @@ class ChatRepository(
         }
 
     fun conversation(id: String): Conversation? =
-        q.conversation(id).executeAsOneOrNull()?.let { Conversation(it.id, it.title, it.model, it.updated_at) }
+        q.conversation(id).executeAsOneOrNull()?.let { Conversation(it.id, it.title, it.model, it.updated_at, it.pinned != 0L) }
 
     var lastModel: String?
         get() = prefs.get("chat.model")
@@ -105,10 +105,19 @@ class ChatRepository(
         return parseModels(api.poolGet("v1/models"))
     }
 
+    /**
+     * A new conversation, or the newest untouched one (nothing sent, not renamed), brought to the
+     * top: tapping "New chat" or the shortcut again does not pile up empty chats.
+     */
     fun newConversation(model: String): String {
-        val id = newId()
         val now = clock()
-        q.insertConversation(id, "New chat", model, now, now)
+        q.untouchedConversation(NEW_TITLE).executeAsOneOrNull()?.let { id ->
+            q.setModel(model, id)
+            q.touchConversation(now, id)
+            return id
+        }
+        val id = newId()
+        q.insertConversation(id, NEW_TITLE, model, now, now)
         return id
     }
 
@@ -118,6 +127,15 @@ class ChatRepository(
     }
 
     fun rename(conversationId: String, title: String) = q.renameConversation(title.trim(), conversationId)
+
+    fun setPinned(conversationId: String, pinned: Boolean) = q.setPinned(if (pinned) 1L else 0L, conversationId)
+
+    /** Conversations whose title or any message contains [query] (case-insensitive for ASCII), pinned first. */
+    fun search(query: String): List<Conversation> {
+        val escaped = query.trim().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        if (escaped.isEmpty()) return emptyList()
+        return q.searchConversations(escaped).executeAsList().map { Conversation(it.id, it.title, it.model, it.updated_at, it.pinned != 0L) }
+    }
 
     fun delete(conversationId: String) {
         stop(conversationId)
@@ -226,5 +244,9 @@ class ChatRepository(
                 if (jobs[conversationId] === me) jobs.remove(conversationId)
             }
         }
+    }
+
+    private companion object {
+        const val NEW_TITLE = "New chat"
     }
 }

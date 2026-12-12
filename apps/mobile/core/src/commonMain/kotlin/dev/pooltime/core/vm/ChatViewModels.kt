@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -41,8 +42,19 @@ class ChatListViewModel(
         else ChatAccess.Unavailable("Chat goes through the fleet server's pool, which needs an admin code: on the server, run `pooltime server add-view phone --admin --qr` and join again.")
     }.stateIn(viewModelScope, SharingStarted.Eagerly, ChatAccess.Ok)
 
+    private val _query = MutableStateFlow("")
+    val query: StateFlow<String> = _query.asStateFlow()
+    fun setQuery(q: String) {
+        _query.value = q
+    }
+
+    /** The list, or with a search the conversations whose title or messages match (pinned first). */
     val conversations: StateFlow<List<Conversation>> =
-        chat.conversations.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        kotlinx.coroutines.flow.combine(chat.conversations, _query) { all, q -> if (q.isBlank()) all else chat.search(q) }
+            .flowOn(kotlinx.coroutines.Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    fun setPinned(id: String, pinned: Boolean) = chat.setPinned(id, pinned)
 
     private val _models = MutableStateFlow(ModelsUi())
     val models: StateFlow<ModelsUi> = _models.asStateFlow()

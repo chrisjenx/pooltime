@@ -81,4 +81,13 @@ class MarkdownTest {
         assertEquals("> one\n>\n> two\n\n", dev.pooltime.core.markdown.quoteReply("", "one\n\ntwo\n"))
         assertEquals("hi\n\n> a\n\n", dev.pooltime.core.markdown.quoteReply("hi  \n", "a"))
     }
+
+    @Test
+    fun imagesBecomeLinksToTheImage() {
+        assertEquals(
+            listOf(Span.Text("See "), Span.Link("Image: Login screen", "docs/login.png"), Span.Text(" and "), Span.Link("Image: b.png", "x/b.png")),
+            parseInline("See ![Login screen](docs/login.png) and ![](x/b.png)"),
+        )
+        assertEquals(listOf(Span.Text("Wow! [not a link")), parseInline("Wow! [not a link"))
+    }
 }

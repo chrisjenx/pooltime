@@ -55,7 +55,8 @@ actual fun rememberImagePicker(onPicked: (PickedImage) -> Unit): () -> Unit {
     return { launcher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
 }
 
-private fun downscaleJpeg(bytes: ByteArray): ByteArray {
+/** A JPEG no larger than MAX_IMAGE_EDGE on its long side, as everything attached is sent. */
+fun downscaleJpeg(bytes: ByteArray): ByteArray {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     var sample = 1

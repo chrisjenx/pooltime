@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Long-press the launcher icon (D60). Each opens a pooltime://new/... link. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="new_session"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_session"
+        android:shortcutShortLabel="@string/shortcut_new_session"
+        android:shortcutLongLabel="@string/shortcut_new_session">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="pooltime://new/session"
+            android:targetClass="dev.pooltime.app.MainActivity"
+            android:targetPackage="dev.pooltime.app" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="new_chat"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_chat"
+        android:shortcutShortLabel="@string/shortcut_new_chat"
+        android:shortcutLongLabel="@string/shortcut_new_chat">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="pooltime://new/chat"
+            android:targetClass="dev.pooltime.app.MainActivity"
+            android:targetPackage="dev.pooltime.app" />
+    </shortcut>
+</shortcuts>

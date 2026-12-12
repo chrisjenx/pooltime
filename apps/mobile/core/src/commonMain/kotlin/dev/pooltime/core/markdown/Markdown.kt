@@ -161,6 +161,16 @@ fun parseInline(s: String): List<Span> {
                     text(); out += Span.Italic(s.substring(i + 1, end)); i = end + 1; continue
                 }
             }
+            // An image (`![alt](path)`) is shown as a link to it; the file viewer shows images.
+            c == '!' && s.getOrNull(i + 1) == '[' -> {
+                val close = s.indexOf("](", i + 2)
+                val end = if (close > 0) s.indexOf(')', close + 2) else -1
+                if (close > i && end > close) {
+                    val url = s.substring(close + 2, end)
+                    val alt = s.substring(i + 2, close).ifBlank { url.substringAfterLast('/') }
+                    text(); out += Span.Link("Image: $alt", url); i = end + 1; continue
+                }
+            }
             c == '[' -> {
                 val close = s.indexOf("](", i + 1)
                 val end = if (close > 0) s.indexOf(')', close + 2) else -1

@@ -92,4 +92,13 @@ class NavStateTest {
         assertEquals("a", s.openSessionId)
         assertEquals("c1", start.select(Tab.Chat).navigate(Route.Chat("c1")).openChatId)
     }
+
+    @Test
+    fun a_chat_opened_from_sessions_opens_in_the_chat_tab() {
+        val n = NavState().navigate(Route.Chat("c1"))
+        assertEquals(Tab.Chat, n.tab)
+        assertEquals(listOf(Route.Sessions, Route.Chats, Route.Chat("c1")), n.visible)
+        assertEquals(listOf(Route.Sessions), n.stack(Tab.Sessions))
+        assertEquals(Tab.Sessions, n.back()!!.back()!!.tab)
+    }
 }

@@ -57,12 +57,20 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import dev.pooltime.ui.components.focusOnShow
 import dev.pooltime.ui.components.ComposerField
 import dev.pooltime.ui.components.FullScreenEditor
 import dev.pooltime.ui.components.TabletopSplit
 import dev.pooltime.ui.components.imeVisible
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.background
+import androidx.compose.material.icons.filled.Search
+import dev.pooltime.ui.components.BackPress
+import dev.pooltime.ui.theme.LocalStatusColors
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
@@ -82,6 +90,8 @@ import dev.pooltime.ui.components.CenteredMessage
 import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.components.MarkdownText
 import dev.pooltime.ui.components.rememberHaptics
+import dev.pooltime.ui.components.FleetLinkBanner
+import dev.pooltime.ui.platform.DictateButton
 import dev.pooltime.ui.platform.rememberImagePicker
 import dev.pooltime.ui.platform.rememberShare
 import org.koin.compose.viewmodel.koinViewModel
@@ -92,60 +102,97 @@ fun ChatListScreen(selectedId: String? = null, onOpen: (String) -> Unit) {
     val vm: ChatListViewModel = koinViewModel()
     val access by vm.access.collectAsStateWithLifecycle()
     val list by vm.conversations.collectAsStateWithLifecycle()
-    var manage by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val query by vm.query.collectAsStateWithLifecycle()
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var menuFor by remember { mutableStateOf<String?>(null) }
+    var renaming by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val haptics = rememberHaptics()
     LaunchedEffect(access) { if (access == ChatAccess.Ok) vm.loadModels() }
+    // Back closes the search first (D49).
+    BackPress(enabled = searching) {
+        searching = false
+        vm.setQuery("")
+    }
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("Chat") },
+                actions = {
+                    if (access == ChatAccess.Ok) {
+                        IconButton(onClick = {
+                            searching = !searching
+                            if (!searching) vm.setQuery("")
+                        }) { Icon(Icons.Default.Search, "Search chats") }
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },
         floatingActionButton = {
             if (access == ChatAccess.Ok) {
-                ExtendedFloatingActionButton(onClick = { onOpen(vm.newConversation()) }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("New chat") })
+                ExtendedFloatingActionButton(onClick = { haptics.tap(); onOpen(vm.newConversation()) }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("New chat") })
             }
         },
     ) { pad ->
-        Box(Modifier.padding(pad).fillMaxSize()) {
-            when {
-                access is ChatAccess.Unavailable -> CenteredMessage("Chat needs an admin code", (access as ChatAccess.Unavailable).reason)
-                list.isEmpty() -> CenteredMessage("No conversations yet", "Chat with Claude through your pool. Conversations stay on this device.")
-                else -> LazyColumn(contentPadding = PaddingValues(bottom = 96.dp)) {
-                    items(list, key = { it.id }) { c ->
-                        @OptIn(ExperimentalFoundationApi::class)
-                        Column(
-                            Modifier.fillMaxWidth()
-                                .combinedClickable(onClick = { onOpen(c.id) }, onLongClick = { manage = c.id to c.title })
-                                .padding(horizontal = 20.dp, vertical = 14.dp),
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(c.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                Text(age(nowMs(), c.updatedAt), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            FleetLinkBanner()
+            if (searching) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = vm::setQuery,
+                    placeholder = { Text("Search titles and messages") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).focusOnShow(),
+                )
+            }
+            Box(Modifier.fillMaxSize()) {
+                when {
+                    access is ChatAccess.Unavailable -> CenteredMessage("Chat needs an admin code", (access as ChatAccess.Unavailable).reason)
+                    list.isEmpty() && query.isNotBlank() -> CenteredMessage("No matches", "No conversation mentions “$query”.")
+                    list.isEmpty() -> CenteredMessage("No conversations yet", "Chat with Claude through your pool. Conversations stay on this device.")
+                    else -> LazyColumn(contentPadding = PaddingValues(bottom = 96.dp)) {
+                        items(list, key = { it.id }) { c ->
+                            Box(Modifier.animateItem()) {
+                                @OptIn(ExperimentalFoundationApi::class)
+                                Column(
+                                    Modifier.fillMaxWidth()
+                                        .background(if (c.id == selectedId) LocalStatusColors.current.selected else androidx.compose.ui.graphics.Color.Transparent)
+                                        .combinedClickable(onClick = { onOpen(c.id) }, onLongClick = { haptics.confirm(); menuFor = c.id })
+                                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (c.pinned) {
+                                            dev.pooltime.ui.components.Pill("Pinned", MaterialTheme.colorScheme.primary)
+                                            Spacer(Modifier.width(8.dp))
+                                        }
+                                        Text(c.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        Text(age(nowMs(), c.updatedAt), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Text(c.model, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                DropdownMenu(menuFor == c.id, { menuFor = null }) {
+                                    DropdownMenuItem(text = { Text(if (c.pinned) "Unpin" else "Pin to top") }, onClick = { vm.setPinned(c.id, !c.pinned); menuFor = null })
+                                    DropdownMenuItem(text = { Text("Rename") }, onClick = { renaming = c.id to c.title; menuFor = null })
+                                    DropdownMenuItem(text = { Text("Delete", color = MaterialTheme.colorScheme.error) }, onClick = { vm.delete(c.id); menuFor = null })
+                                }
                             }
-                            Text(c.model, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            HorizontalDivider(Modifier.padding(start = 20.dp))
                         }
-                        HorizontalDivider(Modifier.padding(start = 20.dp))
                     }
                 }
             }
         }
     }
-    manage?.let { (id, title) ->
+    renaming?.let { (id, title) ->
         var name by remember(id) { mutableStateOf(title) }
         AlertDialog(
-            onDismissRequest = { manage = null },
-            title = { Text("Conversation") },
+            onDismissRequest = { renaming = null },
+            title = { Text("Rename conversation") },
             text = { OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true) },
             confirmButton = {
-                TextButton(onClick = { if (name.isNotBlank()) vm.rename(id, name.trim()); manage = null }) { Text("Rename") }
+                TextButton(enabled = name.isNotBlank(), onClick = { vm.rename(id, name.trim()); renaming = null }) { Text("Rename") }
             },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = { vm.delete(id); manage = null }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
-                    TextButton(onClick = { manage = null }) { Text("Cancel") }
-                }
-            },
+            dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel") } },
         )
     }
 }
@@ -199,37 +246,40 @@ fun ChatScreen(conversationId: String, onBack: () -> Unit) {
     val screen: @Composable (Boolean) -> Unit = { withComposer ->
         Scaffold(
             topBar = {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text(conv?.title ?: "Chat", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            // Compact while typing (D52): the model line goes, the bar shrinks.
-                            if (!typing) {
-                                Box {
-                                    Row(Modifier.padding(top = 2.dp).combinedClickableCompat { modelMenu = true }, verticalAlignment = Alignment.CenterVertically) {
-                                        Text(conv?.model ?: "", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                                        Icon(Icons.Default.ArrowDropDown, "Model", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                                    }
-                                    DropdownMenu(modelMenu, { modelMenu = false }) {
-                                        when {
-                                            models.loading -> DropdownMenuItem(text = { Text("Loading models…") }, onClick = {})
-                                            models.error != null -> DropdownMenuItem(text = { Text(models.error!!) }, onClick = { modelMenu = false })
-                                            else -> models.models.forEach { m ->
-                                                DropdownMenuItem(
-                                                    text = { Text(m.displayName.ifBlank { m.id }) },
-                                                    onClick = { vm.setModel(m.id); modelMenu = false },
-                                                )
+                Column {
+                    TopAppBar(
+                        title = {
+                            Column {
+                                Text(conv?.title ?: "Chat", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                // Compact while typing (D52): the model line goes, the bar shrinks.
+                                if (!typing) {
+                                    Box {
+                                        Row(Modifier.padding(top = 2.dp).combinedClickableCompat { modelMenu = true }, verticalAlignment = Alignment.CenterVertically) {
+                                            Text(conv?.model ?: "", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                            Icon(Icons.Default.ArrowDropDown, "Model", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                                        }
+                                        DropdownMenu(modelMenu, { modelMenu = false }) {
+                                            when {
+                                                models.loading -> DropdownMenuItem(text = { Text("Loading models…") }, onClick = {})
+                                                models.error != null -> DropdownMenuItem(text = { Text(models.error!!) }, onClick = { modelMenu = false })
+                                                else -> models.models.forEach { m ->
+                                                    DropdownMenuItem(
+                                                        text = { Text(m.displayName.ifBlank { m.id }) },
+                                                        onClick = { vm.setModel(m.id); modelMenu = false },
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                    },
-                    navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
-                    expandedHeight = if (typing) 48.dp else TopAppBarDefaults.TopAppBarExpandedHeight,
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                )
+                        },
+                        navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
+                        expandedHeight = if (typing) 48.dp else TopAppBarDefaults.TopAppBarExpandedHeight,
+                        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+                    )
+                    if (!typing) FleetLinkBanner()
+                }
             },
             bottomBar = { if (withComposer) composer(Modifier) },
         ) { pad ->
@@ -292,7 +342,21 @@ private fun MessageRow(
     val clipboard = LocalClipboardManager.current
     val share = rememberShare()
     var menu by remember { mutableStateOf(false) }
+    var selecting by remember { mutableStateOf(false) }
     val text = liveText ?: m.text
+    if (selecting) {
+        // The raw text, selectable a word at a time (the rendered markdown selects poorly).
+        AlertDialog(
+            onDismissRequest = { selecting = false },
+            title = { Text("Select text") },
+            text = {
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()))
+                }
+            },
+            confirmButton = { TextButton(onClick = { selecting = false }) { Text("Done") } },
+        )
+    }
     Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = if (m.role == "user") Alignment.CenterEnd else Alignment.CenterStart) {
         val mod = Modifier.combinedClickable(onClick = {}, onLongClick = { menu = true })
         if (m.role == "user") {
@@ -319,6 +383,7 @@ private fun MessageRow(
             if (canEdit) DropdownMenuItem(text = { Text("Edit and resend") }, onClick = { onEdit(); menu = false })
             if (canRegenerate) DropdownMenuItem(text = { Text("Regenerate") }, onClick = { onRegenerate(); menu = false })
             DropdownMenuItem(text = { Text("Quote in reply") }, onClick = { onQuote(text); menu = false })
+            DropdownMenuItem(text = { Text("Select text") }, onClick = { selecting = true; menu = false })
         }
     }
 }
@@ -355,6 +420,7 @@ private fun ChatComposer(
             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), verticalAlignment = Alignment.Bottom) {
                 IconButton(onClick = onAttach) { Icon(Icons.Default.Add, "Attach a photo") }
                 ComposerField(value, onValue, "Message Claude", enabled = true, onExpand = { expanded = true }, modifier = Modifier.weight(1f).padding(horizontal = 4.dp))
+                if (value.text.isBlank()) DictateButton(value, onValue)
                 if (streaming) {
                     FilledIconButton(onClick = onStop) { Box(Modifier.size(14.dp).padding(1.dp)) { Surface(color = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.fillMaxSize()) {} } }
                 } else {

@@ -38,5 +38,9 @@ link; tap 1010 230; back; expect "Sessions > Session" app "back closes the actio
 back; expect "Sessions" app "then leaves the session"
 link; tap 900 230; sleep 1; back; expect "Sessions > Session" app "back closes the details sheet first"
 back; expect "Sessions" app "then leaves the session"
+tap 538 2300; tap 1010 230; kb; back; expect "Sessions > Chats" app "back closes the chat search first"
+back; expect "Sessions" app "then leaves the chat list"
+adb -s $S shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT "https://example.com/a" -n dev.pooltime.app/.MainActivity >/dev/null 2>&1; sleep 3
+back; expect "Sessions" app "back closes the share chooser, nothing opened"
 tap 890 230; kb; back; expect "Sessions" app "back closes the search first (still on Sessions)"
 back; sleep 1; expect "Sessions" OUT "back at the start exits"
