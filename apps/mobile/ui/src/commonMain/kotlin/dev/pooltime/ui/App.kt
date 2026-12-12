@@ -59,6 +59,7 @@ import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.repo.SettingsRepository
 import dev.pooltime.ui.components.DetailPlaceholder
+import dev.pooltime.ui.components.rememberResizableSplit
 import dev.pooltime.ui.platform.rememberNotificationPermission
 import dev.pooltime.ui.screens.ChatListScreen
 import dev.pooltime.ui.screens.ChatScreen
@@ -237,6 +238,8 @@ private fun Main() {
         atRoot && !imeVisible() -> NavigationSuiteType.NavigationBar
         else -> NavigationSuiteType.None
     }
+    // The list and the detail side by side get a handle between them to drag (and double tap).
+    val split = rememberResizableSplit()
     NavigationSuiteScaffold(
         navigationSuiteItems = {
             for (t in Tab.entries) {
@@ -253,7 +256,9 @@ private fun Main() {
     ) {
         NavDisplay(
             entries = shown,
-            sceneStrategies = listOf(rememberListDetailSceneStrategy()),
+            sceneStrategies = listOf(
+                rememberListDetailSceneStrategy(paneExpansionDragHandle = split.handle, paneExpansionState = split.state),
+            ),
             onBack = ::back,
         )
     }
