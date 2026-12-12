@@ -457,13 +457,13 @@ fn the_mouse_hovers_selects_opens_and_scrolls() {
     );
     assert_eq!(a.hover, None);
 
-    // A click selects; a click on the selected row opens it.
+    // One click on a row selects and opens it.
     let down = MouseEventKind::Down(MouseButton::Left);
-    assert_eq!(a.handle_mouse(down, row.clone(), now), Action::None);
-    assert_eq!(a.selected, Some(RowId::session("laptop-api refactor")));
+    assert_ne!(a.selected, Some(RowId::session("laptop-api refactor")));
     assert!(
         matches!(a.handle_mouse(down, row, now), Action::Attach(s) if s.info.name == "api refactor")
     );
+    assert_eq!(a.selected, Some(RowId::session("laptop-api refactor")));
 
     // The wheel moves the cursor.
     a.handle_mouse(MouseEventKind::ScrollDown, Pointer::Nothing, now);

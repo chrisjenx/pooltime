@@ -268,7 +268,7 @@ machine tag. The right of the hint line says where the next new session runs
 
 `Ctrl+S` cycles through three screens:
 
-- **State**: Pinned, Needs input, Working, Idle, Completed, Scheduled (see
+- **State**: Pinned, Needs input, Working, Completed, Idle, Scheduled (see
   [What a session is doing](#what-a-session-is-doing)).
 - **Folder**: sessions grouped by project across machines, oldest first, as `claude agents` groups
   by folder.
@@ -287,7 +287,7 @@ agent reads more than that state and reports an `activity` with each session:
 | active | a turn runs (`status` busy or `tempo` active), the transcript was written in the last 90 s, or the session started under 90 s ago and has no transcript yet | Working, spinner |
 | background | no turn, but `inFlight` names work: `local_agent` (subagents), `local_bash` (background shells), `mcp_task`, monitors, or a kind this build does not know | Working, spinner; the text says what it waits on (`waiting on 2 subagents`) |
 | scheduled | nothing runs; the only pending task is a wake-up (`session_cron`) | Scheduled, `↻`, below Completed; the text names the schedule of the session's latest cron that was created and not cancelled (`next wake-up daily 08:17`) |
-| idle | Claude Code says working, nothing runs or is scheduled and the transcript has been quiet 90 s; only MCP tasks pending and quiet 15 min, or only unknown kinds and quiet an hour (`waiting on 1 MCP task`); or the process exited (`not running`) | Idle, dim `◦` |
+| idle | Claude Code says working, nothing runs or is scheduled and the transcript has been quiet 90 s, or the process exited (`not running`) | Idle, dim `◦`, below Completed |
 
 A session waiting for an answer (blocked, or working with Claude Code's status `waiting` or
 tempo `blocked`) lists under Needs input whatever else is pending, the same rule as the "needs
@@ -330,7 +330,7 @@ the Working group. The phone app groups and counts sessions the same way.
 
 Readline editing works in the input (`Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Opt+B`,
 `Opt+F`). The mouse wheel moves the cursor; the row under the pointer is shaded; click a row to
-select it, click it again to open it (or fold its group); click a PR number to open it in the
+open it (or fold its group); click a PR number to open it in the
 browser. While the view has the mouse, select text with Shift-drag (Option-drag in iTerm2).
 
 A session's PRs are the ones its transcript links (Claude Code notes each PR it sees opened or

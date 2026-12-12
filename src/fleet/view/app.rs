@@ -845,8 +845,8 @@ impl App {
         Action::None
     }
 
-    /// The mouse, as in Claude Code's agent view: hovering marks a row, the wheel moves the cursor, a
-    /// click selects a row and a click on the selected row opens it (or folds its group).
+    /// The mouse: hovering marks a row, the wheel moves the cursor, a click on a row opens it (or
+    /// folds its group).
     pub fn handle_mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
         match kind {
             MouseEventKind::Moved => {
@@ -866,12 +866,14 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => match at {
                 Pointer::Link(url) => Action::OpenUrl(url),
+                // One click acts: the row under the pointer is already shaded, so a click that
+                // only selected felt lost (the owner had to double-click).
                 Pointer::Row(id) if self.renaming.is_none() => {
                     if self.selected.as_ref() != Some(&id) {
                         self.select(&id);
                         self.peek &= self.selected_session().is_some();
-                        Action::None
-                    } else if self.selected_head().is_some() {
+                    }
+                    if self.selected_head().is_some() {
                         self.toggle_collapse()
                     } else {
                         self.attach_selected(now)
@@ -2053,7 +2055,7 @@ mod tests {
         // ctrl+x arms the session alone, not the Working group.
         a.handle_key(ctrl('x'), now);
         assert_eq!(a.armed(now), [odd]);
-        // A click on it (selected) opens it instead of folding Working.
+        // A click on it opens it instead of folding Working.
         let act = a.handle_mouse(
             MouseEventKind::Down(MouseButton::Left),
             Pointer::Row(RowId::session(odd)),

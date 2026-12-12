@@ -77,7 +77,7 @@ class SessionListTest {
         assertEquals(
             listOf(
                 "# Needs input", "ask", "asks-while-working", "# Working", "busy", "fan-out", "old-agent", "future",
-                "# Idle", "stalled", "# Completed", "fin", "# Scheduled", "nightly", "rewakes",
+                "# Completed", "fin", "# Idle", "stalled", "# Scheduled", "nightly", "rewakes",
             ),
             names(sections(s)),
         )

@@ -16,9 +16,10 @@ pub enum Group {
     Pinned,
     NeedsInput,
     Working,
-    /// Claude Code says working, but nothing runs or is scheduled.
-    Idle,
+    /// Finished: may want looking at or cleaning up, so above Idle.
     Completed,
+    /// Claude Code says working, but nothing runs or is scheduled: out of the way, below Completed.
+    Idle,
     /// Done for now, but a wake-up (cron, loop) brings it back: out of the way, below Completed.
     Scheduled,
 }
@@ -28,8 +29,8 @@ pub const GROUP_ORDER: [Group; 6] = [
     Group::Pinned,
     Group::NeedsInput,
     Group::Working,
-    Group::Idle,
     Group::Completed,
+    Group::Idle,
     Group::Scheduled,
 ];
 
@@ -1261,10 +1262,10 @@ mod tests {
                 "fan-out",
                 "old-agent",
                 "future",
-                "# Idle",
-                "stalled",
                 "# Completed",
                 "fin",
+                "# Idle",
+                "stalled",
                 "# Scheduled",
                 "nightly",
                 "rewakes",
