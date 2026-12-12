@@ -146,6 +146,7 @@ private fun pushText(p: PushStatus, on: Boolean): String = when {
     !on -> "Off: no notifications."
     p is PushStatus.Registered -> "Pushed by your fleet server, also when the app is closed. The lock screen shows only \"A session needs your input\"."
     p is PushStatus.ServerOff -> "While the app is open. For notifications when it is closed, enable [fleet.push] on the fleet server (see docs/push.md); this phone is already registered."
+    p is PushStatus.ServerTooOld -> "While the app is open. The fleet server's pooltime is too old for remote push."
     p is PushStatus.Unavailable -> "While the app is open. This build has no Firebase configuration for remote push (see docs/push.md)."
     p is PushStatus.Failed -> "Remote push: ${p.message}"
     else -> "While the app is open."

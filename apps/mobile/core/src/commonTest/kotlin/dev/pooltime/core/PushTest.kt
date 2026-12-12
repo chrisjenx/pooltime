@@ -31,6 +31,8 @@ class PushTest {
     private val creds = Credentials("https://fleet.example.lan:3470", "ab".repeat(32), "ptf_t", "phone", "admin")
     private val calls = mutableListOf<String>()
     private var enabled = true
+    private var registeredOnServer = 0
+    private var pushRoute = true
 
     private class FakeProvider(var token: String?) : PushProvider {
         var asked: PushConfig? = null
@@ -46,8 +48,16 @@ class PushTest {
             val body = req.body.toByteArray().decodeToString()
             calls += "${req.method.value} ${req.url.encodedPath} $body".trim()
             when (req.url.encodedPath) {
-                "/fleet/v1/push" -> respond("""{"enabled":$enabled,"events":["needs_input"],"android":null,"registered":0}""", HttpStatusCode.OK, json)
-                "/fleet/v1/push/register" -> respond("""{"enabled":$enabled}""", HttpStatusCode.OK, json)
+                "/fleet/v1/push" ->
+                    if (pushRoute) {
+                        respond("""{"enabled":$enabled,"events":["needs_input"],"android":null,"registered":$registeredOnServer}""", HttpStatusCode.OK, json)
+                    } else {
+                        respond("""{"error":"not found"}""", HttpStatusCode.NotFound, json)
+                    }
+                "/fleet/v1/push/register" -> {
+                    registeredOnServer++
+                    respond("""{"enabled":$enabled}""", HttpStatusCode.OK, json)
+                }
                 else -> respond("""{"ok":true}""", HttpStatusCode.OK, json)
             }
         }
@@ -130,5 +140,30 @@ class PushTest {
         reg.sync()
         assertIs<PushStatus.ServerOff>(reg.status.value)
         assertTrue(calls.any { it.startsWith("POST /fleet/v1/push/register") })
+    }
+
+    @Test
+    fun an_older_server_without_push_is_not_an_error() = runTest {
+        pushRoute = false
+        val (conn, settings, prefs) = setup()
+        val reg = PushRegistrar(conn, settings, prefs, FakeProvider("tok-1"), backgroundScope, MutableStateFlow(null))
+        reg.sync()
+        assertEquals(PushStatus.ServerTooOld, reg.status.value)
+        assertEquals(listOf("GET /fleet/v1/push"), calls)
+    }
+
+    @Test
+    fun registers_again_when_the_server_has_no_device_for_this_view() = runTest {
+        val store = MemoryStore()
+        val (conn, settings, prefs) = setup(store)
+        val provider = FakeProvider("tok-1")
+        PushRegistrar(conn, settings, prefs, provider, backgroundScope, MutableStateFlow(null)).sync()
+        // The server lost it (dropped as unregistered, a restored database...).
+        registeredOnServer = 0
+        calls.clear()
+        val again = PushRegistrar(conn, settings, prefs, provider, backgroundScope, MutableStateFlow(null))
+        again.sync()
+        assertEquals(listOf("GET /fleet/v1/push", """POST /fleet/v1/push/register {"token":"tok-1","platform":"android"}"""), calls)
+        assertEquals(PushStatus.Registered, again.status.value)
     }
 }

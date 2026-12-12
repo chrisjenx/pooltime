@@ -131,10 +131,18 @@ Troubleshooting:
 | `push-test`: "dropped 1 unregistered token" | the app was reinstalled or its data cleared; open it again to register a fresh token |
 | Nothing arrives on iOS | a real device, signed with your team, the APNs key uploaded in Firebase, notifications allowed |
 | Revoked a phone | `pooltime server revoke phone` also drops its push tokens |
+| Settings says the server is "too old for remote push" | upgrade pooltime on the fleet server |
+| The server log says FCM answered 404 | `project_id` in the service account does not match the Firebase project; no tokens are dropped |
+| A burst of sessions waited but fewer pushes came | while FCM asks the server to back off (429/5xx) pushes are dropped, not queued |
 
 What a push contains: the title "pooltime", the body "A session needs your input" / "A session
 finished" (or the session name with `include_names`), and data `{session, event, url}`. Never
 transcript, question or file text.
+
+What else talks to Firebase: only messaging. The Android app turns off Firebase Analytics, FCM
+auto-init (no token is created until the app is joined with notifications on) and the BigQuery
+export of delivery metrics. On iOS the Firebase SDK is linked only in a `POOLTIME_FIREBASE=YES`
+build, without Analytics; it creates its token at start-up in that build.
 
 ## For a Claude Code agent doing this setup
 

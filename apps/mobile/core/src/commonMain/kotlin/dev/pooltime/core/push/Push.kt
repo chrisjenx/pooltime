@@ -1,5 +1,6 @@
 package dev.pooltime.core.push
 
+import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.SettingsRepository
 import dev.pooltime.core.store.Preferences
@@ -70,6 +71,9 @@ sealed interface PushStatus {
     /** The fleet server has no `[fleet.push]` (or it is off). */
     data object ServerOff : PushStatus
 
+    /** The fleet server predates remote push (no `/fleet/v1/push`): not an error, just no push. */
+    data object ServerTooOld : PushStatus
+
     /** This build/device has no Firebase (no config file, no identifiers from the server). */
     data object Unavailable : PushStatus
     data object Registered : PushStatus
@@ -120,14 +124,23 @@ class PushRegistrar(
                 _status.value = PushStatus.Off
                 return@withLock
             }
-            val config = api.pushConfig()
+            val config = try {
+                api.pushConfig()
+            } catch (e: ApiError.Server) {
+                if (e.status != 404) throw e
+                // An older server: notifications still work while the app is open.
+                _status.value = PushStatus.ServerTooOld
+                return@withLock
+            }
             val token = tokens.value ?: provider.token(config)
             if (token == null) {
                 _status.value = PushStatus.Unavailable
                 return@withLock
             }
             tokens.value = token
-            if (registered() != server to token) {
+            // The server knows no device of this view (it lost or dropped the token, say): register
+            // again even if this device remembers doing so.
+            if (registered() != server to token || config.registered == 0) {
                 // A token registered elsewhere (another server, or before a rotation) is replaced.
                 registered()?.let { (srv, old) -> if (srv == server && old != token) runCatching { api.pushUnregister(old) } }
                 api.pushRegister(token, provider.platform)
