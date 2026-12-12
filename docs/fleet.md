@@ -669,13 +669,16 @@ and runs each command once, even when it arrives twice. If the agent never confi
 stops after 5 tries, and the view's request times out as before. A start or a reply is also noted
 on disk (`commands/` in the agent's fleet folder, kept for a day), so one handed out again after
 the agent restarted, or to a second agent running on the same pooltime home, is not run again: a
-finished one is answered with its first result.
+finished one is answered with its first result. One left unfinished by an agent that stopped
+midway is answered with an error saying so (it may have started a session), not run again.
 
 ### Starting a session
 
 A new session shows in the view at once, as a placeholder row. The agent runs `claude --bg`, reads
 the new session from its job file (no `claude agents` listing in the way) and answers with the
-session's row. The server lists that row straight away, before the machine's next report, and the
+session's row. If the job file doesn't name the session within 300 ms (a Claude Code release that
+writes it differently), the agent falls back to `claude agents`, waiting up to 5 seconds for the
+job to be listed. The server lists that row straight away, before the machine's next report, and the
 view swaps its placeholder for it: by the id the view gave the start (`client_ref`, which the
 agent also puts on the session in its reports for a few minutes), else by session or job id. So
 each new session is one row however the answer and the reports race, and `Opt+Enter` opens it as

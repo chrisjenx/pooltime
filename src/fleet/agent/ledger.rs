@@ -2,6 +2,11 @@
 //! remembered on disk by command id. The inbox drops a command handed out again while the agent
 //! runs; this also covers one handed out again after the agent restarted, and one handed to a
 //! second agent process on the same pooltime home: whoever claims the id first runs it.
+//!
+//! A claim names the claiming process. One whose process is gone (the agent stopped midway, say
+//! during `claude --bg`), or that is older than [`RUNNING_MAX`] without an answer, is
+//! [`Claim::Interrupted`]: it is not run again (it may have started a session) but answered with
+//! an error, so the view is told instead of left to time out.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -15,6 +20,9 @@ use crate::fleet::proto::CommandResult;
 pub const KEEP: Duration = Duration::from_secs(24 * 3600);
 /// How often a long-running agent forgets old ids.
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+/// Longer than any start or reply takes (`claude --bg` is cut off after 20 s, a listing fallback
+/// after 5 s more): a claim this old without an answer did not finish.
+pub const RUNNING_MAX: Duration = Duration::from_secs(120);
 
 pub struct Ledger {
     dir: PathBuf,
@@ -27,8 +35,11 @@ pub enum Claim {
     Run,
     /// Already run here; this was its answer.
     Done(Box<CommandResult>),
-    /// Claimed but not finished (by another agent process, or one that stopped midway).
+    /// Claimed by another live agent process that has not finished it yet: it answers.
     Running,
+    /// Claimed by a process that stopped, or long ago, without an answer: it may or may not
+    /// have run.
+    Interrupted,
 }
 
 impl Ledger {
@@ -64,15 +75,36 @@ impl Ledger {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
         match open.open(&path) {
-            Ok(_) => Claim::Run,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => std::fs::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<CommandResult>(&b).ok())
-                .map_or(Claim::Running, |r| Claim::Done(Box::new(r))),
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = write!(f, "pid {}", std::process::id());
+                Claim::Run
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => self.existing(&path),
             Err(e) => {
                 tracing::warn!("command ledger: {e}");
                 Claim::Run
             }
+        }
+    }
+
+    /// What an existing claim file says.
+    fn existing(&self, path: &Path) -> Claim {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        if let Ok(r) = serde_json::from_slice::<CommandResult>(&bytes) {
+            return Claim::Done(Box::new(r));
+        }
+        let pid = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|t| t.strip_prefix("pid "))
+            .and_then(|p| p.trim().parse::<u32>().ok());
+        let fresh = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().unwrap_or_default() < RUNNING_MAX);
+        if fresh && pid.is_some_and(alive) {
+            Claim::Running
+        } else {
+            Claim::Interrupted
         }
     }
 
@@ -114,6 +146,17 @@ impl Ledger {
     }
 }
 
+/// Whether process `pid` exists.
+fn alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks that the process exists; nothing is sent.
+    pid > 0
+        && (unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +177,27 @@ mod tests {
         let again = Ledger::new(dir.path());
         assert_eq!(again.claim("cab12-1"), Claim::Done(Box::new(answer)));
         assert_eq!(again.claim("cab12-2"), Claim::Run);
+    }
+
+    #[test]
+    fn a_claim_whose_process_is_gone_or_that_is_old_is_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let path = dir.path().join("commands");
+        std::fs::create_dir_all(&path).unwrap();
+        // An agent that died mid `claude --bg` (a pid no process has), an empty claim (an
+        // older build, or a write that failed), and a stale claim of a live process.
+        std::fs::write(path.join("c1-1"), format!("pid {}", i32::MAX)).unwrap();
+        assert_eq!(ledger.claim("c1-1"), Claim::Interrupted);
+        std::fs::write(path.join("c1-2"), "").unwrap();
+        assert_eq!(ledger.claim("c1-2"), Claim::Interrupted);
+        let old = std::fs::File::create(path.join("c1-3")).unwrap();
+        std::io::Write::write_all(&mut &old, format!("pid {}", std::process::id()).as_bytes())
+            .unwrap();
+        assert_eq!(ledger.claim("c1-3"), Claim::Running);
+        old.set_modified(SystemTime::now() - RUNNING_MAX - Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(ledger.claim("c1-3"), Claim::Interrupted);
     }
 
     #[test]

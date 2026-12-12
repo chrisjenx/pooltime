@@ -471,8 +471,8 @@ async fn command_loop(
                     running.spawn(async move {
                         let changes = changes_sessions(&queued.command);
                         execute(&cfg, &cli, &link, queued, &refs, &ledger).await;
-                        // The view waits for the change (a new session to open, say) in a
-                        // report; send one now instead of on the next tick.
+                        // Report the change now instead of on the next tick (a new session's
+                        // answer already lists it, but its state comes from the reports).
                         if changes {
                             resend.notify_one();
                         }
@@ -519,11 +519,31 @@ async fn execute(
         Claim::Run => run_command(cfg, cli, link, &queued, refs).await,
         Claim::Done(result) => {
             tracing::info!(command = %queued.id, "command already ran: sending its answer again");
+            // After a restart the refs are gone: put this start's back on its session.
+            if let (
+                Command::Dispatch {
+                    client_ref: Some(r),
+                    ..
+                },
+                true,
+                Some(job),
+            ) = (&queued.command, result.ok, result.job_id.as_deref())
+            {
+                refs.add(job, r);
+            }
             *result
         }
         Claim::Running => {
             tracing::info!(command = %queued.id, "command already running: not starting it again");
             return;
+        }
+        // Running it again could start a second session: say so instead.
+        Claim::Interrupted => {
+            tracing::warn!(command = %queued.id, "command was interrupted: not running it again");
+            CommandResult::err(
+                "it was interrupted (the agent stopped while running it): check the list \
+                 before trying again",
+            )
         }
     };
     if once {

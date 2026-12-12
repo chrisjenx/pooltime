@@ -538,3 +538,38 @@ fn ctrl_r_puts_the_terminal_cursor_at_the_end_of_the_name_being_renamed() {
     let cursor = term.get_cursor_position().unwrap();
     assert_eq!((cursor.x, cursor.y), (x + "api refacto".len() as u16, y));
 }
+
+#[test]
+fn a_start_answer_offers_its_row_only_when_it_is_that_session() {
+    use crate::fleet::proto::CommandResult;
+    let row = |sid: &str| SessionInfo {
+        session_id: sid.into(),
+        job_id: "abcd1234".into(),
+        ..Default::default()
+    };
+    let msg = |sid: Option<&str>, session: SessionInfo| {
+        let res = CommandResult {
+            ok: true,
+            job_id: Some("abcd1234".into()),
+            session_id: sid.map(str::to_owned),
+            session: Some(session),
+            ..Default::default()
+        };
+        match super::started_msg("v1-1".into(), Ok(("m".into(), res)), true) {
+            super::Msg::Started { new, error, .. } => {
+                assert!(!error);
+                new.unwrap().row
+            }
+            _ => panic!("not a start answer"),
+        }
+    };
+    assert!(msg(Some("s1"), row("s1")).is_some());
+    assert!(msg(None, row("s1")).is_some());
+    assert!(
+        msg(Some("s1"), row("s2")).is_none(),
+        "another session's row"
+    );
+    let mut other_job = row("s1");
+    other_job.job_id = "ffff0000".into();
+    assert!(msg(Some("s1"), other_job).is_none(), "another job's row");
+}

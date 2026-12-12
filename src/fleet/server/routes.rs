@@ -252,13 +252,16 @@ async fn command_result(
     Json(result): Json<CommandResult>,
 ) -> Result<StatusCode, ApiError> {
     let p = authorize(&state, &headers, Role::Machine)?;
-    // A new session in the answer is listed at once: wake the views.
-    let lists = result.session.is_some();
-    if state
-        .registry()
-        .complete(&p.name, &id, result, Instant::now())
-    {
-        if lists {
+    // A new session in the answer is listed at once (or a stopped one's early row goes): wake
+    // the views.
+    let (done, changed) = {
+        let mut reg = state.registry();
+        let before = reg.version();
+        let done = reg.complete(&p.name, &id, result, Instant::now());
+        (done, reg.version() != before)
+    };
+    if done {
+        if changed {
             state.bump();
         }
         Ok(StatusCode::NO_CONTENT)

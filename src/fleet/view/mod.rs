@@ -374,7 +374,14 @@ fn started_msg(
             row: res
                 .session
                 .clone()
-                .filter(|s| s.job_id == job_id && !s.session_id.is_empty())
+                .filter(|s| {
+                    s.job_id == job_id
+                        && !s.session_id.is_empty()
+                        && res
+                            .session_id
+                            .as_deref()
+                            .is_none_or(|id| id == s.session_id)
+                })
                 .map(|info| FleetSession {
                     machine: m.to_owned(),
                     info,

@@ -29,8 +29,9 @@ pub const MAX_DELIVERIES: u32 = 5;
 
 /// How long a new session from a dispatch's answer is listed without the machine's report
 /// listing it. Reports follow within a second or two; one that still lacks it after this (the
-/// session ended and was removed at once) has the last word.
-pub const PROVISIONAL_FOR: Duration = Duration::from_secs(30);
+/// session ended and was removed at once) has the last word. No longer than a view hides a
+/// removed session (20 s), so a removal never shows the row again.
+pub const PROVISIONAL_FOR: Duration = Duration::from_secs(20);
 
 struct InFlight {
     command: QueuedCommand,
@@ -77,6 +78,8 @@ struct Pending {
     tx: oneshot::Sender<CommandResult>,
     /// A dispatch, whose answer may list the new session.
     starts: bool,
+    /// The session a stop or remove ends: done, its row from a dispatch's answer goes.
+    ends: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -131,6 +134,11 @@ impl Registry {
         }
     }
 
+    /// Bumped by every change a snapshot can show.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     fn online(&self, e: &Entry, now: Instant) -> bool {
         now.saturating_duration_since(e.last_seen) < self.stale_after
     }
@@ -142,6 +150,7 @@ impl Registry {
         // `FleetSession` sets `machine` beside the flattened info; a duplicate key breaks views.
         for s in &mut report.sessions {
             s.extra.remove("machine");
+            plain_ref(s);
         }
         let stale = self.stale_after;
         match self.machines.get_mut(name) {
@@ -386,6 +395,12 @@ impl Registry {
         let id = format!("c{}-{}", self.boot, self.next_id);
         self.next_id += 1;
         let starts = matches!(command, Command::Dispatch { .. });
+        let ends = match &command {
+            Command::Stop { session_id } | Command::Remove { session_id } => {
+                Some(session_id.clone())
+            }
+            _ => None,
+        };
         e.queue.push_back(QueuedCommand {
             id: id.clone(),
             command,
@@ -398,6 +413,7 @@ impl Registry {
                 machine: machine.to_string(),
                 tx,
                 starts,
+                ends,
             },
         );
         Ok((id, rx))
@@ -412,13 +428,32 @@ impl Registry {
         result: CommandResult,
         now: Instant,
     ) -> bool {
-        let starts = match self.pending.get(id) {
-            Some(p) if p.machine == machine => p.starts,
+        let (starts, ends) = match self.pending.get(id) {
+            Some(p) if p.machine == machine => (p.starts, p.ends.clone()),
             _ => return false,
         };
-        if let (true, true, Some(new), Some(e)) = (
+        if let (true, Some(gone), Some(e)) = (result.ok, ends, self.machines.get_mut(machine)) {
+            let before = e.provisional.len();
+            e.provisional.retain(|(s, _)| s.session_id != gone);
+            if e.provisional.len() != before {
+                self.version = self.version.wrapping_add(1);
+            }
+        }
+        // A session another online machine reports is that machine's: no row for it here.
+        let elsewhere = result.session.as_ref().is_some_and(|new| {
+            self.machines.iter().any(|(name, e)| {
+                name != machine
+                    && self.online(e, now)
+                    && e.report
+                        .sessions
+                        .iter()
+                        .any(|s| s.session_id == new.session_id)
+            })
+        });
+        if let (true, true, false, Some(new), Some(e)) = (
             starts,
             result.ok,
+            elsewhere,
             result.session.as_ref(),
             self.machines.get_mut(machine),
         ) {
@@ -431,6 +466,7 @@ impl Registry {
             if !known && !new.session_id.is_empty() {
                 let mut new = new.clone();
                 new.extra.remove("machine");
+                plain_ref(&mut new);
                 e.provisional.push((new, now));
                 self.version = self.version.wrapping_add(1);
             }
@@ -450,6 +486,16 @@ impl Registry {
                 e.in_flight.retain(|f| f.command.id != id);
             }
         }
+    }
+}
+
+/// Drop a `client_ref` an agent sent that a view could not have (views match on it).
+fn plain_ref(s: &mut SessionInfo) {
+    if s.client_ref
+        .as_deref()
+        .is_some_and(|r| !crate::fleet::proto::valid_client_ref(r))
+    {
+        s.client_ref = None;
     }
 }
 
@@ -788,6 +834,54 @@ mod tests {
         assert_eq!(listed(&r, s(2)), ["new", "s1"]);
         r.report("a", report(&["s1"]), s(3));
         assert_eq!(listed(&r, s(3)), ["s1"]);
+    }
+
+    #[test]
+    fn an_answer_cannot_list_another_machines_session_or_an_odd_ref() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(60));
+        r.report("a", report(&[]), t0);
+        r.report("b", report(&["theirs"]), t0);
+        let (id, _rx) = r.enqueue("a", dispatch(), t0).unwrap();
+        assert!(r.complete("a", &id, started("theirs"), t0));
+        assert_eq!(r.holder("theirs", t0), Some("b".into()));
+        assert!(r.machines["a"].provisional.is_empty());
+        let (id, _rx) = r.enqueue("a", dispatch(), t0).unwrap();
+        let mut odd = started("new");
+        odd.session.as_mut().unwrap().client_ref = Some("a b\u{1b}".into());
+        assert!(r.complete("a", &id, odd, t0));
+        let mut rep = report(&["mine"]);
+        rep.sessions[0].client_ref = Some("../x".into());
+        r.report("b", rep, t0);
+        let snap = r.snapshot(t0);
+        assert!(snap.sessions.iter().all(|s| s.info.client_ref.is_none()));
+        assert!(snap.sessions.iter().any(|s| s.info.session_id == "new"));
+    }
+
+    #[test]
+    fn stopping_or_removing_a_session_drops_its_row_from_the_answer() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(60));
+        let mut rep = report(&[]);
+        rep.capabilities.push("remove".into());
+        r.report("a", rep, t0);
+        let remove = Command::Remove {
+            session_id: "y".into(),
+        };
+        for (n, end) in [("x", stop("x")), ("y", remove)] {
+            let (id, _rx) = r.enqueue("a", dispatch(), t0).unwrap();
+            assert!(r.complete("a", &id, started(n), t0));
+            assert_eq!(listed(&r, t0), [n]);
+            let (id, _rx) = r.enqueue("a", end, t0).unwrap();
+            let v = r.version();
+            let ok = CommandResult {
+                ok: true,
+                ..Default::default()
+            };
+            assert!(r.complete("a", &id, ok, t0));
+            assert!(listed(&r, t0).is_empty(), "{n}");
+            assert_ne!(r.version(), v, "views are woken");
+        }
     }
 
     #[test]

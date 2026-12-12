@@ -864,7 +864,13 @@ async fn events_send_a_snapshot_then_each_change() {
 #[tokio::test]
 async fn a_waiting_poll_wakes_on_dispatch_and_the_answer_lists_the_session_at_once() {
     use futures_util::StreamExt;
-    let f = start(Settings::default()).await;
+    // A poll re-checks its queue every third of `stale_after` anyway: make that 20 s, so an
+    // answer well inside it can only come from the dispatch waking the poll.
+    let f = start(Settings {
+        stale_after: Duration::from_secs(60),
+        ..Settings::default()
+    })
+    .await;
     let m = f.join(Role::Machine, "mini").await;
     let v = f.join(Role::View, "laptop").await;
     f.report(&m, &machine("mini", &["app"], 0)).await;
@@ -918,9 +924,9 @@ async fn a_waiting_poll_wakes_on_dispatch_and_the_answer_lists_the_session_at_on
         })
     };
     let cmds = poll.await.unwrap();
-    // Woken by the dispatch, not by the poll's next 5 s re-check.
+    // Woken by the dispatch, not by the poll's next re-check (20 s).
     assert!(
-        asked.elapsed() < Duration::from_secs(2),
+        asked.elapsed() < Duration::from_secs(10),
         "{:?}",
         asked.elapsed()
     );
@@ -955,7 +961,7 @@ async fn a_waiting_poll_wakes_on_dispatch_and_the_answer_lists_the_session_at_on
     // The views hear of it without waiting for the machine's next report.
     let mut text = String::new();
     while !text.contains("new-session") {
-        let chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        let chunk = tokio::time::timeout(Duration::from_secs(10), stream.next())
             .await
             .expect("a snapshot listing the new session")
             .unwrap()

@@ -606,6 +606,9 @@ impl App {
             st.session_id = new.session_id.clone();
             st.real = new.row.clone();
             open |= st.open;
+            // The open is handed to `pending_attach` below: a later snapshot listing the
+            // session must not open it again.
+            st.open = false;
         }
         // Listed already (its report beat the answer): the placeholder goes now, and the cursor
         // on it moves to the session. Otherwise that happens when a snapshot lists it.
@@ -1267,9 +1270,10 @@ impl App {
             if let Some(real) = st.real.clone() {
                 return Action::Attach(real);
             }
-            st.open = true;
-            if let Some((m, j)) = st.job.clone() {
-                self.attach_when_listed(m, j, now);
+            // Before the answer, the answer opens it; after, `pending_attach` does (once).
+            match st.job.clone() {
+                None => st.open = true,
+                Some((m, j)) => self.attach_when_listed(m, j, now),
             }
             self.set_status("opening it once it has started…", false, now);
             return Action::None;
@@ -2708,6 +2712,54 @@ mod tests {
         );
         assert_eq!(a.selected, sid(&id));
         assert_eq!(a.handle_key(key(KeyCode::Right), t0), Action::Attach(other));
+    }
+
+    #[test]
+    fn right_then_answer_then_listed_opens_once() {
+        let (mut a, t0) = (app(), Instant::now());
+        let (cref, id) = start(&mut a, "fix the login @b", t0);
+        assert_eq!(a.selected, sid(&id));
+        assert_eq!(a.handle_key(key(KeyCode::Right), t0), Action::None);
+        let mut s = real("9", "job-9", "b");
+        s.info.client_ref = Some(cref.clone());
+        a.started(&cref, answer(Some(s.clone()), false), t0);
+        assert_eq!(a.take_pending_attach(t0), Some(s.clone()));
+        // The user leaves the session; the snapshot listing it opens nothing more.
+        a.set_snapshot(served(&a, vec![s.clone()]));
+        assert!(a.take_pending_attach(t0).is_none());
+        a.set_snapshot(served(&a, vec![s]));
+        assert!(a.take_pending_attach(t0).is_none());
+    }
+
+    #[test]
+    fn start_and_open_then_right_before_the_answer_opens_once() {
+        let (mut a, t0) = (app(), Instant::now());
+        type_text(&mut a, "fix the login @b", t0);
+        let alt = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+        let Action::Dispatch { client_ref, .. } = a.handle_key(alt, t0) else {
+            panic!("no dispatch");
+        };
+        assert_eq!(a.handle_key(key(KeyCode::Right), t0), Action::None);
+        let mut s = real("9", "job-9", "b");
+        s.info.client_ref = Some(client_ref.clone());
+        a.started(&client_ref, answer(Some(s.clone()), true), t0);
+        assert_eq!(a.take_pending_attach(t0), Some(s.clone()));
+        a.set_snapshot(served(&a, vec![s]));
+        assert!(a.take_pending_attach(t0).is_none());
+    }
+
+    #[test]
+    fn right_after_an_answer_without_a_row_opens_once_listed() {
+        let (mut a, t0) = (app(), Instant::now());
+        let (cref, _) = start(&mut a, "fix the login @b", t0);
+        a.started(&cref, answer(None, false), t0);
+        assert_eq!(a.handle_key(key(KeyCode::Right), t0), Action::None);
+        assert!(a.take_pending_attach(t0).is_none());
+        let s = real("9", "job-9", "b");
+        a.set_snapshot(served(&a, vec![s.clone()]));
+        assert_eq!(a.take_pending_attach(t0), Some(s.clone()));
+        a.set_snapshot(served(&a, vec![s]));
+        assert!(a.take_pending_attach(t0).is_none());
     }
 
     #[test]
