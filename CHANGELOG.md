@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.7.0 - 2026-12-12
 
 ### Added
 
@@ -17,9 +17,24 @@
   per device. New routes `GET /fleet/v1/push`, `POST /fleet/v1/push/register` and
   `/fleet/v1/push/unregister` for views; device tokens live in `fleet.db` and go with
   `pooltime server revoke`. `pooltime server push-test VIEW` sends a test notification.
+- Remote access guide (`docs/remote-access.md`): Tailscale or another mesh VPN first, or a reverse
+  proxy (Traefik, Caddy, nginx) with TLS passthrough (pinned codes) or TLS termination (system
+  trust), what is safe to expose, and a decision tree for coding agents (also in `llms.txt`).
+- Phone app M5 (`docs/mobile.md`): Navigation 3 with a back stack per tab and predictive back;
+  foldables, tablets and iPad (list and detail side by side, hinge and tabletop aware); a composer
+  that grows and opens full screen, with drafts kept per session and chat; back-to-back tool calls
+  grouped in the transcript; pooltime's colours; pinned and searchable chats, quote-reply, swipe
+  actions on sessions, app shortcuts, sharing into a session or chat, and dictation.
 
 ### Fixed
 
+- `pooltime view` (and the phone app and plugins) list only background sessions, as `claude agents`
+  does: terminal sessions and `claude -p` runs started by scripts no longer show as Working rows.
+- `pooltime view`: the session's colours and status line are no longer garbled after opening it
+  (our frame markers could land inside the session's escape sequences, printing e.g. `136;136m`).
+- `pooltime view`: terminal replies are dropped only when stray and only whole, so a reply split
+  across reads is never typed into the session, keys that look like replies get through, and the
+  session's own terminal queries are answered.
 - Fleet: files a background session links to in its own job folder (`<Claude config
   dir>/jobs/<id>/`, such as screenshots in its `tmp/`) open in the phone app and the view. The
   agent serves them only for sessions it reports right now, resolves symlinks first, and still
