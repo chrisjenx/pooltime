@@ -66,7 +66,7 @@ fun FileViewerScreen(machine: String, path: String, onBack: () -> Unit, onOpenFi
         Box(Modifier.padding(pad).fillMaxSize()) {
             when (val u = ui) {
                 FileUi.Loading -> CenteredMessage("Loading…", null, loading = true)
-                is FileUi.Failed -> CenteredMessage("Couldn't open the file", u.message)
+                is FileUi.Failed -> CenteredMessage("Couldn't open the file", u.message, "Try again", vm::load)
                 is FileUi.Loaded -> when (u.kind) {
                     FileKind.Image -> {
                         val bmp = remember(u) { runCatching { u.bytes.decodeToImageBitmap() }.getOrNull() }

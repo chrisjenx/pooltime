@@ -2,6 +2,7 @@ package dev.pooltime.ui.screens
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
+import dev.pooltime.ui.components.BackPress
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -103,6 +104,11 @@ fun SessionsScreen(
         }
     }
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
+    // Back closes the search before it leaves the list (D49).
+    BackPress(enabled = searching) {
+        searching = false
+        vm.setQuery("")
+    }
     Scaffold(
         topBar = {
             Column {

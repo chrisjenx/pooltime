@@ -48,6 +48,7 @@ kotlin {
             implementation(libs.compose.material.icons.core)
             implementation(libs.compose.components.resources)
             implementation(libs.navigation3.ui)
+            implementation(libs.navigationevent.compose)
             implementation(libs.lifecycle.viewmodel.navigation3)
             implementation(libs.adaptive)
             implementation(libs.adaptive.layout)

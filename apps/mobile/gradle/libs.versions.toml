@@ -22,6 +22,7 @@ sqldelight = "2.4.1"
 # https://github.com/JetBrains/compose-multiplatform (Navigation 3 for Compose Multiplatform)
 navigation3 = "1.2.0"
 adaptive = "1.3.0"
+navigationevent = "1.1.0"
 lifecycle = "2.11.0"
 activity-compose = "1.13.0"
 camerax = "1.7.0"
@@ -56,6 +57,7 @@ compose-material-icons-core = { module = "org.jetbrains.compose.material:materia
 compose-components-resources = { module = "org.jetbrains.compose.components:components-resources", version.ref = "compose" }
 navigation3-ui = { module = "org.jetbrains.androidx.navigation3:navigation3-ui", version.ref = "navigation3" }
 navigation3-runtime = { module = "org.jetbrains.androidx.navigation3:navigation3-runtime", version.ref = "navigation3" }
+navigationevent-compose = { module = "org.jetbrains.androidx.navigationevent:navigationevent-compose", version.ref = "navigationevent" }
 lifecycle-viewmodel-navigation3 = { module = "org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-navigation3", version.ref = "lifecycle" }
 adaptive = { module = "org.jetbrains.compose.material3.adaptive:adaptive", version.ref = "adaptive" }
 adaptive-layout = { module = "org.jetbrains.compose.material3.adaptive:adaptive-layout", version.ref = "adaptive" }

@@ -1,8 +1,6 @@
 package dev.pooltime.ui
 
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.isImeVisible
+import dev.pooltime.ui.components.imeVisible
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Email
@@ -76,7 +74,7 @@ private val NavSaver = Saver<MutableState<NavState>, String>(
 private const val SESSIONS_SCENE = "sessions"
 private const val CHATS_SCENE = "chats"
 
-@OptIn(ExperimentalMaterial3AdaptiveApi::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3AdaptiveApi::class)
 @Composable
 private fun Main() {
     // Navigation 3: the back stacks are ours (D43), one per tab, in one saved value.
@@ -166,7 +164,7 @@ private fun Main() {
     // Phones: tabs on the top-level screens only, and not while typing. Wide windows: a rail, always.
     val chrome = when {
         wide -> NavigationSuiteScaffoldDefaults.calculateFromAdaptiveInfo(info)
-        atRoot && !WindowInsets.isImeVisible -> NavigationSuiteType.NavigationBar
+        atRoot && !imeVisible() -> NavigationSuiteType.NavigationBar
         else -> NavigationSuiteType.None
     }
     NavigationSuiteScaffold(

@@ -50,6 +50,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import dev.pooltime.ui.components.ComposerField
+import dev.pooltime.ui.components.FullScreenEditor
+import dev.pooltime.ui.components.TabletopSplit
+import dev.pooltime.ui.components.imeVisible
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -152,75 +164,114 @@ fun ChatScreen(conversationId: String, onBack: () -> Unit) {
     val pick = rememberImagePicker { vm.addImage(it.base64) }
     var modelMenu by remember { mutableStateOf(false) }
     val list = rememberLazyListState()
-    LaunchedEffect(Unit) { vm.loadModels() }
-    // Follow the answer as it grows (and new messages), like a chat app.
-    LaunchedEffect(messages.size, streaming?.text?.length?.div(200)) {
-        if (messages.isNotEmpty()) list.animateScrollToItem(messages.size - 1, scrollOffset = Int.MAX_VALUE / 2)
+    // The box's own text and cursor; the ViewModel keeps (and saves) the draft text (D53).
+    var box by remember { mutableStateOf(TextFieldValue(draft.draft, TextRange(draft.draft.length))) }
+    LaunchedEffect(draft.draft) {
+        if (draft.draft != box.text) box = TextFieldValue(draft.draft, TextRange(draft.draft.length))
     }
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(conv?.title ?: "Chat", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Box {
-                            Row(Modifier.padding(top = 2.dp).combinedClickableCompat { modelMenu = true }, verticalAlignment = Alignment.CenterVertically) {
-                                Text(conv?.model ?: "", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                                Icon(Icons.Default.ArrowDropDown, "Model", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                            }
-                            DropdownMenu(modelMenu, { modelMenu = false }) {
-                                when {
-                                    models.loading -> DropdownMenuItem(text = { Text("Loading models…") }, onClick = {})
-                                    models.error != null -> DropdownMenuItem(text = { Text(models.error!!) }, onClick = { modelMenu = false })
-                                    else -> models.models.forEach { m ->
-                                        DropdownMenuItem(
-                                            text = { Text(m.displayName.ifBlank { m.id }) },
-                                            onClick = { vm.setModel(m.id); modelMenu = false },
-                                        )
+    val typing = imeVisible()
+    LaunchedEffect(Unit) { vm.loadModels() }
+    // Follow the answer as it grows while the user is at the bottom; scrolled up, a "Jump to latest"
+    // button brings them back instead of yanking the list.
+    var follow by remember { mutableStateOf(true) }
+    val dragged by list.interactionSource.collectIsDraggedAsState()
+    LaunchedEffect(dragged) { if (dragged && list.canScrollForward) follow = false }
+    LaunchedEffect(list) { snapshotFlow { list.canScrollForward }.collect { if (!it) follow = true } }
+    LaunchedEffect(messages.size, streaming?.text?.length?.div(200)) {
+        if (follow && messages.isNotEmpty()) list.animateScrollToItem(messages.size - 1, scrollOffset = Int.MAX_VALUE / 2)
+    }
+    val scope = rememberCoroutineScope()
+    val composer: @Composable (Modifier) -> Unit = { mod ->
+        ChatComposer(
+            value = box,
+            onValue = { box = it; vm.setDraft(it.text) },
+            images = draft.images.size,
+            onRemoveImage = vm::removeImage,
+            onAttach = pick,
+            editing = draft.editing,
+            onCancelEdit = vm::cancelEdit,
+            streaming = streaming != null,
+            onStop = { haptics.confirm(); vm.stop() },
+            onSend = { haptics.confirm(); follow = true; vm.send() },
+            modifier = mod,
+        )
+    }
+    val screen: @Composable (Boolean) -> Unit = { withComposer ->
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text(conv?.title ?: "Chat", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            // Compact while typing (D52): the model line goes, the bar shrinks.
+                            if (!typing) {
+                                Box {
+                                    Row(Modifier.padding(top = 2.dp).combinedClickableCompat { modelMenu = true }, verticalAlignment = Alignment.CenterVertically) {
+                                        Text(conv?.model ?: "", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                        Icon(Icons.Default.ArrowDropDown, "Model", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                                    }
+                                    DropdownMenu(modelMenu, { modelMenu = false }) {
+                                        when {
+                                            models.loading -> DropdownMenuItem(text = { Text("Loading models…") }, onClick = {})
+                                            models.error != null -> DropdownMenuItem(text = { Text(models.error!!) }, onClick = { modelMenu = false })
+                                            else -> models.models.forEach { m ->
+                                                DropdownMenuItem(
+                                                    text = { Text(m.displayName.ifBlank { m.id }) },
+                                                    onClick = { vm.setModel(m.id); modelMenu = false },
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-            )
-        },
-        bottomBar = {
-            ChatComposer(
-                text = draft.draft,
-                onText = vm::setDraft,
-                images = draft.images.size,
-                onRemoveImage = vm::removeImage,
-                onAttach = pick,
-                editing = draft.editing,
-                onCancelEdit = vm::cancelEdit,
-                streaming = streaming != null,
-                onStop = { haptics.confirm(); vm.stop() },
-                onSend = { haptics.confirm(); vm.send() },
-            )
-        },
-    ) { pad ->
-        if (messages.isEmpty()) {
-            Box(Modifier.padding(pad).fillMaxSize()) { CenteredMessage("Ask anything", "Answers stream from your pool's accounts.") }
-            return@Scaffold
-        }
-        val lastUser = messages.lastOrNull { it.role == "user" }?.id
-        val lastAssistant = messages.lastOrNull()?.takeIf { it.role == "assistant" }?.id
-        LazyColumn(state = list, contentPadding = PaddingValues(16.dp), modifier = Modifier.padding(pad).fillMaxSize()) {
-            items(messages, key = { it.id }, contentType = { it.role }) { m ->
-                val live = streaming?.takeIf { it.messageId == m.id }
-                MessageRow(
-                    m, live?.text, links,
-                    canEdit = m.id == lastUser && streaming == null,
-                    canRegenerate = m.id == lastAssistant && streaming == null,
-                    onEdit = vm::editLast,
-                    onRegenerate = vm::regenerate,
+                    },
+                    navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
+                    expandedHeight = if (typing) 48.dp else TopAppBarDefaults.TopAppBarExpandedHeight,
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
+            },
+            bottomBar = { if (withComposer) composer(Modifier) },
+        ) { pad ->
+            if (messages.isEmpty()) {
+                Box(Modifier.padding(pad).fillMaxSize()) { CenteredMessage("Ask anything", "Answers stream from your pool's accounts.") }
+                return@Scaffold
+            }
+            val lastUser = messages.lastOrNull { it.role == "user" }?.id
+            val lastAssistant = messages.lastOrNull()?.takeIf { it.role == "assistant" }?.id
+            Box(Modifier.padding(pad).fillMaxSize()) {
+                LazyColumn(state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp), modifier = Modifier.fillMaxSize()) {
+                    items(messages, key = { it.id }, contentType = { it.role }) { m ->
+                        val live = streaming?.takeIf { it.messageId == m.id }
+                        MessageRow(
+                            m, live?.text, links,
+                            canEdit = m.id == lastUser && streaming == null,
+                            canRegenerate = m.id == lastAssistant && streaming == null,
+                            onEdit = vm::editLast,
+                            onRegenerate = vm::regenerate,
+                            onQuote = { quoted -> box = quoteInto(box, quoted).also { vm.setDraft(it.text) } },
+                        )
+                    }
+                }
+                if (!follow) {
+                    SmallFloatingActionButton(
+                        onClick = {
+                            follow = true
+                            scope.launch { list.animateScrollToItem(messages.size - 1, scrollOffset = Int.MAX_VALUE / 2) }
+                        },
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+                    ) { Text("  Jump to latest ↓  ", style = MaterialTheme.typography.labelLarge) }
+                }
             }
         }
     }
+    TabletopSplit(normal = { screen(true) }, top = { screen(false) }, bottom = { composer(Modifier.fillMaxSize()) })
+}
+
+/** [box] with [quoted] added as a markdown quote above the cursor's paragraph, ready to reply to. */
+private fun quoteInto(box: TextFieldValue, quoted: String): TextFieldValue {
+    val text = dev.pooltime.core.markdown.quoteReply(box.text, quoted)
+    return TextFieldValue(text, TextRange(text.length))
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -236,6 +287,7 @@ private fun MessageRow(
     canRegenerate: Boolean,
     onEdit: () -> Unit,
     onRegenerate: () -> Unit,
+    onQuote: (String) -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
     val share = rememberShare()
@@ -266,14 +318,15 @@ private fun MessageRow(
             DropdownMenuItem(text = { Text("Share") }, onClick = { share(text); menu = false })
             if (canEdit) DropdownMenuItem(text = { Text("Edit and resend") }, onClick = { onEdit(); menu = false })
             if (canRegenerate) DropdownMenuItem(text = { Text("Regenerate") }, onClick = { onRegenerate(); menu = false })
+            DropdownMenuItem(text = { Text("Quote in reply") }, onClick = { onQuote(text); menu = false })
         }
     }
 }
 
 @Composable
 private fun ChatComposer(
-    text: String,
-    onText: (String) -> Unit,
+    value: TextFieldValue,
+    onValue: (TextFieldValue) -> Unit,
     images: Int,
     onRemoveImage: (Int) -> Unit,
     onAttach: () -> Unit,
@@ -282,11 +335,14 @@ private fun ChatComposer(
     streaming: Boolean,
     onStop: () -> Unit,
     onSend: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val canSend = value.text.isNotBlank() || images > 0
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp, modifier = modifier) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
             if (editing || images > 0) {
-                Row(Modifier.padding(start = 12.dp, top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.padding(start = 12.dp, top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (editing) {
                         Text("Editing your last message", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
                         TextButton(onClick = onCancelEdit) { Text("Cancel") }
@@ -296,16 +352,18 @@ private fun ChatComposer(
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), verticalAlignment = Alignment.Bottom) {
                 IconButton(onClick = onAttach) { Icon(Icons.Default.Add, "Attach a photo") }
-                OutlinedTextField(text, onText, placeholder = { Text("Message Claude") }, maxLines = 6, modifier = Modifier.weight(1f))
-                Spacer(Modifier.width(8.dp))
+                ComposerField(value, onValue, "Message Claude", enabled = true, onExpand = { expanded = true }, modifier = Modifier.weight(1f).padding(horizontal = 4.dp))
                 if (streaming) {
                     FilledIconButton(onClick = onStop) { Box(Modifier.size(14.dp).padding(1.dp)) { Surface(color = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.fillMaxSize()) {} } }
                 } else {
-                    FilledIconButton(onClick = onSend, enabled = text.isNotBlank() || images > 0) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
+                    FilledIconButton(onClick = onSend, enabled = canSend) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
                 }
             }
         }
+    }
+    if (expanded) {
+        FullScreenEditor("Message", value, onValue, canSend && !streaming, onSend = { expanded = false; onSend() }, onClose = { expanded = false })
     }
 }

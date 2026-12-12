@@ -20,6 +20,8 @@ import dev.pooltime.core.transcript.ToolCall
 import dev.pooltime.core.transcript.Trigger
 import dev.pooltime.core.transcript.apply
 import dev.pooltime.core.transcript.buildItems
+import dev.pooltime.core.transcript.Row
+import dev.pooltime.core.transcript.groupTools
 import dev.pooltime.core.transcript.mentionSuggestions
 import dev.pooltime.core.transcript.openPlan
 import dev.pooltime.core.transcript.openQuestion
@@ -59,6 +61,8 @@ data class SessionDetailUi(
 /** The transcript as rows, rebuilt off the main thread and conflated while batches stream in. */
 data class TranscriptUi(
     val items: List<Item> = emptyList(),
+    /** [items] with back-to-back tool calls collapsed into groups (D54): what the list shows. */
+    val rows: List<Row> = emptyList(),
     val subagents: Map<String, List<Item>> = emptyMap(),
     val loaded: Boolean = false,
     val canLoadOlder: Boolean = false,
@@ -94,6 +98,7 @@ class SessionDetailViewModel(
             val items = buildItems(t.entries)
             TranscriptUi(
                 items = items,
+                rows = groupTools(items),
                 subagents = t.subagents.mapValues { (_, e) -> buildItems(e) },
                 loaded = t.loaded,
                 canLoadOlder = t.before != null,

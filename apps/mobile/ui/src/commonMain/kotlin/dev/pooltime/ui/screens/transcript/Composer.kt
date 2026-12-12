@@ -42,6 +42,9 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import dev.pooltime.ui.components.ComposerField
+import dev.pooltime.ui.components.FullScreenEditor
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -142,8 +145,9 @@ fun PlanCard(call: ToolCall, busy: Boolean, onLink: LinkHandler, onAnswer: (Stri
 }
 
 /**
- * The message box: multi-line, `/` and `@` completions above it, photo attach, and send. Sending is
- * a reply to the session (its next user message).
+ * The message box: grows with its text (then scrolls), `/` and `@` completions above it, photo
+ * attach, an expand button to a full-screen editor, and send. Sending is a reply to the session (its
+ * next user message). Paddings are tight: typing space is the point (D52).
  */
 @Composable
 fun Composer(
@@ -158,9 +162,14 @@ fun Composer(
     enabled: Boolean,
     hint: String,
     onSend: () -> Unit,
+    modifier: Modifier = Modifier,
+    title: String = "Reply",
+    extra: @Composable () -> Unit = {},
     top: @Composable () -> Unit = {},
 ) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val canSend = enabled && !busy && value.text.isNotBlank()
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp, modifier = modifier) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
             top()
             if (suggestions.isNotEmpty()) {
@@ -189,7 +198,7 @@ fun Composer(
                 HorizontalDivider()
             }
             if (images.isNotEmpty()) {
-                Row(Modifier.padding(start = 12.dp, top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.padding(start = 12.dp, top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     for (img in images) {
                         InputChip(
                             selected = false,
@@ -200,21 +209,17 @@ fun Composer(
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), verticalAlignment = Alignment.Bottom) {
                 if (onAttach != null) IconButton(onClick = onAttach, enabled = enabled) { Icon(Icons.Default.Add, "Attach a photo") }
-                OutlinedTextField(
-                    value = value,
-                    onValueChange = onValue,
-                    placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    enabled = enabled,
-                    maxLines = 6,
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                FilledIconButton(onClick = onSend, enabled = enabled && !busy && value.text.isNotBlank()) {
+                extra()
+                ComposerField(value, onValue, hint, enabled, onExpand = { expanded = true }, modifier = Modifier.weight(1f).padding(horizontal = 4.dp))
+                FilledIconButton(onClick = onSend, enabled = canSend) {
                     if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Default.Send, "Send")
                 }
             }
         }
+    }
+    if (expanded) {
+        FullScreenEditor(title, value, onValue, canSend, onSend = { expanded = false; onSend() }, onClose = { expanded = false })
     }
 }

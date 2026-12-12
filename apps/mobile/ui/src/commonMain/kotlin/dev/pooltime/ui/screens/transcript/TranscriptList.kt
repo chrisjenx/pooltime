@@ -28,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.pooltime.core.transcript.Item
+import dev.pooltime.core.transcript.Row
 import dev.pooltime.core.transcript.ToolCall
 import dev.pooltime.core.transcript.ToolKind
 import dev.pooltime.core.util.debugLog
@@ -59,13 +60,13 @@ fun TranscriptList(
         Box(modifier) { CenteredMessage("Nothing here yet", "Messages appear as the session writes them.") }
         return
     }
-    val list = rememberLazyListState(initialFirstVisibleItemIndex = ui.items.size + 1)
+    val list = rememberLazyListState(initialFirstVisibleItemIndex = ui.rows.size + 1)
     val scope = rememberCoroutineScope()
     var stick by remember { mutableStateOf(true) }
     var unread by remember { mutableIntStateOf(0) }
     var lastCount by remember { mutableIntStateOf(ui.items.size) }
     val canOlder by rememberUpdatedState(ui.canLoadOlder)
-    val count by rememberUpdatedState(ui.items.size)
+    val count by rememberUpdatedState(ui.rows.size)
     val loadOlder by rememberUpdatedState(onLoadOlder)
     val subagents = remember { Subagents(onLoadSubagent) }
     LaunchedEffect(ui.subagents, ui.items) {
@@ -99,7 +100,7 @@ fun TranscriptList(
         val added = ui.items.size - lastCount
         lastCount = ui.items.size
         if (added <= 0) return@LaunchedEffect
-        if (stick) list.animateScrollToItem(ui.items.size + 1) else unread += added
+        if (stick) list.animateScrollToItem(ui.rows.size + 1) else unread += added
     }
     if (ui.receivedAt > 0) {
         // Measures push-to-frame latency on a device (debug log only).
@@ -116,13 +117,18 @@ fun TranscriptList(
                     }
                 }
             }
-            items(ui.items, key = { it.key }, contentType = { it::class.simpleName }) { ItemRow(it, onLink, subagents) }
+            items(ui.rows, key = { it.key }, contentType = { r -> if (r is Row.One) r.item::class.simpleName else "group" }) { r ->
+                when (r) {
+                    is Row.One -> ItemRow(r.item, onLink, subagents)
+                    is Row.Group -> ToolGroupRow(r, onLink, subagents)
+                }
+            }
             item(key = "end", contentType = "end") { Box(Modifier.padding(4.dp)) }
         }
         if (!stick && unread > 0) {
             SmallFloatingActionButton(
                 onClick = {
-                    scope.launch { list.animateScrollToItem(ui.items.size + 1) }
+                    scope.launch { list.animateScrollToItem(ui.rows.size + 1) }
                     unread = 0
                     stick = true
                 },
