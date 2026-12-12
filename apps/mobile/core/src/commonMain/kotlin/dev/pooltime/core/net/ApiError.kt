@@ -46,9 +46,12 @@ sealed class ApiError(message: String, cause: Throwable? = null) : Exception(mes
     /** A 2xx whose body this build cannot read. */
     class Decode(cause: Throwable) : ApiError("Could not read the server's answer: ${cause.message}", cause)
 
-    /** The server runs standalone, without a pool (`pooltime server run`). */
-    class NoPool(detail: String) :
-        ApiError("This fleet server runs without a pool, so chat and pool status are unavailable. Run the server inside `pooltime serve` with [fleet] enabled. ($detail)")
+    /**
+     * The server runs standalone, without a pool (`pooltime server run`). The server's own text says
+     * the same thing in other words, so it is kept in [detail] and not repeated in the message (D51).
+     */
+    class NoPool(val detail: String) :
+        ApiError("This fleet server runs without a pool, so chat and pool status are unavailable. Run the server inside `pooltime serve` with [fleet] enabled.")
 }
 
 /** Maps a platform network exception to [ApiError]; null when it is not a network failure. */

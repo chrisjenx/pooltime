@@ -38,13 +38,15 @@ val coreModule: Module = module {
     single { SettingsRepository(get()) }
     single { dev.pooltime.core.notify.WaitingNotifications(get(), get(), get(), get()) }
     single { dev.pooltime.core.chat.ChatRepository(get(), get(), get(), get()) }
+    // Drafts are written on the main thread: small rows, and one thread owns the pending map.
+    single { dev.pooltime.core.drafts.DraftStore(get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
     viewModelOf(::ChatListViewModel)
-    viewModel { (id: String) -> dev.pooltime.core.vm.ChatViewModel(id, get()) }
+    viewModel { (id: String) -> dev.pooltime.core.vm.ChatViewModel(id, get(), get()) }
     viewModelOf(::OnboardingViewModel)
     viewModelOf(::SessionsViewModel)
     viewModelOf(::NewSessionViewModel)
     viewModelOf(::SettingsViewModel)
     viewModelOf(::PoolViewModel)
-    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get()) }
+    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get()) }
     viewModel { (machine: String, path: String) -> FileViewerViewModel(machine, path, get()) }
 }

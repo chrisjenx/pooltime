@@ -9,6 +9,10 @@ import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.repo.TranscriptRepository
+import dev.pooltime.core.drafts.Draft
+import dev.pooltime.core.drafts.DraftImage
+import dev.pooltime.core.drafts.DraftKeys
+import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.util.debugLog
 import dev.pooltime.core.transcript.Item
 import dev.pooltime.core.transcript.Suggestion
@@ -73,7 +77,9 @@ class SessionDetailViewModel(
     private val sessionId: String,
     private val repo: SessionsRepository,
     private val connection: ConnectionRepository,
+    private val drafts: DraftStore,
 ) : ViewModel() {
+    private val draftKey = DraftKeys.session(sessionId)
     private val transcriptRepo = TranscriptRepository(connection, sessionId, viewModelScope, log = ::debugLog)
 
     /** Questions and plans answered from here: hidden at once, whatever the transcript says next. */
@@ -111,7 +117,19 @@ class SessionDetailViewModel(
     fun loadOlder() { viewModelScope.launch { transcriptRepo.loadOlder() } }
     fun loadSubagent(agentId: String) { viewModelScope.launch { transcriptRepo.loadSubagent(agentId) } }
 
-    private val local = MutableStateFlow(SessionDetailUi())
+    // The reply being typed comes back from its draft (D53).
+    private val local = MutableStateFlow(
+        drafts.load(draftKey).let { d -> SessionDetailUi(reply = d.text, images = d.images.map { PastedImage(it.id, it.type, it.data) }) },
+    )
+
+    private fun saveDraft() {
+        val l = local.value
+        drafts.update(draftKey, Draft(l.reply, l.images.map { DraftImage(it.id, it.ext, it.data) }))
+    }
+
+    override fun onCleared() {
+        drafts.flush()
+    }
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val messages: SharedFlow<String> = _messages
     private val _closed = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
@@ -129,7 +147,10 @@ class SessionDetailViewModel(
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionDetailUi())
 
-    fun setReply(text: String) = local.update { it.copy(reply = text) }
+    fun setReply(text: String) {
+        local.update { it.copy(reply = text) }
+        saveDraft()
+    }
 
     private var trigger: Trigger? = null
     private var lookup: Job? = null
@@ -137,6 +158,7 @@ class SessionDetailViewModel(
     /** The composer changed: update the text and the `/` / `@` suggestions for the cursor. */
     fun onComposer(text: String, cursor: Int) {
         local.update { it.copy(reply = text) }
+        saveDraft()
         val t = triggerAt(text, cursor)
         trigger = t
         lookup?.cancel()
@@ -168,6 +190,7 @@ class SessionDetailViewModel(
         trigger = null
         lookup?.cancel()
         local.update { it.copy(reply = text, suggestions = emptyList()) }
+        saveDraft()
         return text to cursor
     }
 
@@ -187,13 +210,17 @@ class SessionDetailViewModel(
     }
 
     /** Attach an image; its `[Image #n]` tag goes at the end of the reply. */
-    fun addImage(ext: String, base64: String) = local.update {
-        val id = (it.images.maxOfOrNull { i -> i.id } ?: 0) + 1
-        it.copy(images = it.images + PastedImage(id, ext, base64), reply = (it.reply.trimEnd() + " [Image #$id]").trimStart())
+    fun addImage(ext: String, base64: String) {
+        local.update {
+            val id = (it.images.maxOfOrNull { i -> i.id } ?: 0) + 1
+            it.copy(images = it.images + PastedImage(id, ext, base64), reply = (it.reply.trimEnd() + " [Image #$id]").trimStart())
+        }
+        saveDraft()
     }
 
-    fun removeImage(id: Int) = local.update {
-        it.copy(images = it.images.filterNot { i -> i.id == id }, reply = it.reply.replace("[Image #$id]", "").trim())
+    fun removeImage(id: Int) {
+        local.update { it.copy(images = it.images.filterNot { i -> i.id == id }, reply = it.reply.replace("[Image #$id]", "").trim()) }
+        saveDraft()
     }
 
     private fun act(done: String?, after: (() -> Unit)? = null, block: suspend () -> Unit) {
@@ -217,7 +244,11 @@ class SessionDetailViewModel(
     fun sendReply() {
         val l = local.value
         if (l.reply.isBlank()) return
-        act("Reply sent", after = { local.update { it.copy(reply = "", images = emptyList()) } }) {
+        // The draft goes only once the server took the reply; a failed send keeps it.
+        act("Reply sent", after = {
+            local.update { it.copy(reply = "", images = emptyList()) }
+            drafts.clear(draftKey)
+        }) {
             repo.reply(sessionId, l.reply.trim(), l.images)
         }
     }

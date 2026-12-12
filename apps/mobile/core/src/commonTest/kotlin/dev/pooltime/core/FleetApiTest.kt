@@ -137,7 +137,9 @@ class FleetApiTest {
         val a = api {
             respond("""{"error":"this fleet server does not run inside a pool (`pooltime serve` with [fleet])"}""", HttpStatusCode.NotFound, json)
         }
-        assertIs<ApiError.NoPool>(assertFailsWith<ApiError> { a.poolGet("api/v1/status") })
+        val e = assertIs<ApiError.NoPool>(assertFailsWith<ApiError> { a.poolGet("api/v1/status") })
         assertEquals("/fleet/v1/pool/api/v1/status", seen.single().first.url.encodedPath)
+        // The explanation is said once: the server's own wording is not appended in parentheses.
+        assertTrue("(" !in e.message!!, e.message)
     }
 }

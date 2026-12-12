@@ -2,6 +2,12 @@ package dev.pooltime.ui.screens
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -78,6 +84,7 @@ import org.koin.compose.viewmodel.koinViewModel
 
 @Composable
 fun SessionsScreen(
+    selectedId: String? = null,
     onOpen: (FleetSession) -> Unit,
     onNew: () -> Unit,
     onSettings: () -> Unit,
@@ -162,7 +169,7 @@ fun SessionsScreen(
                             "No sessions yet",
                             "${ui.machinesOnline} of ${ui.machinesTotal} machines online. Start one with New session.",
                         )
-                    else -> SessionList(ui, now, onOpen, vm)
+                    else -> SessionList(ui, now, selectedId, onOpen, vm)
                 }
             }
         }
@@ -188,16 +195,35 @@ private fun Counts(ui: SessionsUi, modifier: Modifier) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SessionList(ui: SessionsUi, now: Long, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel) {
+private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel) {
     // Push-to-screen latency: logged when the list composes a new snapshot.
     val shown = ui.updatedAt
     SideEffect { shown?.let { debugLog("composed snapshot of $it at ${nowMs()} (+${nowMs() - it} ms)") } }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
+    // Rows never move under the finger (D50): a touch or a scroll freezes the order until shortly after.
+    val list = rememberLazyListState()
+    var touching by remember { mutableStateOf(false) }
+    val interacting = touching || list.isScrollInProgress
+    LaunchedEffect(interacting) { vm.onListInteraction(interacting) }
+    LazyColumn(
+        state = list,
+        modifier = Modifier.fillMaxSize().pointerInput(Unit) {
+            awaitEachGesture {
+                // Observe only (Initial pass, nothing consumed), so taps and scrolls work as usual.
+                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                touching = true
+                do {
+                    val e = awaitPointerEvent(PointerEventPass.Initial)
+                } while (e.changes.any { it.pressed })
+                touching = false
+            }
+        },
+        contentPadding = PaddingValues(bottom = 96.dp),
+    ) {
         for (sec in ui.sections) {
             val folded = sec.key in ui.collapsed
             item(key = "h:${sec.key}") {
                 Row(
-                    Modifier.fillMaxWidth().combinedClickable(onClick = { vm.toggle(sec.key) }).padding(start = 12.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                    Modifier.animateItem().fillMaxWidth().combinedClickable(onClick = { vm.toggle(sec.key) }).padding(start = 12.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
@@ -213,7 +239,10 @@ private fun SessionList(ui: SessionsUi, now: Long, onOpen: (FleetSession) -> Uni
             }
             if (!folded) {
                 items(sec.sessions, key = { "s:${sec.key}:${it.sessionId}" }) { s ->
-                    SessionRow(s, now, ui.mode == ViewMode.Folder, onOpen, vm)
+                    // Reorders (when the list thaws) animate, so a row is seen moving rather than swapped.
+                    Box(Modifier.animateItem()) {
+                        SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, onOpen, vm)
+                    }
                 }
             }
         }
@@ -224,12 +253,14 @@ private val Icons.AutoMirroredKeyboardArrowRight get() = Icons.Default.KeyboardA
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel) {
+private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected: Boolean, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel) {
     var menu by remember { mutableStateOf(false) }
     val haptics = rememberHaptics()
+    Column {
     Box {
         Row(
             Modifier.fillMaxWidth()
+                .background(if (selected) LocalStatusColors.current.selected else androidx.compose.ui.graphics.Color.Transparent)
                 .combinedClickable(onClick = { onOpen(s) }, onLongClick = {
                     haptics.confirm()
                     menu = true
@@ -295,4 +326,5 @@ private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, onOpen: 
         }
     }
     HorizontalDivider(Modifier.padding(start = 40.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    }
 }

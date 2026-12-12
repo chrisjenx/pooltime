@@ -1,70 +1,61 @@
 package dev.pooltime.ui
 
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
+import androidx.compose.material3.adaptive.currentWindowAdaptiveInfo
+import androidx.compose.material3.adaptive.navigation3.ListDetailSceneStrategy
+import androidx.compose.material3.adaptive.navigation3.rememberListDetailSceneStrategy
+import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
+import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffoldDefaults
+import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteType
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
-import androidx.navigation.NavDestination.Companion.hasRoute
-import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
+import androidx.navigation3.runtime.NavEntry
+import androidx.navigation3.runtime.entryProvider
+import androidx.navigation3.runtime.rememberDecoratedNavEntries
+import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
+import androidx.navigation3.ui.NavDisplay
+import androidx.window.core.layout.WindowSizeClass
+import dev.pooltime.core.DeepLinks
+import dev.pooltime.core.drafts.DraftStore
+import dev.pooltime.core.nav.NavState
+import dev.pooltime.core.nav.Route
+import dev.pooltime.core.nav.Tab
+import dev.pooltime.core.notify.WaitingNotifications
+import dev.pooltime.core.repo.ConnectionRepository
+import dev.pooltime.core.repo.SessionsRepository
+import dev.pooltime.core.repo.SettingsRepository
+import dev.pooltime.ui.components.DetailPlaceholder
+import dev.pooltime.ui.platform.rememberNotificationPermission
 import dev.pooltime.ui.screens.ChatListScreen
 import dev.pooltime.ui.screens.ChatScreen
-import dev.pooltime.ui.screens.PoolScreen
-import dev.pooltime.ui.platform.rememberNotificationPermission
-import dev.pooltime.core.DeepLinks
-import dev.pooltime.core.notify.WaitingNotifications
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
-import androidx.navigation.compose.rememberNavController
-import androidx.navigation.toRoute
-import dev.pooltime.core.repo.ConnectionRepository
-import dev.pooltime.core.repo.SettingsRepository
-import dev.pooltime.core.repo.SessionsRepository
-import androidx.lifecycle.compose.LifecycleStartEffect
 import dev.pooltime.ui.screens.FileViewerScreen
 import dev.pooltime.ui.screens.NewSessionScreen
 import dev.pooltime.ui.screens.OnboardingScreen
+import dev.pooltime.ui.screens.PoolScreen
 import dev.pooltime.ui.screens.SessionDetailScreen
 import dev.pooltime.ui.screens.SessionsScreen
 import dev.pooltime.ui.screens.SettingsScreen
 import dev.pooltime.ui.theme.PooltimeTheme
-import kotlinx.serialization.Serializable
 import org.koin.compose.koinInject
-
-@Serializable
-object SessionsRoute
-
-@Serializable
-data class SessionRoute(val id: String)
-
-@Serializable
-data class FileRoute(val machine: String, val path: String)
-
-@Serializable
-object NewSessionRoute
-
-@Serializable
-object SettingsRoute
-
-@Serializable
-object ChatListRoute
-
-@Serializable
-data class ChatRoute(val id: String)
-
-@Serializable
-object PoolRoute
 
 /** The whole app: the join screen until this device has credentials, then the fleet. */
 @Composable
@@ -76,15 +67,38 @@ fun PooltimeApp() {
     }
 }
 
+/** The navigation state survives rotation, folding and process death as its JSON. */
+private val NavSaver = Saver<MutableState<NavState>, String>(
+    save = { it.value.save() },
+    restore = { mutableStateOf(NavState.restore(it)) },
+)
+
+private const val SESSIONS_SCENE = "sessions"
+private const val CHATS_SCENE = "chats"
+
+@OptIn(ExperimentalMaterial3AdaptiveApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun Main() {
-    val nav = rememberNavController()
+    // Navigation 3: the back stacks are ours (D43), one per tab, in one saved value.
+    var nav by rememberSaveable(saver = NavSaver) { mutableStateOf(NavState()) }
+    fun go(r: Route) {
+        nav = nav.navigate(r)
+    }
+    fun back() {
+        nav.back()?.let { nav = it }
+    }
+
     // The live stream follows the app: paused in the background, resumed (with a fresh snapshot,
-    // which every connect starts with) in the foreground.
+    // which every connect starts with) in the foreground. Drafts are written before the app may be
+    // killed in the background.
     val sessions = koinInject<SessionsRepository>()
+    val drafts = koinInject<DraftStore>()
     LifecycleStartEffect(sessions) {
         sessions.start()
-        onStopOrDispose { sessions.stop() }
+        onStopOrDispose {
+            sessions.stop()
+            drafts.flush()
+        }
     }
     // "Started waiting" notifications follow the same stream; permission is asked once, up front.
     val waiting = koinInject<WaitingNotifications>()
@@ -92,58 +106,99 @@ private fun Main() {
     val askPermission = rememberNotificationPermission()
     LaunchedEffect(waiting) { waiting.start() }
     LaunchedEffect(settings.notifications) { if (settings.notifications) askPermission() }
-    // A tapped notification opens its session.
+    // A tapped notification opens its session over the list (back returns to the list, D48).
     val openSession by DeepLinks.session.collectAsStateWithLifecycle()
     LaunchedEffect(openSession) {
         openSession?.let {
-            nav.navigate(SessionRoute(it)) { launchSingleTop = true }
+            nav = nav.openSession(it)
             DeepLinks.consumeSession()
         }
     }
-    val entry by nav.currentBackStackEntryAsState()
-    val dest = entry?.destination
-    val onSessions = dest?.hasRoute<SessionsRoute>() == true
-    val onChat = dest?.hasRoute<ChatListRoute>() == true
-    val onPool = dest?.hasRoute<PoolRoute>() == true
-    Scaffold(
-        bottomBar = {
-            // Tabs on the top-level screens only; detail screens use the whole height.
-            if (onSessions || onChat || onPool) {
-                NavigationBar {
-                    NavigationBarItem(onSessions, { if (!onSessions) nav.navigate(SessionsRoute) { popUpTo(SessionsRoute) { inclusive = true } } }, { Icon(Icons.Default.List, null) }, label = { Text("Sessions") })
-                    NavigationBarItem(onChat, { if (!onChat) nav.navigate(ChatListRoute) { popUpTo(SessionsRoute) } }, { Icon(Icons.Default.Email, null) }, label = { Text("Chat") })
-                    NavigationBarItem(onPool, { if (!onPool) nav.navigate(PoolRoute) { popUpTo(SessionsRoute) } }, { Icon(Icons.Default.AccountCircle, null) }, label = { Text("Pool") })
-                }
+
+    val provider: (Route) -> NavEntry<Route> = entryProvider {
+        entry<Route.Sessions>(
+            metadata = ListDetailSceneStrategy.listPane(SESSIONS_SCENE) { DetailPlaceholder("Pick a session to read it here") },
+        ) {
+            SessionsScreen(
+                selectedId = nav.openSessionId,
+                onOpen = { go(Route.Session(it.sessionId)) },
+                onNew = { go(Route.NewSession) },
+                onSettings = { go(Route.Settings) },
+            )
+        }
+        entry<Route.Session>(metadata = ListDetailSceneStrategy.detailPane(SESSIONS_SCENE)) { r ->
+            SessionDetailScreen(r.id, onBack = ::back, onOpenFile = { machine, path -> go(Route.File(machine, path)) })
+        }
+        entry<Route.File>(metadata = ListDetailSceneStrategy.extraPane(SESSIONS_SCENE)) { r ->
+            FileViewerScreen(r.machine, r.path, onBack = ::back, onOpenFile = { go(Route.File(r.machine, it)) })
+        }
+        entry<Route.NewSession> { NewSessionScreen(onClose = ::back, onStarted = { back() }) }
+        entry<Route.Settings> { SettingsScreen(onBack = ::back) }
+        entry<Route.Chats>(
+            metadata = ListDetailSceneStrategy.listPane(CHATS_SCENE) { DetailPlaceholder("Pick a conversation, or start a new one") },
+        ) {
+            ChatListScreen(selectedId = nav.openChatId, onOpen = { go(Route.Chat(it)) })
+        }
+        entry<Route.Chat>(metadata = ListDetailSceneStrategy.detailPane(CHATS_SCENE)) { r ->
+            ChatScreen(r.id, onBack = ::back)
+        }
+        entry<Route.Pool> { PoolScreen() }
+    }
+
+    // Each tab's stack is decorated on its own, so switching tabs keeps the other tabs' scroll
+    // positions, text and ViewModels (they stay "in the back stack" for the decorators).
+    val decorated = Tab.entries.associateWith { tab ->
+        rememberDecoratedNavEntries(
+            backStack = nav.stack(tab),
+            entryDecorators = listOf(
+                rememberSaveableStateHolderNavEntryDecorator(),
+                rememberViewModelStoreNavEntryDecorator(),
+            ),
+            entryProvider = provider,
+        )
+    }
+    val shown = if (nav.tab == NavState.START) decorated.getValue(NavState.START) else decorated.getValue(NavState.START) + decorated.getValue(nav.tab)
+
+    val info = currentWindowAdaptiveInfo()
+    val wide = info.windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND)
+    val top = nav.visible.last()
+    val atRoot = Tab.entries.any { it.root == top }
+    // Phones: tabs on the top-level screens only, and not while typing. Wide windows: a rail, always.
+    val chrome = when {
+        wide -> NavigationSuiteScaffoldDefaults.calculateFromAdaptiveInfo(info)
+        atRoot && !WindowInsets.isImeVisible -> NavigationSuiteType.NavigationBar
+        else -> NavigationSuiteType.None
+    }
+    NavigationSuiteScaffold(
+        navigationSuiteItems = {
+            for (t in Tab.entries) {
+                item(
+                    selected = nav.tab == t,
+                    onClick = { nav = nav.select(t) },
+                    icon = { Icon(tabIcon(t), null) },
+                    label = { Text(tabLabel(t)) },
+                )
             }
         },
-        contentWindowInsets = WindowInsets(0),
-    ) { pad ->
-    NavHost(nav, startDestination = SessionsRoute, modifier = Modifier.padding(pad)) {
-        composable<SessionsRoute> {
-            SessionsScreen(
-                onOpen = { nav.navigate(SessionRoute(it.sessionId)) },
-                onNew = { nav.navigate(NewSessionRoute) },
-                onSettings = { nav.navigate(SettingsRoute) },
-            )
-        }
-        composable<SessionRoute> { entry ->
-            SessionDetailScreen(
-                entry.toRoute<SessionRoute>().id,
-                onBack = { nav.popBackStack() },
-                onOpenFile = { machine, path -> nav.navigate(FileRoute(machine, path)) },
-            )
-        }
-        composable<FileRoute> { entry ->
-            val r = entry.toRoute<FileRoute>()
-            FileViewerScreen(r.machine, r.path, onBack = { nav.popBackStack() }, onOpenFile = { nav.navigate(FileRoute(r.machine, it)) })
-        }
-        composable<NewSessionRoute> {
-            NewSessionScreen(onClose = { nav.popBackStack() }, onStarted = { nav.popBackStack() })
-        }
-        composable<SettingsRoute> { SettingsScreen(onBack = { nav.popBackStack() }) }
-        composable<ChatListRoute> { ChatListScreen(onOpen = { nav.navigate(ChatRoute(it)) }) }
-        composable<ChatRoute> { e -> ChatScreen(e.toRoute<ChatRoute>().id, onBack = { nav.popBackStack() }) }
-        composable<PoolRoute> { PoolScreen() }
+        layoutType = chrome,
+        containerColor = MaterialTheme.colorScheme.background,
+    ) {
+        NavDisplay(
+            entries = shown,
+            sceneStrategies = listOf(rememberListDetailSceneStrategy()),
+            onBack = ::back,
+        )
     }
-    }
+}
+
+private fun tabLabel(t: Tab) = when (t) {
+    Tab.Sessions -> "Sessions"
+    Tab.Chat -> "Chat"
+    Tab.Pool -> "Pool"
+}
+
+private fun tabIcon(t: Tab) = when (t) {
+    Tab.Sessions -> Icons.Default.List
+    Tab.Chat -> Icons.Default.Email
+    Tab.Pool -> Icons.Default.AccountCircle
 }

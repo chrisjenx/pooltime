@@ -76,7 +76,7 @@ import org.koin.compose.viewmodel.koinViewModel
 import org.koin.core.parameter.parametersOf
 
 @Composable
-fun ChatListScreen(onOpen: (String) -> Unit) {
+fun ChatListScreen(selectedId: String? = null, onOpen: (String) -> Unit) {
     val vm: ChatListViewModel = koinViewModel()
     val access by vm.access.collectAsStateWithLifecycle()
     val list by vm.conversations.collectAsStateWithLifecycle()

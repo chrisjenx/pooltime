@@ -5,6 +5,10 @@ import androidx.lifecycle.viewModelScope
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.PastedImage
 import dev.pooltime.core.repo.SessionsRepository
+import dev.pooltime.core.drafts.Draft
+import dev.pooltime.core.drafts.DraftImage
+import dev.pooltime.core.drafts.DraftKeys
+import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.sessions.NewSessionRequest
 import dev.pooltime.core.sessions.RepoChoice
 import dev.pooltime.core.sessions.Targets
@@ -39,8 +43,19 @@ data class NewSessionUi(
     val canSend: Boolean get() = prompt.isNotBlank() && !sending
 }
 
-class NewSessionViewModel(private val repo: SessionsRepository) : ViewModel() {
-    private val local = MutableStateFlow(NewSessionUi())
+class NewSessionViewModel(private val repo: SessionsRepository, private val drafts: DraftStore) : ViewModel() {
+    private val local = MutableStateFlow(
+        drafts.load(DraftKeys.NEW_SESSION).let { d -> NewSessionUi(prompt = d.text, images = d.images.map { PastedImage(it.id, it.type, it.data) }) },
+    )
+
+    private fun saveDraft() {
+        val l = local.value
+        drafts.update(DraftKeys.NEW_SESSION, Draft(l.prompt, l.images.map { DraftImage(it.id, it.ext, it.data) }))
+    }
+
+    override fun onCleared() {
+        drafts.flush()
+    }
     private val _started = MutableSharedFlow<String>(extraBufferCapacity = 1)
 
     /** The started session's machine, once the server placed it. */
@@ -54,19 +69,26 @@ class NewSessionViewModel(private val repo: SessionsRepository) : ViewModel() {
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, NewSessionUi())
 
-    fun setPrompt(t: String) = local.update { it.copy(prompt = t, error = null) }
+    fun setPrompt(t: String) {
+        local.update { it.copy(prompt = t, error = null) }
+        saveDraft()
+    }
     fun setRepo(r: String?) = local.update { it.copy(repo = r, error = null) }
     fun setSubdir(t: String) = local.update { it.copy(subdir = t) }
     fun setMachine(m: String?) = local.update { it.copy(machine = m, error = null) }
     fun setName(t: String) = local.update { it.copy(name = t) }
 
-    fun addImage(ext: String, base64: String) = local.update {
-        val id = (it.images.maxOfOrNull { i -> i.id } ?: 0) + 1
-        it.copy(images = it.images + PastedImage(id, ext, base64), prompt = (it.prompt.trimEnd() + " [Image #$id]").trimStart())
+    fun addImage(ext: String, base64: String) {
+        local.update {
+            val id = (it.images.maxOfOrNull { i -> i.id } ?: 0) + 1
+            it.copy(images = it.images + PastedImage(id, ext, base64), prompt = (it.prompt.trimEnd() + " [Image #$id]").trimStart())
+        }
+        saveDraft()
     }
 
-    fun removeImage(id: Int) = local.update {
-        it.copy(images = it.images.filterNot { i -> i.id == id }, prompt = it.prompt.replace("[Image #$id]", "").trim())
+    fun removeImage(id: Int) {
+        local.update { it.copy(images = it.images.filterNot { i -> i.id == id }, prompt = it.prompt.replace("[Image #$id]", "").trim()) }
+        saveDraft()
     }
 
     /** What would be sent: mentions in the prompt override the pickers. */
@@ -95,6 +117,7 @@ class NewSessionViewModel(private val repo: SessionsRepository) : ViewModel() {
             try {
                 val out = repo.dispatch(r.repo, r.name, r.prompt, r.machine, r.subdir, local.value.images)
                 local.value = NewSessionUi()
+                drafts.clear(DraftKeys.NEW_SESSION)
                 _started.tryEmit(out.machine)
             } catch (e: CancellationException) {
                 throw e
