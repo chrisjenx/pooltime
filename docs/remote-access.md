@@ -1,0 +1,567 @@
+# Remote access
+
+How to reach your pool, your fleet and the phone app when you are away from home. By default
+nothing listens on the network: the pool is on `http://127.0.0.1:3460` and the fleet server (if you
+run one) on `https://127.0.0.1:3470`.
+
+There are two good ways to open them up:
+
+| | Mesh VPN (recommended) | Reverse proxy with a domain |
+|---|---|---|
+| Examples | Tailscale, Headscale, ZeroTier, NetBird, WireGuard | Traefik, Caddy, nginx |
+| Ports opened to the internet | none | 443 (and 80 for Let's Encrypt) |
+| Who can connect | only devices you added to your network | anyone on the internet; tokens and keys keep them out |
+| Join codes | the default pinned codes | pinned codes with TLS passthrough, or `--trust system` codes when the proxy terminates TLS |
+| Phone | needs the VPN app on | works on any network |
+
+Use a mesh VPN unless you need to reach pooltime from devices you can't put on one. The rest of this
+page covers both, then [what is safe to expose](#what-is-safe-to-expose),
+[verifying](#verify) and [rolling back](#roll-back). Coding agents: see
+[For coding agents](#for-coding-agents).
+
+Placeholders used here: `mini-1` is the host that runs the pool and the fleet server,
+`example-tailnet.ts.net` your tailnet, `100.64.0.10` its Tailscale IP, `fleet.example.com` and
+`pool.example.com` your domain names.
+
+## What each part serves
+
+| Listener | Default | Paths | Auth |
+|---|---|---|---|
+| pool (`pooltime serve`) | `http://127.0.0.1:3460` | `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`: inference for Claude Code | `proxy_key`, or a machine's own key from the fleet (`/v1/models` is open) |
+| | | `/`, `/assets/*`, `/api/*`, `/mcp`: dashboard, management API, MCP | local key, and only with a `127.0.0.1` / `localhost` `Host` |
+| | | `/health` | none |
+| fleet server (`pooltime server run`, or `[fleet]` in the pool) | `https://127.0.0.1:3470` | `/fleet/v1/*`: agents, views, the phone app, and (admin tokens) the pool through `/fleet/v1/pool/*` | join codes, then bearer tokens per machine / view; TLS with the server's own self-signed certificate |
+
+The phone app needs only the fleet server: its chat and pool tabs go through
+`/fleet/v1/pool/*` with an admin token. Remote machines need the fleet server, and the pool's
+inference paths if their Claude Code should use your pool (`[fleet] inference_url`).
+
+## Path 1: Tailscale or another mesh VPN
+
+Every device gets a private address; traffic between them is end-to-end encrypted (WireGuard).
+Nothing is opened on your router, and the fleet's pinned certificate works unchanged.
+
+### 1. Put the devices on the tailnet (you, in a browser)
+
+Install Tailscale on the host (`mini-1`), on every machine that will join the fleet, and on your
+phone, and sign each in to the same tailnet. Turn on MagicDNS in the admin console (it is on by
+default for new tailnets) so devices have names like `mini-1.example-tailnet.ts.net`.
+
+On `mini-1`, find its name and address:
+
+```sh
+tailscale status --json | jq -r '.Self.DNSName'    # mini-1.example-tailnet.ts.net. (drop the final dot)
+tailscale ip -4                                    # 100.64.0.10
+```
+
+### 2. The fleet server on the tailnet
+
+The server's certificate must list the name clients use, so advertise the MagicDNS name (and the
+IP, if anyone will use it). Pick one way to listen:
+
+**a. Keep it on loopback and let Tailscale forward it** (nothing new listens on your LAN):
+
+```sh
+pooltime server service install --advertise mini-1.example-tailnet.ts.net
+tailscale serve --bg --tcp=3470 tcp://localhost:3470
+```
+
+`tailscale serve --tcp` forwards raw TCP, so TLS stays end to end and pinning works. It only
+answers on the tailnet.
+
+**b. Bind the Tailscale address:**
+
+```sh
+pooltime server service install --bind 100.64.0.10 \
+    --advertise mini-1.example-tailnet.ts.net --advertise 100.64.0.10
+```
+
+If Tailscale is not up yet when the service starts, the bind fails and the service restarts until it
+works. `--bind 0.0.0.0` also works but listens on every network the host is on.
+
+**Inside `pooltime serve`** (the fleet server in the pool's daemon, which the phone's chat and pool
+tabs need), the same in `~/.pooltime/config.toml`, then `pooltime service restart`:
+
+```toml
+[fleet]
+enabled = true
+bind = "127.0.0.1"                               # with `tailscale serve --tcp=3470 ...`; or "100.64.0.10"
+advertise = ["mini-1.example-tailnet.ts.net"]
+```
+
+A changed `--advertise` list makes a new certificate: every machine and view must join again.
+
+### 3. The pool's inference on the tailnet (only for remote machines)
+
+Remote fleet machines' Claude Code talks to the pool directly over HTTP. Inside the tailnet that
+traffic is already encrypted. The pool checks that a loopback-bound pool is called with a loopback
+`Host`, so `tailscale serve --tcp` does not work for it: bind the Tailscale address instead. A
+non-loopback `host` needs a `proxy_key` (`pooltime connect` creates one; the daemon refuses to start
+without it):
+
+```toml
+host = "100.64.0.10"                                         # or "0.0.0.0"
+[fleet]
+inference_url = "http://mini-1.example-tailnet.ts.net:3460"   # what joining machines are pointed at
+```
+
+A changed `host` needs `pooltime service install` (the supervisor keeps the socket it bound).
+With `inference_url` set, each machine that joins gets its own key, written into its Claude Code
+`settings.json` by `agent join`.
+
+### 4. Join over the tailnet
+
+Join codes default to `https://<first advertised host>:3470`, here the MagicDNS name:
+
+```sh
+pooltime server add-machine mini-2            # on mini-1; run `pooltime agent join <code>` on mini-2
+pooltime server add-view laptop               # then `pooltime view join <code>` on the laptop
+pooltime server add-view phone --admin --qr   # scan in the app, with Tailscale on on the phone
+```
+
+### 5. Tailnet access rules (optional, recommended)
+
+By default every device in a personal tailnet can reach every other. To let only your own devices
+reach pooltime, tag the host and grant the two ports. In the tailnet policy file:
+
+```json
+{
+  "tagOwners": { "tag:pooltime": ["autogroup:admin"] },
+  "grants": [
+    { "src": ["autogroup:member"], "dst": ["tag:pooltime"], "ip": ["tcp:3470", "tcp:3460"] }
+  ]
+}
+```
+
+Then tag the host (`tailscale up --advertise-tags=tag:pooltime`, or in the admin console). Leave
+out `tcp:3460` if no remote machine uses the pool's inference. Rules add up: this restricts access
+only once the default allow-everything rule is gone, so replace it with rules for what else you use
+(SSH to the minis, for example).
+
+### Other mesh VPNs
+
+Headscale, ZeroTier, NetBird and plain WireGuard work the same way: bind (or forward) to the overlay
+address, advertise the overlay name or IP, and join with the default pinned codes. What matters is
+whether the tool carries raw TCP (pinned codes work) or terminates HTTPS at an edge (Cloudflare
+Tunnel public hostnames, ngrok HTTP endpoints, `tailscale funnel` / `serve --https`): the latter is
+a reverse proxy for pooltime's purposes, so use [path 2b](#2b-terminate-tls-at-the-proxy-lets-encrypt-and---trust-system).
+Cloudflare's WARP Connector and private-network routing carry raw IP traffic, so they behave like
+a mesh VPN.
+
+## Path 2: a reverse proxy with a domain
+
+Use this when devices can't be on a VPN. The proxy listens on 443 on the internet and forwards to
+pooltime on loopback.
+
+> **Security.** This puts pooltime on the public internet. Expose only `/fleet/v1/*` (and,
+> if remote machines use your pool, the inference paths `/v1/*` behind a key). **Never expose the
+> dashboard, management API or MCP** (`/`, `/api/*`, `/assets/*`, `/mcp`): they are for loopback
+> only. Keep pooltime updated, rate limit at the proxy, and revoke lost devices at once
+> (`pooltime server revoke NAME`). Anyone with a valid join code within its 10 minutes can join:
+> send codes over a private channel. An admin token can spend your pool's quota on chat.
+
+What the human must do (an agent can't): buy or pick a domain and create DNS records
+(`fleet.example.com`, optionally `pool.example.com`, pointing at the host's public IP), forward TCP
+443 (and 80 for the Let's Encrypt HTTP challenge) on the router or cloud firewall to the host, and
+choose the email address for Let's Encrypt.
+
+There are two ways to proxy the fleet server:
+
+- **2a. TLS passthrough** (SNI routing): the proxy reads only the requested host name and forwards
+  the encrypted connection. The server's own certificate reaches the client, so the default pinned
+  join codes keep working. No Let's Encrypt certificate is needed for the fleet, and the proxy
+  can't see or filter requests.
+- **2b. TLS termination**: the proxy holds a public (Let's Encrypt) certificate, decrypts, and
+  forwards to the fleet server over HTTPS. Clients then see the proxy's certificate, so make join
+  codes with `--trust system`: they verify the system's certificate authorities and the host name
+  instead of a pin. The proxy can rate limit and filter paths.
+
+The pool's inference paths are plain HTTP behind the proxy, so they always use termination (2b).
+
+### 2a. TLS passthrough (pinned codes keep working)
+
+Advertise the public name so it is in the certificate, and keep the server on loopback:
+
+```sh
+pooltime server service install --advertise fleet.example.com
+```
+
+Traefik, dynamic configuration (file provider):
+
+```yaml
+tcp:
+  routers:
+    pooltime-fleet:
+      entryPoints: [websecure]
+      rule: "HostSNI(`fleet.example.com`)"
+      service: pooltime-fleet
+      tls:
+        passthrough: true
+  services:
+    pooltime-fleet:
+      loadBalancer:
+        servers:
+          - address: "127.0.0.1:3470"
+```
+
+nginx (`stream` block, which owns port 443; send other names to your HTTPS sites on another port):
+
+```nginx
+stream {
+    map $ssl_preread_server_name $tls_backend {
+        fleet.example.com 127.0.0.1:3470;
+        default           127.0.0.1:8443;
+    }
+    server {
+        listen 443;
+        ssl_preread on;
+        proxy_pass $tls_backend;
+        proxy_timeout 1h;
+    }
+}
+```
+
+Caddy needs the `caddy-l4` plugin for passthrough; use Traefik or nginx, or path 2b.
+
+Join codes name the public URL (port 443) and stay pinned:
+
+```sh
+pooltime server add-machine mini-2 --url https://fleet.example.com
+pooltime server add-view phone --admin --qr --url https://fleet.example.com
+```
+
+### 2b. Terminate TLS at the proxy (Let's Encrypt) and `--trust system`
+
+The proxy forwards to `https://127.0.0.1:3470` and must trust the fleet server's self-signed
+certificate. Copy the certificate (public, not the key) where the proxy can read it, and copy it
+again if you ever change `--advertise`:
+
+```sh
+cp ~/.pooltime/fleet/tls/cert.pem /etc/traefik/pooltime-fleet.pem
+```
+
+The certificate always names `localhost` and `127.0.0.1`, so the proxy verifies it with server name
+`localhost`. Settings the fleet needs from any proxy:
+
+- **Streaming:** `/fleet/v1/events` and `/fleet/v1/sessions/*/transcript` are server-sent events
+  (keepalive every 15 s), and agents long-poll `/fleet/v1/commands` for 25 s. Turn response
+  buffering off and allow reads of at least a few minutes. Don't compress `text/event-stream`.
+- **Uploads:** pasted images and command results are up to 64 MiB; allow that request body size
+  and enough time to read it.
+- **Chat:** an admin's chat goes through `/fleet/v1/pool/v1/messages`, a stream that can last up to
+  the pool's `request_timeout` (15 minutes by default).
+
+Join codes:
+
+```sh
+pooltime server add-machine mini-2 --trust system --url https://fleet.example.com
+pooltime server add-view laptop --trust system --url https://fleet.example.com
+pooltime server add-view phone --admin --qr --trust system --url https://fleet.example.com
+```
+
+These codes start with `ptj2.`. `--trust system` is new after pooltime 1.6.0; agents, views and
+phone app builds from before it refuse these codes, so upgrade them first.
+
+#### Traefik
+
+pooltime runs on the host, not in a container, so its routes go in Traefik's file provider (alongside
+the Docker provider, if you use it for other services). Docker Compose on Linux, with host
+networking so Traefik reaches `127.0.0.1`:
+
+```yaml
+# compose.yaml
+services:
+  traefik:
+    image: traefik:v3
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.websecure.transport.respondingTimeouts.readTimeout=300s
+      - --providers.file.filename=/etc/traefik/dynamic.yml
+      - --certificatesresolvers.letsencrypt.acme.email=user@example.com
+      - --certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
+    volumes:
+      - ./dynamic.yml:/etc/traefik/dynamic.yml:ro
+      - ./pooltime-fleet.pem:/etc/traefik/pooltime-fleet.pem:ro
+      - ./letsencrypt:/letsencrypt
+```
+
+On macOS, run the Traefik binary instead (`brew install traefik`) with the same options in a static
+`traefik.yml`:
+
+```yaml
+# traefik.yml
+entryPoints:
+  web:
+    address: ":80"
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+  websecure:
+    address: ":443"
+    transport:
+      respondingTimeouts:
+        readTimeout: 300s
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yml
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      email: user@example.com
+      storage: /etc/traefik/acme.json
+      httpChallenge:
+        entryPoint: web
+```
+
+The routes (`dynamic.yml`):
+
+```yaml
+http:
+  routers:
+    pooltime-fleet:
+      entryPoints: [websecure]
+      rule: "Host(`fleet.example.com`) && PathPrefix(`/fleet/v1/`)"
+      service: pooltime-fleet
+      middlewares: [pooltime-ratelimit]
+      tls:
+        certResolver: letsencrypt
+    # Only if remote machines use the pool's inference (see below).
+    pooltime-pool:
+      entryPoints: [websecure]
+      rule: "Host(`pool.example.com`) && PathPrefix(`/v1/`)"
+      service: pooltime-pool
+      middlewares: [pooltime-ratelimit]
+      tls:
+        certResolver: letsencrypt
+  middlewares:
+    pooltime-ratelimit:
+      rateLimit:
+        average: 20     # requests per second per client IP; agents behind one NAT share it
+        burst: 100
+  services:
+    pooltime-fleet:
+      loadBalancer:
+        serversTransport: pooltime-fleet
+        servers:
+          - url: "https://127.0.0.1:3470"
+    pooltime-pool:
+      loadBalancer:
+        passHostHeader: false    # the pool on loopback accepts only a loopback Host
+        servers:
+          - url: "http://127.0.0.1:3460"
+  serversTransports:
+    pooltime-fleet:
+      serverName: "localhost"
+      rootCAs:
+        - /etc/traefik/pooltime-fleet.pem
+```
+
+Requests for any other path on these names get Traefik's 404, so the dashboard and management API
+stay unreachable. Traefik flushes server-sent events as they arrive; don't add the `buffering` or
+`compress` middleware to these routers.
+
+#### Caddy
+
+Caddy gets Let's Encrypt certificates on its own:
+
+```caddyfile
+fleet.example.com {
+	handle /fleet/v1/* {
+		reverse_proxy https://127.0.0.1:3470 {
+			transport http {
+				tls_trust_pool file /etc/caddy/pooltime-fleet.pem
+				tls_server_name localhost
+			}
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+# Only if remote machines use the pool's inference.
+pool.example.com {
+	handle /v1/* {
+		reverse_proxy 127.0.0.1:3460 {
+			header_up Host {upstream_hostport}
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+```
+
+#### nginx
+
+With certificates from certbot:
+
+```nginx
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name fleet.example.com;
+    ssl_certificate     /etc/letsencrypt/live/fleet.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/fleet.example.com/privkey.pem;
+    client_max_body_size 64m;
+
+    location /fleet/v1/ {
+        limit_req zone=pooltime burst=100 nodelay;
+        proxy_pass https://127.0.0.1:3470;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate /etc/nginx/pooltime-fleet.pem;
+        proxy_ssl_name localhost;
+        proxy_ssl_server_name on;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 20m;
+        proxy_send_timeout 20m;
+    }
+    location / {
+        return 404;
+    }
+}
+
+# Only if remote machines use the pool's inference.
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name pool.example.com;
+    ssl_certificate     /etc/letsencrypt/live/pool.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/pool.example.com/privkey.pem;
+    client_max_body_size 64m;
+
+    location /v1/ {
+        limit_req zone=pooltime burst=100 nodelay;
+        proxy_pass http://127.0.0.1:3460;
+        proxy_http_version 1.1;
+        proxy_set_header Host 127.0.0.1:3460;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 20m;
+    }
+    location / {
+        return 404;
+    }
+}
+```
+
+and in the `http` block: `limit_req_zone $binary_remote_addr zone=pooltime:10m rate=20r/s;`.
+nginx's default `client_max_body_size` (1 MiB) and `proxy_read_timeout` (60 s) are too small for
+the fleet.
+
+#### The pool's inference behind the proxy
+
+Only needed when remote fleet machines should use your pool; the phone doesn't need it. The pool
+stays on loopback; the proxy sends it a loopback `Host` (above). Then:
+
+1. **Make sure the pool has a `proxy_key`.** A loopback pool without one accepts any request,
+   and behind a proxy that means anyone on the internet. `pooltime connect` creates the key; check
+   without printing it: `grep -c '^proxy_key' ~/.pooltime/config.toml` must print `1`.
+2. Point joining machines at it, then `pooltime service restart`:
+
+   ```toml
+   [fleet]
+   inference_url = "https://pool.example.com"
+   ```
+
+   Each machine that joins gets its own key, which `pooltime server revoke NAME` takes away.
+
+The pool refuses any request with an `Origin` header on `/v1/*`, so browsers can't use it; don't
+strip that header at the proxy.
+
+## What is safe to expose
+
+| Path | On a mesh VPN | On the public internet |
+|---|---|---|
+| fleet `/fleet/v1/*` | yes | yes, behind a proxy with rate limiting, pooltime kept up to date |
+| pool `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models` | yes, with `proxy_key` | only behind TLS, with `proxy_key` set, rate limited |
+| pool `/health` | harmless | no need: leave it off the proxy |
+| pool `/`, `/assets/*`, `/api/*`, `/mcp` | no | **never** |
+
+The dashboard and management API answer only to a `127.0.0.1` / `localhost` `Host`. To use the
+dashboard of a remote pool, tunnel it over SSH and unlock it with a one-time code:
+
+```sh
+ssh -L 3460:127.0.0.1:3460 me@mini-1    # then open http://127.0.0.1:3460/ on this machine
+pooltime unlock                         # on mini-1; type the code into the Unlock field
+```
+
+An admin view can also check the remote pool from the terminal: `pooltime view status`.
+
+## Verify
+
+From a device that is **not** the host (on the tailnet for path 1, anywhere for path 2):
+
+```sh
+# Fleet server reachable: 401 means it answered and wants a token.
+curl -sk -o /dev/null -w '%{http_code}\n' -H 'x-pooltime-fleet: 1' https://mini-1.example-tailnet.ts.net:3470/fleet/v1/sessions
+# Path 2b: no -k, so curl also checks the public certificate.
+curl -s -o /dev/null -w '%{http_code}\n' -H 'x-pooltime-fleet: 1' https://fleet.example.com/fleet/v1/sessions
+# The dashboard must not be reachable through the proxy: expect 404.
+curl -s -o /dev/null -w '%{http_code}\n' https://fleet.example.com/
+curl -s -o /dev/null -w '%{http_code}\n' https://pool.example.com/api/v1/status
+# Inference needs a key: 401 without one.
+curl -s -o /dev/null -w '%{http_code}\n' -X POST https://pool.example.com/v1/messages
+```
+
+Then join for real and look:
+
+- a machine: `pooltime agent join <code>`, `pooltime agent run`, and it shows up in
+  `pooltime view` on another machine;
+- a view: `pooltime view join <code>`, then `pooltime view --json` prints the fleet's machines and
+  sessions;
+- the phone: scan the code (`--qr`), and the Sessions tab fills in, on mobile data too (Wi-Fi off).
+
+## Roll back
+
+- **Tailscale:** `tailscale serve --tcp=3470 off` (or `tailscale serve reset`); reinstall the
+  server service without `--bind`; set `host` back to `"127.0.0.1"` and remove `inference_url`,
+  then `pooltime service install`.
+- **Reverse proxy:** remove the routers / server blocks (or stop the proxy), close 443/80 on the
+  router, delete the DNS records.
+- **Devices:** `pooltime server revoke NAME` for every machine, view and phone that joined through
+  the old address. If they should stay, join them again with codes for the new address: a changed
+  `--advertise` list makes a new certificate.
+- On a device that should leave: `pooltime agent service uninstall` and delete
+  `~/.pooltime/fleet/agent.toml`, or delete `view.toml`; in the app, **Leave this fleet**.
+
+## For coding agents
+
+Setting this up for a user? Follow this decision tree, and stop to ask the human where it says so.
+Never print tokens, join codes meant for other devices, `~/.pooltime/run/*.key`, `proxy_key` or
+`config.toml` contents.
+
+1. **Ask what they want reachable:** only the fleet and phone (most people), or also the pool's
+   inference for remote machines.
+2. **Detect Tailscale:** `tailscale status --json`. If it succeeds and `.BackendState` is
+   `"Running"`, use path 1: read `.Self.DNSName` (drop the final dot) and
+   `tailscale ip -4`. If Tailscale is installed but not running or logged out, ask the human to
+   sign in (`tailscale up` opens a browser). If it is not installed, ask whether they want it
+   (recommended) or a reverse proxy with a domain.
+3. **Path 1 commands:** `pooltime server service install --advertise <dnsname>` and
+   `tailscale serve --bg --tcp=3470 tcp://localhost:3470`; or the `[fleet]` keys in config.toml
+   with `pooltime service restart` when the fleet server runs inside the pool (needed for the
+   phone's chat and pool tabs). For inference: `host = "<tailscale ip>"`, `[fleet] inference_url`,
+   then `pooltime service install`. Offer the ACL snippet; the human applies it in the admin
+   console.
+4. **Path 2:** ask for the domain, the Let's Encrypt email, and whether they already run Traefik,
+   Caddy or nginx (use theirs). Ask the human to create the DNS records and forward ports 443/80;
+   you can't. Prefer Traefik with Docker Compose on Linux (`network_mode: host`) or the Traefik
+   binary on macOS. Default to 2b (termination, `--trust system`) unless they want no public
+   certificate, then 2a. For inference, first check `grep -c '^proxy_key' ~/.pooltime/config.toml`
+   prints `1`.
+5. **Verify** with the `curl` checks above from another device (ask the human for one if you only
+   have the host), then a real join. Have the human scan the phone code themselves.
+6. **Roll back** with the steps above if any check fails and they don't want to debug it.

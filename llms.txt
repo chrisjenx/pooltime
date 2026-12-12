@@ -171,6 +171,37 @@ Start `claude` in a connected profile; nothing else to configure. For the dashbo
 to run `pooltime open` (its URL holds the local key). `pooltime disconnect` restores the profiles'
 own settings; `pooltime service uninstall` disconnects every profile and removes the service.
 
+## 8. Optional: fleet, phone app and remote access
+
+Only if the user asks for sessions on several machines, the phone app, or reaching the pool away
+from home. Fleet mode: https://github.com/chrisjenx/pooltime/blob/main/docs/fleet.md. Phone app:
+https://github.com/chrisjenx/pooltime/blob/main/docs/mobile.md.
+
+Join codes (`pooltime server add-machine NAME`, `pooltime server add-view NAME [--admin] [--qr]`)
+grant access to the fleet for whoever holds them within 10 minutes. Hand each code only to the
+device it is for (run `pooltime agent join` / `pooltime view join` there yourself, or let the user
+scan the `--qr` code on the phone); never put codes in logs, commits, issues or PRs.
+
+Remote access decision tree (full commands, configs and verification:
+https://github.com/chrisjenx/pooltime/blob/main/docs/remote-access.md#for-coding-agents):
+
+1. Ask what must be reachable: the fleet server and phone (most users), and/or the pool's inference
+   for remote machines. Never expose the dashboard, management API or MCP (`/`, `/api/*`,
+   `/assets/*`, `/mcp`).
+2. `tailscale status --json`: if `.BackendState` is `"Running"`, use Tailscale. Fleet server:
+   `pooltime server service install --advertise <.Self.DNSName without the final dot>` and
+   `tailscale serve --bg --tcp=3470 tcp://localhost:3470`. Join codes then default to that name and
+   stay pinned. If Tailscale is installed but logged out, the human must run `tailscale up` and sign
+   in in a browser.
+3. No mesh VPN and the user has (or wants) a domain: a reverse proxy, Traefik preferred. The human
+   must create the DNS records, forward ports 443/80 and choose the Let's Encrypt email. With TLS
+   terminated at the proxy, make join codes with `--trust system --url https://<domain>`; with TLS
+   passthrough (SNI), keep the default pinned codes with `--url https://<domain>`.
+4. Exposing the pool's inference anywhere but loopback needs a `proxy_key`: check
+   `grep -c '^proxy_key' ~/.pooltime/config.toml` prints 1, never print the key.
+5. Verify from another device (`curl` checks in the doc, then `pooltime view --json` after a view
+   join); roll back with the doc's steps if a check fails.
+
 ## Commands
 
 ```sh run
@@ -187,4 +218,7 @@ pooltime accounts --help
 - Claude Code profiles: https://github.com/chrisjenx/pooltime/blob/main/docs/profiles.md
 - Debugging: https://github.com/chrisjenx/pooltime/blob/main/docs/debugging.md
 - Configuration: https://github.com/chrisjenx/pooltime/blob/main/docs/configuration.md
+- Fleet mode: https://github.com/chrisjenx/pooltime/blob/main/docs/fleet.md
+- Phone app: https://github.com/chrisjenx/pooltime/blob/main/docs/mobile.md
+- Remote access (Tailscale, reverse proxy): https://github.com/chrisjenx/pooltime/blob/main/docs/remote-access.md
 - Migrating from bro: https://github.com/chrisjenx/pooltime/blob/main/docs/migrating-from-bro.md

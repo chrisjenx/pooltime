@@ -598,7 +598,8 @@ picked at each server start, so an id from before a server restart is never reus
     on the server host.
   A view token can't report; a machine token can't start or list sessions.
 - **Bind address.** The server binds 127.0.0.1 unless you pass `--bind`. Prefer a private network
-  or overlay (Tailscale, WireGuard) over the open internet.
+  or overlay (Tailscale, WireGuard) over the open internet. [Remote access](remote-access.md)
+  covers Tailscale and reverse proxies step by step.
 - **Opening sessions** uses your own SSH (keys, Tailscale SSH or OpenSSH). The server never sees
   that traffic. The view runs the SSH target and Claude Code command a machine reports, with your
   keys: only join machines you trust. A target that isn't a plain `[user@]host` is refused, and so
