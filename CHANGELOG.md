@@ -1,9 +1,17 @@
 # Changelog
 
-## Unreleased
+## 1.6.0 - 2026-12-12
 
 ### Added
 
+- pooltime for Android and iOS (preview, `apps/mobile`, `docs/mobile.md`): a phone app that joins
+  the fleet as a view (scan or paste a join code; the server's certificate is pinned, the token
+  kept in the Keystore or Keychain). Sessions from every machine, live: the session screen is its
+  transcript, streamed as it happens, with Claude Code's tools drawn natively (commands and output,
+  edits as diffs, todo lists, subagents, questions as a sheet you answer with a tap), a composer
+  with `/` commands and `@` mentions, image attach, and linked files opened in the app. Start,
+  stop, pin and rename sessions. Chat with Claude through the pool (admin views), pool status and
+  runway, and a notification when a session starts waiting while the app is open.
 - `pooltime server add-view NAME --qr` also draws the join code as a terminal QR code (on
   stderr; stdout still has only the code), for the phone app to scan.
 - The fleet server's pool passthrough accepts chat inference from admin tokens:
@@ -17,6 +25,11 @@
   view watches; no polling across the network), `…/transcript_page` pages back (and into
   subagents), `…/files?q=` lists the session folder's files for `@` mentions. Messages are
   masked like peek and capped.
+
+### Fixed
+
+- A plugin's last log lines (its goodbye, or why it crashed) are written to its log before the
+  host reports it stopped; they could be lost before.
 
 ## 1.5.0 - 2026-12-11
 
