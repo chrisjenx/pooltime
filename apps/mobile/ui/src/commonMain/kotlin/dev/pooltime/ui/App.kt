@@ -78,7 +78,9 @@ fun PooltimeApp() {
     val settings by koinInject<SettingsRepository>().settings.collectAsStateWithLifecycle()
     val creds by koinInject<ConnectionRepository>().credentials.collectAsStateWithLifecycle()
     PooltimeTheme(settings.theme) {
-        if (creds == null) OnboardingScreen() else Main()
+        androidx.compose.runtime.CompositionLocalProvider(dev.pooltime.ui.platform.LocalVoiceInput provides settings.voice) {
+            if (creds == null) OnboardingScreen() else Main()
+        }
     }
 }
 

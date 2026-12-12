@@ -64,6 +64,9 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import dev.pooltime.ui.components.focusOnShow
 import dev.pooltime.ui.components.ComposerField
+import dev.pooltime.ui.components.ComposerActions
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.widthIn
 import dev.pooltime.ui.components.FullScreenEditor
 import dev.pooltime.ui.components.TabletopSplit
 import dev.pooltime.ui.components.imeVisible
@@ -253,6 +256,17 @@ fun ChatScreen(conversationId: String, onBack: () -> Unit) {
             onStop = { haptics.confirm(); vm.stop() },
             onSend = { haptics.confirm(); follow = true; vm.send() },
             modifier = mod,
+            extra = {
+                // The model, next to attach: the top bar's model line goes while typing.
+                if (typing) {
+                    Box {
+                        TextButton(onClick = { modelMenu = true }, modifier = Modifier.widthIn(max = 180.dp)) {
+                            Text(conv?.model.orEmpty(), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        ModelMenu(modelMenu, models, onPick = { vm.setModel(it); modelMenu = false }, onDismiss = { modelMenu = false })
+                    }
+                }
+            },
         )
     }
     val screen: @Composable (Boolean) -> Unit = { withComposer ->
@@ -270,18 +284,7 @@ fun ChatScreen(conversationId: String, onBack: () -> Unit) {
                                             Text(conv?.model ?: "", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                                             Icon(Icons.Default.ArrowDropDown, "Model", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
                                         }
-                                        DropdownMenu(modelMenu, { modelMenu = false }) {
-                                            when {
-                                                models.loading -> DropdownMenuItem(text = { Text("Loading models…") }, onClick = {})
-                                                models.error != null -> DropdownMenuItem(text = { Text(models.error!!) }, onClick = { modelMenu = false })
-                                                else -> models.models.forEach { m ->
-                                                    DropdownMenuItem(
-                                                        text = { Text(m.displayName.ifBlank { m.id }) },
-                                                        onClick = { vm.setModel(m.id); modelMenu = false },
-                                                    )
-                                                }
-                                            }
-                                        }
+                                        ModelMenu(modelMenu, models, onPick = { vm.setModel(it); modelMenu = false }, onDismiss = { modelMenu = false })
                                     }
                                 }
                             }
@@ -414,6 +417,7 @@ private fun ChatComposer(
     onStop: () -> Unit,
     onSend: () -> Unit,
     modifier: Modifier = Modifier,
+    extra: @Composable RowScope.() -> Unit = {},
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     val canSend = value.text.isNotBlank() || images > 0
@@ -436,19 +440,39 @@ private fun ChatComposer(
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(start = Spacing.xs, end = Spacing.s, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.Bottom) {
-                IconButton(onClick = onAttach) { Icon(Icons.Default.Add, "Attach a photo") }
-                ComposerField(value, onValue, "Message Claude", enabled = true, onExpand = { expanded = true }, modifier = Modifier.weight(1f).padding(horizontal = 4.dp))
-                if (value.text.isBlank()) DictateButton(value, onValue)
-                if (streaming) {
-                    FilledIconButton(onClick = onStop) { Box(Modifier.size(14.dp).padding(1.dp)) { Surface(color = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.fillMaxSize()) {} } }
-                } else {
-                    FilledIconButton(onClick = onSend, enabled = canSend) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
-                }
-            }
+            // The field takes the whole width; the buttons sit in a slim row under it (D52).
+            ComposerField(value, onValue, "Message Claude", enabled = true, onExpand = { expanded = true })
+            ComposerActions(
+                start = {
+                    IconButton(onClick = onAttach) { Icon(Icons.Default.Add, "Attach a photo") }
+                    if (value.text.isBlank()) DictateButton(value, onValue)
+                    extra()
+                },
+                end = {
+                    if (streaming) {
+                        FilledIconButton(onClick = onStop, modifier = Modifier.size(40.dp)) { Box(Modifier.size(14.dp).padding(1.dp)) { Surface(color = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.fillMaxSize()) {} } }
+                    } else {
+                        FilledIconButton(onClick = onSend, enabled = canSend, modifier = Modifier.size(40.dp)) { Icon(Icons.AutoMirrored.Filled.Send, "Send", Modifier.size(20.dp)) }
+                    }
+                },
+            )
         }
     }
     if (expanded) {
         FullScreenEditor("Message", value, onValue, canSend && !streaming, onSend = { expanded = false; onSend() }, onClose = { expanded = false })
+    }
+}
+
+/** The model picker's menu: the pool's models, or why there are none. */
+@Composable
+private fun ModelMenu(open: Boolean, models: dev.pooltime.core.vm.ModelsUi, onPick: (String) -> Unit, onDismiss: () -> Unit) {
+    DropdownMenu(open, onDismiss) {
+        when {
+            models.loading -> DropdownMenuItem(text = { Text("Loading models…") }, onClick = {})
+            models.error != null -> DropdownMenuItem(text = { Text(models.error!!) }, onClick = onDismiss)
+            else -> models.models.forEach { m ->
+                DropdownMenuItem(text = { Text(m.displayName.ifBlank { m.id }) }, onClick = { onPick(m.id) })
+            }
+        }
     }
 }

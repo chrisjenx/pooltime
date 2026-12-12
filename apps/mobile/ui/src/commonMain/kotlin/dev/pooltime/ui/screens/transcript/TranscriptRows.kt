@@ -175,7 +175,8 @@ private fun ResultText(call: ToolCall, maxLines: Int = 40, lang: String = "") {
     val r = call.result ?: return
     if (r.text.isBlank() && r.images == 0) return
     if (r.isError) {
-        Text(r.text, style = Mono, color = MaterialTheme.colorScheme.error, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+        // Output keeps its lines whole and scrolls sideways, like a code block.
+        Text(r.text, style = Mono, color = MaterialTheme.colorScheme.error, maxLines = maxLines, softWrap = false, modifier = Modifier.horizontalScroll(rememberScrollState()))
     } else if (r.text.isNotBlank()) {
         CodeBlock(r.text + if (r.truncated) "\n…" else "", lang, maxLines = maxLines)
     }

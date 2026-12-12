@@ -4,6 +4,8 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -81,9 +83,10 @@ fun windowShare(fraction: Float, max: Dp, min: Dp = 72.dp): Dp {
 private const val COMPOSER_MAX_FRACTION = 0.4f
 
 /**
- * The text box of a composer: no outline or label padding, grows with its text up to 40 % of the
- * window height above the keyboard, then scrolls; [onExpand] (shown once there are a few lines) opens the full-screen
- * editor on the same text.
+ * The text box of a composer, as in the Claude and ChatGPT apps: the full width, no outline or box,
+ * small insets; it grows with its text up to 40 % of the window height above the keyboard, then
+ * scrolls. [onExpand] (shown once there are a few lines) opens the full-screen editor on the same
+ * text. The buttons go in a [ComposerActions] row under it.
  */
 @Composable
 fun ComposerField(
@@ -98,40 +101,55 @@ fun ComposerField(
     // window left the conversation a sliver.
     val maxHeight = windowShare(COMPOSER_MAX_FRACTION, max = Dp.Infinity, min = 96.dp)
     var lines by remember { mutableIntStateOf(1) }
-    Surface(
-        shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        modifier = modifier,
-    ) {
-        Box {
-            BasicTextField(
-                value = value,
-                onValueChange = onValue,
-                enabled = enabled,
-                textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                onTextLayout = { lines = it.lineCount },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp, max = maxHeight)
-                    .padding(start = 14.dp, end = if (onExpand != null && lines >= 3) 40.dp else 14.dp, top = 10.dp, bottom = 10.dp),
-                decorationBox = { inner ->
-                    Box(contentAlignment = Alignment.CenterStart) {
-                        if (value.text.isEmpty()) {
-                            Text(hint, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        inner()
+    val expand = onExpand != null && lines >= 3
+    Box(modifier.fillMaxWidth()) {
+        BasicTextField(
+            value = value,
+            onValueChange = onValue,
+            enabled = enabled,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+            onTextLayout = { lines = it.lineCount },
+            modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp, max = maxHeight).testTag(COMPOSER_FIELD)
+                .padding(start = Spacing.l, end = if (expand) 44.dp else Spacing.l, top = 10.dp, bottom = 2.dp),
+            decorationBox = { inner ->
+                Box(contentAlignment = Alignment.CenterStart) {
+                    if (value.text.isEmpty()) {
+                        Text(hint, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                },
-            )
-            if (onExpand != null && lines >= 3) {
-                // Exactly as wide as the text's end padding, so it never sits over the text.
-                Box(
-                    Modifier.align(Alignment.TopEnd).padding(top = Spacing.xs, end = Spacing.xs).size(36.dp).clip(CircleShape)
-                        .clickable(onClick = onExpand).semantics { contentDescription = "Expand the editor" },
-                    contentAlignment = Alignment.Center,
-                ) { Text("⤢", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            }
+                    inner()
+                }
+            },
+        )
+        if (expand) {
+            // Exactly as wide as the text's end padding, so it never sits over the text.
+            Box(
+                Modifier.align(Alignment.TopEnd).padding(top = Spacing.xs, end = Spacing.xs).size(40.dp).clip(CircleShape)
+                    .clickable(onClick = onExpand!!).semantics { contentDescription = "Expand the editor" },
+                contentAlignment = Alignment.Center,
+            ) { Text("⤢", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         }
+    }
+}
+
+/** Test tags of a composer's parts, for the layout tests. */
+const val COMPOSER_FIELD = "composer-field"
+const val COMPOSER_ACTIONS = "composer-actions"
+
+/**
+ * The slim row under a [ComposerField]: attach, the mic and extras at the [start], send at the [end].
+ * Its buttons keep 48 dp touch targets; the row adds no padding of its own above or below them.
+ */
+@Composable
+fun ComposerActions(start: @Composable RowScope.() -> Unit, end: @Composable RowScope.() -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(start = Spacing.xs, end = Spacing.s).testTag(COMPOSER_ACTIONS),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        start()
+        Spacer(Modifier.weight(1f))
+        end()
     }
 }
 

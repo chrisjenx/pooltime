@@ -131,30 +131,127 @@ fun questionsOf(input: JsonObject): List<Question> =
     }
 
 /**
- * The reply that answers [questions]: for each question its chosen labels (or the free text typed
- * as "Other"), one line per question, prefixed with its header when there are several.
+ * What is picked on a question card, per question index: option labels, and whether "Other" is
+ * chosen with its text. A single-select question has one choice: an option or "Other", as in
+ * Claude Code's own question dialog.
  */
-fun answerText(questions: List<Question>, chosen: Map<Int, Set<String>>, other: Map<Int, String>): String =
-    questions.mapIndexedNotNull { i, q ->
+data class Picks(
+    val chosen: Map<Int, Set<String>> = emptyMap(),
+    val otherOn: Set<Int> = emptySet(),
+    val other: Map<Int, String> = emptyMap(),
+) {
+    fun toggle(q: Question, i: Int, label: String): Picks {
+        val cur = chosen[i].orEmpty()
+        return if (q.multiSelect) copy(chosen = chosen + (i to (if (label in cur) cur - label else cur + label)))
+        else copy(chosen = chosen + (i to setOf(label)), otherOn = otherOn - i)
+    }
+
+    fun toggleOther(q: Question, i: Int): Picks =
+        if (q.multiSelect) copy(otherOn = if (i in otherOn) otherOn - i else otherOn + i)
+        else copy(otherOn = otherOn + i, chosen = chosen - i)
+
+    /** Typing in "Other" chooses it. */
+    fun typeOther(q: Question, i: Int, text: String): Picks {
+        val on = if (text.isBlank() && q.multiSelect) this else toggleOn(q, i)
+        return on.copy(other = other + (i to text))
+    }
+
+    private fun toggleOn(q: Question, i: Int): Picks = if (i in otherOn) this else toggleOther(q, i)
+
+    fun isChosen(i: Int, label: String): Boolean = label in chosen[i].orEmpty()
+    fun isOther(i: Int): Boolean = i in otherOn
+
+    /** The answer to question [i], or null when it has none yet. */
+    fun answer(q: Question, i: Int): String? {
         val picks = q.options.map { it.label }.filter { it in chosen[i].orEmpty() }
-        val free = other[i]?.trim().orEmpty()
-        val answer = (picks + listOfNotNull(free.ifEmpty { null })).joinToString(", ")
-        if (answer.isEmpty()) null
-        else if (questions.size == 1) answer
+        val free = other[i]?.trim().orEmpty().takeIf { i in otherOn && it.isNotEmpty() }
+        return (picks + listOfNotNull(free)).joinToString(", ").ifEmpty { null }
+    }
+
+    fun complete(questions: List<Question>): Boolean = questions.indices.all { answer(questions[it], it) != null }
+}
+
+/**
+ * The reply that answers [questions]: for each question its chosen labels (and the text typed as
+ * "Other"); one line per question, prefixed with its header (or the question) when there are
+ * several. Sent as the session's next message, which is the only input path a phone has.
+ */
+fun answerText(questions: List<Question>, picks: Picks): String =
+    questions.mapIndexedNotNull { i, q ->
+        val answer = picks.answer(q, i) ?: return@mapIndexedNotNull null
+        if (questions.size == 1) answer
         else "${q.header?.takeIf { it.isNotBlank() } ?: q.question}: $answer"
     }.joinToString("\n")
 
-/** The newest `AskUserQuestion` still waiting for an answer, if any. */
-fun openQuestion(items: List<Item>): ToolCall? =
-    items.lastOrNull { it is Item.Tool && it.call.kind == ToolKind.AskUserQuestion }
-        ?.let { (it as Item.Tool).call }
-        ?.takeIf { it.running }
+/** [answerText] for picks given as plain maps ("Other" counts when it has text). */
+fun answerText(questions: List<Question>, chosen: Map<Int, Set<String>>, other: Map<Int, String>): String =
+    answerText(questions, Picks(chosen, other.filterValues { it.isNotBlank() }.keys, other))
 
-/** The newest `ExitPlanMode` still waiting for approval, if any. */
-fun openPlan(items: List<Item>): ToolCall? =
-    items.lastOrNull { it is Item.Tool && it.call.kind == ToolKind.ExitPlanMode }
-        ?.let { (it as Item.Tool).call }
-        ?.takeIf { it.running }
+/**
+ * The newest `AskUserQuestion` still waiting for an answer, if any: no result yet, and nothing
+ * after it that only an answer lets happen (a message from the user, or a finished tool call).
+ */
+fun openQuestion(items: List<Item>): ToolCall? = openCall(items, ToolKind.AskUserQuestion)
+
+/** The newest `ExitPlanMode` still waiting for approval, if any (as [openQuestion]). */
+fun openPlan(items: List<Item>): ToolCall? = openCall(items, ToolKind.ExitPlanMode)
+
+private fun openCall(items: List<Item>, kind: ToolKind): ToolCall? {
+    val at = items.indexOfLast { it is Item.Tool && it.call.kind == kind }
+    if (at < 0) return null
+    val call = (items[at] as Item.Tool).call
+    if (!call.running) return null
+    val moved = items.subList(at + 1, items.size).any { it is Item.UserText || (it is Item.Tool && !it.call.running) }
+    return call.takeUnless { moved }
+}
+
+// --- Choices written as text ---
+
+private val LIST_ITEM = Regex("""^\s*(?:\d{1,2}[.)]|[-*•]|[A-Za-z][.)])\s+(.+)$""")
+private val BOLD_LEAD = Regex("""^\*\*(.+?)\*\*""")
+private const val MAX_CHOICE = 60
+private val CHOICE_WORDS = Regex("""(?i)\b(which|prefer|choose|pick|options?|approach|go with|either|one of)\b""")
+
+/**
+ * Short options Claude listed in plain text and then asked to pick from (a numbered or bulleted
+ * list next to a closing question), as chip labels; null when [text] does not end that way. A
+ * bold lead (`**Ship it.** because …`) is the label; otherwise the item up to a dash or colon.
+ */
+fun textChoices(text: String): List<String>? {
+    val lines = text.trimEnd().lines()
+    val last = lines.indexOfLast { LIST_ITEM.matches(it) }
+    if (last < 0) return null
+    var first = last
+    while (first > 0 && (LIST_ITEM.matches(lines[first - 1]) || (lines[first - 1].isNotBlank() && lines[first - 1].startsWith("  ")))) first--
+    val items = lines.subList(first, last + 1).filter { LIST_ITEM.matches(it) }
+    if (items.size !in 2..6) return null
+    val after = lines.subList(last + 1, lines.size).filter { it.isNotBlank() && !it.startsWith("  ") }
+    val before = lines.subList(0, first).lastOrNull { it.isNotBlank() }.orEmpty().trim()
+    // A question that asks for a pick comes right after the list (at most two lines), or (ending
+    // in "?") introduces it; a list of findings followed by "Shall I open the PR?" is not a choice.
+    val picky = (after + before).any { CHOICE_WORDS.containsMatchIn(it) }
+    val asks = picky && when {
+        after.isNotEmpty() -> after.size <= 2 && after.last().trim().endsWith("?")
+        else -> before.endsWith("?")
+    }
+    if (!asks) return null
+    val labels = items.map { label(LIST_ITEM.matchEntire(it)!!.groupValues[1]) }
+    if (labels.any { it.isEmpty() || it.length > MAX_CHOICE }) return null
+    return labels.distinct().takeIf { it.size == labels.size }
+}
+
+private fun label(item: String): String {
+    val t = item.trim()
+    BOLD_LEAD.find(t)?.let { return it.groupValues[1].trim().trimEnd('.', ':', ',', ';').trim() }
+    val cut = listOf(" — ", " – ", " - ", ": ").mapNotNull { sep -> t.indexOf(sep).takeIf { it > 0 } }.minOrNull()
+    return (if (cut != null) t.substring(0, cut) else t).replace("**", "").replace("`", "").trim().trimEnd('.', '?', ':').trim()
+}
+
+/** [textChoices] of the conversation's last message, when Claude ended its turn with it. */
+fun closingChoices(items: List<Item>): List<String>? {
+    val last = items.lastOrNull { it !is Item.Thinking } as? Item.AssistantText ?: return null
+    return textChoices(last.text)
+}
 
 // --- TodoWrite ---
 

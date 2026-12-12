@@ -11,6 +11,24 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.isOn
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.isSelectable
+import androidx.compose.ui.test.isSelected
+import androidx.compose.ui.test.isToggleable
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
+import dev.pooltime.ui.components.CODE_TEXT
+import dev.pooltime.ui.components.COMPOSER_ACTIONS
+import dev.pooltime.ui.components.COMPOSER_FIELD
+import dev.pooltime.ui.screens.transcript.ChoiceChips
+import dev.pooltime.ui.screens.transcript.QuestionCard
+import kotlinx.serialization.json.Json
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -146,10 +164,97 @@ class LayoutTest {
         shot("table-fs2")
     }
 
+
+    @Test
+    fun composerFieldTakesTheWidthAndButtonsSitUnderIt() {
+        show { Box(Modifier.width(360.dp)) { composer(images = 0, Modifier.testTag("composer"), text = "Hello") } }
+        val field = rule.onNodeWithTag(COMPOSER_FIELD).getUnclippedBoundsInRoot()
+        val actions = rule.onNodeWithTag(COMPOSER_ACTIONS).getUnclippedBoundsInRoot()
+        val send = rule.onNodeWithContentDescription("Send").getUnclippedBoundsInRoot()
+        val attach = rule.onNodeWithContentDescription("Attach a photo").getUnclippedBoundsInRoot()
+        // The field spans the composer (its text inset 16 dp a side), with no box or button beside it.
+        assertTrue("field is full width: $field", field.left <= 16.dp && field.right >= 344.dp)
+        assertTrue("buttons are under the field: $actions vs $field", actions.top >= field.bottom - 1.dp)
+        assertTrue("attach on the left, send on the right: $attach $send", attach.left < 60.dp && send.right >= 300.dp)
+        // A slim row: no taller than a touch target.
+        assertTrue("action row is slim: $actions", actions.bottom - actions.top <= 52.dp)
+        shot("composer-fs2")
+    }
+
+    @Test
+    fun composerFieldGrowsWithItsTextToTheCap() {
+        show { Box(Modifier.width(360.dp)) { composer(images = 0, text = (1..40).joinToString("\n") { "line $it" }) } }
+        val field = rule.onNodeWithTag(COMPOSER_FIELD).getUnclippedBoundsInRoot()
+        // 40 % of a 640 dp window, then it scrolls; and the expand button shows.
+        assertTrue("field grew but stopped at the cap: $field", field.bottom - field.top in 150.dp..260.dp)
+        rule.onNodeWithContentDescription("Expand the editor").assertIsDisplayed()
+    }
+
+    @Test
+    fun singleQuestionIsARadioGroupWithOtherAndSubmit() {
+        var sent: String? = null
+        show { QuestionCard(askCall(multiQuestion = false), busy = false) { sent = it } }
+        rule.onNodeWithText("Submit").assertIsNotEnabled()
+        rule.onNodeWithText("Files").performScrollTo().performClick()
+        rule.onNodeWithText("Memory").performScrollTo().performClick()
+        rule.onAllNodes(isSelectable() and isSelected()).assertCountEquals(1)
+        rule.onNodeWithText("Submit").assertIsEnabled().performClick()
+        assertEquals("Memory", sent)
+        shot("question-single-fs2")
+    }
+
+    @Test
+    fun severalQuestionsGoOneAtATimeAndSubmitAll() {
+        var sent: String? = null
+        show { QuestionCard(askCall(multiQuestion = true), busy = false) { sent = it } }
+        rule.onNodeWithText("SQLite (Recommended)").performScrollTo().performClick()
+        rule.onNodeWithText("Submit").assertIsNotEnabled()
+        rule.onNodeWithText("Next").performClick()
+        // The second question is a multi-select: checkboxes, several at once, and "Other".
+        rule.onNodeWithText("Android").performScrollTo().performClick()
+        rule.onNodeWithText("iOS").performScrollTo().performClick()
+        rule.onAllNodes(isToggleable() and isOn()).assertCountEquals(2)
+        rule.onNodeWithTag("question-other").performScrollTo().performTextInput("Desktop")
+        rule.onNodeWithText("Submit").assertIsEnabled().performClick()
+        assertEquals("Store: SQLite (Recommended)\nPlatforms: Android, iOS, Desktop", sent)
+        shot("question-multi-fs2")
+    }
+
+    @Test
+    fun choiceChipsFillTheReply() {
+        var picked: String? = null
+        show { ChoiceChips(listOf("Warm it at boot", "Lazy load per screen", "Leave it"), enabled = true) { picked = it } }
+        rule.onNodeWithText("Leave it").performScrollTo().performClick()
+        assertEquals("Leave it", picked)
+    }
+
+    @Test
+    fun longCodeLinesDoNotWrapAndScrollSideways() {
+        val long = "val answer = listOf(" + (1..30).joinToString(", ") { "\"item$it\"" } + ")"
+        show { Box(Modifier.width(360.dp)) { MarkdownText("Before\n\n```kotlin\n$long\nshort()\n```\n\nAfter", {}) } }
+        val layouts = mutableListOf<TextLayoutResult>()
+        rule.onNodeWithTag(CODE_TEXT).fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(layouts)
+        // Two source lines, two laid-out lines: the long one is kept whole, wider than the block.
+        assertEquals("code lines", 2, layouts.first().lineCount)
+        assertTrue("the long line is wider than the screen", layouts.first().size.width > with(rule.density) { 360.dp.roundToPx() })
+        rule.onNodeWithTag(CODE_TEXT).assert(hasScrollAction())
+        shot("code-long-line-fs2")
+    }
+
+    private fun askCall(multiQuestion: Boolean): ToolCall {
+        val store = """{"question": "Which store should drafts use?", "header": "Store", "multiSelect": false,
+            "options": [{"label": "SQLite (Recommended)", "description": "Already in the app"},
+                        {"label": "Files", "description": "One per draft"}, {"label": "Memory", "description": "Lost on restart"}]}"""
+        val platforms = """{"question": "Which platforms first?", "header": "Platforms", "multiSelect": true,
+            "options": [{"label": "Android"}, {"label": "iOS"}]}"""
+        val qs = if (multiQuestion) "[$store, $platforms]" else "[$store]"
+        return ToolCall("q1", "AskUserQuestion", Json.parseToJsonElement("""{"questions": $qs}""") as JsonObject, null)
+    }
+
     @Composable
-    private fun composer(images: Int, modifier: Modifier = Modifier) {
+    private fun composer(images: Int, modifier: Modifier = Modifier, text: String = "") {
         Composer(
-            value = TextFieldValue(""),
+            value = TextFieldValue(text),
             onValue = {},
             suggestions = emptyList(),
             onPick = {},

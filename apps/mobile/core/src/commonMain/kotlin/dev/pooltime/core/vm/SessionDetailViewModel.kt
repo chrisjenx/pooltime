@@ -25,6 +25,11 @@ import dev.pooltime.core.transcript.groupTools
 import dev.pooltime.core.transcript.mentionSuggestions
 import dev.pooltime.core.transcript.openPlan
 import dev.pooltime.core.transcript.openQuestion
+import dev.pooltime.core.transcript.closingChoices
+import dev.pooltime.core.sessions.needsInput
+import dev.pooltime.core.sessions.stateGroup
+import dev.pooltime.core.sessions.Group
+import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.transcript.slashSuggestions
 import dev.pooltime.core.transcript.triggerAt
 import kotlinx.coroutines.CancellationException
@@ -74,6 +79,8 @@ data class TranscriptUi(
     val question: ToolCall? = null,
     /** An `ExitPlanMode` waiting for approval. */
     val plan: ToolCall? = null,
+    /** Options Claude listed in its last message and asked to pick from, as tappable chips. */
+    val choices: List<String> = emptyList(),
     val receivedAt: Long = 0,
 )
 
@@ -90,12 +97,17 @@ class SessionDetailViewModel(
     private val answered = MutableStateFlow<Set<String>>(emptySet())
 
     val transcript: StateFlow<TranscriptUi> = combine(transcriptRepo.state, answered, repo.state) { t, done, sessions ->
-        val waiting = sessions.snapshot?.sessions?.firstOrNull { it.sessionId == sessionId }
-            ?.let { it.state == dev.pooltime.core.proto.SessionState.Blocked || it.status == dev.pooltime.core.proto.SessionStatus.Waiting } ?: true
-        Triple(t, done, waiting)
+        Triple(t, done, sessions.snapshot?.sessions?.firstOrNull { it.sessionId == sessionId })
     }
-        .map { (t, done, waiting) ->
+        .map { (t, done, session) ->
             val items = buildItems(t.entries)
+            // A pending question holds Claude Code's turn, but its job file often still says
+            // "working" (not "blocked"), so a running session counts too; a finished one does not.
+            val live = session?.let { needsInput(it) || it.state == SessionState.Working || it.state == SessionState.Unknown } ?: true
+            // Choices in plain text: only once the turn ended (the session waits, idles or is done).
+            val idle = session?.let { stateGroup(it) != Group.Working } ?: false
+            val question = openQuestion(items)?.takeIf { live && it.id !in done }
+            val plan = openPlan(items)?.takeIf { live && it.id !in done }
             TranscriptUi(
                 items = items,
                 rows = groupTools(items),
@@ -105,9 +117,10 @@ class SessionDetailViewModel(
                 loadingOlder = t.loadingOlder,
                 link = t.link,
                 unsupported = t.unsupported,
-                // Only while the session still waits: an answer may not show up in the transcript.
-                question = openQuestion(items)?.takeIf { waiting && it.id !in done },
-                plan = openPlan(items)?.takeIf { waiting && it.id !in done },
+                // Hidden once answered from here: an answer may not show up in the transcript.
+                question = question,
+                plan = plan,
+                choices = if (idle && question == null && plan == null) closingChoices(items).orEmpty() else emptyList(),
                 receivedAt = t.receivedAt,
             )
         }
@@ -199,12 +212,16 @@ class SessionDetailViewModel(
         return text to cursor
     }
 
+    /** A chip of an option Claude listed: it goes in the reply (on a line of its own after any text). */
+    fun useChoice(choice: String) = setReply(withChoice(local.value.reply, choice))
+
     /** Answer the open question (or a plan prompt) with [text], as the session's next message. */
     fun answer(text: String) {
         if (text.isBlank()) return
         val t = transcript.value
         val id = t.question?.id ?: t.plan?.id
-        act("Answer sent", after = { id?.let { i -> answered.update { it + i } } }) { repo.reply(sessionId, text.trim()) }
+        // No "sent" note: the answer shows in the conversation. Errors still do.
+        act(null, after = { id?.let { i -> answered.update { it + i } } }) { repo.reply(sessionId, text.trim()) }
     }
 
     /** A file the transcript links to, from the session's machine. */
@@ -249,8 +266,9 @@ class SessionDetailViewModel(
     fun sendReply() {
         val l = local.value
         if (l.reply.isBlank()) return
-        // The draft goes only once the server took the reply; a failed send keeps it.
-        act("Reply sent", after = {
+        // The draft goes only once the server took the reply; a failed send keeps it. No "sent"
+        // note: the reply shows in the conversation at once. Errors still do.
+        act(null, after = {
             local.update { it.copy(reply = "", images = emptyList()) }
             drafts.clear(draftKey)
         }) {
@@ -267,3 +285,7 @@ class SessionDetailViewModel(
     fun stop() = act("Stopped") { repo.stopSession(sessionId) }
     fun remove() = act("Removed", after = { _closed.tryEmit(Unit) }) { repo.removeSession(sessionId) }
 }
+
+/** [reply] with [choice] put in: the choice alone in an empty reply, else on a new line after it. */
+fun withChoice(reply: String, choice: String): String =
+    if (reply.isBlank()) choice else reply.trimEnd() + "\n" + choice
