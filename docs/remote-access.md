@@ -174,7 +174,10 @@ There are two ways to proxy the fleet server:
 - **2b. TLS termination**: the proxy holds a public (Let's Encrypt) certificate, decrypts, and
   forwards to the fleet server over HTTPS. Clients then see the proxy's certificate, so make join
   codes with `--trust system`: they verify the system's certificate authorities and the host name
-  instead of a pin. The proxy can rate limit and filter paths.
+  instead of a pin. The proxy can rate limit and filter paths. The trade-off: system trust also honours root
+  certificates installed locally on each device, so a corporate TLS-inspection proxy (or anyone
+  who got a root onto the device) could read the token; a pinned code trusts only the server's own
+  certificate. Prefer 2a or a mesh VPN where you can.
 
 The pool's inference paths are plain HTTP behind the proxy, so they always use termination (2b).
 
@@ -559,8 +562,8 @@ Never print tokens, join codes meant for other devices, `~/.pooltime/run/*.key`,
 4. **Path 2:** ask for the domain, the Let's Encrypt email, and whether they already run Traefik,
    Caddy or nginx (use theirs). Ask the human to create the DNS records and forward ports 443/80;
    you can't. Prefer Traefik with Docker Compose on Linux (`network_mode: host`) or the Traefik
-   binary on macOS. Default to 2b (termination, `--trust system`) unless they want no public
-   certificate, then 2a. For inference, first check `grep -c '^proxy_key' ~/.pooltime/config.toml`
+   binary on macOS. Offer 2a (passthrough, pinned codes) or 2b (termination, `--trust system`);
+   tell them 2b trusts every root installed on their devices, including a TLS-inspection proxy's. For inference, first check `grep -c '^proxy_key' ~/.pooltime/config.toml`
    prints `1`.
 5. **Verify** with the `curl` checks above from another device (ask the human for one if you only
    have the host), then a real join. Have the human scan the phone code themselves.
