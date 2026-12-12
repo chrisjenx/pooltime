@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Fleet view: one click on a session opens it (a group header folds). Before, the first click
+  only selected the row, so it took a double click.
 - Fleet view and phone app: a session Claude Code calls working while it does nothing no longer
   spins under Working. The agent reads the session's status, `tempo`, pending tasks (`inFlight`)
   and how recently its transcript was written, and reports what it is really doing: running a

@@ -330,7 +330,7 @@ the Working group. The phone app groups and counts sessions the same way.
 
 Readline editing works in the input (`Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Opt+B`,
 `Opt+F`). The mouse wheel moves the cursor; the row under the pointer is shaded; click a row to
-select it, click it again to open it (or fold its group); click a PR number to open it in the
+open it (or fold its group); click a PR number to open it in the
 browser. While the view has the mouse, select text with Shift-drag (Option-drag in iTerm2).
 
 A session's PRs are the ones its transcript links (Claude Code notes each PR it sees opened or
