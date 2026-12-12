@@ -1,7 +1,8 @@
 # AGENTS.md
 
 Guidance for coding agents working **on** this repository. (To install and set up pooltime as a
-user, read [`llms.txt`](llms.txt) instead.)
+user, read [`llms.txt`](llms.txt) instead; to make a pool, fleet or phone reachable away from home,
+follow [docs/remote-access.md](docs/remote-access.md#for-coding-agents).)
 
 pooltime is a Rust daemon + CLI that pools Claude Max and ChatGPT/Codex subscription accounts behind
 one local Anthropic-compatible endpoint for Claude Code. It replaces the pool in bro-cli.

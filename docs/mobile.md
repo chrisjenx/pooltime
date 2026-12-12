@@ -13,7 +13,8 @@ decisions: [the spec](specs/2026-12-11-mobile-app.md).
 
 ## Join
 
-The phone must reach the fleet server, so run it on an address the phone can use (LAN or VPN):
+The phone must reach the fleet server, so run it on an address the phone can use (LAN or VPN; away
+from home, see [Remote access](remote-access.md)):
 
 ```sh
 pooltime server run --bind 0.0.0.0 --advertise fleet.example.lan
