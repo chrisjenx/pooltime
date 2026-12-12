@@ -12,6 +12,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -413,7 +418,8 @@ private fun ChatComposer(
     var expanded by rememberSaveable { mutableStateOf(false) }
     val canSend = value.text.isNotBlank() || images > 0
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp, modifier = modifier) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
+        // Clear of the navigation bar, the keyboard and a landscape cutout (safeDrawing is all three).
+        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))) {
             if (editing || images > 0) {
                 // Scrolls sideways: "Editing…" and four image chips do not fit a phone's width.
                 Row(
@@ -430,7 +436,7 @@ private fun ChatComposer(
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), verticalAlignment = Alignment.Bottom) {
+            Row(Modifier.fillMaxWidth().padding(start = Spacing.xs, end = Spacing.s, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.Bottom) {
                 IconButton(onClick = onAttach) { Icon(Icons.Default.Add, "Attach a photo") }
                 ComposerField(value, onValue, "Message Claude", enabled = true, onExpand = { expanded = true }, modifier = Modifier.weight(1f).padding(horizontal = 4.dp))
                 if (value.text.isBlank()) DictateButton(value, onValue)
