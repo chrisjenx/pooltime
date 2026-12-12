@@ -41,7 +41,8 @@ impl ClaudeCli {
     }
 }
 
-/// Entries without a session id are skipped: they cannot be keyed. PRs are not filled in here
+/// Entries without a session id are skipped (they cannot be keyed), and so are interactive
+/// sessions, which agent view does not list either. PRs are not filled in here
 /// (they need the transcript scan in [`ClaudeCli::list`]).
 pub fn parse_agents(json: &str, config_dir: &Path) -> Result<Vec<SessionInfo>> {
     Ok(parse_rows(json, config_dir)?
@@ -70,6 +71,11 @@ fn entry(
 ) -> Option<(SessionInfo, Option<PathBuf>)> {
     let obj = item.as_object()?;
     let text = |k: &str| obj.get(k).and_then(Value::as_str).map(str::to_owned);
+    // Agent view lists background sessions only. `--json` also lists sessions tied to a terminal
+    // (`claude` in a shell, `claude -p` runs a script started): no job id, nothing to attach to.
+    if text("kind").as_deref() == Some("interactive") {
+        return None;
+    }
     let session_id = text("sessionId").filter(|s| !s.is_empty())?;
     let job_id = text("id").unwrap_or_default();
     let job = state::read(config_dir, &job_id);
@@ -172,6 +178,29 @@ mod tests {
         let b = &list[1];
         assert_eq!(b.state, SessionState::Blocked);
         assert_eq!(b.waiting_for.as_deref(), Some("approval"));
+    }
+
+    #[test]
+    fn interactive_sessions_are_not_listed_as_agent_view_does() {
+        // `claude agents --json` also lists sessions tied to a terminal (`claude`, `claude -p`
+        // runs a script started); agent view shows only background sessions. No `kind` (an older
+        // Claude Code) still counts as background.
+        let json = r#"[
+          {"pid":59080,"cwd":"/Users/x/wt","kind":"interactive","startedAt":1,
+           "sessionId":"11111111-0000-0000-0000-000000000001","name":"review-pr1-worktree-25",
+           "status":"busy"},
+          {"id":"37278fab","cwd":"/Users/x/repo","kind":"background","startedAt":2,
+           "sessionId":"37278fab-6544-44f4-a1e2-d4f49131c001","name":"bg","state":"working"},
+          {"id":"aaaa1111","cwd":"/Users/x/old","startedAt":3,
+           "sessionId":"aaaa1111-0000-0000-0000-000000000002","name":"old-cc","state":"working"}
+        ]"#;
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = parse_agents(json, dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["bg", "old-cc"]);
     }
 
     #[test]
