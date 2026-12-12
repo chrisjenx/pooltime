@@ -328,7 +328,6 @@ async fn run_once(
     rep: &mut Reporter,
     stop: &mut watch::Receiver<bool>,
 ) -> Ended {
-    let t = &env.timing;
     let mut child = match command(m, name).spawn() {
         Ok(c) => c,
         Err(e) => return Ended::Exited(format!("cannot start {}: {e}", m.command[0])),
@@ -338,15 +337,36 @@ async fn run_once(
     // future is dropped (the host aborted) rather than run to its end.
     let _group = GroupKill(pid);
     rep.set("starting", pid, None);
-    if let Some(err) = child.stderr.take() {
+    let stderr = child.stderr.take().map(|err| {
         let log = rep.log.clone();
         tokio::spawn(async move {
             let mut r = BufReader::new(err);
             while let Ok(Some(l)) = read_capped_line(&mut r, MAX_STDERR_LINE).await {
                 log.write("stderr", &l);
             }
-        });
+        })
+    });
+    let ended = serve_child(env, name, entry, rep, stop, &mut child, pid).await;
+    // What the plugin printed last (a goodbye, the reason it crashed) is in its log before its
+    // state says it ended. A grandchild still holding stderr can't hold the host up for long.
+    if let Some(task) = stderr {
+        let _ = tokio::time::timeout(STDERR_DRAIN, task).await;
     }
+    ended
+}
+
+/// The part of [`run_once`] after spawning: handshake, serve, and stop or notice the exit.
+#[allow(clippy::too_many_arguments)]
+async fn serve_child(
+    env: &Arc<HostEnv>,
+    name: &str,
+    entry: &PluginEntry,
+    rep: &mut Reporter,
+    stop: &mut watch::Receiver<bool>,
+    child: &mut Child,
+    pid: Option<u32>,
+) -> Ended {
+    let t = &env.timing;
     let (Some(out), Some(inp)) = (child.stdout.take(), child.stdin.take()) else {
         return Ended::Exited("no stdio pipes".into());
     };
@@ -369,7 +389,7 @@ async fn run_once(
     let init = tokio::select! {
         r = conn::initialize(&peer, &ctx, t.init_timeout) => r,
         _ = stopped(stop) => {
-            stop_child(&peer, &stdin, &mut child, t, &rep.log).await;
+            stop_child(&peer, &stdin, child, t, &rep.log).await;
             return Ended::Stopped;
         }
     };
@@ -388,7 +408,7 @@ async fn run_once(
             stdin.close();
             // A plugin that died before answering: say how it ended.
             let exited = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
-            signal_group(&child, libc::SIGKILL);
+            signal_group(child, libc::SIGKILL);
             let _ = child.kill().await;
             return match (e, exited) {
                 (InitError::Protocol(m), _) => Ended::Config(m),
@@ -408,14 +428,14 @@ async fn run_once(
             match tokio::time::timeout(t.term_wait, child.wait()).await {
                 Ok(st) => Ended::Exited(exit_text(st)),
                 Err(_) => {
-                    signal_group(&child, libc::SIGKILL);
+                    signal_group(child, libc::SIGKILL);
                     let _ = child.kill().await;
                     Ended::Exited("closed its stdout".into())
                 }
             }
         }
         _ = stopped(stop) => {
-            stop_child(&peer, &stdin, &mut child, t, &rep.log).await;
+            stop_child(&peer, &stdin, child, t, &rep.log).await;
             Ended::Stopped
         }
     }
@@ -646,6 +666,9 @@ impl Drop for GroupKill {
         }
     }
 }
+
+/// How long a stopped or exited plugin's last stderr lines may take to reach its log.
+const STDERR_DRAIN: Duration = Duration::from_secs(1);
 
 /// Longest stderr line kept in the plugin log; the rest of a longer line is dropped.
 const MAX_STDERR_LINE: usize = 8 << 10;
@@ -920,12 +943,7 @@ done
         let st = status(&env, "good");
         assert_eq!(st.state, "stopped");
         assert!(log(&env, "good").contains("bye"), "answered shutdown");
-        assert!(
-            !pid_alive(pid) || {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                !pid_alive(pid)
-            }
-        );
+        until("the plugin process is gone", || !pid_alive(pid)).await;
     }
 
     #[tokio::test]
