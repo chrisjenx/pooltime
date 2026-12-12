@@ -12,12 +12,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        intent?.dataString?.let(DeepLinks::handle)
+        (intent?.dataString ?: pushLink(intent?.extras))?.let(DeepLinks::handle)
         setContent { PooltimeApp() }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intent.dataString?.let(DeepLinks::handle)
+        (intent.dataString ?: pushLink(intent.extras))?.let(DeepLinks::handle)
     }
 }

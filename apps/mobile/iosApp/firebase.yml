@@ -1,0 +1,23 @@
+# Remote push with your own Firebase project (docs/push.md). Off by default, so the committed
+# project builds without Firebase. To build with it:
+#   POOLTIME_FIREBASE=YES xcodegen generate
+# then put your GoogleService-Info.plist in iosApp/ (it is git-ignored) and pick your team for signing.
+packages:
+  Firebase:
+    url: https://github.com/firebase/firebase-ios-sdk
+    from: 13.3.0
+targets:
+  iosApp:
+    dependencies:
+      - package: Firebase
+        product: FirebaseMessaging
+    entitlements:
+      path: iosApp/iosApp.entitlements
+      properties:
+        aps-environment: development
+    info:
+      path: iosApp/Info.plist
+      properties:
+        UIBackgroundModes: [remote-notification]
+        # The shell sets the APNs token on Messaging itself.
+        FirebaseAppDelegateProxyEnabled: false

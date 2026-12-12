@@ -16,3 +16,5 @@ actual fun platformModule(): Module = module {
         app.cash.sqldelight.driver.android.AndroidSqliteDriver(dev.pooltime.core.db.PooltimeDb.Schema, androidContext(), "pooltime.db")
     }
 }
+
+actual fun defaultPushProvider(): dev.pooltime.core.push.PushProvider = dev.pooltime.core.push.NoPush

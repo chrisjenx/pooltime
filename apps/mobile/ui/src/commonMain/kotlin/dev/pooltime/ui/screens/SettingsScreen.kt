@@ -31,6 +31,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import dev.pooltime.core.push.PushStatus
+import androidx.compose.material3.TextButton
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -100,11 +102,13 @@ fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = koinViewModel()) 
             Gap(16)
             Toggle("Haptic feedback", settings.haptics, vm::setHaptics)
             Toggle("Notify when a session waits for you", settings.notifications, vm::setNotifications)
+            val push by vm.push.collectAsStateWithLifecycle()
             Text(
-                "While the app is open (it does not run in the background, and remote push is not built yet).",
+                pushText(push, settings.notifications),
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (push is PushStatus.Failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (push is PushStatus.Failed) TextButton(onClick = vm::retryPush) { Text("Try again") }
             Gap(24)
             OutlinedButton(onClick = { confirmLeave = true }, modifier = Modifier.fillMaxWidth()) {
                 Text("Leave this fleet", color = MaterialTheme.colorScheme.error)
@@ -135,4 +139,14 @@ private fun Toggle(label: String, on: Boolean, set: (Boolean) -> Unit) {
         Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
         Switch(on, set)
     }
+}
+
+/** One line on how "waiting" notifications reach this phone (D56–D59). */
+private fun pushText(p: PushStatus, on: Boolean): String = when {
+    !on -> "Off: no notifications."
+    p is PushStatus.Registered -> "Pushed by your fleet server, also when the app is closed. The lock screen shows only \"A session needs your input\"."
+    p is PushStatus.ServerOff -> "While the app is open. For notifications when it is closed, enable [fleet.push] on the fleet server (see docs/push.md); this phone is already registered."
+    p is PushStatus.Unavailable -> "While the app is open. This build has no Firebase configuration for remote push (see docs/push.md)."
+    p is PushStatus.Failed -> "Remote push: ${p.message}"
+    else -> "While the app is open."
 }

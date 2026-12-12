@@ -33,5 +33,19 @@
                 <data android:scheme="pooltime" android:host="session" />
             </intent-filter>
         </activity>
+        <!-- Remote push (docs/push.md); inert until Firebase is configured. -->
+        <service
+            android:name=".PooltimeMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="waiting" />
+        <meta-data android:name="com.google.firebase.messaging.default_notification_icon" android:resource="@android:drawable/stat_notify_chat" />
+        <!-- No Firebase Analytics or data collection: only messaging is used. -->
+        <meta-data android:name="firebase_analytics_collection_deactivated" android:value="true" />
     </application>
 </manifest>

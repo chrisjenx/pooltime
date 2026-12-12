@@ -4,6 +4,13 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+// Remote push is optional (docs/push.md): with your Firebase project's google-services.json next
+// to this file the Google services plugin configures Firebase at build time; without it the app
+// still builds, and can take the Firebase identifiers from the fleet server at run time.
+if (file("google-services.json").exists()) {
+    apply(plugin = libs.plugins.google.services.get().pluginId)
+}
+
 android {
     namespace = "dev.pooltime.app"
     compileSdk {
@@ -38,4 +45,6 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     implementation(project.dependencies.platform(libs.koin.bom))
     implementation(libs.koin.android)
+    implementation(project.dependencies.platform(libs.firebase.bom))
+    implementation(libs.firebase.messaging)
 }
