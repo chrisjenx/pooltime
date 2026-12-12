@@ -338,6 +338,11 @@ Opening and leaving are meant to feel like `claude agents`:
   machine sleeps, the view closes its shared connections and starts them again.
 - The list stays on screen until the session has drawn its prompt box (or, with no prompt box,
   a settled screen such as a permission question), then the session replaces it in one frame.
+  Nothing half-drawn shows in between. A session that is not ready within 0.1 s gets an opening
+  screen meanwhile: its name, machine and folder, state, last summary and PRs, and whether
+  the view is still connecting, attaching or fitting the session to your window (with the
+  time taken after a second). `Esc` there goes back to the list. A session that has drawn
+  nothing usable after 8 s is shown as it is.
 - The list comes back as soon as you press `←` or `Ctrl+]`. `claude attach` is then told to
   leave with its own `Ctrl+Z` in the background (`Esc` if agent view is up), keeping anything
   typed in the prompt.

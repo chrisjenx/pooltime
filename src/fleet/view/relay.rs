@@ -55,6 +55,15 @@ pub const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 pub const SYNC_END: &[u8] = b"\x1b[?2026l";
 /// How long a session may take to draw its prompt box before its output is shown anyway.
 const HOLD_MAX: Duration = Duration::from_secs(2);
+/// The same while the view shows its own opening screen meanwhile ([`Hold::interstitial`]):
+/// nothing half-drawn shows in the meantime, so a slow session can take longer.
+const HOLD_LONG: Duration = Duration::from_secs(8);
+/// A session ready this soon after the attach starts is shown without an opening screen.
+const INTERSTITIAL_AFTER: Duration = Duration::from_millis(100);
+/// How often the opening screen is redrawn (its spinner and elapsed time).
+const INTERSTITIAL_EVERY: Duration = Duration::from_millis(80);
+/// Most of a session's output held back while it is not shown yet; past this it is shown.
+const PENDING_MAX: usize = 8 << 20;
 /// A session showing no prompt box (a permission question, a menu) is shown once it has drawn
 /// at least [`SHOW_ROWS`] lines and then gone quiet this long, instead of after [`HOLD_MAX`].
 const SHOW_IDLE: Duration = Duration::from_millis(120);
@@ -552,6 +561,11 @@ impl<'a> Launch<'a> {
     }
 }
 
+/// Esc as typed: the raw byte, or its kitty keyboard protocol form.
+fn is_cancel(data: &[u8]) -> bool {
+    data == ESC || data.starts_with(b"\x1b[27u") || data.starts_with(b"\x1b[27;1")
+}
+
 /// Ctrl+] as typed: the raw byte, or its kitty keyboard protocol form (`CSI 93;5u`, with any
 /// event type) when the session turned that protocol on.
 fn is_detach(data: &[u8]) -> bool {
@@ -697,14 +711,83 @@ pub fn run_pty(
     links: Option<&str>,
 ) -> io::Result<End> {
     let run = spawn_pty(argv, cwd, io.size_from.and_then(winsize))?;
+    let hold = hold.then_some(Hold {
+        lead: b"",
+        interstitial: None,
+    });
     relay(run, io, hold, links, "")
+}
+
+/// Where a session is while it is being opened, for the opening screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Nothing from it yet (ssh, `claude attach` starting).
+    Connecting,
+    /// It is drawing, not ready to be shown yet.
+    Attaching,
+    /// It drew at another size and is redrawing at ours.
+    Fitting,
+}
+
+/// What the opening screen shows: how long the session has been opening, and where it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    pub since: Duration,
+    pub phase: Phase,
+}
+
+/// Draws the view's opening screen on the terminal.
+pub type Interstitial<'a> = &'a mut dyn FnMut(&Waiting) -> io::Result<()>;
+
+/// How a session is first shown: its output is held back until it is ready (its prompt box
+/// drawn at our width, a screen without one gone quiet, or a time limit), then shown in one
+/// synchronized frame after `lead`. Meanwhile `interstitial` (if any) draws the view's own
+/// opening screen, from [`INTERSTITIAL_AFTER`] on.
+pub struct Hold<'a> {
+    pub lead: &'static [u8],
+    pub interstitial: Option<Interstitial<'a>>,
+}
+
+/// When the opening screen is due: only once the session has been opening for
+/// [`INTERSTITIAL_AFTER`] without being shown, then every [`INTERSTITIAL_EVERY`].
+struct Opening {
+    started: Instant,
+    drawn: Option<Instant>,
+}
+
+impl Opening {
+    fn new(started: Instant) -> Opening {
+        Opening {
+            started,
+            drawn: None,
+        }
+    }
+
+    /// Whether to draw it now, while the session is not shown yet.
+    fn due(&mut self, now: Instant) -> bool {
+        let due = now.duration_since(self.started) >= INTERSTITIAL_AFTER
+            && self
+                .drawn
+                .is_none_or(|t| now.duration_since(t) >= INTERSTITIAL_EVERY);
+        if due {
+            self.drawn = Some(now);
+        }
+        due
+    }
+
+    fn waiting(&self, now: Instant, phase: Phase) -> Waiting {
+        Waiting {
+            since: now.duration_since(self.started),
+            phase,
+        }
+    }
 }
 
 /// [`run_pty`] for a child already started. `session` names it for [`reap_stuck`].
 fn relay(
     run: Spawned,
     io: PtyIo,
-    hold: bool,
+    hold: Option<Hold>,
     links: Option<&str>,
     session: &str,
 ) -> io::Result<End> {
@@ -712,7 +795,6 @@ fn relay(
     // From here on nothing hangs the child up: should this process die first, the keeper
     // takes the PTY over and asks the child to leave.
     let mut keeper = Keeper::spawn(master.as_raw_fd(), child.id());
-    let hold_until = hold.then(|| Instant::now() + HOLD_MAX);
     let (rows, cols) = io
         .size_from
         .and_then(winsize)
@@ -721,7 +803,7 @@ fn relay(
     let res = pump(
         master.as_raw_fd(),
         io,
-        hold_until,
+        hold,
         links,
         &mut screen,
         keeper.as_mut(),
@@ -1048,7 +1130,7 @@ pub struct PtyIo<'a> {
 fn pump(
     m: RawFd,
     io: PtyIo,
-    hold_until: Option<Instant>,
+    hold: Option<Hold>,
     links: Option<&str>,
     screen: &mut vt100::Parser,
     mut keeper: Option<&mut Keeper>,
@@ -1060,10 +1142,21 @@ fn pump(
         winch,
     } = io;
     let mut buf = vec![0u8; 65536];
-    let mut reveal = Reveal::new(Instant::now(), hold_until);
+    let started = Instant::now();
+    let (lead, mut interstitial) = match hold {
+        Some(h) => (Some(h.lead), h.interstitial),
+        None => (None, None),
+    };
+    let hold_for = if interstitial.is_some() {
+        HOLD_LONG
+    } else {
+        HOLD_MAX
+    };
+    let mut reveal = Reveal::new(started, lead.map(|_| started + hold_for));
+    let mut opening = Opening::new(started);
     let mut nudge = Nudge::default();
     let mut left = LeftWatch::default();
-    let mut out = Shown::new(output, hold_until.is_some(), links);
+    let mut out = Shown::new(output, lead, links);
     let mut queries = Queries::default();
     let mut replies = Replies::new();
     loop {
@@ -1118,10 +1211,27 @@ fn pump(
         nudge.expire(now);
         // A partial sequence held back stays for the next read, after our marker.
         out.end_unless(reveal.hold_until.or(nudge.until))?;
+        if let Some(draw) = interstitial.as_mut().filter(|_| out.waiting()) {
+            if opening.due(now) {
+                let phase = if nudge.busy() {
+                    Phase::Fitting
+                } else if reveal.last_out.is_some() {
+                    Phase::Attaching
+                } else {
+                    Phase::Connecting
+                };
+                draw(&opening.waiting(now, phase))?;
+            }
+        }
         if fds[0].revents != 0 {
             let n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
             if n == 0 || is_detach(&buf[..n]) {
                 return Ok((End::Detached, false));
+            }
+            // Esc while the session is not shown yet goes back to the list.
+            if out.waiting() && is_cancel(&buf[..n]) {
+                debug_log(&format!("attach cancelled at {}ms", reveal.ms(now)));
+                return Ok((End::Returned, false));
             }
             let keys = replies.input(&buf[..n], now, &queries);
             match typed(keys, screen.screen()) {
@@ -1361,6 +1471,9 @@ impl LeftWatch {
 struct Shown<'a> {
     fd: RawFd,
     holding: bool,
+    /// While the session is not shown yet: our frame's start and its output so far, written
+    /// all at once when the first hold ends.
+    pending: Option<Vec<u8>>,
     /// An unfinished escape sequence or UTF-8 character held back from the last read.
     carry: Vec<u8>,
     cap: Capture,
@@ -1368,10 +1481,12 @@ struct Shown<'a> {
 }
 
 impl<'a> Shown<'a> {
-    fn new(fd: RawFd, holding: bool, links: Option<&'a str>) -> Shown<'a> {
+    /// `hold`: the session is not shown until the first hold ends, then after these bytes.
+    fn new(fd: RawFd, hold: Option<&[u8]>, links: Option<&'a str>) -> Shown<'a> {
         Shown {
             fd,
-            holding,
+            holding: hold.is_some(),
+            pending: hold.map(|lead| [SYNC_BEGIN, lead].concat()),
             carry: Vec::new(),
             cap: Capture::open(),
             links,
@@ -1394,12 +1509,20 @@ impl<'a> Shown<'a> {
         Ok(())
     }
 
-    /// Close the frame, if one is open and `until` no longer keeps it.
+    /// Close the frame, if one is open and `until` no longer keeps it; the first time, with
+    /// all the session's output so far.
     fn end_unless(&mut self, until: Option<Instant>) -> io::Result<()> {
         if hold_ended(&mut self.holding, until) {
-            write_all_fd(self.fd, SYNC_END)?;
+            let mut frame = self.pending.take().unwrap_or_default();
+            frame.extend_from_slice(SYNC_END);
+            write_all_fd(self.fd, &frame)?;
         }
         Ok(())
+    }
+
+    /// Whether the session is not shown yet.
+    fn waiting(&self) -> bool {
+        self.pending.is_some()
     }
 
     fn pass(&mut self, out: &[u8]) -> io::Result<()> {
@@ -1419,6 +1542,16 @@ impl<'a> Shown<'a> {
             self.point(&buf)
         };
         self.cap.term(&shown);
+        if let Some(p) = self.pending.as_mut() {
+            p.extend_from_slice(&shown);
+            if p.len() > PENDING_MAX {
+                // Too much to hold back: show it, and the rest as it comes.
+                let p = self.pending.take().unwrap_or_default();
+                self.holding = false;
+                write_all_fd(self.fd, &[&p[..], SYNC_END].concat())?;
+            }
+            return Ok(());
+        }
         write_all_fd(self.fd, &shown)
     }
 }
@@ -1626,7 +1759,13 @@ pub fn settle_input() {
 
 /// Attach on the real terminal: raw mode and window-size sync around the relay, everything
 /// restored afterwards. The caller runs [`settle_input`] once it has redrawn.
-pub fn attach(launch: Launch, session: &str, links: Option<&str>) -> io::Result<End> {
+/// While the session is not shown yet, `interstitial` draws the view's opening screen.
+pub fn attach(
+    launch: Launch,
+    session: &str,
+    links: Option<&str>,
+    mut interstitial: Option<Interstitial>,
+) -> io::Result<End> {
     // SAFETY: plain termios/sigaction calls on fd 0 with zeroed, then filled, structs.
     let (saved, old_winch) = unsafe {
         let mut saved: libc::termios = std::mem::zeroed();
@@ -1653,7 +1792,13 @@ pub fn attach(launch: Launch, session: &str, links: Option<&str>) -> io::Result<
     let res = launch
         .start(size)
         .and_then(|(run, fallback)| {
-            let res = relay(run, tty, true, links, session);
+            let res = relay(
+                run,
+                tty,
+                Some(opening_hold(&mut interstitial)),
+                links,
+                session,
+            );
             match (fallback, &res) {
                 // A spare that died just before it was used ends at once with nothing drawn:
                 // open the session afresh instead of reporting it could not be opened.
@@ -1666,7 +1811,15 @@ pub fn attach(launch: Launch, session: &str, links: Option<&str>) -> io::Result<
                 _ => Ok(res),
             }
             .or_else(|argv| {
-                spawn_pty(argv, None, size).map(|run| relay(run, tty, true, links, session))
+                spawn_pty(argv, None, size).map(|run| {
+                    relay(
+                        run,
+                        tty,
+                        Some(opening_hold(&mut interstitial)),
+                        links,
+                        session,
+                    )
+                })
             })
         })
         .and_then(|r| r);
@@ -1685,6 +1838,15 @@ pub fn attach(launch: Launch, session: &str, links: Option<&str>) -> io::Result<
     let _ = out.write_all(RESET_MODES);
     let _ = out.flush();
     res
+}
+
+/// The first hold of an attach on the real terminal: the session shows on the main screen
+/// (leaving the view's), with the cursor it hides on its own.
+fn opening_hold<'a, 'b>(interstitial: &'a mut Option<Interstitial<'b>>) -> Hold<'a> {
+    Hold {
+        lead: b"\x1b[?1049l\x1b[?25h",
+        interstitial: interstitial.as_mut().map(|d| &mut **d as Interstitial<'a>),
+    }
 }
 
 #[cfg(test)]
@@ -1794,7 +1956,7 @@ mod tests {
         for holding in [false, true] {
             for cut in 0..=ATTACH_TAIL.len() {
                 let p = pipe();
-                let mut out = Shown::new(p.w.as_raw_fd(), holding, None);
+                let mut out = Shown::new(p.w.as_raw_fd(), holding.then_some(&b""[..]), None);
                 out.pass(&ATTACH_TAIL[..cut]).unwrap();
                 // The first hold ends, or a nudge's frame begins, between the two reads.
                 if holding {
@@ -1819,7 +1981,7 @@ mod tests {
         for holding in [false, true] {
             for cut in 0..=frame.len() {
                 let p = pipe();
-                let mut out = Shown::new(p.w.as_raw_fd(), holding, None);
+                let mut out = Shown::new(p.w.as_raw_fd(), holding.then_some(&b""[..]), None);
                 out.pass(&frame[..cut]).unwrap();
                 // A hold ends (or a nudge starts) between the two reads.
                 if holding {
@@ -1859,9 +2021,10 @@ mod tests {
 
     #[test]
     fn the_session_is_shown_once_its_prompt_box_is_drawn() {
-        // The child draws in frames of its own; ours ends only when the box is there.
+        // The child draws in frames of its own; ours ends only when the box is there. (Kept
+        // well inside the hold's time limit, which a loaded machine stretches a short sleep to.)
         let script = format!(
-            "printf 'loading\\033[?2026l'; sleep 0.3; printf '\\r\\n{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n'; sleep 0.3; echo DONE; sleep 2",
+            "printf 'loading\\033[?2026l'; sleep 0.05; printf '\\r\\n{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n'; sleep 0.3; echo DONE; sleep 2",
             rule = "─".repeat(10).replace('─', "\\342\\224\\200")
         );
         let (input, output) = (pipe(), pipe());
@@ -2530,9 +2693,158 @@ mod tests {
     }
 
     #[test]
+    fn the_opening_screen_waits_for_a_slow_session_then_animates() {
+        let t0 = Instant::now();
+        let mut o = Opening::new(t0);
+        assert!(!o.due(t0));
+        assert!(
+            !o.due(t0 + INTERSTITIAL_AFTER / 2),
+            "a quick open shows none"
+        );
+        let first = t0 + INTERSTITIAL_AFTER;
+        assert!(o.due(first));
+        assert!(!o.due(first + INTERSTITIAL_EVERY / 2));
+        assert!(o.due(first + INTERSTITIAL_EVERY));
+        let w = o.waiting(first + INTERSTITIAL_EVERY, Phase::Attaching);
+        assert_eq!(w.since, INTERSTITIAL_AFTER + INTERSTITIAL_EVERY);
+        assert_eq!(w.phase, Phase::Attaching);
+    }
+
+    #[test]
+    fn a_held_session_is_shown_in_one_frame_once_ready() {
+        let p = pipe();
+        let mut out = Shown::new(p.w.as_raw_fd(), Some(b"<lead>"), None);
+        assert!(out.waiting());
+        out.pass(b"\x1b[?1049hAttaching\xe2\x80").unwrap();
+        out.pass(b"\xa6\x1b[?2026h frame\x1b[?2026l").unwrap();
+        // A nudge's frame begins while it waits: still one frame.
+        out.begin().unwrap();
+        out.end_unless(Some(Instant::now())).unwrap();
+        assert!(out.waiting());
+        out.end_unless(None).unwrap();
+        assert!(!out.waiting());
+        out.pass(b"live").unwrap();
+        drop(out);
+        drop(p.w);
+        assert_eq!(
+            String::from_utf8(read_all(p.r)).unwrap(),
+            "\x1b[?2026h<lead>\x1b[?1049hAttaching… frame\x1b[?2026llive"
+        );
+    }
+
+    #[test]
+    fn a_held_session_with_too_much_output_is_shown_anyway() {
+        let p = pipe();
+        let r = std::thread::spawn({
+            let r = p.r;
+            move || read_all(r)
+        });
+        let mut out = Shown::new(p.w.as_raw_fd(), Some(b""), None);
+        let chunk = vec![b'x'; 1 << 20];
+        while out.waiting() {
+            out.pass(&chunk).unwrap();
+        }
+        out.end_unless(None).unwrap();
+        out.pass(b"y").unwrap();
+        drop(out);
+        drop(p.w);
+        let got = r.join().unwrap();
+        assert!(got.starts_with(SYNC_BEGIN));
+        assert_eq!(got.matches_bytes(SYNC_END), 1);
+        assert!(got.ends_with(b"xxx\x1b[?2026ly"));
+    }
+
+    trait CountBytes {
+        fn matches_bytes(&self, needle: &[u8]) -> usize;
+    }
+
+    impl CountBytes for Vec<u8> {
+        fn matches_bytes(&self, needle: &[u8]) -> usize {
+            self.windows(needle.len()).filter(|w| *w == needle).count()
+        }
+    }
+
+    /// Run `script` held until it ends (or Esc ends the relay), with an opening screen that
+    /// sends what it was asked to show to `step`, which runs on the test's thread and may type
+    /// keys. Returns how it ended, what the opening screen showed, and what reached the
+    /// terminal.
+    fn run_opening(
+        script: &str,
+        mut step: impl FnMut(&Waiting, RawFd),
+    ) -> (io::Result<End>, Vec<Waiting>, String) {
+        // Close-on-exec, so only the relay holds the terminal's end: it ends when the relay does.
+        let ((in_r, in_w), (out_r, out_w)) = (cloexec_pipe().unwrap(), cloexec_pipe().unwrap());
+        let (i, o) = (in_r.as_raw_fd(), out_w.as_raw_fd());
+        let reader = std::thread::spawn(move || read_all(out_r));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let script = script.to_owned();
+        let h = std::thread::spawn(move || {
+            let mut draw = |w: &Waiting| -> io::Result<()> {
+                let _ = tx.send(*w);
+                Ok(())
+            };
+            let run = spawn_pty(&sh(&script), None, None).unwrap();
+            let hold = Hold {
+                lead: b"<lead>",
+                interstitial: Some(&mut draw),
+            };
+            relay(run, plain_io(i, o), Some(hold), None, "")
+        });
+        let mut seen = Vec::new();
+        for w in rx {
+            step(&w, in_w.as_raw_fd());
+            seen.push(w);
+        }
+        let end = h.join().unwrap();
+        drop((in_r, out_w));
+        let got = String::from_utf8_lossy(&reader.join().unwrap()).into_owned();
+        (end, seen, got)
+    }
+
+    #[test]
+    fn a_slow_session_shows_the_opening_screen_then_itself_in_one_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let (go1, go2) = (dir.path().join("go1"), dir.path().join("go2"));
+        let rule = "─".repeat(10).replace('─', "\\342\\224\\200");
+        let wait = |f: &Path| format!("while [ ! -e {} ]; do sleep 0.01; done", f.display());
+        // It draws only once the opening screen is up, and its box once that saw it drawing.
+        let script = format!(
+            "{}; printf 'Attaching'; {}; \
+             printf '\\r\\n{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n'; sleep 0.3",
+            wait(&go1),
+            wait(&go2)
+        );
+        let (end, seen, got) = run_opening(&script, |w, _| {
+            let go = match w.phase {
+                Phase::Connecting => &go1,
+                _ => &go2,
+            };
+            let _ = std::fs::write(go, "");
+        });
+        assert!(matches!(end.unwrap(), End::Exited(_)));
+        assert!(seen.iter().all(|w| w.since >= INTERSTITIAL_AFTER));
+        assert_eq!(seen[0].phase, Phase::Connecting);
+        assert!(seen.iter().any(|w| w.phase == Phase::Attaching), "{seen:?}");
+        // Nothing before the frame; the frame holds what came before the box.
+        assert!(got.starts_with("\x1b[?2026h<lead>Attaching"), "{got:?}");
+        let end = got.find("\x1b[?2026l").expect("shown");
+        assert!(got.find('❯').unwrap() < end, "{got:?}");
+    }
+
+    #[test]
+    fn esc_while_opening_goes_back_and_shows_nothing_of_the_session() {
+        let (end, seen, got) = run_opening("printf 'Attaching'; sleep 5", |_, keys| {
+            let _ = write_all_fd(keys, ESC);
+        });
+        assert_eq!(end.unwrap(), End::Returned);
+        assert!(!seen.is_empty());
+        assert!(!got.contains("Attaching"), "{got:?}");
+    }
+
+    #[test]
     fn shown_output_drops_the_childs_markers_while_held() {
         let p = pipe();
-        let mut out = Shown::new(p.w.as_raw_fd(), true, None);
+        let mut out = Shown::new(p.w.as_raw_fd(), Some(b"<lead>"), None);
         out.pass(b"a\x1b[?2026lb\x1b[?20").unwrap();
         out.end_unless(Some(Instant::now())).unwrap();
         out.end_unless(None).unwrap();
@@ -2543,7 +2855,11 @@ mod tests {
         out.begin().unwrap();
         drop(out);
         drop(p.w);
-        assert_eq!(read_all(p.r), b"ab\x1b[?2026l\x1b[?2026hc\x1b[?2026h");
+        // Held, it is shown all at once when the hold ends, after the lead.
+        assert_eq!(
+            read_all(p.r),
+            b"\x1b[?2026h<lead>ab\x1b[?2026l\x1b[?2026hc\x1b[?2026h"
+        );
     }
 
     /// A PTY whose child writes the first key it gets, in hex, to `got`, then exits.

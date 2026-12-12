@@ -1236,6 +1236,97 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     hit
 }
 
+/// The opening screen's lines: what is known of the session being opened (name, where it
+/// runs, its state and last summary, its PRs) and how the opening goes.
+pub fn opening_lines(
+    s: &FleetSession,
+    waiting: &super::relay::Waiting,
+    width: usize,
+) -> Vec<Line<'static>> {
+    use super::relay::Phase;
+    let room = width.saturating_sub(4).max(10);
+    let tick = (waiting.since.as_millis() / 80) as u64;
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            format!("  {} ", glyph(&s.info, tick)),
+            glyph_style(s.info.state),
+        ),
+        Span::styled(
+            truncate(&s.info.name, room),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+    ])];
+    let place = format!("{} · {}", s.machine, super::model::tilde(&s.info.cwd));
+    lines.push(Line::styled(
+        format!("    {}", truncate(&place, room)),
+        grey(),
+    ));
+    let mut state = state_label(&s.info).to_owned();
+    if let Some(w) = s.info.waiting_for.as_deref().filter(|w| !w.is_empty()) {
+        state.push_str(&format!(" · {w}"));
+    }
+    lines.push(Line::styled(
+        format!("    {}", truncate(&state, room)),
+        glyph_style(s.info.state),
+    ));
+    let text = summary(s);
+    if !text.is_empty() {
+        lines.push(Line::raw(""));
+        for l in wrap_code(&text, room).into_iter().take(8) {
+            let mut spans = vec![Span::raw("    ")];
+            spans.extend(l.spans.into_iter().map(|sp| sp.patch_style(grey())));
+            lines.push(Line::from(spans));
+        }
+    }
+    for pr in s.info.prs.iter().take(2) {
+        let mut l = pr_line(pr, room);
+        l.spans.insert(0, Span::raw("    "));
+        lines.push(l);
+    }
+    lines.push(Line::raw(""));
+    let what = match waiting.phase {
+        Phase::Connecting => format!("Connecting to {}…", s.machine),
+        Phase::Attaching => format!("Attaching on {}…", s.machine),
+        Phase::Fitting => "Fitting it to this window…".to_owned(),
+    };
+    let mut status = vec![Span::styled(
+        format!("  {} {what}", super::model::spinner(tick)),
+        Style::new().fg(LAVENDER),
+    )];
+    if waiting.since.as_secs() >= 1 {
+        status.push(Span::styled(
+            format!(" {}s", waiting.since.as_secs()),
+            grey(),
+        ));
+    }
+    lines.push(Line::from(status));
+    lines.push(Line::styled(
+        "    esc to go back",
+        Style::new().fg(DARK_GREY),
+    ));
+    lines
+}
+
+/// The opening screen: the view's header, then [`opening_lines`] a third of the way down.
+pub fn render_opening(
+    frame: &mut Frame,
+    app: &App,
+    s: &FleetSession,
+    waiting: &super::relay::Waiting,
+) {
+    let area = frame.area();
+    let [head, body] =
+        Layout::vertical([Constraint::Length(HEAD_HEIGHT), Constraint::Min(0)]).areas(area);
+    frame.render_widget(Paragraph::new(header(app)), head);
+    let lines = opening_lines(s, waiting, area.width as usize);
+    let top = body
+        .height
+        .saturating_sub(lines.len() as u16)
+        .saturating_div(3);
+    let [_, text] = Layout::vertical([Constraint::Length(top), Constraint::Min(0)]).areas(body);
+    frame.render_widget(Paragraph::new(lines), text);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
