@@ -162,7 +162,7 @@ Settings shows whether push is registered.
 |---|---|---|---|---|
 | ![](img/mobile/ios-pool.png) | ![](img/mobile/ios-pool-accounts.png) | ![](img/mobile/android-pool.png) | ![](img/mobile/android-pool-notification.png) | ![](img/mobile/android-notification.png) |
 
-Settings (dark), with the push line:
+Settings (dark), with the push line (the fleet server card is cut from the shot):
 
 ![](img/mobile/android-settings-dark.png)
 

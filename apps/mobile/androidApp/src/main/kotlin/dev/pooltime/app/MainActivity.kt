@@ -13,6 +13,7 @@ import dev.pooltime.core.Incoming
 import dev.pooltime.core.Shared
 import dev.pooltime.core.sharedJpeg
 import dev.pooltime.core.sharedText
+import dev.pooltime.core.readCapped
 import dev.pooltime.ui.PooltimeApp
 import dev.pooltime.ui.platform.downscaleJpeg
 import kotlinx.coroutines.Dispatchers
@@ -53,11 +54,12 @@ class MainActivity : ComponentActivity() {
             }
         }.take(MAX_SHARED_IMAGES)
         lifecycleScope.launch {
-            val images = withContext(Dispatchers.Default) {
+            val images = withContext(Dispatchers.IO) {
                 uris.mapNotNull { uri ->
                     runCatching {
                         if (contentResolver.getType(uri)?.startsWith("image/") != true) return@runCatching null
-                        val bytes = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+                        val bytes = contentResolver.openInputStream(uri)?.use { readCapped(MAX_SHARED_IMAGE_BYTES, it::read) }
+                            ?: return@runCatching null
                         Base64.encode(downscaleJpeg(bytes))
                     }.getOrNull()
                 }.mapIndexed { i, b64 -> sharedJpeg(b64, i + 1) }
@@ -68,5 +70,9 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         const val MAX_SHARED_IMAGES = 4
+
+        /** A shared image larger than this is skipped (a photo is a few MB; this is not one). */
+        const val MAX_SHARED_IMAGE_BYTES = 30 * 1024 * 1024
     }
 }
+

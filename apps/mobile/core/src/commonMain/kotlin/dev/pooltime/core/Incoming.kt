@@ -79,3 +79,28 @@ fun Draft.withShared(s: Shared, session: Boolean): Draft {
     val text = listOf(text.trimEnd(), s.text.trim(), refs).filter { it.isNotEmpty() }.joinToString("\n\n")
     return Draft(text, images + added)
 }
+
+/**
+ * Everything [read] yields (it fills a buffer and returns the count, or -1 at the end) when that is
+ * at most [max] bytes, else null, reading no more than [max] plus one buffer. For files shared
+ * into the app, whose size is whatever the other app says.
+ */
+fun readCapped(max: Int, read: (ByteArray) -> Int): ByteArray? {
+    val chunks = ArrayList<ByteArray>()
+    var total = 0L
+    while (true) {
+        val buf = ByteArray(64 * 1024)
+        val n = read(buf)
+        if (n < 0) break
+        total += n
+        if (total > max) return null
+        chunks += if (n == buf.size) buf else buf.copyOf(n)
+    }
+    val out = ByteArray(total.toInt())
+    var at = 0
+    for (c in chunks) {
+        c.copyInto(out, at)
+        at += c.size
+    }
+    return out
+}

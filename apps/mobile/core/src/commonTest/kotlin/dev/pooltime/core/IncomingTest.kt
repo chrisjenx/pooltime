@@ -44,4 +44,16 @@ class IncomingTest {
         assertEquals("text", chat.text)
         assertEquals("image/jpeg", chat.images.single().type)
     }
+
+    @Test
+    fun a_shared_file_over_the_cap_is_refused() {
+        fun source(size: Int): (ByteArray) -> Int {
+            var left = size
+            return { buf -> if (left == 0) -1 else minOf(left, buf.size).also { left -= it } }
+        }
+        assertEquals(100_000, readCapped(200_000, source(100_000))!!.size)
+        assertEquals(200_000, readCapped(200_000, source(200_000))!!.size)
+        assertNull(readCapped(200_000, source(200_001)))
+        assertEquals(0, readCapped(10, source(0))!!.size)
+    }
 }
