@@ -104,9 +104,15 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
     LaunchedEffect(vm) { vm.closed.collect { onBack() } }
     // The live transcript follows the screen: paused in the background or under another screen.
+    // No "waiting" notification for the session on screen.
+    val waiting = org.koin.compose.koinInject<dev.pooltime.core.notify.WaitingNotifications>()
     LifecycleStartEffect(vm) {
         vm.startTranscript()
-        onStopOrDispose { vm.stopTranscript() }
+        waiting.viewing = sessionId
+        onStopOrDispose {
+            vm.stopTranscript()
+            if (waiting.viewing == sessionId) waiting.viewing = null
+        }
     }
     val uri = LocalUriHandler.current
     val s = ui.session

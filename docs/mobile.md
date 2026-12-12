@@ -9,6 +9,7 @@ decisions: [the spec](specs/2026-12-11-mobile-app.md).
 | Sessions | every Claude Code session on every machine, live; start, stop, remove, pin, rename | a view token |
 | Session | its whole conversation, streamed live: tool calls as cards (commands and output, edit diffs, todos, subagents), questions and plans answered with taps, a composer with `/` commands, `@` files and photos, linked files opened in place | a view token; the session's machine on pooltime with transcripts (older ones show the peek) |
 | Chat | Claude-app style chat through your pool: answers stream in as markdown with code blocks, a model picker, stop, photos, copy and share, regenerate, edit and resend; conversations stay on the phone | an admin token (`add-view --admin`); the fleet server running inside `pooltime serve` |
+| Pool | the pool at a glance: will it last the week, what needs you, each account's 5-hour and 7-day use | an admin token; the fleet server running inside `pooltime serve` |
 
 ## Join
 
@@ -93,6 +94,17 @@ and resent.
 | List | Streaming | Answer |
 |---|---|---|
 | ![](img/mobile/ios-chat-list.png) | ![](img/mobile/ios-chat-streaming.png) | ![](img/mobile/ios-chat.png) |
+
+## Pool and notifications
+
+The Pool tab is fetched when you open it and on pull to refresh (the pool does not push its
+status). With **Notify when a session waits for you** on (Settings), a session that starts asking a
+question raises a notification while the app is open; tapping it opens the session. The app does not
+run in the background, and remote push is not built.
+
+| Pool (iOS) | Accounts (iOS) | A session starts waiting (Android) | The notification |
+|---|---|---|---|
+| ![](img/mobile/ios-pool.png) | ![](img/mobile/ios-pool-accounts.png) | ![](img/mobile/android-pool-notification.png) | ![](img/mobile/android-notification.png) |
 
 A session (Android, dark): a waiting question, tool cards, `/` and `@` completion, a linked file;
 and on iOS, streaming in:

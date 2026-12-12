@@ -11,6 +11,7 @@ import org.koin.dsl.module
 actual fun platformModule(): Module = module {
     single<FileCache> { AndroidFileCache(androidContext()) }
     single<SecureStore> { KeystoreStore(androidContext()) }
+    single<dev.pooltime.core.notify.Notifier> { dev.pooltime.core.notify.AndroidNotifier(androidContext()) }
     single<app.cash.sqldelight.db.SqlDriver> {
         app.cash.sqldelight.driver.android.AndroidSqliteDriver(dev.pooltime.core.db.PooltimeDb.Schema, androidContext(), "pooltime.db")
     }
