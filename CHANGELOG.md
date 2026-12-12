@@ -1,9 +1,23 @@
 # Changelog
 
-## Unreleased
+## 1.8.0 - 2026-12-12
 
 ### Fixed
 
+- Fleet view: opening a session that is slow to draw shows an opening screen (its name, the
+  machine and what it is waiting for) instead of the bare terminal, then the session in one frame
+  once its prompt box is drawn. Esc on the opening screen, or within 0.3 s of the session
+  appearing, goes back to the list and never reaches the session; other keys typed there are
+  dropped so nothing acts on a dialog you can't see. Claude Code's terminal queries that don't
+  depend on the screen still reach the terminal at once. A screen that never settles is shown
+  after 3 s.
+- Phone app: content padding and clipping sweep. Large text (font scale 2.0), phone landscape
+  (navigation rail, capped question and plan cards that scroll), camera cutouts, the keyboard,
+  readable markdown tables, composer image chips and top bars that keep their margins.
+- Store: refuse to open a file at the database path that is not a SQLite database. Before, if the
+  file was replaced while another process still had the old database's `-wal` open, SQLite read
+  the header from that WAL, so a new worker could report ready on a foreign file and a later
+  checkpoint would write into it.
 - Fleet view: starting a session is as quick as in `claude agents` and shows one row. The agent
   reads the new session from its job file instead of a full `claude agents` listing (which scans
   every session's transcript) and answers with its row; the server lists that row at once and the
