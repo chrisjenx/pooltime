@@ -2,6 +2,7 @@ package dev.pooltime.ui.screens
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
+import dev.pooltime.ui.components.focusOnShow
 import dev.pooltime.ui.components.BackPress
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -152,7 +153,7 @@ fun SessionsScreen(
                     onValueChange = vm::setQuery,
                     placeholder = { Text("Search  ·  s:needs  n:name") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).focusOnShow(),
                 )
             }
             Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {

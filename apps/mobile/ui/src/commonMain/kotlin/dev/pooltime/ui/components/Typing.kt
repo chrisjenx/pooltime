@@ -190,3 +190,11 @@ fun BackPress(enabled: Boolean, onBack: () -> Unit) {
 
 /** A dialog that covers the whole window, status bar included (Android draws it edge to edge). */
 expect fun fullScreenDialogProperties(): DialogProperties
+
+/** Focus this field (and so raise the keyboard) when it first appears: a search box opened by a tap. */
+@Composable
+fun Modifier.focusOnShow(): Modifier {
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    return focusRequester(focus)
+}

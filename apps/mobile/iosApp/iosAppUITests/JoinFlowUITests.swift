@@ -22,6 +22,9 @@ final class JoinFlowUITests: XCTestCase {
         if code == "joined" {
             // Already joined (a previous run): go straight to the sessions.
             XCTAssertTrue(live.waitForExistence(timeout: 20))
+            allowNotifications()
+            sleep(2)
+            shot(app, env["POOLTIME_UITEST_SESSIONS_SHOT"] ?? "ios-sessions")
             try openSession(app)
             try chat(app)
             try pool(app)
@@ -43,11 +46,31 @@ final class JoinFlowUITests: XCTestCase {
         join.tap()
 
         XCTAssertTrue(live.waitForExistence(timeout: 20))
+        allowNotifications()
         sleep(1)
         shot(app, "ios-sessions")
         try openSession(app)
         try chat(app)
         try pool(app)
+    }
+
+    /// With `POOLTIME_UITEST_LINK` set (a `pooltime://` link, an already joined app), open it and
+    /// leave the app there (for a screenshot taken outside the test, e.g. an iPad in landscape).
+    func testOpenLink() throws {
+        guard let link = env["POOLTIME_UITEST_LINK"], !link.isEmpty else { throw XCTSkip("POOLTIME_UITEST_LINK is not set") }
+        let app = XCUIApplication()
+        app.launch()
+        allowNotifications()
+        sleep(2)
+        app.open(URL(string: link)!)
+        let open = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Open"]
+        if open.waitForExistence(timeout: 5) { open.tap() }
+        sleep(4)
+        // The whole screen (an app screenshot of a rotated iPad comes out cropped).
+        if let dir = env["POOLTIME_UITEST_SHOTS"], !dir.isEmpty {
+            let png = XCUIScreen.main.screenshot().pngRepresentation
+            try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent((env["POOLTIME_UITEST_LINK_SHOT"] ?? "link") + ".png"))
+        }
     }
 
     /// With `POOLTIME_UITEST_CHAT` (a message) set, open the Chat tab, start a conversation, send
@@ -56,21 +79,32 @@ final class JoinFlowUITests: XCTestCase {
         guard let message = env["POOLTIME_UITEST_CHAT"], !message.isEmpty else { return }
         app.buttons["Chat"].firstMatch.tap()
         sleep(3)
-        shot(app, "ios-chat-list")
         // Compose's accessibility tree can lag a navigation; fall back to the FAB's place.
-        tapOrAt(app, app.descendants(matching: .any)["New chat"].firstMatch, x: 0.79, y: 0.78)
+        tapOrAt(app, app.descendants(matching: .any)["New chat"].firstMatch, x: 0.79, y: 0.82)
         sleep(3)
         tapOrAt(app, app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch, x: 0.48, y: 0.93)
         sleep(1)
-        app.typeText(message)
+        // The keyboard's one-time swipe-typing tip.
+        let tip = app.buttons["Continue"]
+        if tip.waitForExistence(timeout: 2) { tip.tap(); sleep(1) }
+        // One character at a time: fast typing drops characters in a Compose text field.
+        for c in message { app.typeText(String(c)) }
         sleep(1)
         tapOrAt(app, app.buttons["Send"].firstMatch, x: 0.92, y: 0.93)
+        sleep(1)
+        // Back to the list and in again, so the keyboard is down for the shots.
+        tapOrAt(app, app.buttons["Back"].firstMatch, x: 0.07, y: 0.1)
         sleep(2)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.15)).tap()
+        sleep(3)
         shot(app, "ios-chat-streaming")
-        let done = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Want me to")).firstMatch
-        _ = done.waitForExistence(timeout: 30)
+        let done = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", env["POOLTIME_UITEST_CHAT_DONE"] ?? "Want me to")).firstMatch
+        _ = done.waitForExistence(timeout: 40)
         sleep(1)
         shot(app, "ios-chat")
+        tapOrAt(app, app.buttons["Back"].firstMatch, x: 0.07, y: 0.1)
+        sleep(2)
+        shot(app, "ios-chat-list")
     }
 
     /// With `POOLTIME_UITEST_POOL` set, open the Pool tab and wait for the accounts (the server must
@@ -92,9 +126,34 @@ final class JoinFlowUITests: XCTestCase {
         let row = app.staticTexts[title].firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         row.tap()
-        XCTAssertTrue(app.staticTexts["Claude is asking"].waitForExistence(timeout: 20) || app.staticTexts["Bash"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Claude is asking"].waitForExistence(timeout: 20) || app.staticTexts["Bash"].waitForExistence(timeout: 5) || app.staticTexts["Todos"].waitForExistence(timeout: 5))
         sleep(4)
         shot(app, "ios-session-detail")
+        swipeBack(app)
+        // A second, working session: its transcript streaming in.
+        if let live = env["POOLTIME_UITEST_OPEN_LIVE"], !live.isEmpty {
+            let row = app.staticTexts[live].firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 5))
+            row.tap()
+            sleep(5)
+            shot(app, "ios-session-transcript")
+            swipeBack(app)
+        }
+    }
+
+    /// The iOS back gesture: a swipe in from the left edge returns to the sessions list.
+    private func swipeBack(_ app: XCUIApplication) {
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)))
+        let live = app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Live")).firstMatch
+        XCTAssertTrue(live.waitForExistence(timeout: 5), "edge swipe did not return to the sessions list")
+        sleep(1)
+    }
+
+    /// The notification permission prompt (asked once, up front) is answered so it is not in the shots.
+    private func allowNotifications() {
+        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
+        if allow.waitForExistence(timeout: 3) { allow.tap() }
     }
 
     private func tapOrAt(_ app: XCUIApplication, _ element: XCUIElement, x: CGFloat, y: CGFloat) {

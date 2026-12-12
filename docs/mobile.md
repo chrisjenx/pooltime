@@ -76,9 +76,54 @@ through the join link and saves screenshots (see the comment at the top of `Join
 
 | | Android | iOS |
 |---|---|---|
+| Join | ![](img/mobile/android-onboarding.png) | ![](img/mobile/ios-onboarding.png) |
 | Sessions | ![](img/mobile/android-sessions.png) | ![](img/mobile/ios-sessions.png) |
 | Detail | ![](img/mobile/android-session-detail.png) | ![](img/mobile/ios-session-detail.png) |
 | Dark | ![](img/mobile/android-sessions-dark.png) | ![](img/mobile/ios-sessions-dark.png) |
+
+Back always goes one step: a sheet, menu, search or the keyboard closes first, a session or chat
+returns to its list, another tab returns to Sessions, and only Sessions leaves the app. That holds for
+the system back button, the predictive back gesture, the top bar arrow and the iOS edge swipe.
+`apps/mobile/tools/back_walk.sh` walks it on an Android emulator; the iOS UI test checks the swipe.
+
+Swipe a session row right to pin or unpin it, left to stop it.
+
+## Large screens and foldables
+
+On a tablet, an unfolded foldable or a phone in landscape, the list and the open session (or chat)
+sit side by side and the tabs become a rail; a linked file opens in a third pane when there is room.
+Panes keep clear of a foldable's hinge. Half open and lying flat (tabletop), a session shows the
+transcript above the fold and the composer below it. Scroll positions, what you typed and the open
+screen survive folding, rotating and the app being killed in the background.
+
+| Unfolded (Android) | Tabletop (Android) |
+|---|---|
+| ![](img/mobile/android-foldable.png) | ![](img/mobile/android-tabletop.png) |
+
+| Tablet (Android) | iPad |
+|---|---|
+| ![](img/mobile/android-tablet.png) | ![](img/mobile/ios-ipad.png) |
+
+## Composer and drafts
+
+The composer grows with what you type; past three lines the expand button opens a full-screen
+editor. While typing, the top bar shrinks and the tabs and banners step aside. What you type is kept
+per session, per chat and for a new session (attachments too), on the device: leaving the screen,
+switching apps, rotating, folding or the app being killed do not lose it. Sending clears it.
+
+On Android the mic button (shown while the field is empty) dictates with the system speech
+recogniser; on iOS use the keyboard's mic key.
+
+| Slash commands | Mentions | Typing | Full-screen editor |
+|---|---|---|---|
+| ![](img/mobile/android-composer-slash.png) | ![](img/mobile/android-composer-mention.png) | ![](img/mobile/android-composer-typing.png) | ![](img/mobile/android-composer-expanded.png) |
+
+## Shortcuts and sharing
+
+Long press the app icon for **New session** and **New chat** (Android shortcuts, iOS quick actions);
+they are the links `pooltime://new/session` and `pooltime://new/chat`. On Android, share text, a link
+or up to four images to pooltime and pick a new chat or a new session: what you shared waits in that
+composer, nothing is sent until you send it.
 
 ## Chat
 
@@ -91,34 +136,45 @@ pool picks the account exactly as it does for Claude Code. Two things must hold:
 - the fleet server runs inside the pool (`pooltime serve` with `[fleet] enabled = true`). A
   standalone `pooltime server run` has no pool, and the app shows "this fleet server is standalone".
 
-Conversations are kept in SQLite on the phone only; long press one to rename or delete it. Long
-press a message to copy or share it; the last answer can be regenerated and the last question edited
-and resent.
+Conversations are kept in SQLite on the phone only; long press one to pin it to the top, rename or
+delete it, and search finds titles and message text. Long press a message to copy, select text, share
+or quote it in your reply; the last answer can be regenerated and the last question edited and
+resent. Code blocks scroll sideways and copy; tables render. While an answer streams, scrolling up
+stops following it and a button jumps back to the latest.
 
 | List | Streaming | Answer |
 |---|---|---|
 | ![](img/mobile/ios-chat-list.png) | ![](img/mobile/ios-chat-streaming.png) | ![](img/mobile/ios-chat.png) |
 
+| Pinned (Android) | Search | Answer |
+|---|---|---|
+| ![](img/mobile/android-chat-list.png) | ![](img/mobile/android-chat-search.png) | ![](img/mobile/android-chat.png) |
+
 ## Pool and notifications
 
 The Pool tab is fetched when you open it and on pull to refresh (the pool does not push its
 status). With **Notify when a session waits for you** on (Settings), a session that starts asking a
-question raises a notification while the app is open; tapping it opens the session. The app does not
-run in the background, and remote push is not built.
+question raises a notification while the app is open; tapping it opens the session. With remote push
+set up ([push.md](push.md)) the fleet server also notifies the phone when the app is closed;
+Settings shows whether push is registered.
 
-| Pool (iOS) | Accounts (iOS) | A session starts waiting (Android) | The notification |
-|---|---|---|---|
-| ![](img/mobile/ios-pool.png) | ![](img/mobile/ios-pool-accounts.png) | ![](img/mobile/android-pool-notification.png) | ![](img/mobile/android-notification.png) |
+| Pool (iOS) | Accounts (iOS) | Pool (Android) | A session starts waiting (Android) | The notification |
+|---|---|---|---|---|
+| ![](img/mobile/ios-pool.png) | ![](img/mobile/ios-pool-accounts.png) | ![](img/mobile/android-pool.png) | ![](img/mobile/android-pool-notification.png) | ![](img/mobile/android-notification.png) |
 
-A session (Android, dark): a waiting question, tool cards, `/` and `@` completion, a linked file;
-and on iOS, streaming in:
+Settings (dark), with the push line:
+
+![](img/mobile/android-settings-dark.png)
+
+A session (Android): a waiting question, back-to-back tool calls folded into one row (tap to
+expand), a linked file, a new session, and in dark; and on iOS, streaming in:
 
 ![](img/mobile/ios-session-transcript.png)
 
 
 | | | | | |
 |---|---|---|---|---|
-| ![](img/mobile/android-session-question.png) | ![](img/mobile/android-session-tools.png) | ![](img/mobile/android-composer-slash.png) | ![](img/mobile/android-composer-mention.png) | ![](img/mobile/android-file-markdown.png) |
+| ![](img/mobile/android-session-question.png) | ![](img/mobile/android-session-tools.png) | ![](img/mobile/android-file-markdown.png) | ![](img/mobile/android-new-session.png) | ![](img/mobile/android-session-detail-dark.png) |
 
 ## Known gaps
 

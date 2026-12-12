@@ -57,6 +57,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import dev.pooltime.ui.components.focusOnShow
 import dev.pooltime.ui.components.ComposerField
 import dev.pooltime.ui.components.FullScreenEditor
 import dev.pooltime.ui.components.TabletopSplit
@@ -141,7 +142,7 @@ fun ChatListScreen(selectedId: String? = null, onOpen: (String) -> Unit) {
                     onValueChange = vm::setQuery,
                     placeholder = { Text("Search titles and messages") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).focusOnShow(),
                 )
             }
             Box(Modifier.fillMaxSize()) {
