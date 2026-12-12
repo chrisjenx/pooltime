@@ -30,6 +30,9 @@ kotlin {
     }
 
     sourceSets {
+        commonMain {
+            kotlin.srcDir(layout.buildDirectory.dir("generated/builtins/kotlin"))
+        }
         commonMain.dependencies {
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.serialization.json)
@@ -86,4 +89,26 @@ val embedFixtures by tasks.registering {
 
 tasks.matching { it.name.startsWith("compile") && it.name.contains("Test") }.configureEach {
     dependsOn(embedFixtures)
+}
+
+// Claude Code's built-in slash commands, as the terminal view knows them
+// (`src/fleet/view/cc_commands.json`), for the composer's `/` completion.
+val embedBuiltinCommands by tasks.registering {
+    val src = layout.projectDirectory.file("../../../src/fleet/view/cc_commands.json")
+    val out = layout.buildDirectory.dir("generated/builtins/kotlin")
+    inputs.file(src)
+    outputs.dir(out)
+    doLast {
+        val dir = out.get().asFile.resolve("dev/pooltime/core/generated")
+        dir.mkdirs()
+        val text = src.asFile.readText().replace("\$", "\${'\$'}")
+        dir.resolve("BuiltinCommandsJson.kt").writeText(
+            "// Generated from src/fleet/view/cc_commands.json by :core:embedBuiltinCommands. Do not edit.\n" +
+                "package dev.pooltime.core.generated\n\ninternal const val BUILTIN_COMMANDS_JSON: String = \"\"\"$text\"\"\"\n",
+        )
+    }
+}
+
+tasks.matching { it.name.startsWith("compile") || it.name.contains("SourcesJar", ignoreCase = true) }.configureEach {
+    dependsOn(embedBuiltinCommands)
 }

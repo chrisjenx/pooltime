@@ -6,7 +6,8 @@ decisions: [the spec](specs/2026-12-11-mobile-app.md).
 
 | Tab | What | Needs |
 |---|---|---|
-| Sessions | every Claude Code session on every machine, live; peek, reply, start, stop, remove, pin, rename | a view token |
+| Sessions | every Claude Code session on every machine, live; start, stop, remove, pin, rename | a view token |
+| Session | its whole conversation, streamed live: tool calls as cards (commands and output, edit diffs, todos, subagents), questions and plans answered with taps, a composer with `/` commands, `@` files and photos, linked files opened in place | a view token; the session's machine on pooltime with transcripts (older ones show the peek) |
 
 ## Join
 
@@ -72,10 +73,19 @@ through the join link and saves screenshots (see the comment at the top of `Join
 | Detail | ![](img/mobile/android-session-detail.png) | ![](img/mobile/ios-session-detail.png) |
 | Dark | ![](img/mobile/android-sessions-dark.png) | ![](img/mobile/ios-sessions-dark.png) |
 
+A session (Android, dark): a waiting question, tool cards, `/` and `@` completion, a linked file;
+and on iOS, streaming in:
+
+![](img/mobile/ios-session-transcript.png)
+
+
+| | | | | |
+|---|---|---|---|---|
+| ![](img/mobile/android-session-question.png) | ![](img/mobile/android-session-tools.png) | ![](img/mobile/android-composer-slash.png) | ![](img/mobile/android-composer-mention.png) | ![](img/mobile/android-file-markdown.png) |
+
 ## Known gaps
 
 - **No push notifications.** Remote push needs Firebase (Android) and an APNs key (iOS) plus a
   relay holding device tokens; none is set up. The app notices sessions that start waiting only
   while it is open.
 - No live terminal attach (the terminal view's `Enter`): reply covers answering a waiting session.
-- No full transcript of a session yet: the live transcript milestone (M2 in the plan) adds it.

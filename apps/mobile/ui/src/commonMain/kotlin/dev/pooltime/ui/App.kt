@@ -11,6 +11,7 @@ import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.SettingsRepository
 import dev.pooltime.core.repo.SessionsRepository
 import androidx.lifecycle.compose.LifecycleStartEffect
+import dev.pooltime.ui.screens.FileViewerScreen
 import dev.pooltime.ui.screens.NewSessionScreen
 import dev.pooltime.ui.screens.OnboardingScreen
 import dev.pooltime.ui.screens.SessionDetailScreen
@@ -25,6 +26,9 @@ object SessionsRoute
 
 @Serializable
 data class SessionRoute(val id: String)
+
+@Serializable
+data class FileRoute(val machine: String, val path: String)
 
 @Serializable
 object NewSessionRoute
@@ -61,7 +65,15 @@ private fun Main() {
             )
         }
         composable<SessionRoute> { entry ->
-            SessionDetailScreen(entry.toRoute<SessionRoute>().id, onBack = { nav.popBackStack() })
+            SessionDetailScreen(
+                entry.toRoute<SessionRoute>().id,
+                onBack = { nav.popBackStack() },
+                onOpenFile = { machine, path -> nav.navigate(FileRoute(machine, path)) },
+            )
+        }
+        composable<FileRoute> { entry ->
+            val r = entry.toRoute<FileRoute>()
+            FileViewerScreen(r.machine, r.path, onBack = { nav.popBackStack() }, onOpenFile = { nav.navigate(FileRoute(r.machine, it)) })
         }
         composable<NewSessionRoute> {
             NewSessionScreen(onClose = { nav.popBackStack() }, onStarted = { nav.popBackStack() })

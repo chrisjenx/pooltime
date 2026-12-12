@@ -5,9 +5,30 @@ import androidx.lifecycle.viewModelScope
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.SessionsRepository
+import dev.pooltime.core.repo.TranscriptRepository
+import dev.pooltime.core.util.debugLog
+import dev.pooltime.core.transcript.Item
+import dev.pooltime.core.transcript.Suggestion
+import dev.pooltime.core.transcript.ToolCall
+import dev.pooltime.core.transcript.Trigger
+import dev.pooltime.core.transcript.apply
+import dev.pooltime.core.transcript.buildItems
+import dev.pooltime.core.transcript.mentionSuggestions
+import dev.pooltime.core.transcript.openPlan
+import dev.pooltime.core.transcript.openQuestion
+import dev.pooltime.core.transcript.slashSuggestions
+import dev.pooltime.core.transcript.triggerAt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -27,12 +48,69 @@ data class SessionDetailUi(
     val reply: String = "",
     val images: List<PastedImage> = emptyList(),
     val busy: Boolean = false,
+    /** Completions for the `/` or `@` word at the cursor. */
+    val suggestions: List<Suggestion> = emptyList(),
+)
+
+/** The transcript as rows, rebuilt off the main thread and conflated while batches stream in. */
+data class TranscriptUi(
+    val items: List<Item> = emptyList(),
+    val subagents: Map<String, List<Item>> = emptyMap(),
+    val loaded: Boolean = false,
+    val canLoadOlder: Boolean = false,
+    val loadingOlder: Boolean = false,
+    val link: Link = Link.Idle,
+    /** Old agent: no transcript, show the peek. */
+    val unsupported: Boolean = false,
+    /** An `AskUserQuestion` waiting for an answer. */
+    val question: ToolCall? = null,
+    /** An `ExitPlanMode` waiting for approval. */
+    val plan: ToolCall? = null,
+    val receivedAt: Long = 0,
 )
 
 class SessionDetailViewModel(
     private val sessionId: String,
     private val repo: SessionsRepository,
+    private val connection: ConnectionRepository,
 ) : ViewModel() {
+    private val transcriptRepo = TranscriptRepository(connection, sessionId, viewModelScope, log = ::debugLog)
+
+    /** Questions and plans answered from here: hidden at once, whatever the transcript says next. */
+    private val answered = MutableStateFlow<Set<String>>(emptySet())
+
+    val transcript: StateFlow<TranscriptUi> = combine(transcriptRepo.state, answered, repo.state) { t, done, sessions ->
+        val waiting = sessions.snapshot?.sessions?.firstOrNull { it.sessionId == sessionId }
+            ?.let { it.state == dev.pooltime.core.proto.SessionState.Blocked || it.status == dev.pooltime.core.proto.SessionStatus.Waiting } ?: true
+        Triple(t, done, waiting)
+    }
+        .map { (t, done, waiting) ->
+            val items = buildItems(t.entries)
+            TranscriptUi(
+                items = items,
+                subagents = t.subagents.mapValues { (_, e) -> buildItems(e) },
+                loaded = t.loaded,
+                canLoadOlder = t.before != null,
+                loadingOlder = t.loadingOlder,
+                link = t.link,
+                unsupported = t.unsupported,
+                // Only while the session still waits: an answer may not show up in the transcript.
+                question = openQuestion(items)?.takeIf { waiting && it.id !in done },
+                plan = openPlan(items)?.takeIf { waiting && it.id !in done },
+                receivedAt = t.receivedAt,
+            )
+        }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .conflate()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, TranscriptUi())
+
+    /** Follow the live transcript while the screen is visible. */
+    fun startTranscript() = transcriptRepo.start()
+    fun stopTranscript() = transcriptRepo.stop()
+    fun loadOlder() { viewModelScope.launch { transcriptRepo.loadOlder() } }
+    fun loadSubagent(agentId: String) { viewModelScope.launch { transcriptRepo.loadSubagent(agentId) } }
+
     private val local = MutableStateFlow(SessionDetailUi())
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val messages: SharedFlow<String> = _messages
@@ -52,6 +130,61 @@ class SessionDetailViewModel(
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionDetailUi())
 
     fun setReply(text: String) = local.update { it.copy(reply = text) }
+
+    private var trigger: Trigger? = null
+    private var lookup: Job? = null
+
+    /** The composer changed: update the text and the `/` / `@` suggestions for the cursor. */
+    fun onComposer(text: String, cursor: Int) {
+        local.update { it.copy(reply = text) }
+        val t = triggerAt(text, cursor)
+        trigger = t
+        lookup?.cancel()
+        if (t == null) {
+            local.update { it.copy(suggestions = emptyList()) }
+            return
+        }
+        val snap = repo.state.value.snapshot
+        val session = ui.value.session
+        val machine = snap?.machines?.firstOrNull { it.name == session?.machine }
+        if (t.char == '/') {
+            local.update { it.copy(suggestions = slashSuggestions(t.query, machine?.resources?.commands.orEmpty())) }
+            return
+        }
+        val machines = snap?.machines?.map { it.name }.orEmpty()
+        val repos = snap?.machines?.flatMap { m -> m.repos.map { it.name } }.orEmpty()
+        local.update { it.copy(suggestions = mentionSuggestions(t.query, emptyList(), machines, repos)) }
+        lookup = viewModelScope.launch {
+            delay(150) // a typing burst asks once
+            val files = runCatching { connection.api()?.files(sessionId, t.query) }.getOrNull().orEmpty()
+            if (trigger == t) local.update { it.copy(suggestions = mentionSuggestions(t.query, files, machines, repos)) }
+        }
+    }
+
+    /** Put [s] in place of the word being completed; the new text and cursor. */
+    fun pick(s: Suggestion): Pair<String, Int>? {
+        val t = trigger ?: return null
+        val (text, cursor) = apply(local.value.reply, t, s)
+        trigger = null
+        lookup?.cancel()
+        local.update { it.copy(reply = text, suggestions = emptyList()) }
+        return text to cursor
+    }
+
+    /** Answer the open question (or a plan prompt) with [text], as the session's next message. */
+    fun answer(text: String) {
+        if (text.isBlank()) return
+        val t = transcript.value
+        val id = t.question?.id ?: t.plan?.id
+        act("Answer sent", after = { id?.let { i -> answered.update { it + i } } }) { repo.reply(sessionId, text.trim()) }
+    }
+
+    /** A file the transcript links to, from the session's machine. */
+    suspend fun loadFile(path: String): ByteArray {
+        val machine = ui.value.session?.machine ?: error("the session's machine is offline")
+        val api = connection.api() ?: error("not joined")
+        return api.file(machine, path)
+    }
 
     /** Attach an image; its `[Image #n]` tag goes at the end of the reply. */
     fun addImage(ext: String, base64: String) = local.update {

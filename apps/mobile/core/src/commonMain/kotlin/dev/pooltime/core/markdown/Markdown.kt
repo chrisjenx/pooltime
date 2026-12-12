@@ -1,0 +1,176 @@
+package dev.pooltime.core.markdown
+
+/**
+ * A small Markdown parser for model output: headings, paragraphs, fenced code, bullet and
+ * numbered lists (one level of nesting by indent), quotes, rules and tables as plain rows; inline
+ * bold, italic, code, links and bare URLs. Anything else stays text. Pure, so it is unit-tested and
+ * cheap to re-run on a growing message (callers re-parse only the last block while streaming).
+ */
+sealed interface MdBlock {
+    data class Heading(val level: Int, val text: List<Span>) : MdBlock
+    data class Paragraph(val text: List<Span>) : MdBlock
+    data class Code(val lang: String, val code: String, val closed: Boolean) : MdBlock
+    data class ListItem(val ordered: Boolean, val number: Int, val depth: Int, val text: List<Span>, val checked: Boolean? = null) : MdBlock
+    data class Quote(val text: List<Span>) : MdBlock
+    data class TableRow(val cells: List<List<Span>>, val header: Boolean) : MdBlock
+    data object Rule : MdBlock
+}
+
+sealed interface Span {
+    data class Text(val text: String) : Span
+    data class Bold(val text: String) : Span
+    data class Italic(val text: String) : Span
+    data class Code(val text: String) : Span
+    data class Link(val text: String, val url: String) : Span
+}
+
+private val HEADING = Regex("^(#{1,6})\\s+(.*)$")
+private val BULLET = Regex("^(\\s*)[-*+]\\s+(.*)$")
+private val NUMBERED = Regex("^(\\s*)(\\d{1,9})[.)]\\s+(.*)$")
+private val FENCE = Regex("^\\s*(```|~~~)\\s*([\\w+#.-]*)\\s*$")
+private val RULE = Regex("^\\s*([-*_])(\\s*\\1){2,}\\s*$")
+private val TABLE_SEP = Regex("^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)*\\|?\\s*$")
+private val TASK = Regex("^\\[([ xX])]\\s+(.*)$")
+
+fun parseMarkdown(src: String): List<MdBlock> {
+    val out = ArrayList<MdBlock>()
+    val lines = src.replace("\r\n", "\n").split('\n')
+    var i = 0
+    val para = StringBuilder()
+    fun flush() {
+        if (para.isNotBlank()) out += MdBlock.Paragraph(parseInline(para.toString().trim()))
+        para.clear()
+    }
+    while (i < lines.size) {
+        val line = lines[i]
+        val fence = FENCE.matchEntire(line)
+        if (fence != null) {
+            flush()
+            val marker = fence.groupValues[1]
+            val body = StringBuilder()
+            i++
+            var closed = false
+            while (i < lines.size) {
+                if (lines[i].trim().startsWith(marker) && lines[i].trim().trimStart(marker[0]).isBlank()) {
+                    closed = true
+                    i++
+                    break
+                }
+                if (body.isNotEmpty()) body.append('\n')
+                body.append(lines[i])
+                i++
+            }
+            out += MdBlock.Code(fence.groupValues[2], body.toString(), closed)
+            continue
+        }
+        when {
+            line.isBlank() -> flush()
+            RULE.matches(line) -> { flush(); out += MdBlock.Rule }
+            HEADING.matchEntire(line) != null -> {
+                flush()
+                val m = HEADING.matchEntire(line)!!
+                out += MdBlock.Heading(m.groupValues[1].length, parseInline(m.groupValues[2].trimEnd('#', ' ')))
+            }
+            line.trimStart().startsWith(">") -> {
+                flush()
+                out += MdBlock.Quote(parseInline(line.trimStart().removePrefix(">").trim()))
+            }
+            line.trimStart().startsWith("|") && line.trimEnd().endsWith("|") -> {
+                flush()
+                val header = i + 1 < lines.size && TABLE_SEP.matches(lines[i + 1])
+                if (!TABLE_SEP.matches(line)) {
+                    val cells = line.trim().removePrefix("|").removeSuffix("|").split('|').map { parseInline(it.trim()) }
+                    out += MdBlock.TableRow(cells, header)
+                }
+            }
+            BULLET.matchEntire(line) != null -> {
+                flush()
+                val m = BULLET.matchEntire(line)!!
+                val task = TASK.matchEntire(m.groupValues[2])
+                out += MdBlock.ListItem(
+                    ordered = false, number = 0, depth = depthOf(m.groupValues[1]),
+                    text = parseInline(task?.groupValues?.get(2) ?: m.groupValues[2]),
+                    checked = task?.let { it.groupValues[1] != " " },
+                )
+            }
+            NUMBERED.matchEntire(line) != null -> {
+                flush()
+                val m = NUMBERED.matchEntire(line)!!
+                out += MdBlock.ListItem(true, m.groupValues[2].toIntOrNull() ?: 1, depthOf(m.groupValues[1]), parseInline(m.groupValues[3]))
+            }
+            else -> {
+                if (para.isNotEmpty()) para.append('\n')
+                para.append(line)
+            }
+        }
+        i++
+    }
+    flush()
+    return out
+}
+
+private fun depthOf(indent: String): Int = (indent.replace("\t", "    ").length / 2).coerceAtMost(3)
+
+private val URL = Regex("https?://[^\\s<>()\\[\\]`]+[^\\s<>()\\[\\]`.,;:!?'\"]")
+
+/** Inline spans of one block's text. */
+fun parseInline(s: String): List<Span> {
+    val out = ArrayList<Span>()
+    val buf = StringBuilder()
+    fun text() {
+        if (buf.isEmpty()) return
+        // Bare URLs become links.
+        val t = buf.toString()
+        var last = 0
+        for (m in URL.findAll(t)) {
+            if (m.range.first > last) out += Span.Text(t.substring(last, m.range.first))
+            out += Span.Link(m.value, m.value)
+            last = m.range.last + 1
+        }
+        if (last < t.length) out += Span.Text(t.substring(last))
+        buf.clear()
+    }
+    var i = 0
+    while (i < s.length) {
+        val c = s[i]
+        when {
+            c == '\\' && i + 1 < s.length && s[i + 1] in "\\`*_[]()#+-.!|" -> { buf.append(s[i + 1]); i += 2; continue }
+            c == '`' -> {
+                val end = s.indexOf('`', i + 1)
+                if (end > i) { text(); out += Span.Code(s.substring(i + 1, end)); i = end + 1; continue }
+            }
+            (c == '*' || c == '_') && s.startsWith("$c$c", i) -> {
+                val end = s.indexOf("$c$c", i + 2)
+                if (end > i + 2) { text(); out += Span.Bold(s.substring(i + 2, end)); i = end + 2; continue }
+            }
+            c == '*' || (c == '_' && (i == 0 || !s[i - 1].isLetterOrDigit())) -> {
+                val end = s.indexOf(c, i + 1)
+                if (end > i + 1 && !s[i + 1].isWhitespace() && (c == '*' || end + 1 >= s.length || !s[end + 1].isLetterOrDigit())) {
+                    text(); out += Span.Italic(s.substring(i + 1, end)); i = end + 1; continue
+                }
+            }
+            c == '[' -> {
+                val close = s.indexOf("](", i + 1)
+                val end = if (close > 0) s.indexOf(')', close + 2) else -1
+                if (close > i && end > close) {
+                    text(); out += Span.Link(s.substring(i + 1, close), s.substring(close + 2, end)); i = end + 1; continue
+                }
+            }
+        }
+        buf.append(c)
+        i++
+    }
+    text()
+    return out
+}
+
+/** The plain text of [spans] (for copy and accessibility). */
+fun plainText(spans: List<Span>): String = spans.joinToString("") {
+    when (it) {
+        is Span.Text -> it.text
+        is Span.Bold -> it.text
+        is Span.Italic -> it.text
+        is Span.Code -> it.text
+        is Span.Link -> it.text
+    }
+}

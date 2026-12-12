@@ -18,6 +18,13 @@ final class JoinFlowUITests: XCTestCase {
         }
         let app = XCUIApplication()
         app.launch()
+        let live = app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Live")).firstMatch
+        if code == "joined" {
+            // Already joined (a previous run): go straight to the sessions.
+            XCTAssertTrue(live.waitForExistence(timeout: 20))
+            try openSession(app)
+            return
+        }
         shot(app, "ios-onboarding")
 
         app.open(URL(string: "pooltime://join/\(code)")!)
@@ -33,17 +40,21 @@ final class JoinFlowUITests: XCTestCase {
         XCTAssertTrue(join.waitForExistence(timeout: 5))
         join.tap()
 
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Live")).firstMatch.waitForExistence(timeout: 20))
+        XCTAssertTrue(live.waitForExistence(timeout: 20))
         sleep(1)
         shot(app, "ios-sessions")
+        try openSession(app)
+    }
 
-        if let title = env["POOLTIME_UITEST_OPEN"], !title.isEmpty {
-            let row = app.staticTexts[title].firstMatch
-            XCTAssertTrue(row.waitForExistence(timeout: 5))
-            row.tap()
-            sleep(2)
-            shot(app, "ios-session-detail")
-        }
+    /// Open `POOLTIME_UITEST_OPEN` (a session name) and wait for its live transcript.
+    private func openSession(_ app: XCUIApplication) throws {
+        guard let title = env["POOLTIME_UITEST_OPEN"], !title.isEmpty else { return }
+        let row = app.staticTexts[title].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        XCTAssertTrue(app.staticTexts["Claude is asking"].waitForExistence(timeout: 20) || app.staticTexts["Bash"].waitForExistence(timeout: 5))
+        sleep(4)
+        shot(app, "ios-session-detail")
     }
 
     private func shot(_ app: XCUIApplication, _ name: String) {

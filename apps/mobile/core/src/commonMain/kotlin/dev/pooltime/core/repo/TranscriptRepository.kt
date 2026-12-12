@@ -1,0 +1,160 @@
+package dev.pooltime.core.repo
+
+import dev.pooltime.core.net.ApiError
+import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.net.TranscriptEvent
+import dev.pooltime.core.proto.TranscriptEntry
+import dev.pooltime.core.util.nowMs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+
+data class TranscriptState(
+    /** The session's own entries, oldest first. */
+    val entries: List<TranscriptEntry> = emptyList(),
+    /** Subagent entries by agent id, oldest first. */
+    val subagents: Map<String, List<TranscriptEntry>> = emptyMap(),
+    /** Where older history ends; null once the start is loaded. */
+    val before: Long? = null,
+    val loaded: Boolean = false,
+    val loadingOlder: Boolean = false,
+    val link: Link = Link.Idle,
+    /** The session's agent predates transcripts (409): show the peek instead. */
+    val unsupported: Boolean = false,
+    /** When the last live batch arrived (ms), for measuring and "updated" labels. */
+    val receivedAt: Long = 0,
+)
+
+/**
+ * One session's live transcript: the server's `history` page, then each pushed batch, with
+ * reconnects that resume from the last position (so nothing is missed or repeated) and paging back
+ * on demand. Follows only between [start] and [stop] (the screen being visible).
+ */
+class TranscriptRepository(
+    private val connection: ConnectionRepository,
+    val sessionId: String,
+    private val scope: CoroutineScope,
+    private val backoffMin: Duration = 1.seconds,
+    private val backoffMax: Duration = 15.seconds,
+    private val clock: () -> Long = ::nowMs,
+    private val log: (String) -> Unit = {},
+) {
+    private val _state = MutableStateFlow(TranscriptState())
+    val state: StateFlow<TranscriptState> = _state.asStateFlow()
+    private var job: Job? = null
+    private var after: Long? = null
+    private val seen = HashSet<String>()
+
+    fun start() {
+        if (job?.isActive == true || _state.value.unsupported) return
+        job = scope.launch { follow() }
+    }
+
+    fun stop() {
+        job?.cancel()
+        job = null
+        _state.update { it.copy(link = Link.Idle) }
+    }
+
+    private fun keyOf(e: TranscriptEntry) = (e.agentId ?: "") + "/" + e.uuid.ifEmpty { "o${e.offset}" }
+
+    /** Fold new entries in (dedupe by uuid); older ones go first when [older]. */
+    private fun merge(s: TranscriptState, incoming: List<TranscriptEntry>, older: Boolean = false): TranscriptState {
+        val fresh = incoming.filter { seen.add(keyOf(it)) }
+        if (fresh.isEmpty()) return s
+        val (sub, main) = fresh.partition { it.agentId != null }
+        val entries = if (main.isEmpty()) s.entries else if (older) main + s.entries else s.entries + main
+        val subs = if (sub.isEmpty()) s.subagents else {
+            val m = s.subagents.toMutableMap()
+            for ((id, list) in sub.groupBy { it.agentId!! }) m[id] = if (older) list + m[id].orEmpty() else m[id].orEmpty() + list
+            m
+        }
+        return s.copy(entries = entries, subagents = subs)
+    }
+
+    private suspend fun follow() {
+        var wait = backoffMin
+        while (true) {
+            val api = connection.api() ?: return
+            _state.update { if (it.link is Link.Reconnecting) it else it.copy(link = Link.Connecting) }
+            var error: ApiError? = null
+            try {
+                api.transcript(sessionId, after).collect { ev ->
+                    wait = backoffMin
+                    when (ev) {
+                        is TranscriptEvent.History -> {
+                            val p = ev.page
+                            val resumed = after != null && !p.reset
+                            if (!resumed) seen.clear()
+                            _state.update {
+                                val base = if (resumed) it else it.copy(entries = emptyList(), subagents = emptyMap(), before = p.before)
+                                merge(base, p.entries).copy(loaded = true, link = Link.Live)
+                            }
+                            after = p.after
+                        }
+                        is TranscriptEvent.Entries -> {
+                            val now = clock()
+                            _state.update { merge(it, ev.push.entries).copy(link = Link.Live, receivedAt = now) }
+                            after = ev.push.after
+                            log("transcript batch at $now (${ev.push.entries.size} entries)")
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ApiError) {
+                error = e
+            } catch (e: Exception) {
+                error = FleetApi.mapNetworkError(e)
+            }
+            if (error is ApiError.Server && error.status == 409) {
+                _state.update { it.copy(unsupported = true, link = Link.Idle) }
+                return
+            }
+            if (error is ApiError.Unauthorized || error is ApiError.VersionMismatch || error is ApiError.CertificateMismatch ||
+                (error is ApiError.Server && error.status == 404)
+            ) {
+                _state.update { it.copy(link = Link.Failed(error)) }
+                return
+            }
+            _state.update { it.copy(link = Link.Reconnecting(error)) }
+            delay(wait)
+            wait = (wait * 2).coerceAtMost(backoffMax)
+        }
+    }
+
+    /** Load the page before the oldest entry shown. */
+    suspend fun loadOlder() {
+        val s = _state.value
+        val before = s.before ?: return
+        if (s.loadingOlder) return
+        val api = connection.api() ?: return
+        _state.update { it.copy(loadingOlder = true) }
+        try {
+            val page = api.transcriptPage(sessionId, before = before)
+            _state.update { merge(it, page.entries, older = true).copy(before = page.before, loadingOlder = false) }
+        } catch (e: Exception) {
+            _state.update { it.copy(loadingOlder = false) }
+            if (e is CancellationException) throw e
+        }
+    }
+
+    /** Load a subagent's transcript so far (its live entries arrive with the session's). */
+    suspend fun loadSubagent(agentId: String) {
+        val api = connection.api() ?: return
+        try {
+            val page = api.transcriptPage(sessionId, agent = agentId, limit = 200)
+            _state.update { merge(it, page.entries.map { e -> e.copy(agentId = agentId) }, older = true) }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+        }
+    }
+}

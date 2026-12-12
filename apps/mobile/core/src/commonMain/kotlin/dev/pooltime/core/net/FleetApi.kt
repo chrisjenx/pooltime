@@ -9,6 +9,10 @@ import dev.pooltime.core.proto.PROTOCOL_VERSION
 import dev.pooltime.core.proto.PastedImage
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.VERSION_HEADER
+import dev.pooltime.core.proto.FileList
+import dev.pooltime.core.proto.TranscriptPage
+import dev.pooltime.core.proto.TranscriptPush
+import io.ktor.client.statement.readRawBytes
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.plugins.HttpTimeout
@@ -27,6 +31,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.contentType
+import io.ktor.http.encodeURLParameter
 import io.ktor.http.encodeURLPathPart
 import io.ktor.http.isSuccess
 import io.ktor.utils.io.readUTF8Line
@@ -121,6 +126,63 @@ class FleetApi(
                 }
             }
         }
+    }
+
+    /**
+     * A session's live transcript: the newest page (or, with [after], what came since), then each
+     * batch as the session writes it. Like [events], ends when the connection does.
+     */
+    fun transcript(sessionId: String, after: Long? = null): Flow<TranscriptEvent> = channelFlow {
+        call {
+            http.prepareRequest {
+                fleet(HttpMethod.Get, "/sessions/${seg(sessionId)}/transcript" + (after?.let { "?after=$it" } ?: ""))
+                timeout {
+                    requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
+                    socketTimeoutMillis = EVENTS_IDLE_TIMEOUT
+                }
+            }.execute { resp ->
+                checked(resp)
+                val ch = resp.bodyAsChannel()
+                val parser = SseParser()
+                while (true) {
+                    val line = ch.readUTF8Line() ?: break
+                    for (ev in parser.push(line + "\n")) {
+                        when (ev.event) {
+                            "history" -> send(TranscriptEvent.History(decode(ev.data, TranscriptPage.serializer())))
+                            "entries" -> send(TranscriptEvent.Entries(decode(ev.data, TranscriptPush.serializer())))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Older entries ending at [before], or a subagent's transcript ([agent]). */
+    suspend fun transcriptPage(sessionId: String, before: Long? = null, agent: String? = null, limit: Int? = null): TranscriptPage = call {
+        val q = listOfNotNull(before?.let { "before=$it" }, agent?.let { "agent=${it.encodeURLParameter()}" }, limit?.let { "limit=$it" })
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/sessions/${seg(sessionId)}/transcript_page" + (if (q.isEmpty()) "" else "?" + q.joinToString("&")))
+            timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
+        }
+        decode(checked(resp).bodyAsText(), TranscriptPage.serializer())
+    }
+
+    /** Files in the session's folder whose path contains [query] (for `@` mentions). */
+    suspend fun files(sessionId: String, query: String): List<String> = call {
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/sessions/${seg(sessionId)}/files?q=${query.encodeURLParameter()}")
+            timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
+        }
+        decode(checked(resp).bodyAsText(), FileList.serializer()).files
+    }
+
+    /** A file on [machine] (only under its repos and temp folders, up to 25 MiB). */
+    suspend fun file(machine: String, path: String): ByteArray = call {
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/files/${seg(machine)}?path=${path.encodeURLParameter()}")
+            timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
+        }
+        checked(resp).readRawBytes()
     }
 
     suspend fun dispatch(
@@ -268,3 +330,8 @@ private data class DispatchRequest(
 
 @Serializable
 private data class ReplyRequest(val text: String, val images: List<PastedImage>)
+
+sealed interface TranscriptEvent {
+    data class History(val page: TranscriptPage) : TranscriptEvent
+    data class Entries(val push: TranscriptPush) : TranscriptEvent
+}
