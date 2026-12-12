@@ -26,20 +26,18 @@ enum class Group(val title: String) {
 enum class ViewMode { State, Folder }
 
 /**
- * What the session is really doing: the agent's reading, or for an older agent that sends none,
- * idle when Claude Code says working while the process is idle.
+ * What the session is really doing, by the agent's reading; null from older agents (which are
+ * grouped by state alone) or for a kind this build does not know.
  */
-fun activityOf(s: FleetSession): ActivityKind? {
-    val a = s.activity
-    return when {
-        a != null -> a.kind.takeIf { it != ActivityKind.Unknown }
-        s.state == SessionState.Working && s.status == SessionStatus.Idle -> ActivityKind.Idle
-        else -> null
-    }
-}
+fun activityOf(s: FleetSession): ActivityKind? = s.activity?.kind?.takeIf { it != ActivityKind.Unknown }
+
+/** Waiting for an answer: blocked, or working with status `waiting` (as the server's "needs input" push). */
+fun needsInput(s: FleetSession): Boolean =
+    s.state == SessionState.Blocked || (s.state == SessionState.Working && s.status == SessionStatus.Waiting)
 
 /** The group a session's state and activity put it in, pins aside. */
 fun stateGroup(s: FleetSession): Group {
+    if (needsInput(s)) return Group.NeedsInput
     val activity = activityOf(s)
     return when (s.state) {
         SessionState.Blocked -> Group.NeedsInput
@@ -102,11 +100,14 @@ data class Filter(val text: String = "", val state: String? = null, val name: St
         val n = s.name.lowercase()
         if (name != null && !n.contains(name)) return false
         if (state != null) {
-            val ok = when (state) {
-                "needs", "input", "waiting" -> s.state == SessionState.Blocked
+            val g = stateGroup(s)
+            val ok = when {
+                state == "needs" || state == "input" || state == "waiting" -> g == Group.NeedsInput
+                // Working means the Working group: not idle, scheduled or waiting ones.
+                "working".startsWith(state) -> g == Group.Working
                 else -> s.state.wire.startsWith(state) ||
-                    ("idle".startsWith(state) && stateGroup(s) == Group.Idle) ||
-                    ("scheduled".startsWith(state) && stateGroup(s) == Group.Scheduled)
+                    ("idle".startsWith(state) && g == Group.Idle) ||
+                    ("scheduled".startsWith(state) && g == Group.Scheduled)
             }
             if (!ok) return false
         }
@@ -135,7 +136,7 @@ data class Filter(val text: String = "", val state: String? = null, val name: St
  * not simply working when it is not (`waiting on 2 subagents · Running the tests`).
  */
 fun summary(s: FleetSession): String {
-    val raw = if (s.state == SessionState.Blocked) s.needs ?: s.detail else s.detail
+    val raw = if (needsInput(s)) s.needs ?: s.detail else s.detail
     val text = (raw ?: "").split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
     val why = activityLabel(s) ?: return text
     return if (text.isEmpty()) why else "$why · $text"
@@ -245,6 +246,7 @@ fun sections(
 
 /** The state word shown before a summary. */
 fun stateLabel(s: FleetSession): String = when {
+    stateGroup(s) == Group.NeedsInput -> "Needs input"
     stateGroup(s) == Group.Idle -> "Idle"
     stateGroup(s) == Group.Scheduled -> "Scheduled"
     else -> stateWord(s.state)

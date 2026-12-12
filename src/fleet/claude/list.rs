@@ -150,13 +150,15 @@ fn entry(
         .or_else(|| text("name"))
         .unwrap_or_default();
     let status = text("status").map(|s| status_of(&s));
-    let activity = activity::derive(
-        state,
+    let started_at = obj.get("startedAt").and_then(Value::as_u64);
+    let activity = activity::derive(activity::Signals {
+        state: Some(state),
         status,
-        job.as_ref(),
-        transcript.as_deref().and_then(modified_ms),
-        now_ms(),
-    );
+        job: job.as_ref(),
+        transcript_ms: transcript.as_deref().and_then(modified_ms),
+        started_ms: started_at,
+        now_ms: now_ms(),
+    });
     let info = SessionInfo {
         session_id,
         pinned: pin_order.is_some(),
@@ -174,7 +176,7 @@ fn entry(
         state,
         status,
         waiting_for: text("waitingFor"),
-        started_at: obj.get("startedAt").and_then(Value::as_u64),
+        started_at,
         detail: job_field(|j| &j.detail),
         needs: job_field(|j| &j.needs),
         pr: None,

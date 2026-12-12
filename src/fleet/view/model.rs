@@ -55,19 +55,27 @@ pub fn group_of(info: &SessionInfo) -> Group {
     }
 }
 
-/// What the session is really doing: the agent's reading, or for an older agent that sends
-/// none, idle when Claude Code says working while the process is idle.
+/// What the session is really doing, by the agent's reading; none from older agents (which are
+/// grouped by state alone) or for a kind this build does not know.
 pub fn activity_of(info: &SessionInfo) -> Option<ActivityKind> {
-    match &info.activity {
-        Some(a) if a.kind != ActivityKind::Unknown => Some(a.kind),
-        Some(_) => None,
-        None => (info.state == SessionState::Working && info.status == Some(SessionStatus::Idle))
-            .then_some(ActivityKind::Idle),
-    }
+    info.activity
+        .as_ref()
+        .map(|a| a.kind)
+        .filter(|k| *k != ActivityKind::Unknown)
+}
+
+/// Waiting for an answer: blocked, or working with Claude Code's status `waiting` (the rule the
+/// server's "needs input" push follows).
+pub fn needs_input(info: &SessionInfo) -> bool {
+    info.state == SessionState::Blocked
+        || (info.state == SessionState::Working && info.status == Some(SessionStatus::Waiting))
 }
 
 /// The group a session's state and activity put it in, pins aside.
 pub fn state_group(info: &SessionInfo) -> Group {
+    if needs_input(info) {
+        return Group::NeedsInput;
+    }
     let activity = activity_of(info);
     match info.state {
         SessionState::Blocked => Group::NeedsInput,
@@ -250,15 +258,16 @@ impl Filter {
             }
         }
         if let Some(want) = &self.state {
+            let g = state_group(&s.info);
             let ok = match want.as_str() {
-                "needs" | "input" | "waiting" => s.info.state == SessionState::Blocked,
-                w if "idle".starts_with(w) || "scheduled".starts_with(w) => {
-                    let g = state_group(&s.info);
+                "needs" | "input" | "waiting" => g == Group::NeedsInput,
+                // Working means the Working group: not idle, scheduled or waiting ones.
+                w if "working".starts_with(w) => g == Group::Working,
+                w => {
                     ("idle".starts_with(w) && g == Group::Idle)
                         || ("scheduled".starts_with(w) && g == Group::Scheduled)
                         || state_word(s.info.state).starts_with(w)
                 }
-                w => state_word(s.info.state).starts_with(w),
             };
             if !ok {
                 return false;
@@ -284,7 +293,7 @@ fn state_word(state: SessionState) -> &'static str {
 /// The row's text: the question a waiting session asks, else what it is doing, led by why it
 /// is not simply working when it is not (`waiting on 2 subagents · Running the tests`).
 pub fn summary(s: &FleetSession) -> String {
-    let text = if s.info.state == SessionState::Blocked {
+    let text = if needs_input(&s.info) {
         s.info.needs.as_deref().or(s.info.detail.as_deref())
     } else {
         s.info.detail.as_deref()
@@ -475,6 +484,7 @@ fn folder_order(a: &SessionInfo, b: &SessionInfo) -> std::cmp::Ordering {
 /// The state word the folder view puts before a session's summary.
 pub fn state_label(info: &SessionInfo) -> &'static str {
     match state_group(info) {
+        Group::NeedsInput => return "Needs input",
         Group::Idle => return "Idle",
         Group::Scheduled => return "Scheduled",
         _ => {}
@@ -506,6 +516,7 @@ pub fn glyph(info: &SessionInfo, tick: u64) -> char {
     match state_group(info) {
         Group::Scheduled => return '↻',
         Group::Idle if process_alive(info) => return '◦',
+        Group::NeedsInput => return '✻',
         _ => {}
     }
     if !process_alive(info) && info.state != SessionState::Blocked {
@@ -1224,28 +1235,34 @@ mod tests {
             6,
         );
         let stalled = doing("stalled", SessionState::Working, Idle, "idle", 5);
-        // An older agent: no activity, but an idle process under working.
+        // An older agent: no activity, grouped by state alone (between steps of a fan-out its
+        // process is idle too).
         let mut old = sess("old-agent", SessionState::Working, 4);
         old.info.status = Some(SessionStatus::Idle);
         let fin = sess("fin", SessionState::Done, 3);
         let ask = sess("ask", SessionState::Blocked, 2);
         // A kind from a newer agent: as before.
         let future = doing("future", SessionState::Working, Unknown, "?", 1);
+        // Working, but Claude Code's status says it waits for an answer.
+        let mut asks = sess("asks-while-working", SessionState::Working, 0);
+        asks.info.status = Some(SessionStatus::Waiting);
+        asks.info.needs = Some("Which branch?".into());
         let s = snap(vec![
-            busy, bg, parked, rewakes, stalled, old, fin, ask, future,
+            busy, bg, parked, rewakes, stalled, old, fin, ask, future, asks,
         ]);
         assert_eq!(
             names(&s, &all(&s)),
             [
                 "# Needs input",
                 "ask",
+                "asks-while-working",
                 "# Working",
                 "busy",
                 "fan-out",
+                "old-agent",
                 "future",
                 "# Idle",
                 "stalled",
-                "old-agent",
                 "# Completed",
                 "fin",
                 "# Scheduled",
@@ -1256,9 +1273,9 @@ mod tests {
         assert_eq!(
             counts(&s),
             Counts {
-                blocked: 1,
-                working: 3,
-                idle: 2,
+                blocked: 2,
+                working: 4,
+                idle: 1,
                 completed: 1,
                 scheduled: 2,
             }
@@ -1269,7 +1286,14 @@ mod tests {
             "waiting on 2 subagents · Reviewing the diff"
         );
         assert_eq!(summary(by("nightly")), "next wake-up daily 08:17");
-        assert_eq!(summary(by("old-agent")), "idle");
+        assert_eq!(summary(by("old-agent")), "");
+        assert_eq!(summary(by("asks-while-working")), "Which branch?");
+        assert_eq!(state_label(&by("asks-while-working").info), "Needs input");
+        assert_eq!(glyph(&by("asks-while-working").info, 1), '✻');
+        assert!(Filter::parse("s:needs").matches(by("asks-while-working")));
+        assert!(!Filter::parse("s:work").matches(by("asks-while-working")));
+        assert!(!Filter::parse("s:work").matches(by("stalled")));
+        assert!(!Filter::parse("s:work").matches(by("nightly")));
         assert_eq!(summary(by("busy")), "");
         assert_eq!(state_label(&by("nightly").info), "Scheduled");
         assert_eq!(state_label(&by("rewakes").info), "Scheduled");

@@ -470,6 +470,37 @@
         "kind": "background",
         "label": "waiting on 2 subagents"
       }
+    },
+    {
+      "machine": "mini-1",
+      "session_id": "a1b2000d-8b4d-4c7a-9e21-5d0b7a9c3f6c",
+      "job_id": "a1b2000d",
+      "name": "stalled refactor",
+      "cwd": "/Users/me/src/app",
+      "project_dir": "",
+      "project": "",
+      "kind": "background",
+      "state": "working",
+      "status": "idle",
+      "waiting_for": null,
+      "started_at": 1796068316760,
+      "detail": null,
+      "needs": null,
+      "pr": null,
+      "prs": [],
+      "created_at": 1796068314760,
+      "pinned": false,
+      "pin_order": null,
+      "order": null,
+      "finished_at": null,
+      "color": null,
+      "worktree_branch": null,
+      "degraded": false,
+      "activity": {
+        "kind": "idle",
+        "label": "idle",
+        "since": 1796071076760
+      }
     }
   ]
 }

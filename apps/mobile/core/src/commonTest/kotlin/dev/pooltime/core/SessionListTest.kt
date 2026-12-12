@@ -71,18 +71,25 @@ class SessionListTest {
         val fin = sess("fin", SessionState.Done, 3)
         val ask = sess("ask", SessionState.Blocked, 2)
         val future = doing("future", SessionState.Working, ActivityKind.Unknown, "?", 1)
-        val s = snap(busy, bg, parked, rewakes, stalled, old, fin, ask, future)
+        val asks = sess("asks-while-working", SessionState.Working, 0)
+            .copy(status = SessionStatus.Waiting, needs = "Which branch?")
+        val s = snap(busy, bg, parked, rewakes, stalled, old, fin, ask, future, asks)
         assertEquals(
             listOf(
-                "# Needs input", "ask", "# Working", "busy", "fan-out", "future", "# Idle", "stalled", "old-agent",
-                "# Completed", "fin", "# Scheduled", "nightly", "rewakes",
+                "# Needs input", "ask", "asks-while-working", "# Working", "busy", "fan-out", "old-agent", "future",
+                "# Idle", "stalled", "# Completed", "fin", "# Scheduled", "nightly", "rewakes",
             ),
             names(sections(s)),
         )
-        assertEquals(Counts(blocked = 1, working = 3, completed = 1, idle = 2, scheduled = 2), counts(s))
+        assertEquals(Counts(blocked = 2, working = 4, completed = 1, idle = 1, scheduled = 2), counts(s))
+        assertEquals("Which branch?", summary(asks))
+        assertEquals("Needs input", stateLabel(asks))
+        assertTrue(Filter.parse("s:needs").matches(asks))
+        assertTrue(!Filter.parse("s:work").matches(asks))
+        assertTrue(!Filter.parse("s:work").matches(stalled))
         assertEquals("waiting on 2 subagents · Reviewing the diff", summary(bg))
         assertEquals("next wake-up scheduled", summary(rewakes))
-        assertEquals("idle", summary(old))
+        assertEquals("", summary(old))
         assertEquals("Scheduled", stateLabel(parked))
         assertEquals("Idle", stateLabel(stalled))
         assertEquals("Working", stateLabel(bg))

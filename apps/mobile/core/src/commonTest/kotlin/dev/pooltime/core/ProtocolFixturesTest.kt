@@ -82,10 +82,13 @@ class ProtocolFixturesTest {
         assertEquals("next wake-up daily 08:17 · Triaged 4 new issues", summary(parked))
         val fanOut = snap.sessions.single { it.name == "fan out review" }
         assertEquals(Group.Working, groupOf(fanOut))
-        // An older agent: no activity, idle process under working.
+        // An older agent: no activity, grouped by state alone.
         val old = snap.sessions.single { it.name == "tidy scripts" }
         assertEquals(null, old.activity)
-        assertEquals(Group.Idle, groupOf(old))
+        assertEquals(Group.Working, groupOf(old))
+        val stalled = snap.sessions.single { it.name == "stalled refactor" }
+        assertEquals(Group.Idle, groupOf(stalled))
+        assertEquals("idle", summary(stalled))
     }
 
     @Test

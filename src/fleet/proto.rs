@@ -199,6 +199,10 @@ pub struct Activity {
     /// report stays unchanged while a turn writes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<u64>,
+    /// The agent's own note that a wake-up is pending, so the schedule can be named once the
+    /// transcript is read. Not sent.
+    #[serde(skip)]
+    pub wake_pending: bool,
 }
 
 impl Default for Activity {
@@ -208,6 +212,7 @@ impl Default for Activity {
             label: String::new(),
             wake: None,
             since: None,
+            wake_pending: false,
         }
     }
 }

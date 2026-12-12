@@ -288,6 +288,7 @@ fn snapshot() -> Snapshot {
         label: "next wake-up daily 08:17".into(),
         wake: Some("17 8 * * *".into()),
         since: Some(T - 20 * MIN),
+        ..Activity::default()
     });
     scheduled.info.detail = Some("Triaged 4 new issues".into());
 
@@ -300,11 +301,21 @@ fn snapshot() -> Snapshot {
         ..Activity::default()
     });
 
+    // Claude Code says working, but nothing runs and its transcript has gone quiet.
+    let mut idle = session("mini-1", 13, "stalled refactor", app, SessionState::Working);
+    idle.info.status = Some(SessionStatus::Idle);
+    idle.info.activity = Some(Activity {
+        kind: ActivityKind::Idle,
+        label: "idle".into(),
+        since: Some(T - 45 * MIN),
+        ..Activity::default()
+    });
+
     Snapshot {
         machines: vec![mini1, mini2],
         sessions: vec![
             working, blocked, done, failed, stopped, pinned, ordered, remote, degraded, future,
-            scheduled, background,
+            scheduled, background, idle,
         ],
     }
 }

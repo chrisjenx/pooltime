@@ -76,6 +76,7 @@ import androidx.compose.runtime.collectAsState
 fun stateColor(s: FleetSession): Color {
     val c = LocalStatusColors.current
     when (stateGroup(s)) {
+        Group.NeedsInput -> return c.needsInput
         Group.Idle -> return c.muted
         Group.Scheduled -> return c.done
         else -> {}
@@ -105,7 +106,7 @@ fun StateGlyph(s: FleetSession, modifier: Modifier = Modifier, size: Int = 12) {
     } else {
         1f
     }
-    val exited = !processAlive(s) && s.state != SessionState.Blocked
+    val exited = !processAlive(s) && stateGroup(s) != Group.NeedsInput
     Box(
         modifier.size(size.dp).alpha(pulse).clip(CircleShape)
             .background(if (exited) color.copy(alpha = 0.35f) else color),

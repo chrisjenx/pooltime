@@ -1,6 +1,6 @@
 //! Which machine takes a new session: the online one that has the repo and the lowest load score.
 
-use crate::fleet::proto::{capability, MachineReport, SessionState};
+use crate::fleet::proto::{capability, ActivityKind, MachineReport, SessionState};
 
 /// Sessions a machine takes before it counts as full, when its agent does not say.
 pub const DEFAULT_MAX_SESSIONS: u32 = 8;
@@ -68,6 +68,12 @@ pub fn score(r: &MachineReport) -> f64 {
         .sessions
         .iter()
         .filter(|s| matches!(s.state, SessionState::Working | SessionState::Blocked))
+        // Parked sessions (idle, waiting on a wake-up) take no CPU.
+        .filter(|s| {
+            !s.activity
+                .as_ref()
+                .is_some_and(|a| matches!(a.kind, ActivityKind::Idle | ActivityKind::Scheduled))
+        })
         .count() as f64;
     let l = &r.load;
     let full = f64::from(r.max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS).max(1));
@@ -266,6 +272,24 @@ mod tests {
         assert_eq!(score(&r), 2.0);
         r.max_sessions = Some(0);
         assert_eq!(score(&r), 4.0);
+    }
+
+    #[test]
+    fn idle_and_scheduled_sessions_do_not_count() {
+        use crate::fleet::proto::Activity;
+        let mut r = report(&[], &[]);
+        r.sessions = working(4);
+        for (s, kind) in r.sessions.iter_mut().zip([
+            ActivityKind::Idle,
+            ActivityKind::Scheduled,
+            ActivityKind::Background,
+        ]) {
+            s.activity = Some(Activity {
+                kind,
+                ..Activity::default()
+            });
+        }
+        assert_eq!(score(&r), 0.25);
     }
 
     #[test]

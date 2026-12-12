@@ -44,6 +44,7 @@ fn grey() -> Style {
 
 fn glyph_style(info: &crate::fleet::proto::SessionInfo) -> Style {
     Style::new().fg(match state_group(info) {
+        Group::NeedsInput => AMBER,
         Group::Idle => DARK_GREY,
         Group::Scheduled => GREEN,
         _ => match info.state {

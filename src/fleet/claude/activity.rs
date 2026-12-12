@@ -50,20 +50,43 @@ fn count(n: u32, (one, many): (&str, &str)) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// The activity of a session, or `None` where `state` already says it all (needs input,
+/// A session with only MCP tasks pending whose transcript has been quiet this long is idle:
+/// an MCP task can outlive any real work (a server that never answers).
+pub const MCP_IDLE_AFTER_MS: u64 = 15 * 60_000;
+/// The same for tasks of kinds this build does not know.
+pub const UNKNOWN_IDLE_AFTER_MS: u64 = 60 * 60_000;
+
+/// What [`derive`] reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Signals<'a> {
+    /// Claude Code's state (`claude agents`, else `state.json`).
+    pub state: Option<SessionState>,
+    /// `status` from `claude agents`; `None` once the process has exited.
+    pub status: Option<SessionStatus>,
+    pub job: Option<&'a JobState>,
+    /// When the transcript was last written (unix milliseconds).
+    pub transcript_ms: Option<u64>,
+    /// When the process started (unix milliseconds).
+    pub started_ms: Option<u64>,
+    pub now_ms: u64,
+}
+
+/// The activity of a session, or `None` where its state already says it all (needs input,
 /// finished without a wake-up) or nothing is known beyond it.
-///
-/// `transcript_ms` is when the transcript was last written (unix milliseconds).
-pub fn derive(
-    state: SessionState,
-    status: Option<SessionStatus>,
-    job: Option<&JobState>,
-    transcript_ms: Option<u64>,
-    now_ms: u64,
-) -> Option<Activity> {
+pub fn derive(sig: Signals<'_>) -> Option<Activity> {
+    let Signals {
+        state,
+        status,
+        job,
+        transcript_ms,
+        started_ms,
+        now_ms,
+    } = sig;
     let alive = status.is_some();
-    let quiet_since = transcript_ms.filter(|t| now_ms.saturating_sub(*t) >= IDLE_AFTER_MS);
-    let recent = transcript_ms.is_some() && quiet_since.is_none();
+    let quiet_for = |t: u64| now_ms.saturating_sub(t);
+    let recent = transcript_ms.is_some_and(|t| quiet_for(t) < IDLE_AFTER_MS)
+        // Just started and no transcript yet: it is getting going.
+        || (transcript_ms.is_none() && started_ms.is_some_and(|t| quiet_for(t) < IDLE_AFTER_MS));
     let in_flight = job.and_then(|j| j.in_flight.as_ref());
     let kinds: &[String] = in_flight.map_or(&[], |f| &f.kinds);
     let (wake, work): (Vec<&String>, Vec<&String>) = kinds.iter().partition(|k| is_wake_kind(k));
@@ -75,36 +98,42 @@ pub fn derive(
         Some(Activity {
             kind,
             label,
-            wake: None,
             since,
+            ..Activity::default()
         })
     };
     let scheduled = || {
-        make(
-            ActivityKind::Scheduled,
-            "next wake-up scheduled".to_owned(),
-            transcript_ms,
-        )
+        Some(Activity {
+            kind: ActivityKind::Scheduled,
+            label: format!("next {PENDING_WAKE}"),
+            since: transcript_ms,
+            wake_pending: true,
+            ..Activity::default()
+        })
     };
 
-    match state {
+    match state.unwrap_or(SessionState::Unknown) {
         SessionState::Blocked | SessionState::Failed | SessionState::Stopped => None,
         // Finished for now, but it wakes itself up again (a session-scoped cron dies with the
         // process, so only a live one counts).
         SessionState::Done => {
-            if alive && !wake.is_empty() && work.is_empty() {
+            if alive && !wake.is_empty() {
                 scheduled()
             } else {
                 None
             }
         }
         SessionState::Working | SessionState::Unknown => {
+            // Waiting for an answer: that is needs input, whatever else is pending.
+            if status == Some(SessionStatus::Waiting) || tempo == Some("blocked") {
+                return None;
+            }
             if job.is_none() {
                 // No job file: only the documented status to go on.
                 return match status {
                     Some(SessionStatus::Busy) => make(ActivityKind::Active, "working".into(), None),
                     Some(SessionStatus::Idle) if !recent => {
-                        make(ActivityKind::Idle, "idle".into(), quiet_since)
+                        make(ActivityKind::Idle, "idle".into(), transcript_ms)
                     }
                     _ => None,
                 };
@@ -113,26 +142,46 @@ pub fn derive(
                 return (!recent).then(|| Activity {
                     kind: ActivityKind::Idle,
                     label: "not running".into(),
-                    wake: None,
                     since: transcript_ms,
+                    ..Activity::default()
                 });
             }
             if status == Some(SessionStatus::Busy) || tempo == Some("active") {
                 return make(ActivityKind::Active, "working".into(), None);
             }
-            if tempo == Some("blocked") {
-                return make(
-                    ActivityKind::Idle,
-                    "waiting for input".into(),
-                    transcript_ms,
-                );
-            }
             if !work.is_empty() || (kinds.is_empty() && tasks > 0) || monitors > 0 {
-                let mut label = background_label(&work, tasks, wake.len(), monitors);
-                if !wake.is_empty() {
-                    label.push_str(" · wake-up scheduled");
+                let label = background_label(&work, tasks, !wake.is_empty(), monitors);
+                // Tasks nothing seems to come of: MCP tasks only, or unknown kinds only, with
+                // the transcript quiet for long.
+                let mcp_only = monitors == 0
+                    && !work.is_empty()
+                    && work.iter().all(|k| k.to_ascii_lowercase().contains("mcp"));
+                let unknown_only = monitors == 0
+                    && work
+                        .iter()
+                        .all(|k| noun(k) == ("background task", "background tasks"));
+                let stale_after = if mcp_only {
+                    Some(MCP_IDLE_AFTER_MS)
+                } else if unknown_only {
+                    Some(UNKNOWN_IDLE_AFTER_MS)
+                } else {
+                    None
+                };
+                if let (Some(after), Some(t)) = (stale_after, transcript_ms) {
+                    if quiet_for(t) >= after {
+                        return make(ActivityKind::Idle, label, transcript_ms);
+                    }
                 }
-                return make(ActivityKind::Background, label, None);
+                return Some(Activity {
+                    kind: ActivityKind::Background,
+                    label: if wake.is_empty() {
+                        label
+                    } else {
+                        format!("{label} · {PENDING_WAKE}")
+                    },
+                    wake_pending: !wake.is_empty(),
+                    ..Activity::default()
+                });
             }
             if !wake.is_empty() {
                 return scheduled();
@@ -145,10 +194,18 @@ pub fn derive(
     }
 }
 
+/// What a session waiting on a wake-up says until its schedule is known.
+pub const PENDING_WAKE: &str = "wake-up scheduled";
+
 /// `waiting on 3 subagents`, `waiting on 2 background tasks (subagent, background shell)`.
-fn background_label(work: &[&String], tasks: u32, wake: usize, monitors: u32) -> String {
-    // `tasks` counts every pending task, wake-ups included.
-    let n = (tasks as usize).saturating_sub(wake).max(work.len()) as u32;
+/// With a wake-up also pending the count is left out: `tasks` counts every cron while `kinds`
+/// names `session_cron` once, so the work's share is unknown.
+fn background_label(work: &[&String], tasks: u32, wake: bool, monitors: u32) -> String {
+    let n = (!wake).then(|| tasks.max(work.len() as u32));
+    let words = |w: (&str, &str)| match n {
+        Some(n) => count(n.max(1), w),
+        None => w.1.to_owned(),
+    };
     let mut nouns: Vec<(&str, &str)> = Vec::new();
     for k in work {
         let w = noun(k);
@@ -156,14 +213,15 @@ fn background_label(work: &[&String], tasks: u32, wake: usize, monitors: u32) ->
             nouns.push(w);
         }
     }
+    let generic = ("background task", "background tasks");
     let mut parts = Vec::new();
     match nouns.as_slice() {
-        [] if n > 0 => parts.push(count(n, ("background task", "background tasks"))),
+        [] if tasks > 0 => parts.push(words(generic)),
         [] => {}
-        [one] => parts.push(count(n.max(1), *one)),
+        [one] => parts.push(words(*one)),
         many => parts.push(format!(
             "{} ({})",
-            count(n, ("background task", "background tasks")),
+            words(generic),
             many.iter().map(|(s, _)| *s).collect::<Vec<_>>().join(", ")
         )),
     }
@@ -171,6 +229,19 @@ fn background_label(work: &[&String], tasks: u32, wake: usize, monitors: u32) ->
         parts.push(count(monitors, ("monitor", "monitors")));
     }
     format!("waiting on {}", parts.join(" + "))
+}
+
+/// Name the schedule of a session waiting on a wake-up, from its latest live `CronCreate`.
+pub fn add_schedule(a: &mut Activity, cron: &str) {
+    if !a.wake_pending {
+        return;
+    }
+    a.wake = Some(cron.to_owned());
+    let named = scheduled_label(cron);
+    a.label = match a.label.strip_suffix(PENDING_WAKE) {
+        Some(work) if a.kind == ActivityKind::Background => format!("{work}{named}"),
+        _ => named,
+    };
 }
 
 /// Words for when a cron expression fires, in the machine's local time: `daily 08:17`,
@@ -213,38 +284,169 @@ pub fn scheduled_label(cron: &str) -> String {
     format!("next wake-up {}", describe_cron(cron))
 }
 
-const CRON_CREATE_MARK: &[u8] = br#""name":"CronCreate""#;
+/// The crons a session has scheduled and not cancelled, followed through its transcript:
+/// a `CronCreate` counts once its result names the job, a `CronDelete` removes that job, and a
+/// call that failed counts for nothing.
+#[derive(Debug, Default)]
+pub struct CronTracker {
+    /// Calls whose result has not been read yet, by tool use id.
+    pending: Vec<(String, Call)>,
+    /// Live crons, oldest first: job id (when the result named one) and expression.
+    live: Vec<(Option<String>, String)>,
+}
 
-/// The cron expression of a `CronCreate` tool call on a transcript line, if it has one.
-pub fn cron_create(line: &[u8]) -> Option<String> {
-    if !line
-        .windows(CRON_CREATE_MARK.len())
-        .any(|w| w == CRON_CREATE_MARK)
-    {
-        return None;
+#[derive(Debug)]
+enum Call {
+    Create(String),
+    Delete(String),
+}
+
+/// Calls and crons remembered per transcript.
+const CRON_MAX: usize = 32;
+
+impl CronTracker {
+    /// The latest live cron's expression.
+    pub fn current(&self) -> Option<&str> {
+        self.live.last().map(|(_, c)| c.as_str())
     }
-    let v: serde_json::Value = serde_json::from_slice(line).ok()?;
-    v.get("message")?
-        .get("content")?
-        .as_array()?
-        .iter()
-        .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
-        .filter(|b| b.get("name").and_then(|t| t.as_str()) == Some("CronCreate"))
-        .find_map(|b| {
-            let c = b.get("input")?.get("cron")?.as_str()?.trim();
-            (!c.is_empty() && c.len() <= 100).then(|| c.to_owned())
-        })
+
+    /// Read one transcript line.
+    pub fn feed(&mut self, line: &[u8]) {
+        let has = |m: &[u8]| line.windows(m.len()).any(|w| w == m);
+        let call = has(b"\"CronCreate\"") || has(b"\"CronDelete\"");
+        let result = !self.pending.is_empty()
+            && has(b"\"tool_result\"")
+            && self.pending.iter().any(|(id, _)| has(id.as_bytes()));
+        if !call && !result {
+            return;
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else {
+            return;
+        };
+        let Some(blocks) = v
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_array())
+        else {
+            return;
+        };
+        let text = |b: &serde_json::Value, k: &str| {
+            b.get(k)
+                .and_then(|t| t.as_str())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        };
+        for b in blocks {
+            match b.get("type").and_then(|t| t.as_str()) {
+                Some("tool_use") => {
+                    let (Some(id), Some(input)) = (text(b, "id"), b.get("input")) else {
+                        continue;
+                    };
+                    let call = match b.get("name").and_then(|t| t.as_str()) {
+                        Some("CronCreate") => text(input, "cron")
+                            .filter(|c| c.len() <= 100)
+                            .map(Call::Create),
+                        Some("CronDelete") => text(input, "id").map(Call::Delete),
+                        _ => None,
+                    };
+                    if let Some(call) = call {
+                        self.pending.push((id, call));
+                        if self.pending.len() > CRON_MAX {
+                            self.pending.remove(0);
+                        }
+                    }
+                }
+                Some("tool_result") => {
+                    let Some(use_id) = text(b, "tool_use_id") else {
+                        continue;
+                    };
+                    let Some(i) = self.pending.iter().position(|(id, _)| *id == use_id) else {
+                        continue;
+                    };
+                    let (_, call) = self.pending.remove(i);
+                    let body = result_text(b.get("content"));
+                    let failed = b.get("is_error").and_then(|e| e.as_bool()) == Some(true)
+                        || body.starts_with("<tool_use_error>")
+                        || body.to_ascii_lowercase().starts_with("error");
+                    if failed {
+                        continue;
+                    }
+                    // The job id: from the structured result, else the text
+                    // (`Scheduled recurring job 0c0a8e34 (…)`, `Cancelled job 0c0a8e34.`).
+                    let job = v
+                        .get("toolUseResult")
+                        .and_then(|r| r.get("id"))
+                        .and_then(|i| i.as_str())
+                        .map(str::to_owned)
+                        .or_else(|| job_id_in(&body));
+                    match call {
+                        Call::Create(cron) => {
+                            self.live.push((job, cron));
+                            if self.live.len() > CRON_MAX {
+                                self.live.remove(0);
+                            }
+                        }
+                        Call::Delete(id) => {
+                            let gone = job.unwrap_or(id);
+                            match self
+                                .live
+                                .iter()
+                                .position(|(j, _)| j.as_deref() == Some(&gone))
+                            {
+                                Some(i) => {
+                                    self.live.remove(i);
+                                }
+                                // A job whose id was never read: forget the oldest such.
+                                None => {
+                                    if let Some(i) = self.live.iter().position(|(j, _)| j.is_none())
+                                    {
+                                        self.live.remove(i);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn result_text(content: Option<&serde_json::Value>) -> String {
+    match content {
+        Some(serde_json::Value::String(s)) => s.trim().to_owned(),
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim()
+            .to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// The word after `job ` in a cron tool's answer.
+fn job_id_in(text: &str) -> Option<String> {
+    let rest = &text[text.find("job ")? + 4..];
+    let id: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    (!id.is_empty()).then_some(id)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::fleet::claude::state;
     use ActivityKind::*;
     use SessionState::{Blocked, Done, Failed, Working};
     use SessionStatus::{Busy, Idle as StIdle, Waiting};
 
-    const NOW: u64 = 10_000_000;
+    const NOW: u64 = 100_000_000;
 
     /// A `state.json` shaped like the ones Claude Code writes (trimmed to the fields read).
     fn job(state: &str, tempo: &str, tasks: u32, queued: u32, kinds: &[&str]) -> JobState {
@@ -256,93 +458,168 @@ mod tests {
         state::parse(&body.to_string()).unwrap()
     }
 
-    fn kind_label(a: Option<Activity>) -> Option<(ActivityKind, String)> {
-        a.map(|a| (a.kind, a.label))
-    }
-
     fn quiet(secs: u64) -> Option<u64> {
         Some(NOW - secs * 1000)
+    }
+
+    /// The activity of a session whose transcript was last written `transcript` seconds ago.
+    fn of(
+        state: SessionState,
+        status: Option<SessionStatus>,
+        job: Option<&JobState>,
+        transcript: Option<u64>,
+    ) -> Option<Activity> {
+        derive(Signals {
+            state: Some(state),
+            status,
+            job,
+            transcript_ms: transcript.and_then(quiet),
+            started_ms: quiet(86_400),
+            now_ms: NOW,
+        })
+    }
+
+    fn kind_label(a: Option<Activity>) -> Option<(ActivityKind, String)> {
+        a.map(|a| (a.kind, a.label))
     }
 
     #[test]
     fn parked_on_a_cron_is_scheduled_not_working() {
         // The owner's example: `"status":"idle","state":"working"`, tempo idle, one session_cron.
         let j = job("working", "idle", 1, 0, &["session_cron"]);
-        let a = derive(Working, Some(StIdle), Some(&j), quiet(138), NOW).unwrap();
-        assert_eq!(a.kind, Scheduled);
-        assert_eq!(a.label, "next wake-up scheduled");
+        let a = of(Working, Some(StIdle), Some(&j), Some(138)).unwrap();
+        assert_eq!(
+            (a.kind, a.label.as_str()),
+            (Scheduled, "next wake-up scheduled")
+        );
+        assert!(a.wake_pending);
         assert_eq!(a.since, quiet(138));
         // Even when the transcript was written a moment ago (the turn that set it up).
-        let a = derive(Working, Some(StIdle), Some(&j), quiet(5), NOW).unwrap();
+        let a = of(Working, Some(StIdle), Some(&j), Some(5)).unwrap();
         assert_eq!(a.kind, Scheduled);
+    }
+
+    #[test]
+    fn waiting_for_an_answer_is_left_to_needs_input() {
+        // Claude Code's status `waiting` (what the server pushes "needs input" for), with a cron
+        // pending too, and tempo blocked under working.
+        let j = job("working", "idle", 1, 0, &["session_cron"]);
+        assert_eq!(of(Working, Some(Waiting), Some(&j), Some(600)), None);
+        let j = job("working", "blocked", 0, 0, &[]);
+        assert_eq!(of(Working, Some(StIdle), Some(&j), Some(190)), None);
+        assert_eq!(of(Working, Some(Waiting), None, Some(900)), None);
     }
 
     #[test]
     fn a_running_turn_is_active() {
         let j = job("working", "active", 0, 0, &[]);
         assert_eq!(
-            kind_label(derive(Working, Some(Busy), Some(&j), quiet(1), NOW)),
+            kind_label(of(Working, Some(Busy), Some(&j), Some(1))),
             Some((Active, "working".into()))
         );
         // tempo active outranks a stale status, and in-flight work during a turn.
         let j = job("working", "active", 3, 1, &["local_bash", "local_agent"]);
-        let a = derive(Working, Some(StIdle), Some(&j), quiet(600), NOW).unwrap();
+        let a = of(Working, Some(StIdle), Some(&j), Some(600)).unwrap();
         assert_eq!((a.kind, a.since), (Active, None));
+    }
+
+    #[test]
+    fn a_session_just_started_without_a_transcript_is_active() {
+        let j = job("working", "idle", 0, 0, &[]);
+        let at = |started_s: u64| {
+            derive(Signals {
+                state: Some(Working),
+                status: Some(StIdle),
+                job: Some(&j),
+                transcript_ms: None,
+                started_ms: quiet(started_s),
+                now_ms: NOW,
+            })
+            .unwrap()
+            .kind
+        };
+        assert_eq!(at(10), Active);
+        assert_eq!(at(120), Idle);
     }
 
     #[test]
     fn background_work_says_what_it_waits_on() {
         let j = job("working", "idle", 3, 0, &["local_agent"]);
         assert_eq!(
-            kind_label(derive(Working, Some(StIdle), Some(&j), quiet(600), NOW)),
+            kind_label(of(Working, Some(StIdle), Some(&j), Some(600))),
             Some((Background, "waiting on 3 subagents".into()))
         );
         let j = job("working", "idle", 3, 1, &["local_bash", "local_agent"]);
         assert_eq!(
-            derive(Working, Some(StIdle), Some(&j), quiet(600), NOW)
+            of(Working, Some(StIdle), Some(&j), Some(600))
                 .unwrap()
                 .label,
             "waiting on 3 background tasks (background shell, subagent)"
         );
-        let j = job("working", "idle", 1, 0, &["mcp_task"]);
+        // Subagents and shells stay background however long the transcript is quiet.
+        let j = job("working", "idle", 1, 0, &["local_bash"]);
         assert_eq!(
-            derive(Working, Some(StIdle), Some(&j), quiet(2400), NOW)
-                .unwrap()
-                .label,
-            "waiting on 1 MCP task"
-        );
-        // Work plus a wake-up: the work counts, the cron is mentioned.
-        let j = job("working", "idle", 2, 0, &["local_agent", "session_cron"]);
-        assert_eq!(
-            kind_label(derive(Working, Some(StIdle), Some(&j), quiet(600), NOW)),
-            Some((
-                Background,
-                "waiting on 1 subagent · wake-up scheduled".into()
-            ))
-        );
-    }
-
-    #[test]
-    fn unknown_kinds_and_bare_counts_are_background_never_idle() {
-        let j = job("working", "idle", 1, 0, &["teleport_job"]);
-        assert_eq!(
-            kind_label(derive(Working, Some(StIdle), Some(&j), quiet(900), NOW)),
-            Some((Background, "waiting on 1 background task".into()))
-        );
-        let j = job("working", "idle", 2, 0, &[]);
-        assert_eq!(
-            derive(Working, Some(StIdle), Some(&j), quiet(900), NOW)
+            of(Working, Some(StIdle), Some(&j), Some(7200))
                 .unwrap()
                 .kind,
             Background
         );
+        // Work plus crons: no count (each cron is a task, the kind is named once).
+        let j = job("working", "idle", 3, 0, &["local_agent", "session_cron"]);
+        let a = of(Working, Some(StIdle), Some(&j), Some(600)).unwrap();
+        assert_eq!(
+            (a.kind, a.label.as_str(), a.wake_pending),
+            (Background, "waiting on subagents · wake-up scheduled", true)
+        );
+    }
+
+    #[test]
+    fn mcp_tasks_alone_go_idle_once_the_transcript_is_quiet_for_long() {
+        let j = job("working", "idle", 1, 0, &["mcp_task"]);
+        assert_eq!(
+            kind_label(of(Working, Some(StIdle), Some(&j), Some(600))),
+            Some((Background, "waiting on 1 MCP task".into()))
+        );
+        // Quiet 40 minutes, as seen on a real machine: nothing is coming of it.
+        let a = of(Working, Some(StIdle), Some(&j), Some(2400)).unwrap();
+        assert_eq!(
+            (a.kind, a.label.as_str(), a.since),
+            (Idle, "waiting on 1 MCP task", quiet(2400))
+        );
+        // Not with a subagent alongside.
+        let j = job("working", "idle", 2, 0, &["mcp_task", "local_agent"]);
+        assert_eq!(
+            of(Working, Some(StIdle), Some(&j), Some(2400))
+                .unwrap()
+                .kind,
+            Background
+        );
+    }
+
+    #[test]
+    fn unknown_kinds_and_bare_counts_are_background_until_quiet_an_hour() {
+        let j = job("working", "idle", 1, 0, &["teleport_job"]);
+        assert_eq!(
+            kind_label(of(Working, Some(StIdle), Some(&j), Some(900))),
+            Some((Background, "waiting on 1 background task".into()))
+        );
+        assert_eq!(
+            of(Working, Some(StIdle), Some(&j), Some(3700))
+                .unwrap()
+                .kind,
+            Idle
+        );
+        let j = job("working", "idle", 2, 0, &[]);
+        assert_eq!(
+            of(Working, Some(StIdle), Some(&j), Some(900)).unwrap().kind,
+            Background
+        );
         let mut j = job("working", "idle", 0, 0, &[]);
         j.in_flight.as_mut().unwrap().monitors = 2;
+        let a = of(Working, Some(StIdle), Some(&j), Some(9000)).unwrap();
         assert_eq!(
-            derive(Working, Some(StIdle), Some(&j), quiet(900), NOW)
-                .unwrap()
-                .label,
-            "waiting on 2 monitors"
+            (a.kind, a.label.as_str()),
+            (Background, "waiting on 2 monitors")
         );
         assert!(is_wake_kind("session_cron"));
         assert!(is_wake_kind("scheduled_wakeup"));
@@ -353,82 +630,86 @@ mod tests {
     fn nothing_running_is_idle_once_the_transcript_goes_quiet() {
         let j = job("working", "idle", 0, 0, &[]);
         assert_eq!(
-            derive(Working, Some(StIdle), Some(&j), quiet(30), NOW)
-                .unwrap()
-                .kind,
+            of(Working, Some(StIdle), Some(&j), Some(30)).unwrap().kind,
             Active,
             "a moment between steps"
         );
-        let a = derive(Working, Some(StIdle), Some(&j), quiet(91), NOW).unwrap();
+        let a = of(Working, Some(StIdle), Some(&j), Some(91)).unwrap();
         assert_eq!((a.kind, a.label.as_str()), (Idle, "idle"));
         assert_eq!(a.since, quiet(91));
-        // No transcript to go on: idle.
+        // No transcript, started long ago: idle.
         assert_eq!(
-            derive(Working, Some(StIdle), Some(&j), None, NOW)
-                .unwrap()
-                .kind,
+            of(Working, Some(StIdle), Some(&j), None).unwrap().kind,
             Idle
         );
         // A queued message alone does not make it busy.
         let j = job("working", "idle", 0, 1, &[]);
         assert_eq!(
-            derive(Working, Some(StIdle), Some(&j), quiet(900), NOW)
-                .unwrap()
-                .kind,
+            of(Working, Some(StIdle), Some(&j), Some(900)).unwrap().kind,
             Idle
-        );
-    }
-
-    #[test]
-    fn a_question_pending_under_working_is_not_spinning() {
-        let j = job("working", "blocked", 0, 0, &[]);
-        assert_eq!(
-            kind_label(derive(Working, Some(Waiting), Some(&j), quiet(190), NOW)),
-            Some((Idle, "waiting for input".into()))
         );
     }
 
     #[test]
     fn blocked_and_finished_keep_their_state() {
         let j = job("blocked", "blocked", 1, 0, &["mcp_task"]);
-        assert_eq!(derive(Blocked, Some(Waiting), Some(&j), None, NOW), None);
+        assert_eq!(of(Blocked, Some(Waiting), Some(&j), None), None);
         let j = job("done", "idle", 1, 0, &["mcp_task"]);
-        assert_eq!(derive(Done, Some(StIdle), Some(&j), quiet(760), NOW), None);
+        assert_eq!(of(Done, Some(StIdle), Some(&j), Some(760)), None);
         let j = job("done", "idle", 0, 1, &[]);
-        assert_eq!(derive(Done, None, Some(&j), quiet(9999), NOW), None);
-        assert_eq!(derive(Failed, Some(StIdle), None, None, NOW), None);
+        assert_eq!(of(Done, None, Some(&j), Some(9999)), None);
+        assert_eq!(of(Failed, Some(StIdle), None, None), None);
     }
 
     #[test]
     fn done_with_a_live_cron_is_scheduled() {
         let j = job("done", "idle", 1, 0, &["session_cron"]);
-        let a = derive(Done, Some(StIdle), Some(&j), quiet(2296), NOW).unwrap();
+        let a = of(Done, Some(StIdle), Some(&j), Some(2296)).unwrap();
         assert_eq!(a.kind, Scheduled);
+        // Other work pending too: still scheduled.
+        let j = job("done", "idle", 2, 0, &["session_cron", "mcp_task"]);
+        assert_eq!(
+            of(Done, Some(StIdle), Some(&j), Some(60)).unwrap().kind,
+            Scheduled
+        );
         // The process is gone: its session cron went with it.
-        assert_eq!(derive(Done, None, Some(&j), quiet(2296), NOW), None);
+        assert_eq!(of(Done, None, Some(&j), Some(2296)), None);
     }
 
     #[test]
     fn exited_process_and_missing_job_file() {
         let j = job("working", "idle", 1, 0, &["local_agent"]);
         assert_eq!(
-            kind_label(derive(Working, None, Some(&j), quiet(900), NOW)),
+            kind_label(of(Working, None, Some(&j), Some(900))),
             Some((Idle, "not running".into()))
         );
-        assert_eq!(derive(Working, None, Some(&j), quiet(5), NOW), None);
+        assert_eq!(of(Working, None, Some(&j), Some(5)), None);
         // Degraded: status only.
+        assert_eq!(of(Working, Some(Busy), None, None).unwrap().kind, Active);
         assert_eq!(
-            derive(Working, Some(Busy), None, None, NOW).unwrap().kind,
-            Active
-        );
-        assert_eq!(
-            derive(Working, Some(StIdle), None, quiet(900), NOW)
-                .unwrap()
-                .kind,
+            of(Working, Some(StIdle), None, Some(900)).unwrap().kind,
             Idle
         );
-        assert_eq!(derive(Working, Some(StIdle), None, quiet(5), NOW), None);
-        assert_eq!(derive(Working, None, None, None, NOW), None);
+        assert_eq!(of(Working, Some(StIdle), None, Some(5)), None);
+        assert_eq!(of(Working, None, None, None), None);
+    }
+
+    #[test]
+    fn the_schedule_is_named_once_known() {
+        let j = job("working", "idle", 1, 0, &["session_cron"]);
+        let mut a = of(Working, Some(StIdle), Some(&j), Some(600)).unwrap();
+        add_schedule(&mut a, "17 8 * * *");
+        assert_eq!(a.label, "next wake-up daily 08:17");
+        assert_eq!(a.wake.as_deref(), Some("17 8 * * *"));
+        let j = job("working", "idle", 2, 0, &["local_agent", "session_cron"]);
+        let mut a = of(Working, Some(StIdle), Some(&j), Some(600)).unwrap();
+        add_schedule(&mut a, "17 8 * * *");
+        assert_eq!(a.label, "waiting on subagents · next wake-up daily 08:17");
+        // Nothing pending: untouched.
+        let j = job("working", "idle", 0, 0, &[]);
+        let mut a = of(Working, Some(StIdle), Some(&j), Some(600)).unwrap();
+        add_schedule(&mut a, "17 8 * * *");
+        assert_eq!((a.label.as_str(), a.wake), ("idle", None));
     }
 
     #[test]
@@ -445,23 +726,105 @@ mod tests {
         assert_eq!(scheduled_label("17 8 * * *"), "next wake-up daily 08:17");
     }
 
-    #[test]
-    fn cron_create_lines() {
-        let line = serde_json::json!({
-            "type": "assistant",
-            "message": {"content": [
+    /// Transcript lines of cron tool calls and their answers, shaped like Claude Code's.
+    pub(crate) mod lines {
+        use serde_json::json;
+
+        pub fn create(use_id: &str, cron: &str) -> String {
+            json!({"type": "assistant", "message": {"content": [
                 {"type": "text", "text": "scheduling"},
-                {"type": "tool_use", "name": "CronCreate", "id": "t1",
-                 "input": {"cron": "23 8,11 * * *", "prompt": "check the PR", "recurring": true}}
-            ]}
-        })
-        .to_string();
-        assert_eq!(
-            cron_create(line.as_bytes()).as_deref(),
-            Some("23 8,11 * * *")
+                {"type": "tool_use", "name": "CronCreate", "id": use_id,
+                 "input": {"cron": cron, "prompt": "check the PR", "recurring": true}}
+            ]}})
+            .to_string()
+        }
+
+        pub fn delete(use_id: &str, job: &str) -> String {
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "CronDelete", "id": use_id, "input": {"id": job}}
+            ]}})
+            .to_string()
+        }
+
+        /// The answer; `structured` adds the `toolUseResult` newer Claude Code writes.
+        pub fn result(use_id: &str, text: &str, job: Option<&str>, error: bool) -> String {
+            let mut v = json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": use_id, "content": text}
+            ]}});
+            if error {
+                v["message"]["content"][0]["is_error"] = json!(true);
+            }
+            if let Some(job) = job {
+                v["toolUseResult"] = json!({"id": job, "humanSchedule": "x", "recurring": true});
+            }
+            v.to_string()
+        }
+    }
+
+    fn feed(t: &mut CronTracker, ls: &[String]) {
+        for l in ls {
+            t.feed(l.as_bytes());
+        }
+    }
+
+    #[test]
+    fn crons_are_followed_through_create_delete_and_errors() {
+        use lines::*;
+        let mut t = CronTracker::default();
+        // A call without its answer yet does not count.
+        feed(&mut t, &[create("u1", "0 7 * * *")]);
+        assert_eq!(t.current(), None);
+        feed(
+            &mut t,
+            &[result(
+                "u1",
+                "Scheduled recurring job aaaa1111 (0 7 * * *).",
+                Some("aaaa1111"),
+                false,
+            )],
         );
-        let other = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"echo \"name\":\"CronCreate\""}}]}}"#;
-        assert_eq!(cron_create(other.as_bytes()), None);
-        assert_eq!(cron_create(b"not json \"name\":\"CronCreate\""), None);
+        assert_eq!(t.current(), Some("0 7 * * *"));
+        // Recreated under a new schedule (ids only in the text, as older Claude Code writes).
+        feed(
+            &mut t,
+            &[
+                delete("u2", "aaaa1111"),
+                result("u2", "Cancelled job aaaa1111.", None, false),
+                create("u3", "17 8 * * *"),
+                result(
+                    "u3",
+                    "Scheduled recurring job bbbb2222 (17 8 * * *).",
+                    None,
+                    false,
+                ),
+            ],
+        );
+        assert_eq!(t.current(), Some("17 8 * * *"));
+        // A failed create counts for nothing.
+        feed(
+            &mut t,
+            &[
+                create("u4", "bad cron"),
+                result(
+                    "u4",
+                    "<tool_use_error>Invalid cron</tool_use_error>",
+                    None,
+                    true,
+                ),
+            ],
+        );
+        assert_eq!(t.current(), Some("17 8 * * *"));
+        // Deleting the last one leaves none.
+        feed(
+            &mut t,
+            &[
+                delete("u5", "bbbb2222"),
+                result("u5", "Cancelled job bbbb2222.", None, false),
+            ],
+        );
+        assert_eq!(t.current(), None);
+        // A lookalike in a shell command is not a call.
+        t.feed(br#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","id":"u6","input":{"command":"echo \"CronCreate\""}}]}}"#);
+        assert_eq!(t.current(), None);
     }
 }

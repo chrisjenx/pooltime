@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::config::PushEvent;
-use crate::fleet::proto::{FleetSession, SessionState, SessionStatus, Snapshot};
+use crate::fleet::proto::{ActivityKind, FleetSession, SessionState, SessionStatus, Snapshot};
 
 /// A session that has just started needing input, or just finished.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +24,14 @@ const FORGET_AFTER: Duration = Duration::from_secs(3600);
 pub fn needs_input(s: &FleetSession) -> bool {
     s.info.state == SessionState::Blocked
         || (s.info.state == SessionState::Working && s.info.status == Some(SessionStatus::Waiting))
+}
+
+/// Done for now with a wake-up pending: each cron cycle would otherwise push "finished".
+fn wakes_again(s: &FleetSession) -> bool {
+    s.info
+        .activity
+        .as_ref()
+        .is_some_and(|a| a.kind == ActivityKind::Scheduled)
 }
 
 #[derive(Clone, Copy)]
@@ -68,6 +76,7 @@ impl Detector {
                 Some(PushEvent::NeedsInput)
             } else if matches!(seen.state, SessionState::Done | SessionState::Failed)
                 && before.is_some_and(|b| b.state == SessionState::Working)
+                && !wakes_again(s)
             {
                 Some(PushEvent::Finished)
             } else {
@@ -242,6 +251,20 @@ mod tests {
         );
         assert_eq!(t[0].name, "name-a");
         assert!(d.next(&next, now).is_empty());
+    }
+
+    #[test]
+    fn a_cron_cycle_ending_is_not_finished() {
+        use crate::fleet::proto::Activity;
+        let mut d = Detector::default();
+        let now = Instant::now();
+        d.next(&snap(vec![sess("a", SessionState::Working)]), now);
+        let mut parked = sess("a", SessionState::Done);
+        parked.info.activity = Some(Activity {
+            kind: ActivityKind::Scheduled,
+            ..Activity::default()
+        });
+        assert!(d.next(&snap(vec![parked]), now).is_empty());
     }
 
     #[test]

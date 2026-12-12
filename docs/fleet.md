@@ -284,17 +284,20 @@ agent reads more than that state and reports an `activity` with each session:
 
 | Activity | When | Listed under |
 |---|---|---|
-| active | a turn runs (`status` busy or `tempo` active), or the transcript was written in the last 90 s | Working, spinner |
+| active | a turn runs (`status` busy or `tempo` active), the transcript was written in the last 90 s, or the session started under 90 s ago and has no transcript yet | Working, spinner |
 | background | no turn, but `inFlight` names work: `local_agent` (subagents), `local_bash` (background shells), `mcp_task`, monitors, or a kind this build does not know | Working, spinner; the text says what it waits on (`waiting on 2 subagents`) |
-| scheduled | nothing runs; the only pending task is a wake-up (`session_cron`) | Scheduled, `↻`, below Completed; the text names the schedule from the session's latest `CronCreate` (`next wake-up daily 08:17`) |
-| idle | Claude Code says working, nothing runs or is scheduled and the transcript has been quiet 90 s; also a question pending under working (`waiting for input`) or a process that exited (`not running`) | Idle, dim `◦` |
+| scheduled | nothing runs; the only pending task is a wake-up (`session_cron`) | Scheduled, `↻`, below Completed; the text names the schedule of the session's latest cron that was created and not cancelled (`next wake-up daily 08:17`) |
+| idle | Claude Code says working, nothing runs or is scheduled and the transcript has been quiet 90 s; only MCP tasks pending and quiet 15 min, or only unknown kinds and quiet an hour (`waiting on 1 MCP task`); or the process exited (`not running`) | Idle, dim `◦` |
 
-Needs input, failed and stopped keep their state. A done session whose live process still has a
-wake-up pending is listed under Scheduled too. Idle and scheduled rows show how long ago the
-session last wrote to its transcript. Agents that report no activity (older ones) are read the
-old way, except a working session whose process is idle, which lists under Idle. `s:idle` and
-`s:scheduled` in the find box filter on them. The phone app groups and counts sessions the same
-way.
+A session waiting for an answer (blocked, or working with Claude Code's status `waiting` or
+tempo `blocked`) lists under Needs input whatever else is pending, the same rule as the "needs
+input" push. Failed and stopped keep their state. A done session whose live process still has a
+wake-up pending lists under Scheduled too, and its finishing sends no "finished" push, so each
+cron cycle stays quiet. Wake-up times are the agent machine's local time. Idle and scheduled
+rows show how long ago the session last wrote to its transcript, and placement does not count
+them as load. Agents that report no activity (older ones) are grouped by state as before.
+`s:idle` and `s:scheduled` in the find box filter on the new groups; `s:working` matches only
+the Working group. The phone app groups and counts sessions the same way.
 
 ### Keys
 
