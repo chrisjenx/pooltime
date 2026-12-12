@@ -33,17 +33,26 @@ struct Seen {
     at: Instant,
 }
 
-/// Turns the stream of snapshots into transitions. The first snapshot only sets the baseline, so
-/// starting the server never announces sessions that were already waiting or finished.
+/// Turns the stream of snapshots into transitions. What the server knows is not persisted, so each
+/// machine's first report (after the server starts, or after the machine was gone for
+/// [`FORGET_AFTER`]) only sets that machine's baseline: restarting or upgrading the server, or a
+/// machine coming back, never announces sessions that were already waiting or finished.
 #[derive(Default)]
 pub struct Detector {
-    known: Option<HashMap<String, Seen>>,
+    known: HashMap<String, Seen>,
+    /// Machines whose reports have been seen, and when last.
+    machines: HashMap<String, Instant>,
 }
 
 impl Detector {
     pub fn next(&mut self, snap: &Snapshot, now: Instant) -> Vec<Transition> {
-        let first = self.known.is_none();
-        let known = self.known.get_or_insert_with(HashMap::new);
+        let present: Vec<&str> = snap
+            .machines
+            .iter()
+            .filter(|m| m.online)
+            .map(|m| m.name.as_str())
+            .chain(snap.sessions.iter().map(|s| s.machine.as_str()))
+            .collect();
         let mut out = Vec::new();
         for s in &snap.sessions {
             let seen = Seen {
@@ -51,8 +60,8 @@ impl Detector {
                 state: s.info.state,
                 at: now,
             };
-            let before = known.insert(s.info.session_id.clone(), seen);
-            if first {
+            let before = self.known.insert(s.info.session_id.clone(), seen);
+            if !self.machines.contains_key(&s.machine) {
                 continue;
             }
             let event = if seen.waiting && !before.is_some_and(|b| b.waiting) {
@@ -72,7 +81,13 @@ impl Detector {
                 });
             }
         }
-        known.retain(|_, s| now.duration_since(s.at) < FORGET_AFTER);
+        for m in present {
+            self.machines.insert(m.to_owned(), now);
+        }
+        self.known
+            .retain(|_, s| now.duration_since(s.at) < FORGET_AFTER);
+        self.machines
+            .retain(|_, at| now.duration_since(*at) < FORGET_AFTER);
         out
     }
 }
@@ -249,6 +264,71 @@ mod tests {
             d.next(&snap(vec![sess("a", SessionState::Blocked)]), now)
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn a_machine_s_first_report_is_its_baseline() {
+        // The server just started (nothing persisted): an empty snapshot, then mini-1 reports
+        // sessions that were already blocked. No push for those; one when another turns blocked.
+        let mut d = Detector::default();
+        let now = Instant::now();
+        assert!(d.next(&snap(vec![]), now).is_empty());
+        let first = snap(vec![
+            sess("a", SessionState::Blocked),
+            sess("b", SessionState::Working),
+        ]);
+        assert!(d.next(&first, now).is_empty(), "already blocked: no push");
+        let t = d.next(
+            &snap(vec![
+                sess("a", SessionState::Blocked),
+                sess("b", SessionState::Blocked),
+            ]),
+            now,
+        );
+        assert_eq!(events(&t), [("b", PushEvent::NeedsInput)]);
+
+        // A second machine joining later starts with its own baseline too.
+        let mut other = sess("c", SessionState::Blocked);
+        other.machine = "studio-2".into();
+        let mut both = snap(vec![
+            sess("a", SessionState::Blocked),
+            sess("b", SessionState::Blocked),
+        ]);
+        both.sessions.push(other);
+        assert!(d.next(&both, now).is_empty());
+    }
+
+    #[test]
+    fn a_machine_back_after_being_forgotten_starts_a_new_baseline() {
+        let mut d = Detector::default();
+        let t0 = Instant::now();
+        d.next(&snap(vec![sess("a", SessionState::Working)]), t0);
+        let later = t0 + FORGET_AFTER + Duration::from_secs(1);
+        assert!(d.next(&snap(vec![]), later).is_empty());
+        assert!(
+            d.next(&snap(vec![sess("a", SessionState::Blocked)]), later)
+                .is_empty(),
+            "the machine's first report after being forgotten is a baseline"
+        );
+    }
+
+    #[test]
+    fn an_online_machine_with_no_sessions_has_a_baseline() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        let mut s = snap(vec![]);
+        s.machines.push(crate::fleet::proto::MachineInfo {
+            name: "mini-1".into(),
+            online: true,
+            ..Default::default()
+        });
+        d.next(&s, now);
+        let t = d.next(&snap(vec![sess("a", SessionState::Blocked)]), now);
+        assert_eq!(
+            events(&t),
+            [("a", PushEvent::NeedsInput)],
+            "a new session that blocks"
         );
     }
 
