@@ -47,6 +47,7 @@ cd apps/mobile
 ./gradlew :androidApp:installDebug          # to a running emulator or a USB device
 ./gradlew :core:testAndroidHostTest         # unit tests on the JVM
 ./gradlew :core:iosSimulatorArm64Test       # the same tests on the iOS simulator
+./gradlew :ui:testAndroidHostTest           # layout checks at font scale 2.0 (Robolectric)
 open iosApp/iosApp.xcodeproj                # run the iOS app from Xcode
 ```
 
@@ -103,6 +104,20 @@ screen survive folding, rotating and the app being killed in the background.
 | Tablet (Android) | iPad |
 |---|---|
 | ![](img/mobile/android-tablet.png) | ![](img/mobile/ios-ipad.png) |
+
+## Large text and landscape
+
+Every screen is checked at Android font scale 2.0 and iOS accessibility text sizes, in landscape and
+with the keyboard up: titles and chips ellipsize or wrap instead of clipping, top bars grow with their
+text, and cards stacked above the composer (a question, a plan) are capped by the window's height so
+the conversation stays in view. A phone in landscape gets the navigation rail; content keeps clear of
+the camera cutout on either side. Wide tables and code blocks scroll sideways.
+`./gradlew :ui:testAndroidHostTest -Proborazzi.test.record=true` also writes the checked layouts as
+screenshots to `apps/mobile/ui/build/outputs/roborazzi/`.
+
+| Font scale 2.0 (Android) | Landscape (Android) |
+|---|---|
+| ![](img/mobile/android-large-text.png) | ![](img/mobile/android-landscape.png) |
 
 ## Composer and drafts
 
