@@ -396,7 +396,12 @@ PDFs and text show in place. Every machine's files share the one loopback addres
 served with `X-Content-Type-Options: nosniff` and, except PDFs (browsers show those in their own
 viewer and refuse them sandboxed), `Content-Security-Policy: sandbox`: an HTML mock's scripts
 don't run, so one machine's page can't read another's files. The view fetches it through the fleet server from that machine's
-agent, which only sends files under its repos, repo roots and temp folders, up to 25 MiB. Each
+agent, which only sends files under its repos, repo roots and temp folders, and under the job
+folder (`<Claude config dir>/jobs/<id>/`, where a background session keeps its scratch files) of a
+session it reports right now, up to 25 MiB. Symlinks are resolved first, so nothing leaves those
+folders, and nothing else in the Claude config dir (credentials, settings, `projects/`, other or
+finished-and-removed jobs, `jobs/` itself) is ever sent. A refused file answers `PATH is not under
+this machine's repos, temp folders or session job folders`. Each
 view run uses a new random token in its links. Sessions on the view's own machine keep their
 paths as they are.
 
@@ -613,8 +618,8 @@ picked at each server start, so an id from before a server restart is never reus
 - **Roles.**
   - `machine` (an agent): report its sessions, take commands.
   - `view`: list sessions and machines, follow live updates, start, stop, remove, pin, rename,
-    reorder and reply to sessions, and fetch files from under a machine's repos, repo roots and
-    temp folders (see [Files from remote sessions](#files-from-remote-sessions)).
+    reorder and reply to sessions, and fetch files from under a machine's repos, repo roots,
+    temp folders and its sessions' job folders (see [Files from remote sessions](#files-from-remote-sessions)).
   - `admin`: everything a view can do, plus the pool the server runs in (`pooltime serve` with
     `[fleet]`): `pooltime view status` shows its accounts, and `pooltime view login NAME` signs an
     account in from here (open the URL in any browser, paste the code it shows; a new name creates

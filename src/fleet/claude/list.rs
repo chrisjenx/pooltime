@@ -27,6 +27,20 @@ impl ClaudeCli {
         Ok(rows.into_iter().map(|(info, _)| info).collect())
     }
 
+    /// Job ids of every session `claude agents` lists on this machine. Skips the PR scan.
+    pub async fn job_ids(&self) -> Result<Vec<String>> {
+        let out = self.run(&["agents", "--json", "--all"], None).await?;
+        let config_dir = self.resolved_config_dir();
+        Ok(
+            tokio::task::spawn_blocking(move || parse_rows(&out, &config_dir))
+                .await
+                .context("reading job files")??
+                .into_iter()
+                .map(|(s, _)| s.job_id)
+                .collect(),
+        )
+    }
+
     /// Job id for a session id, per `claude agents` on this machine. Skips the PR scan.
     pub async fn job_id_for_session(&self, session_id: &str) -> Result<String> {
         let out = self.run(&["agents", "--json", "--all"], None).await?;

@@ -11,6 +11,13 @@
   Pinned (`ptj1.`) codes, files and behaviour are unchanged, a pinned code never decodes as a
   system-trust one, and older clients refuse `ptj2.` codes instead of joining another way.
 
+### Fixed
+
+- Fleet: files a background session links to in its own job folder (`<Claude config
+  dir>/jobs/<id>/`, such as screenshots in its `tmp/`) open in the phone app and the view. The
+  agent serves them only for sessions it reports right now, resolves symlinks first, and still
+  sends nothing else from the Claude config dir.
+
 ## 1.6.0 - 2026-12-12
 
 ### Added
