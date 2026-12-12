@@ -134,3 +134,35 @@ theme setting, app icon, empty states, accessibility labels
 
 Status: done in `feat/mobile-m4` (on `feat/mobile-m3`): Pool tab, waiting notifications with the
 settings toggle, `pooltime://session/<id>`. Theme and haptics settings and the icon came with M1.
+
+## M5: large screens, navigation, composer, push, ideas (PRs 5a, 5b, 5c)
+
+Spec: "M5" in the spec (D43–D59). Branches `feat/mobile-m5a`, `feat/mobile-m5b`, `feat/mobile-m5c`,
+each rebased on main before its PR.
+
+### M5a: navigation, large screens, composer, drafts, tool groups, fixes, palette
+- Task M5.1: version catalog (navigation3 1.2.0, adaptive 1.3.0, lifecycle-viewmodel-navigation3 2.11.0,
+  navigation suite), drop navigation-compose.
+- Task M5.2 (TDD): `NavState` in `:core` (per-tab stacks, back order, deep links); `App.kt` on
+  `NavDisplay` with list–detail scenes, decorators, `NavigationSuiteScaffold`.
+- Task M5.3 (TDD): `FrozenOrder` (rows never move under the finger) + list wiring and animations.
+- Task M5.4 (TDD): `DraftStore` (SQLite `draft` table, migration to v2) and ViewModel wiring for
+  session replies, chats and the new-session prompt; composer growth, full-screen editor, compact chrome.
+- Task M5.5 (TDD): `groupTools` and the collapsed group row.
+- Task M5.6: tabletop posture; palette from the dashboard/TUI; Pool message fix; file viewer refusals.
+- Task M5.7: agent serves files from current sessions' job folders (Rust, tested).
+- Task M5.8: verify on a foldable AVD (folded, unfolded, tabletop, book), a tablet AVD, an iPhone and an
+  iPad simulator against a throwaway server with a fake agent; back walk on every screen; screenshots.
+
+### M5b: push
+- Task M5.9 (Rust, TDD with a fake FCM and token endpoint): `[fleet.push]`, register/unregister routes,
+  token storage per view, sender (transitions, dedupe, rate limit, unregistered tokens dropped),
+  revoke drops tokens, `pooltime server push-test VIEW`, fixture `push_config.json`.
+- Task M5.10 (TDD): app `PushRegistrar` (token → server, re-register on change and on join, unregister
+  on leave), Android FCM service (optional google-services), iOS Firebase opt-in include, tap → deep link,
+  Settings section.
+- Task M5.11: `docs/push.md` (owner setup + agent-oriented section).
+
+### M5c: ideas from other apps
+- Task M5.12: the picked list in the spec, each with tests where there is logic (markdown tables, chat
+  search, quote-reply text).

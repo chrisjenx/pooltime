@@ -30,10 +30,8 @@ onboarding + sessions, M2 live session, M3 chat, M4 pool status + polish.
 
 ## Non-goals
 
-- **Remote push notifications** (FCM/APNs): they need a Firebase project and an Apple push key the
-  owner has not set up, and a relay that holds device tokens. The app shows a local notification
-  only while it runs and a session starts waiting for input (Android; iOS while in the foreground).
-  Gap documented in `docs/mobile.md`.
+- ~~**Remote push notifications**~~: built in M5b with each owner's own Firebase project (D56–D59).
+  Before M5 the app only showed a local notification while it ran.
 - **Attaching to the live Claude Code TUI** (the view's `Enter`): that is an SSH PTY stream from the
   terminal client to the machine; a phone has no SSH key to the fleet and a TUI does not fit a phone.
   Reply + peek cover the "answer the question" case.
@@ -317,7 +315,104 @@ code"; 401 → "This device's access was revoked". The Sessions list keeps showi
 - Relative times on the Pool tab are read against the pool's own `now`, so a phone with a wrong
   clock still shows correct reset times.
 
+## M5: large screens, navigation, composer, push, and ideas from other apps
+
+Owner requests after the M1–M4 emulator tour (2026-12-11), built without questions; each decision
+can be overruled cheaply. Shipped as three PRs: **M5a** navigation, large screens, composer and drafts,
+tool-call groups, fixes, palette; **M5b** remote push (server, app, `docs/push.md`); **M5c** a curated
+set of ideas from other chat apps.
+
+### Navigation and large screens (M5a)
+
+| # | Decision | Reason |
+|---|---|---|
+| D43 | **Navigation 3** for Compose Multiplatform (`org.jetbrains.androidx.navigation3:navigation3-ui` 1.2.0) replaces navigation-compose 2. The app owns its back stacks as state: one stack per tab (Sessions, Chat, Pool), saved with `rememberSerializable` over a sealed `AppKey : NavKey` (no reflection, so it works on iOS too). The shown entries are the start tab's stack plus the current tab's stack, so back pops the current tab, then returns to Sessions, and only Sessions' root exits the app | Owner: "make sure we're using the most recent Nav3 implementation". A back stack we own makes deep links, per-tab history and adaptive panes plain list operations, and is unit-testable in `:core` (`NavState`) |
+| D44 | Entries are decorated with `rememberSaveableStateHolderNavEntryDecorator` (scroll positions, text fields) and `rememberViewModelStoreNavEntryDecorator` (`org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-navigation3` 2.11.0): a ViewModel lives exactly as long as its entry | State survives rotation, fold/unfold and process death; a popped session releases its live transcript |
+| D45 | **List–detail** through Material 3 adaptive's `ListDetailSceneStrategy` (`org.jetbrains.compose.material3.adaptive:adaptive-navigation3` 1.3.0): the session list and chat list are list panes, a session and a conversation are detail panes, a linked file is an extra pane. On a compact window it is one pane, as before; on a medium/expanded window (unfolded foldable, tablet, landscape, iPad, iPad split view) the list and the open item sit side by side with a placeholder until one is picked | The library already computes the pane layout from the window size class and **avoids hinges**: its scaffold directive reads the fold (androidx.window `FoldingFeature` on Android) and keeps panes off a separating hinge, so content never straddles the fold in book posture |
+| D46 | Navigation chrome is `NavigationSuiteScaffold` (material3-adaptive-navigation-suite): a bottom bar on phones, a navigation rail on wide windows. Detail screens on a phone hide it; while the keyboard is open on a compact window it is hidden too | Standard adaptive navigation; the rail gives a tablet its height back |
+| D47 | **Tabletop posture** (a half-folded foldable lying flat, hinge horizontal): the session and chat screens put the conversation above the fold and the composer below it (`windowPosture.isTabletop` + the hinge bounds from `currentWindowAdaptiveInfo()`) | Typing on the lower half while reading the upper half is the natural use of that posture |
+| D48 | Deep links map onto the back stack: `pooltime://session/<id>` → Sessions tab with `[Sessions, Session(id)]` (back goes to the list, not out of the app); `pooltime://join/<code>` prefills onboarding as before (D25) | One rule: a link builds the stack a user would have built by tapping |
+| D49 | Back works everywhere and in a fixed order: an open menu, sheet or dialog closes first, then the keyboard, then the current tab's stack pops, then the tab returns to Sessions, then the app exits. Android predictive back comes from Nav3's `NavDisplay` (navigationevent); iOS swipe-back from Compose's iOS back gesture. Covered by `NavStateTest` (logic) and a scripted walk over every screen on the emulator and simulator (listed in the PR) | Owner: "Back button doesn't seem to work?" |
+
+### Session list fixes (M5a)
+
+| # | Decision | Reason |
+|---|---|---|
+| D50 | **Rows never move under the finger**: while the user touches or scrolls the session list, and for 1.5 s after, the list's layout is frozen. Each row still shows its session's latest data, but no row changes position: sessions that changed group stay where they were, removed sessions stay (stale) until the list thaws, new ones are appended to the end of their section. When it thaws, rows animate to their real places (`Modifier.animateItem`, keys are session ids). Logic in `:core` (`FrozenOrder`), unit-tested | Owner: the list re-sorted between seeing and tapping, so a tap opened the wrong session. A tap now always opens the row that was on screen |
+| D51 | The Pool tab's "not available" message states the reason once (the server's detail is no longer appended in parentheses after a sentence that already says it) | Owner's tour |
+
+### Composer and drafts (M5a)
+
+| # | Decision | Reason |
+|---|---|---|
+| D52 | The composer grows with its text up to 40 % of the window height (then scrolls), with an expand button that opens a full-screen editor sharing the same text and cursor. While the keyboard is open the top bar shrinks to one line, the connection banner hides, and the paddings tighten | Owner: "make much better use of space"; long replies need room |
+| D53 | **Drafts are never lost**: every composer (each session's reply, each chat, the new-session prompt) is a draft row in SQLite (`draft` table: key, text, images as JSON, updated_at; schema v2 with a migration). Writes are debounced (300 ms) and flushed when the screen leaves or the app goes to the background; a draft is restored when the screen opens and deleted only when a send succeeds (a failed send keeps it). Attached images are part of the draft | Survives switching apps, process death, rotation, fold/unfold and navigation; SQLite is already there for chat and is app-private |
+
+### Transcript (M5a)
+
+| # | Decision | Reason |
+|---|---|---|
+| D54 | **Back-to-back tool calls collapse into one row**: a run of two or more consecutive tool calls with no text between them (thinking does not break a run) shows as "6 tool calls · Bash ×3, Read ×2, Edit" with one status dot per call; a running call shows its description and a spinner in the collapsed row. Tap expands to the individual cards, which keep their own expansion. Subagent (Agent/Task) calls, questions, plans and todo lists are never put in a group and split runs. A group is keyed by its first call, so calls streaming into an open group never collapse it. Logic in `:core` (`groupTools`), unit-tested | Owner: "uses less scrolling space" |
+
+### Palette (M5a)
+
+| # | Decision | Reason |
+|---|---|---|
+| D55 | The app uses pooltime's existing palette, one token file (`ui/theme/Palette.kt`): surfaces, text, lines and the accent from the dashboard's CSS variables (`web/style.css`: `--bg`, `--panel`, `--text`, `--muted`, `--line`, `--track`, `--accent`, light and dark), state colours from the dashboard's `--ok` / `--warn` / `--bad` / `--info` (the same roles as the terminal view's GREEN / AMBER / RED / PURPLE in `src/fleet/view/ui.rs`), and the terminal view's LAVENDER for the selected row and the dark scheme's containers. The earlier sand-and-teal palette is gone | Owner: "match our current pooltime colour scheme" so the app, dashboard and terminal view look like one product |
+
+Mapping (light / dark):
+
+| Role | Token | Light | Dark |
+|---|---|---|---|
+| background | `--bg` | `#f6f7f9` | `#111418` |
+| surface / cards | `--panel` | `#ffffff` | `#1a1f25` |
+| text | `--text` | `#1b1f24` | `#e6e9ed` |
+| secondary text | `--muted` | `#5d6673` | `#98a2ae` |
+| dividers, outlines | `--line` | `#dde1e6` | `#2c333c` |
+| progress tracks, inputs | `--track` | `#e7eaee` | `#2a3038` |
+| primary (buttons, links, working) | `--accent` | `#2f6fde` | `#6c9cf0` |
+| needs input | `--warn` (TUI AMBER) | `#9a6200` | `#e5b04a` |
+| done | `--ok` (TUI GREEN) | `#1f8a4c` | `#4cc283` |
+| failed | `--bad` (TUI RED) | `#b42318` | `#f2766b` |
+| merged PR | `--info` (TUI PURPLE) | `#5b3cc4` | `#a993f2` |
+| selection, dark containers | TUI LAVENDER | `#b1b9f9` at 25 % | `#b1b9f9` |
+
+### Linked files (M5a)
+
+The agent also serves files under a Claude Code background session's own job folder
+(`<config dir>/jobs/<job id>/`, where sessions keep scratch files and screenshots), only for job ids of
+sessions it currently reports, resolved through symlinks; nothing else under the config dir. The file
+viewer shows the agent's refusal in words.
+
+### Push notifications (M5b)
+
+Remote push replaces the "no push" non-goal. See `docs/push.md` for setup.
+
+| # | Decision | Reason |
+|---|---|---|
+| D56 | **Each pool owner uses their own Firebase project**: no shared keys, no relay run by anyone else. The fleet server sends through FCM HTTP v1 with the owner's service-account JSON, referenced by path in `[fleet.push]` (never inline, never logged) | The fleet server already is the owner's relay; FCM v1 reaches Android and (through the APNs key uploaded to Firebase) iOS |
+| D57 | Inert without configuration: the app builds without `google-services.json` / `GoogleService-Info.plist` (the Google services Gradle plugin is applied only when the file exists; on iOS the Firebase package is added by an opt-in XcodeGen include), and the server sends nothing unless `[fleet.push] enabled = true` | Owner: "keep it inert without config"; CI and contributors need no Firebase |
+| D58 | Android can also initialise Firebase at run time from public client identifiers the fleet server serves (`[fleet.push.android]` → `GET /fleet/v1/push`), so one APK works with any owner's Firebase project | Building the app yourself stays optional on Android |
+| D59 | Tokens are registered per view (`POST /fleet/v1/push/register`, view role), dropped on unregister, when FCM reports them unregistered, and when the view is revoked. Pushes are "session needs input" and "session finished" (configurable), deduped per transition, rate-limited, with lock-screen-safe wording and no transcript text; data `{session, event, url: pooltime://session/<id>}` opens the session on tap | Minimal payload; a lost phone leaks nothing on its lock screen |
+
+### Ideas from other apps (M5c)
+
+Studied: the Claude apps, ChatGPT, and similar chat clients. What makes them pleasant, and what fits
+pooltime (original design only; no branding or assets copied):
+
+Picked (M5c): voice dictation into the composer (Android speech recogniser; iOS keyboard dictation),
+share-sheet target on Android (text, links and images into a new chat or a new session), app shortcuts
+/ quick actions (new session, new chat; Android and iOS), swipe actions on session rows (pin, stop),
+search across chats, pinned chats, a message menu with copy, select text, share and quote-reply, code
+blocks that copy and scroll sideways, markdown tables, "jump to latest" while streaming, an offline
+banner on chat, haptics on key actions, pull to refresh only on the lists that fetch.
+
+Future ideas (not built): an iOS share extension and a WidgetKit widget (each needs a separate app
+extension target and an App Group), an Android home-screen widget of sessions needing input (Glance),
+conversation branches (edit any turn), artifacts-style side panel for long code on tablets, prompt
+templates / saved prompts, per-session notification mute, Live Activities / ongoing notifications for
+a working session, offline queue for replies typed without a connection, Wear OS / watchOS glance.
+
 ## Later
 
-- Remote push through a small relay once FCM/APNs credentials exist.
 - Pinned-session reordering by drag; worktree/machine views (the terminal view's Machines mode).
