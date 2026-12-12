@@ -23,6 +23,7 @@ final class JoinFlowUITests: XCTestCase {
             // Already joined (a previous run): go straight to the sessions.
             XCTAssertTrue(live.waitForExistence(timeout: 20))
             try openSession(app)
+            try chat(app)
             return
         }
         shot(app, "ios-onboarding")
@@ -44,6 +45,30 @@ final class JoinFlowUITests: XCTestCase {
         sleep(1)
         shot(app, "ios-sessions")
         try openSession(app)
+        try chat(app)
+    }
+
+    /// With `POOLTIME_UITEST_CHAT` (a message) set, open the Chat tab, start a conversation, send
+    /// the message and wait for the streamed answer (the server must be inside a pool, or fake one).
+    private func chat(_ app: XCUIApplication) throws {
+        guard let message = env["POOLTIME_UITEST_CHAT"], !message.isEmpty else { return }
+        app.buttons["Chat"].firstMatch.tap()
+        sleep(3)
+        shot(app, "ios-chat-list")
+        // Compose's accessibility tree can lag a navigation; fall back to the FAB's place.
+        tapOrAt(app, app.descendants(matching: .any)["New chat"].firstMatch, x: 0.79, y: 0.78)
+        sleep(3)
+        tapOrAt(app, app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch, x: 0.48, y: 0.93)
+        sleep(1)
+        app.typeText(message)
+        sleep(1)
+        tapOrAt(app, app.buttons["Send"].firstMatch, x: 0.92, y: 0.93)
+        sleep(2)
+        shot(app, "ios-chat-streaming")
+        let done = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Want me to")).firstMatch
+        _ = done.waitForExistence(timeout: 30)
+        sleep(1)
+        shot(app, "ios-chat")
     }
 
     /// Open `POOLTIME_UITEST_OPEN` (a session name) and wait for its live transcript.
@@ -55,6 +80,10 @@ final class JoinFlowUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Claude is asking"].waitForExistence(timeout: 20) || app.staticTexts["Bash"].waitForExistence(timeout: 5))
         sleep(4)
         shot(app, "ios-session-detail")
+    }
+
+    private func tapOrAt(_ app: XCUIApplication, _ element: XCUIElement, x: CGFloat, y: CGFloat) {
+        if element.waitForExistence(timeout: 3) { element.tap() } else { app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y)).tap() }
     }
 
     private func shot(_ app: XCUIApplication, _ name: String) {

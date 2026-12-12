@@ -1,6 +1,21 @@
 package dev.pooltime.ui
 
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.compose.currentBackStackEntryAsState
+import dev.pooltime.ui.screens.ChatListScreen
+import dev.pooltime.ui.screens.ChatScreen
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.NavHost
@@ -36,6 +51,12 @@ object NewSessionRoute
 @Serializable
 object SettingsRoute
 
+@Serializable
+object ChatListRoute
+
+@Serializable
+data class ChatRoute(val id: String)
+
 /** The whole app: the join screen until this device has credentials, then the fleet. */
 @Composable
 fun PooltimeApp() {
@@ -56,7 +77,23 @@ private fun Main() {
         sessions.start()
         onStopOrDispose { sessions.stop() }
     }
-    NavHost(nav, startDestination = SessionsRoute) {
+    val entry by nav.currentBackStackEntryAsState()
+    val dest = entry?.destination
+    val onSessions = dest?.hasRoute<SessionsRoute>() == true
+    val onChat = dest?.hasRoute<ChatListRoute>() == true
+    Scaffold(
+        bottomBar = {
+            // Tabs on the top-level screens only; detail screens use the whole height.
+            if (onSessions || onChat) {
+                NavigationBar {
+                    NavigationBarItem(onSessions, { if (!onSessions) nav.navigate(SessionsRoute) { popUpTo(SessionsRoute) { inclusive = true } } }, { Icon(Icons.Default.List, null) }, label = { Text("Sessions") })
+                    NavigationBarItem(onChat, { if (!onChat) nav.navigate(ChatListRoute) { popUpTo(SessionsRoute) } }, { Icon(Icons.Default.Email, null) }, label = { Text("Chat") })
+                }
+            }
+        },
+        contentWindowInsets = WindowInsets(0),
+    ) { pad ->
+    NavHost(nav, startDestination = SessionsRoute, modifier = Modifier.padding(pad)) {
         composable<SessionsRoute> {
             SessionsScreen(
                 onOpen = { nav.navigate(SessionRoute(it.sessionId)) },
@@ -79,5 +116,8 @@ private fun Main() {
             NewSessionScreen(onClose = { nav.popBackStack() }, onStarted = { nav.popBackStack() })
         }
         composable<SettingsRoute> { SettingsScreen(onBack = { nav.popBackStack() }) }
+        composable<ChatListRoute> { ChatListScreen(onOpen = { nav.navigate(ChatRoute(it)) }) }
+        composable<ChatRoute> { e -> ChatScreen(e.toRoute<ChatRoute>().id, onBack = { nav.popBackStack() }) }
+    }
     }
 }

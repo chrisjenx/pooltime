@@ -141,7 +141,19 @@ fun parseInline(s: String): List<Span> {
             }
             (c == '*' || c == '_') && s.startsWith("$c$c", i) -> {
                 val end = s.indexOf("$c$c", i + 2)
-                if (end > i + 2) { text(); out += Span.Bold(s.substring(i + 2, end)); i = end + 2; continue }
+                if (end > i + 2) {
+                    text()
+                    // Code and links inside bold keep their own style (`**the `next` flag**`).
+                    for (sp in parseInline(s.substring(i + 2, end))) {
+                        out += when (sp) {
+                            is Span.Text -> Span.Bold(sp.text)
+                            is Span.Italic -> Span.Bold(sp.text)
+                            else -> sp
+                        }
+                    }
+                    i = end + 2
+                    continue
+                }
             }
             c == '*' || (c == '_' && (i == 0 || !s[i - 1].isLetterOrDigit())) -> {
                 val end = s.indexOf(c, i + 1)
