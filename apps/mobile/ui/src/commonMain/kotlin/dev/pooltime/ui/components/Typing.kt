@@ -1,5 +1,6 @@
 package dev.pooltime.ui.components
 
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -125,7 +126,8 @@ fun FullScreenEditor(
     onSend: () -> Unit,
     onClose: () -> Unit,
 ) {
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false)) {
+    Dialog(onDismissRequest = onClose, properties = fullScreenDialogProperties()) {
+        dev.pooltime.ui.platform.SystemBarsEffect(dark = MaterialTheme.colorScheme.background.luminance() < 0.5f)
         Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -185,3 +187,6 @@ fun BackPress(enabled: Boolean, onBack: () -> Unit) {
     val state = rememberNavigationEventState(NavigationEventInfo.None)
     NavigationBackHandler(state = state, isBackEnabled = enabled, onBackCompleted = onBack)
 }
+
+/** A dialog that covers the whole window, status bar included (Android draws it edge to edge). */
+expect fun fullScreenDialogProperties(): DialogProperties
