@@ -81,6 +81,7 @@ import dev.pooltime.ui.components.rememberHaptics
 import dev.pooltime.ui.components.stateColor
 import dev.pooltime.ui.theme.LocalStatusColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.koin.compose.viewmodel.koinViewModel
 
 @Composable
@@ -247,7 +248,9 @@ private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: 
                 items(sec.sessions, key = { "s:${sec.key}:${it.sessionId}" }) { s ->
                     // Reorders (when the list thaws) animate, so a row is seen moving rather than swapped.
                     Box(Modifier.animateItem()) {
-                        SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, onOpen, vm)
+                        SwipeActions(s, vm) {
+                            SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, onOpen, vm)
+                        }
                     }
                 }
             }
@@ -333,4 +336,39 @@ private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected
     }
     HorizontalDivider(Modifier.padding(start = 40.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
     }
+}
+
+/**
+ * Swipe a row right to pin or unpin it, left to stop it (M5c). The row springs back: the action is
+ * applied (optimistically) and confirmed by a snackbar, never by removing the row from under the finger.
+ */
+@Composable
+private fun SwipeActions(s: FleetSession, vm: SessionsViewModel, content: @Composable () -> Unit) {
+    val haptics = rememberHaptics()
+    val state = androidx.compose.material3.rememberSwipeToDismissBoxState()
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val c = LocalStatusColors.current
+    androidx.compose.material3.SwipeToDismissBox(
+        state = state,
+        backgroundContent = {
+            val dir = state.dismissDirection
+            val (label, color, align) = when (dir) {
+                androidx.compose.material3.SwipeToDismissBoxValue.StartToEnd -> Triple(if (s.pinned) "Unpin" else "Pin", MaterialTheme.colorScheme.primary, Alignment.CenterStart)
+                androidx.compose.material3.SwipeToDismissBoxValue.EndToStart -> Triple("Stop", c.failed, Alignment.CenterEnd)
+                else -> Triple("", androidx.compose.ui.graphics.Color.Transparent, Alignment.Center)
+            }
+            Box(Modifier.fillMaxSize().background(color.copy(alpha = 0.16f)).padding(horizontal = 24.dp), contentAlignment = align) {
+                Text(label, color = color, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        onDismiss = { value ->
+            haptics.confirm()
+            when (value) {
+                androidx.compose.material3.SwipeToDismissBoxValue.StartToEnd -> vm.togglePin(s)
+                androidx.compose.material3.SwipeToDismissBoxValue.EndToStart -> vm.stop(s)
+                else -> {}
+            }
+            scope.launch { state.reset() }
+        },
+    ) { Box(Modifier.background(MaterialTheme.colorScheme.background)) { content() } }
 }

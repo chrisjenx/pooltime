@@ -39,6 +39,25 @@
 	<string>Connect to your pooltime fleet server on the local network.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Attach photos to chat messages and session replies.</string>
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>terminal</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>New session</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>dev.pooltime.app.new-session</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>bubble.left</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>New chat</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>dev.pooltime.app.new-chat</string>
+		</dict>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

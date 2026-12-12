@@ -27,6 +27,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import dev.pooltime.core.repo.SessionsRepository
+import org.koin.compose.koinInject
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -156,6 +159,20 @@ fun LinkBanner(link: Link, onRetry: () -> Unit) {
             Text(text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), maxLines = 3)
             TextButton(onClick = onRetry) { Text("Retry") }
         }
+    }
+}
+
+/**
+ * The fleet link as seen from screens without a live stream of their own (chat): when the
+ * sessions stream cannot reach the server, chat cannot either, so say so before a send fails.
+ */
+@Composable
+fun FleetLinkBanner() {
+    val repo = koinInject<SessionsRepository>()
+    val state by repo.state.collectAsStateWithLifecycle()
+    LinkBanner(state.link) {
+        repo.stop()
+        repo.start()
     }
 }
 

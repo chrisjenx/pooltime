@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A speech bubble on the accent circle. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+    <path android:fillColor="@color/icon_bg" android:pathData="M24,0a24,24 0,1 1,0 48a24,24 0,1 1,0 -48z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M15,14L33,14A3,3 0,0 1,36 17L36,28A3,3 0,0 1,33 31L22,31L16,36L16,31L15,31A3,3 0,0 1,12 28L12,17A3,3 0,0 1,15 14z" />
+</vector>

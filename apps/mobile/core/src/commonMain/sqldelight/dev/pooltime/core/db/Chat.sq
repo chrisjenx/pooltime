@@ -3,7 +3,9 @@ CREATE TABLE conversation (
     title TEXT NOT NULL,
     model TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    -- 1 when pinned to the top of the list (M5).
+    pinned INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE message (
@@ -22,7 +24,16 @@ CREATE TABLE message (
 CREATE INDEX message_by_conversation ON message(conversation_id, seq);
 
 conversations:
-SELECT * FROM conversation ORDER BY updated_at DESC;
+SELECT * FROM conversation ORDER BY pinned DESC, updated_at DESC;
+
+searchConversations:
+SELECT * FROM conversation
+WHERE title LIKE '%' || :q || '%' ESCAPE '\'
+   OR id IN (SELECT conversation_id FROM message WHERE text LIKE '%' || :q || '%' ESCAPE '\')
+ORDER BY pinned DESC, updated_at DESC;
+
+setPinned:
+UPDATE conversation SET pinned = ? WHERE id = ?;
 
 conversation:
 SELECT * FROM conversation WHERE id = ?;

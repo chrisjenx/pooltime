@@ -140,4 +140,26 @@ class ChatTest {
         assertEquals(emptyList(), chat.messages(conv).first())
         assertNull(chat.lastModel)
     }
+
+    @Test
+    fun pinnedChatsComeFirstAndSearchFindsTitlesAndMessages() = runTest {
+        val store = CredentialStore(MemoryStore()).apply { save(creds) }
+        val conn = ConnectionRepository(store) { s, _, t -> FleetApi(testEngine(testScheduler) { respond("", HttpStatusCode.NotFound) }, s, t) }
+        var n = 0
+        val chat = ChatRepository(testDriver(), conn, Preferences(MemoryStore()), backgroundScope, clock = { 1_000L + n }, newId = { "id${n++}" })
+        val a = chat.newConversation("m")
+        chat.rename(a, "Trip ideas")
+        val b = chat.newConversation("m")
+        chat.rename(b, "Regex help")
+        assertEquals(listOf(b, a), chat.conversations.first().map { it.id })
+        chat.setPinned(a, true)
+        assertEquals(listOf(a, b), chat.conversations.first().map { it.id })
+        assertTrue(chat.conversations.first().first().pinned)
+        assertEquals(listOf(b), chat.search("regex").map { it.id })
+        // Message text is searched too (the failed answer below still stores the question).
+        chat.send(b, "How do I match a UUID with a lookahead")
+        runCurrent()
+        assertEquals(listOf(b), chat.search("lookahead").map { it.id })
+        assertEquals(emptyList(), chat.search("nothing like this"))
+    }
 }

@@ -1,0 +1,81 @@
+package dev.pooltime.core
+
+import dev.pooltime.core.drafts.Draft
+import dev.pooltime.core.drafts.DraftImage
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** Where a shortcut goes: a new session or a new chat. */
+enum class NewTarget { Session, Chat }
+
+/** Text and images shared into the app from another app (the share sheet), not yet placed. */
+data class Shared(val text: String, val images: List<DraftImage> = emptyList()) {
+    val isEmpty: Boolean get() = text.isBlank() && images.isEmpty()
+}
+
+/**
+ * What arrives from outside besides join codes and session links (those are [DeepLinks]): app
+ * shortcuts / quick actions (`pooltime://new/session`, `pooltime://new/chat`) and things shared
+ * into the app. The UI consumes each once.
+ */
+object Incoming {
+    private val _target = MutableStateFlow<NewTarget?>(null)
+    val target: StateFlow<NewTarget?> = _target.asStateFlow()
+
+    private val _shared = MutableStateFlow<Shared?>(null)
+    val shared: StateFlow<Shared?> = _shared.asStateFlow()
+
+    /** Handles a `pooltime://new/...` link; false when it is not one. */
+    fun handle(url: String): Boolean {
+        val t = parseNew(url) ?: return false
+        _target.value = t
+        return true
+    }
+
+    fun share(s: Shared) {
+        if (!s.isEmpty) _shared.value = s.copy(text = s.text.take(MAX_SHARED_TEXT))
+    }
+
+    fun consumeTarget() {
+        _target.value = null
+    }
+
+    fun consumeShared() {
+        _shared.value = null
+    }
+
+    fun parseNew(url: String): NewTarget? {
+        val rest = url.trim().removePrefix("pooltime://new/").takeIf { it != url.trim() } ?: return null
+        return when (rest.substringBefore('?').substringBefore('#').trimEnd('/')) {
+            "session" -> NewTarget.Session
+            "chat" -> NewTarget.Chat
+            else -> null
+        }
+    }
+
+    /** Shared text is a prompt, not a document: anything longer is cut. */
+    const val MAX_SHARED_TEXT = 20_000
+}
+
+/** One line from a share: the subject (a page title) above the text (often its link), without repeats. */
+fun sharedText(subject: String?, text: String?): String =
+    listOfNotNull(subject?.trim()?.takeIf { it.isNotEmpty() }, text?.trim()?.takeIf { it.isNotEmpty() })
+        .distinct()
+        .joinToString("\n")
+
+/** Shared images are downscaled JPEGs (base64); a share holds them before it knows its composer. */
+fun sharedJpeg(base64: String, n: Int) = DraftImage(n, "image/jpeg", base64)
+
+/**
+ * A share placed into a composer's draft: its text goes under what was already typed, its images
+ * after the draft's, numbered on from them. A session prompt refers to its images as `[Image #n]`
+ * and names them by extension; a chat keeps media types.
+ */
+fun Draft.withShared(s: Shared, session: Boolean): Draft {
+    var next = (images.maxOfOrNull { it.id } ?: 0) + 1
+    val added = s.images.map { it.copy(id = next++, type = if (session) "jpg" else "image/jpeg") }
+    val refs = if (session) added.joinToString(" ") { "[Image #${it.id}]" } else ""
+    val text = listOf(text.trimEnd(), s.text.trim(), refs).filter { it.isNotEmpty() }.joinToString("\n\n")
+    return Draft(text, images + added)
+}

@@ -41,10 +41,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
-import dev.pooltime.ui.components.ComposerField
-import dev.pooltime.ui.components.FullScreenEditor
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -57,8 +55,11 @@ import dev.pooltime.core.transcript.SuggestionKind
 import dev.pooltime.core.transcript.ToolCall
 import dev.pooltime.core.transcript.answerText
 import dev.pooltime.core.transcript.questionsOf
+import dev.pooltime.ui.components.ComposerField
+import dev.pooltime.ui.components.FullScreenEditor
 import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.components.MarkdownText
+import dev.pooltime.ui.platform.DictateButton
 import dev.pooltime.ui.theme.LocalStatusColors
 
 /** The question a waiting session asks, answered with taps (and "Other" text). */
@@ -227,6 +228,7 @@ fun Composer(
                 if (onAttach != null) IconButton(onClick = onAttach, enabled = enabled) { Icon(Icons.Default.Add, "Attach a photo") }
                 extra()
                 ComposerField(value, onValue, hint, enabled, onExpand = { expanded = true }, modifier = Modifier.weight(1f).padding(horizontal = 4.dp))
+                if (value.text.isBlank()) DictateButton(value, onValue, enabled)
                 FilledIconButton(onClick = onSend, enabled = canSend) {
                     if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Default.Send, "Send")
                 }

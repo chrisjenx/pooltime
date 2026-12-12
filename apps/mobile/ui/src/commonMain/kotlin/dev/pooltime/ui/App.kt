@@ -7,7 +7,10 @@ import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfo
 import androidx.compose.material3.adaptive.navigation3.ListDetailSceneStrategy
@@ -33,6 +36,13 @@ import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import androidx.window.core.layout.WindowSizeClass
 import dev.pooltime.core.DeepLinks
+import dev.pooltime.core.Incoming
+import dev.pooltime.core.NewTarget
+import dev.pooltime.core.Shared
+import dev.pooltime.core.chat.ChatRepository
+import dev.pooltime.core.drafts.Draft
+import dev.pooltime.core.drafts.DraftKeys
+import dev.pooltime.core.withShared
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.nav.NavState
 import dev.pooltime.core.nav.Route
@@ -73,6 +83,7 @@ private val NavSaver = Saver<MutableState<NavState>, String>(
 
 private const val SESSIONS_SCENE = "sessions"
 private const val CHATS_SCENE = "chats"
+private const val FALLBACK_MODEL = "claude-sonnet-4-5"
 
 @OptIn(ExperimentalMaterial3AdaptiveApi::class)
 @Composable
@@ -114,6 +125,46 @@ private fun Main() {
             nav = nav.openSession(it)
             DeepLinks.consumeSession()
         }
+    }
+
+    // App shortcuts / quick actions, and things shared into the app (D60): a new session or chat,
+    // with what was shared already in its composer.
+    val chat = koinInject<ChatRepository>()
+    fun newChat(): String = chat.newConversation(chat.lastModel ?: FALLBACK_MODEL)
+    fun start(target: NewTarget, shared: Shared?) {
+        when (target) {
+            NewTarget.Session -> {
+                shared?.let { drafts.update(DraftKeys.NEW_SESSION, drafts.load(DraftKeys.NEW_SESSION).withShared(it, session = true)) }
+                drafts.flush()
+                // A fresh entry, so an open new-session screen reloads its draft.
+                nav = (nav.visible.lastOrNull() as? Route.NewSession)?.let { nav.back() ?: nav } ?: nav
+                go(Route.NewSession)
+            }
+            NewTarget.Chat -> {
+                val id = newChat()
+                shared?.let { drafts.update(DraftKeys.chat(id), Draft().withShared(it, session = false)) }
+                drafts.flush()
+                go(Route.Chat(id))
+            }
+        }
+    }
+    val target by Incoming.target.collectAsStateWithLifecycle()
+    LaunchedEffect(target) {
+        target?.let {
+            start(it, null)
+            Incoming.consumeTarget()
+        }
+    }
+    val shared by Incoming.shared.collectAsStateWithLifecycle()
+    shared?.let { s ->
+        ShareChooser(
+            shared = s,
+            onPick = {
+                start(it, s)
+                Incoming.consumeShared()
+            },
+            onDismiss = Incoming::consumeShared,
+        )
     }
 
     val provider: (Route) -> NavEntry<Route> = entryProvider {
@@ -205,4 +256,25 @@ private fun tabIcon(t: Tab) = when (t) {
     Tab.Sessions -> Icons.Default.List
     Tab.Chat -> Icons.Default.Email
     Tab.Pool -> Icons.Default.AccountCircle
+}
+
+/** Something was shared into the app: start a session or a chat with it. */
+@Composable
+private fun ShareChooser(shared: Shared, onPick: (NewTarget) -> Unit, onDismiss: () -> Unit) {
+    val what = buildList {
+        if (shared.text.isNotBlank()) add(shared.text.lineSequence().first().take(80))
+        if (shared.images.isNotEmpty()) add(if (shared.images.size == 1) "1 image" else "${shared.images.size} images")
+    }.joinToString(" · ")
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Share to pooltime") },
+        text = { Text(what, maxLines = 3) },
+        confirmButton = {
+            Row {
+                TextButton(onClick = { onPick(NewTarget.Chat) }) { Text("New chat") }
+                TextButton(onClick = { onPick(NewTarget.Session) }) { Text("New session") }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }

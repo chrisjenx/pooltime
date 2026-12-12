@@ -14,7 +14,9 @@ struct iOSApp: App {
         WindowGroup {
             ComposeView()
                 .ignoresSafeArea(.all)
-                .onOpenURL { url in _ = DeepLinks.shared.handle(url: url.absoluteString) }
+                .onOpenURL { url in
+                    if !Incoming.shared.handle(url: url.absoluteString) { _ = DeepLinks.shared.handle(url: url.absoluteString) }
+                }
         }
     }
 }
@@ -26,6 +28,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         UNUserNotificationCenter.current().delegate = self
         startRemotePush(application)
         return true
+    }
+
+    /// Quick actions arrive at the scene, so the app's scenes get a delegate that forwards them.
+    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        config.delegateClass = SceneDelegate.self
+        return config
     }
 
     /// Remote push, only in a build made with `POOLTIME_FIREBASE=YES xcodegen generate` and a
@@ -65,6 +74,25 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             _ = DeepLinks.shared.handle(url: "pooltime://session/\(encoded)")
         }
         completionHandler()
+    }
+}
+
+/// Home-screen quick actions: "New session" and "New chat" open as `pooltime://new/...` links.
+final class SceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        if let item = connectionOptions.shortcutItem { _ = Self.open(item) }
+    }
+
+    func windowScene(_ windowScene: UIWindowScene, performActionFor shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(Self.open(shortcutItem))
+    }
+
+    private static func open(_ item: UIApplicationShortcutItem) -> Bool {
+        switch item.type {
+        case "dev.pooltime.app.new-session": return Incoming.shared.handle(url: "pooltime://new/session")
+        case "dev.pooltime.app.new-chat": return Incoming.shared.handle(url: "pooltime://new/chat")
+        default: return false
+        }
     }
 }
 
