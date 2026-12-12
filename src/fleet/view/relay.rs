@@ -16,9 +16,10 @@ use crate::util::shell_quote;
 pub const DETACH_KEY: u8 = 0x1d;
 const LEFT_KEYS: [&[u8]; 2] = [b"\x1b[D", b"\x1bOD"];
 const LEFT_WINDOW: Duration = Duration::from_secs(8);
-/// Terminal replies that no query of the session's asked for are dropped from typed input for
-/// this long after the relay starts (late replies to the view's own queries, or a previous
-/// session's) and after a `←` went to the session; at other times typed input goes through
+/// Terminal replies that no query of the session's asked for are dropped from typed input until
+/// the session first writes (it has asked nothing yet, so any reply is a late one to the view's
+/// own queries, or a previous session's), for this long after that, and for [`LEFT_REPLIES`]
+/// after a `←` went to the session; at other times typed input goes through
 /// unchanged, so keys that look like replies (modified F3 is a cursor position report) reach
 /// the session ([`Replies`]).
 const START_REPLIES: Duration = Duration::from_millis(300);
@@ -1064,7 +1065,7 @@ fn pump(
     let mut left = LeftWatch::default();
     let mut out = Shown::new(output, hold_until.is_some(), links);
     let mut queries = Queries::default();
-    let mut replies = Replies::new(Instant::now() + START_REPLIES);
+    let mut replies = Replies::new();
     loop {
         let now = Instant::now();
         if nudge.restore_due(now) {
@@ -1143,6 +1144,7 @@ fn pump(
             let data = &buf[..n];
             out.cap.child(data);
             queries.saw(data, now);
+            replies.session_wrote(now, START_REPLIES);
             screen.process(data);
             if let Some(k) = keeper.as_deref_mut() {
                 k.hint(screen.screen());
@@ -1890,18 +1892,21 @@ mod tests {
         let got = dir.path().join("got");
         let reply: &[u8] = b"\x1b]11;rgb:8888/8888/8888\x1b\\";
         let want = [reply, b"ok"].concat();
+        let go = dir.path().join("go");
+        // The session writes nothing (so asks nothing) until `go` exists.
         let script = format!(
-            "stty raw -echo; printf 'ASKED\\033]11;?\\033\\\\'; head -c {} > {}; sleep 0.2",
+            "stty raw -echo; while [ ! -e {} ]; do sleep 0.01; done; \
+             printf 'ASKED\\033]11;?\\033\\\\'; head -c {} > {}; sleep 0.2",
+            go.display(),
             want.len(),
             got.display()
         );
         let (input, output) = (pipe(), pipe());
         let h = run_in_thread(sh(&script), input.r.as_raw_fd(), output.w.as_raw_fd());
         let w = input.w.as_raw_fd();
-        // Late replies to queries sent before the hand-off, cut across reads.
-        write_all_fd(w, b"\x1b[?1u\x1b]10;rgb:ff").unwrap();
-        std::thread::sleep(Duration::from_millis(10));
-        write_all_fd(w, b"ff/ffff/ffff\x07").unwrap();
+        // Late replies to queries sent before the hand-off: stray however long it took.
+        write_all_fd(w, b"\x1b[?1u\x1b]10;rgb:ffff/ffff/ffff\x07").unwrap();
+        std::fs::write(&go, "").unwrap();
         read_until(output.r.as_raw_fd(), "ASKED");
         write_all_fd(w, &reply[..9]).unwrap();
         std::thread::sleep(Duration::from_millis(10));

@@ -199,25 +199,40 @@ impl Queries {
 /// How long an unfinished sequence typed in while replies are being dropped waits for its
 /// rest before it is judged as it is.
 pub const CARRY_WAIT: Duration = Duration::from_millis(30);
+/// How long a cut-short reply string (`OSC 11 ; rgb:…` so far) waits for its rest: its head
+/// is no key (Alt+] alone is two bytes), and dropping it early would type its tail.
+pub const STRING_WAIT: Duration = Duration::from_secs(1);
 
 /// Typed input on its way to the session. While stray terminal replies are expected (replies
-/// to queries the view or a previous session sent before the hand-off, or just after a `←`
-/// went to the session, see [`Replies::expect`]), replies the session did not ask for are
-/// dropped, whole even when cut across reads: an unfinished sequence waits up to
-/// [`CARRY_WAIT`] for its rest. Otherwise everything passes unchanged.
+/// to queries the view or a previous session sent before the hand-off, see
+/// [`Replies::session_wrote`]; or just after a `←` went to the session, [`Replies::expect`]),
+/// replies the session did not ask for are dropped, whole even when cut across reads: an
+/// unfinished sequence waits up to [`CARRY_WAIT`] ([`STRING_WAIT`] for a reply string) for
+/// its rest. Otherwise everything passes unchanged.
 pub struct Replies {
+    /// The session has written nothing yet, so it has asked nothing: every reply is stray.
+    before_output: bool,
     until: Option<Instant>,
     carry: Vec<u8>,
     carried_at: Option<Instant>,
 }
 
 impl Replies {
-    /// Expecting stray replies until `until`.
-    pub fn new(until: Instant) -> Replies {
+    /// Expecting stray replies until the session first writes.
+    pub fn new() -> Replies {
         Replies {
-            until: Some(until),
+            before_output: true,
+            until: None,
             carry: Vec::new(),
             carried_at: None,
+        }
+    }
+
+    /// The session wrote at `now`: the first time, stray replies are still expected for
+    /// `grace` (the view's last ones may be on their way), then only when [`Replies::expect`]ed.
+    pub fn session_wrote(&mut self, now: Instant, grace: Duration) {
+        if std::mem::take(&mut self.before_output) {
+            self.expect(now + grace);
         }
     }
 
@@ -230,7 +245,7 @@ impl Replies {
         if self.until.is_some_and(|u| now >= u) {
             self.until = None;
         }
-        self.until.is_some()
+        self.before_output || self.until.is_some()
     }
 
     /// What of `data`, typed at `now`, goes to the session now.
@@ -256,10 +271,12 @@ impl Replies {
 
     /// When an unfinished sequence is waiting: by when it must be let go.
     pub fn due(&self) -> Option<Instant> {
-        self.carried_at.map(|t| t + CARRY_WAIT)
+        let string = self.carry.len() > 2 && reply_kind(&self.carry).is_some();
+        let wait = if string { STRING_WAIT } else { CARRY_WAIT };
+        self.carried_at.map(|t| t + wait)
     }
 
-    /// An unfinished sequence that waited [`CARRY_WAIT`], judged as it is: a cut-short string
+    /// An unfinished sequence that waited long enough ([`Replies::due`]), judged as it is: a cut-short string
     /// is dropped as a reply while replies are expected, anything else goes (a lone Esc).
     pub fn flush(&mut self, now: Instant, queries: &Queries) -> Option<Vec<u8>> {
         if self.due().is_none_or(|d| now < d) {
@@ -267,12 +284,19 @@ impl Replies {
         }
         self.carried_at = None;
         let buf = std::mem::take(&mut self.carry);
-        let out = if self.expecting(now) {
+        // Two bytes are a key (Alt+] or Alt+P), never a reply's head.
+        let out = if self.expecting(now) && buf.len() > 2 {
             drop_replies(&buf, |k| !queries.asked(k, now))
         } else {
             buf
         };
         Some(out)
+    }
+}
+
+impl Default for Replies {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -396,6 +420,13 @@ mod tests {
             .collect()
     }
 
+    /// Expecting stray replies until `until` (the session wrote at once, with that grace).
+    fn expecting(t: Instant, until: Instant) -> Replies {
+        let mut r = Replies::new();
+        r.session_wrote(t, until - t);
+        r
+    }
+
     /// `data` cut at `cut` and typed in two reads (then left to wait out the carry).
     fn feed(r: &mut Replies, q: &Queries, data: &[u8], cut: usize, t: Instant) -> Vec<u8> {
         let mut got = r.input(&data[..cut], t, q);
@@ -410,7 +441,7 @@ mod tests {
         let keys = typed_bytes(false);
         let t = Instant::now();
         for cut in 0..=data.len() {
-            let mut r = Replies::new(t + Duration::from_secs(10));
+            let mut r = expecting(t, t + Duration::from_secs(10));
             let got = feed(&mut r, &Queries::default(), &data, cut, t);
             assert_eq!(
                 got,
@@ -431,7 +462,7 @@ mod tests {
             t,
         );
         for cut in 0..=data.len() {
-            let mut r = Replies::new(t + Duration::from_secs(10));
+            let mut r = expecting(t, t + Duration::from_secs(10));
             assert_eq!(feed(&mut r, &q, &data, cut, t), data, "cut at {cut}");
         }
     }
@@ -440,7 +471,8 @@ mod tests {
     fn nothing_is_dropped_or_held_when_no_stray_replies_are_expected() {
         let data = typed_bytes(true);
         let t = Instant::now();
-        let mut r = Replies::new(t);
+        let mut r = Replies::new();
+        r.session_wrote(t, Duration::ZERO);
         // Modified F3 looks like a cursor position report; it is a key here.
         assert_eq!(r.input(b"\x1b[1;5R", t, &Queries::default()), b"\x1b[1;5R");
         for cut in 0..=data.len() {
@@ -455,7 +487,7 @@ mod tests {
     fn expecting_replies_ends_and_can_start_again() {
         let t = Instant::now();
         let q = Queries::default();
-        let mut r = Replies::new(t + Duration::from_millis(100));
+        let mut r = expecting(t, t + Duration::from_millis(100));
         assert_eq!(r.input(b"\x1b[?1u", t, &q), b"");
         let later = t + Duration::from_millis(100);
         assert_eq!(r.input(b"\x1b[?1u", later, &q), b"\x1b[?1u");
@@ -471,14 +503,42 @@ mod tests {
     fn a_lone_esc_waits_only_briefly() {
         let t = Instant::now();
         let q = Queries::default();
-        let mut r = Replies::new(t + Duration::from_secs(10));
+        let mut r = expecting(t, t + Duration::from_secs(10));
         assert_eq!(r.input(b"\x1b", t, &q), b"");
         assert_eq!(r.due(), Some(t + CARRY_WAIT));
         assert_eq!(r.flush(t, &q), None);
         assert_eq!(r.flush(t + CARRY_WAIT, &q), Some(b"\x1b".to_vec()));
         assert_eq!(r.due(), None);
-        // A reply cut short that never finishes is still dropped.
+        // A reply string cut short waits longer, and one that never finishes is dropped.
         assert_eq!(r.input(b"\x1b]11;rgb:88", t, &q), b"");
-        assert_eq!(r.flush(t + CARRY_WAIT, &q), Some(Vec::new()));
+        assert_eq!(r.flush(t + CARRY_WAIT, &q), None);
+        assert_eq!(r.input(b"88/8888/8888\x07x", t + CARRY_WAIT, &q), b"x");
+        assert_eq!(r.input(b"\x1b]11;rgb:88", t, &q), b"");
+        assert_eq!(r.flush(t + STRING_WAIT, &q), Some(Vec::new()));
+        // Alt+] alone is a key.
+        assert_eq!(r.input(b"\x1b]", t, &q), b"");
+        assert_eq!(r.flush(t + CARRY_WAIT, &q), Some(b"\x1b]".to_vec()));
+    }
+
+    #[test]
+    fn every_reply_before_the_session_writes_is_stray_then_a_grace_follows() {
+        let t = Instant::now();
+        let q = Queries::default();
+        let mut r = Replies::new();
+        // However long the session takes to start.
+        let late = t + Duration::from_secs(60);
+        assert_eq!(r.input(b"\x1b[?1ua", late, &q), b"a");
+        r.session_wrote(late, Duration::from_millis(300));
+        assert_eq!(
+            r.input(b"\x1b[?1ub", late + Duration::from_millis(299), &q),
+            b"b"
+        );
+        // Writing again does not reopen it.
+        r.session_wrote(
+            late + Duration::from_millis(300),
+            Duration::from_millis(300),
+        );
+        let after = late + Duration::from_millis(300);
+        assert_eq!(r.input(b"\x1b[?1u", after, &q), b"\x1b[?1u");
     }
 }
