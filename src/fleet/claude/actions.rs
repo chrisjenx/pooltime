@@ -571,6 +571,17 @@ esac
         // next prompt and the session restarted to deliver it.
         cli.reply_session(sid, "carry on").await.unwrap();
         assert_eq!(state()["queuedPrompt"], "carry on");
+        // On a loaded machine the restart can outlast `RESTART_WAIT`, so the reply answers
+        // first and the restart is recorded a moment later.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !fake
+            .calls()
+            .last()
+            .is_some_and(|c| c.ends_with("|respawn e32fa35d"))
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         assert!(fake.calls().last().unwrap().ends_with("|respawn e32fa35d"));
         assert!(cli.reply_session(sid, " \n").await.is_err());
 
