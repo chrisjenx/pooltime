@@ -1,5 +1,15 @@
 package dev.pooltime.ui.screens
 
+import dev.pooltime.ui.components.BarTitle
+import dev.pooltime.ui.components.barHeight
+import dev.pooltime.ui.components.bottomContentPadding
+import dev.pooltime.ui.components.scaffoldTopAndSides
+import dev.pooltime.ui.theme.Spacing
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -65,28 +75,26 @@ fun PoolScreen() {
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text("Pool")
-                        val sub = when {
-                            ui.loading && ui.summary == null -> "loading…"
-                            ui.updatedAt != null -> "updated " + ago(ui.updatedAt!!)
-                            else -> null
-                        }
-                        if (sub != null) Text(sub, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val sub = when {
+                        ui.loading && ui.summary == null -> "loading…"
+                        ui.updatedAt != null -> "updated " + ago(ui.updatedAt!!)
+                        else -> null
                     }
+                    BarTitle("Pool", sub)
                 },
+                expandedHeight = barHeight(),
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },
     ) { pad ->
-        Box(Modifier.padding(pad).fillMaxSize()) {
+        Box(Modifier.scaffoldTopAndSides(pad).fillMaxSize()) {
             val s = ui.summary
             when {
                 s == null && ui.unavailable -> CenteredMessage("Pool status is not available", ui.error)
                 s == null && ui.error != null -> CenteredMessage("Could not load the pool", ui.error, action = "Retry", onAction = vm::refresh)
                 s == null -> CenteredMessage("Loading the pool", loading = true)
                 else -> PullToRefreshBox(isRefreshing = ui.loading, onRefresh = vm::refresh, modifier = Modifier.fillMaxSize()) {
-                    PoolContent(s, ui.error)
+                    PoolContent(s, ui.error, pad)
                 }
             }
         }
@@ -94,8 +102,12 @@ fun PoolScreen() {
 }
 
 @Composable
-private fun PoolContent(s: PoolSummary, error: String?) {
-    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxSize()) {
+private fun PoolContent(s: PoolSummary, error: String?, pad: PaddingValues) {
+    LazyColumn(
+        contentPadding = bottomContentPadding(pad, extra = Spacing.l, horizontal = Spacing.l, top = Spacing.l),
+        verticalArrangement = Arrangement.spacedBy(Spacing.m),
+        modifier = Modifier.fillMaxSize(),
+    ) {
         if (error != null) item("error") {
             Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
@@ -179,15 +191,22 @@ private fun AccountCard(a: AccountView) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(10.dp).clip(CircleShape).background(healthColor(a.health)))
                 Spacer(Modifier.width(10.dp))
-                Text(a.id, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                Text(listOfNotNull(a.provider.takeIf { it != "anthropic" }, a.plan).joinToString(" · "), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(a.id, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Spacer(Modifier.width(Spacing.s))
+                Text(listOfNotNull(a.provider.takeIf { it != "anthropic" }, a.plan).joinToString(" · "), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
             }
-            Spacer(Modifier.height(4.dp))
-            Row {
-                Text(a.label, style = MaterialTheme.typography.bodyMedium, color = healthColor(a.health), fontWeight = FontWeight.Medium)
-                if (a.detail != null) Text(" · " + a.detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (a.inFlight > 0) Text(" · ${a.inFlight} in flight", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+            Spacer(Modifier.height(Spacing.xs))
+            // One text, so a long detail wraps under the state instead of being squeezed beside it.
+            val health = healthColor(a.health)
+            Text(
+                buildAnnotatedString {
+                    withStyle(SpanStyle(color = health, fontWeight = FontWeight.Medium)) { append(a.label) }
+                    if (a.detail != null) append(" · " + a.detail)
+                    if (a.inFlight > 0) append(" · ${a.inFlight} in flight")
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             a.bars.forEach { UsageBar(it) }
         }
     }
@@ -202,8 +221,9 @@ private fun UsageBar(b: Bar) {
         else -> MaterialTheme.colorScheme.primary
     }
     Column(Modifier.padding(top = 10.dp)) {
-        Row {
-            Text(b.label, style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+        // Wraps (the reset time goes under the label) rather than squeezing the label at large fonts.
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(b.label, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(end = Spacing.s))
             Text("${(b.used * 100).toInt()} %" + (b.reset?.let { " · $it" } ?: ""), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Spacer(Modifier.height(4.dp))

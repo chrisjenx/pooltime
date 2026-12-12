@@ -72,6 +72,13 @@ import dev.pooltime.core.sessions.tilde
 import dev.pooltime.core.util.nowMs
 import dev.pooltime.core.vm.SessionsUi
 import dev.pooltime.core.vm.SessionsViewModel
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.ui.platform.LocalDensity
+import dev.pooltime.ui.components.BarTitle
+import dev.pooltime.ui.components.barHeight
+import dev.pooltime.ui.components.bottomContentPadding
+import dev.pooltime.ui.components.scaffoldTopAndSides
+import dev.pooltime.ui.theme.Spacing
 import dev.pooltime.ui.components.CenteredMessage
 import dev.pooltime.ui.components.LinkBanner
 import dev.pooltime.ui.components.NameBadge
@@ -115,20 +122,12 @@ fun SessionsScreen(
         topBar = {
             Column {
                 TopAppBar(
-                    title = {
-                        Column {
-                            Text("Sessions")
-                            Text(linkText(ui), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    },
+                    title = { BarTitle("Sessions", linkText(ui)) },
                     actions = {
-                        TextButton(onClick = {
-                            haptics.tap()
-                            vm.setMode(if (ui.mode == ViewMode.State) ViewMode.Folder else ViewMode.State)
-                        }) { Text(if (ui.mode == ViewMode.State) "By folder" else "By state") }
                         IconButton(onClick = { searching = !searching }) { Icon(Icons.Default.Search, "Search") }
                         IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") }
                     },
+                    expandedHeight = barHeight(),
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
                 LinkBanner(ui.link, vm::reconnect)
@@ -146,18 +145,25 @@ fun SessionsScreen(
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize()) {
+        // The list scrolls under the navigation bar; its last row stays clear of it and of the FAB.
+        Column(Modifier.scaffoldTopAndSides(pad).fillMaxSize()) {
             if (searching) {
                 OutlinedTextField(
                     value = ui.query,
                     onValueChange = vm::setQuery,
                     placeholder = { Text("Search  ·  s:needs  n:name") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).focusOnShow(),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.edge, vertical = Spacing.xs).focusOnShow(),
                 )
             }
-            Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Counts(ui, Modifier.weight(1f))
+            // The counts wrap onto a second line rather than squeezing; the grouping toggle lives
+            // here (not in the top bar) so the title keeps its room at large font scales.
+            Row(Modifier.padding(start = Spacing.edge, end = Spacing.xs), verticalAlignment = Alignment.CenterVertically) {
+                Counts(ui, Modifier.weight(1f).padding(vertical = Spacing.xs))
+                TextButton(onClick = {
+                    haptics.tap()
+                    vm.setMode(if (ui.mode == ViewMode.State) ViewMode.Folder else ViewMode.State)
+                }) { Text(if (ui.mode == ViewMode.State) "By folder" else "By state", maxLines = 1) }
             }
             PullToRefreshBox(isRefreshing = ui.refreshing, onRefresh = vm::refresh, modifier = Modifier.fillMaxSize()) {
                 when {
@@ -177,7 +183,7 @@ fun SessionsScreen(
                             "No sessions yet",
                             "${ui.machinesOnline} of ${ui.machinesTotal} machines online. Start one with New session.",
                         )
-                    else -> SessionList(ui, now, selectedId, onOpen, vm)
+                    else -> SessionList(ui, now, selectedId, onOpen, vm, bottomContentPadding(pad, Spacing.fabClearance))
                 }
             }
         }
@@ -194,7 +200,7 @@ private fun linkText(ui: SessionsUi): String = when (ui.link) {
 @Composable
 private fun Counts(ui: SessionsUi, modifier: Modifier) {
     val c = LocalStatusColors.current
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(Spacing.s), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
         if (ui.counts.blocked > 0) Pill("${ui.counts.blocked} need input", c.needsInput)
         if (ui.counts.working > 0) Pill("${ui.counts.working} working", c.working)
         if (ui.counts.completed > 0) Pill("${ui.counts.completed} done", c.muted)
@@ -203,7 +209,7 @@ private fun Counts(ui: SessionsUi, modifier: Modifier) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel) {
+private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel, contentPadding: PaddingValues) {
     // Push-to-screen latency: logged when the list composes a new snapshot.
     val shown = ui.updatedAt
     SideEffect { shown?.let { debugLog("composed snapshot of $it at ${nowMs()} (+${nowMs() - it} ms)") } }
@@ -225,7 +231,7 @@ private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: 
                 touching = false
             }
         },
-        contentPadding = PaddingValues(bottom = 96.dp),
+        contentPadding = contentPadding,
     ) {
         for (sec in ui.sections) {
             val folded = sec.key in ui.collapsed
@@ -277,7 +283,9 @@ private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected
                 })
                 .padding(horizontal = 16.dp, vertical = 10.dp),
         ) {
-            StateGlyph(s, Modifier.padding(top = 6.dp))
+            // Centred on the name's first line at any font scale.
+            val nameLine = with(LocalDensity.current) { MaterialTheme.typography.bodyLarge.lineHeight.toDp() }
+            StateGlyph(s, Modifier.padding(top = ((nameLine - 12.dp) / 2).coerceAtLeast(0.dp)))
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -292,7 +300,7 @@ private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected
                         modifier = Modifier.weight(1f),
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text(age(now, rowAge(s)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(age(now, rowAge(s)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 }
                 val sum = summary(s)
                 val line = if (folderMode) "${stateLabel(s)}${if (sum.isNotEmpty()) " · $sum" else ""}" else sum

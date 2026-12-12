@@ -40,6 +40,9 @@ final class JoinFlowUITests: XCTestCase {
         // The prefilled card pushes Join below the fold on smaller screens.
         XCTAssertTrue(app.staticTexts["Certificate"].waitForExistence(timeout: 10))
         app.swipeUp()
+        // Let the fling settle: at large text sizes the form is long and a tap during the fling
+        // only stops the scroll.
+        sleep(2)
         shot(app, "ios-onboarding-prefilled")
         let join = app.buttons["Join"]
         XCTAssertTrue(join.waitForExistence(timeout: 5))

@@ -12,6 +12,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -71,6 +76,11 @@ import androidx.compose.foundation.background
 import androidx.compose.material.icons.filled.Search
 import dev.pooltime.ui.components.BackPress
 import dev.pooltime.ui.theme.LocalStatusColors
+import dev.pooltime.ui.theme.Spacing
+import dev.pooltime.ui.components.barHeight
+import dev.pooltime.ui.components.bottomContentPadding
+import dev.pooltime.ui.components.scaffoldTopAndSides
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
@@ -134,7 +144,7 @@ fun ChatListScreen(selectedId: String? = null, onOpen: (String) -> Unit) {
             }
         },
     ) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize()) {
+        Column(Modifier.scaffoldTopAndSides(pad).fillMaxSize()) {
             FleetLinkBanner()
             if (searching) {
                 OutlinedTextField(
@@ -142,7 +152,7 @@ fun ChatListScreen(selectedId: String? = null, onOpen: (String) -> Unit) {
                     onValueChange = vm::setQuery,
                     placeholder = { Text("Search titles and messages") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).focusOnShow(),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.edge, vertical = Spacing.xs).focusOnShow(),
                 )
             }
             Box(Modifier.fillMaxSize()) {
@@ -150,7 +160,8 @@ fun ChatListScreen(selectedId: String? = null, onOpen: (String) -> Unit) {
                     access is ChatAccess.Unavailable -> CenteredMessage("Chat needs an admin code", (access as ChatAccess.Unavailable).reason)
                     list.isEmpty() && query.isNotBlank() -> CenteredMessage("No matches", "No conversation mentions “$query”.")
                     list.isEmpty() -> CenteredMessage("No conversations yet", "Chat with Claude through your pool. Conversations stay on this device.")
-                    else -> LazyColumn(contentPadding = PaddingValues(bottom = 96.dp)) {
+                    // The last conversation scrolls above the FAB and the navigation bar.
+                    else -> LazyColumn(contentPadding = bottomContentPadding(pad, Spacing.fabClearance)) {
                         items(list, key = { it.id }) { c ->
                             Box(Modifier.animateItem()) {
                                 @OptIn(ExperimentalFoundationApi::class)
@@ -166,9 +177,10 @@ fun ChatListScreen(selectedId: String? = null, onOpen: (String) -> Unit) {
                                             Spacer(Modifier.width(8.dp))
                                         }
                                         Text(c.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                        Text(age(nowMs(), c.updatedAt), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Spacer(Modifier.width(Spacing.s))
+                                        Text(age(nowMs(), c.updatedAt), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                                     }
-                                    Text(c.model, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(c.model, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 DropdownMenu(menuFor == c.id, { menuFor = null }) {
                                     DropdownMenuItem(text = { Text(if (c.pinned) "Unpin" else "Pin to top") }, onClick = { vm.setPinned(c.id, !c.pinned); menuFor = null })
@@ -255,7 +267,7 @@ fun ChatScreen(conversationId: String, onBack: () -> Unit) {
                                 if (!typing) {
                                     Box {
                                         Row(Modifier.padding(top = 2.dp).combinedClickableCompat { modelMenu = true }, verticalAlignment = Alignment.CenterVertically) {
-                                            Text(conv?.model ?: "", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                            Text(conv?.model ?: "", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                                             Icon(Icons.Default.ArrowDropDown, "Model", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
                                         }
                                         DropdownMenu(modelMenu, { modelMenu = false }) {
@@ -275,7 +287,8 @@ fun ChatScreen(conversationId: String, onBack: () -> Unit) {
                             }
                         },
                         navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
-                        expandedHeight = if (typing) 48.dp else TopAppBarDefaults.TopAppBarExpandedHeight,
+                        // Tall enough for the title and the model line at any font scale.
+                        expandedHeight = barHeight(lines = if (typing) 1 else 2, compact = typing),
                         colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                     )
                     if (!typing) FleetLinkBanner()
@@ -405,9 +418,15 @@ private fun ChatComposer(
     var expanded by rememberSaveable { mutableStateOf(false) }
     val canSend = value.text.isNotBlank() || images > 0
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp, modifier = modifier) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
+        // Clear of the navigation bar, the keyboard and a landscape cutout (safeDrawing is all three).
+        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))) {
             if (editing || images > 0) {
-                Row(Modifier.padding(start = 12.dp, top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                // Scrolls sideways: "Editing…" and four image chips do not fit a phone's width.
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = Spacing.m).padding(top = Spacing.xs),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.s),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     if (editing) {
                         Text("Editing your last message", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
                         TextButton(onClick = onCancelEdit) { Text("Cancel") }
@@ -417,7 +436,7 @@ private fun ChatComposer(
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), verticalAlignment = Alignment.Bottom) {
+            Row(Modifier.fillMaxWidth().padding(start = Spacing.xs, end = Spacing.s, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.Bottom) {
                 IconButton(onClick = onAttach) { Icon(Icons.Default.Add, "Attach a photo") }
                 ComposerField(value, onValue, "Message Claude", enabled = true, onExpand = { expanded = true }, modifier = Modifier.weight(1f).padding(horizontal = 4.dp))
                 if (value.text.isBlank()) DictateButton(value, onValue)

@@ -1,5 +1,8 @@
 package dev.pooltime.ui.screens
 
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.heightIn
+import dev.pooltime.ui.theme.Spacing
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -107,7 +110,8 @@ fun OnboardingScreen(vm: OnboardingViewModel = koinViewModel()) {
                     supportingText = s.codeError?.let { e -> { Text(e) } },
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Wraps at a large font scale instead of squeezing the second button.
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(Spacing.s), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
                     OutlinedButton(onClick = { clipboard.getText()?.text?.let(vm::setCode) }) { Text("Paste") }
                     if (qrScanSupported) OutlinedButton(onClick = { scanning = true }) { Text("Scan QR code") }
                 }
@@ -146,7 +150,7 @@ fun OnboardingScreen(vm: OnboardingViewModel = koinViewModel()) {
                         vm.join()
                     },
                     enabled = s.preview != null && !s.joining,
-                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                 ) {
                     if (s.joining) {
                         CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)

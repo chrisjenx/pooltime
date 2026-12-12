@@ -16,6 +16,11 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import dev.pooltime.ui.theme.Spacing
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -47,6 +52,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -58,12 +64,25 @@ import androidx.navigationevent.compose.rememberNavigationEventState
 @Composable
 fun imeVisible(): Boolean = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
-/** A composer can grow to this share of the window's height, then it scrolls (D52). */
+/**
+ * [fraction] of the window's height above the keyboard, at most [max] and at least [min]: caps for
+ * panels stacked over a conversation, so a phone in landscape (about 400 dp tall) keeps room for the
+ * conversation and its top bar.
+ */
+@Composable
+fun windowShare(fraction: Float, max: Dp, min: Dp = 72.dp): Dp {
+    val density = LocalDensity.current
+    val visible = LocalWindowInfo.current.containerSize.height - WindowInsets.ime.getBottom(density)
+    val h = with(density) { (visible * fraction).toDp() }
+    return h.coerceIn(min, max.coerceAtLeast(min))
+}
+
+/** A composer can grow to this share of the window's height above the keyboard, then it scrolls (D52). */
 private const val COMPOSER_MAX_FRACTION = 0.4f
 
 /**
  * The text box of a composer: no outline or label padding, grows with its text up to 40 % of the
- * window height, then scrolls; [onExpand] (shown once there are a few lines) opens the full-screen
+ * window height above the keyboard, then scrolls; [onExpand] (shown once there are a few lines) opens the full-screen
  * editor on the same text.
  */
 @Composable
@@ -75,8 +94,9 @@ fun ComposerField(
     onExpand: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    val density = LocalDensity.current
-    val maxHeight = with(density) { (LocalWindowInfo.current.containerSize.height * COMPOSER_MAX_FRACTION).toDp() }.coerceAtLeast(96.dp)
+    // Of the height above the keyboard: with the keyboard up (and large fonts) 40 % of the whole
+    // window left the conversation a sliver.
+    val maxHeight = windowShare(COMPOSER_MAX_FRACTION, max = Dp.Infinity, min = 96.dp)
     var lines by remember { mutableIntStateOf(1) }
     Surface(
         shape = MaterialTheme.shapes.large,
@@ -104,10 +124,12 @@ fun ComposerField(
                 },
             )
             if (onExpand != null && lines >= 3) {
-                TextButton(
-                    onClick = onExpand,
-                    modifier = Modifier.align(Alignment.TopEnd).semantics { contentDescription = "Expand the editor" },
-                ) { Text("⤢", style = MaterialTheme.typography.titleMedium) }
+                // Exactly as wide as the text's end padding, so it never sits over the text.
+                Box(
+                    Modifier.align(Alignment.TopEnd).padding(top = Spacing.xs, end = Spacing.xs).size(36.dp).clip(CircleShape)
+                        .clickable(onClick = onExpand).semantics { contentDescription = "Expand the editor" },
+                    contentAlignment = Alignment.Center,
+                ) { Text("⤢", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
         }
     }
@@ -129,7 +151,8 @@ fun FullScreenEditor(
     Dialog(onDismissRequest = onClose, properties = fullScreenDialogProperties()) {
         dev.pooltime.ui.platform.SystemBarsEffect(dark = MaterialTheme.colorScheme.background.luminance() < 0.5f)
         Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+            // safeDrawing: the status and navigation bars, a landscape cutout, and the keyboard.
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onClose) { Icon(Icons.Default.Close, "Close the editor") }
                     Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)

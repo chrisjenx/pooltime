@@ -31,6 +31,14 @@ okhttp = "5.5.1"
 # Remote push (docs/push.md). The app builds without google-services.json.
 firebase-bom = "35.3.0"
 google-services = "4.6.0"
+# UI tests on the JVM (layout checks and screenshots, apps/mobile/ui/src/androidHostTest).
+# https://github.com/robolectric/robolectric/releases
+robolectric = "4.18.1"
+# https://github.com/takahirom/roborazzi/releases
+roborazzi = "1.81.0"
+# The androidx Compose that Compose Multiplatform 1.13 resolves to on Android.
+androidx-compose-test = "1.13.0"
+junit = "4.13.2"
 
 [libraries]
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
@@ -75,6 +83,12 @@ camerax-lifecycle = { module = "androidx.camera:camera-lifecycle", version.ref =
 camerax-view = { module = "androidx.camera:camera-view", version.ref = "camerax" }
 firebase-bom = { module = "com.google.firebase:firebase-bom", version.ref = "firebase-bom" }
 firebase-messaging = { module = "com.google.firebase:firebase-messaging" }
+robolectric = { module = "org.robolectric:robolectric", version.ref = "robolectric" }
+roborazzi = { module = "io.github.takahirom.roborazzi:roborazzi", version.ref = "roborazzi" }
+roborazzi-compose = { module = "io.github.takahirom.roborazzi:roborazzi-compose", version.ref = "roborazzi" }
+androidx-compose-ui-test-junit4 = { module = "androidx.compose.ui:ui-test-junit4", version.ref = "androidx-compose-test" }
+androidx-compose-ui-test-manifest = { module = "androidx.compose.ui:ui-test-manifest", version.ref = "androidx-compose-test" }
+junit = { module = "junit:junit", version.ref = "junit" }
 mlkit-barcode = { module = "com.google.mlkit:barcode-scanning", version.ref = "mlkit-barcode" }
 
 [plugins]
@@ -86,3 +100,4 @@ android-application = { id = "com.android.application", version.ref = "agp" }
 android-kmp-library = { id = "com.android.kotlin.multiplatform.library", version.ref = "agp" }
 sqldelight = { id = "app.cash.sqldelight", version.ref = "sqldelight" }
 google-services = { id = "com.google.gms.google-services", version.ref = "google-services" }
+roborazzi = { id = "io.github.takahirom.roborazzi", version.ref = "roborazzi" }

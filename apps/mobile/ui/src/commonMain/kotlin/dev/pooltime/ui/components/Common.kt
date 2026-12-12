@@ -17,6 +17,23 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.max
+import dev.pooltime.ui.theme.Spacing
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -103,11 +120,14 @@ fun Pill(text: String, color: Color, modifier: Modifier = Modifier, filled: Bool
         color = if (filled) color else color.copy(alpha = 0.14f),
         contentColor = if (filled) Color.White else color,
     ) {
+        // One line, always: a pill that wraps at a large font scale reads as two broken words.
         Text(
             text,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+            modifier = Modifier.padding(horizontal = Spacing.s, vertical = Spacing.xxs),
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }
@@ -127,19 +147,26 @@ fun CenteredMessage(
     onAction: (() -> Unit)? = null,
     loading: Boolean = false,
 ) {
-    Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.widthIn(max = 420.dp)) {
+    // Scrolls when the space is short (landscape with the keyboard up, large fonts), centred otherwise.
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val minHeight = if (constraints.hasBoundedHeight) maxHeight else 0.dp
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = minHeight).padding(Spacing.xxl),
+        ) {
+            val narrow = Modifier.widthIn(max = 420.dp)
             if (loading) {
                 CircularProgressIndicator(strokeWidth = 3.dp)
-                Spacer(Modifier.height(20.dp))
+                Spacer(Modifier.height(Spacing.xl))
             }
-            Text(title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
+            Text(title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center, modifier = narrow)
             if (body != null) {
-                Spacer(Modifier.height(8.dp))
-                Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+                Spacer(Modifier.height(Spacing.s))
+                Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = narrow)
             }
             if (action != null && onAction != null) {
-                Spacer(Modifier.height(20.dp))
+                Spacer(Modifier.height(Spacing.xl))
                 Button(onClick = onAction) { Text(action) }
             }
         }
@@ -208,12 +235,12 @@ fun SectionLabel(text: String, modifier: Modifier = Modifier) {
 @Composable
 fun Gap(h: Int) = Spacer(Modifier.height(h.dp))
 
-val RowSpacing = Arrangement.spacedBy(8.dp)
+val RowSpacing = Arrangement.spacedBy(Spacing.s)
 
 /** The empty detail pane beside a list on a wide window, until something is picked. */
 @Composable
 fun DetailPlaceholder(text: String) {
-    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerLow), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerLow).padding(Spacing.xxl), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             PoolMark(56.dp, ring = MaterialTheme.colorScheme.outlineVariant, wave = MaterialTheme.colorScheme.outline)
             Spacer(Modifier.height(16.dp))
@@ -221,3 +248,58 @@ fun DetailPlaceholder(text: String) {
         }
     }
 }
+
+/**
+ * The height of a top app bar whose title has [lines] lines (a title and a subtitle): Material's
+ * 64 dp (48 dp when [compact], while typing, D52) or what the text needs plus a margin, whichever is
+ * taller. Material's bar grows to fit a taller title on its own, but then the lines touch its edges
+ * and the content below; this keeps a margin at large font scales.
+ */
+@Composable
+fun barHeight(lines: Int = 2, compact: Boolean = false): Dp {
+    val t = MaterialTheme.typography
+    val need = with(LocalDensity.current) {
+        lineHeightDp(t.titleLarge) + (if (lines > 1) lineHeightDp(t.labelMedium) + Spacing.xs else 0.dp)
+    } + Spacing.l
+    val base = if (compact) 48.dp else TopAppBarDefaults.TopAppBarExpandedHeight
+    return max(base, need)
+}
+
+/**
+ * A line of [style] in dp. Under Android 14's non-linear font scaling the line height grows in
+ * proportion to the font size (not by the smaller factor its own sp value would get).
+ */
+private fun Density.lineHeightDp(style: TextStyle): Dp = style.fontSize.toDp() * (style.lineHeight.value / style.fontSize.value)
+
+/** A top bar title with an optional one-line subtitle; both ellipsize rather than wrap. */
+@Composable
+fun BarTitle(title: String, subtitle: String? = null, subtitleColor: Color = Color.Unspecified) {
+    Column {
+        Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (!subtitle.isNullOrEmpty()) {
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (subtitleColor == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else subtitleColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Scaffold padding for content that scrolls under the bottom system bar (edge to edge): the top and
+ * sides of [pad] as padding; pass [bottomContentPadding] of the same [pad] to the list.
+ */
+@Composable
+fun Modifier.scaffoldTopAndSides(pad: PaddingValues): Modifier {
+    val dir = LocalLayoutDirection.current
+    return this
+        .padding(top = pad.calculateTopPadding(), start = pad.calculateStartPadding(dir), end = pad.calculateEndPadding(dir))
+        .consumeWindowInsets(pad)
+}
+
+/** The bottom of [pad] (the navigation bar, or the bottom bar) plus [extra], as list content padding. */
+fun bottomContentPadding(pad: PaddingValues, extra: Dp = 0.dp, horizontal: Dp = 0.dp, top: Dp = 0.dp): PaddingValues =
+    PaddingValues(start = horizontal, end = horizontal, top = top, bottom = pad.calculateBottomPadding() + extra)

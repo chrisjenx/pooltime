@@ -8,6 +8,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -61,6 +66,10 @@ import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.components.MarkdownText
 import dev.pooltime.ui.platform.DictateButton
 import dev.pooltime.ui.theme.LocalStatusColors
+import dev.pooltime.ui.theme.Spacing
+import dev.pooltime.ui.components.windowShare
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.FlowRow
 
 /** The question a waiting session asks, answered with taps (and "Other" text). */
 @Composable
@@ -81,8 +90,9 @@ fun QuestionCard(call: ToolCall, busy: Boolean, onAnswer: (String) -> Unit) {
             }
             return@Surface
         }
-        // Capped so the conversation above stays in view; long question sets scroll.
-        Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Capped (by the window's height too, so a phone in landscape keeps its conversation and top
+        // bar) so the conversation above stays in view; long question sets scroll.
+        Column(Modifier.heightIn(max = windowShare(0.3f, max = 300.dp)).verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
             Row(Modifier.fillMaxWidth().clickable { folded = true }, verticalAlignment = Alignment.CenterVertically) {
                 Text("Claude is asking", style = MaterialTheme.typography.labelLarge, color = accent, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                 Text("Hide ▾", style = MaterialTheme.typography.labelMedium, color = accent)
@@ -136,8 +146,15 @@ fun PlanCard(call: ToolCall, busy: Boolean, onLink: LinkHandler, onAnswer: (Stri
     Surface(shape = MaterialTheme.shapes.medium, color = accent.copy(alpha = 0.10f), modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Plan ready for review", style = MaterialTheme.typography.labelLarge, color = accent, fontWeight = FontWeight.SemiBold)
-            Column(Modifier.heightIn(max = 220.dp)) { MarkdownText(call.str("plan"), onLink, style = MaterialTheme.typography.bodyMedium) }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.align(Alignment.End)) {
+            // A long plan scrolls inside the card (it was cut off at the cap before).
+            Column(Modifier.heightIn(max = windowShare(0.3f, max = 220.dp)).verticalScroll(rememberScrollState())) {
+                MarkdownText(call.str("plan"), onLink, style = MaterialTheme.typography.bodyMedium)
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(Spacing.s, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 OutlinedButton(onClick = { feedback = "" }, enabled = !busy) { Text("Keep planning") }
                 FilledTonalButton(onClick = { onAnswer("Yes, go ahead with the plan.") }, enabled = !busy) { Text("Approve") }
             }
@@ -185,7 +202,8 @@ fun Composer(
     var expanded by rememberSaveable { mutableStateOf(false) }
     val canSend = enabled && !busy && value.text.isNotBlank()
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp, modifier = modifier) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
+        // Clear of the navigation bar, the keyboard and a landscape cutout (safeDrawing is all three).
+        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))) {
             top()
             if (suggestions.isNotEmpty()) {
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 220.dp)) {
@@ -213,7 +231,11 @@ fun Composer(
                 HorizontalDivider()
             }
             if (images.isNotEmpty()) {
-                Row(Modifier.padding(start = 12.dp, top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                // Up to four chips: they scroll sideways rather than run off the edge.
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = Spacing.m).padding(top = Spacing.xs),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.s),
+                ) {
                     for (img in images) {
                         InputChip(
                             selected = false,
@@ -224,7 +246,7 @@ fun Composer(
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), verticalAlignment = Alignment.Bottom) {
+            Row(Modifier.fillMaxWidth().padding(start = Spacing.xs, end = Spacing.s, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.Bottom) {
                 if (onAttach != null) IconButton(onClick = onAttach, enabled = enabled) { Icon(Icons.Default.Add, "Attach a photo") }
                 extra()
                 ComposerField(value, onValue, hint, enabled, onExpand = { expanded = true }, modifier = Modifier.weight(1f).padding(horizontal = 4.dp))

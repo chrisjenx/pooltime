@@ -88,6 +88,10 @@ import dev.pooltime.ui.components.prColor
 import dev.pooltime.ui.components.rememberHaptics
 import dev.pooltime.ui.components.stateColor
 import dev.pooltime.ui.theme.Mono
+import dev.pooltime.ui.theme.Spacing
+import dev.pooltime.ui.components.barHeight
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.platform.LocalDensity
 import org.koin.compose.viewmodel.koinViewModel
 import org.koin.core.parameter.parametersOf
 
@@ -217,7 +221,8 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                             }
                         }
                     },
-                    expandedHeight = if (typing) 48.dp else TopAppBarDefaults.TopAppBarExpandedHeight,
+                    // Tall enough for both lines at any font scale; one line and lower while typing.
+                    expandedHeight = barHeight(lines = if (typing || s == null) 1 else 2, compact = typing),
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
                 if (!typing) LinkBanner(if (transcript.unsupported) ui.link else transcript.link) {}
@@ -355,18 +360,20 @@ private fun Header(s: FleetSession) {
         Spacer(Modifier.width(10.dp))
         Text(stateLabel(s), style = MaterialTheme.typography.titleMedium, color = stateColor(s), fontWeight = FontWeight.SemiBold)
         if (s.pinned) {
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(Spacing.s))
             Pill("Pinned", MaterialTheme.colorScheme.primary)
         }
-        Spacer(Modifier.weight(1f))
-        Text(age(nowMs(), rowAge(s)), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.weight(1f).widthIn(min = Spacing.s))
+        Text(age(nowMs(), rowAge(s)), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
     }
 }
 
 @Composable
 private fun Detail(label: String, value: String, mono: Boolean = false) {
-    Row(Modifier.padding(vertical = 3.dp)) {
-        Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(88.dp))
+    // The label column grows with the font scale, so "Machine" is not broken over two lines.
+    val labelWidth = 88.dp * LocalDensity.current.fontScale.coerceIn(1f, 1.8f)
+    Row(Modifier.padding(vertical = Spacing.xs)) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(labelWidth).padding(end = Spacing.s))
         Text(value, style = if (mono) Mono else MaterialTheme.typography.bodyMedium)
     }
 }
