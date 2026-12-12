@@ -1341,11 +1341,13 @@ impl LeftWatch {
 
 /// The session's output on its way to the terminal: file paths pointed at `links`, and, while
 /// a synchronized frame of ours is open, the child's own frame markers dropped (they would end
-/// ours early).
+/// ours early). Only whole escape sequences and UTF-8 characters are passed on: a read that
+/// ends inside one keeps that tail for the next, so a marker of ours always lands between
+/// two (inside one, the terminal would cut it short and print the rest as text).
 struct Shown<'a> {
     fd: RawFd,
     holding: bool,
-    /// A partial marker held back from the last write.
+    /// An unfinished escape sequence or UTF-8 character held back from the last read.
     carry: Vec<u8>,
     cap: Capture,
     links: Option<&'a str>,
@@ -1387,20 +1389,76 @@ impl<'a> Shown<'a> {
     }
 
     fn pass(&mut self, out: &[u8]) -> io::Result<()> {
-        if self.holding {
-            let stripped = strip_split(&mut self.carry, out, &[SYNC_BEGIN, SYNC_END]);
-            let shown = self.point(&stripped);
-            self.cap.term(&shown);
-            write_all_fd(self.fd, &shown)
-        } else {
-            let held = std::mem::take(&mut self.carry);
-            let out = self.point(out);
-            self.cap.term(&held);
-            self.cap.term(&out);
-            write_all_fd(self.fd, &held)?;
-            write_all_fd(self.fd, &out)
+        let mut buf = std::mem::take(&mut self.carry);
+        buf.extend_from_slice(out);
+        let whole = whole_len(&buf);
+        // An unfinished sequence this long is no frame's (a huge OSC, say): pass it on.
+        if buf.len() - whole <= CARRY_MAX {
+            self.carry = buf.split_off(whole);
         }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let shown = if self.holding {
+            self.point(&strip_seqs(&buf, &[SYNC_BEGIN, SYNC_END]))
+        } else {
+            self.point(&buf)
+        };
+        self.cap.term(&shown);
+        write_all_fd(self.fd, &shown)
     }
+}
+
+/// Longest unfinished escape sequence [`Shown`] holds back for the next read.
+const CARRY_MAX: usize = 64 * 1024;
+
+/// How much of `buf` is whole: up to an escape sequence (CSI, OSC/DCS/APC/PM/SOS string, or
+/// a plain ESC sequence) or a UTF-8 character that the end of `buf` cuts short.
+fn whole_len(buf: &[u8]) -> usize {
+    let n = buf.len();
+    let mut i = 0;
+    while i < n {
+        let b = buf[i];
+        if b == 0x1b {
+            let Some(&kind) = buf.get(i + 1) else {
+                return i;
+            };
+            let end = match kind {
+                b'[' => buf[i + 2..]
+                    .iter()
+                    .position(|b| (0x40..=0x7e).contains(b))
+                    .map(|p| i + 3 + p),
+                b']' | b'P' | b'_' | b'^' | b'X' => (i + 2..n).find_map(|j| match buf[j] {
+                    0x07 => Some(j + 1),
+                    // ST ends it; any other ESC cuts it short and starts a sequence.
+                    0x1b if j + 1 < n => Some(if buf[j + 1] == b'\\' { j + 2 } else { j }),
+                    _ => None,
+                }),
+                // Intermediates (`ESC ( B`, say) run to a final byte.
+                0x20..=0x2f => buf[i + 2..]
+                    .iter()
+                    .position(|b| (0x30..=0x7e).contains(b))
+                    .map(|p| i + 3 + p),
+                _ => Some(i + 2),
+            };
+            match end {
+                Some(e) => i = e,
+                None => return i,
+            }
+            continue;
+        }
+        let len = match b {
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf7 => 4,
+            _ => 1,
+        };
+        if i + len > n && buf[i + 1..].iter().all(|c| (0x80..=0xbf).contains(c)) {
+            return i;
+        }
+        i += 1;
+    }
+    n
 }
 
 /// Whether a synchronized frame was open and `until` no longer keeps it open; records the close.
@@ -1410,27 +1468,20 @@ fn hold_ended(holding: &mut bool, until: Option<Instant>) -> bool {
     ended
 }
 
-/// `carry` then `data` with every `seqs` occurrence removed; a trailing partial match stays in
-/// `carry` for the next call.
-fn strip_split(carry: &mut Vec<u8>, data: &[u8], seqs: &[&[u8]]) -> Vec<u8> {
-    let mut buf = std::mem::take(carry);
-    buf.extend_from_slice(data);
-    let mut out = Vec::with_capacity(buf.len());
+/// `data` with every `seqs` occurrence removed.
+fn strip_seqs(data: &[u8], seqs: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
     let mut i = 0;
-    'outer: while i < buf.len() {
-        if buf[i] == 0x1b {
+    'outer: while i < data.len() {
+        if data[i] == 0x1b {
             for seq in seqs {
-                if buf[i..].starts_with(seq) {
+                if data[i..].starts_with(seq) {
                     i += seq.len();
                     continue 'outer;
                 }
-                if seq.starts_with(&buf[i..]) {
-                    carry.extend_from_slice(&buf[i..]);
-                    break 'outer;
-                }
             }
         }
-        out.push(buf[i]);
+        out.push(data[i]);
         i += 1;
     }
     out
@@ -1793,15 +1844,91 @@ mod tests {
     }
 
     #[test]
-    fn strip_split_removes_markers_even_across_reads() {
-        let mut carry = Vec::new();
+    fn strip_seqs_removes_markers() {
         let seqs: &[&[u8]] = &[SYNC_BEGIN, SYNC_END];
-        let a = strip_split(&mut carry, b"ab\x1b[?2026hcd\x1b[?20", seqs);
-        assert_eq!(a, b"abcd");
-        assert_eq!(carry, b"\x1b[?20");
-        let b = strip_split(&mut carry, b"26lef\x1b[1m", seqs);
-        assert_eq!(b, b"ef\x1b[1m");
-        assert!(carry.is_empty());
+        let got = strip_seqs(b"ab\x1b[?2026hcd\x1b[?2026lef\x1b[1m", seqs);
+        assert_eq!(got, b"abcdef\x1b[1m");
+    }
+
+    #[test]
+    fn whole_len_stops_before_a_cut_sequence_or_character() {
+        let cut = |b: &[u8]| whole_len(b);
+        assert_eq!(cut(b"ab"), 2);
+        assert_eq!(cut(b"ab\x1b"), 2);
+        assert_eq!(cut(b"ab\x1b["), 2);
+        assert_eq!(cut(b"ab\x1b[38;2;136;"), 2);
+        assert_eq!(cut(b"ab\x1b[38;2;136;136;136m"), 21);
+        assert_eq!(cut(b"a\x1b]11;?"), 1);
+        assert_eq!(cut(b"a\x1b]11;?\x1b"), 1);
+        assert_eq!(cut(b"a\x1b]11;?\x1b\\"), 9);
+        assert_eq!(cut(b"a\x1b]0;t\x07"), 7);
+        assert_eq!(cut(b"a\x1b(B"), 4);
+        assert_eq!(cut(b"a\x1b("), 1);
+        assert_eq!(cut(b"a\x1b7"), 3);
+        assert_eq!(cut("a·".as_bytes()), 3);
+        assert_eq!(cut(&"a·".as_bytes()[..2]), 1);
+        assert_eq!(cut(&"a↓".as_bytes()[..3]), 1);
+        // A stray lead byte that no continuation follows is not waited for.
+        assert_eq!(cut(b"a\xe2b"), 3);
+    }
+
+    /// Something like a Claude Code frame: a synchronized frame of its own, cursor moves and
+    /// erases, truecolour and 256-colour SGR, a title OSC, UTF-8 rules and separators.
+    const FRAME: &str =
+        "\x1b[?2026h\x1b[2K\x1b[1A\x1b[2K\x1b[G\x1b[38;2;136;136;136m──────\x1b[39m\r\n\
+        \x1b[38;5;246m❯\x1b[39m \x1b[7m \x1b[27m\r\n\x1b]0;✳ demo\x07\
+        \x1b[38;2;136;136;136mPR #15\x1b[39m · 1 shell · \x1b[1C↓ to manage\x1b[K\
+        \x1b[1;80H\x1b[38;2;136;136;136m7d 16% used\x1b[39m\x1b[?2026l";
+
+    fn screen_text(bytes: &[u8]) -> String {
+        let mut p = vt100::Parser::new(dim(6, 6), dim(80, 80), 0);
+        p.process(bytes);
+        p.screen().contents()
+    }
+
+    #[test]
+    fn our_markers_never_land_inside_a_sequence_or_character() {
+        let frame = FRAME.as_bytes();
+        let want = screen_text(frame);
+        for holding in [false, true] {
+            for cut in 0..=frame.len() {
+                let p = pipe();
+                let mut out = Shown::new(p.w.as_raw_fd(), holding, None);
+                out.pass(&frame[..cut]).unwrap();
+                // A hold ends (or a nudge starts) between the two reads.
+                if holding {
+                    out.end_unless(None).unwrap();
+                } else {
+                    out.begin().unwrap();
+                }
+                out.pass(&frame[cut..]).unwrap();
+                out.end_unless(None).unwrap();
+                drop(out);
+                drop(p.w);
+                let got = read_all(p.r);
+                assert_eq!(screen_text(&got), want, "cut at {cut}, holding {holding}");
+                let mut rest = got.clone();
+                for m in [SYNC_BEGIN, SYNC_END] {
+                    rest = strip_seqs(&rest, &[m]);
+                }
+                assert_eq!(
+                    rest,
+                    strip_seqs(frame, &[SYNC_BEGIN, SYNC_END]),
+                    "cut at {cut}, holding {holding}: {:?}",
+                    String::from_utf8_lossy(&got)
+                );
+                // Each of our markers sits where the frame was whole.
+                let mut at = 0;
+                while let Some(p) = got[at..]
+                    .windows(SYNC_END.len())
+                    .position(|w| w == SYNC_BEGIN || w == SYNC_END)
+                {
+                    let before = &got[..at + p];
+                    assert_eq!(whole_len(before), before.len(), "cut at {cut}");
+                    at += p + SYNC_END.len();
+                }
+            }
+        }
     }
 
     #[test]
@@ -2134,6 +2261,25 @@ mod tests {
     fn a_box_drawn_at_our_size_is_shown_without_a_resize() {
         let got = run_box(30, 30);
         assert!(!got.contains("WINCH"), "{got:?}");
+        assert_eq!(got.matches("\x1b[?2026l").count(), 1, "{got:?}");
+    }
+
+    #[test]
+    fn a_colour_cut_where_the_hold_ends_is_not_split_by_our_marker() {
+        // The box completes the screen (the hold ends right after that read), and the status
+        // line under it arrives with its truecolour SGR cut across two reads.
+        let r = rule(30);
+        let got = run_drawing(
+            30,
+            &format!(
+                "printf '{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n\\033[38;2;136;'; \
+                 sleep 0.3; printf '136;136mPR #15 \\302\\267 1 shell'"
+            ),
+        );
+        assert!(
+            got.contains("\x1b[38;2;136;136;136mPR #15 · 1 shell"),
+            "{got:?}"
+        );
         assert_eq!(got.matches("\x1b[?2026l").count(), 1, "{got:?}");
     }
 
