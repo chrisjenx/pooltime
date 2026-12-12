@@ -1771,6 +1771,47 @@ mod tests {
         p.screen().contents()
     }
 
+    /// The end of `claude attach`'s first frame (Claude Code 2.1.346, as captured): the cursor
+    /// parked on the prompt line, paste and mouse reporting turned on, terminal queries, then
+    /// its cursor block drawn where the cursor was parked.
+    const ATTACH_TAIL: &[u8] = b"\x1b[40;1H\x1b[38;3H\x1b(B\x0f\x1b[?2004h\x1b[?1000h\x1b[?1002h\
+        \x1b[?1003h\x1b[?1006h\x1b[>0q\x1b[c\x1b[H\r\x1b[2C\x1b[37B\x1b[7m \x1b[27m";
+
+    /// The prompt line once `bytes` follow an empty prompt.
+    fn prompt_row(bytes: &[u8]) -> String {
+        let mut p = vt100::Parser::new(dim(40, 40), dim(120, 120), 0);
+        p.process("\x1b[38;1H❯ ".as_bytes());
+        p.process(bytes);
+        p.screen().contents_between(37, 0, 37, 120)
+    }
+
+    #[test]
+    fn mode_settings_after_a_frame_never_show_up_in_the_prompt() {
+        // With a marker of ours inside `ESC[?1006h`, the terminal printed the rest at the
+        // parked cursor, and the cursor block covered its first character: `▮006h`.
+        let want = prompt_row(ATTACH_TAIL);
+        assert_eq!(want.trim_end(), "❯");
+        for holding in [false, true] {
+            for cut in 0..=ATTACH_TAIL.len() {
+                let p = pipe();
+                let mut out = Shown::new(p.w.as_raw_fd(), holding, None);
+                out.pass(&ATTACH_TAIL[..cut]).unwrap();
+                // The first hold ends, or a nudge's frame begins, between the two reads.
+                if holding {
+                    out.end_unless(None).unwrap();
+                } else {
+                    out.begin().unwrap();
+                }
+                out.pass(&ATTACH_TAIL[cut..]).unwrap();
+                out.end_unless(None).unwrap();
+                drop(out);
+                drop(p.w);
+                let got = read_all(p.r);
+                assert_eq!(prompt_row(&got), want, "cut at {cut}, holding {holding}");
+            }
+        }
+    }
+
     #[test]
     fn our_markers_never_land_inside_a_sequence_or_character() {
         let frame = FRAME.as_bytes();
