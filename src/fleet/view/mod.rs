@@ -3,6 +3,7 @@
 pub mod app;
 pub mod client;
 pub mod clipboard;
+pub mod escapes;
 pub mod input;
 pub mod links;
 pub mod model;

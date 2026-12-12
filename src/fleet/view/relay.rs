@@ -10,11 +10,19 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use super::escapes::{whole_len, Queries, Replies};
 use crate::util::shell_quote;
 
 pub const DETACH_KEY: u8 = 0x1d;
 const LEFT_KEYS: [&[u8]; 2] = [b"\x1b[D", b"\x1bOD"];
 const LEFT_WINDOW: Duration = Duration::from_secs(8);
+/// Terminal replies that no query of the session's asked for are dropped from typed input for
+/// this long after the relay starts (late replies to the view's own queries, or a previous
+/// session's) and after a `←` went to the session; at other times typed input goes through
+/// unchanged, so keys that look like replies (modified F3 is a cursor position report) reach
+/// the session ([`Replies`]).
+const START_REPLIES: Duration = Duration::from_millis(300);
+const LEFT_REPLIES: Duration = Duration::from_secs(1);
 /// `claude attach`'s own key for leaving a session ("ctrl+Z to detach"): it detaches at once
 /// from the session's screen, keeping what is typed in the prompt, and never reaches the
 /// session itself. In agent view it does not detach; Esc leaves agent view instead.
@@ -1055,6 +1063,8 @@ fn pump(
     let mut nudge = Nudge::default();
     let mut left = LeftWatch::default();
     let mut out = Shown::new(output, hold_until.is_some(), links);
+    let mut queries = Queries::default();
+    let mut replies = Replies::new(Instant::now() + START_REPLIES);
     loop {
         let now = Instant::now();
         if nudge.restore_due(now) {
@@ -1081,8 +1091,17 @@ fn pump(
             },
         ];
         let busy = reveal.busy() || nudge.busy();
-        wait_readable(&mut fds, if busy { 10 } else { 200 });
+        let mut wait = if busy { 10 } else { 200 };
+        if let Some(due) = replies.due() {
+            let ms = due.saturating_duration_since(Instant::now()).as_millis();
+            wait = wait.min(ms.max(1) as i32);
+        }
+        wait_readable(&mut fds, wait);
         let now = Instant::now();
+        // An unfinished sequence typed in that waited long enough (a lone Esc) goes on.
+        if let Some(keys) = replies.flush(now, &queries) {
+            write_all_fd(m, &keys)?;
+        }
         if reveal.tick(now, screen.screen(), &nudge) {
             if let Some(mut ws) = size_from.and_then(winsize).filter(|w| w.ws_col > 2) {
                 // Drawn at another size: narrow by a column and put it back, all inside
@@ -1100,15 +1119,17 @@ fn pump(
         out.end_unless(reveal.hold_until.or(nudge.until))?;
         if fds[0].revents != 0 {
             let n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
-            if n == 0 {
+            if n == 0 || is_detach(&buf[..n]) {
                 return Ok((End::Detached, false));
             }
-            match typed(&buf[..n], left.pressed(), screen.screen()) {
+            let keys = replies.input(&buf[..n], now, &queries);
+            match typed(keys, screen.screen()) {
                 Typed::Leave(end) => return Ok((end, false)),
                 Typed::Nothing => continue,
                 Typed::Keys { data, left_key } => {
                     if left_key {
-                        left.press(Instant::now());
+                        left.press(now);
+                        replies.expect(now + LEFT_REPLIES);
                     }
                     write_all_fd(m, &data)?;
                 }
@@ -1121,6 +1142,7 @@ fn pump(
             };
             let data = &buf[..n];
             out.cap.child(data);
+            queries.saw(data, now);
             screen.process(data);
             if let Some(k) = keeper.as_deref_mut() {
                 k.hint(screen.screen());
@@ -1295,17 +1317,11 @@ enum Typed {
 }
 
 /// Ctrl+] detaches; `←` alone at an empty prompt returns (our `←` never reaches the session);
-/// anything else goes to the session. Once a `←` went to it (`after_left`), terminal replies
-/// are dropped: agent view's queries must not arrive as keys.
-fn typed(data: &[u8], after_left: bool, screen: &vt100::Screen) -> Typed {
-    if is_detach(data) {
+/// anything else goes to the session. `data` is what [`Replies`] let through.
+fn typed(data: Vec<u8>, screen: &vt100::Screen) -> Typed {
+    if is_detach(&data) {
         return Typed::Leave(End::Detached);
     }
-    let data = if after_left {
-        strip_terminal_responses(data)
-    } else {
-        data.to_vec()
-    };
     if data.is_empty() {
         return Typed::Nothing;
     }
@@ -1325,10 +1341,6 @@ struct LeftWatch {
 }
 
 impl LeftWatch {
-    fn pressed(&self) -> bool {
-        self.at.is_some()
-    }
-
     fn press(&mut self, now: Instant) {
         self.at = Some(now);
     }
@@ -1411,55 +1423,6 @@ impl<'a> Shown<'a> {
 
 /// Longest unfinished escape sequence [`Shown`] holds back for the next read.
 const CARRY_MAX: usize = 64 * 1024;
-
-/// How much of `buf` is whole: up to an escape sequence (CSI, OSC/DCS/APC/PM/SOS string, or
-/// a plain ESC sequence) or a UTF-8 character that the end of `buf` cuts short.
-fn whole_len(buf: &[u8]) -> usize {
-    let n = buf.len();
-    let mut i = 0;
-    while i < n {
-        let b = buf[i];
-        if b == 0x1b {
-            let Some(&kind) = buf.get(i + 1) else {
-                return i;
-            };
-            let end = match kind {
-                b'[' => buf[i + 2..]
-                    .iter()
-                    .position(|b| (0x40..=0x7e).contains(b))
-                    .map(|p| i + 3 + p),
-                b']' | b'P' | b'_' | b'^' | b'X' => (i + 2..n).find_map(|j| match buf[j] {
-                    0x07 => Some(j + 1),
-                    // ST ends it; any other ESC cuts it short and starts a sequence.
-                    0x1b if j + 1 < n => Some(if buf[j + 1] == b'\\' { j + 2 } else { j }),
-                    _ => None,
-                }),
-                // Intermediates (`ESC ( B`, say) run to a final byte.
-                0x20..=0x2f => buf[i + 2..]
-                    .iter()
-                    .position(|b| (0x30..=0x7e).contains(b))
-                    .map(|p| i + 3 + p),
-                _ => Some(i + 2),
-            };
-            match end {
-                Some(e) => i = e,
-                None => return i,
-            }
-            continue;
-        }
-        let len = match b {
-            0xc0..=0xdf => 2,
-            0xe0..=0xef => 3,
-            0xf0..=0xf7 => 4,
-            _ => 1,
-        };
-        if i + len > n && buf[i + 1..].iter().all(|c| (0x80..=0xbf).contains(c)) {
-            return i;
-        }
-        i += 1;
-    }
-    n
-}
 
 /// Whether a synchronized frame was open and `until` no longer keeps it open; records the close.
 fn hold_ended(holding: &mut bool, until: Option<Instant>) -> bool {
@@ -1561,64 +1524,6 @@ pub fn prompt_is_empty(screen: &vt100::Screen) -> bool {
     };
     let after_mark = rows[prompt][..mark].chars().count() as u16 + 1;
     !typed(prompt, after_mark) && (prompt + 1..lower).all(|r| !typed(r, 0))
-}
-
-/// `bytes` without terminal replies: DCS and OSC strings (XTVERSION, colour queries), device
-/// attributes (`CSI ? .. c`, `CSI > .. c`), cursor reports (`CSI r;c R`), mode reports
-/// (`CSI ? .. $ y`) and kitty keyboard flags (`CSI ? .. u`). Keys, including arrows and
-/// modified keys, pass through.
-pub fn strip_terminal_responses(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != 0x1b {
-            out.push(bytes[i]);
-            i += 1;
-            continue;
-        }
-        match bytes.get(i + 1) {
-            Some(b'P' | b']') => {
-                // A string ends at ST (`ESC \`) or BEL; one cut short drops the rest.
-                let mut j = i + 2;
-                while j < bytes.len() && bytes[j] != 0x07 && !bytes[j..].starts_with(b"\x1b\\") {
-                    j += 1;
-                }
-                i = if bytes.get(j) == Some(&0x07) {
-                    j + 1
-                } else {
-                    j + 2
-                };
-            }
-            Some(b'[') => {
-                let start = i + 2;
-                let mut j = start;
-                while j < bytes.len() && (0x20..=0x3f).contains(&bytes[j]) {
-                    j += 1;
-                }
-                let Some(&fin) = bytes.get(j) else {
-                    out.extend_from_slice(&bytes[i..]);
-                    break;
-                };
-                let params = &bytes[start..j];
-                let private = matches!(params.first(), Some(b'?' | b'>'));
-                let reply = match fin {
-                    b'c' | b'u' => private,
-                    b'y' => private && params.ends_with(b"$"),
-                    b'R' => params.iter().all(|c| c.is_ascii_digit() || *c == b';'),
-                    _ => false,
-                };
-                if !reply {
-                    out.extend_from_slice(&bytes[i..=j]);
-                }
-                i = j + 1;
-            }
-            _ => {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        }
-    }
-    out
 }
 
 /// Read and drop what arrives on `fd` until it has been quiet for `quiet`, or `max` passes.
@@ -1850,28 +1755,6 @@ mod tests {
         assert_eq!(got, b"abcdef\x1b[1m");
     }
 
-    #[test]
-    fn whole_len_stops_before_a_cut_sequence_or_character() {
-        let cut = |b: &[u8]| whole_len(b);
-        assert_eq!(cut(b"ab"), 2);
-        assert_eq!(cut(b"ab\x1b"), 2);
-        assert_eq!(cut(b"ab\x1b["), 2);
-        assert_eq!(cut(b"ab\x1b[38;2;136;"), 2);
-        assert_eq!(cut(b"ab\x1b[38;2;136;136;136m"), 21);
-        assert_eq!(cut(b"a\x1b]11;?"), 1);
-        assert_eq!(cut(b"a\x1b]11;?\x1b"), 1);
-        assert_eq!(cut(b"a\x1b]11;?\x1b\\"), 9);
-        assert_eq!(cut(b"a\x1b]0;t\x07"), 7);
-        assert_eq!(cut(b"a\x1b(B"), 4);
-        assert_eq!(cut(b"a\x1b("), 1);
-        assert_eq!(cut(b"a\x1b7"), 3);
-        assert_eq!(cut("a·".as_bytes()), 3);
-        assert_eq!(cut(&"a·".as_bytes()[..2]), 1);
-        assert_eq!(cut(&"a↓".as_bytes()[..3]), 1);
-        // A stray lead byte that no continuation follows is not waited for.
-        assert_eq!(cut(b"a\xe2b"), 3);
-    }
-
     /// Something like a Claude Code frame: a synchronized frame of its own, cursor moves and
     /// erases, truecolour and 256-colour SGR, a title OSC, UTF-8 rules and separators.
     const FRAME: &str =
@@ -1999,6 +1882,34 @@ mod tests {
         write_all_fd(input.w.as_raw_fd(), b"hi\n").unwrap();
         assert!(read_until(output.r.as_raw_fd(), "got:hi").contains("got:hi"));
         assert_eq!(h.join().unwrap().unwrap(), End::Exited("got:hi".into()));
+    }
+
+    #[test]
+    fn a_reply_the_session_asked_for_reaches_it_whole_and_a_stray_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let reply: &[u8] = b"\x1b]11;rgb:8888/8888/8888\x1b\\";
+        let want = [reply, b"ok"].concat();
+        let script = format!(
+            "stty raw -echo; printf 'ASKED\\033]11;?\\033\\\\'; head -c {} > {}; sleep 0.2",
+            want.len(),
+            got.display()
+        );
+        let (input, output) = (pipe(), pipe());
+        let h = run_in_thread(sh(&script), input.r.as_raw_fd(), output.w.as_raw_fd());
+        let w = input.w.as_raw_fd();
+        // Late replies to queries sent before the hand-off, cut across reads.
+        write_all_fd(w, b"\x1b[?1u\x1b]10;rgb:ff").unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        write_all_fd(w, b"ff/ffff/ffff\x07").unwrap();
+        read_until(output.r.as_raw_fd(), "ASKED");
+        write_all_fd(w, &reply[..9]).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        write_all_fd(w, &reply[9..]).unwrap();
+        write_all_fd(w, b"ok").unwrap();
+        wait_until(|| std::fs::read(&got).is_ok_and(|b| b.len() >= want.len()));
+        assert_eq!(std::fs::read(&got).unwrap(), want);
+        h.join().unwrap().unwrap();
     }
 
     #[test]
@@ -2448,49 +2359,28 @@ mod tests {
         let empty = screen_of(&session(&[""], 0));
         let busy = screen_of(&session(&["fix the bug"], 0));
         assert_eq!(
-            typed(b"\x1d", false, empty.screen()),
+            typed(b"\x1d".to_vec(), empty.screen()),
             Typed::Leave(End::Detached)
         );
         assert_eq!(
-            typed(b"\x1b[93;5u", true, busy.screen()),
+            typed(b"\x1b[93;5u".to_vec(), busy.screen()),
             Typed::Leave(End::Detached)
         );
         assert_eq!(
-            typed(b"\x1b[D", false, empty.screen()),
+            typed(b"\x1b[D".to_vec(), empty.screen()),
             Typed::Leave(End::Returned)
         );
         assert_eq!(
-            typed(b"\x1bOD", false, busy.screen()),
+            typed(b"\x1bOD".to_vec(), busy.screen()),
             Typed::Keys {
                 data: b"\x1bOD".to_vec(),
                 left_key: true
             }
         );
         assert_eq!(
-            typed(b"hi", false, empty.screen()),
+            typed(b"hi".to_vec(), empty.screen()),
             Typed::Keys {
                 data: b"hi".to_vec(),
-                left_key: false
-            }
-        );
-    }
-
-    #[test]
-    fn typed_drops_terminal_replies_once_left_was_pressed() {
-        let s = screen_of("x");
-        let reply = b"\x1b[?62;4c";
-        assert_eq!(typed(reply, true, s.screen()), Typed::Nothing);
-        assert_eq!(
-            typed(reply, false, s.screen()),
-            Typed::Keys {
-                data: reply.to_vec(),
-                left_key: false
-            }
-        );
-        assert_eq!(
-            typed(b"a\x1b[24;80R", true, s.screen()),
-            Typed::Keys {
-                data: b"a".to_vec(),
                 left_key: false
             }
         );
@@ -2510,10 +2400,8 @@ mod tests {
         let t0 = Instant::now();
         let agent = screen_of(&agent_view());
         let mut w = LeftWatch::default();
-        assert!(!w.pressed());
         assert!(!w.saw_agent_view(agent.screen(), t0));
         w.press(t0);
-        assert!(w.pressed());
         assert!(w.saw_agent_view(agent.screen(), t0));
         assert!(!w.saw_agent_view(agent.screen(), t0 + LEFT_WINDOW));
         let said = screen_of(&format!(
@@ -2823,25 +2711,6 @@ mod tests {
             1,
             "only the reply went"
         );
-    }
-
-    #[test]
-    fn terminal_replies_are_dropped_and_keys_kept() {
-        let strip = |b: &[u8]| String::from_utf8(strip_terminal_responses(b)).unwrap();
-        assert_eq!(strip(b"\x1bP>|iTerm2 3.7.97501\x1b\\"), "");
-        assert_eq!(strip(b"a\x1b[?62;4;22cb"), "ab");
-        assert_eq!(strip(b"\x1b[>0;95;0c"), "");
-        assert_eq!(strip(b"\x1b[24;80R"), "");
-        assert_eq!(strip(b"\x1b[?0u"), "");
-        assert_eq!(strip(b"\x1b[?2026;2$y"), "");
-        assert_eq!(strip(b"\x1b]11;rgb:0000/0000/0000\x07x"), "x");
-        assert_eq!(strip(b"\x1b]11;rgb:0/0/0\x1b\\x"), "x");
-        assert_eq!(strip(b"\x1bP>|cut off"), "");
-        // Keys survive: arrows, modified arrows, Alt+letter, plain text.
-        for keys in ["\x1b[D", "\x1b[1;3A", "\x1bb", "hello", "\x1bOD", "\x1b[3~"] {
-            assert_eq!(strip(keys.as_bytes()), keys);
-        }
-        assert_eq!(strip(b"\x1b[?25"), "\x1b[?25");
     }
 
     #[test]
