@@ -82,6 +82,7 @@ pooltime server add-view laptop
 pooltime server add-view me-admin --admin
 pooltime server tokens            # every token and pending join code
 pooltime server revoke mini-1     # takes its tokens away at once; --role machine|view|admin for one
+pooltime server push-test phone   # a test push to the view's phones (see Push notifications)
 ```
 
 A join code is one string. It carries the server URL, the certificate fingerprint and a secret. It
@@ -426,6 +427,74 @@ each string capped at 16 KiB. Agents older than this answer 409 and views fall b
 Limits keep a busy machine responsive: an agent's live post is at most about 512 KiB (the server
 refuses more than 1 MiB), paging back reads at most the last 16 MiB of a transcript, and an agent
 runs at most four page or file-list reads at a time.
+
+## Push notifications
+
+The fleet server can send a push notification to the phone app when a session starts needing
+input or finishes, even while the app is closed. It is off by default. Pushes go through Firebase
+Cloud Messaging (FCM): each owner uses their own Firebase project and service account, so no
+pooltime relay sees anything. [docs/push.md](push.md) walks through creating the project and the
+app side.
+
+```toml
+[fleet.push]
+enabled = true
+service_account = "~/.pooltime/firebase-service-account.json"   # path only, mode 0600
+events = ["needs_input", "finished"]
+include_names = false
+min_interval = "60s"
+
+# Optional: the Firebase app's public client identifiers, so a prebuilt app can start Firebase
+# without its own google-services.json.
+[fleet.push.android]
+app_id = "1:123456789012:android:0123456789abcdef"
+api_key = "your-firebase-web-api-key"
+project_id = "my-project"
+sender_id = "123456789012"
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | send pushes |
+| `service_account` | (none) | path of the Firebase service account JSON. Its contents are never logged; the project id and token URL come from it |
+| `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting). `finished`: a working session ended done or failed |
+| `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name instead of "A session" (at most 60 characters). Never transcript or question text |
+| `min_interval` | `60s` | at most one push per device, session and event this often |
+| `android` | (none) | `app_id`, `api_key`, `project_id`, `sender_id` of the Firebase Android app, served to views |
+
+The daemon's fleet server (`pooltime serve` with `[fleet]`) and `pooltime server run` both read
+`[fleet.push]` from `config.toml`. A missing or broken service account logs one warning and the
+fleet server runs on without pushes.
+
+**Behaviour.** The server watches the same snapshots `/fleet/v1/events` streams. The first one
+after it starts only sets a baseline, so a restart never announces old waits. Each transition is
+one push to every registered device of every view. Each device gets at most one push per session
+and event per `min_interval`, and at most 20 in any 10 minutes. A push tapped on the phone opens
+`pooltime://session/<id>`; a newer push for the same session replaces the older one. When FCM
+says a device token is unregistered or invalid, the server forgets it. A 429 or 5xx answer pauses
+sending (for `Retry-After`, else an exponential backoff up to 10 minutes). Logs show only counts
+and outcomes, never device tokens.
+
+**Routes** (view or admin token; machine tokens get 403; errors are `{"error": "..."}`):
+
+- `GET /fleet/v1/push`: `{"enabled": true, "events": ["needs_input", "finished"], "android":
+  {...} or null, "registered": 1}`. `enabled` is true only when pushes are on and the service
+  account loaded; `registered` counts this view's devices.
+- `POST /fleet/v1/push/register` `{"token": "<FCM registration token>", "platform": "android"}`
+  (or `"ios"`): stores the device token, also while pushes are off (turning them on later needs
+  nothing from the phone). Answers `{"enabled": bool}`. Tokens are 1 to 4096 printable ASCII
+  characters; a view keeps its 10 newest.
+- `POST /fleet/v1/push/unregister` `{"token": "..."}`: forgets it. Answers `{"ok": true}`, also
+  when it was not registered.
+
+Device tokens are kept in `fleet.db` (mode 0600) next to the fleet's other tokens and survive
+restarts. `pooltime server revoke NAME` (and a view re-joining under the same name) drops that
+view's device tokens.
+
+`pooltime server push-test VIEW` sends "pooltime test notification" to every device VIEW
+registered, with the same configuration, and prints what happened (`sent 2, dropped 1
+unregistered token`). It says so when pushes are disabled, the service account is missing, or
+VIEW has no registered devices (register in the app under Settings > Notifications).
 
 ## Targeting and grouping
 

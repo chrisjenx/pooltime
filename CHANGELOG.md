@@ -10,6 +10,13 @@
   verify the server with the system trust store and the host name, and save `trust = "system"`.
   Pinned (`ptj1.`) codes, files and behaviour are unchanged, a pinned code never decodes as a
   system-trust one, and older clients refuse `ptj2.` codes instead of joining another way.
+- Fleet: remote push notifications (`[fleet.push]`, off by default). The fleet server sends a
+  Firebase Cloud Messaging push to the phone app when a session starts needing input or
+  finishes, through the owner's own Firebase project. Generic lock-screen wording unless
+  `include_names`; never transcript text. Rate limited per device, session and event, and capped
+  per device. New routes `GET /fleet/v1/push`, `POST /fleet/v1/push/register` and
+  `/fleet/v1/push/unregister` for views; device tokens live in `fleet.db` and go with
+  `pooltime server revoke`. `pooltime server push-test VIEW` sends a test notification.
 
 ### Fixed
 
