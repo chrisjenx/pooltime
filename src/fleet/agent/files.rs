@@ -221,6 +221,27 @@ fn resolved(roots: &[PathBuf]) -> Vec<PathBuf> {
     roots.iter().filter_map(|r| r.canonicalize().ok()).collect()
 }
 
+/// The folder directly in `home` that holds `p` when it is hidden (`.claude`, `.pooltime`,
+/// `.ssh`, …) or `Library`: config and credentials live there.
+fn private_top(p: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let home = home?;
+    let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let first = p.strip_prefix(&home).ok()?.components().next()?;
+    let name = first.as_os_str().to_string_lossy();
+    (name.starts_with('.') || name.eq_ignore_ascii_case("Library")).then(|| home.join(first))
+}
+
+/// Whether `p` lies under one of `roots` (resolved). Inside a hidden folder of home (or
+/// `~/Library`) only a root inside that folder counts (a session's job folder), never a broad one
+/// such as a repo root configured as `~`, which would otherwise expose Claude's credentials or
+/// pooltime's agent config.
+fn covered(roots: &[PathBuf], p: &Path, home: Option<&Path>) -> bool {
+    let top = private_top(p, home);
+    roots
+        .iter()
+        .any(|r| p.starts_with(r) && top.as_ref().is_none_or(|t| r.starts_with(t)))
+}
+
 /// `path` with a leading `~` (alone or as `~/…`) replaced by `home`: transcripts show paths that
 /// way, and a view can't know this machine's home.
 fn expand_tilde(path: &str, home: Option<&Path>) -> PathBuf {
@@ -260,7 +281,7 @@ fn read_in(roots: &[PathBuf], path: &str, home: Option<&Path>) -> Result<Vec<u8>
     let roots = resolved(roots);
     let check = |p: &Path| {
         guard(p, path)?;
-        if roots.iter().any(|r| p.starts_with(r)) {
+        if covered(&roots, p, home) {
             Ok(())
         } else {
             Err(refuse())
@@ -356,7 +377,7 @@ fn list_in(
         .canonicalize()
         .map_err(|_| format!("no folder at {dir}"))?;
     guard(&real, dir)?;
-    let allowed = resolved(roots).iter().any(|r| real.starts_with(r));
+    let allowed = covered(&resolved(roots), &real, home);
     if !allowed || !real.is_dir() {
         return Err(format!("{dir} is not under this machine's repos"));
     }
@@ -877,6 +898,39 @@ mod tests {
         ".git/config",
         ".git/modules/sub/config",
     ];
+
+    #[test]
+    fn a_root_of_home_never_opens_its_hidden_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        for f in [
+            ".claude/.credentials.json",
+            ".claude/jobs/j1/mock.html",
+            ".pooltime/fleet/agent.toml",
+            "Library/Preferences/x.plist",
+            "src/app/page.html",
+        ] {
+            let p = home.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x").unwrap();
+        }
+        // A repo root configured as `~`, plus one session's job folder.
+        let roots = vec![home.clone(), home.join(".claude/jobs/j1")];
+        let h = Some(home.as_path());
+        for f in [
+            "~/.claude/.credentials.json",
+            "~/.pooltime/fleet/agent.toml",
+            "~/Library/Preferences/x.plist",
+        ] {
+            assert!(read_in(&roots, f, h).is_err(), "{f}");
+        }
+        assert!(list_in(&roots, "~/.claude", "", h).is_err());
+        assert_eq!(read_in(&roots, "~/src/app/page.html", h).unwrap(), b"x");
+        assert_eq!(
+            read_in(&roots, "~/.claude/jobs/j1/mock.html", h).unwrap(),
+            b"x"
+        );
+    }
 
     #[test]
     fn sensitive_files_are_refused_under_any_root() {
