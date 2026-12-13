@@ -31,6 +31,7 @@ class SettingsViewModel(
     fun setTheme(t: ThemeMode) = settingsRepo.setTheme(t)
     fun setHaptics(on: Boolean) = settingsRepo.setHaptics(on)
     fun setNotifications(on: Boolean) = settingsRepo.setNotifications(on)
+    fun setVoice(v: dev.pooltime.core.repo.VoiceInput) = settingsRepo.setVoice(v)
 
     /** Forget the token and the fleet (and everything kept from it: the cached session list and
      *  the chat history and drafts); the app returns to the join screen. */

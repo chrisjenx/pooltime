@@ -1,5 +1,48 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Phone app: the composer is laid out like the Claude and ChatGPT apps. The text field takes the
+  whole width with small insets and no outlined box, and grows to the same cap as before; a slim
+  row under it holds attach, the mic (and, in chat while typing, the model) on the left and Send on
+  the right. Drafts, `/` and `@` completions, image chips, the full-screen editor and large-text
+  behaviour are unchanged. Both composers (session replies and chat).
+- Phone app: a waiting question (`AskUserQuestion`) is answered like Claude Code's own dialog:
+  radio buttons for one choice, checkboxes for several, an "Other" choice with its own text, then
+  Submit. Several questions in one call go one at a time behind tabs (their headers); Submit sends
+  every answer once each has one. What is picked survives folding and rotating. The card also
+  shows while Claude Code's job file still says "working", which it often does while a question is
+  open (before, the card waited for "blocked" and the question showed only as a list of options in
+  the conversation).
+- Phone app: when Claude ends its turn by listing a few short options in plain text and asking
+  which one (a numbered or bulleted list next to a closing question), the options show as chips
+  over the composer; a tap puts the option in the reply.
+- Phone app: no more "Reply sent" / "Answer sent" note after a reply; it shows in the conversation
+  at once. Errors are still shown.
+- Phone app: on Android the composer's mic is a setting (Settings, Voice input). **Keyboard**, the
+  default, adds no mic of the app's own: the keyboard's mic key dictates, and on Gboard that is
+  where its Rambler voice typing lives (no app can start Rambler from outside the keyboard).
+  **Built-in** keeps the previous mic button that opens the system speech recogniser.
+
+### Added
+
+- Phone app: when the list and the detail sit side by side (an unfolded foldable, a tablet, a
+  phone in landscape), a handle between them drags to make the conversation wider or the list
+  wider. The list stays between 240 dp and whichever is smaller of 60 % of the width or what
+  leaves the detail 320 dp; a double tap on the handle (or the "Reset pane widths" accessibility
+  action) goes back to the default. Where it was left is kept per window size and posture, so an
+  unfolded foldable and a tablet each keep their own.
+
+### Fixed
+
+- Phone app: code blocks, edit diffs and command output never wrap their lines: each line stays
+  whole in the monospace font and the block scrolls sideways. Fences longer than three backticks
+  are recognised.
+- Phone app: fast typing in a session's reply no longer loses keystrokes (a late update of the
+  saved draft could put back older text).
+
 ## 1.8.2 - 2026-12-12
 
 ### Fixed

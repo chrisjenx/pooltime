@@ -40,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.repo.ThemeMode
+import dev.pooltime.core.repo.VoiceInput
 import dev.pooltime.core.vm.SettingsViewModel
 import dev.pooltime.ui.components.Gap
 import dev.pooltime.ui.components.SectionLabel
@@ -104,6 +105,30 @@ fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = koinViewModel()) 
                         shape = SegmentedButtonDefaults.itemShape(i, ThemeMode.entries.size),
                     ) { Text(t.name, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
+            }
+            if (dev.pooltime.ui.platform.hasBuiltinDictation()) {
+                Gap(24)
+                SectionLabel("Voice input")
+                Gap(8)
+                val voices = listOf(VoiceInput.Keyboard to "Keyboard", VoiceInput.Builtin to "Built-in")
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    voices.forEachIndexed { i, (v, label) ->
+                        SegmentedButton(
+                            selected = settings.voice == v,
+                            onClick = { vm.setVoice(v) },
+                            shape = SegmentedButtonDefaults.itemShape(i, voices.size),
+                        ) { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    }
+                }
+                Gap(4)
+                Text(
+                    when (settings.voice) {
+                        VoiceInput.Keyboard -> "Dictate with your keyboard's mic key (on Gboard that includes Rambler). The composer shows no mic of its own."
+                        VoiceInput.Builtin -> "The composer's mic opens the system speech recogniser. Gboard's Rambler is only in the keyboard's mic key."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
             Gap(16)
             Toggle("Haptic feedback", settings.haptics, vm::setHaptics)

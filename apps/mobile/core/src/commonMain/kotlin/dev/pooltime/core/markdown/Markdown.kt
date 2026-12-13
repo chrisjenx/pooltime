@@ -27,7 +27,7 @@ sealed interface Span {
 private val HEADING = Regex("^(#{1,6})\\s+(.*)$")
 private val BULLET = Regex("^(\\s*)[-*+]\\s+(.*)$")
 private val NUMBERED = Regex("^(\\s*)(\\d{1,9})[.)]\\s+(.*)$")
-private val FENCE = Regex("^\\s*(```|~~~)\\s*([\\w+#.-]*)\\s*$")
+private val FENCE = Regex("^\\s*(`{3,}|~{3,})\\s*([\\w+#.-]*)\\s*$")
 private val RULE = Regex("^\\s*([-*_])(\\s*\\1){2,}\\s*$")
 private val TABLE_SEP = Regex("^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)*\\|?\\s*$")
 private val TASK = Regex("^\\[([ xX])]\\s+(.*)$")

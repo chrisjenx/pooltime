@@ -69,6 +69,7 @@ import dev.pooltime.ui.platform.rememberImagePicker
 import dev.pooltime.ui.screens.transcript.Composer
 import dev.pooltime.ui.screens.transcript.PlanCard
 import dev.pooltime.ui.screens.transcript.QuestionCard
+import dev.pooltime.ui.screens.transcript.ChoiceChips
 import dev.pooltime.ui.screens.transcript.TranscriptList
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -129,7 +130,9 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
         }
     }
     var composer by remember { mutableStateOf(TextFieldValue(ui.reply, TextRange(ui.reply.length))) }
-    LaunchedEffect(ui.reply) {
+    // Only edits made elsewhere (a choice chip, an image, a send) come back into the field; typed
+    // text stays the field's own, so a late update cannot drop keystrokes.
+    LaunchedEffect(ui.replyEdit) {
         if (ui.reply != composer.text) composer = TextFieldValue(ui.reply, TextRange(ui.reply.length))
     }
     val pickImage = rememberImagePicker { vm.addImage(it.ext, it.base64) }
@@ -171,6 +174,8 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                             if (q != null) QuestionCard(q, ui.busy) { haptics.confirm(); vm.answer(it) }
                             else if (p != null) PlanCard(p, ui.busy, links) { haptics.confirm(); vm.answer(it) }
                         }
+                    } else if (transcript.choices.isNotEmpty()) {
+                        ChoiceChips(transcript.choices, enabled = canReply && !ui.gone) { haptics.tap(); vm.useChoice(it) }
                     }
                 },
             )

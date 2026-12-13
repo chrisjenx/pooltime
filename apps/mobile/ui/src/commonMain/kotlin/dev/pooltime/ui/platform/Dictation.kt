@@ -5,6 +5,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.staticCompositionLocalOf
+import dev.pooltime.core.repo.VoiceInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -33,9 +35,20 @@ fun TextFieldValue.withSpoken(spoken: String): TextFieldValue {
     return TextFieldValue(before + insert + after, TextRange(before.length + lead.length + s.length))
 }
 
-/** A mic button for a composer when dictation is available; nothing otherwise. */
+/**
+ * What the composer's mic does (Settings): the keyboard's own voice typing (no button here; the
+ * default, as only the keyboard can start Gboard's Rambler) or the built-in speech recogniser.
+ */
+val LocalVoiceInput = staticCompositionLocalOf { VoiceInput.Keyboard }
+
+/** Whether this platform has a speech recogniser the app can start itself (Android), for Settings. */
+@Composable
+fun hasBuiltinDictation(): Boolean = rememberDictation {} != null
+
+/** A mic button for a composer when built-in dictation is chosen and available; nothing otherwise. */
 @Composable
 fun DictateButton(value: TextFieldValue, onValue: (TextFieldValue) -> Unit, enabled: Boolean = true) {
+    if (LocalVoiceInput.current != VoiceInput.Builtin) return
     val current by rememberUpdatedState(value)
     val dictate = rememberDictation { onValue(current.withSpoken(it)) } ?: return
     IconButton(onClick = dictate, enabled = enabled) { Icon(MicIcon, "Dictate") }

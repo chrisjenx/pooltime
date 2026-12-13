@@ -37,6 +37,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
@@ -263,7 +264,11 @@ fun inline(spans: List<Span>, onLink: LinkHandler, linkColor: Color, codeBg: Col
     }
 }
 
-/** Highlighted code with a copy button; long lines scroll sideways. */
+/**
+ * Highlighted code with a copy button. Lines never wrap: each stays whole in the monospace font and
+ * the block scrolls sideways (only sideways, so the conversation's vertical scroll and a pane drag
+ * are left alone).
+ */
 @Composable
 fun CodeBlock(code: String, lang: String = "", maxLines: Int = Int.MAX_VALUE) {
     val clipboard = LocalClipboardManager.current
@@ -293,9 +298,13 @@ fun CodeBlock(code: String, lang: String = "", maxLines: Int = Int.MAX_VALUE) {
                     text,
                     style = Mono,
                     maxLines = maxLines,
-                    modifier = Modifier.horizontalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                    softWrap = false,
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, bottom = 10.dp).testTag(CODE_TEXT),
                 )
             }
         }
     }
 }
+
+/** Test tag of a code block's text. */
+const val CODE_TEXT = "code-text"
