@@ -42,6 +42,11 @@
   are recognised.
 - Phone app: fast typing in a session's reply no longer loses keystrokes (a late update of the
   saved draft could put back older text).
+- Phone app: with the list and an open session side by side (an unfolded foldable, a tablet, a
+  phone in landscape), back closed the app instead of going back. It now clears the session, so
+  the detail pane shows its placeholder, and only back from there leaves. A chat open beside the
+  chat list goes back to that list (it went straight to Sessions), and a linked file returns to
+  its session.
 
 ## 1.8.2 - 2026-12-12
 

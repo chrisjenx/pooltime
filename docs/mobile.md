@@ -83,9 +83,11 @@ through the join link and saves screenshots (see the comment at the top of `Join
 | Dark | ![](img/mobile/android-sessions-dark.png) | ![](img/mobile/ios-sessions-dark.png) |
 
 Back always goes one step: a sheet, menu, search or the keyboard closes first, a session or chat
-returns to its list, another tab returns to Sessions, and only Sessions leaves the app. That holds for
-the system back button, the predictive back gesture, the top bar arrow and the iOS edge swipe.
-`apps/mobile/tools/back_walk.sh` walks it on an Android emulator; the iOS UI test checks the swipe.
+returns to its list, another tab returns to Sessions, and only Sessions leaves the app. With the list and the
+session side by side, back clears the session (the placeholder shows beside the list) before it
+leaves. That holds for the system back button, the predictive back gesture, the top bar arrow and
+the iOS edge swipe. `apps/mobile/tools/back_walk.sh` walks it on a folded foldable; the
+`Back*PaneTest` host tests check one and two panes; the iOS UI test checks the swipe.
 
 Swipe a session row right to pin or unpin it, left to stop it.
 
