@@ -21,8 +21,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import dev.pooltime.ui.theme.Spacing
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfo
-import androidx.compose.material3.adaptive.navigation3.ListDetailSceneStrategy
-import androidx.compose.material3.adaptive.navigation3.rememberListDetailSceneStrategy
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffoldDefaults
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteType
@@ -36,12 +34,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
 import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.runtime.entryProvider
-import androidx.navigation3.runtime.rememberDecoratedNavEntries
-import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
-import androidx.navigation3.ui.NavDisplay
 import androidx.window.core.layout.WindowSizeClass
 import dev.pooltime.core.DeepLinks
 import dev.pooltime.core.Incoming
@@ -58,7 +52,6 @@ import dev.pooltime.core.notify.WaitingNotifications
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.repo.SettingsRepository
-import dev.pooltime.ui.components.DetailPlaceholder
 import dev.pooltime.ui.components.rememberResizableSplit
 import dev.pooltime.ui.platform.rememberNotificationPermission
 import dev.pooltime.ui.screens.ChatListScreen
@@ -91,8 +84,6 @@ private val NavSaver = Saver<MutableState<NavState>, String>(
     restore = { mutableStateOf(NavState.restore(it)) },
 )
 
-private const val SESSIONS_SCENE = "sessions"
-private const val CHATS_SCENE = "chats"
 private const val FALLBACK_MODEL = "claude-sonnet-4-5"
 
 @OptIn(ExperimentalMaterial3AdaptiveApi::class)
@@ -178,9 +169,7 @@ private fun Main() {
     }
 
     val provider: (Route) -> NavEntry<Route> = entryProvider {
-        entry<Route.Sessions>(
-            metadata = ListDetailSceneStrategy.listPane(SESSIONS_SCENE) { DetailPlaceholder("Pick a session to read it here") },
-        ) {
+        entry<Route.Sessions>(metadata = Panes.sessions) {
             SessionsScreen(
                 selectedId = nav.openSessionId,
                 onOpen = { go(Route.Session(it.sessionId)) },
@@ -188,38 +177,22 @@ private fun Main() {
                 onSettings = { go(Route.Settings) },
             )
         }
-        entry<Route.Session>(metadata = ListDetailSceneStrategy.detailPane(SESSIONS_SCENE)) { r ->
+        entry<Route.Session>(metadata = Panes.session) { r ->
             SessionDetailScreen(r.id, onBack = ::back, onOpenFile = { machine, path -> go(Route.File(machine, path)) })
         }
-        entry<Route.File>(metadata = ListDetailSceneStrategy.extraPane(SESSIONS_SCENE)) { r ->
+        entry<Route.File>(metadata = Panes.file) { r ->
             FileViewerScreen(r.machine, r.path, onBack = ::back, onOpenFile = { go(Route.File(r.machine, it)) })
         }
         entry<Route.NewSession> { NewSessionScreen(onClose = ::back, onStarted = { back() }) }
         entry<Route.Settings> { SettingsScreen(onBack = ::back) }
-        entry<Route.Chats>(
-            metadata = ListDetailSceneStrategy.listPane(CHATS_SCENE) { DetailPlaceholder("Pick a conversation, or start a new one") },
-        ) {
+        entry<Route.Chats>(metadata = Panes.chats) {
             ChatListScreen(selectedId = nav.openChatId, onOpen = { go(Route.Chat(it)) })
         }
-        entry<Route.Chat>(metadata = ListDetailSceneStrategy.detailPane(CHATS_SCENE)) { r ->
+        entry<Route.Chat>(metadata = Panes.chat) { r ->
             ChatScreen(r.id, onBack = ::back)
         }
         entry<Route.Pool> { PoolScreen() }
     }
-
-    // Each tab's stack is decorated on its own, so switching tabs keeps the other tabs' scroll
-    // positions, text and ViewModels (they stay "in the back stack" for the decorators).
-    val decorated = Tab.entries.associateWith { tab ->
-        rememberDecoratedNavEntries(
-            backStack = nav.stack(tab),
-            entryDecorators = listOf(
-                rememberSaveableStateHolderNavEntryDecorator(),
-                rememberViewModelStoreNavEntryDecorator(),
-            ),
-            entryProvider = provider,
-        )
-    }
-    val shown = if (nav.tab == NavState.START) decorated.getValue(NavState.START) else decorated.getValue(NavState.START) + decorated.getValue(nav.tab)
 
     // The visible stack in the log (route kinds only), so a scripted back walk can check where it is.
     LaunchedEffect(nav) { dev.pooltime.core.util.debugLog("nav: " + nav.visible.joinToString(" > ") { it::class.simpleName ?: "?" }) }
@@ -254,13 +227,7 @@ private fun Main() {
         layoutType = chrome,
         containerColor = MaterialTheme.colorScheme.background,
     ) {
-        NavDisplay(
-            entries = shown,
-            sceneStrategies = listOf(
-                rememberListDetailSceneStrategy(paneExpansionDragHandle = split.handle, paneExpansionState = split.state),
-            ),
-            onBack = ::back,
-        )
+        AppNavDisplay(nav, onBack = ::back, split = split, provider = provider)
     }
 }
 
