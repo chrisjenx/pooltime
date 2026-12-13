@@ -90,7 +90,7 @@ realParentDir}}}}`, with the state every file it tracks had before that prompt. 
 edited during a turn gets a `file-history-delta` row `{snapshotMessageId, trackingPath,
 backup}` with its state before that edit. Backups are `<config>/file-history/<session>/<hash16>@v<N>`;
 a `null` `backupFileName` means the file did not exist. Paths are relative to the session's folder
-(`realParentDir` is that folder's real path). A file edited again in a later turn gets a new
+(`realParentDir` is the real path of the file's own parent folder, e.g. `<session folder>/notes` for `notes/one.txt`). A file edited again in a later turn gets a new
 version at the next snapshot; a re-edit in the last turn leaves no row until the next prompt.
 
 **Code only.** `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1 claude -p --resume <sid>
