@@ -507,7 +507,7 @@ async fn execute(
     // agent process on this home; a finished one is answered again as before.
     let once = matches!(
         queued.command,
-        Command::Dispatch { .. } | Command::Reply { .. }
+        Command::Dispatch { .. } | Command::Reply { .. } | Command::Rewind { dry_run: false, .. }
     );
     // A file create or read: too small to move off this thread.
     let claim = if once {
@@ -574,7 +574,10 @@ async fn run_command(
         } => watch_transcript(cli, link, session_id, *after, *lease_secs).await,
         // File reads (transcript pages scan up to 16 MiB, file lists walk a tree) are limited to
         // a few at a time, however many views ask.
-        command @ (Command::Transcript { .. } | Command::ListFiles { .. }) => {
+        command @ (Command::Transcript { .. }
+        | Command::ListFiles { .. }
+        | Command::RewindPoints { .. }
+        | Command::Rewind { dry_run: true, .. }) => {
             let _permit = HEAVY_READS.acquire().await;
             handle(cfg, cli, command).await
         }
@@ -831,6 +834,38 @@ async fn handle(
                 ..Default::default()
             })
         }
+        Command::Rewind {
+            session_id,
+            message_uuid,
+            mode,
+            force,
+            dry_run,
+        } => {
+            let mode = serde_json::from_value(serde_json::Value::String(mode.clone()))
+                .map_err(|_| anyhow!("unknown rewind mode {mode:?}"))?;
+            let req = crate::fleet::rewind::RewindRequest {
+                message_uuid: message_uuid.clone(),
+                mode,
+                force: *force,
+                dry_run: *dry_run,
+            };
+            let out = cli.rewind(session_id, &req, &cfg.rewind.gate()).await?;
+            Ok(CommandResult {
+                ok: true,
+                session_id: Some(session_id.clone()),
+                rewind: Some(out),
+                ..Default::default()
+            })
+        }
+        Command::RewindPoints { session_id } => {
+            let points = cli.rewind_points(session_id, &cfg.rewind.gate()).await?;
+            Ok(CommandResult {
+                ok: true,
+                session_id: Some(session_id.clone()),
+                rewind_points: Some(points),
+                ..Default::default()
+            })
+        }
         Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
         )),
@@ -846,6 +881,8 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::Transcript { .. }
             | Command::TranscriptWatch { .. }
             | Command::ListFiles { .. }
+            | Command::RewindPoints { .. }
+            | Command::Rewind { dry_run: true, .. }
             | Command::Unsupported
     )
 }
@@ -865,6 +902,8 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Transcript { .. } => "transcript",
         Command::TranscriptWatch { .. } => "transcript_watch",
         Command::ListFiles { .. } => "list_files",
+        Command::Rewind { .. } => "rewind",
+        Command::RewindPoints { .. } => "rewind_points",
         Command::Unsupported => "unsupported",
     }
 }
@@ -897,7 +936,9 @@ fn target_of(command: &Command) -> &str {
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
-        | Command::TranscriptWatch { session_id, .. } => session_id,
+        | Command::TranscriptWatch { session_id, .. }
+        | Command::Rewind { session_id, .. }
+        | Command::RewindPoints { session_id } => session_id,
         Command::Unsupported => "",
     }
 }

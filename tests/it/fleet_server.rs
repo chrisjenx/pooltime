@@ -1536,3 +1536,243 @@ async fn a_transcript_streams_history_then_the_agents_posts() {
     .await;
     assert_eq!(files.await.unwrap(), json!({"files": ["src/redirect.rs"]}));
 }
+
+/// A view's request in the background, answered as JSON with its status.
+fn spawn_call(
+    f: &Fleet,
+    method: &'static str,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> tokio::task::JoinHandle<(u16, Value)> {
+    let (client, url, token) = (
+        f.client.clone(),
+        format!("{}{path}", f.base),
+        token.to_owned(),
+    );
+    tokio::spawn(async move {
+        let mut req = client
+            .request(method.parse().unwrap(), url)
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .bearer_auth(token);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await.unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.json::<Value>().await.unwrap_or(Value::Null))
+    })
+}
+
+#[tokio::test]
+async fn rewind_points_and_rewinds_route_to_the_holder_and_need_the_capability() {
+    let f = start(Settings::default()).await;
+    let old = f.join(Role::Machine, "old").await;
+    let new = f.join(Role::Machine, "new").await;
+    let v = f.join(Role::View, "laptop").await;
+    f.report(&old, &machine("old", &["app"], 1)).await;
+    let mut m = machine("new", &["app"], 1);
+    m.capabilities.push("rewind".into());
+    f.report(&new, &m).await;
+    // An agent that predates rewind is refused up front.
+    let r = f
+        .req(
+            "GET",
+            "/fleet/v1/sessions/old-s0/rewind-points",
+            Some(&v),
+            None,
+        )
+        .await;
+    assert_eq!(r.status(), 409);
+    let body = json!({"message_uuid": "u1", "mode": "both"});
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/sessions/old-s0/rewind",
+            Some(&v),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(r.status(), 409);
+    // A machine token cannot ask; a bad body or mode is a 400 naming the shape.
+    let r = f
+        .req(
+            "GET",
+            "/fleet/v1/sessions/new-s0/rewind-points",
+            Some(&new),
+            None,
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+    for bad in [
+        json!({"mode": "both"}),
+        json!({"message_uuid": "u1", "mode": "all"}),
+        json!({"message_uuid": " ", "mode": "code"}),
+    ] {
+        let r = f
+            .req(
+                "POST",
+                "/fleet/v1/sessions/new-s0/rewind",
+                Some(&v),
+                Some(bad.clone()),
+            )
+            .await;
+        assert_eq!(r.status(), 400, "{bad}");
+    }
+    let poll = async || -> Vec<QueuedCommand> {
+        f.req("GET", "/fleet/v1/commands?wait=10", Some(&new), None)
+            .await
+            .json()
+            .await
+            .unwrap()
+    };
+
+    let points = spawn_call(
+        &f,
+        "GET",
+        "/fleet/v1/sessions/new-s0/rewind-points",
+        &v,
+        None,
+    );
+    let cmds = poll().await;
+    assert_eq!(
+        cmds[0].command,
+        FleetCommand::RewindPoints {
+            session_id: "new-s0".into()
+        }
+    );
+    let answer = json!({"ok": true, "rewind_points": {"session_id": "new-s0", "supported": true, "busy": false,
+        "points": [{"uuid": "u1", "text": "fix it", "files": ["a.rs"], "conversation": true, "code": true}]}});
+    let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
+    f.req("POST", &path, Some(&new), Some(answer)).await;
+    let (status, out) = points.await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(out["points"][0]["files"], json!(["a.rs"]));
+    assert_eq!(out["supported"], true);
+
+    let rewind = spawn_call(
+        &f,
+        "POST",
+        "/fleet/v1/sessions/new-s0/rewind",
+        &v,
+        Some(json!({"message_uuid": "u1", "mode": "both", "force": true})),
+    );
+    let cmds = poll().await;
+    assert_eq!(
+        cmds[0].command,
+        FleetCommand::Rewind {
+            session_id: "new-s0".into(),
+            message_uuid: "u1".into(),
+            mode: "both".into(),
+            force: true,
+            dry_run: false,
+        }
+    );
+    let answer = json!({"ok": true, "rewind": {"mode": "both", "message_uuid": "u1", "prompt": "fix it",
+        "restore": ["a.rs"], "delete": [], "safety_ref": "refs/pooltime/rewind/new-s0/20261213T100000Z", "restarted": true}});
+    let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
+    f.req("POST", &path, Some(&new), Some(answer)).await;
+    let (status, out) = rewind.await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(out["machine"], "new");
+    assert_eq!(out["result"]["rewind"]["prompt"], "fix it");
+    assert_eq!(out["result"]["rewind"]["restore"], json!(["a.rs"]));
+
+    // An agent's refusal reaches the view as the outcome's error.
+    let rewind = spawn_call(
+        &f,
+        "POST",
+        "/fleet/v1/sessions/new-s0/rewind",
+        &v,
+        Some(json!({"message_uuid": "u1", "mode": "conversation"})),
+    );
+    let cmds = poll().await;
+    let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
+    f.req(
+        "POST",
+        &path,
+        Some(&new),
+        Some(json!({"ok": false, "error": "the session is in the middle of a turn"})),
+    )
+    .await;
+    let (_, out) = rewind.await.unwrap();
+    assert_eq!(out["result"]["ok"], false);
+    assert!(out["result"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("middle of a turn"));
+}
+
+#[tokio::test]
+async fn a_reset_push_reaches_the_view_as_a_history_event() {
+    use futures_util::StreamExt;
+    let f = start(Settings::default()).await;
+    let new = f.join(Role::Machine, "new").await;
+    let v = f.join(Role::View, "laptop").await;
+    let mut m = machine("new", &["app"], 1);
+    m.capabilities.push("transcript".into());
+    f.report(&new, &m).await;
+    let stream = {
+        let (client, url, token) = (
+            f.client.clone(),
+            format!("{}/fleet/v1/sessions/new-s0/transcript", f.base),
+            v.clone(),
+        );
+        tokio::spawn(async move {
+            client
+                .get(url)
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+        })
+    };
+    let poll = async || -> Vec<QueuedCommand> {
+        f.req("GET", "/fleet/v1/commands?wait=10", Some(&new), None)
+            .await
+            .json()
+            .await
+            .unwrap()
+    };
+    let entry = |uuid: &str, text: &str| json!({"offset": 0, "uuid": uuid, "role": "user", "blocks": [{"type": "text", "text": text}]});
+    let cmds = poll().await;
+    let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
+    let page =
+        json!({"ok": true, "transcript": {"entries": [entry("u1", "old turn")], "after": 100}});
+    f.req("POST", &path, Some(&new), Some(page)).await;
+    let resp = stream.await.unwrap();
+    let mut body = resp.bytes_stream();
+    let mut next = async || {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .expect("an event")
+            .unwrap()
+            .unwrap();
+        String::from_utf8(chunk.to_vec()).unwrap()
+    };
+    assert!(next().await.starts_with("event: history\n"));
+    let cmds = poll().await;
+    let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
+    f.req("POST", &path, Some(&new), Some(json!({"ok": true})))
+        .await;
+    // The conversation was rewound under the view: the agent posts the newest page as a reset.
+    let push = json!({"entries": [entry("u9", "after the rewind")], "after": 300, "reset": true, "before": 120});
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/transcript/new-s0",
+            Some(&new),
+            Some(push),
+        )
+        .await;
+    assert_eq!(r.status(), 204);
+    let ev = next().await;
+    assert!(ev.starts_with("event: history\n"), "{ev}");
+    let data: Value =
+        serde_json::from_str(ev.lines().find_map(|l| l.strip_prefix("data: ")).unwrap()).unwrap();
+    let page: pooltime::fleet::transcript::TranscriptPage = serde_json::from_value(data).unwrap();
+    assert!(page.reset);
+    assert_eq!((page.after, page.before), (300, Some(120)));
+    assert_eq!(page.entries[0].uuid, "u9");
+}

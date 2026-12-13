@@ -389,11 +389,25 @@ async fn run_command(
     machine: String,
     command: Command,
 ) -> Result<Json<CommandOutcome>, ApiError> {
+    run_command_for(state, machine, command, state.settings.command_wait).await
+}
+
+/// [`run_command`], waiting up to `wait` for the answer.
+async fn run_command_for(
+    state: &FleetState,
+    machine: String,
+    command: Command,
+    wait: Duration,
+) -> Result<Json<CommandOutcome>, ApiError> {
     // Reads (transcript pages, the 20 s transcript lease renewals, file lists) change nothing a
     // view shows, so they do not wake every `/events` stream.
     let reads = matches!(
         command,
-        Command::Transcript { .. } | Command::TranscriptWatch { .. } | Command::ListFiles { .. }
+        Command::Transcript { .. }
+            | Command::TranscriptWatch { .. }
+            | Command::ListFiles { .. }
+            | Command::RewindPoints { .. }
+            | Command::Rewind { dry_run: true, .. }
     );
     let (id, rx) = state
         .registry()
@@ -406,7 +420,7 @@ async fn run_command(
         state,
         id: Some(id),
     };
-    match tokio::time::timeout(state.settings.command_wait, rx).await {
+    match tokio::time::timeout(wait, rx).await {
         Ok(Ok(result)) => {
             guard.disarm();
             Ok(Json(CommandOutcome { machine, result }))
@@ -603,6 +617,20 @@ async fn session_action(
                 images: req.images,
             }
         }
+        "rewind" => {
+            let req: crate::fleet::rewind::RewindRequest = json_body(
+                &body,
+                r#"{"message_uuid": "...", "mode": "conversation" | "code" | "both"}"#,
+            )?;
+            not_blank(&req.message_uuid, "message_uuid")?;
+            Command::Rewind {
+                session_id: session_id.clone(),
+                message_uuid: req.message_uuid,
+                mode: req.mode.as_str().to_owned(),
+                force: req.force,
+                dry_run: req.dry_run,
+            }
+        }
         _ => {
             return Err(ApiError::new(
                 StatusCode::NOT_FOUND,
@@ -616,7 +644,17 @@ async fn session_action(
         .ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, "no online machine has that session")
         })?;
-    run_command(&state, machine, command).await
+    // Stopping, restoring, cutting and restarting a long session takes a while: wait for the
+    // whole of the agent's budget for it, so the view gets the answer (and its prompt) rather
+    // than a timeout.
+    let wait = match command {
+        Command::Rewind { dry_run: false, .. } => state
+            .settings
+            .command_wait
+            .max(crate::fleet::claude::rewind::ANSWER_WAIT),
+        _ => state.settings.command_wait,
+    };
+    run_command_for(&state, machine, command, wait).await
 }
 
 /// Calls an admin may make on the pool this server runs in: its status and usage, signing

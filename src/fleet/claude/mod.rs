@@ -6,15 +6,18 @@
 
 pub mod actions;
 pub mod activity;
+pub mod chain;
 pub mod commands;
 pub mod jobfiles;
 pub mod list;
 pub mod load;
+pub mod lock;
 pub mod peek;
 pub mod pins;
 pub mod pr_status;
 pub mod prs;
 pub mod reply;
+pub mod rewind;
 pub mod state;
 pub mod transcript;
 
@@ -29,7 +32,7 @@ use tokio::process::Command;
 pub use actions::Dispatched;
 pub use load::{sample_load, LoadSampler};
 
-const CLI_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const CLI_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug)]
 pub struct ClaudeCli {

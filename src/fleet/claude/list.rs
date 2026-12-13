@@ -56,6 +56,33 @@ impl ClaudeCli {
         )
     }
 
+    /// The session's row (without PRs) and whether its job has a live process now, per
+    /// `claude agents` on this machine.
+    pub(crate) async fn session_row(&self, session_id: &str) -> Result<(SessionInfo, bool)> {
+        let out = self.run(&["agents", "--json", "--all"], None).await?;
+        let config_dir = self.resolved_config_dir();
+        let sid = session_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let running = serde_json::from_str::<Value>(&out)
+                .ok()
+                .and_then(|v| {
+                    v.as_array()?
+                        .iter()
+                        .find(|i| i.get("sessionId").and_then(Value::as_str) == Some(&sid))
+                        .map(|i| i.get("pid").is_some_and(Value::is_u64))
+                })
+                .unwrap_or(false);
+            let row = parse_rows(&out, &config_dir)?
+                .into_iter()
+                .find(|(s, _)| s.session_id == sid)
+                .map(|(s, _)| s)
+                .with_context(|| format!("no session {sid} on this machine"))?;
+            anyhow::Ok((row, running))
+        })
+        .await
+        .context("reading job files")?
+    }
+
     /// Job id for a session id, per `claude agents` on this machine. Skips the PR scan.
     pub async fn job_id_for_session(&self, session_id: &str) -> Result<String> {
         let out = self.run(&["agents", "--json", "--all"], None).await?;

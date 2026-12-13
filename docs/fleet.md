@@ -13,7 +13,7 @@ until you run one of them.
 | Command | Runs on | Does |
 |---|---|---|
 | `pooltime server` | one host | the fleet server: knows every machine and session, places new sessions, hands out join codes |
-| `pooltime agent` | every machine that runs sessions | reports this machine's Claude Code sessions and load; runs the server's commands (start, stop, remove, pin, rename, reorder, reply) |
+| `pooltime agent` | every machine that runs sessions | reports this machine's Claude Code sessions and load; runs the server's commands (start, stop, remove, pin, rename, reorder, reply, rewind) |
 | `pooltime view` | wherever you work | a terminal screen that copies Claude Code's `claude agents` view, with every machine's sessions in it |
 
 One machine can be server, agent and view at once.
@@ -238,6 +238,10 @@ auto_update = true                # install new pooltime releases and restart on
 enabled = true                    # automatic cleanup on or off
 worktree_idle_hours = 24          # how long a finished worktree sits untouched before removal
 interval_minutes = 30             # how often the cleanup runs
+
+[rewind]                          # see "Rewinding a session"
+enabled = true                    # false: refuse rewinds on this machine
+any_claude_version = false        # true: try on Claude Code versions outside the tested range
 
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
@@ -500,12 +504,85 @@ files in the session's folder for `@` mentions (git's files, 200 at most; outsid
 walk at most 12 folders deep that skips hidden, build and dependency folders; credentials files
 are left out and a credentials folder is refused).
 
+Only the live conversation is sent. Claude Code's transcript is a tree: a rewind (Esc Esc in
+Claude Code, or [pooltime's](#rewinding-a-session)) continues from the row before the chosen
+prompt and leaves the old turns in the file. The agent follows the conversation back from its
+newest row, keeps the side branches parallel tool calls make, and leaves the dead branches out of
+pages, the live stream and peek. When a session is rewound while a view streams it, the view gets
+a `history` event with `reset: true` and the newest page, and starts over from it; a view
+resuming with `?after=` from before a rewind gets the same. The agent indexes each transcript
+once (a few hundred milliseconds for a 300 MB file) and then reads only what is appended.
+
 Messages arrive in a small fixed shape (text, thinking, tool calls with their input, tool results;
 pasted images as placeholders, never their data), with the same credential masking as peek and
 each string capped at 16 KiB. Agents older than this answer 409 and views fall back to peek.
 Limits keep a busy machine responsive: an agent's live post is at most about 512 KiB (the server
 refuses more than 1 MiB), paging back reads at most the last 16 MiB of a transcript, and an agent
 runs at most four page or file-list reads at a time.
+
+## Rewinding a session
+
+A session can be rewound to one of its earlier prompts, as Claude Code's own rewind (Esc Esc or
+`/rewind`) does, through its machine's agent: put back the **conversation**, the **code**, or
+**both** to just before that prompt, and continue from there with the prompt to edit. In
+`pooltime view`, open the session and press Esc twice, which is Claude Code's own rewind; the
+phone app gets its own (design: `docs/superpowers/specs/2026-12-13-session-rewind-design.md`).
+
+**Routes** (view or admin token):
+
+- `GET /fleet/v1/sessions/{id}/rewind-points`: the prompts of the live conversation, oldest
+  first, each with its time, a redacted preview (300 characters), the files a code restore to it
+  would overwrite or delete (and `uncovered`: those a safety ref would not hold, being outside
+  the git checkout or with no checkout), and whether the conversation (`conversation`, else
+  `conversation_unavailable` says why) and the code (`code`, else `code_unavailable`) can be
+  rewound there. `supported` is
+  false, with the reason in `unsupported`, on a Claude Code version outside the tested range;
+  `busy` says a turn is running.
+- `POST /fleet/v1/sessions/{id}/rewind` `{"message_uuid": "...", "mode": "conversation" |
+  "code" | "both", "force": false, "dry_run": false}`: answers like the other session actions,
+  with `result.rewind`: `prompt` (the prompt's text, to edit and send), `restore` and `delete`
+  (the files changed, at most 200 each), `uncovered`, `safety_ref`/`safety_commit`, and
+  `restarted`. `dry_run` only says what would change, and works on a busy session without
+  `force`. The server waits up to 7 minutes for the answer: the agent's steps are each limited
+  so that all of them fit in 6.
+
+**What the agent does**, on the session's machine and in its folder:
+
+1. Checks the Claude Code version (tested: 2.1.346 up to, not including, 2.2.0), takes the
+   session's lock (a reply, stop or removal of that session waits for the rewind, up to 30
+   seconds, then fails with "the session is being rewound"; a second rewind is refused) and
+   checks that the message is a prompt of the live conversation. For the code it finds the git
+   checkout: any git failure other than "not a git repository" stops the rewind here.
+2. Refuses a running turn (working, waiting on a question, subagents or background shells)
+   unless `force` is set, since the rewind stops it. Nothing has changed up to here.
+3. `claude stop`. If a later step fails, the error says what was done already, names the safety
+   ref, and the session is started again if it was running.
+4. For the code, works out the files again (a forced turn may have edited some until the stop)
+   and, when the folder is a git checkout with changes or one of those files is in it, keeps the
+   whole work tree in a commit at `refs/pooltime/rewind/<session>/<UTC time>.<ms>Z`: tracked and
+   untracked files, and every file the restore overwrites or deletes even when git ignores it
+   (`.env.local`). The commit is built in a temporary index, so the checkout's own index and
+   files are untouched, and the ref is only ever created. `git for-each-ref
+   refs/pooltime/rewind` lists them; `git restore --source <ref> -- <path>` takes a file back.
+   pooltime never deletes them. Files outside the checkout are not in it (`uncovered`).
+5. For the code,
+   `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1 claude -p --resume <id> --rewind-files <prompt>`,
+   and for the conversation `claude -p --resume <id> --resume-session-at <row before the prompt>
+   "/status"`. Both are Claude Code's own (no model call); the local command makes the cut stick
+   with two system rows and nothing a view shows. The agent then checks that the conversation
+   ends at the cut.
+6. Starts the session again with `claude respawn` if it was running: it comes back idle at the
+   cut, and the next reply continues from there. The lock is held until it is back, so a reply
+   sent meanwhile waits for it.
+
+**Limits.** Claude Code only snapshots files its edit tools change: changes made through Bash,
+by subagents or outside Claude Code are not put back. It keeps the last 100 snapshots of a
+session and removes old backups with its other session files (about 30 days by default). A code
+restore overwrites changes made since the prompt without asking; the files list and the safety
+ref are there for that. The first prompt cannot be rewound for the conversation (there is nothing
+before it to continue from); its code can. Prompts from before the session was last compacted
+cannot be rewound to at all: Claude Code refuses them for both. Images pasted with a prompt are
+not part of `prompt`.
 
 ## Push notifications
 
@@ -739,7 +816,7 @@ they stay as they are.
 
 ## Command delivery
 
-A command from a view (start, stop, remove, pin, rename, reorder, reply, a file) waits on the
+A command from a view (start, stop, remove, pin, rename, reorder, reply, rewind, a file) waits on the
 server until the machine's agent picks it up with its next poll. A command survives a lost poll
 answer (a network drop, or the agent restarting mid-poll): the server keeps each command it
 handed out until the agent confirms receipt (it lists the ids on its next poll) or sends the
@@ -749,7 +826,8 @@ stops after 5 tries, and the view's request times out as before. A start or a re
 on disk (`commands/` in the agent's fleet folder, kept for a day), so one handed out again after
 the agent restarted, or to a second agent running on the same pooltime home, is not run again: a
 finished one is answered with its first result. One left unfinished by an agent that stopped
-midway is answered with an error saying so (it may have started a session), not run again.
+midway is answered with an error saying so (it may have started a session), not run again. A
+rewind is noted the same way.
 
 ### Starting a session
 
@@ -790,8 +868,8 @@ machine's report as before.
 - **Roles.**
   - `machine` (an agent): report its sessions, take commands.
   - `view`: list sessions and machines, follow live updates, start, stop, remove, pin, rename,
-    reorder and reply to sessions, and fetch files from under a machine's repos, repo roots,
-    temp folders, its sessions' job folders and its running sessions' git work trees, never
+    reorder, reply to and rewind sessions, and fetch files from under a machine's repos, repo
+    roots, temp folders, its sessions' job folders and its running sessions' git work trees, never
     credentials files (see [Files from remote sessions](#files-from-remote-sessions)).
   - `admin`: everything a view can do, plus the pool the server runs in (`pooltime serve` with
     `[fleet]`): `pooltime view status` shows its accounts, and `pooltime view login NAME` signs an
@@ -827,7 +905,8 @@ Never sent on its own: transcripts, file contents, or the model's output. The ag
 session's transcript on the machine to find its PR links; only the links leave. A transcript
 leaves only while a view asks for it (a peek, or a session it has open; see
 [Session transcripts](#session-transcripts)), masked and capped, through the server, which keeps
-it in memory only while passing it on. A file goes
+it in memory only while passing it on. The same goes for rewind points (prompt previews and the
+names of files a restore would change). A file goes
 to a view only when that view asks for it (a clicked link), through the server, which keeps it in
 memory only while passing it on. An image pasted into a prompt or reply goes the other way, from
 the view to the session's machine with that prompt; the agent saves it in a private folder in its

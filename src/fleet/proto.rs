@@ -32,6 +32,8 @@ pub mod capability {
     pub const TRANSCRIPT: &str = "transcript";
     /// Answers [`super::Command::ListFiles`].
     pub const LIST_FILES: &str = "list_files";
+    /// Answers [`super::Command::Rewind`] and [`super::Command::RewindPoints`].
+    pub const REWIND: &str = "rewind";
 }
 
 /// An image pasted into a prompt or reply, sent with it. `[Image #id]` in the text refers to it;
@@ -478,6 +480,22 @@ pub enum Command {
         #[serde(default)]
         query: String,
     },
+    /// Rewind the session to an earlier prompt ([`crate::fleet::rewind`]). `mode` is a
+    /// [`crate::fleet::rewind::RewindMode`] name, kept a string so a mode an agent does not know
+    /// fails that command, not the whole poll.
+    Rewind {
+        session_id: String,
+        message_uuid: String,
+        mode: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// The prompts the session can be rewound to.
+    RewindPoints {
+        session_id: String,
+    },
     #[serde(other)]
     Unsupported,
 }
@@ -506,6 +524,7 @@ impl Command {
                 Some(capability::TRANSCRIPT)
             }
             Command::ListFiles { .. } => Some(capability::LIST_FILES),
+            Command::Rewind { .. } | Command::RewindPoints { .. } => Some(capability::REWIND),
             Command::Unsupported => None,
         }
     }
@@ -563,6 +582,12 @@ pub struct CommandResult {
     /// [`Command::ListFiles`]'s answer: paths relative to the folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<String>>,
+    /// [`Command::Rewind`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewind: Option<super::rewind::RewindOutcome>,
+    /// [`Command::RewindPoints`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewind_points: Option<super::rewind::RewindPoints>,
     /// [`Command::Dispatch`]'s new session, as the agent's next report will list it, so the
     /// server lists it at once and a view can open it without waiting for that report. Older
     /// agents leave it out; older servers drop it.

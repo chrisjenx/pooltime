@@ -115,11 +115,20 @@ pub struct TranscriptPage {
 
 /// What an agent posts while a view watches a session: new entries of the session (`after` is
 /// the main file's new end) and of its subagents.
+///
+/// With `reset`, the session's conversation was rewound (or its file rewritten) past what the
+/// view has: `entries` are the newest page and replace everything the view shows, `before`
+/// pages back from them. The server sends such a push to views as a `history` event (a
+/// [`TranscriptPage`] with `reset`), which views already treat as "start over".
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TranscriptPush {
     pub entries: Vec<TranscriptEntry>,
     pub after: u64,
+    #[serde(skip_serializing_if = "is_false")]
+    pub reset: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<u64>,
 }
 
 #[cfg(test)]

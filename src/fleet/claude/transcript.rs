@@ -1,7 +1,8 @@
 //! Transcript pages for fleet views: Claude Code's JSONL turned into
 //! [`crate::fleet::transcript`] entries (user and assistant messages; text, thinking, tool calls
-//! and results), redacted like [`super::peek`] and capped. Read defensively: a line this code
-//! does not understand is skipped, never an error.
+//! and results), redacted like [`super::peek`] and capped. Only the live conversation is sent:
+//! the dead branches a rewind leaves in the file are skipped ([`super::chain`]). Read
+//! defensively: a line this code does not understand is skipped, never an error.
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -76,13 +77,63 @@ fn page_limit(limit: Option<u32>) -> usize {
     limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE) as usize
 }
 
-/// Entries from byte `after` on (complete lines only), up to `limit`.
+/// Which rows a page keeps: the live conversation of a session's own file (subagent files have
+/// no rewinds and are taken whole).
+enum Keep {
+    All,
+    Live(super::chain::Locked),
+}
+
+impl Keep {
+    fn of(path: &Path, agent_id: Option<&str>) -> Keep {
+        if agent_id.is_some() {
+            return Keep::All;
+        }
+        match super::chain::open(path) {
+            Ok(ix) => Keep::Live(ix),
+            // Unreadable here means unreadable for the page too, which says so.
+            Err(_) => Keep::All,
+        }
+    }
+
+    fn entry(&self, line: &[u8], offset: u64, agent_id: Option<&str>) -> Option<TranscriptEntry> {
+        let e = entry_at(line, offset, agent_id)?;
+        match self {
+            Keep::All => Some(e),
+            Keep::Live(ix) => ix.get().shows(&e.uuid).then_some(e),
+        }
+    }
+
+    fn rewound_after(&self, after: u64) -> bool {
+        match self {
+            Keep::All => false,
+            Keep::Live(ix) => ix.get().rewound_after(after),
+        }
+    }
+}
+
+/// Whether a reader that has everything up to byte `after` must start over: the file was
+/// rewritten (it is shorter), or the conversation was rewound past what it has.
+pub fn must_reset(path: &Path, after: u64) -> bool {
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    after > len || Keep::of(path, None).rewound_after(after)
+}
+
+/// Entries from byte `after` on (complete lines only), up to `limit`. When the conversation was
+/// rewound past `after` (what the reader has includes a dead branch), the newest page instead,
+/// with `reset` set.
 pub fn page_after(
     path: &Path,
     after: u64,
     limit: Option<u32>,
     agent_id: Option<&str>,
 ) -> Result<TranscriptPage> {
+    let keep = Keep::of(path, agent_id);
+    if keep.rewound_after(after) {
+        let mut page = page_before_with(&keep, path, None, limit, agent_id)?;
+        page.reset = true;
+        return Ok(page);
+    }
     let limit = page_limit(limit);
     let mut f = std::fs::File::open(path).context("open the transcript")?;
     let len = f.metadata()?.len();
@@ -99,7 +150,7 @@ pub fn page_after(
         if n == 0 || line.last() != Some(&b'\n') {
             break; // the end, or a line still being written
         }
-        if let Some(e) = entry_at(&line, pos, agent_id) {
+        if let Some(e) = keep.entry(&line, pos, agent_id) {
             bytes += size_of(&e);
             entries.push(e);
         }
@@ -142,13 +193,25 @@ pub fn page_before(
     limit: Option<u32>,
     agent_id: Option<&str>,
 ) -> Result<TranscriptPage> {
-    page_before_in(path, before, limit, agent_id, FIRST_WINDOW, MAX_SCAN)
+    page_before_with(&Keep::of(path, agent_id), path, before, limit, agent_id)
 }
 
-/// [`page_before`], reading back windows from `first_window` bytes, doubling up to `max_scan`.
-/// Each window reads and parses only the bytes before the previous one: whole lines from them,
-/// plus the line the previous window started inside, now that it is whole.
+fn page_before_with(
+    rows: &Keep,
+    path: &Path,
+    before: Option<u64>,
+    limit: Option<u32>,
+    agent_id: Option<&str>,
+) -> Result<TranscriptPage> {
+    page_before_in(rows, path, before, limit, agent_id, FIRST_WINDOW, MAX_SCAN)
+}
+
+/// [`page_before`] of the rows `rows` keeps, reading back windows from `first_window` bytes,
+/// doubling up to `max_scan`. Each window reads and parses only the bytes before the previous
+/// one: whole lines from them, plus the line the previous window started inside, now that it is
+/// whole.
 fn page_before_in(
+    rows: &Keep,
     path: &Path,
     before: Option<u64>,
     limit: Option<u32>,
@@ -200,7 +263,7 @@ fn page_before_in(
                     .iter()
                     .position(|&b| b == b'\n')
                     .unwrap_or(stop - pos);
-            if let Some(e) = entry_at(&buf[pos..nl], start + pos as u64, agent_id) {
+            if let Some(e) = rows.entry(&buf[pos..nl], start + pos as u64, agent_id) {
                 older.push(e);
             }
             pos = nl + 1;
@@ -970,8 +1033,16 @@ mod tests {
                 for limit in [Some(1), Some(7), None] {
                     let want =
                         reference_page_before(&p, before, limit, None, first_window, max_scan);
-                    let got =
-                        page_before_in(&p, before, limit, None, first_window, max_scan).unwrap();
+                    let got = page_before_in(
+                        &Keep::of(&p, None),
+                        &p,
+                        before,
+                        limit,
+                        None,
+                        first_window,
+                        max_scan,
+                    )
+                    .unwrap();
                     assert_eq!(got, want, "{before:?} {limit:?} {first_window} {max_scan}");
                 }
             }
@@ -981,7 +1052,7 @@ mod tests {
         let agent = Some("a0000000000000001");
         let want = reference_page_before(&sub, None, None, agent, 64, 1024);
         assert_eq!(
-            page_before_in(&sub, None, None, agent, 64, 1024).unwrap(),
+            page_before_in(&Keep::All, &sub, None, None, agent, 64, 1024).unwrap(),
             want
         );
         assert_eq!(want.entries.len(), 2);
@@ -1043,6 +1114,57 @@ mod tests {
             }
         }
         assert!(skips > 500, "{skips}");
+    }
+
+    #[test]
+    fn dead_branches_are_never_paged() {
+        use crate::fleet::claude::chain::sample as b;
+        let dir = tempfile::tempdir().unwrap();
+        let rows = b::branched();
+        let p = write(dir.path(), "s.jsonl", &b::jsonl(&rows));
+        let uuids = |page: &TranscriptPage| -> Vec<String> {
+            page.entries.iter().map(|e| e.uuid.clone()).collect()
+        };
+        let all = page_before(&p, None, Some(200), None).unwrap();
+        let want: Vec<String> = [1, 3, 5, 4, 6, 7, 10, 12, 11, 13, 14, 30, 32]
+            .iter()
+            .map(|n| b::u(*n))
+            .collect();
+        assert_eq!(uuids(&all), want);
+        // Forward pages agree, and so do small pages back.
+        let fwd = page_after(&p, 0, Some(200), None).unwrap();
+        assert_eq!(uuids(&fwd), want);
+        let newest = page_before(&p, None, Some(2), None).unwrap();
+        assert_eq!(uuids(&newest), want[want.len() - 2..]);
+        let older = page_before(&p, newest.before, Some(3), None).unwrap();
+        assert_eq!(uuids(&older), want[want.len() - 5..want.len() - 2]);
+        // A subagent file is taken whole.
+        let sub = page_before(&p, None, Some(200), Some("a1")).unwrap();
+        assert!(uuids(&sub).contains(&b::u(21)));
+    }
+
+    #[test]
+    fn a_reader_from_before_a_rewind_gets_the_newest_page_as_a_reset() {
+        use crate::fleet::claude::chain::sample as b;
+        let dir = tempfile::tempdir().unwrap();
+        let rows = b::branched();
+        // The view has read up to the end of the (later dead) second turn.
+        let p = write(dir.path(), "s.jsonl", &b::jsonl(&rows[..18]));
+        let seen = page_after(&p, 0, Some(200), None).unwrap();
+        assert!(seen.entries.iter().any(|e| e.uuid == b::u(21)));
+        assert!(!must_reset(&p, seen.after));
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(b::jsonl(&rows[18..]).as_bytes()).unwrap();
+        assert!(must_reset(&p, seen.after));
+        let next = page_after(&p, seen.after, None, None).unwrap();
+        assert!(next.reset);
+        assert!(next.entries.iter().all(|e| e.uuid != b::u(21)));
+        assert_eq!(next.entries.last().unwrap().uuid, b::u(32));
+        assert_eq!(next.after, std::fs::metadata(&p).unwrap().len());
+        // From the new end on, nothing to reset.
+        let after = page_after(&p, next.after, None, None).unwrap();
+        assert!(!after.reset && after.entries.is_empty());
+        assert!(!must_reset(&p, next.after));
     }
 
     #[test]
