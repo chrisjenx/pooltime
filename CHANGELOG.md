@@ -84,6 +84,18 @@
   the side branches parallel tool calls make). A view watching a session when it is rewound
   starts over from the newest page. Each transcript is indexed once and then read only where it
   grew, so a 300 MB transcript costs a few hundred milliseconds once.
+- Fleet: a reply sent while a rewound session restarts no longer fails with "the session is being
+  rewound" when the restart is slow. The rewind lets replies through as soon as Claude Code's
+  background service has the restarted session, and a reply then waits while it loads instead of
+  queueing a second restart (a prompt queued during a restart can be lost). Stops and removals
+  wait the same way.
+- Fleet agent: a reply to a session that is restarting waits up to 45 seconds for it (was 12)
+  before failing.
+- Fleet: a rewind reads the session's state again just before it stops it (a turn started
+  meanwhile needs `force`), its safety ref keeps files whose names look like git pathspec magic
+  (`:foo`), git's "not a git repository" is read in English whatever the locale, and reading the
+  prompts and checking the cut have time limits (the server now waits up to 9 minutes for a
+  rewind).
 
 ## 1.9.0 - 2026-12-13
 

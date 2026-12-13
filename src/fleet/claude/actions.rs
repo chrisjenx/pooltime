@@ -187,7 +187,7 @@ impl ClaudeCli {
             bail!("invalid job id");
         }
         let dir = self.resolved_config_dir();
-        match super::reply::reply(&dir, &job_id, text).await {
+        match self.deliver(&dir, &job_id, text).await {
             Delivery::Sent => Ok(()),
             Delivery::Failed(e) => bail!("could not send the reply: {e}"),
             missed @ (Delivery::NotRunning | Delivery::Unreachable(_)) => {

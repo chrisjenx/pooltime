@@ -44,6 +44,8 @@ pub struct ClaudeCli {
     pub env: HashMap<String, String>,
     /// Transcript scans, shared by every clone so each tick only reads what was appended.
     pub(crate) prs: Arc<prs::PrScanner>,
+    /// The background service's control socket, when not Claude Code's own (tests).
+    pub(crate) control_socket: Option<PathBuf>,
 }
 
 impl ClaudeCli {
@@ -53,6 +55,7 @@ impl ClaudeCli {
             config_dir: None,
             env: HashMap::new(),
             prs: Arc::default(),
+            control_socket: None,
         }
     }
 

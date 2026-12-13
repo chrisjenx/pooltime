@@ -1,6 +1,7 @@
 //! One lock per session on this machine. A rewind holds it from before it stops the session
-//! until the session is back, so a reply cannot wake the job between the stop and the cut, and
-//! a removal cannot delete it midway. Replies, stops and removals take it briefly and wait their
+//! until the background service has the restarted worker (or the restart ends), so a reply
+//! cannot wake the job between the stop and the cut or restart it a second time, and a removal
+//! cannot delete it midway. Replies, stops and removals take it briefly and wait their
 //! turn; a rewind does not queue behind anything.
 
 use std::collections::HashMap;

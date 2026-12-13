@@ -17,8 +17,10 @@ const MAX_ANSWER: u64 = 64 * 1024;
 const RETRY_EVERY: Duration = Duration::from_millis(200);
 /// Retries while the session starts or will not take a reply yet (`ESTARTING`, `ENOREPLY`).
 const BUSY_RETRIES: u32 = 10;
-/// Retries while the session restarts (`ERESPAWNING`), which takes longer.
-const RESPAWN_RETRIES: u32 = 60;
+/// Retries while the session restarts (`ERESPAWNING`), which takes longer: up to 45 seconds, so
+/// a reply sent while a long session comes back (after a rewind, say) waits for it, inside the
+/// server's minute for the answer.
+const RESPAWN_RETRIES: u32 = 225;
 
 /// How a reply went.
 #[derive(Debug, PartialEq, Eq)]
@@ -113,16 +115,62 @@ async fn request(sock: &Path, body: &Value) -> Answer {
     }
 }
 
-/// Send `text` to job `job_id` as the user's next message.
-pub async fn reply(config_dir: &Path, job_id: &str, text: &str) -> Delivery {
+/// The service's socket for `config_dir`, or why it must not be used: the folder is in shared
+/// /tmp, so only one that is ours alone, as Claude Code makes it.
+fn our_socket(config_dir: &Path) -> Result<PathBuf, String> {
     let sock = control_socket(config_dir, crate::fsutil::uid());
-    // The folder is in shared /tmp: talk only to one that is ours alone, as Claude Code makes it.
     if let Some(top) = sock.parent().and_then(Path::parent) {
         if top.exists() && !crate::fsutil::is_private_dir(top) {
-            return Delivery::Unreachable(format!("{} is not private to this user", top.display()));
+            return Err(format!("{} is not private to this user", top.display()));
         }
     }
-    send(&sock, config_dir, job_id, text, RETRY_EVERY).await
+    Ok(sock)
+}
+
+/// Send `text` to job `job_id` as the user's next message, through the service socket `sock`.
+pub async fn reply_at(sock: &Path, config_dir: &Path, job_id: &str, text: &str) -> Delivery {
+    send(sock, config_dir, job_id, text, RETRY_EVERY).await
+}
+
+/// Whether the service has a live worker for job `job_id` (`has`: present and alive, even if it
+/// is still loading), or `None` when it can't say (not reachable, or a service without `has`).
+/// Once it has one, a reply goes to that worker (waiting while it starts) rather than finding no
+/// job and restarting it a second time.
+pub async fn present_at(sock: &Path, config_dir: &Path, job_id: &str) -> Option<bool> {
+    let body = json!({
+        "proto": PROTO, "op": "has", "short": job_id, "auth": control_key(config_dir)
+    });
+    match request(sock, &body).await {
+        Answer::Value(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+            let yes = |k: &str| v.get(k).and_then(Value::as_bool);
+            Some(yes("present")? && yes("alive")?)
+        }
+        _ => None,
+    }
+}
+
+impl super::ClaudeCli {
+    /// The service socket to talk to: Claude Code's own for the config dir, or the test's.
+    fn service_socket(&self, config_dir: &Path) -> Result<PathBuf, String> {
+        match &self.control_socket {
+            Some(sock) => Ok(sock.clone()),
+            None => our_socket(config_dir),
+        }
+    }
+
+    /// [`reply`] through this CLI's service.
+    pub(crate) async fn deliver(&self, config_dir: &Path, job_id: &str, text: &str) -> Delivery {
+        match self.service_socket(config_dir) {
+            Ok(sock) => reply_at(&sock, config_dir, job_id, text).await,
+            Err(e) => Delivery::Unreachable(e),
+        }
+    }
+
+    /// [`present_at`] on this CLI's service.
+    pub(crate) async fn job_present(&self, job_id: &str) -> Option<bool> {
+        let dir = self.resolved_config_dir();
+        present_at(&self.service_socket(&dir).ok()?, &dir, job_id).await
+    }
 }
 
 async fn send(
@@ -280,6 +328,31 @@ mod tests {
             send(&missing, cfg.path(), "a", "t", Duration::ZERO).await,
             Delivery::Unreachable(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn has_says_whether_the_service_has_a_live_worker() {
+        let cfg = config_with_key("k1");
+        let sock = cfg.path().join("c.sock");
+        let seen = serve(
+            sock.clone(),
+            vec![
+                r#"{"ok":true,"op":"has","alive":false,"present":false,"ready":false}"#,
+                r#"{"ok":true,"op":"has","alive":true,"present":true,"ready":false}"#,
+                r#"{"ok":false,"code":"EUNKNOWN","error":"malformed request"}"#,
+                r#"{"ok":true,"op":"has"}"#,
+            ],
+        );
+        assert_eq!(present_at(&sock, cfg.path(), "a").await, Some(false));
+        assert_eq!(present_at(&sock, cfg.path(), "a").await, Some(true));
+        assert_eq!(present_at(&sock, cfg.path(), "a").await, None);
+        assert_eq!(present_at(&sock, cfg.path(), "a").await, None);
+        let missing = cfg.path().join("none.sock");
+        assert_eq!(present_at(&missing, cfg.path(), "a").await, None);
+        assert_eq!(
+            seen.lock().unwrap()[0],
+            json!({"proto": 1, "op": "has", "short": "a", "auth": "k1"})
+        );
     }
 
     #[tokio::test]
