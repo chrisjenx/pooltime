@@ -1,5 +1,6 @@
-//! A one-line text field with a cursor and readline-style editing, for the bottom input and the
-//! find box.
+//! A text field with a cursor and readline-style editing, for the bottom input, the reply, the
+//! find box and renames. Long lines wrap on screen ([`Input::rows`]); ↑/↓ move between those
+//! rows ([`Input::up`], [`Input::down`]).
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Input {
@@ -147,12 +148,85 @@ impl Input {
         self.kill(0, len);
     }
 
+    /// The rows the text shows on, wrapped at `room` characters: each logical line (split at
+    /// `\n`) breaks after a space where it can. Ranges in characters, the `\n` in none.
+    pub fn rows(&self, room: usize) -> Vec<(usize, usize)> {
+        let chars = self.chars();
+        let mut rows = Vec::new();
+        let mut at = 0;
+        for logical in self.text.split('\n') {
+            let len = logical.chars().count();
+            rows.extend(
+                wrap_row(&chars[at..at + len], room.max(1))
+                    .into_iter()
+                    .map(|(a, b)| (at + a, at + b)),
+            );
+            at += len + 1;
+        }
+        rows
+    }
+
+    /// The row the cursor is on: the last one starting at or before it.
+    fn row_of(rows: &[(usize, usize)], cursor: usize) -> usize {
+        rows.iter().rposition(|(a, _)| *a <= cursor).unwrap_or(0)
+    }
+
+    /// Move the cursor to the row above, at the same column (or the row's end when shorter), as
+    /// Claude Code's prompt does with rows wrapped at `room`. `false`, without moving, on the
+    /// first row: the key is then the list's.
+    pub fn up(&mut self, room: usize) -> bool {
+        self.move_row(room, false)
+    }
+
+    /// [`Self::up`], to the row below; `false` on the last row.
+    pub fn down(&mut self, room: usize) -> bool {
+        self.move_row(room, true)
+    }
+
+    fn move_row(&mut self, room: usize, down: bool) -> bool {
+        let rows = self.rows(room);
+        let cursor = self.cursor.min(self.len());
+        let r = Self::row_of(&rows, cursor);
+        let to = match (down, r) {
+            (false, 0) => return false,
+            (false, r) => r - 1,
+            (true, r) if r + 1 >= rows.len() => return false,
+            (true, r) => r + 1,
+        };
+        let col = cursor - rows[r].0;
+        let (a, b) = rows[to];
+        // A wrapped row's end is the next row's start: stop just before it.
+        let last = match rows.get(to + 1) {
+            Some((next, _)) if *next == b && b > a => b - 1,
+            _ => b,
+        };
+        self.cursor = (a + col).min(last);
+        true
+    }
+
     /// Insert what was last deleted or cleared at the cursor.
     pub fn yank(&mut self) {
         for c in self.killed.clone().chars() {
             self.insert(c);
         }
     }
+}
+
+/// Row ranges of one line wrapped at `room` characters, breaking after a space where it can.
+pub fn wrap_row(line: &[char], room: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while line.len() - start > room {
+        let hard = start + room;
+        let cut = line[start..hard]
+            .iter()
+            .rposition(|c| *c == ' ')
+            .map_or(hard, |i| start + i + 1);
+        out.push((start, cut));
+        start = cut;
+    }
+    out.push((start, line.len()));
+    out
 }
 
 #[cfg(test)]
@@ -223,5 +297,55 @@ mod tests {
         i.yank();
         assert_eq!(i.text, "one two");
         assert_eq!(i.cursor, 7);
+    }
+
+    #[test]
+    fn up_and_down_move_between_lines_keeping_the_column() {
+        let mut i = input("first line\nab\nthird line");
+        // At the end of the last line.
+        assert!(i.up(80));
+        assert_eq!(i.cursor, 13, "clamped to the end of `ab`");
+        assert!(i.up(80));
+        assert_eq!(i.cursor, 2, "back at column 2 of the first line");
+        assert!(!i.up(80), "the first line hands ↑ on");
+        assert_eq!(i.cursor, 2);
+        assert!(i.down(80));
+        assert_eq!(i.cursor, 13);
+        assert!(i.down(80));
+        assert_eq!(i.cursor, 16);
+        assert!(!i.down(80), "the last line hands ↓ on");
+        // One line: nothing to move between.
+        let mut one = input("just one");
+        assert!(!one.up(80) && !one.down(80));
+        assert!(!Input::default().up(80));
+    }
+
+    #[test]
+    fn up_and_down_follow_wrapped_rows() {
+        // 12 a row, as drawn: `fix the ` / `slow login ` / `test`.
+        let mut i = input("fix the slow login test");
+        assert_eq!(i.rows(12), [(0, 8), (8, 19), (19, 23)]);
+        i.cursor = 21;
+        assert!(i.up(12));
+        assert_eq!(i.cursor, 10);
+        assert!(i.up(12));
+        assert_eq!(i.cursor, 2);
+        assert!(!i.up(12));
+        assert!(i.down(12) && i.down(12));
+        assert_eq!(i.cursor, 21);
+        assert!(!i.down(12));
+        // A shorter row below: its end.
+        i.cursor = 18;
+        assert!(i.down(12));
+        assert_eq!(i.cursor, 23);
+        // A shorter wrapped row above: before its last character, which starts the next row.
+        i.cursor = 18;
+        assert!(i.up(12));
+        assert_eq!(i.cursor, 7);
+        // Hard-cut rows (no space).
+        let mut i = input("abcdefgh");
+        i.cursor = 7;
+        assert!(i.up(4));
+        assert_eq!(i.cursor, 3);
     }
 }

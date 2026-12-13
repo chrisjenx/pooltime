@@ -34,8 +34,28 @@
   leaves the detail 320 dp; a double tap on the handle (or the "Reset pane widths" accessibility
   action) goes back to the default. Where it was left is kept per window size and posture, so an
   unfolded foldable and a tablet each keep their own.
+- `pooltime view`: the header shows the pool beside "New sessions": accounts by state, time to
+  empty, and weekly and 5-hour usage, the same numbers as `pooltime status`. It turns rose when an
+  account needs signing in and amber when capacity is low. It is read every 30 s from the fleet
+  server's pool (admin token) or else this machine's daemon, and shortens to fit narrow
+  terminals. `pool_status = false` in `view.toml` turns it off.
+- `pooltime view`: in a prompt or quick reply of more than one row (lines or wrapping), `↑`/`↓`
+  move the cursor between rows, keeping its column, as in Claude Code's prompt. On the first row
+  `↑`, and on the last row `↓`, move in the list, where Claude Code would step through its
+  history.
 
 ### Fixed
+
+- Fleet: a session's PRs list their title and state again. They came only from Claude Code's PR
+  status cache, which holds only the PRs Claude Code looked up itself and can go days unwritten.
+  Every PR opened since its last write showed as a bare grey number. The agent now asks GitHub
+  for PRs the cache does not know, and re-checks open ones: one `gh api graphql` query per
+  repository covers up to 50 PRs, a few queries per background round. Until a PR is known the
+  view shows a dim `…`, followed by why when the lookup fails (`gh not signed in`,
+  `rate limited`, …).
+- `pooltime view`: `Enter` on an inline rename (`Ctrl+R`) left unchanged no longer writes the
+  old name back over a name the session gave itself meanwhile. Tests now cover that a session
+  renaming itself, or moving in the list, leaves the name being typed alone.
 
 - Phone app: code blocks, edit diffs and command output never wrap their lines: each line stays
   whole in the monospace font and the block scrolls sideways. Fences longer than three backticks

@@ -87,6 +87,25 @@ pub fn wait_with_deadline(
     }
 }
 
+/// Spawn attempts on `ETXTBSY` before giving up.
+const SPAWN_TRIES: u32 = 5;
+
+/// `cmd.spawn()`, retried briefly on `ExecutableFileBusy` (`ETXTBSY`): a program file that was
+/// just written (an install, a test shim) can still be open for writing in a child another
+/// thread is forking at that moment (rust-lang/rust#114554).
+pub fn spawn_retrying(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let mut tries = 1;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < SPAWN_TRIES => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20 * u64::from(tries)));
+            }
+            r => return r,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -257,8 +257,11 @@ pub struct App {
     /// Images pasted into the new-session prompt and into the reply, by id.
     input_images: Vec<(u32, PathBuf)>,
     reply_images: Vec<(u32, PathBuf)>,
-    /// The session being renamed, and the name so far.
+    /// The session being renamed, and the name so far. Snapshots never touch it: what is typed
+    /// stays, even when the session renames itself meanwhile.
     pub renaming: Option<(String, Input)>,
+    /// The name the rename started from: Enter on it unchanged renames nothing.
+    rename_from: String,
     pub help: bool,
     pub mode: ViewMode,
     pub collapsed: HashSet<GroupKey>,
@@ -266,6 +269,10 @@ pub struct App {
     pub tick: u64,
     /// Rows a page key moves; the event loop sets it from the list height.
     pub page: usize,
+    /// The terminal's width, which the prompt and reply wrap at; the event loop sets it.
+    pub width: u16,
+    /// The header's pool line, once the pool answered.
+    pub pool: Option<super::pool::Pool>,
     /// Claude Code's version on this machine, until the snapshot reports one.
     pub local_cc: Option<String>,
     /// The input was just cleared with Esc Esc (ctrl+y brings it back).
@@ -325,12 +332,15 @@ impl App {
             input_images: Vec::new(),
             reply_images: Vec::new(),
             renaming: None,
+            rename_from: String::new(),
             help: false,
             mode: ViewMode::default(),
             collapsed: HashSet::new(),
             status: None,
             tick: 0,
             page: 10,
+            width: 80,
+            pool: None,
             local_cc: None,
             cleared: false,
             opening: None,
@@ -988,7 +998,7 @@ impl App {
                 else {
                     return Action::None;
                 };
-                if name.is_empty() || name == s.info.name {
+                if name.is_empty() || name == s.info.name || name == self.rename_from.trim() {
                     return Action::None;
                 }
                 self.pending.names.insert(id, (name.clone(), now));
@@ -1027,6 +1037,7 @@ impl App {
                 self.reply.clear();
                 Action::Reply(s, text, images)
             }
+            KeyCode::Up | KeyCode::Down if self.arrow_in_text(key) => Action::None,
             KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => return None,
             KeyCode::Char('x' | 't') if ctrl => return None,
             KeyCode::Char(c) if !ctrl && !alt => {
@@ -1050,6 +1061,28 @@ impl App {
         }
         let paste = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('v');
         paste.then_some(Action::PasteImage)
+    }
+
+    /// A plain ↑/↓ moves the cursor between the rows of a prompt or reply that spans several
+    /// (lines or wrapped rows), as in Claude Code; on its first row ↑, and on its last row ↓,
+    /// go to the list instead (where Claude Code goes to its history). Whether it moved.
+    fn arrow_in_text(&mut self, key: KeyEvent) -> bool {
+        if !key.modifiers.is_empty() || self.finding || self.renaming.is_some() {
+            return false;
+        }
+        let (input, room) = if self.peek {
+            (
+                &mut self.reply,
+                super::ui::input_room(super::ui::peek_inner(self.width)),
+            )
+        } else {
+            (&mut self.input, super::ui::input_room(self.width))
+        };
+        match key.code {
+            KeyCode::Up => input.up(room),
+            KeyCode::Down => input.down(room),
+            _ => false,
+        }
     }
 
     /// Readline-style editing of the active field; `None` when `key` is not an edit.
@@ -1181,6 +1214,9 @@ impl App {
                 return a;
             }
         }
+        if self.arrow_in_text(key) {
+            return Action::None;
+        }
         if self.mode == ViewMode::Machines {
             return self.machines_key(key, now, second_esc);
         }
@@ -1195,7 +1231,9 @@ impl App {
                 if let Some(s) = self.selected_session() {
                     let mut name = Input::default();
                     name.set(&s.info.name);
-                    self.renaming = Some((s.info.session_id.clone(), name));
+                    let (id, from) = (s.info.session_id.clone(), s.info.name.clone());
+                    self.renaming = Some((id, name));
+                    self.rename_from = from;
                     self.peek = false;
                     self.help = false;
                 }
@@ -2195,6 +2233,59 @@ mod tests {
         assert_eq!(a.handle_key(key(KeyCode::Esc), now), Action::Quit);
     }
 
+    /// `a.snap` with session `id` changed by `f`.
+    fn changed(a: &App, id: &str, f: impl Fn(&mut SessionInfo)) -> Snapshot {
+        let mut snap = a.snap.clone();
+        for s in &mut snap.sessions {
+            if s.info.session_id == id {
+                f(&mut s.info);
+            }
+        }
+        snap
+    }
+
+    #[test]
+    fn a_session_renaming_itself_leaves_the_name_being_typed_alone() {
+        let (mut a, now) = (app(), Instant::now());
+        a.select(&RowId::session("2"));
+        a.handle_key(ctrl('r'), now);
+        type_text(&mut a, "-mine", now);
+        a.handle_key(key(KeyCode::Left), now);
+        let typing = a.renaming.clone();
+        // The session names itself meanwhile, and a later snapshot moves it to the top of
+        // another group: the rename stays on it, text and cursor as they were.
+        a.set_snapshot(changed(&a, "2", |i| i.name = "auto title".into()));
+        assert_eq!(a.renaming, typing);
+        a.set_snapshot(changed(&a, "2", |i| {
+            i.state = SessionState::Blocked;
+            i.started_at = Some(99);
+        }));
+        assert_eq!(a.renaming, typing);
+        assert_eq!(a.selected, sid("2"));
+        // Enter: the typed name wins, and stale snapshots do not bring the other back.
+        let act = a.handle_key(key(KeyCode::Enter), now);
+        assert!(matches!(&act, Action::Rename(s, n) if s.info.session_id == "2" && n == "w1-mine"));
+        a.set_snapshot(changed(&a, "2", |i| i.name = "auto title".into()));
+        assert_eq!(a.snap.sessions[1].info.name, "w1-mine");
+    }
+
+    #[test]
+    fn esc_shows_the_name_the_session_has_now() {
+        let (mut a, now) = (app(), Instant::now());
+        a.select(&RowId::session("2"));
+        a.handle_key(ctrl('r'), now);
+        type_text(&mut a, "zzz", now);
+        a.set_snapshot(changed(&a, "2", |i| i.name = "auto title".into()));
+        a.handle_key(key(KeyCode::Esc), now);
+        assert!(a.renaming.is_none());
+        assert_eq!(a.snap.sessions[1].info.name, "auto title");
+        // Enter on a name left as it was renames nothing, even when the session renamed itself.
+        a.handle_key(ctrl('r'), now);
+        a.set_snapshot(changed(&a, "2", |i| i.name = "newer title".into()));
+        assert_eq!(a.handle_key(key(KeyCode::Enter), now), Action::None);
+        assert_eq!(a.snap.sessions[1].info.name, "newer title");
+    }
+
     #[test]
     fn shift_arrows_swap_order_stamps_within_a_group() {
         let (mut a, now) = (app(), Instant::now());
@@ -2524,6 +2615,71 @@ mod tests {
         snap.sessions.push(s);
         a.set_snapshot(snap);
         assert_eq!(a.selected, sid("new"));
+    }
+
+    #[test]
+    fn arrows_move_between_the_lines_of_a_prompt_before_the_list() {
+        let (mut a, now) = (app(), Instant::now());
+        a.select(&RowId::session("3"));
+        a.paste("first line\nsecond", now);
+        // On the last line: ↑ moves the cursor up, keeping its column; the list stays.
+        a.handle_key(key(KeyCode::Up), now);
+        assert_eq!((a.input.cursor, a.selected.clone()), (6, sid("3")));
+        // On the first line ↑ moves the list, as Claude Code's goes to its history.
+        a.handle_key(key(KeyCode::Up), now);
+        assert_eq!(a.selected, sid("2"));
+        assert_eq!(a.input.cursor, 6);
+        a.handle_key(key(KeyCode::Down), now);
+        assert_eq!((a.input.cursor, a.selected.clone()), (17, sid("2")));
+        a.handle_key(key(KeyCode::Down), now);
+        assert_eq!(a.selected, sid("3"));
+        // Shift+↑ still reorders and ctrl+↑ still jumps groups, text or not.
+        assert!(matches!(
+            a.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT), now),
+            Action::Reorder(_)
+        ));
+        assert_eq!(a.input.cursor, 17);
+    }
+
+    #[test]
+    fn arrows_follow_wrapped_rows_and_a_single_row_leaves_them_to_the_list() {
+        let (mut a, now) = (app(), Instant::now());
+        a.width = 15; // 12 characters a row
+        a.select(&RowId::session("3"));
+        type_text(&mut a, "fix the slow login", now);
+        a.handle_key(key(KeyCode::Up), now);
+        assert_eq!(a.selected, sid("3"));
+        // `fix the ` / `slow login`: from column 10 of row two to the end of row one.
+        assert_eq!(a.input.cursor, 7);
+        // Wide enough for one row: ↑/↓ are the list's again.
+        a.width = 80;
+        a.handle_key(key(KeyCode::End), now);
+        a.handle_key(key(KeyCode::Up), now);
+        assert_eq!(a.selected, sid("2"));
+    }
+
+    #[test]
+    fn arrows_move_in_a_multi_line_reply_and_completions_keep_them() {
+        let (mut a, now) = (app(), Instant::now());
+        a.select(&RowId::session("2"));
+        a.handle_key(key(KeyCode::Char(' ')), now);
+        assert!(a.peek);
+        a.paste("yes\nand ship it", now);
+        a.handle_key(key(KeyCode::Up), now);
+        assert_eq!((a.reply.cursor, a.selected.clone()), (3, sid("2")));
+        a.handle_key(key(KeyCode::Down), now);
+        assert_eq!(a.reply.cursor, 7);
+        a.handle_key(key(KeyCode::Down), now);
+        assert_eq!(a.selected, sid("3"), "the last line hands ↓ to the list");
+        assert!(a.peek);
+
+        // Completions shown: ↑/↓ pick among them, even in a multi-line prompt.
+        let (mut a, now) = (app(), Instant::now());
+        a.paste("check this\n@", now);
+        assert!(!a.suggestions().is_empty());
+        let cursor = a.input.cursor;
+        a.handle_key(key(KeyCode::Down), now);
+        assert_eq!((a.sugg_index, a.input.cursor), (1, cursor));
     }
 
     #[test]

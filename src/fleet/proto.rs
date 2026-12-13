@@ -236,6 +236,10 @@ pub struct PrInfo {
     pub checks_passed: u32,
     pub checks_failed: u32,
     pub checks_pending: u32,
+    /// Why `title` and `state` are unknown when looking them up failed (`gh not signed in`,
+    /// `rate limited`, `not found`…); empty otherwise, including while a lookup is pending.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub lookup_error: String,
 }
 
 /// One Claude Code session on one machine. `session_id` is the identity; `job_id` is only valid
