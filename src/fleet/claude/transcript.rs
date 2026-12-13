@@ -417,10 +417,21 @@ pub fn entry(line: &str, offset: u64, agent_id: Option<&str>) -> Option<Transcri
         return None;
     }
     let flag = |k: &str| row.get(k).and_then(Value::as_bool) == Some(true);
-    if flag("isMeta") || (agent_id.is_none() && flag("isSidechain")) {
+    let content = row.pointer("/message/content")?;
+    let origin = row
+        .pointer("/origin/kind")
+        .or_else(|| row.get("origin"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    // Meta rows are Claude Code's own, not the user's: all are skipped but a task notification
+    // (subagent transcripts mark every one meta), which says a background task has finished.
+    let meta = flag("isMeta");
+    if meta && !is_task_notification(origin.as_deref(), content) {
         return None;
     }
-    let content = row.pointer("/message/content")?;
+    if agent_id.is_none() && flag("isSidechain") {
+        return None;
+    }
     let mut blocks = Vec::new();
     match content {
         Value::String(s) if !s.trim().is_empty() => {
@@ -489,7 +500,26 @@ pub fn entry(line: &str, offset: u64, agent_id: Option<&str>) -> Option<Transcri
         role: role.to_owned(),
         agent_id: agent_id.map(str::to_owned).or_else(|| str_of("agentId")),
         blocks,
+        origin,
+        prompt_source: str_of("promptSource"),
+        meta,
     })
+}
+
+/// Whether a row is a `<task-notification>`: its origin says so, or its text (a string or the
+/// first text block) starts with the tag.
+fn is_task_notification(origin: Option<&str>, content: &Value) -> bool {
+    let text = match content {
+        Value::String(s) => Some(s.as_str()),
+        Value::Array(parts) => parts
+            .iter()
+            .find(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str),
+        _ => None,
+    };
+    origin == Some("task-notification")
+        || text.is_some_and(|t| t.trim_start().starts_with("<task-notification>"))
 }
 
 /// Anonymised transcript lines in Claude Code's shapes, for tests here and the mobile fixtures.
@@ -774,6 +804,53 @@ mod tests {
         let reset = page_after(&p, 1 << 30, None, None).unwrap();
         assert!(reset.reset);
         assert_eq!(reset.entries.len(), 2);
+    }
+
+    #[test]
+    fn task_notification_meta_rows_are_kept_and_marked() {
+        let by_origin = r#"{"type":"user","isMeta":true,"uuid":"n1","origin":{"kind":"task-notification"},"promptSource":"system","message":{"role":"user","content":"Task done"}}"#;
+        let e = entry(by_origin, 0, Some("a1")).unwrap();
+        assert!(e.meta);
+        assert_eq!(e.origin.as_deref(), Some("task-notification"));
+        assert_eq!(e.prompt_source.as_deref(), Some("system"));
+        let by_text = r#"{"type":"user","isMeta":true,"uuid":"n2","message":{"role":"user","content":[{"type":"text","text":"  <task-notification><task-id>t1</task-id></task-notification>"}]}}"#;
+        let e = entry(by_text, 0, None).unwrap();
+        assert!(e.meta);
+        assert_eq!(e.origin, None);
+        let as_string = r#"{"type":"user","isMeta":true,"uuid":"n3","message":{"role":"user","content":"<task-notification>x</task-notification>"}}"#;
+        assert!(entry(as_string, 0, None).unwrap().meta);
+        // A plain-string origin is taken as it is.
+        let plain =
+            r#"{"type":"user","uuid":"p","origin":"cli","message":{"role":"user","content":"hi"}}"#;
+        let e = entry(plain, 0, None).unwrap();
+        assert_eq!(e.origin.as_deref(), Some("cli"));
+        assert!(!e.meta);
+        for l in [by_origin, by_text, as_string] {
+            assert!(may_be_message(l.as_bytes()), "{l}");
+        }
+    }
+
+    #[test]
+    fn other_meta_rows_are_dropped() {
+        let rows = [
+            r#"{"type":"user","isMeta":true,"uuid":"m","message":{"role":"user","content":"<local-command-caveat>"}}"#,
+            r#"{"type":"user","isMeta":true,"uuid":"m","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"note <task-notification>"}]}}"#,
+        ];
+        for l in rows {
+            assert!(entry(l, 0, None).is_none(), "{l}");
+            assert!(entry(l, 0, Some("a1")).is_none(), "{l}");
+        }
+        // An ordinary row says nothing about origin, source or meta on the wire.
+        let e = entry(
+            r#"{"type":"user","uuid":"u","message":{"content":"hi"}}"#,
+            0,
+            None,
+        )
+        .unwrap();
+        let v = serde_json::to_value(&e).unwrap();
+        for k in ["origin", "prompt_source", "meta"] {
+            assert!(v.get(k).is_none(), "{k} was sent");
+        }
     }
 
     #[test]

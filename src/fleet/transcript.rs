@@ -28,6 +28,16 @@ pub struct TranscriptEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     pub blocks: Vec<Block>,
+    /// Where Claude Code says the row came from (its `origin.kind`, such as `task-notification`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Claude Code's `promptSource` for the row, when it names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_source: Option<String>,
+    /// A row Claude Code marks as meta (not typed by the user) that is still sent: only task
+    /// notifications, which tell a view a background task has finished.
+    #[serde(skip_serializing_if = "is_false")]
+    pub meta: bool,
 }
 
 /// A piece of a message. Strings are redacted and capped by the agent (`truncated` says so).
@@ -142,5 +152,27 @@ mod tests {
         assert!(p.entries.is_empty() && p.before.is_none() && !p.more && !p.reset);
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v, json!({"entries": [], "after": 10}));
+    }
+
+    #[test]
+    fn origin_prompt_source_and_meta_are_sent_only_when_set() {
+        let mut e = TranscriptEntry {
+            uuid: "u".into(),
+            role: "user".into(),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&e).unwrap();
+        for k in ["origin", "prompt_source", "meta"] {
+            assert!(v.get(k).is_none(), "{k} was sent");
+        }
+        e.origin = Some("task-notification".into());
+        e.prompt_source = Some("sdk".into());
+        e.meta = true;
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["origin"], "task-notification");
+        assert_eq!(v["prompt_source"], "sdk");
+        assert_eq!(v["meta"], true);
+        let back: TranscriptEntry = serde_json::from_value(v).unwrap();
+        assert_eq!(back, e);
     }
 }
