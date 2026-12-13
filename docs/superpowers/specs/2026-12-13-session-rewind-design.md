@@ -171,8 +171,10 @@ it with its usual "does not support this command").
       "images": 0,
       "files": ["src/auth.rs", "tests/redirect.rs"],
       "conversation": true,
+      "conversation_unavailable": null,
       "code": true,
-      "code_unavailable": null
+      "code_unavailable": null,
+      "uncovered": []
     }
   ]
 }
@@ -187,9 +189,20 @@ it with its usual "does not support this command").
   Instead each tracked file's state at the prompt (its backup in that prompt's snapshot, or for
   a file first tracked later, its first backup) is compared with the file on disk; files and
   backups are hashed once each.
-- `conversation` is false for the first prompt (no row to cut at).
+- `conversation` is false, with a reason in `conversation_unavailable`, for the first prompt (no
+  row to cut at) and for prompts from before the last compaction (below).
 - `code` is false, with a reason in `code_unavailable`, when Claude Code has no snapshot of that
-  prompt, it is older than the last 100 snapshots, or a backup it needs is gone (swept).
+  prompt, it is older than the last 100 snapshots, a backup it needs is gone (swept), or it is
+  from before the last compaction.
+- `uncovered`: the paths of `files` a safety ref would not hold: outside the session's git
+  checkout, or all of them when there is none (or git cannot read it). The confirm step warns
+  about these.
+- **Compaction.** Claude Code resumes a compacted session from its compaction on, and both flags
+  refuse an older message: `--rewind-files` with "is not a user message in this session",
+  `--resume-session-at` with "No message found" (checked on 2.1.346 with a throwaway session
+  compacted by `/compact`; a prompt after the compaction rewound normally). The points before
+  the last compaction stay in the timeline (the transcript still shows them) but can't be chosen
+  for either mode.
 - `supported`/`unsupported`: the machine's Claude Code version is outside the tested range (or
   rewind is turned off); the reason is a sentence for the user.
 - `busy`: a turn is running; a rewind would be refused unless forced.
@@ -209,7 +222,8 @@ outcome; errors as `ok: false` and `error`):
   "prompt": "Fix the login redirect and add a test",
   "restore": ["src/auth.rs"],
   "delete": ["tests/redirect.rs"],
-  "safety_ref": "refs/pooltime/rewind/<session>/20261213T173012Z",
+  "uncovered": [],
+  "safety_ref": "refs/pooltime/rewind/<session>/20261213T173012.204Z",
   "safety_commit": "3f2c…",
   "restarted": true,
   "dry_run": false
@@ -219,15 +233,27 @@ outcome; errors as `ok: false` and `error`):
 - `prompt`: the chosen prompt's whole text (redacted, at most 64 KiB, `prompt_truncated` when
   cut) to put in the composer.
 - `restore` / `delete`: the files the code restore overwrites with their earlier content, or
-  deletes because they did not exist yet. With `dry_run` nothing happens and these are what
-  would happen (the confirm step); `safety_ref` is then `null`.
-- `safety_ref` / `safety_commit`: present when the folder is a git checkout with changes and the
-  mode touches code.
+  deletes because they did not exist yet (each list at most 200; the restore itself is not
+  limited). With `dry_run` nothing happens and these are what would happen (the confirm step);
+  `safety_ref` is then `null`. A dry run works on a busy session without `force`. For a real
+  rewind they are worked out again after the stop, since a forced turn may have edited files
+  until then.
+- `uncovered`: as in the points.
+- `safety_ref` / `safety_commit`: present when the mode touches code and the folder is a git
+  checkout with changes, or one of the files to restore or delete exists in it.
 - `restarted`: the session was running before and has been started again (or is still starting;
   it comes back idle at the cut). A session that was stopped stays stopped.
 
-The server waits up to 3 minutes for a rewind's answer (other commands: 1 minute), since stopping,
-restoring, cutting and restarting a long session can take a while.
+The agent's steps have a fixed budget (`claude::rewind::BUDGET`, 6 minutes: four `claude` calls
+of up to 20 s each before and at the stop, two git steps of up to 45 s, the two flags of up to
+90 s each, and the 10 s wait for the restart), and the server waits that budget plus a minute
+for the answer (`claude::rewind::ANSWER_WAIT`, other commands: 1 minute), so a slow rewind still
+reaches the view with its prompt instead of a timeout.
+
+**Errors.** Anything refused before the stop changed nothing. After the stop, a failed step's
+error says what was already done ("The files were restored", "Nothing was changed"), names the
+safety ref and its commit when one was made, and says whether the session was started again
+(when it was running before, it always is) or is stopped.
 
 **Transcripts after a rewind.** Pages and the live stream show only the live branch. When the
 conversation is rewound while a view streams it (by pooltime or by Esc Esc in a terminal), the
@@ -243,28 +269,36 @@ For `rewind` (all on the session's machine, in the session's folder):
 1. Find the job (`claude agents`), its folder and whether a turn is running.
 2. Check the Claude Code version against the tested range (`[rewind]` in `agent.toml` can widen
    it or turn rewind off).
-3. Validate `message_uuid`: a prompt of the live chain. Conversation modes need a row before it;
-   code modes need a usable snapshot. Refuse a running turn (working, blocked on a question,
-   subagents or background shells) unless `force`.
-4. Take the session's lock. Replies, stops and removals of that session wait for it (up to 30
+3. Take the session's lock. Replies, stops and removals of that session wait for it (up to 30
    seconds, then fail with "the session is being rewound"); a second rewind fails at once.
-5. Work out the plan: which tracked files differ from their state at the prompt (restore) and
-   which did not exist then (delete). `dry_run` answers with it here.
-6. Code modes, in a git checkout with changes: record everything in the work tree (tracked and
-   untracked, not ignored) as a commit through a temporary index, and point
-   `refs/pooltime/rewind/<session>/<UTC time>` at it. The real index and work tree are not
-   touched. `git stash create` was the first idea, but it leaves untracked files out, and those are
-   exactly the files a code restore deletes. Restore with `git checkout <ref> -- <path>` or `git
-   restore --source <ref> <path>`.
-7. `claude stop <job>`.
-8. Code modes: `--rewind-files` (before the cut: once the prompt is on a dead branch Claude Code
-   no longer accepts it). Check for `Files rewound`.
-9. Conversation modes: `--resume-session-at <parent> "/status"`. Then read the transcript again
-   and check that the live chain now ends past the cut, holds the parent and not the prompt, and
-   that no assistant row was written. A failed check is an error (with what was done so far).
-10. If the job was running before, `claude respawn <job>` (in the background after 10 seconds, as
-    a reply's restart does; the lock is held until it finishes).
-11. Answer with the outcome.
+4. Validate `message_uuid`: a prompt of the live chain, after the last compaction. Conversation
+   modes need a row before it (an id Claude Code wrote); code modes need a usable snapshot.
+5. Code modes: find the git checkout. "Not a git repository" means no safety ref; any other git
+   failure (git missing, a checkout git refuses to read, a timeout) stops the rewind here.
+6. Work out the plan: which tracked files differ from their state at the prompt (restore) and
+   which did not exist then (delete), and which of them a safety ref would not hold. `dry_run`
+   answers with it here.
+7. Refuse a running turn (working, blocked on a question, subagents or background shells) unless
+   `force`.
+8. `claude stop <job>`. From here on, a failure answers as in [Errors](#wire-format) and the job
+   is started again if it was running.
+9. Code modes: work the plan out again (nothing runs now). In a git checkout with changes, or
+   when a file to restore or delete exists in it: record the work tree (tracked and untracked
+   files, plus every file to restore or delete even when ignored, `git add -f`) as a commit
+   through a temporary index, and create `refs/pooltime/rewind/<session>/<UTC time with
+   milliseconds>` at it (`update-ref <name> <commit> ""`: created, never moved). The real index
+   and work tree are not touched. `git stash create` was the first idea, but it leaves untracked
+   files out, and those are exactly the files a code restore deletes; `git add -A` alone leaves
+   ignored ones out (`.env.local`). Restore with `git restore --source <ref> -- <path>`.
+10. Code modes: `--rewind-files` (before the cut: once the prompt is on a dead branch Claude
+    Code no longer accepts it). Check for `Files rewound`.
+11. Conversation modes: `--resume-session-at <parent> "/status"`. Then read the transcript again
+    and check that the live chain now ends past the cut, holds the parent and not the prompt, and
+    that no assistant row was written.
+12. If the job was running before, `claude respawn <job>`. The answer waits 10 seconds for it at
+    most (a long session takes longer to come back); the lock is held until the restart ends,
+    so a reply sent meanwhile waits for it.
+13. Answer with the outcome.
 
 `rewind-points` reads the transcript index (below) and the snapshot rows only; it runs no
 `claude` command except `claude agents` and the (cached) version check.
@@ -309,7 +343,10 @@ rows. Subagent files are not filtered (they have no rewinds).
   only reads the transcript and backups for the preview.
 - Before a code restore in a git checkout with changes, keep the work tree in a ref. Refs are
   never deleted by pooltime; `git for-each-ref refs/pooltime/rewind` lists them.
-- The session lock keeps a reply from waking the job between the stop and the cut.
+- The session lock keeps a reply from waking the job between the stop and the cut, or while it
+  restarts.
+- Nothing changes before the stop, so a forced rewind's turn cannot edit files after the safety
+  ref was made; the plan is worked out again after the stop.
 - Every step is checked; a failure stops the sequence and says which steps already ran.
 - The prompt text returned is redacted like transcripts.
 
@@ -333,6 +370,8 @@ The daily Claude Code compatibility job is the place to extend the range.
   restored. Snapshots are capped at 100 per session and swept with Claude Code's other session
   files (about 30 days by default). A code restore silently overwrites edits made outside Claude
   Code since the prompt; the confirm step's list and the safety ref cover that.
+- Prompts from before the last compaction cannot be rewound to, for either mode (Claude Code's
+  flags refuse them).
 - The first prompt cannot be rewound for the conversation (no row before it); start a new session
   with it instead.
 - A file touched only in a dead branch (after an earlier conversation-only rewind) is not

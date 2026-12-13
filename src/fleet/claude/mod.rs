@@ -31,7 +31,7 @@ use tokio::process::Command;
 pub use actions::Dispatched;
 pub use load::{sample_load, LoadSampler};
 
-const CLI_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const CLI_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug)]
 pub struct ClaudeCli {

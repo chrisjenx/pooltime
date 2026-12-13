@@ -644,16 +644,18 @@ async fn session_action(
         .ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, "no online machine has that session")
         })?;
-    // Stopping, restoring, cutting and restarting a long session takes a while.
+    // Stopping, restoring, cutting and restarting a long session takes a while: wait for the
+    // whole of the agent's budget for it, so the view gets the answer (and its prompt) rather
+    // than a timeout.
     let wait = match command {
-        Command::Rewind { dry_run: false, .. } => state.settings.command_wait * REWIND_WAIT_FACTOR,
+        Command::Rewind { dry_run: false, .. } => state
+            .settings
+            .command_wait
+            .max(crate::fleet::claude::rewind::ANSWER_WAIT),
         _ => state.settings.command_wait,
     };
     run_command_for(&state, machine, command, wait).await
 }
-
-/// A rewind waits this many times as long as other commands for its answer.
-const REWIND_WAIT_FACTOR: u32 = 3;
 
 /// Calls an admin may make on the pool this server runs in: its status and usage, signing
 /// accounts in, and inference ([`pool_inference`]).

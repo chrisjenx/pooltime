@@ -10,12 +10,9 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use tokio::sync::OwnedMutexGuard;
 
-/// How long a reply, stop or removal waits for a rewind of its session.
-pub const WAIT: Duration = if cfg!(test) {
-    Duration::from_secs(2)
-} else {
-    Duration::from_secs(30)
-};
+/// How long a reply, stop or removal waits for a rewind of its session (and the restart that
+/// ends it).
+pub const WAIT: Duration = Duration::from_secs(30);
 
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
@@ -29,9 +26,16 @@ fn lock_of(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 /// The session's lock, waiting up to [`WAIT`] for a rewind to finish.
 pub async fn wait(session_id: &str) -> Result<OwnedMutexGuard<()>> {
-    match tokio::time::timeout(WAIT, lock_of(session_id).lock_owned()).await {
+    wait_for(session_id, WAIT).await
+}
+
+async fn wait_for(session_id: &str, wait: Duration) -> Result<OwnedMutexGuard<()>> {
+    match tokio::time::timeout(wait, lock_of(session_id).lock_owned()).await {
         Ok(g) => Ok(g),
-        Err(_) => bail!("the session is being rewound; try again when that has finished"),
+        Err(_) => bail!(
+            "the session is being rewound (or restarted after a rewind); try again when that \
+             has finished"
+        ),
     }
 }
 
@@ -66,7 +70,10 @@ mod tests {
     #[tokio::test]
     async fn a_waiter_gives_up_with_a_clear_message() {
         let _g = take("lock-test-slow").unwrap();
-        let err = wait("lock-test-slow").await.unwrap_err().to_string();
+        let err = wait_for("lock-test-slow", Duration::from_millis(100))
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("being rewound"), "{err}");
     }
 }

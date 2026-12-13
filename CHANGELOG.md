@@ -32,11 +32,13 @@
   conversation, the code, or both. `GET /fleet/v1/sessions/{id}/rewind-points` lists the prompts
   of the live conversation with the files a code restore would change;
   `POST /fleet/v1/sessions/{id}/rewind` does it on the session's machine with Claude Code's own
-  `--rewind-files` and `--resume-session-at`, after keeping a git checkout's work tree in a
-  `refs/pooltime/rewind/…` safety ref, and answers with the prompt to edit and send. A running
-  turn needs `force`; replies to the session wait for the rewind. Tested with Claude Code 2.1.346
-  (`[rewind]` in `agent.toml` turns it off or allows other versions). The phone app's screens for
-  it come in a later release. See [docs/fleet.md](docs/fleet.md#rewinding-a-session).
+  `--rewind-files` and `--resume-session-at`, after stopping it and keeping a git checkout's work
+  tree (with any ignored files the restore touches) in a `refs/pooltime/rewind/…` safety ref, and
+  answers with the prompt to edit and send. A running turn needs `force`; replies to the session
+  wait for the rewind and the restart after it. If a step fails, the error says what was done and
+  names the safety ref. Prompts from before the last compaction can't be rewound to (Claude Code
+  refuses them). Tested with Claude Code 2.1.346 (`[rewind]` in `agent.toml` turns it off or
+  allows other versions). The phone app's screens for it come in a later release. See [docs/fleet.md](docs/fleet.md#rewinding-a-session).
 - Phone app: when the list and the detail sit side by side (an unfolded foldable, a tablet, a
   phone in landscape), a handle between them drags to make the conversation wider or the list
   wider. The list stays between 240 dp and whichever is smaller of 60 % of the width or what

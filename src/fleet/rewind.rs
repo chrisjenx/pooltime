@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_PREVIEW: usize = 300;
 /// Longest prompt text in a [`RewindOutcome`], in bytes.
 pub const MAX_PROMPT: usize = 64 * 1024;
-/// Most files listed per point or outcome.
+/// Most files listed per point or outcome (a restore itself is not limited).
 pub const MAX_FILES: usize = 200;
 
 /// What a rewind puts back, as in Claude Code's own rewind.
@@ -60,12 +60,19 @@ pub struct RewindPoint {
     /// Files a code restore to this point would overwrite or delete, relative to the session's
     /// folder (at most [`MAX_FILES`]).
     pub files: Vec<String>,
-    /// The conversation can be rewound to here (not the session's first prompt).
+    /// The conversation can be rewound to here; when not, `conversation_unavailable` says why
+    /// (the session's first prompt, or one from before a compaction).
     pub conversation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_unavailable: Option<String>,
     /// The code can be restored to here; when not, `code_unavailable` says why.
     pub code: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_unavailable: Option<String>,
+    /// Of `files`, those a safety ref would not hold: outside the session's git checkout (all
+    /// of them when there is none).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub uncovered: Vec<String>,
 }
 
 /// `GET /fleet/v1/sessions/{id}/rewind-points`.
@@ -114,6 +121,10 @@ pub struct RewindOutcome {
     /// Files deleted because they did not exist at the prompt.
     #[serde(default)]
     pub delete: Vec<String>,
+    /// Of `restore` and `delete`, those the safety ref does not hold (outside the git
+    /// checkout, or all of them when there is none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered: Vec<String>,
     /// The ref keeping the work tree as it was before the restore (a git checkout with changes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safety_ref: Option<String>,

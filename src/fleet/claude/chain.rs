@@ -59,6 +59,8 @@ pub enum Kind {
 pub struct Node {
     pub offset: u64,
     pub parent: Option<Id>,
+    /// The parent is the row before a compaction (`logicalParentUuid`), not a real parent.
+    pub logical: bool,
     pub kind: Kind,
 }
 
@@ -374,6 +376,7 @@ impl<'de> Deserialize<'de> for ContentHead {
 /// Text that marks a user row as Claude Code's own, not something the user typed.
 const NOT_TYPED: &[&str] = &[
     "<local-command-",
+    "<bash-input",
     "<command-name>",
     "<bash-stdout",
     "<bash-stderr",
@@ -431,18 +434,15 @@ fn node(line: &[u8], offset: u64) -> Option<(Id, Node, bool)> {
         Some("attachment") => (Kind::Other, false),
         _ => (Kind::Other, true),
     };
-    let parent = head
-        .parent
-        .0
-        .as_deref()
-        .or(head.logical_parent.0.as_deref())
-        .filter(|p| !p.is_empty())
-        .map(id_of);
+    let real = head.parent.0.as_deref().filter(|p| !p.is_empty());
+    let logical = head.logical_parent.0.as_deref().filter(|p| !p.is_empty());
+    let parent = real.or(logical).map(id_of);
     Some((
         id_of(uuid),
         Node {
             offset,
             parent,
+            logical: real.is_none() && logical.is_some(),
             kind,
         },
         anchor,
@@ -701,6 +701,24 @@ impl Index {
             .forks
             .iter()
             .any(|f| f.dead < after && after <= f.live)
+    }
+
+    /// The live chain's prompts, oldest first, each with whether a compaction lies between it
+    /// and the live end.
+    pub fn prompts_compacted(&self) -> Vec<(Id, Node, bool)> {
+        let mut out = Vec::new();
+        let mut crossed = false;
+        for id in &self.live.order {
+            let Some(n) = self.nodes.get(id) else {
+                continue;
+            };
+            if n.kind == Kind::Prompt {
+                out.push((*id, *n, crossed));
+            }
+            crossed |= n.logical;
+        }
+        out.reverse();
+        out
     }
 
     /// The live chain's prompts, oldest first.
@@ -1079,6 +1097,12 @@ mod tests {
         let (_d, _p, mut ix) = index(&rows);
         assert_eq!(live(&mut ix), [1, 2, 3, 4]);
         assert_eq!(ix.prompts().len(), 2);
+        let compacted: Vec<bool> = ix.prompts_compacted().iter().map(|p| p.2).collect();
+        assert_eq!(
+            compacted,
+            [true, false],
+            "the first prompt is from before the compaction"
+        );
     }
 
     #[test]
@@ -1087,6 +1111,8 @@ mod tests {
         no_origin.as_object_mut().unwrap().remove("origin");
         let mut command = prompt(3, Some(2), "<command-name>/usage</command-name>");
         command.as_object_mut().unwrap().remove("origin");
+        let mut bash = prompt(8, Some(7), "<bash-input>ls</bash-input>");
+        bash.as_object_mut().unwrap().remove("origin");
         let mut notification = prompt(4, Some(3), "<task-notification>done</task-notification>");
         notification["origin"] = serde_json::json!({"kind": "task-notification"});
         let mut meta = prompt(5, Some(4), "<local-command-caveat>");
@@ -1109,6 +1135,7 @@ mod tests {
             meta,
             summary,
             blocks,
+            bash,
         ];
         let (_d, _p, ix) = index(&rows);
         let prompts: Vec<Id> = ix.prompts().iter().map(|(id, _)| *id).collect();

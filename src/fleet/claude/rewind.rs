@@ -38,11 +38,32 @@ const MAX_SNAPSHOTS: usize = 100;
 /// Files hashed whole to compare; larger ones compare by size.
 const HASH_LIMIT: u64 = 32 << 20;
 /// How long one `claude -p` step may take (it loads the whole session).
-const STEP_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long a git step may take.
-const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const STEP_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a git step (finding the checkout, building the safety ref) may take.
+const GIT_TIMEOUT: Duration = Duration::from_secs(45);
+/// The longest a rewind runs before it answers: the `claude` calls before the stop (the
+/// version and up to two listings) and the stop itself (4 × the CLI timeout), finding the
+/// checkout and building the safety ref (2 × [`GIT_TIMEOUT`]), the two flags
+/// (2 × [`STEP_TIMEOUT`]) and the wait for the restart (on success, or the one that undoes the
+/// stop after a failure; never both). Keep in step with the steps in [`ClaudeCli::rewind`].
+pub const BUDGET: Duration = Duration::from_secs(
+    4 * super::CLI_TIMEOUT.as_secs()
+        + 2 * GIT_TIMEOUT.as_secs()
+        + 2 * STEP_TIMEOUT.as_secs()
+        + super::actions::RESTART_WAIT.as_secs()
+        + 1,
+);
+/// How long the fleet server waits for a rewind's answer: the agent's [`BUDGET`] and a margin
+/// for the command's delivery and the answer's trip back.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(BUDGET.as_secs() + 60);
 /// The local command that makes the conversation cut permanent with the fewest rows.
 pub const CUT_COMMAND: &str = "/status";
+/// Why a prompt from before the last compaction cannot be rewound to: Claude Code resumes a
+/// compacted session from its compaction on, and both flags refuse an older message
+/// (`--rewind-files`: "is not a user message in this session"; `--resume-session-at`: "No
+/// message found"). Checked on 2.1.346.
+const PRE_COMPACT: &str = "it is from before the conversation was compacted, and Claude Code \
+                           can only rewind to messages after the last compaction";
 
 /// Whether rewinds may run here (`[rewind]` in `agent.toml`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,6 +220,8 @@ pub struct Point {
     pub wire: RewindPoint,
     /// The row before it, where a conversation rewind cuts.
     pub parent_uuid: Option<String>,
+    /// Why the conversation cannot be rewound here, when it cannot.
+    pub conversation_unavailable: Option<String>,
     /// Its whole text (redacted, capped), for the composer.
     pub prompt: String,
     pub prompt_truncated: bool,
@@ -312,10 +335,10 @@ pub fn survey(
     let locked = chain::open(transcript).context("read the transcript")?;
     let (prompts, history_rows) = {
         let ix = locked.get();
-        (ix.prompts(), ix.history().to_vec())
+        (ix.prompts_compacted(), ix.history().to_vec())
     };
     let history = read_history(transcript, &history_rows);
-    let offsets: Vec<u64> = prompts.iter().map(|(_, n)| n.offset).collect();
+    let offsets: Vec<u64> = prompts.iter().map(|(_, n, _)| n.offset).collect();
     let rows = read_lines(transcript, &offsets);
     if rows.len() != prompts.len() {
         bail!("the transcript changed while it was read; try again");
@@ -329,7 +352,7 @@ pub fn survey(
     // Each prompt's snapshot with the files first tracked during its turn.
     let snaps: Vec<Option<HashMap<String, Backup>>> = prompts
         .iter()
-        .map(|(id, _)| {
+        .map(|(id, _, _)| {
             let deltas = history.deltas.get(id);
             let mut s = history.snapshots.get(id).cloned();
             if let Some(d) = deltas {
@@ -360,11 +383,25 @@ pub fn survey(
         let text = redact(&raw);
         let (preview, truncated) = cap_chars(text.trim(), MAX_PREVIEW);
         let (prompt, prompt_truncated) = cap_bytes(&text, MAX_PROMPT);
-        let parent_uuid = str_of("parentUuid").filter(|p| !p.is_empty());
+        // Only an id Claude Code wrote is passed to its flags.
+        let parent_uuid = str_of("parentUuid").filter(|p| valid_job_id(p));
+        let compacted = prompts[i].2;
+        let conversation_unavailable = if compacted {
+            Some(PRE_COMPACT.to_owned())
+        } else if parent_uuid.is_none() {
+            Some(
+                "it is the session's first message: start a new session with it instead (its \
+                 code can be restored)"
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
         let uuid = str_of("uuid").unwrap_or_default();
 
         let mut targets = Vec::new();
         let code = match &snaps[i] {
+            _ if compacted => Err(PRE_COMPACT.to_owned()),
             None => Err("Claude Code has no file snapshot for this message".to_owned()),
             Some(_) if !history.snapshots.contains_key(&prompts[i].0) => {
                 Err("Claude Code has no file snapshot for this message".to_owned())
@@ -428,11 +465,14 @@ pub fn survey(
                 truncated,
                 images,
                 files,
-                conversation: parent_uuid.is_some(),
+                conversation: conversation_unavailable.is_none(),
+                conversation_unavailable: conversation_unavailable.clone(),
                 code: code.is_ok(),
                 code_unavailable: code.err(),
+                uncovered: Vec::new(),
             },
             parent_uuid,
+            conversation_unavailable,
             prompt,
             prompt_truncated,
             restore,
@@ -448,21 +488,95 @@ pub fn survey(
     Ok(points)
 }
 
-/// Keep the work tree of `dir`'s git checkout (tracked and untracked files, not ignored ones) in
-/// a commit under `refs/pooltime/rewind/<session>/<time>`, when it has changes. The checkout's
-/// own index and files are not touched: the commit is built in a temporary index.
-pub fn safety_ref(dir: &Path, session_id: &str) -> Result<Option<(String, String)>> {
+/// Whether git's complaint means "this is not a git checkout" (as opposed to git failing): git
+/// says `not a git repository (or any of the parent directories)`, or `(or any parent up to
+/// mount point …)`. A broken checkout (`not a git repository: <path>`) is a failure.
+fn not_a_repo(stderr: &str) -> bool {
+    stderr.contains("not a git repository (or any")
+}
+
+/// The top folder of the git checkout `dir` is in; `None` when it is in none. Any other failure
+/// (git missing, a checkout git refuses to read, a timeout) is an error, so a code restore stops
+/// before anything changes instead of going ahead without a safety ref.
+pub fn checkout_top(dir: &Path) -> Result<Option<PathBuf>> {
+    let out = crate::fleet::git::git(dir, &["rev-parse", "--show-toplevel"])
+        .context("running git to find the checkout (is git installed?)")?;
+    if out.status.success() {
+        let top = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if top.is_empty() {
+            bail!("git did not name the checkout's top folder");
+        }
+        return Ok(Some(PathBuf::from(top)));
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if not_a_repo(&err) {
+        return Ok(None);
+    }
+    bail!(
+        "git could not read the checkout: {}",
+        err.lines().next().unwrap_or("").trim()
+    )
+}
+
+/// `tracking` (a file history path, relative to the session's folder `cwd`) relative to `top`,
+/// when it is inside it. Only its folder is resolved, so a symlink is the link itself.
+fn inside(top: &Path, cwd: &Path, tracking: &str) -> Option<String> {
+    let p = Path::new(tracking);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    };
+    let name = abs.file_name()?.to_owned();
+    let parent = abs.parent()?;
+    let parent = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    let top = top.canonicalize().unwrap_or_else(|_| top.to_path_buf());
+    let rel = parent.join(name);
+    let rel = rel.strip_prefix(&top).ok()?;
+    let rel = rel.to_string_lossy().into_owned();
+    (!rel.is_empty() && !rel.split('/').any(|c| c == "..")).then_some(rel)
+}
+
+/// The paths of `files` a safety ref of the checkout at `top` would not hold: every one when
+/// there is no checkout, else those outside it.
+pub fn uncovered(top: Option<&Path>, cwd: &Path, files: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = files
+        .iter()
+        .filter(|f| top.is_none_or(|t| inside(t, cwd, f).is_none()))
+        .cloned()
+        .collect();
+    out.sort();
+    out.truncate(MAX_FILES);
+    out
+}
+
+/// Keep the work tree of the git checkout at `top` in a commit under
+/// `refs/pooltime/rewind/<session>/<time>`: tracked and untracked files, plus `files` (the
+/// paths a code restore will overwrite or delete, relative to the session's folder `cwd`) even
+/// when they are ignored. Made when the checkout has changes or one of `files` exists in it.
+/// The checkout's own index and files are not touched: the commit is built in a temporary
+/// index, and the ref is only ever created, never moved.
+pub fn safety_ref(
+    top: &Path,
+    cwd: &Path,
+    session_id: &str,
+    files: &[String],
+) -> Result<Option<(String, String)>> {
     use crate::fleet::git::{command, git_out};
     if !valid_job_id(session_id) {
         bail!("not a session id");
     }
-    let Some(top) = git_out(dir, &["rev-parse", "--show-toplevel"]) else {
-        return Ok(None); // not a git checkout
-    };
-    let top = PathBuf::from(top.trim());
+    let top = top.to_path_buf();
     let status =
         git_out(&top, &["status", "--porcelain", "--untracked-files=all"]).context("git status")?;
-    if status.trim().is_empty() {
+    let forced: Vec<String> = files
+        .iter()
+        .filter_map(|f| inside(&top, cwd, f))
+        .filter(|rel| std::fs::symlink_metadata(top.join(rel)).is_ok())
+        .collect();
+    if status.trim().is_empty() && forced.is_empty() {
         return Ok(None);
     }
     let tmp = tempfile::tempdir().context("a temporary index")?;
@@ -506,6 +620,12 @@ pub fn safety_ref(dir: &Path, session_id: &str) -> Result<Option<(String, String
         };
     }
     run(&["add", "-A", "--", "."])?;
+    // Ignored files the restore will overwrite or delete (`.env.local`, say) go in too.
+    for chunk in forced.chunks(100) {
+        let mut args = vec!["add", "-f", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        run(&args)?;
+    }
     let tree = run(&["write-tree"])?;
     let stamp = time::OffsetDateTime::now_utc();
     let msg = format!("pooltime: work tree before rewinding session {session_id}");
@@ -514,16 +634,52 @@ pub fn safety_ref(dir: &Path, session_id: &str) -> Result<Option<(String, String
         None => run(&["commit-tree", &tree, "-m", &msg])?,
     };
     let name = format!(
-        "refs/pooltime/rewind/{session_id}/{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        "refs/pooltime/rewind/{session_id}/{:04}{:02}{:02}T{:02}{:02}{:02}.{:03}Z",
         stamp.year(),
         u8::from(stamp.month()),
         stamp.day(),
         stamp.hour(),
         stamp.minute(),
-        stamp.second()
+        stamp.second(),
+        stamp.millisecond()
     );
-    run(&["update-ref", &name, &commit])?;
+    // The empty old value: create it, never move one that exists.
+    run(&["update-ref", &name, &commit, ""])?;
     Ok(Some((name, commit)))
+}
+
+/// What a rewind had done when a step after the stop failed, for its error.
+#[derive(Default)]
+struct Done {
+    safety: Option<(String, String)>,
+    files: bool,
+    cut: bool,
+}
+
+impl Done {
+    fn describe(&self, was_running: bool, restarted: bool) -> String {
+        let mut parts = Vec::new();
+        match (self.files, self.cut) {
+            (false, false) => parts.push("Nothing was changed".to_owned()),
+            (true, false) => parts.push("The files were restored".to_owned()),
+            (false, true) => parts.push("The conversation cut was written".to_owned()),
+            (true, true) => {
+                parts.push("The files were restored and the conversation cut written".to_owned())
+            }
+        }
+        if let Some((r, c)) = &self.safety {
+            parts.push(format!("the work tree from before is kept in {r} ({c})"));
+        }
+        parts.push(
+            match (was_running, restarted) {
+                (true, true) => "the session was started again",
+                (true, false) => "the session is stopped (it starts with the next reply)",
+                (false, _) => "the session is stopped, as it was",
+            }
+            .to_owned(),
+        );
+        format!("{}.", parts.join("; "))
+    }
 }
 
 fn first_line(s: &str) -> &str {
@@ -578,11 +734,25 @@ impl ClaudeCli {
         tokio::task::spawn_blocking(move || survey(&dir, &sid, &t, &c)).await?
     }
 
+    /// The checkout `dir` is in, off the async workers and within [`GIT_TIMEOUT`].
+    async fn git_top(&self, dir: &Path) -> Result<Option<PathBuf>> {
+        let d = dir.to_path_buf();
+        tokio::time::timeout(
+            GIT_TIMEOUT,
+            tokio::task::spawn_blocking(move || checkout_top(&d)),
+        )
+        .await
+        .map_err(|_| anyhow!("git took too long to find the checkout"))?
+        .context("finding the checkout")?
+    }
+
     /// The prompts `session_id` can be rewound to.
     pub async fn rewind_points(&self, session_id: &str, gate: &Gate) -> Result<RewindPoints> {
         let version = self.version().await;
         let (row, _, cwd, transcript) = self.rewind_target(session_id).await?;
         let points = self.survey_of(session_id, &transcript, &cwd).await?;
+        // A checkout git cannot read counts as none: nothing would be kept.
+        let top = self.git_top(&cwd).await.ok().flatten();
         let support = supported(version.as_deref(), gate);
         Ok(RewindPoints {
             session_id: session_id.to_owned(),
@@ -590,11 +760,21 @@ impl ClaudeCli {
             unsupported: support.err(),
             cc_version: version,
             busy: busy(&row),
-            points: points.into_iter().map(|p| p.wire).collect(),
+            points: points
+                .into_iter()
+                .map(|p| {
+                    let changed: Vec<String> = p.restore.iter().chain(&p.delete).cloned().collect();
+                    let mut w = p.wire;
+                    w.uncovered = uncovered(top.as_deref(), &cwd, &changed);
+                    w
+                })
+                .collect(),
         })
     }
 
-    /// Rewind `session_id` to the prompt `req.message_uuid` (see the module docs).
+    /// Rewind `session_id` to the prompt `req.message_uuid` (see the module docs). Nothing
+    /// changes before the session is stopped; after that, a failed step leaves the error saying
+    /// what was done, where the safety ref is, and whether the session runs again.
     pub async fn rewind(
         &self,
         session_id: &str,
@@ -606,26 +786,21 @@ impl ClaudeCli {
         if !valid_job_id(&req.message_uuid) {
             bail!("not a message id");
         }
-        // Held until the session is back, so nothing wakes it between the stop and the cut.
-        let _lock = if req.dry_run {
+        // Held until the session is back (to the end of its restart), so nothing wakes it
+        // between the stop and the cut, or while it restarts.
+        let lock = if req.dry_run {
             None
         } else {
             Some(super::lock::take(session_id)?)
         };
         let (row, running, cwd, transcript) = self.rewind_target(session_id).await?;
-        let points = self.survey_of(session_id, &transcript, &cwd).await?;
-        let point = points
-            .iter()
-            .find(|p| p.wire.uuid == req.message_uuid)
-            .cloned()
-            .ok_or_else(|| {
-                anyhow!("that message is not one of the session's prompts (or was rewound away)")
-            })?;
-        if req.mode.conversation() && point.parent_uuid.is_none() {
-            bail!(
-                "the conversation cannot be rewound to its first message; start a new session \
-                 with it instead (the code can be)"
-            );
+        let point = self
+            .point_of(session_id, &transcript, &cwd, &req.message_uuid)
+            .await?;
+        if req.mode.conversation() {
+            if let Some(why) = &point.conversation_unavailable {
+                bail!("the conversation cannot be rewound to that message: {why}");
+            }
         }
         if req.mode.code() && !point.wire.code {
             bail!(
@@ -637,55 +812,131 @@ impl ClaudeCli {
                     .unwrap_or("no snapshot")
             );
         }
+        // Before anything stops: a checkout git cannot read must not mean "no safety ref".
+        let top = if req.mode.code() {
+            self.git_top(&cwd).await?
+        } else {
+            None
+        };
+        let mut outcome = RewindOutcome {
+            mode: req.mode,
+            message_uuid: req.message_uuid.clone(),
+            prompt: point.prompt.clone(),
+            prompt_truncated: point.prompt_truncated,
+            restore: Vec::new(),
+            delete: Vec::new(),
+            uncovered: Vec::new(),
+            safety_ref: None,
+            safety_commit: None,
+            restarted: false,
+            dry_run: req.dry_run,
+        };
+        if req.mode.code() {
+            fill_files(&mut outcome, &point, top.as_deref(), &cwd);
+        }
+        if req.dry_run {
+            return Ok(outcome);
+        }
         if busy(&row) && !req.force {
             bail!(
                 "the session is in the middle of a turn; a rewind would stop it (send force to \
                  rewind anyway)"
             );
         }
-        let mut outcome = RewindOutcome {
-            mode: req.mode,
-            message_uuid: req.message_uuid.clone(),
-            prompt: point.prompt.clone(),
-            prompt_truncated: point.prompt_truncated,
-            restore: if req.mode.code() {
-                point.restore.clone()
-            } else {
-                Vec::new()
-            },
-            delete: if req.mode.code() {
-                point.delete.clone()
-            } else {
-                Vec::new()
-            },
-            safety_ref: None,
-            safety_commit: None,
-            restarted: false,
-            dry_run: req.dry_run,
-        };
-        if req.dry_run {
-            return Ok(outcome);
-        }
-        if req.mode.code() {
-            let (dir, sid) = (cwd.clone(), session_id.to_owned());
-            let made = tokio::time::timeout(
-                GIT_TIMEOUT,
-                tokio::task::spawn_blocking(move || safety_ref(&dir, &sid)),
-            )
+        let job = row.job_id.clone();
+        self.stop(&job)
             .await
-            .map_err(|_| {
-                anyhow!("keeping the work tree in a safety ref took too long; nothing was changed")
-            })??
-            .context("keeping the work tree in a safety ref; nothing was changed")?;
-            if let Some((r, c)) = made {
-                outcome.safety_ref = Some(r);
-                outcome.safety_commit = Some(c);
+            .context("stopping the session (nothing was changed)")?;
+        let mut done = Done::default();
+        let steps = self
+            .rewind_stopped(
+                session_id,
+                req,
+                &cwd,
+                &transcript,
+                top.as_deref(),
+                &mut outcome,
+                &mut done,
+            )
+            .await;
+        let restarted = running && self.restart_after_rewind(&job, lock).await;
+        match steps {
+            Ok(()) => {
+                outcome.restarted = restarted;
+                Ok(outcome)
+            }
+            Err(e) => {
+                let what = done.describe(running, restarted);
+                tracing::warn!(session = %session_id, error = %format!("{e:#}"), %what, "a rewind failed");
+                Err(e.context(what))
             }
         }
-        let job = row.job_id.clone();
-        self.stop(&job).await.context("stopping the session")?;
-        let done = |steps: &str| format!("(done so far: {steps})");
+    }
+
+    /// The prompt `uuid` of the session's live conversation, as it stands now.
+    async fn point_of(
+        &self,
+        session_id: &str,
+        transcript: &Path,
+        cwd: &Path,
+        uuid: &str,
+    ) -> Result<Point> {
+        self.survey_of(session_id, transcript, cwd)
+            .await?
+            .into_iter()
+            .find(|p| p.wire.uuid == uuid)
+            .ok_or_else(|| {
+                anyhow!("that message is not one of the session's prompts (or was rewound away)")
+            })
+    }
+
+    /// The steps after the stop. Each that changes something records it in `done`.
+    #[allow(clippy::too_many_arguments)]
+    async fn rewind_stopped(
+        &self,
+        session_id: &str,
+        req: &RewindRequest,
+        cwd: &Path,
+        transcript: &Path,
+        top: Option<&Path>,
+        outcome: &mut RewindOutcome,
+        done: &mut Done,
+    ) -> Result<()> {
         if req.mode.code() {
+            // Read again now that nothing runs: a forced rewind's turn may have edited files
+            // until the stop.
+            let point = self
+                .point_of(session_id, transcript, cwd, &req.message_uuid)
+                .await?;
+            if !point.wire.code {
+                bail!(
+                    "the code cannot be restored to that message any more: {}",
+                    point
+                        .wire
+                        .code_unavailable
+                        .as_deref()
+                        .unwrap_or("no snapshot")
+                );
+            }
+            fill_files(outcome, &point, top, cwd);
+            if let Some(top) = top {
+                let changed: Vec<String> =
+                    point.restore.iter().chain(&point.delete).cloned().collect();
+                let (t, c, sid) = (top.to_path_buf(), cwd.to_path_buf(), session_id.to_owned());
+                let made = tokio::time::timeout(
+                    GIT_TIMEOUT,
+                    tokio::task::spawn_blocking(move || safety_ref(&t, &c, &sid, &changed)),
+                )
+                .await
+                .map_err(|_| anyhow!("keeping the work tree in a safety ref took too long"))?
+                .context("keeping the work tree in a safety ref")?
+                .context("keeping the work tree in a safety ref")?;
+                if let Some((r, c)) = made {
+                    outcome.safety_ref = Some(r.clone());
+                    outcome.safety_commit = Some(c.clone());
+                    done.safety = Some((r, c));
+                }
+            }
             let mut cli = self.clone();
             cli.env.insert(
                 "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
@@ -700,74 +951,78 @@ impl ClaudeCli {
                         "--rewind-files",
                         &req.message_uuid,
                     ],
-                    Some(&cwd),
+                    Some(cwd),
                     STEP_TIMEOUT,
                 )
                 .await
-                .with_context(|| format!("restoring the files {}", done("stopped")))?;
+                .context("restoring the files")?;
             if !out.contains("Files rewound") {
                 bail!(
-                    "Claude Code did not say it restored the files ({}) {}",
-                    first_line(&out),
-                    done("stopped")
+                    "Claude Code did not say it restored the files ({})",
+                    first_line(&out)
                 );
             }
+            done.files = true;
         }
         if req.mode.conversation() {
-            let parent = point.parent_uuid.as_deref().unwrap_or_default();
-            let before = std::fs::metadata(&transcript).map_or(0, |m| m.len());
-            let steps = if req.mode.code() {
-                "stopped, files restored"
-            } else {
-                "stopped"
+            let point = self
+                .point_of(session_id, transcript, cwd, &req.message_uuid)
+                .await?;
+            let Some(parent) = point.parent_uuid.clone() else {
+                bail!("the message has no row before it to cut at");
             };
+            let before = std::fs::metadata(transcript).map_or(0, |m| m.len());
             self.run_for(
                 &[
                     "-p",
                     "--resume",
                     session_id,
                     "--resume-session-at",
-                    parent,
+                    &parent,
                     CUT_COMMAND,
                 ],
-                Some(&cwd),
+                Some(cwd),
                 STEP_TIMEOUT,
             )
             .await
-            .with_context(|| format!("cutting the conversation {}", done(steps)))?;
+            .context("cutting the conversation")?;
             let (t, cut, prompt) = (
-                transcript.clone(),
-                chain::id_of(parent),
+                transcript.to_path_buf(),
+                chain::id_of(&parent),
                 chain::id_of(&req.message_uuid),
             );
-            let check = tokio::task::spawn_blocking(move || -> Result<()> {
+            let check = tokio::task::spawn_blocking(move || -> Result<(bool, bool)> {
                 let ix = chain::open(&t)?;
                 let ix = ix.get();
+                let wrote = ix.indexed_to() > before;
                 if ix.assistants_after(before) > 0 {
                     bail!("Claude Code answered instead of only cutting");
                 }
-                if !ix.on_chain(cut) || ix.on_chain(prompt) {
-                    bail!("the conversation does not end at the cut");
-                }
-                Ok(())
+                Ok((wrote, ix.on_chain(cut) && !ix.on_chain(prompt)))
             })
-            .await?;
-            check.with_context(|| format!("checking the cut {}", done(steps)))?;
+            .await??;
+            done.cut = check.0;
+            if !check.1 {
+                bail!("the conversation does not end at the cut");
+            }
         }
-        if running {
-            outcome.restarted = self.restart_after_rewind(&job).await;
-        }
-        Ok(outcome)
+        Ok(())
     }
 
     /// `claude respawn` the job, waiting a little for it (a long session takes a while to come
-    /// back; it carries on in the background). Whether it is coming back.
-    async fn restart_after_rewind(&self, job: &str) -> bool {
+    /// back; it carries on in the background, holding `lock` until it is done). Whether it is
+    /// coming back.
+    async fn restart_after_rewind(
+        &self,
+        job: &str,
+        lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> bool {
         let (cli, job) = (self.clone(), job.to_owned());
         let restart = tokio::spawn(async move {
             let res = cli
                 .run_for(&["respawn", &job], None, super::actions::RESTART_TIMEOUT)
                 .await;
+            drop(lock);
             if let Err(e) = &res {
                 tracing::warn!(job = %job, error = %format!("{e:#}"), "a rewound session did not restart; it starts with the next reply");
             }
@@ -778,6 +1033,15 @@ impl ClaudeCli {
             Err(_) => true,
         }
     }
+}
+
+/// Put `point`'s code changes in `outcome`: capped lists, and the paths a safety ref of `top`
+/// would not hold.
+fn fill_files(outcome: &mut RewindOutcome, point: &Point, top: Option<&Path>, cwd: &Path) {
+    let changed: Vec<String> = point.restore.iter().chain(&point.delete).cloned().collect();
+    outcome.restore = point.restore.iter().take(MAX_FILES).cloned().collect();
+    outcome.delete = point.delete.iter().take(MAX_FILES).cloned().collect();
+    outcome.uncovered = uncovered(top, cwd, &changed);
 }
 
 #[cfg(test)]

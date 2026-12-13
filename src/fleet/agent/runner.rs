@@ -576,7 +576,8 @@ async fn run_command(
         // a few at a time, however many views ask.
         command @ (Command::Transcript { .. }
         | Command::ListFiles { .. }
-        | Command::RewindPoints { .. }) => {
+        | Command::RewindPoints { .. }
+        | Command::Rewind { dry_run: true, .. }) => {
             let _permit = HEAVY_READS.acquire().await;
             handle(cfg, cli, command).await
         }
