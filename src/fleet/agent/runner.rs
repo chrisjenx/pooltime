@@ -735,14 +735,29 @@ async fn handle(
         }
         Command::ReadFile { path } => {
             let mut roots = super::files::roots(cfg);
-            // Plus the job folders of the sessions this machine reports now. An agent runs
-            // sessions in one Claude config dir; `job_roots` takes the dir, so more would each
-            // add their own.
-            match cli.job_ids().await {
-                Ok(ids) => roots.extend(super::files::job_roots(
-                    &cli.resolved_config_dir(),
-                    ids.iter().map(String::as_str),
-                )),
+            // Plus the job folders and working folders of the sessions this machine reports
+            // now. An agent runs sessions in one Claude config dir; `job_roots` takes the dir,
+            // so more would each add their own.
+            match cli.list_without_prs().await {
+                Ok(sessions) => {
+                    let config_dir = cli.resolved_config_dir();
+                    roots.extend(super::files::job_roots(
+                        &config_dir,
+                        sessions.iter().map(|s| s.job_id.as_str()),
+                    ));
+                    let protected = [
+                        config_dir,
+                        crate::config::Paths::resolve().home,
+                        state_dir(cfg),
+                    ];
+                    roots.extend(super::files::session_roots(
+                        sessions
+                            .iter()
+                            .flat_map(|s| [s.cwd.as_str(), s.project_dir.as_str()]),
+                        crate::config::home_dir().as_deref(),
+                        &protected,
+                    ));
+                }
                 Err(e) => tracing::warn!("claude agents failed: {e:#}"),
             }
             let path = path.clone();
