@@ -98,6 +98,12 @@ meanwhile). `pooltime service status` shows the supervisor and the worker genera
   and worker's versions.
 - A changed `port` or `host` needs `pooltime service install`: the supervisor keeps the socket it
   bound, so `service install` notices the change and does a full restart.
+- On macOS the service is an `Interactive` launchd job (`ProcessType`). launchd runs a job without
+  one at a lower priority, so on a Mac busy with builds the pool answered Claude Code behind them.
+  A service installed by an earlier release gets it from `pooltime service install` (the
+  definition changed: a full restart that waits for in-flight requests). `pooltime update` moves
+  the running supervisor onto the new binary in place, which keeps the settings launchd started
+  it with, so run `pooltime service install` once after it.
 
 **Re-running `pooltime service install`** over a running service does not stop it when it does not
 have to. If the definition it would write is byte-identical to the installed one (same binary path,

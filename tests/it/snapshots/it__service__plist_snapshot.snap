@@ -27,6 +27,8 @@ expression: "render_launchd_plist(Path::new(\"/usr/local/bin/pooltime\"), &fake_
   <integer>10</integer>
   <key>ExitTimeOut</key>
   <integer>600</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>StandardOutPath</key>
   <string>/Users/test/.pooltime/logs/daemon.out</string>
   <key>StandardErrorPath</key>

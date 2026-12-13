@@ -468,6 +468,15 @@ async fn only_prompts_of_the_live_conversation_are_accepted() {
         )
         .await
         .unwrap();
+    // The first rewind's restart holds the lock until it ends (slow on a loaded runner).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while crate::fleet::claude::lock::take(sid).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the restart never ended"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let err = fake
         .cli()
         .rewind(
