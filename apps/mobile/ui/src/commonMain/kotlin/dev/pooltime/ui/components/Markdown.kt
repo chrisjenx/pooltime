@@ -35,6 +35,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -320,7 +324,10 @@ fun CodeBlock(code: String, lang: String = "", maxLines: Int = Int.MAX_VALUE, on
     val clipboard = LocalClipboardManager.current
     val colors = LocalStatusColors.current
     val keyword = MaterialTheme.colorScheme.primary
-    val text = remember(code, lang, keyword, onLink) {
+    // Highlighted (and linked) off the main thread: a long block shows plain for a frame first, so
+    // opening a conversation full of code is not held up by it.
+    val text by produceState(AnnotatedString(code), code, lang, keyword, onLink) {
+        value = withContext(Dispatchers.Default) {
         val highlighted = buildAnnotatedString {
             for (t in highlight(code, lang)) {
                 when (t.kind) {
@@ -334,6 +341,7 @@ fun CodeBlock(code: String, lang: String = "", maxLines: Int = Int.MAX_VALUE, on
         }
         // Paths and URLs in commands and output open like any link.
         if (onLink != null) linkified(code, onLink, keyword, highlighted) else highlighted
+        }
     }
     Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerHighest, modifier = Modifier.fillMaxWidth()) {
         Column {

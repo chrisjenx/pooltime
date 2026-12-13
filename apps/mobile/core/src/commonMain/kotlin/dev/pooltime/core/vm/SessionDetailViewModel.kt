@@ -22,6 +22,7 @@ import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.drafts.insertOnOwnLine
 import dev.pooltime.core.drafts.removeOwnLine
 import dev.pooltime.core.util.debugLog
+import dev.pooltime.core.util.nowMs
 import dev.pooltime.core.transcript.Item
 import dev.pooltime.core.transcript.Suggestion
 import dev.pooltime.core.transcript.ToolCall
@@ -141,25 +142,43 @@ class SessionDetailViewModel(
     /** Questions and plans answered from here: hidden at once, whatever the transcript says next. */
     private val answered = MutableStateFlow<Set<String>>(emptySet())
 
-    val transcript: StateFlow<TranscriptUi> = combine(transcriptRepo.state, answered, repo.state) { t, done, sessions ->
-        Triple(t, done, sessions.snapshot?.sessions?.firstOrNull { it.sessionId == sessionId })
-    }
-        .map { (t, done, session) ->
-            val items = buildItems(t.entries)
-            // A pending question holds Claude Code's turn, but its job file often still says
-            // "working" (not "blocked"), so a running session counts too; a finished one does not.
-            val live = session?.let { needsInput(it) || it.state == SessionState.Working || it.state == SessionState.Unknown } ?: true
-            // Choices in plain text: only once the turn ended (the session waits, idles or is done).
-            val idle = session?.let { stateGroup(it) != Group.Working } ?: false
-            // A cached copy may be behind: no cards or chips from it until the server answers.
-            val question = openQuestion(items)?.takeIf { live && it.id !in done && !t.cached }
-            val plan = openPlan(items)?.takeIf { live && it.id !in done && !t.cached }
-            val subs = t.subagents.mapValues { (_, e) -> buildItems(e) }
+    /** Rows, subagent rows and parsed markdown: rebuilt only when entries change (not on every snapshot). */
+    private class Built(val items: List<Item>, val rows: List<Row>, val subagents: Map<String, List<Item>>, val markdown: Map<String, List<MdBlock>>)
+
+    private val built = transcriptRepo.state
+        .map { it.entries to it.subagents }
+        .distinctUntilChanged { a, b -> a.first === b.first && a.second === b.second }
+        .map { (entries, subagents) ->
+            val t0 = nowMs()
+            val items = buildItems(entries)
+            val subs = subagents.mapValues { (_, e) -> buildItems(e) }
+            val rows = groupTools(items)
+            val t1 = nowMs()
+            val md = markdownOf(items, subs)
+            if (entries.isNotEmpty()) debugLog("transcript rows: ${items.size} items built in ${t1 - t0} ms, markdown in ${nowMs() - t1} ms (off the main thread)")
+            Built(items, rows, subs, md)
+        }
+        .flowOn(Dispatchers.Default)
+
+    val transcript: StateFlow<TranscriptUi> = combine(transcriptRepo.state, built, answered, repo.state) { t, b, done, sessions ->
+        val session = sessions.snapshot?.sessions?.firstOrNull { it.sessionId == sessionId }
+        val items = b.items
+        // A pending question holds Claude Code's turn, but its job file often still says
+        // "working" (not "blocked"), so a running session counts too; a finished one does not.
+        val live = session?.let { needsInput(it) || it.state == SessionState.Working || it.state == SessionState.Unknown } ?: true
+        // Choices in plain text: only once the turn ended (the session waits, idles or is done).
+        val idle = session?.let { stateGroup(it) != Group.Working } ?: false
+        // A cached copy may be behind: no cards or chips from it until the server answers.
+        val question = openQuestion(items)?.takeIf { live && it.id !in done && !t.cached }
+        val plan = openPlan(items)?.takeIf { live && it.id !in done && !t.cached }
+        run {
+            val subs = b.subagents
+            val md = b.markdown
             TranscriptUi(
                 items = items,
-                rows = groupTools(items),
+                rows = b.rows,
                 subagents = subs,
-                markdown = markdownOf(items, subs),
+                markdown = md,
                 cached = t.cached,
                 working = session?.let(::runningTurn) == true && !t.cached,
                 live = session?.let(::pulses) == true,
@@ -175,6 +194,7 @@ class SessionDetailViewModel(
                 receivedAt = t.receivedAt,
             )
         }
+    }
         .distinctUntilChanged()
         .flowOn(Dispatchers.Default)
         .conflate()

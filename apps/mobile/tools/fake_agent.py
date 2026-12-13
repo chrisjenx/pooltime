@@ -32,7 +32,11 @@ Usage (a throwaway server; never point this at a real fleet):
                needs-input every ~45 s
   --set        primary (6 sessions, the default) or secondary (2 sessions), so two fake machines
                do not report the same sessions; choices (1 session: Claude listed options in text
-               and asks which, for the phone's choice chips and a long code line)
+               and asks which, for the phone's choice chips and a long code line); big (a session
+               with a long transcript (--big-entries, default 4000) for measuring how fast a session
+               opens, and one linking files of every kind: an HTML mock with its own stylesheet and
+               images, SVG, design files, paths with spaces, relative and ~/ paths, background tasks
+               and the harness's own messages)
 """
 
 import argparse
@@ -166,6 +170,18 @@ def load_or_join(args):
 # --------------------------------------------------------------------------------------------
 # Synthetic files
 # --------------------------------------------------------------------------------------------
+
+def solid_png(w, h, rgb):
+    """A plain w x h PNG of one colour."""
+    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+
+    def chunk(kind, data):
+        c = kind + data
+        return struct.pack(">I", len(data)) + c + struct.pack(">I", zlib.crc32(c) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
 
 def make_png(w=360, h=720):
     """A phone login screen mock, drawn pixel by pixel."""
@@ -313,9 +329,49 @@ Tone: short, friendly, no jargon.
 """
 
 
+MOCK_CSS = """body { font-family: system-ui, sans-serif; margin: 0; background: url(../img/paper.png); color: #1f2937; }
+.card { max-width: 30rem; margin: 2rem auto; padding: 1.5rem; background: white; border-radius: 1rem;
+        box-shadow: 0 8px 24px rgba(0,0,0,.12); }
+.hero { width: 100%; border-radius: .75rem; }
+.cta { display: inline-block; background: #c96442; color: white; padding: .75rem 1.25rem; border-radius: .5rem; }
+"""
+
+MOCK_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Checkout mock</title>
+  <link rel="stylesheet" href="styles/mock.css">
+  <script src="https://cdn.example.com/tailwind.js"></script>
+</head>
+<body>
+  <div class="card">
+    <img class="hero" src="img/hero.png" alt="hero">
+    <h1>Checkout</h1>
+    <p>Two steps. <img src="img/logo.svg" width="24" alt="logo"> Secure by default.</p>
+    <a class="cta" href="confirm.html">Pay now</a>
+    <p><a href="https://example.com/terms">Terms</a></p>
+  </div>
+</body>
+</html>
+"""
+
+CONFIRM_HTML = """<!doctype html><html><head><link rel="stylesheet" href="styles/mock.css"></head>
+<body><div class="card"><h1>Paid</h1><p>Back to <a href="checkout.html">checkout</a>.</p></div></body></html>
+"""
+
+LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="28" fill="#c96442"/>
+<path d="M18 34l9 9 19-21" stroke="white" stroke-width="6" fill="none"/></svg>
+"""
+
+PEN_JSON = json.dumps({"version": "2.1", "children": [{"type": "frame", "name": "Checkout", "width": 390, "height": 844,
+                       "children": [{"type": "text", "content": "Checkout"}, {"type": "rectangle", "fill": "#c96442"}]}]}, indent=2)
+
+
 class Files:
     def __init__(self):
         self._png = None
+        self.binary = {}
         self.text = {
             HOME + "/src/app/README.md": README,
             HOME + "/src/app/src/auth/redirect.ts": REDIRECT_TS,
@@ -323,6 +379,12 @@ class Files:
             HOME + "/src/api/src/limiter.rs": LIMITER_RS,
             HOME + "/src/site/public/index.html": INDEX_HTML,
             HOME + "/src/site/docs/onboarding.md": ONBOARDING_MD,
+            HOME + "/src/site/design/checkout.html": MOCK_HTML,
+            HOME + "/src/site/design/confirm.html": CONFIRM_HTML,
+            HOME + "/src/site/design/styles/mock.css": MOCK_CSS,
+            HOME + "/src/site/design/img/logo.svg": LOGO_SVG,
+            HOME + "/src/site/design/Checkout flow.pen": PEN_JSON,
+            HOME + "/src/site/design/notes with spaces.md": "# Notes\n\nSee [the mock](checkout.html) and the board `Checkout flow.pen`.\n",
         }
         self.listing = {
             "app": ["README.md", "package.json", "tsconfig.json", "docs/redirects.md",
@@ -342,10 +404,18 @@ class Files:
         return self._png
 
     def read(self, path, roots):
+        # The agent expands `~/` to its home, as the real one does.
+        if path == "~" or path.startswith("~/"):
+            path = HOME + path[1:]
         if not any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots):
             return None, f"{path} is not under this machine's repos, temp folders or session job folders"
         if path == HOME + "/src/app/docs/screens/login.png":
             return self.png(), None
+        if path in (HOME + "/src/site/design/img/hero.png", HOME + "/src/site/design/img/paper.png"):
+            return make_png(360, 160) if path.endswith("hero.png") else solid_png(32, 32, (238, 232, 220)), None
+        if path == HOME + "/src/site/design/hero.psd":
+            # Not a real PSD: a binary blob with its signature, as a stand-in.
+            return b"8BPS\x00\x01" + bytes(range(256)) * 64, None
         if path in self.text:
             return self.text[path].encode(), None
         return None, f"no file at {path}"
@@ -449,6 +519,14 @@ class Transcript:
         end = self.end if before is None else min(before, self.end)
         older = [e for e in self.entries if e["offset"] < end]
         keep = older[-limit:] if limit else older
+        # Like the real agent: a page stops growing past 256 KiB of entries.
+        size, cut = 0, len(keep)
+        for k in range(len(keep) - 1, -1, -1):
+            size += len(json.dumps(keep[k]))
+            if size > 256 * 1024 and k < len(keep) - 1:
+                break
+            cut = k
+        keep = keep[cut:]
         page = {"entries": keep, "after": end}
         if len(keep) < len(older):
             page["before"] = keep[0]["offset"] if keep else end
@@ -702,6 +780,83 @@ def transcript_short(seed, start, prompt, steps, outcome, error=None):
     return t
 
 
+BIG_ENTRIES = 4000
+
+LOREM = ("The limiter keeps one bucket per API key and refills it on every call, so a quiet key "
+         "never pays for a busy one. ")
+
+
+def transcript_big(seed, start):
+    """A long session (for measuring how fast one opens): BIG_ENTRIES entries of long markdown
+    answers with tables and code, tool calls with large results, background shells and subagents
+    with their notifications, and the harness's own user-turn messages. All made up."""
+    rnd = random.Random(seed)
+    t = Transcript(seed, start_ms=start - BIG_ENTRIES * 20_000)
+    i = 0
+    while t.n < BIG_ENTRIES:
+        i += 1
+        t.user(f"Step {i}: tighten the limiter for route group {i % 17} and show me what changed.", gap=20)
+        t.add("user", [text("<system-reminder>The task tools have not been used recently.</system-reminder>")], 1)
+        t.say(thinking("Look at the route table first, then the bucket sizes."), gap=3)
+        body = "\n\n".join([
+            f"## Round {i}",
+            LOREM * rnd.randint(3, 12),
+            "| Route | Burst | Per second |\n|---|---|---|\n" + "\n".join(f"| /v1/r{k} | {k * 3} | {k} |" for k in range(1, 9)),
+            "```rust\n" + LIMITER_RS[: rnd.randint(300, len(LIMITER_RS))] + "\n```",
+            f"- updated `src/routes/r{i % 17}.rs`\n- see {HOME}/src/api/docs/limits.md and docs/limits/r{i % 17}.md",
+        ])
+        t.say(text(body), gap=5)
+        t.tool("Read", {"file_path": f"{HOME}/src/api/src/routes/r{i % 17}.rs"}, cat_n(LIMITER_RS * rnd.randint(4, 20))[:16000])
+        t.tool("Bash", {"command": "cargo test -q", "description": "Run the tests"},
+               "\n".join(f"test limiter::case_{k} ... ok" for k in range(rnd.randint(20, 300)))[:16000])
+        if i % 9 == 0:
+            tid = t.tid()
+            task = f"bg{i:05d}x"
+            t.add("assistant", [tool_use(tid, "Bash", {"command": "cargo bench", "description": "Benchmark", "run_in_background": True})], 2)
+            t.add("user", [tool_result(tid, f"Command running in background with ID: {task}. Output is being written to: /tmp/claude-1000/tasks/{task}.output")], 1)
+            t.add("user", [text(f"<task-notification>\n<task-id>{task}</task-id>\n<tool-use-id>{tid}</tool-use-id>\n<status>completed</status>\n"
+                                f"<summary>Background command \"Benchmark\" completed (exit code 0)</summary>\n</task-notification>")], 40)
+    return t
+
+
+def transcript_files(seed, start):
+    """Files of every kind the phone should open: an HTML mock with its own stylesheet, images and
+    links, SVG, a design board with a space in its name, a Photoshop file, relative and ~/ paths,
+    a background shell with its notification and the harness's own messages."""
+    t = Transcript(seed, start_ms=start)
+    t.user("Make a checkout mock and export the hero for the design review.")
+    t.add("user", [text("<command-name>/design-review</command-name>\n<command-message>design-review</command-message>\n<command-args>checkout</command-args>")], 2)
+    t.tool("Write", {"file_path": f"{HOME}/src/site/design/checkout.html", "content": MOCK_HTML},
+           f"File created successfully at: {HOME}/src/site/design/checkout.html")
+    t.tool("Write", {"file_path": f"{HOME}/src/site/design/styles/mock.css", "content": MOCK_CSS},
+           f"File created successfully at: {HOME}/src/site/design/styles/mock.css")
+    t.tool("Bash", {"command": f"ls -la \"{HOME}/src/site/design\"", "description": "List the design folder"},
+           "checkout.html\nconfirm.html\nstyles/mock.css\nimg/hero.png\nimg/logo.svg\nhero.psd\nCheckout flow.pen\nnotes with spaces.md")
+    tid = t.tid()
+    t.add("assistant", [tool_use(tid, "Bash", {"command": "npm run export-hero", "description": "Export the hero image", "run_in_background": True})], 3)
+    t.add("user", [tool_result(tid, "Command running in background with ID: bexp4k2. Output is being written to: /tmp/claude-1000/tasks/bexp4k2.output")], 1)
+    t.tool("mcp__designs__export_board", {"board": "Checkout flow"},
+           json.dumps({"ok": True, "files": [f"{HOME}/src/site/design/img/hero.png", f"{HOME}/src/site/design/img/logo.svg"], "pages": 2}))
+    t.add("user", [text("<task-notification>\n<task-id>bexp4k2</task-id>\n<tool-use-id>" + tid + "</tool-use-id>\n<status>completed</status>\n"
+                        "<summary>Background command \"Export the hero image\" completed (exit code 0)</summary>\n</task-notification>")], 25)
+    t.say(text(
+        "The mock is ready:\n\n"
+        "- Page: design/checkout.html (relative to the repo), also `design/confirm.html`\n"
+        f"- Stylesheet: {HOME}/src/site/design/styles/mock.css\n"
+        "- Logo: ~/src/site/design/img/logo.svg and the hero `design/img/hero.png`\n"
+        f"- Board: \"{HOME}/src/site/design/Checkout flow.pen\" and the Photoshop file {HOME}/src/site/design/hero.psd\n"
+        "- Notes: [notes with spaces](design/notes%20with%20spaces.md)\n"))
+    qid = t.open_tool("AskUserQuestion", {"questions": [{
+        "question": "Which **checkout** layout should ship? Compare `design/checkout.html` with [the confirm page](design/confirm.html).",
+        "header": "Layout", "multiSelect": False,
+        "options": [
+            {"label": "Single page (Recommended)", "description": "Everything on `checkout.html`; fewer taps"},
+            {"label": "Two steps", "description": f"Split like {HOME}/src/site/design/confirm.html"},
+            {"label": "Keep the current flow", "description": "No change; see **docs/onboarding.md**"},
+        ]}]})
+    return t
+
+
 # --------------------------------------------------------------------------------------------
 # Sessions
 # --------------------------------------------------------------------------------------------
@@ -770,6 +925,12 @@ def catalogue(machine, which):
                           "description": "Run the e2e test 10 times"}, "2"),
             ], "It races the redirect: the test clicks before the session cookie is set."),
             finished_at=now - 25 * h, detail="Stopped while re-running the test")
+    elif which == "big":
+        add("big-transcript", "long running limiter work", "api", "working", 6 * h, "green",
+            transcript_big, branch="feat/limiter-v2", detail="Round after round of limiter changes", live=True)
+        add("design-files", "checkout mock for review", "site", "blocked", 30 * m, "orange",
+            transcript_files, waiting_for="input", needs="Which checkout layout should ship?",
+            detail="Asking which layout should ship")
     elif which == "choices":
         # Options written as text, ending in a question (the phone shows them as chips), and a
         # code block with a line too long for a phone (it scrolls sideways, never wraps).
@@ -946,6 +1107,9 @@ class Machine:
     def execute(self, q):
         cmd = q["command"]
         kind = cmd.get("kind", "")
+        if kind == "transcript" and self.args.page_delay_ms:
+            # How long a real agent takes to read a page of a big transcript off its disk.
+            time.sleep(self.args.page_delay_ms / 1000)
         try:
             result = self.handle(kind, cmd)
         except Exception as e:
@@ -1241,10 +1405,15 @@ def main():
     p.add_argument("--name", default="mini-1", help="expected machine name (default mini-1)")
     p.add_argument("--state-file", help="where the machine token is kept")
     p.add_argument("--scenario", choices=["static", "live"], default="static")
-    p.add_argument("--set", choices=["primary", "secondary", "choices"], default=None,
+    p.add_argument("--big-entries", type=int, default=4000, help="entries in the big set's long transcript")
+    p.add_argument("--page-delay-ms", type=int, default=0,
+                   help="answer each transcript page this much later (a real agent reading a big transcript, a slow link)")
+    p.add_argument("--set", choices=["primary", "secondary", "choices", "big"], default=None,
                    help="session set (default: primary, or secondary for a name with 'studio')")
     p.add_argument("--rejoin", action="store_true", help="redeem --code even if the state file exists")
     args = p.parse_args()
+    global BIG_ENTRIES
+    BIG_ENTRIES = args.big_entries
     if args.set is None:
         args.set = "secondary" if "studio" in args.name else "primary"
     if not args.state_file:

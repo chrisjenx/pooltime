@@ -10,7 +10,11 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 
-/** Local notifications on Android: one channel, one notification per waiting session. */
+/**
+ * Local notifications on Android: one channel, one notification per waiting session. Each is
+ * tagged with its session id, as the fleet server tags its pushes, so the two replace each other
+ * and either can be cleared by the session alone.
+ */
 class AndroidNotifier(private val context: Context) : Notifier {
     private val manager = context.getSystemService(NotificationManager::class.java)
 
@@ -48,15 +52,31 @@ class AndroidNotifier(private val context: Context) : Notifier {
             .setPublicVersion(public)
             .setAutoCancel(true)
             .build()
-        manager.notify(TAG, alert.sessionId.hashCode(), n)
+        manager.notify(alert.sessionId, ID, n)
     }
 
     override fun clear(sessionId: String) {
-        manager.cancel(TAG, sessionId.hashCode())
+        manager.cancel(LEGACY_TAG, sessionId.hashCode())
+        for (sbn in shown()) if (sbn.tag == sessionId) manager.cancel(sbn.tag, sbn.id)
     }
+
+    override fun clearAllBut(waiting: Set<String>) {
+        val legacy = waiting.map { it.hashCode() }.toSet()
+        for (sbn in shown()) {
+            val keep = if (sbn.tag == LEGACY_TAG) sbn.id in legacy else sbn.tag in waiting
+            if (!keep) manager.cancel(sbn.tag, sbn.id)
+        }
+    }
+
+    private fun shown() = runCatching { manager.activeNotifications.toList() }.getOrDefault(emptyList())
 
     private companion object {
         const val CHANNEL = "waiting"
-        const val TAG = "session"
+
+        /** The id beside the session-id tag (a push from FCM uses 0 too). */
+        const val ID = 0
+
+        /** Earlier builds tagged with this and used the session id's hash as the id. */
+        const val LEGACY_TAG = "session"
     }
 }

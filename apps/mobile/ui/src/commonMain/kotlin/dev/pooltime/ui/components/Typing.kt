@@ -86,7 +86,7 @@ fun imeVisible(): Boolean = WindowInsets.ime.getBottom(LocalDensity.current) > 0
  * coming back gives the focus (and the keyboard) back only then.
  */
 @Stable
-class ComposerFocus internal constructor(private val manager: FocusManager, private val resume: MutableState<Boolean>) {
+class ComposerFocus internal constructor(private val manager: FocusManager, private val resume: MutableState<Long>) {
     val requester = FocusRequester()
     var focused by mutableStateOf(false)
         internal set
@@ -99,14 +99,19 @@ class ComposerFocus internal constructor(private val manager: FocusManager, priv
 
     /** Leaving (opening a file, the photo picker, the app going away): drop the focus, remember if typing. */
     fun leave() {
-        if (!resume.value) resume.value = typing
+        if (resume.value == 0L && typing) resume.value = nowMs()
         if (focused) manager.clearFocus(force = true)
     }
 
-    /** Back: the focus (and so the keyboard) returns only if the user was typing when they left. */
+    /**
+     * Back: the focus (and so the keyboard) returns only if the user was typing when they left, and
+     * left a short while ago (coming back to a session hours later is not picking up the typing).
+     */
     fun back() {
-        if (!resume.value) return
-        resume.value = false
+        val left = resume.value
+        if (left == 0L) return
+        resume.value = 0L
+        if (nowMs() - left > RESUME_WINDOW_MS) return
         runCatching { requester.requestFocus() }
     }
 
@@ -116,6 +121,7 @@ class ComposerFocus internal constructor(private val manager: FocusManager, priv
 
     private companion object {
         const val TYPING_GRACE_MS = 800L
+        const val RESUME_WINDOW_MS = 5 * 60_000L
     }
 }
 
@@ -123,7 +129,7 @@ class ComposerFocus internal constructor(private val manager: FocusManager, priv
 @Composable
 fun rememberComposerFocus(): ComposerFocus {
     val manager = LocalFocusManager.current
-    val resume = rememberSaveable { mutableStateOf(false) }
+    val resume = rememberSaveable { mutableStateOf(0L) }
     val f = remember(manager) { ComposerFocus(manager, resume) }
     val ime = imeVisible()
     f.ime = ime

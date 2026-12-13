@@ -4,6 +4,33 @@
 
 ### Changed
 
+- Phone app: no system notifications while the app is in the foreground (any screen or tab, split
+  screen too): a session that starts waiting gives a haptic tick and a short "… needs you" banner
+  with Open instead, and nothing at all for the session on screen. In the background notifications
+  work as before. Coming back to the app clears the notifications (the app's own and remote
+  pushes) of sessions that no longer wait. A remote push that arrives while the app is open is not
+  shown, on Android or iOS.
+- Phone app: background work is one compact row per item in the conversation, whatever started it:
+  subagents (Agent/Task), background shells (Bash with `run_in_background`), Monitor, Workflow and
+  MCP tools. Each row has an icon for its kind, a label, its state (a spinner while running) and
+  how long it took; a tap opens its input and output, with JSON pretty-printed and folded. The
+  `<task-notification>` that reports a background job's end joins its start (by tool-use id or the
+  task id in the start's result) instead of showing as a message from you. Back-to-back runs of
+  tool calls join into one group.
+- Phone app: Claude Code's harness messages are no longer shown as your messages: system reminders
+  are hidden, slash commands read "/cmd args", command output and errors, "Request interrupted"
+  and agent messages get their own quiet rows. Prompts queued from the phone stay your bubbles.
+- Phone app: the question card renders the question, the option labels and their descriptions as
+  markdown with links (a file path opens the file). Rows are taller, the card scrolls inside a cap
+  so the conversation stays visible, and Submit is a full-width button ("Submit (1/2)" until every
+  question has an answer).
+- Phone app: sending a message while Claude is waiting on its question now asks first ("Send as the
+  answer" or Cancel): Claude Code takes the next message as the question's free-text answer. The
+  composer's hint says so. The card and the composer never share text.
+- Phone app: what is live shows: in the list the dot of a working session pulses while its turn runs
+  (still for idle, scheduled and finished ones), running work rows show a spinner, and the end of
+  the conversation shows "Working…" while Claude's turn runs. All of it stays still with animations
+  turned off (Android's animator scale, iOS Reduce Motion).
 - Phone app: the composer is laid out like the Claude and ChatGPT apps. The text field takes the
   whole width with small insets and no outlined box, and grows to the same cap as before; a slim
   row under it holds attach, the mic (and, in chat while typing, the model) on the left and Send on
@@ -28,6 +55,17 @@
 
 ### Added
 
+- Phone app: file links open from anywhere in a session: markdown, tool calls, command output and
+  results, and the question card. Paths may be absolute, `~/…`, `file://…`, relative to the
+  session's folder (`./`, `../`, `src/a.rs`), quoted with spaces or with escaped spaces.
+- Phone app: the file viewer shows each kind as itself: HTML as a page (its local stylesheets,
+  images and fonts inlined; no network; scripts off unless turned on from the menu; links between
+  pages open in the viewer) or as source; SVG; images; PDF; markdown; code and text (long files
+  show their first part). Design files (Sketch, Figma, Pencil, Photoshop and the like) and other
+  binaries get a card with their size and Open with… / Share, and "View as text".
+- Phone app: a session opens on the copy of its conversation kept from last time (the newest 150
+  entries) while the live one loads, and the conversation is parsed and laid out off the main
+  thread.
 - Phone app: when the list and the detail sit side by side (an unfolded foldable, a tablet, a
   phone in landscape), a handle between them drags to make the conversation wider or the list
   wider. The list stays between 240 dp and whichever is smaller of 60 % of the width or what
@@ -37,6 +75,18 @@
 
 ### Fixed
 
+- Phone app: the keyboard no longer comes back by itself after viewing an image or a file, the
+  photo picker, or switching apps. It returns only if you were typing when you left.
+- Phone app: an attached or shared image's `[Image #n]` goes where the cursor was (on its own
+  line), not at the end of the text. The cursor is kept through the photo picker and when the app
+  is closed in the background.
+- Phone app: opening a file is retried when the server's rate limit answers 429, after the wait
+  it asks for.
+- Fleet agent: files in a session's own folder open from the phone even when the folder is not a
+  registered repo (never the home folder itself, a folder above it, or Claude's or pooltime's
+  config), and `~/` paths work.
+- Fleet agent: opening a very large session's transcript is several times faster (the first page
+  of a 120 MB transcript: 130 ms to 18 ms).
 - Phone app: code blocks, edit diffs and command output never wrap their lines: each line stays
   whole in the monospace font and the block scrolls sideways. Fences longer than three backticks
   are recognised.

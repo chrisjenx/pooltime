@@ -40,7 +40,7 @@ val coreModule: Module = module {
     single { SessionsRepository(get(), get(), cache = get(), log = ::debugLog) }
     single { SettingsRepository(get()) }
     single { dev.pooltime.core.repo.PaneWidthStore(get()) }
-    single { dev.pooltime.core.notify.WaitingNotifications(get(), get(), get(), get()) }
+    single { dev.pooltime.core.notify.WaitingNotifications(get<SessionsRepository>(), get<dev.pooltime.core.repo.SettingsRepository>(), get(), get()) }
     single { dev.pooltime.core.chat.ChatRepository(get(), get(), get(), get()) }
     // Drafts are written on the main thread: small rows, and one thread owns the pending map.
     // Remote push (M5b): a platform module or the Android app replaces NoPush.
