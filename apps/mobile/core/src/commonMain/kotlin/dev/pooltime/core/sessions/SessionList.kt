@@ -307,19 +307,6 @@ fun prTone(pr: PrInfo): PrTone = when {
 fun prsOf(s: FleetSession): List<PrInfo> =
     s.prs.ifEmpty { listOfNotNull(s.pr?.let { PrInfo(number = it.number, url = it.url, state = it.state) }) }
 
-/** Agent colour names Claude Code uses, as RGB. */
-fun badgeRgb(name: String): Long? = when (name.lowercase()) {
-    "green" -> 0x16a34a
-    "yellow" -> 0xca8a04
-    "pink" -> 0xc46686
-    "blue" -> 0x6a9bcc
-    "red" -> 0xdc2626
-    "purple" -> 0x9333ea
-    "orange" -> 0xea580c
-    "cyan" -> 0x0891b2
-    else -> null
-}
-
 /**
  * Whether the list's dot for [s] moves: the session works now, running a turn (activity active) or
  * waiting on work it started (background). Still for idle, scheduled, waiting and finished sessions.

@@ -229,17 +229,21 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
             Column {
                 TopAppBar(
                     title = {
-                        Column {
-                            Text(s?.name ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            // Compact while typing (D52): one line, a lower bar, no banner.
-                            if (s != null && !typing) {
-                                Text(
-                                    stateLabel(s) + " · " + s.machine + " · " + tilde(startDir(s)),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = stateColor(s),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                        // The session's colour beside its name, as the list's bar shows it.
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (s != null) dev.pooltime.ui.components.SessionColorMark(s, Modifier.padding(end = Spacing.s), height = if (typing) 20.dp else 32.dp)
+                            Column {
+                                Text(s?.name ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                // Compact while typing (D52): one line, a lower bar, no banner.
+                                if (s != null && !typing) {
+                                    Text(
+                                        stateLabel(s) + " · " + s.machine + " · " + tilde(startDir(s)),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = stateColor(s),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     },

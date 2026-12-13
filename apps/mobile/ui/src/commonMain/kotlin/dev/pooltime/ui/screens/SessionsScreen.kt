@@ -81,7 +81,9 @@ import dev.pooltime.ui.components.scaffoldTopAndSides
 import dev.pooltime.ui.theme.Spacing
 import dev.pooltime.ui.components.CenteredMessage
 import dev.pooltime.ui.components.LinkBanner
-import dev.pooltime.ui.components.NameBadge
+import dev.pooltime.ui.components.SessionColorBarWidth
+import dev.pooltime.ui.components.sessionColor
+import dev.pooltime.ui.components.sessionColorBar
 import dev.pooltime.ui.components.Pill
 import dev.pooltime.ui.components.StateGlyph
 import dev.pooltime.ui.components.prColor
@@ -276,57 +278,60 @@ private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected
     val haptics = rememberHaptics()
     Column {
     Box {
+        // The title takes the row's full width, up to two lines; everything else (state, machine,
+        // folder, PRs, age) goes on the lines under it. The session's colour is a bar down the
+        // leading edge, the full height of the row.
         Row(
             Modifier.fillMaxWidth()
                 .background(if (selected) LocalStatusColors.current.selected else androidx.compose.ui.graphics.Color.Transparent)
+                .sessionColorBar(sessionColor(s))
                 .combinedClickable(onClick = { onOpen(s) }, onLongClick = {
                     haptics.confirm()
                     menu = true
                 })
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(start = SessionColorBarWidth + 10.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
         ) {
             // Centred on the name's first line at any font scale.
             val nameLine = with(LocalDensity.current) { MaterialTheme.typography.bodyLarge.lineHeight.toDp() }
             StateGlyph(s, Modifier.padding(top = ((nameLine - 12.dp) / 2).coerceAtLeast(0.dp)))
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    NameBadge(s)
-                    if (s.color != null) Spacer(Modifier.width(6.dp))
-                    Text(
-                        s.name.ifEmpty { s.sessionId.take(8) },
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(age(now, rowAge(s)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                }
+                Text(
+                    s.name.ifEmpty { s.sessionId.take(8) },
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 val sum = summary(s)
                 val line = if (folderMode) "${stateLabel(s)}${if (sum.isNotEmpty()) " · $sum" else ""}" else sum
+                val blocked = s.state == dev.pooltime.core.proto.SessionState.Blocked
                 if (line.isNotEmpty()) {
+                    // What a waiting session needs gets two lines; anything else one, so rows stay compact.
                     Text(
                         line,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = if (s.state == dev.pooltime.core.proto.SessionState.Blocked) stateColor(s) else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
+                        color = if (blocked) stateColor(s) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = if (blocked) 2 else 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        if (folderMode) s.machine else "${s.machine} · ${tilde(startDir(s))}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    val prs = prsOf(s)
-                    if (prs.size == 1) Pill("#${prs[0].number}", prColor(prs[0]))
-                    if (prs.size > 1) Pill("${prs.size} PRs", prColor(prs[0]))
+                Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (folderMode) s.machine else "${s.machine} · ${tilde(startDir(s))}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        val prs = prsOf(s)
+                        if (prs.size == 1) Pill("#${prs[0].number}", prColor(prs[0]))
+                        if (prs.size > 1) Pill("${prs.size} PRs", prColor(prs[0]))
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(age(now, rowAge(s)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 }
             }
         }

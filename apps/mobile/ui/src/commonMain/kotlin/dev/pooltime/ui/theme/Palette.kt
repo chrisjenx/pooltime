@@ -50,4 +50,33 @@ internal object Palette {
 
     /** The terminal view's logo colour (`ORANGE`), used sparingly as a tertiary accent. */
     val orange = Color(0xFFD77757)
+
+    /**
+     * Claude Code's session colours (`/color`), by name, as the list's colour bar and the session's
+     * header show them. The same hues as Claude Code's, darkened for the light theme and lightened
+     * for the dark one so each keeps at least 3:1 against the background and a selected row (WCAG's
+     * minimum for a graphic you need to see), and they stay apart from one another.
+     */
+    object SessionColors {
+        val light = mapOf(
+            "red" to Color(0xFFDC2626),
+            "orange" to Color(0xFFD9520B),
+            "yellow" to Color(0xFFA16207),
+            "green" to Color(0xFF15803D),
+            "cyan" to Color(0xFF0E7490),
+            "blue" to Color(0xFF3D7CC0),
+            "purple" to Color(0xFF9333EA),
+            "pink" to Color(0xFFBE4F7C),
+        )
+        val dark = mapOf(
+            "red" to Color(0xFFF05454),
+            "orange" to Color(0xFFF97316),
+            "yellow" to Color(0xFFEAB308),
+            "green" to Color(0xFF22C55E),
+            "cyan" to Color(0xFF22B8D6),
+            "blue" to Color(0xFF7AAEE0),
+            "purple" to Color(0xFFB07AF5),
+            "pink" to Color(0xFFE07AA0),
+        )
+    }
 }
