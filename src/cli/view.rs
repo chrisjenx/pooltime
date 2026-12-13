@@ -69,7 +69,7 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         println!("{}", serde_json::to_string_pretty(&snap)?);
         return Ok(0);
     }
-    view::run(cfg, &dir).await?;
+    view::run(cfg, &dir, paths).await?;
     Ok(0)
 }
 

@@ -264,6 +264,19 @@ The screen copies Claude Code's agent view: a header, the session list, a
 machine tag. The right of the hint line says where the next new session runs
 (`on any machine · ctrl+o`, or a machine and project).
 
+Beside "New sessions: …" the header shows the pool: accounts by state, the time to empty from
+the runway forecast, the week's usage and the mean 5-hour usage, for example
+`pool 6 subs: 1 billing · 5 ok · runway ok · week ▰▰▱▱▱ 30% · 5h 12%`. These are the same
+numbers as `pooltime status` and the MCP `pool_health` and `pool_usage` tools. The accounts turn
+rose when one needs signing in again. A part turns amber when capacity is low: the week 90% used,
+no account ready, or the pool running out before its reset. On a narrow terminal the 5-hour
+usage goes first, then the weekly usage shortens and goes, then the runway; the line never wraps.
+The pool is the fleet server's when the view's token is an admin's and the server runs inside a
+pool (`/fleet/v1/pool/…`). Otherwise it is the daemon on this machine, read with the management
+key in its pooltime home. With neither, the line is left out. The view asks again every 30 s in
+the background and keeps the last value when a read fails. `pool_status = false` in the view's
+`view.toml` (in the fleet folder) turns the line off.
+
 ### List modes
 
 `Ctrl+S` cycles through three screens:
@@ -305,7 +318,7 @@ the Working group. The phone app groups and counts sessions the same way.
 
 | Key | Does |
 |---|---|
-| `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` | move |
+| `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` | move (in a prompt or quick reply of more than one row, `↑`/`↓` move the cursor between rows first, see below) |
 | `Enter`, `→` | open the session (on a group header, `Enter` folds or unfolds it) |
 | `←` on an empty prompt, inside a session | back to the list |
 | `Ctrl+]` | leave a session at once, from anywhere |
@@ -329,7 +342,13 @@ the Working group. The phone app groups and counts sessions the same way.
 | `Ctrl+Z`, `/exit`, `/quit` | quit |
 
 Readline editing works in the input (`Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Opt+B`,
-`Opt+F`). The mouse wheel moves the cursor; the row under the pointer is shaded; click a row to
+`Opt+F`). When the prompt or a quick reply spans more than one row on screen, whether from new lines
+or wrapping, `↑`/`↓` move the cursor up or down a row, keeping its column where the row is long
+enough. This matches Claude Code's prompt, which also moves by visual row. On the first row `↑`, and on the last row `↓`, move in the list
+instead, where Claude Code would step through its prompt history. Text on one row leaves `↑`/`↓`
+to the list, and open completions keep them. While renaming (`Ctrl+R`), the name you type
+stays as it is even if the session renames itself meanwhile: `Enter` saves your name, `Esc`
+shows the session's current one, and `Enter` on a name left unchanged renames nothing. The mouse wheel moves the cursor; the row under the pointer is shaded; click a row to
 open it (or fold its group); click a PR number to open it in the
 browser. While the view has the mouse, select text with Shift-drag (Option-drag in iTerm2).
 
@@ -337,6 +356,16 @@ A session's PRs are the ones its transcript links (Claude Code notes each PR it 
 pushed), plus any PR whose head is the session's own worktree branch, found with `gh pr list` on
 the agent's machine (so a PR opened by a tool or another session still shows). That lookup
 needs `gh` signed in there; without it, only linked PRs show.
+
+Titles and states come from Claude Code's PR status cache (`gh-pr-status-cache.json`) when it
+has them. That cache only holds PRs Claude Code looked up itself, and it can go days without
+being written, so the agent also asks GitHub: one `gh api graphql` query per repository covers
+up to 50 PRs, and up to 4 queries run per background round. PRs not covered wait for the next
+round. Answers are asked again every 2 minutes for an open PR, every 10 minutes for a closed one
+and every hour for a merged one. GitHub's answer wins over the cache. While a PR's title and state
+are unknown the view shows a dim `…`. When the lookup fails it adds why: `gh not signed in`,
+`gh not installed`, `rate limited`, `not found` or `PR lookup failed`. A failed round pauses the
+lookups for 1 to 10 minutes, depending on the reason.
 
 ### Opening a session
 

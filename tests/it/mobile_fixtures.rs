@@ -204,6 +204,7 @@ fn snapshot() -> Snapshot {
             checks_passed: 6,
             checks_failed: 0,
             checks_pending: 0,
+            ..PrInfo::default()
         },
         PrInfo {
             number: 43,
@@ -213,6 +214,7 @@ fn snapshot() -> Snapshot {
             checks_passed: 4,
             checks_failed: 1,
             checks_pending: 1,
+            ..PrInfo::default()
         },
     ];
 
