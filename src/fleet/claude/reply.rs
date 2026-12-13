@@ -4,6 +4,7 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+use tokio::time::Instant;
 
 use anyhow::{bail, Context};
 use serde_json::{json, Value};
@@ -17,10 +18,8 @@ const MAX_ANSWER: u64 = 64 * 1024;
 const RETRY_EVERY: Duration = Duration::from_millis(200);
 /// Retries while the session starts or will not take a reply yet (`ESTARTING`, `ENOREPLY`).
 const BUSY_RETRIES: u32 = 10;
-/// Retries while the session restarts (`ERESPAWNING`), which takes longer: up to 45 seconds, so
-/// a reply sent while a long session comes back (after a rewind, say) waits for it, inside the
-/// server's minute for the answer.
-const RESPAWN_RETRIES: u32 = 225;
+// While the session restarts (`ERESPAWNING`), which takes longer, a reply retries until its
+// deadline (`ClaudeCli::reply_session`'s, inside the server's wait for the answer).
 
 /// How a reply went.
 #[derive(Debug, PartialEq, Eq)]
@@ -84,7 +83,7 @@ enum Answer {
     NoAnswer { connected: bool, error: String },
 }
 
-async fn request(sock: &Path, body: &Value) -> Answer {
+async fn request(sock: &Path, body: &Value, timeout: Duration) -> Answer {
     let mut connected = false;
     let run = async {
         let stream = UnixStream::connect(sock).await?;
@@ -102,7 +101,7 @@ async fn request(sock: &Path, body: &Value) -> Answer {
         }
         serde_json::from_str::<Value>(&answer).context("the background service's answer")
     };
-    match tokio::time::timeout(REQUEST_TIMEOUT, run).await {
+    match tokio::time::timeout(timeout, run).await {
         Ok(Ok(v)) => Answer::Value(v),
         Ok(Err(e)) => Answer::NoAnswer {
             connected,
@@ -127,9 +126,16 @@ fn our_socket(config_dir: &Path) -> Result<PathBuf, String> {
     Ok(sock)
 }
 
-/// Send `text` to job `job_id` as the user's next message, through the service socket `sock`.
-pub async fn reply_at(sock: &Path, config_dir: &Path, job_id: &str, text: &str) -> Delivery {
-    send(sock, config_dir, job_id, text, RETRY_EVERY).await
+/// Send `text` to job `job_id` as the user's next message, through the service socket `sock`,
+/// answering by `deadline`.
+pub async fn reply_at(
+    sock: &Path,
+    config_dir: &Path,
+    job_id: &str,
+    text: &str,
+    deadline: Instant,
+) -> Delivery {
+    send(sock, config_dir, job_id, text, RETRY_EVERY, deadline).await
 }
 
 /// Whether the service has a live worker for job `job_id` (`has`: present and alive, even if it
@@ -140,7 +146,7 @@ pub async fn present_at(sock: &Path, config_dir: &Path, job_id: &str) -> Option<
     let body = json!({
         "proto": PROTO, "op": "has", "short": job_id, "auth": control_key(config_dir)
     });
-    match request(sock, &body).await {
+    match request(sock, &body, REQUEST_TIMEOUT).await {
         Answer::Value(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
             let yes = |k: &str| v.get(k).and_then(Value::as_bool);
             Some(yes("present")? && yes("alive")?)
@@ -150,18 +156,25 @@ pub async fn present_at(sock: &Path, config_dir: &Path, job_id: &str) -> Option<
 }
 
 impl super::ClaudeCli {
-    /// The service socket to talk to: Claude Code's own for the config dir, or the test's.
+    /// The service socket to talk to: Claude Code's own for the config dir (or a test's).
     fn service_socket(&self, config_dir: &Path) -> Result<PathBuf, String> {
-        match &self.control_socket {
-            Some(sock) => Ok(sock.clone()),
-            None => our_socket(config_dir),
+        #[cfg(test)]
+        if let Some(sock) = &self.control_socket {
+            return Ok(sock.clone());
         }
+        our_socket(config_dir)
     }
 
-    /// [`reply`] through this CLI's service.
-    pub(crate) async fn deliver(&self, config_dir: &Path, job_id: &str, text: &str) -> Delivery {
+    /// [`reply_at`] through this CLI's service.
+    pub(crate) async fn deliver(
+        &self,
+        config_dir: &Path,
+        job_id: &str,
+        text: &str,
+        deadline: Instant,
+    ) -> Delivery {
         match self.service_socket(config_dir) {
-            Ok(sock) => reply_at(&sock, config_dir, job_id, text).await,
+            Ok(sock) => reply_at(&sock, config_dir, job_id, text, deadline).await,
             Err(e) => Delivery::Unreachable(e),
         }
     }
@@ -179,16 +192,27 @@ async fn send(
     job_id: &str,
     text: &str,
     retry_every: Duration,
+    deadline: Instant,
 ) -> Delivery {
     let mut key = control_key(config_dir);
     let mut busy = 0;
-    let mut respawning = 0;
     let mut reauthed = false;
+    // Why the last try did not get through, for when time runs out.
+    let mut last: Option<String> = None;
+    let gave_up =
+        |error: &str| Delivery::Failed(format!("{error} (gave up waiting for the session)"));
     loop {
         let body = json!({
             "proto": PROTO, "op": "reply", "short": job_id, "text": text, "auth": key
         });
-        let v = match request(sock, &body).await {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return match &last {
+                Some(e) => gave_up(e),
+                None => Delivery::Failed("no time left to send the reply".into()),
+            };
+        }
+        let v = match request(sock, &body, REQUEST_TIMEOUT.min(left)).await {
             Answer::Value(v) => v,
             Answer::NoAnswer {
                 connected: false,
@@ -213,7 +237,7 @@ async fn send(
         match code {
             "ENOJOB" => return Delivery::NotRunning,
             "ESTARTING" | "ENOREPLY" if busy < BUSY_RETRIES => busy += 1,
-            "ERESPAWNING" if respawning < RESPAWN_RETRIES => respawning += 1,
+            "ERESPAWNING" => {}
             "EAUTH" if !reauthed => {
                 // The service may have rotated its key since it was read.
                 reauthed = true;
@@ -226,6 +250,10 @@ async fn send(
             }
             _ => return Delivery::Failed(error),
         }
+        if Instant::now() + retry_every >= deadline {
+            return gave_up(&error);
+        }
+        last = Some(error);
         tokio::time::sleep(retry_every).await;
     }
 }
@@ -270,6 +298,39 @@ mod tests {
         seen
     }
 
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    #[tokio::test]
+    async fn a_restarting_session_is_retried_until_the_deadline() {
+        let cfg = config_with_key("k1");
+        let sock = cfg.path().join("c.sock");
+        serve(
+            sock.clone(),
+            vec![r#"{"ok":false,"code":"ERESPAWNING","error":"respawning"}"#; 200],
+        );
+        let started = Instant::now();
+        let got = send(
+            &sock,
+            cfg.path(),
+            "a",
+            "t",
+            Duration::from_millis(20),
+            started + Duration::from_millis(400),
+        )
+        .await;
+        assert!(
+            matches!(&got, Delivery::Failed(e) if e.contains("respawning") && e.contains("gave up")),
+            "{got:?}"
+        );
+        assert!(
+            started.elapsed() <= Duration::from_millis(400),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     fn config_with_key(key: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("daemon")).unwrap();
@@ -288,7 +349,15 @@ mod tests {
                 r#"{"ok":true,"op":"reply"}"#,
             ],
         );
-        let got = send(&sock, cfg.path(), "aacb3435", "hi there", Duration::ZERO).await;
+        let got = send(
+            &sock,
+            cfg.path(),
+            "aacb3435",
+            "hi there",
+            Duration::ZERO,
+            far(),
+        )
+        .await;
         assert_eq!(got, Delivery::Sent);
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
@@ -311,21 +380,21 @@ mod tests {
             ],
         );
         assert_eq!(
-            send(&sock, cfg.path(), "a", "t", Duration::ZERO).await,
+            send(&sock, cfg.path(), "a", "t", Duration::ZERO, far()).await,
             Delivery::NotRunning
         );
         assert_eq!(
-            send(&sock, cfg.path(), "a", "t", Duration::ZERO).await,
+            send(&sock, cfg.path(), "a", "t", Duration::ZERO, far()).await,
             Delivery::Failed("malformed request".into())
         );
         // Connected but no answer: the reply may have arrived, so it is not "unreachable".
         assert!(matches!(
-            send(&sock, cfg.path(), "a", "t", Duration::ZERO).await,
+            send(&sock, cfg.path(), "a", "t", Duration::ZERO, far()).await,
             Delivery::Failed(e) if e.contains("may or may not")
         ));
         let missing = cfg.path().join("none.sock");
         assert!(matches!(
-            send(&missing, cfg.path(), "a", "t", Duration::ZERO).await,
+            send(&missing, cfg.path(), "a", "t", Duration::ZERO, far()).await,
             Delivery::Unreachable(_)
         ));
     }
@@ -381,7 +450,7 @@ mod tests {
             auths
         });
         assert_eq!(
-            send(&sock, cfg.path(), "a", "t", Duration::ZERO).await,
+            send(&sock, cfg.path(), "a", "t", Duration::ZERO, far()).await,
             Delivery::Sent
         );
         assert_eq!(server.await.unwrap(), [json!("old"), json!("new")]);

@@ -1058,16 +1058,23 @@ impl ClaudeCli {
         let (cli, job) = (self.clone(), job.to_owned());
         let restart = tokio::spawn(async move {
             let mut lock = lock;
+            // Asked until it says yes; given up at its first "can't say" (no socket, one that
+            // isn't private, a service without `has`), when the lock is kept to the end.
+            let mut ask = true;
             let args = ["respawn", job.as_str()];
             let respawn = cli.run_for(&args, None, super::actions::RESTART_TIMEOUT);
             tokio::pin!(respawn);
             let res = loop {
                 tokio::select! {
                     res = &mut respawn => break res,
-                    _ = tokio::time::sleep(PRESENT_EVERY), if lock.is_some() => {
-                        if cli.job_present(&job).await == Some(true) {
-                            tracing::info!(job = %job, "a rewound session is back with the background service; replies go to it");
-                            drop(lock.take());
+                    _ = tokio::time::sleep(PRESENT_EVERY), if ask && lock.is_some() => {
+                        match cli.job_present(&job).await {
+                            Some(true) => {
+                                tracing::info!(job = %job, "a rewound session is back with the background service; replies go to it");
+                                drop(lock.take());
+                            }
+                            Some(false) => {}
+                            None => ask = false,
                         }
                     }
                 }

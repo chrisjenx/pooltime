@@ -823,13 +823,24 @@ async fn a_reply_waits_for_a_rewind_and_a_second_rewind_is_refused() {
     assert_eq!(state["queuedPrompt"], "carry on");
 }
 
-/// A fake background service on `sock`: `has` says the job is there once the fake's respawn has
-/// started, and replies are taken (their texts are returned).
-fn fake_service(sock: &Path, respawning: PathBuf) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+/// A fake background service on `sock`. `has` says the job is there once the file `respawning`
+/// exists (the fake's respawn makes it), or is unknown with `None` (a service without `has`);
+/// replies are answered with `reply`.
+struct Service {
+    /// The texts of the replies it was sent.
+    replies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// How many times it was asked `has`.
+    asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn fake_service(sock: &Path, respawning: Option<PathBuf>, reply: serde_json::Value) -> Service {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let replies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let service = Service {
+        replies: Default::default(),
+        asked: Default::default(),
+    };
     let listener = tokio::net::UnixListener::bind(sock).unwrap();
-    let seen = replies.clone();
+    let (seen, asked) = (service.replies.clone(), service.asked.clone());
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -845,23 +856,30 @@ fn fake_service(sock: &Path, respawning: PathBuf) -> std::sync::Arc<std::sync::M
                 continue;
             }
             let req: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+            let unknown = json!({"ok": false, "code": "EUNKNOWN", "error": "malformed request"});
             let answer = match req["op"].as_str() {
                 Some("has") => {
-                    let up = respawning.exists();
-                    json!({"ok": true, "op": "has", "present": up, "alive": up, "ready": false})
+                    asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    match &respawning {
+                        Some(file) => {
+                            let up = file.exists();
+                            json!({"ok": true, "op": "has", "present": up, "alive": up, "ready": false})
+                        }
+                        None => unknown,
+                    }
                 }
                 Some("reply") => {
                     seen.lock()
                         .unwrap()
                         .push(req["text"].as_str().unwrap_or("").to_owned());
-                    json!({"ok": true, "op": "reply"})
+                    reply.clone()
                 }
-                _ => json!({"ok": false, "code": "EUNKNOWN", "error": "malformed request"}),
+                _ => unknown,
             };
             let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
         }
     });
-    replies
+    service
 }
 
 fn calls(fake: &Fake) -> Vec<String> {
@@ -885,10 +903,14 @@ async fn a_reply_during_a_slow_restart_goes_to_the_new_worker() {
     let fake = Fake::new("done", true);
     let (sid, job) = (fake.sid.as_str(), fake.job.as_str());
     let sock = fake.dir.path().join("d.sock");
-    let replies = fake_service(&sock, fake.dir.path().join("respawning"));
+    let service = fake_service(
+        &sock,
+        Some(fake.dir.path().join("respawning")),
+        json!({"ok": true, "op": "reply"}),
+    );
     let mut cli = fake.cli();
     cli.env.insert("SLOW_RESPAWN".into(), "5".into());
-    cli.control_socket = Some(sock);
+    cli.set_control_socket(sock);
     let out = cli
         .rewind(sid, &req(&b::u(10), RewindMode::Code), &Gate::default())
         .await
@@ -902,7 +924,7 @@ async fn a_reply_during_a_slow_restart_goes_to_the_new_worker() {
         "the reply waited for the whole respawn: {:?}",
         calls(&fake)
     );
-    assert_eq!(*replies.lock().unwrap(), ["carry on"]);
+    assert_eq!(*service.replies.lock().unwrap(), ["carry on"]);
     wait_for_respawn_done(&fake).await;
     // One restart only, and nothing queued for a second one.
     let restarts = calls(&fake)
@@ -925,10 +947,12 @@ async fn a_reply_during_a_slow_restart_goes_to_the_new_worker() {
 async fn without_the_service_a_reply_waits_for_the_whole_restart() {
     let fake = Fake::new("done", true);
     let sid = fake.sid.as_str();
+    // A service that can't say whether it has the worker (no `has`): asked once, not again.
+    let sock = fake.dir.path().join("d.sock");
+    let service = fake_service(&sock, None, json!({"ok": true, "op": "reply"}));
     let mut cli = fake.cli();
     cli.env.insert("SLOW_RESPAWN".into(), "1".into());
-    // A socket nobody listens on: the service can't say it has the worker.
-    cli.control_socket = Some(fake.dir.path().join("none.sock"));
+    cli.set_control_socket(sock);
     cli.rewind(sid, &req(&b::u(10), RewindMode::Code), &Gate::default())
         .await
         .unwrap();
@@ -940,6 +964,47 @@ async fn without_the_service_a_reply_waits_for_the_whole_restart() {
         matches!((done, listing), (Some(d), Some(l)) if d < l),
         "{log:?}"
     );
+    assert_eq!(
+        service.asked.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "asked again after it could not say"
+    );
+    assert_eq!(*service.replies.lock().unwrap(), ["carry on"]);
+}
+
+#[tokio::test]
+async fn a_reply_behind_a_rewind_and_a_restart_answers_within_its_deadline() {
+    let fake = Fake::new("done", true);
+    let sid = fake.sid.as_str();
+    let sock = fake.dir.path().join("d.sock");
+    let service = fake_service(
+        &sock,
+        None,
+        json!({"ok": false, "code": "ERESPAWNING", "error": "the session is restarting"}),
+    );
+    let mut cli = fake.cli();
+    cli.set_control_socket(sock);
+    // A rewind holds the lock for a while, then the session stays restarting.
+    let held = crate::fleet::claude::lock::take(sid).unwrap();
+    let hold = std::time::Duration::from_millis(700);
+    tokio::spawn(async move {
+        tokio::time::sleep(hold).await;
+        drop(held);
+    });
+    let budget = std::time::Duration::from_secs(2);
+    let started = std::time::Instant::now();
+    let err = cli
+        .reply_session_within(sid, "carry on", budget)
+        .await
+        .unwrap_err()
+        .to_string();
+    let took = started.elapsed();
+    assert!(
+        took >= hold && took <= budget + std::time::Duration::from_millis(200),
+        "{took:?}"
+    );
+    assert!(err.contains("restarting"), "{err}");
+    assert!(!service.replies.lock().unwrap().is_empty(), "it tried");
 }
 
 #[tokio::test]

@@ -10,8 +10,9 @@
   `POST /fleet/v1/sessions/{id}/rewind` does it on the session's machine with Claude Code's own
   `--rewind-files` and `--resume-session-at`, after stopping it and keeping a git checkout's work
   tree (with any ignored files the restore touches) in a `refs/pooltime/rewind/…` safety ref, and
-  answers with the prompt to edit and send. A running turn needs `force`; replies to the session
-  wait for the rewind and the restart after it. If a step fails, the error says what was done and
+  answers with the prompt to edit and send. A running turn needs `force`; a reply, stop or
+  removal of the session waits while it is rewound, until Claude Code's background service has
+  it back (a reply then waits while it loads). If a step fails, the error says what was done and
   names the safety ref. Prompts from before the last compaction can't be rewound to (Claude Code
   refuses them). Tested with Claude Code 2.1.346 (`[rewind]` in `agent.toml` turns it off or
   allows other versions). The phone app's screens for it come in a later release. See
@@ -30,8 +31,10 @@
   background service has the restarted session, and a reply then waits while it loads instead of
   queueing a second restart (a prompt queued during a restart can be lost). Stops and removals
   wait the same way.
-- Fleet agent: a reply to a session that is restarting waits up to 45 seconds for it (was 12)
-  before failing.
+- Fleet agent: a reply to a session that is restarting waits for it (was 12 seconds) until the
+  reply's own limit of 50 seconds, which covers waiting for a rewind too. It always answers
+  before the server's minute is up, so a view never times out on a reply that may still be
+  delivered (and sends it twice when tried again).
 - Fleet: a rewind reads the session's state again just before it stops it (a turn started
   meanwhile needs `force`), its safety ref keeps files whose names look like git pathspec magic
   (`:foo`), git's "not a git repository" is read in English whatever the locale, and reading the

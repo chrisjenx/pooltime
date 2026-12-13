@@ -30,7 +30,7 @@ pub async fn wait(session_id: &str) -> Result<OwnedMutexGuard<()>> {
     wait_for(session_id, WAIT).await
 }
 
-async fn wait_for(session_id: &str, wait: Duration) -> Result<OwnedMutexGuard<()>> {
+pub(super) async fn wait_for(session_id: &str, wait: Duration) -> Result<OwnedMutexGuard<()>> {
     match tokio::time::timeout(wait, lock_of(session_id).lock_owned()).await {
         Ok(g) => Ok(g),
         Err(_) => bail!(

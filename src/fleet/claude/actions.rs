@@ -15,6 +15,12 @@ pub(super) const RESTART_WAIT: std::time::Duration = if cfg!(test) {
 } else {
     std::time::Duration::from_secs(10)
 };
+/// How long a reply may take on this machine, from the command's start to its answer: waiting
+/// for a rewind's lock, finding the job, the service's retries while the session starts, and the
+/// wait for a restart. Kept under the fleet server's wait for a command's answer
+/// (`fleet::server::Settings::command_wait`, a minute), so a view never times out on a reply
+/// that is still being delivered (and sends it twice when it tries again).
+pub const REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(50);
 /// How long a restart may take before it is given up (the reply stays queued).
 pub(super) const RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
@@ -177,24 +183,39 @@ impl ClaudeCli {
     /// service like the agents view's peek reply. A session that is not running (or a service
     /// that is down) gets the text queued as its next prompt and is restarted to deliver it.
     pub async fn reply_session(&self, session_id: &str, text: &str) -> Result<()> {
+        self.reply_session_within(session_id, text, REPLY_DEADLINE)
+            .await
+    }
+
+    /// [`Self::reply_session`], answering within `budget`.
+    pub(super) async fn reply_session_within(
+        &self,
+        session_id: &str,
+        text: &str,
+        budget: std::time::Duration,
+    ) -> Result<()> {
         if text.trim().is_empty() {
             bail!("a reply cannot be empty");
         }
+        let deadline = tokio::time::Instant::now() + budget;
+        let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
         // Not while a rewind has the session stopped: the reply would wake it before the cut.
-        let _turn = super::lock::wait(session_id).await?;
-        let job_id = self.job_id_for_session(session_id).await?;
+        let _turn = super::lock::wait_for(session_id, super::lock::WAIT.min(left())).await?;
+        let job_id = tokio::time::timeout(left(), self.job_id_for_session(session_id))
+            .await
+            .map_err(|_| anyhow::anyhow!("finding the session took too long"))??;
         if !valid_job_id(&job_id) {
             bail!("invalid job id");
         }
         let dir = self.resolved_config_dir();
-        match self.deliver(&dir, &job_id, text).await {
+        match self.deliver(&dir, &job_id, text, deadline).await {
             Delivery::Sent => Ok(()),
             Delivery::Failed(e) => bail!("could not send the reply: {e}"),
             missed @ (Delivery::NotRunning | Delivery::Unreachable(_)) => {
                 let (d, j, t) = (dir.clone(), job_id.clone(), text.to_owned());
                 tokio::task::spawn_blocking(move || super::jobfiles::queue_prompt(&d, &j, &t))
                     .await??;
-                self.restart_to_deliver(&job_id, &format!("{missed:?}"))
+                self.restart_to_deliver(&job_id, &format!("{missed:?}"), RESTART_WAIT.min(left()))
                     .await
             }
         }
@@ -203,7 +224,12 @@ impl ClaudeCli {
     /// Restart a session so it sends its queued prompt. A session with a long conversation can
     /// take a while to come back, so after [`RESTART_WAIT`] the restart carries on in the
     /// background (up to [`RESTART_TIMEOUT`]) and the reply counts as sent.
-    async fn restart_to_deliver(&self, job_id: &str, why: &str) -> Result<()> {
+    async fn restart_to_deliver(
+        &self,
+        job_id: &str,
+        why: &str,
+        wait: std::time::Duration,
+    ) -> Result<()> {
         let (cli, job, why) = (self.clone(), job_id.to_owned(), why.to_owned());
         let started = std::time::Instant::now();
         let restart = tokio::spawn(async move {
@@ -221,7 +247,7 @@ impl ClaudeCli {
             }
             res
         });
-        match tokio::time::timeout(RESTART_WAIT, restart).await {
+        match tokio::time::timeout(wait, restart).await {
             Ok(done) => done?.map_err(|e| {
                 anyhow::anyhow!(
                     "the reply is queued but the session did not restart ({e:#}); it is sent \
@@ -316,6 +342,12 @@ pub fn parse_backgrounded(out: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_reply_answers_before_the_server_stops_waiting() {
+        let wait = crate::fleet::server::Settings::default().command_wait;
+        assert!(REPLY_DEADLINE + std::time::Duration::from_secs(5) <= wait);
+    }
 
     #[test]
     fn session_names_are_checked() {

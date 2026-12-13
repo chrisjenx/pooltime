@@ -44,7 +44,9 @@ pub struct ClaudeCli {
     pub env: HashMap<String, String>,
     /// Transcript scans, shared by every clone so each tick only reads what was appended.
     pub(crate) prs: Arc<prs::PrScanner>,
-    /// The background service's control socket, when not Claude Code's own (tests).
+    /// The background service's control socket, when not Claude Code's own. Test-only: it
+    /// skips the check that the socket's folder is private to this user.
+    #[cfg(test)]
     pub(crate) control_socket: Option<PathBuf>,
 }
 
@@ -55,8 +57,15 @@ impl ClaudeCli {
             config_dir: None,
             env: HashMap::new(),
             prs: Arc::default(),
+            #[cfg(test)]
             control_socket: None,
         }
+    }
+
+    /// Talk to the background service on `sock` instead of Claude Code's own (tests).
+    #[cfg(test)]
+    pub(crate) fn set_control_socket(&mut self, sock: PathBuf) {
+        self.control_socket = Some(sock);
     }
 
     /// Explicit override, else `CLAUDE_CONFIG_DIR` (from `env`, then the agent's own environment),

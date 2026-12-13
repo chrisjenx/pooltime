@@ -305,9 +305,11 @@ For `rewind` (all on the session's machine, in the session's folder):
     respawn the session a second time, and a prompt queued while a respawn starts can be lost:
     on 2.1.346 the respawn rewrote the job's state over a `queuedPrompt` written 0.4 s into it,
     and one written 0.2 s in was left queued and not sent. Once the service has the worker, a
-    reply goes to it and waits while it loads (`ERESPAWNING`, retried for up to 45 seconds),
-    like any reply to a starting session. A service without `has` keeps the lock to the end of
-    the respawn.
+    reply goes to it and waits while it loads (`ERESPAWNING`), like any reply to a starting
+    session. The first answer that can't say (no socket, a service without `has`) stops the
+    asking, and the lock is then kept to the end of the respawn. A reply has one limit for all
+    of it (`REPLY_DEADLINE`, 50 seconds: the wait for the lock, finding the job and the
+    service's retries), under the server's minute, so the view gets its answer.
 13. Answer with the outcome.
 
 `rewind-points` reads the transcript index (below) and the snapshot rows only; it runs no
