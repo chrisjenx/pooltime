@@ -110,6 +110,7 @@ class FileRefsTest {
             "/Users/me/.ssh/config", "~/.aws/credentials", "/Users/me/.gnupg/pubring.kbx", "/Users/me/Library/Keychains/login.keychain-db",
             "/r/.netrc", "/r/.git-credentials", "/r/.npmrc", "/r/.pypirc", "/r/.env", "/r/.env.local", "/r/tls/server.pem",
             "/r/a.key", "/r/c.p12", "/r/c.pfx", "/r/id_rsa", "/r/id_ed25519.pub", "/r/id_ecdsa", "/r/.git/config", "/r/.kube/config",
+            "/r/id_rsa.example", "/r/id_ed25519.example", "/Users/me/library/keychains/x", "/r/.git/modules/sub/config", "/r/.ENV",
         )) assertTrue(dev.pooltime.core.transcript.sensitivePath(p), p)
         for (p in listOf("/r/.env.example", "/r/.env.sample", "/r/.env.template", "/r/src/key.rs", "/r/design/checkout.html", "/r/.github/config.yml")) {
             assertFalse(dev.pooltime.core.transcript.sensitivePath(p), p)

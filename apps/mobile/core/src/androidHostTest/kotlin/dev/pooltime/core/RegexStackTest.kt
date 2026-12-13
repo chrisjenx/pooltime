@@ -10,6 +10,7 @@ import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * The link and harness regexes on long input, on a thread with a small stack (the JVM regex engine
@@ -27,7 +28,7 @@ class RegexStackTest {
     private val base64 = run {
         val chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
         val r = Random(7)
-        String(CharArray(20_000) { chars[r.nextInt(chars.length)] })
+        String(CharArray(200_000) { chars[r.nextInt(chars.length)] })
     }
     private val slashes = "a/".repeat(5_000)
 
@@ -39,8 +40,15 @@ class RegexStackTest {
         val text = "see /tmp/a.png then $base64 and src/b.rs, $slashes ~/c.md"
         assertEquals(listOf("/tmp/a.png", "src/b.rs", "~/c.md"), fileLinks(text).map { it.second })
         // A long but legal path (under the token cap) still links.
-        val deep = "/" + "dir/".repeat(200) + "x.txt"
+        val deep = "/" + "dir/".repeat(120) + "x.txt"
         assertEquals(listOf(deep), fileLinks(deep).map { it.second })
+        // The longest tokens still matched, in every shape the folder loop repeats on.
+        val n = dev.pooltime.core.transcript.MAX_TOKEN
+        for (tok in listOf("a/".repeat(n / 2), "/a".repeat(n / 2), "a\\ ".repeat(n / 3), "a%20/".repeat(n / 5), "a/".repeat(n / 2 - 3) + "x.md")) {
+            assertTrue(tok.length <= n, "${tok.length}")
+            fileLinks(tok)
+            fileLinks("see $tok and more")
+        }
         assertNull(codeSpanPath(base64))
         assertNull(codeSpanPath(slashes))
     }

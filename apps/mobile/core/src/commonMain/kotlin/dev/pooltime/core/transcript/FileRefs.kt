@@ -96,8 +96,12 @@ fun looksLikeText(bytes: ByteArray): Boolean {
 // per-character alternation overflowed the stack on long base64 runs.
 private const val SEG = """[\w.@+\-]+(?:(?:%20|\\ )[\w.@+\-]*)*"""
 
-/** Longer whitespace-separated tokens are never paths worth linking (base64, minified code). */
-private const val MAX_TOKEN = 1024
+/**
+ * Longer whitespace-separated tokens are never paths worth linking (base64, minified code). The
+ * folder loop `(?:SEG/)*` still recurses once per folder, so this stays well inside a 512 KiB
+ * thread stack (iOS secondary threads) even for `a/a/a/…`.
+ */
+internal const val MAX_TOKEN = 512
 // An extension: 1 to 8 letters and digits, at least one a letter (not `1/2.5`).
 private const val EXT = """\.(?=[A-Za-z0-9]{0,7}[A-Za-z])[A-Za-z0-9]{1,8}"""
 
@@ -224,7 +228,7 @@ fun resolveFilePath(ref: String, cwd: String?): String? {
     return "/" + parts.joinToString("/")
 }
 
-private val SENSITIVE_DIRS = setOf(".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "Keychains")
+private val SENSITIVE_DIRS_LOWER = setOf(".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "keychains")
 private val SENSITIVE_NAMES = setOf(".netrc", ".git-credentials", ".npmrc", ".pypirc", ".env")
 private val SENSITIVE_EXT = setOf("pem", "key", "p12", "pfx")
 private val HARMLESS_SUFFIX = listOf(".example", ".sample", ".template")
@@ -234,14 +238,16 @@ private val HARMLESS_SUFFIX = listOf(".example", ".sample", ".template")
  * files, `.git/config`): the same list as the agent's, so the app never even asks for one.
  */
 fun sensitivePath(path: String): Boolean {
-    val parts = path.split('/').filter { it.isNotEmpty() }
-    if (parts.dropLast(1).any { it in SENSITIVE_DIRS }) return true
-    if (parts.size >= 2 && parts[parts.size - 2] == ".git" && parts.last() == "config") return true
+    // Case-insensitive, as the agent (macOS file names are).
+    val parts = path.split('/').filter { it.isNotEmpty() }.map { it.lowercase() }
+    if (parts.any { it in SENSITIVE_DIRS_LOWER }) return true
     val name = parts.lastOrNull() ?: return false
-    if (name in SENSITIVE_DIRS) return true
+    // `config` in any `.git` folder (submodules too).
+    if (name == "config" && ".git" in parts.dropLast(1)) return true
+    // Keys never count as examples.
+    if (name.substringAfterLast('.', "") in SENSITIVE_EXT || name.startsWith("id_rsa") || name.startsWith("id_ed25519") ||
+        name.startsWith("id_ecdsa") || ".keychain" in name
+    ) return true
     if (HARMLESS_SUFFIX.any { name.endsWith(it) }) return false
-    val lower = name.lowercase()
-    return name in SENSITIVE_NAMES || name.startsWith(".env.") ||
-        lower.substringAfterLast('.', "") in SENSITIVE_EXT ||
-        lower.startsWith("id_rsa") || lower.startsWith("id_ed25519") || lower.startsWith("id_ecdsa") || ".keychain" in lower
+    return name in SENSITIVE_NAMES || name.startsWith(".env.")
 }

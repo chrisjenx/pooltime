@@ -34,9 +34,15 @@ actual fun rememberFileHandoff(): (name: String, bytes: ByteArray, mime: String,
                 val safe = name.replace(Regex("""[^\w.\- ]"""), "_").ifBlank { "file" }
                 // One shared copy at a time: the folder is emptied first. Written off the main thread
                 // (files can be 25 MiB).
-                val file = withContext(Dispatchers.IO) {
-                    val dir = File(context.cacheDir, "shared").apply { deleteRecursively(); mkdirs() }
-                    File(dir, safe).apply { writeBytes(bytes) }
+                val file = try {
+                    withContext(Dispatchers.IO) {
+                        val dir = File(context.cacheDir, "shared").apply { deleteRecursively(); mkdirs() }
+                        File(dir, safe).apply { writeBytes(bytes) }
+                    }
+                } catch (_: java.io.IOException) {
+                    // A full disk, say: tell, don't crash.
+                    Toast.makeText(context, "Couldn't prepare $safe to hand over", Toast.LENGTH_SHORT).show()
+                    return@launch
                 }
                 val uri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
                 val intent = if (open) {
