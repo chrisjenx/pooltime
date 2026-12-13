@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Phone app: rewind a session from the phone, as Claude Code's Esc Esc / `/rewind` does. **Rewind…**
+  in the session's menu, or a long press on one of your prompts and **Rewind to here**, opens a
+  sheet of your prompts, newest first, with their time, how many files changed since and whether
+  images came with them (prompts that can't be rewound to are greyed with the reason). Then pick
+  **Restore code and conversation**, **Restore conversation** or **Restore code** (one a prompt
+  doesn't allow says why) or **Never mind**. Code modes first show the files that will be restored
+  and deleted, warn about files the git safety ref won't hold, and mention the ref; a session
+  mid-turn asks for **Stop and rewind**. A line under the bar shows the rewind running (it can take
+  minutes; the session stays usable, and leaving it does not cancel it); afterwards the
+  conversation reloads at the cut, the prompt is back in the composer to edit (its images are not:
+  the app says so), and the safety ref can be copied. A failure shows the agent's whole message. A
+  machine whose agent or Claude Code can't rewind says why instead. See
+  [docs/mobile.md](docs/mobile.md#rewinding-a-session).
+
 ## 1.10.0 - 2026-12-13
 
 ### Changed
@@ -56,20 +74,8 @@
   wait for the rewind and the restart after it. If a step fails, the error says what was done and
   names the safety ref. Prompts from before the last compaction can't be rewound to (Claude Code
   refuses them). Tested with Claude Code 2.1.346 (`[rewind]` in `agent.toml` turns it off or
-  allows other versions). See [docs/fleet.md](docs/fleet.md#rewinding-a-session).
-- Phone app: rewind a session from the phone, as Claude Code's Esc Esc / `/rewind` does. **Rewind…**
-  in the session's menu, or a long press on one of your prompts and **Rewind to here**, opens a
-  sheet of your prompts, newest first, with their time, how many files changed since and whether
-  images came with them (prompts that can't be rewound to are greyed with the reason). Then pick
-  **Restore code and conversation**, **Restore conversation** or **Restore code** (one a prompt
-  doesn't allow says why) or **Never mind**. Code modes first show the files that will be restored
-  and deleted, warn about files the git safety ref won't hold, and mention the ref; a session
-  mid-turn asks for **Stop and rewind**. A line under the bar shows the rewind running (it can take
-  minutes; the session stays usable, and leaving it does not cancel it); afterwards the
-  conversation reloads at the cut, the prompt is back in the composer to edit (its images are not:
-  the app says so), and the safety ref can be copied. A failure shows the agent's whole message. A
-  machine whose agent or Claude Code can't rewind says why instead. See
-  [docs/mobile.md](docs/mobile.md#rewinding-a-session).
+  allows other versions). The phone app's screens for it come in a later release. See
+  [docs/fleet.md](docs/fleet.md#rewinding-a-session).
 
 ### Fixed
 
