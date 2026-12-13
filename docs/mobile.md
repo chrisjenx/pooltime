@@ -177,19 +177,25 @@ menu, or long press one of your messages and pick **Rewind to here** (the long p
    code** or **Never mind**. One the prompt doesn't allow is greyed with the reason (the session's
    first prompt has no conversation to go back to; a prompt without a file snapshot has no code).
 3. **Confirm**: for the code, a dry run lists the files that will be restored and deleted (tap a
-   count to show or hide them), warns about files the git safety ref won't hold (outside the
+   count to show or hide them; until it has, or if it fails, only **Check again** and **Back** work), warns about files the git safety ref won't hold (outside the
    checkout, or no checkout), and says a safety ref (`refs/pooltime/rewind/…`) is made. The
    conversation alone goes at once. When Claude is mid-turn the button is **Stop and rewind**.
 4. **Running**: a line under the top bar while the agent stops, restores, cuts and restarts the
-   session (up to a few minutes). The session stays usable, a second rewind waits for this one, and
-   leaving the session does not cancel it (the prompt then waits in its draft).
+   session (up to a few minutes). The session stays usable, no second rewind can start until this
+   one ends, and leaving the session does not cancel it (the prompt then waits in its draft). If no
+   answer comes back (the connection dropped), the app says the rewind may still be running or done
+   and the conversation catches up; that is not a failure.
 5. **Done**: the conversation reloads at the cut, the prompt is in the composer with the keyboard
-   up (images are not put back; the confirmation says so), and the safety ref can be copied. On a
+   up (images are not put back; the confirmation says so), and the safety ref can be copied. If you
+   typed something while it ran, your text is kept and **Use rewound prompt** puts the prompt in
+   instead. On a
    failure the agent's whole message shows: it says what was already changed and where the safety
    ref is.
 
 The session's machine needs an agent with the `rewind` capability and a tested Claude Code version;
-otherwise the menu and the long press say why. How the agent does it, and its limits (files
+otherwise the menu and the long press say why. Behind a reverse proxy, the proxy must wait at least
+10 minutes for a response on `/fleet/v1/sessions/{id}/rewind` (nginx: `proxy_read_timeout`), as a
+rewind's answer comes only when it is done. How the agent does it, and its limits (files
 changed by Bash or subagents are not restored): [fleet.md](fleet.md#rewinding-a-session).
 
 ## Shortcuts and sharing

@@ -13,7 +13,9 @@ import dev.pooltime.core.proto.RewindPoints
 import dev.pooltime.core.proto.RewindRequest
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.SessionsRepository
+import dev.pooltime.core.proto.RewindOutcome
 import dev.pooltime.core.rewind.RewindAvailability
+import dev.pooltime.core.rewind.RewindComposer
 import dev.pooltime.core.rewind.RewindSheet
 import dev.pooltime.core.rewind.SessionRewind
 import dev.pooltime.core.rewind.isBusyRefusal
@@ -137,6 +139,9 @@ class RewindTest {
         assertEquals("This screenshot shows the bug\nand the redirect loops", promptForComposer("This screenshot shows the bug [Image #1]\nand the redirect loops"))
         assertEquals("Compare these\nwhich is better?", promptForComposer("Compare these\n[Image #1]\n[Image #2]\nwhich is better?"))
         assertEquals("a b", promptForComposer("a [Image #3] b"))
+        // The path the agent appends for an image sent from the phone goes too.
+        assertEquals("Look at this\nand fix it", promptForComposer("Look at this [Image #1]\nand fix it [Image: source: /tmp/pooltime-images/0a1b2c3d-1.png]"))
+        assertEquals("Two", promptForComposer("Two [Image: source: /tmp/pooltime-images/aa-1.png] [Image: source: /tmp/pooltime-images/aa-2.png]"))
         assertEquals("  indented\n\nkept", promptForComposer("  indented\n\nkept"))
     }
 
@@ -197,8 +202,8 @@ class RewindTest {
         assertEquals("both", real["mode"]!!.jsonPrimitive.content)
         assertEquals("true", real["force"]!!.jsonPrimitive.content)
         assertEquals("false", real["dry_run"]!!.jsonPrimitive.content)
-        // A real rewind waits longer than the server's 7 minutes.
-        assertTrue(FleetApi.REWIND_TIMEOUT >= 8 * 60_000L)
+        // A real rewind waits longer than the server does for the agent.
+        assertTrue(FleetApi.REWIND_TIMEOUT > 521_000L) // the server's ANSWER_WAIT
     }
 
     @Test
@@ -211,6 +216,13 @@ class RewindTest {
     }
 
     // --- The steps
+
+    private class Composer(var typed: String = "") : RewindComposer {
+        val outs = ArrayList<RewindOutcome?>()
+        override fun text() = typed
+        override fun put(text: String) { typed = text }
+        override fun rewound(out: RewindOutcome?) { outs += out }
+    }
 
     private fun TestScope.flow(calls: MutableList<Call>, drafts: DraftStore? = null, busy: Boolean = false, refuse: Boolean = false): SessionRewind {
         val pts = if (busy) Fixtures.rewindPointsJson.replace("\"busy\": false", "\"busy\": true") else Fixtures.rewindPointsJson
@@ -233,8 +245,8 @@ class RewindTest {
     fun bothModesDryRunThenRewindAndHandBackThePrompt() = runTest {
         val calls = mutableListOf<Call>()
         val r = flow(calls)
-        var got: String? = null
-        r.listener = { out, point -> got = out.prompt + "|" + point.images }
+        val composer = Composer()
+        r.composer = composer
         r.open()
         assertEquals(RewindSheet.Points(loading = true), r.ui.value.sheet)
         runCurrent()
@@ -261,7 +273,9 @@ class RewindTest {
         runCurrent()
         assertNull(r.ui.value.running)
         assertTrue(r.ui.value.done!!.outcome.safetyRef!!.startsWith("refs/pooltime/rewind/"))
-        assertEquals("This screenshot shows the bug [Image #1]\nand the redirect loops|1", got)
+        assertEquals("This screenshot shows the bug\nand the redirect loops", composer.typed)
+        assertTrue(r.ui.value.done!!.placed)
+        assertEquals(RewindMode.Both, composer.outs.single()!!.mode)
         val posts = bodies(calls)
         assertEquals(listOf("true", "false"), posts.map { it["dry_run"]!!.jsonPrimitive.content })
         assertEquals("false", posts[1]["force"]!!.jsonPrimitive.content)
@@ -372,6 +386,88 @@ class RewindTest {
     }
 
     @Test
+    fun aCodeRestoreIsNeverConfirmedWithoutItsFileList() = runTest {
+        val calls = mutableListOf<Call>()
+        val a = api(calls) { c ->
+            if (c.path.endsWith("/rewind-points")) respond(Fixtures.rewindPointsJson, HttpStatusCode.OK, json)
+            else respond("""{"error":"the agent did not answer"}""", HttpStatusCode.GatewayTimeout, json)
+        }
+        val r = SessionRewind(sid, backgroundScope, { a }, null, StandardTestDispatcher(testScheduler))
+        r.open("0b1c0000-0000-4000-8000-000000000003")
+        runCurrent()
+        r.choose(RewindMode.Both)
+        // While the dry run runs: not ready.
+        assertFalse((r.ui.value.sheet as RewindSheet.Confirm).ready)
+        r.confirm()
+        runCurrent()
+        // It failed: still not ready, and confirming sends nothing (only the dry run went).
+        val c = assertIs<RewindSheet.Confirm>(r.ui.value.sheet)
+        assertTrue(c.previewError != null && c.preview == null && !c.ready)
+        r.confirm()
+        runCurrent()
+        assertNull(r.ui.value.running)
+        assertEquals(listOf("true"), bodies(calls).map { it["dry_run"]!!.jsonPrimitive.content })
+        // The conversation alone needs no file list.
+        assertTrue(RewindSheet.Confirm(c.point, RewindMode.Conversation, busy = true).ready)
+    }
+
+    @Test
+    fun noAnswerToARealRewindIsNotAFailure() = runTest {
+        val calls = mutableListOf<Call>()
+        var points = 0
+        val a = api(calls) { c ->
+            if (c.path.endsWith("/rewind-points")) { points++; respond(Fixtures.rewindPointsJson, HttpStatusCode.OK, json) }
+            else respond("""{"error":"the agent did not answer in time"}""", HttpStatusCode.GatewayTimeout, json)
+        }
+        val r = SessionRewind(sid, backgroundScope, { a }, null, StandardTestDispatcher(testScheduler))
+        val composer = Composer("draft")
+        r.composer = composer
+        r.machine = "mini-1"
+        r.open("0b1c0000-0000-4000-8000-000000000004")
+        runCurrent()
+        r.choose(RewindMode.Conversation)
+        runCurrent()
+        assertTrue(r.ui.value.uncertain)
+        assertTrue(r.ui.value.error!!.startsWith("The rewind may still be running or done on mini-1; the conversation will show it."), r.ui.value.error)
+        // The transcript catches up, the points are read again, and the composer is left alone.
+        assertEquals(listOf<RewindOutcome?>(null), composer.outs)
+        assertEquals(2, points)
+        assertEquals("draft", composer.typed)
+        r.dismissError()
+        assertFalse(r.ui.value.uncertain)
+    }
+
+    @Test
+    fun theQuietCheckIsReusedForAMinuteAndTryAgainKeepsTheTarget() = runTest {
+        var points = 0
+        var fail = true
+        val a = api(mutableListOf()) { c ->
+            if (c.path.endsWith("/rewind-points")) {
+                points++
+                if (fail) respond("""{"error":"bad gateway"}""", HttpStatusCode.BadGateway, json) else respond(Fixtures.rewindPointsJson, HttpStatusCode.OK, json)
+            } else respond("{}", HttpStatusCode.NotFound, json)
+        }
+        var now = 0L
+        val r = SessionRewind(sid, backgroundScope, { a }, null, StandardTestDispatcher(testScheduler), clock = { now })
+        r.open("0b1c0000-0000-4000-8000-000000000004")
+        runCurrent()
+        assertEquals("0b1c0000-0000-4000-8000-000000000004", (r.ui.value.sheet as RewindSheet.Points).target)
+        fail = false
+        r.retry()
+        runCurrent()
+        assertIs<RewindSheet.Modes>(r.ui.value.sheet)
+        r.dismiss()
+        r.check()
+        r.check()
+        runCurrent()
+        assertEquals(2, points)
+        now += 61_000
+        r.check()
+        runCurrent()
+        assertEquals(3, points)
+    }
+
+    @Test
     fun withTheScreenGoneThePromptWaitsInTheDraft() = runTest {
         val drafts = DraftStore(testDriver(), backgroundScope)
         val r = flow(mutableListOf(), drafts = drafts)
@@ -380,6 +476,20 @@ class RewindTest {
         r.choose(RewindMode.Conversation)
         runCurrent()
         assertEquals("This screenshot shows the bug\nand the redirect loops", drafts.load(DraftKeys.session(sid)).text)
+
+        // Typed into the draft while it ran: that text is kept, and the banner offers the prompt.
+        val r2 = flow(mutableListOf(), drafts = drafts)
+        drafts.update(DraftKeys.session(sid), dev.pooltime.core.drafts.Draft(""))
+        r2.open("0b1c0000-0000-4000-8000-000000000004")
+        runCurrent()
+        r2.choose(RewindMode.Conversation)
+        drafts.update(DraftKeys.session(sid), dev.pooltime.core.drafts.Draft("my new idea"))
+        runCurrent()
+        assertEquals("my new idea", drafts.load(DraftKeys.session(sid)).text)
+        assertFalse(r2.ui.value.done!!.placed)
+        r2.useRewoundPrompt()
+        assertEquals("This screenshot shows the bug\nand the redirect loops", drafts.load(DraftKeys.session(sid)).text)
+        assertTrue(r2.ui.value.done!!.placed)
     }
 
     @Test

@@ -3,7 +3,9 @@ package dev.pooltime.core.rewind
 import dev.pooltime.core.drafts.Draft
 import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.drafts.DraftStore
+import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.util.nowMs
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.RewindMode
@@ -32,7 +34,7 @@ import kotlinx.coroutines.withContext
 /** Where the rewind sheet is. */
 sealed interface RewindSheet {
     /** The prompts, newest first: loading while they are fetched, or why they could not be. */
-    data class Points(val loading: Boolean = false, val error: String? = null, val note: String? = null) : RewindSheet
+    data class Points(val loading: Boolean = false, val error: String? = null, val note: String? = null, val target: String? = null) : RewindSheet
 
     /** What to restore for [point]. */
     data class Modes(val point: RewindPoint) : RewindSheet
@@ -48,14 +50,23 @@ sealed interface RewindSheet {
         val previewing: Boolean = false,
         val preview: RewindOutcome? = null,
         val previewError: String? = null,
-    ) : RewindSheet
+    ) : RewindSheet {
+        /**
+         * Rewinding may be confirmed: a code restore only once the dry run listed its files (never
+         * blind, even when the dry run failed: "Check again" or Back then).
+         */
+        val ready: Boolean get() = !previewing && (!mode.code || preview != null)
+    }
 }
 
 /** A rewind on its way: the request can take minutes (stop, restore, cut, restart). */
 data class RewindRunning(val point: RewindPoint, val mode: RewindMode, val force: Boolean)
 
-/** A finished rewind, for the confirmation (with the safety ref to copy). */
-data class RewindDone(val outcome: RewindOutcome, val point: RewindPoint)
+/**
+ * A finished rewind, for the confirmation (with the safety ref to copy). [placed]: its prompt went
+ * in the composer; false when the user typed meanwhile (their text is kept, the banner offers it).
+ */
+data class RewindDone(val outcome: RewindOutcome, val point: RewindPoint, val placed: Boolean = true)
 
 data class RewindUi(
     /** The latest points fetched (whether the machine supports rewinding, and the prompts). */
@@ -65,6 +76,8 @@ data class RewindUi(
     val done: RewindDone? = null,
     /** The agent's error, in full: it says what was changed already and where the safety ref is. */
     val error: String? = null,
+    /** [error] is not a failure but no answer: the rewind may have run (a dropped connection). */
+    val uncertain: Boolean = false,
 )
 
 /** Whether the session menu and a prompt's long press offer a rewind. */
@@ -98,7 +111,8 @@ fun sentence(reason: String): String {
     return if (s.last() in ".!?") s else "$s."
 }
 
-private val IMAGE_TAG = Regex("""\[Image #\d+]""")
+/** `[Image #n]`, and the ` [Image: source: <path>]` the agent appends for an image sent from the phone. */
+private val IMAGE_TAG = Regex("""\[Image(?: #\d+|: source: [^\]]*)]""")
 private val SPACES = Regex("[ \t]{2,}")
 
 /**
@@ -115,6 +129,25 @@ fun promptForComposer(prompt: String): String =
 fun isBusyRefusal(message: String?): Boolean = message?.contains("middle of a turn") == true
 
 /**
+ * No answer came for a real rewind (the connection dropped, or a proxy or the server gave up
+ * waiting): the agent may well have finished it.
+ */
+fun isNoAnswer(e: Throwable): Boolean =
+    e is ApiError.Unreachable || (e is ApiError.Server && e.status in setOf(502, 503, 504))
+
+/** Where a finished rewind's prompt goes: the open session's composer, or its saved draft. */
+interface RewindComposer {
+    /** What is typed now. */
+    fun text(): String
+
+    /** Replace what is typed with a rewound prompt. */
+    fun put(text: String)
+
+    /** A rewind ended: [out] when it did, null when no answer came (the transcript may lag). */
+    fun rewound(out: RewindOutcome?) {}
+}
+
+/**
  * One session's rewind. It lives as long as the app (in [Rewinds]), not the screen: a rewind takes
  * minutes, and leaving the session meanwhile must neither cancel it nor lose its prompt. While the
  * screen is open its [listener] takes the result; otherwise the prompt is written to the session's
@@ -126,23 +159,47 @@ class SessionRewind(
     private val api: suspend () -> FleetApi?,
     private val drafts: DraftStore? = null,
     private val main: CoroutineDispatcher = Dispatchers.Main,
+    private val clock: () -> Long = ::nowMs,
 ) {
     private val _ui = MutableStateFlow(RewindUi())
     val ui: StateFlow<RewindUi> = _ui.asStateFlow()
 
-    /** The open session screen: gets a finished rewind's outcome (on the main thread). */
-    var listener: ((RewindOutcome, RewindPoint) -> Unit)? = null
+    /** The open session screen's composer; null when the screen is gone (the draft is used). */
+    var composer: RewindComposer? = null
+
+    /** The session's machine, for messages. */
+    var machine: String? = null
 
     private var loading: Job? = null
     private var previewJob: Job? = null
+    private var checkedAt = 0L
+
+    /** The session's saved draft, when no screen is open. */
+    private val draft: RewindComposer? = drafts?.let { d ->
+        object : RewindComposer {
+            val key = DraftKeys.session(sessionId)
+            override fun text() = d.load(key).text
+            override fun put(text: String) {
+                d.update(key, Draft(text, emptyList(), text.length, text.length))
+                d.flush()
+            }
+        }
+    }
+
+    private fun target(): RewindComposer? = composer ?: draft
 
     private suspend fun client(): FleetApi = api() ?: throw IllegalStateException("not joined")
 
-    /** Learn quietly whether the machine supports rewinding (once, when the screen opens). */
-    fun check() {
-        if (_ui.value.points != null || loading?.isActive == true) return
+    /**
+     * Learn quietly whether the machine supports rewinding: when a menu that offers it opens, at most
+     * once per [maxAgeMs] (so a stale "not supported" is read again; opening the sheet always is).
+     */
+    fun check(maxAgeMs: Long = CHECK_TTL_MS) {
+        if (loading?.isActive == true) return
+        if (_ui.value.points != null && clock() - checkedAt < maxAgeMs) return
         loading = scope.launch {
             val p = runCatching { client().rewindPoints(sessionId) }.getOrNull() ?: return@launch
+            checkedAt = clock()
             _ui.update { it.copy(points = p) }
         }
     }
@@ -155,16 +212,17 @@ class SessionRewind(
         if (_ui.value.running != null) return
         previewJob?.cancel()
         loading?.cancel()
-        _ui.update { it.copy(sheet = RewindSheet.Points(loading = true), error = null) }
+        _ui.update { it.copy(sheet = RewindSheet.Points(loading = true, target = target), error = null, uncertain = false) }
         loading = scope.launch {
             val p = try {
                 client().rewindPoints(sessionId)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _ui.update { if (it.sheet == null) it else it.copy(sheet = RewindSheet.Points(error = e.message ?: "Couldn't load the prompts")) }
+                _ui.update { if (it.sheet == null) it else it.copy(sheet = RewindSheet.Points(error = e.message ?: "Couldn't load the prompts", target = target)) }
                 return@launch
             }
+            checkedAt = clock()
             _ui.update { u ->
                 if (u.sheet == null) return@update u.copy(points = p) // closed meanwhile
                 val point = target?.let { t -> p.points.firstOrNull { it.uuid == t } }
@@ -201,6 +259,15 @@ class SessionRewind(
         if (mode.code) preview(s.point, mode)
     }
 
+    /** "Try again": the prompts (keeping a long press's target), or the dry run, whichever failed. */
+    fun retry() {
+        when (val s = _ui.value.sheet) {
+            is RewindSheet.Confirm -> retryPreview()
+            is RewindSheet.Points -> open(s.target)
+            else -> {}
+        }
+    }
+
     /** Run the dry run again (it failed). */
     fun retryPreview() {
         val s = _ui.value.sheet as? RewindSheet.Confirm ?: return
@@ -230,7 +297,7 @@ class SessionRewind(
     /** Rewind as confirmed (stopping the turn when Claude is mid-turn). */
     fun confirm() {
         val s = _ui.value.sheet as? RewindSheet.Confirm ?: return
-        if (s.previewing) return
+        if (!s.ready) return
         run(s.point, s.mode, force = s.busy)
     }
 
@@ -253,12 +320,21 @@ class SessionRewind(
     }
 
     fun dismissDone() = _ui.update { it.copy(done = null) }
-    fun dismissError() = _ui.update { it.copy(error = null) }
+    fun dismissError() = _ui.update { it.copy(error = null, uncertain = false) }
+
+    /** The banner's "Use rewound prompt": the user's text was kept; replace it now. */
+    fun useRewoundPrompt() {
+        val d = _ui.value.done ?: return
+        target()?.put(promptForComposer(d.outcome.prompt))
+        _ui.update { it.copy(done = d.copy(placed = true)) }
+    }
 
     private fun run(point: RewindPoint, mode: RewindMode, force: Boolean) {
         if (_ui.value.running != null) return
         previewJob?.cancel()
-        _ui.update { it.copy(sheet = null, running = RewindRunning(point, mode, force), done = null, error = null) }
+        _ui.update { it.copy(sheet = null, running = RewindRunning(point, mode, force), done = null, error = null, uncertain = false) }
+        // What is typed now: a prompt coming back replaces only this (or an empty composer).
+        val typedAtStart = target()?.text().orEmpty()
         scope.launch {
             val out = try {
                 client().rewind(sessionId, RewindRequest(point.uuid, mode, force = force))
@@ -267,6 +343,22 @@ class SessionRewind(
                 throw e
             } catch (e: Exception) {
                 val msg = e.message ?: "The rewind failed"
+                if (isNoAnswer(e)) {
+                    // Not a failure we know of: the agent most likely finished. Catch up with it.
+                    val where = machine ?: "the session's machine"
+                    _ui.update {
+                        it.copy(
+                            running = null,
+                            uncertain = true,
+                            error = "The rewind may still be running or done on $where; the conversation will show it. " +
+                                "No answer came back ($msg).",
+                            points = null,
+                        )
+                    }
+                    withContext(main) { composer?.rewound(null) }
+                    check()
+                    return@launch
+                }
                 _ui.update {
                     if (!force && isBusyRefusal(msg)) {
                         // Claude started a turn since the points were read: ask before stopping it.
@@ -278,23 +370,25 @@ class SessionRewind(
                 if (!force && isBusyRefusal(msg) && mode.code) preview(point, mode)
                 return@launch
             }
-            withContext(main) {
-                val l = listener
-                if (l != null) {
-                    l(out, point)
-                } else if (drafts != null) {
-                    // The screen was left meanwhile: the prompt waits in the session's draft.
-                    val text = promptForComposer(out.prompt)
-                    drafts.update(DraftKeys.session(sessionId), Draft(text, emptyList(), text.length, text.length))
-                    drafts.flush()
-                }
+            val placed = withContext(main) {
+                // The open screen's composer, or (the screen was left meanwhile) the session's draft.
+                val c = target()
+                val now = c?.text().orEmpty()
+                // Typed meanwhile: keep it; the banner offers the prompt instead.
+                val placed = c != null && (now.isBlank() || now == typedAtStart)
+                if (placed) c?.put(promptForComposer(out.prompt))
+                composer?.rewound(out)
+                placed
             }
-            _ui.update { it.copy(running = null, done = RewindDone(out, point), points = null) }
+            _ui.update { it.copy(running = null, done = RewindDone(out, point, placed), points = null) }
             // The prompts changed (a conversation rewind drops the later ones): read them again.
             check()
         }
     }
 }
+
+/** How long a quiet [SessionRewind.check] answer is reused. */
+const val CHECK_TTL_MS = 60_000L
 
 /** Every session's [SessionRewind], for the app's lifetime. */
 class Rewinds(

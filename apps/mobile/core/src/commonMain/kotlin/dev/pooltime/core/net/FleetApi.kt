@@ -245,8 +245,8 @@ class FleetApi(
 
     /**
      * Rewind the session (or, with `dryRun`, say what would change). A real rewind stops the
-     * session, restores and cuts, and starts it again: the server waits up to 7 minutes for it, so
-     * this waits [REWIND_TIMEOUT]. A refusal or failure is an [ApiError.Server] with the agent's text.
+     * session, restores and cuts, and starts it again: the server waits up to about 9 minutes for it,
+     * so this waits [REWIND_TIMEOUT]. A refusal or failure is an [ApiError.Server] with the agent's text.
      */
     suspend fun rewind(sessionId: String, req: RewindRequest): RewindOutcome {
         val out = command(
@@ -354,8 +354,12 @@ class FleetApi(
     companion object {
         const val CONNECT_TIMEOUT = 10_000L
         const val COMMAND_TIMEOUT = 75_000L
-        /** A real rewind: the server waits up to 7 minutes for the agent; a minute more here. */
-        const val REWIND_TIMEOUT = 8 * 60_000L + 30_000L
+        /**
+         * A real rewind. Tied to the server's `claude::rewind::ANSWER_WAIT` (the agent's budget plus a
+         * minute, about 8.7 minutes): longer than that, so the server's answer (or its timeout) comes
+         * first. A dry run waits like any command (the server's `command_wait`, 60 s).
+         */
+        const val REWIND_TIMEOUT = 10 * 60_000L
         const val SNAPSHOT_TIMEOUT = 15_000L
         const val EVENTS_IDLE_TIMEOUT = 45_000L
         const val STREAM_IDLE_TIMEOUT = 120_000L

@@ -61,7 +61,7 @@ import kotlinx.coroutines.launch
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.RewindMode
 import dev.pooltime.core.proto.RewindOutcome
-import dev.pooltime.core.proto.RewindPoint
+import dev.pooltime.core.rewind.RewindComposer
 import dev.pooltime.core.rewind.Rewinds
 import dev.pooltime.core.rewind.SessionRewind
 import dev.pooltime.core.rewind.promptForComposer
@@ -237,7 +237,7 @@ class SessionDetailViewModel(
     }
 
     override fun onCleared() {
-        if (rewind.listener === rewound) rewind.listener = null
+        if (rewind.composer === rewound) rewind.composer = null
         drafts.flush()
     }
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
@@ -396,22 +396,31 @@ class SessionDetailViewModel(
     /** Emits when the composer should take the focus (a rewound prompt was put in it). */
     val focusComposer: SharedFlow<Unit> = _focusComposer
 
-    /** A finished rewind: its prompt replaces the composer's text (without its images). */
-    private val rewound: (RewindOutcome, RewindPoint) -> Unit = { out, _ ->
-        val text = promptForComposer(out.prompt)
-        local.update { it.copy(reply = text, images = emptyList(), selStart = text.length, selEnd = text.length, replyEdit = it.replyEdit + 1) }
-        saveDraft()
-        _focusComposer.tryEmit(Unit)
-        // A live stream gets the reset pushed; a broken one catches up with it on reconnecting.
-        if (out.mode.conversation) transcriptRepo.reconnect()
+    /** This screen's composer, for a finished rewind's prompt (see [SessionRewind]). */
+    private val rewound = object : RewindComposer {
+        override fun text() = local.value.reply
+
+        /** The prompt replaces the composer's text (without its images), with the keyboard up. */
+        override fun put(text: String) {
+            local.update { it.copy(reply = text, images = emptyList(), selStart = text.length, selEnd = text.length, replyEdit = it.replyEdit + 1) }
+            saveDraft()
+            _focusComposer.tryEmit(Unit)
+        }
+
+        override fun rewound(out: RewindOutcome?) {
+            // A live stream gets the reset pushed; a broken one catches up with it on reconnecting.
+            if (out == null || out.mode.conversation) transcriptRepo.reconnect()
+        }
     }
 
     init {
-        rewind.listener = rewound
-        // Learn once whether the machine can rewind, so the menu and long press can say so.
-        viewModelScope.launch {
-            ui.map { it.machine?.capabilities?.contains(Capability.REWIND) == true }.distinctUntilChanged().collect { if (it) rewind.check() }
-        }
+        rewind.composer = rewound
+        viewModelScope.launch { ui.map { it.session?.machine }.distinctUntilChanged().collect { m -> if (m != null) rewind.machine = m } }
+    }
+
+    /** A menu offering a rewind opened: learn (or refresh) whether the machine can. */
+    fun checkRewind() {
+        if (ui.value.machine?.capabilities?.contains(Capability.REWIND) == true) rewind.check()
     }
 
     /** Open the rewind picker; with [target] (a prompt's uuid) at that prompt's modes. */

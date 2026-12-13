@@ -17,6 +17,9 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isPopup
@@ -199,6 +202,15 @@ class RewindSheetTest {
     }
 
     @Test
+    fun aFailedDryRunLeavesOnlyCheckAgainAndBack() {
+        sheet(RewindUi(points = points, sheet = RewindSheet.Confirm(withImage, RewindMode.Code, busy = true, previewError = "mini-1: the agent did not answer")))
+        rule.onNodeWithText("Couldn't check which files change", substring = true).assertIsDisplayed()
+        rule.onNodeWithText("Check again").assertIsEnabled()
+        rule.onNodeWithTag(REWIND_CONFIRM).assertIsNotEnabled()
+        shot("rewind-confirm-dry-run-failed")
+    }
+
+    @Test
     fun theConfirmWaitsForTheDryRun() {
         sheet(RewindUi(points = points, sheet = RewindSheet.Confirm(withImage, RewindMode.Both, previewing = true)))
         rule.onNodeWithText("Checking which files change…").assertIsDisplayed()
@@ -241,16 +253,22 @@ class RewindSheetTest {
             withImage,
         )
         val copied = ArrayList<String>()
+        var usedPrompt = 0
         show {
             Column(Modifier.width(411.dp)) {
                 RewindProgress(RewindRunning(withImage, RewindMode.Both, force = true))
-                RewindDoneBanner(done, onCopy = { copied += it }, onDismiss = {})
+                RewindDoneBanner(done, onCopy = { copied += it }, onUsePrompt = {}, onDismiss = {})
+                RewindDoneBanner(done.copy(placed = false), onCopy = {}, onUsePrompt = { usedPrompt++ }, onDismiss = {})
             }
         }
         rule.onNodeWithText("Rewinding to “This screenshot shows the bug [Image #1]”", substring = true).assertIsDisplayed()
-        rule.onNodeWithText("Its image wasn't put back", substring = true).assertIsDisplayed()
-        rule.onNodeWithText("Copy").performClick()
+        rule.onAllNodes(hasText("Its image wasn't put back", substring = true)).assertCountEquals(2)
+        rule.onAllNodes(hasText("Copy")).onFirst().performClick()
         assertEquals(listOf("refs/pooltime/rewind/s1/20261213T173012.204Z"), copied)
+        // Typed meanwhile: the text was kept, and the prompt is one tap away.
+        rule.onNodeWithText("your text was kept", substring = true).assertIsDisplayed()
+        rule.onNodeWithText("Use rewound prompt").performClick()
+        assertEquals(1, usedPrompt)
         assertTrue(doneText(done).startsWith("Rewound the conversation and the code (restored 3 files, deleted 1 file)."))
         shot("rewind-progress-done")
     }
@@ -258,13 +276,15 @@ class RewindSheetTest {
     @Test
     fun anErrorShowsTheAgentsWholeText() {
         val text = "mini-1: The files were restored; the work tree from before is kept in refs/pooltime/rewind/s1/20261213T173012.204Z (3f2c9a1); " +
-            "the session was started again.: Claude Code did not cut the conversation (No message found)"
+            "the session was started again.: the conversation does not end at the cut"
         show { RewindErrorDialog(text, onCopy = {}, onDismiss = {}) }
         rule.onNodeWithText("The rewind failed").assertIsDisplayed()
         rule.onNodeWithText(text).assertIsDisplayed()
         rule.onNodeWithText("Copy").assertIsDisplayed()
         rule.onNode(isDialog()).captureRoboImage("build/outputs/roborazzi/rewind-error.png")
     }
+
+    private fun hasCustomActions() = SemanticsMatcher.keyIsDefined(SemanticsActions.CustomActions)
 
     private fun prompt(uuid: String, text: String) = TranscriptEntry(offset = 1, uuid = uuid, at = "2026-12-13T17:21:16.160Z", role = "user", blocks = listOf(Block(type = Block.TEXT, text = text)))
 
@@ -281,6 +301,40 @@ class RewindSheetTest {
         rule.onNodeWithText("Copy").assertIsDisplayed()
         rule.onNodeWithText("Rewind to here").assertIsDisplayed().performClick()
         assertEquals(listOf("p3"), asked)
+    }
+
+    @Test
+    fun screenReadersReachThePromptActionsWithoutATapAction() {
+        val items = buildItems(listOf(prompt("p3", "This screenshot shows the bug")))
+        val asked = ArrayList<String>()
+        var menus = 0
+        show {
+            CompositionLocalProvider(LocalPromptActions provides PromptActions(RewindAvailability.Available, running = false, onMenu = { menus++ }) { asked += it }) {
+                Box(Modifier.width(411.dp)) { ItemRow(items.single(), LinkHandler { }, Subagents {}) }
+            }
+        }
+        val bubble = rule.onNode(hasCustomActions())
+        bubble.assert(SemanticsMatcher.keyNotDefined(SemanticsActions.OnClick))
+        val actions = bubble.fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        assertEquals(listOf("Copy", "Rewind to here"), actions.map { it.label })
+        rule.runOnUiThread { actions.last().action() }
+        assertEquals(listOf("p3"), asked)
+        // A long press opens the menu, and asks whether the machine can rewind (a fresh check).
+        bubble.performTouchInput { longClick() }
+        assertEquals(1, menus)
+    }
+
+    @Test
+    fun beforeTheMachineReportsTheLongPressSaysSo() {
+        val items = buildItems(listOf(prompt("p3", "This screenshot shows the bug")))
+        show {
+            CompositionLocalProvider(LocalPromptActions provides PromptActions(RewindAvailability.Unknown, running = false) {}) {
+                Box(Modifier.width(411.dp)) { ItemRow(items.single(), LinkHandler { }, Subagents {}) }
+            }
+        }
+        rule.onNodeWithText("This screenshot shows the bug").performTouchInput { longClick() }
+        rule.onNodeWithText("Waiting for the session's machine", substring = true).assertIsDisplayed()
+        rule.onNode(hasText("Rewind to here", substring = true) and hasClickAction()).assertIsNotEnabled()
     }
 
     @Test

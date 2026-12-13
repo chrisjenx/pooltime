@@ -45,7 +45,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -75,8 +74,19 @@ import dev.pooltime.ui.theme.Spacing
  * the steps live in `dev.pooltime.core.rewind.SessionRewind`.
  */
 
-/** What a prompt's long press can do here: rewind to it (when the machine can), or why not. */
-class PromptActions(val rewind: RewindAvailability, val running: Boolean, val onRewind: (String) -> Unit)
+/**
+ * What a prompt's long press can do here: rewind to it (when the machine can), or why not.
+ * [onMenu]: the menu opened (a chance to refresh whether the machine can).
+ */
+class PromptActions(val rewind: RewindAvailability, val running: Boolean, val onMenu: () -> Unit = {}, val onRewind: (String) -> Unit)
+
+/** Why a prompt's "Rewind to here" can't be used now, or null when it can. */
+fun PromptActions.whyNot(): String? = when {
+    rewind is RewindAvailability.Unavailable -> rewind.reason
+    rewind == RewindAvailability.Unknown -> "Waiting for the session's machine to report."
+    running -> "A rewind is running."
+    else -> null
+}
 
 /** Set by the session screen around its conversation; null elsewhere (no long-press menu). */
 val LocalPromptActions = compositionLocalOf<PromptActions?> { null }
@@ -309,7 +319,7 @@ fun ColumnScope.RewindConfirm(s: RewindSheet.Confirm, onConfirm: () -> Unit, onR
         Spacer(Modifier.weight(1f))
         Button(
             onClick = onConfirm,
-            enabled = !s.previewing,
+            enabled = s.ready,
             colors = if (s.busy) ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error) else ButtonDefaults.buttonColors(),
             modifier = Modifier.testTag(REWIND_CONFIRM),
         ) { Text(if (s.busy) "Stop and rewind" else "Rewind") }
@@ -361,7 +371,8 @@ private fun RewindPoint.quote(max: Int = 48): String {
 /** A rewind on its way: it can take minutes, and the session stays usable meanwhile. */
 @Composable
 fun RewindProgress(r: RewindRunning, modifier: Modifier = Modifier) {
-    Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = modifier.fillMaxWidth().semantics(mergeDescendants = true) { contentDescription = "Rewinding" }) {
+    // One node for screen readers: the sentence below says it all.
+    Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
         Column {
             LinearProgressIndicator(Modifier.fillMaxWidth())
             Text(
@@ -391,16 +402,18 @@ fun doneText(d: RewindDone): String {
     } else ""
     val images = d.point.images.takeIf { it > 0 }?.let { n -> if (n == 1) " Its image wasn't put back: attach it again." else " Its $n images weren't put back: attach them again." }.orEmpty()
     val cut = if (o.promptTruncated) " (cut to its first 64 KB)" else ""
-    return "$what$files. The prompt is in the composer$cut.$images"
+    val where = if (d.placed) "The prompt is in the composer$cut." else "You typed meanwhile, so your text was kept."
+    return "$what$files. $where$images"
 }
 
 /** The result, with the safety ref to copy. */
 @Composable
-fun RewindDoneBanner(d: RewindDone, onCopy: (String) -> Unit, onDismiss: () -> Unit, modifier: Modifier = Modifier) {
+fun RewindDoneBanner(d: RewindDone, onCopy: (String) -> Unit, onUsePrompt: () -> Unit, onDismiss: () -> Unit, modifier: Modifier = Modifier) {
     Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = modifier.fillMaxWidth()) {
         Row(Modifier.padding(start = Spacing.edge, top = Spacing.xs, bottom = Spacing.xs), verticalAlignment = Alignment.Top) {
             Column(Modifier.weight(1f).padding(top = Spacing.s)) {
                 Text(doneText(d), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                if (!d.placed) TextButton(onClick = onUsePrompt) { Text("Use rewound prompt") }
                 d.outcome.safetyRef?.let { ref ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
@@ -422,10 +435,10 @@ fun RewindDoneBanner(d: RewindDone, onCopy: (String) -> Unit, onDismiss: () -> U
 
 /** A failed rewind: the agent's whole text (what was changed already, where the safety ref is). */
 @Composable
-fun RewindErrorDialog(text: String, onCopy: (String) -> Unit, onDismiss: () -> Unit) {
+fun RewindErrorDialog(text: String, onCopy: (String) -> Unit, onDismiss: () -> Unit, uncertain: Boolean = false) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("The rewind failed") },
+        title = { Text(if (uncertain) "No answer from the rewind" else "The rewind failed") },
         text = {
             Box(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                 SelectionContainer { Text(text, style = MaterialTheme.typography.bodyMedium) }

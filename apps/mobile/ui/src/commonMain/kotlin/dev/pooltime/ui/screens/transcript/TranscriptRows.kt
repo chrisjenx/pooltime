@@ -62,12 +62,15 @@ import dev.pooltime.core.util.nowMs
 import dev.pooltime.ui.components.LinkedText
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
-import dev.pooltime.core.rewind.RewindAvailability
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Email
@@ -225,7 +228,30 @@ private fun UserBubble(item: Item.UserText, onLink: LinkHandler, mainThread: Boo
             shape = MaterialTheme.shapes.large,
             color = MaterialTheme.colorScheme.primaryContainer,
             modifier = Modifier.widthIn(max = 340.dp).then(
-                if (actions != null) Modifier.combinedClickable(onClickLabel = null, onLongClickLabel = "Message actions", onClick = {}, onLongClick = { menu = true }) else Modifier,
+                if (actions == null) {
+                    Modifier
+                } else {
+                    // A long press opens the menu; no tap action. Screen readers get the actions directly.
+                    val why = actions.whyNot()
+                    Modifier
+                        .pointerInput(actions) {
+                            detectTapGestures(onLongPress = {
+                                actions.onMenu()
+                                menu = true
+                            })
+                        }
+                        .semantics {
+                            onLongClick("Message actions") {
+                                actions.onMenu()
+                                menu = true
+                                true
+                            }
+                            customActions = listOfNotNull(
+                                item.text.takeIf { it.isNotBlank() }?.let { t -> CustomAccessibilityAction("Copy") { clipboard.setText(AnnotatedString(t)); true } },
+                                CustomAccessibilityAction("Rewind to here") { actions.onRewind(item.uuid); true }.takeIf { why == null },
+                            )
+                        }
+                },
             ),
         ) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
@@ -249,12 +275,7 @@ private fun UserBubble(item: Item.UserText, onLink: LinkHandler, mainThread: Boo
                         menu = false
                     })
                 }
-                val r = actions.rewind
-                val why = when {
-                    r is RewindAvailability.Unavailable -> r.reason
-                    actions.running -> "A rewind is running."
-                    else -> null
-                }
+                val why = actions.whyNot()
                 DropdownMenuItem(
                     text = {
                         Column {
@@ -262,7 +283,7 @@ private fun UserBubble(item: Item.UserText, onLink: LinkHandler, mainThread: Boo
                             if (why != null) Text(why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     },
-                    enabled = why == null && r == RewindAvailability.Available,
+                    enabled = why == null,
                     onClick = {
                         menu = false
                         actions.onRewind(item.uuid)

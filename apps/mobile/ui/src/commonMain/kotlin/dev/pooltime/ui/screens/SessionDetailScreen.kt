@@ -106,6 +106,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import dev.pooltime.core.rewind.RewindAvailability
 import dev.pooltime.core.rewind.RewindSheet
+import dev.pooltime.ui.components.BackPress
 import dev.pooltime.core.rewind.rewindAvailability
 import dev.pooltime.ui.screens.transcript.LocalPromptActions
 import dev.pooltime.ui.screens.transcript.PromptActions
@@ -181,7 +182,7 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
     LaunchedEffect(vm) { vm.focusComposer.collect { focus.request() } }
     val canRewind = rewindAvailability(ui.machine, rewind.points)
     val promptActions = remember(canRewind, rewind.running != null) {
-        PromptActions(canRewind, rewind.running != null) { uuid -> focus.leave(); vm.openRewind(uuid) }
+        PromptActions(canRewind, rewind.running != null, onMenu = vm::checkRewind) { uuid -> focus.leave(); vm.openRewind(uuid) }
     }
     val pickImage = rememberImagePicker { vm.addImage(it.ext, it.base64) }
     val attach = {
@@ -268,7 +269,10 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                     actions = {
                         if (s != null) {
                             IconButton(onClick = { info = true }) { Icon(Icons.Default.Info, "Details") }
-                            IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "Actions") }
+                            IconButton(onClick = {
+                                menu = true
+                                vm.checkRewind()
+                            }) { Icon(Icons.Default.MoreVert, "Actions") }
                             DropdownMenu(menu, { menu = false }) {
                                 DropdownMenuItem(text = { Text(if (s.pinned) "Unpin" else "Pin") }, onClick = {
                                     menu = false
@@ -318,7 +322,7 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                         RewindDoneBanner(d, onCopy = { ref ->
                             clipboard.setText(AnnotatedString(ref))
                             scope.launch { snackbar.showSnackbar("Copied the safety ref") }
-                        }, onDismiss = vm.rewind::dismissDone)
+                        }, onUsePrompt = vm.rewind::useRewoundPrompt, onDismiss = vm.rewind::dismissDone)
                     }
             }
         },
@@ -351,20 +355,22 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
     }
     if (rewind.sheet != null) {
         ModalBottomSheet(onDismissRequest = vm.rewind::dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+            // Back steps back inside the sheet (confirm → modes → prompts) before closing it.
+            BackPress(enabled = rewind.sheet !is RewindSheet.Points, onBack = vm.rewind::back)
             RewindSheetContent(
                 rewind,
                 now = nowMs(),
                 onPick = vm.rewind::pick,
                 onChoose = vm::chooseRewind,
                 onConfirm = { haptics.confirm(); vm.rewind.confirm() },
-                onRetry = { if (rewind.sheet is RewindSheet.Confirm) vm.rewind.retryPreview() else vm.openRewind() },
+                onRetry = vm.rewind::retry,
                 onBack = vm.rewind::back,
                 onDismiss = vm.rewind::dismiss,
             )
         }
     }
     rewind.error?.let { err ->
-        RewindErrorDialog(err, onCopy = { clipboard.setText(AnnotatedString(it)) }, onDismiss = vm.rewind::dismissError)
+        RewindErrorDialog(err, onCopy = { clipboard.setText(AnnotatedString(it)) }, onDismiss = vm.rewind::dismissError, uncertain = rewind.uncertain)
     }
     if (renaming && s != null) {
         var name by remember { mutableStateOf(s.name) }

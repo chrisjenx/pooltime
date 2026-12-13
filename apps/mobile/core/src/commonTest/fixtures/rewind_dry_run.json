@@ -8,7 +8,7 @@
     "rewind": {
       "mode": "both",
       "message_uuid": "0b1c0000-0000-4000-8000-000000000003",
-      "prompt": "This screenshot shows the bug [Image #1]\nand the redirect loops",
+      "prompt": "This screenshot shows the bug [Image #1]\nand the redirect loops [Image: source: /tmp/pooltime-images/0a1b2c3d-1.png]",
       "restore": [
         "src/auth.rs",
         "../shared/config.toml"

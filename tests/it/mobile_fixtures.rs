@@ -541,7 +541,10 @@ fn rewind_fixtures() {
     let outcome = |dry_run: bool| RewindOutcome {
         mode: RewindMode::Both,
         message_uuid: "0b1c0000-0000-4000-8000-000000000003".into(),
-        prompt: "This screenshot shows the bug [Image #1]\nand the redirect loops".into(),
+        // An image sent from the phone: the agent appended its saved path to the prompt.
+        prompt: "This screenshot shows the bug [Image #1]\nand the redirect loops \
+                 [Image: source: /tmp/pooltime-images/0a1b2c3d-1.png]"
+            .into(),
         prompt_truncated: false,
         restore: vec!["src/auth.rs".into(), "../shared/config.toml".into()],
         delete: vec!["tests/redirect.rs".into()],
@@ -564,8 +567,7 @@ fn rewind_fixtures() {
         "result": CommandResult::err(
             "The files were restored; the work tree from before is kept in \
              refs/pooltime/rewind/a1b20001-8b4d-4c7a-9e21-5d0b7a9c3f6c/20261213T173012.204Z \
-             (3f2c9a1); the session was started again.: Claude Code did not cut the \
-             conversation (No message found)",
+             (3f2c9a1); the session was started again.: the conversation does not end at the cut",
         ),
     });
     check("rewind_error.json", &pretty(&failed));
