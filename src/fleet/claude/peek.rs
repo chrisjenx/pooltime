@@ -43,9 +43,13 @@ impl ClaudeCli {
         let mut peek = tokio::task::spawn_blocking(move || {
             let state = read_state(&dir, &job);
             let path = transcript_path(&dir, &sid, state.as_ref());
-            let mut peek = match path.as_deref().and_then(read_tail) {
-                Some(text) => {
-                    let mut p = parse(&text, tools);
+            let mut peek = match path.as_deref().and_then(|p| Some((p, read_tail(p)?))) {
+                Some((path, text)) => {
+                    // Only the live conversation: a rewound turn's question is not open.
+                    let live = super::chain::open(path).ok();
+                    let mut p = parse_live(&text, tools, |uuid| {
+                        live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
+                    });
                     p.transcript = true;
                     p
                 }
@@ -241,6 +245,11 @@ fn parse_question(input: &Value) -> Vec<Question> {
 
 /// Parse transcript lines (main thread only) into a peek with the last `max_tools` tool calls.
 pub fn parse(text: &str, max_tools: usize) -> Peek {
+    parse_live(text, max_tools, |_| true)
+}
+
+/// [`parse`], reading only the rows whose uuid `keep` accepts (rows without one are read).
+pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bool) -> Peek {
     let mut pending: Vec<(String, Vec<Question>)> = Vec::new();
     let mut answered: HashSet<String> = HashSet::new();
     let mut tools: Vec<(String, ToolCall)> = Vec::new();
@@ -253,6 +262,11 @@ pub fn parse(text: &str, max_tools: usize) -> Peek {
         };
         if row.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             continue;
+        }
+        if let Some(uuid) = row.get("uuid").and_then(Value::as_str) {
+            if !keep(uuid) {
+                continue;
+            }
         }
         let kind = row.get("type").and_then(Value::as_str);
         if kind == Some("user")
@@ -374,6 +388,34 @@ pub fn attach_targets(ps: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_rewound_turns_question_is_not_open() {
+        use crate::fleet::claude::chain::{self, sample as b};
+        let mut rows = b::branched();
+        // The rewound turn asked a question that was never answered.
+        rows.insert(
+            17,
+            b::assistant(
+                24,
+                23,
+                "m9",
+                json!([{"type": "tool_use", "id": "toolu_q", "name": "AskUserQuestion", "input": {"questions": [{"question": "Which one?", "options": []}]}}]),
+            ),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.jsonl");
+        let text = b::jsonl(&rows);
+        std::fs::write(&p, &text).unwrap();
+        assert!(
+            parse(&text, 12).question.is_some(),
+            "read whole, it looks open"
+        );
+        let ix = chain::open(&p).unwrap();
+        let peek = parse_live(&text, 12, |u| ix.get().shows(u));
+        assert!(peek.question.is_none());
+        assert_eq!(peek.last_text.as_deref(), Some("live answer"));
+    }
 
     fn line(v: Value) -> String {
         v.to_string()

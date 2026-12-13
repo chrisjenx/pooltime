@@ -423,6 +423,7 @@ fn transcript_fixtures() {
             .unwrap()
             .entries,
         after: page.after,
+        ..TranscriptPush::default()
     };
     check("transcript_page.json", &pretty(&page));
     check("transcript_push.json", &pretty(&push));

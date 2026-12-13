@@ -32,6 +32,8 @@ pub const PUSH_LIMIT: usize = 1 << 20;
 #[derive(Deserialize)]
 struct After {
     after: u64,
+    #[serde(default)]
+    reset: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -188,14 +190,21 @@ async fn stream(
             };
             after = p.after;
             more = p.more;
-            let push = TranscriptPush {
-                entries: p.entries,
-                after,
+            // Rewound meanwhile: the page is the newest one, to start over with.
+            let (event, text) = if p.reset {
+                ("history", serde_json::to_string(&p))
+            } else {
+                let push = TranscriptPush {
+                    entries: p.entries,
+                    after,
+                    ..TranscriptPush::default()
+                };
+                ("entries", serde_json::to_string(&push))
             };
-            let Ok(text) = serde_json::to_string(&push) else {
+            let Ok(text) = text else {
                 break;
             };
-            if !send("entries", text).await {
+            if !send(event, text).await {
                 return;
             }
         }
@@ -208,10 +217,16 @@ async fn stream(
             tokio::select! {
                 msg = live.recv() => match msg {
                     Ok(text) => {
+                        let mut event = "entries";
                         if let Ok(a) = serde_json::from_str::<After>(&text) {
                             after = a.after;
+                            // A rewind under the view: the push is the newest page, which a
+                            // view takes as a fresh start in the shape of a `history` event.
+                            if a.reset {
+                                event = "history";
+                            }
                         }
-                        if !send("entries", text.to_string()).await {
+                        if !send(event, text.to_string()).await {
                             return;
                         }
                         keepalive.reset();

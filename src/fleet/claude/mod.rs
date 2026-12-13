@@ -6,6 +6,7 @@
 
 pub mod actions;
 pub mod activity;
+pub mod chain;
 pub mod commands;
 pub mod jobfiles;
 pub mod list;

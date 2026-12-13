@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::fleet::claude::transcript::{page_after, size_of, subagent_dir, subagent_id};
+use crate::fleet::claude::transcript::{
+    must_reset, page_after, page_before, size_of, subagent_dir, subagent_id,
+};
 use crate::fleet::transcript::{TranscriptEntry, TranscriptPush, MAX_PAGE};
 
 /// How often the files are checked for growth.
@@ -79,27 +81,49 @@ impl Cursor {
         Cursor { main, after, subs }
     }
 
-    /// New entries since the last commit, and the cursor that would follow them.
-    pub fn read(&self) -> (Vec<TranscriptEntry>, Cursor) {
-        let mut entries = Vec::new();
+    /// New entries since the last commit, and the cursor that would follow them. When the
+    /// session's conversation was rewound past the cursor (or its file rewritten), the batch is
+    /// a reset: the newest page of the session, to replace what the view has.
+    pub fn read(&self) -> (Batch, Cursor) {
+        let mut batch = Batch::default();
         let mut bytes = 0;
         let mut next = Cursor {
             main: self.main.clone(),
             after: self.after,
             subs: self.subs.clone(),
         };
-        next.after = drain(&self.main, self.after, None, &mut entries, &mut bytes);
+        let entries = &mut batch.entries;
+        if must_reset(&self.main, self.after) {
+            if let Ok(page) = page_before(&self.main, None, None, None) {
+                bytes += page.entries.iter().map(size_of).sum::<usize>();
+                *entries = page.entries;
+                batch.reset = true;
+                batch.before = page.before;
+                next.after = page.after;
+            }
+        } else {
+            next.after = drain(&self.main, self.after, None, entries, &mut bytes);
+        }
         for p in subagent_files(&self.main) {
             if entries.len() >= MAX_PUSH || bytes >= PUSH_BYTES {
                 break;
             }
             let Some(id) = subagent_id(&p) else { continue };
             let from = self.subs.get(&p).copied().unwrap_or(0);
-            let to = drain(&p, from, Some(&id), &mut entries, &mut bytes);
+            let to = drain(&p, from, Some(&id), entries, &mut bytes);
             next.subs.insert(p, to);
         }
-        (entries, next)
+        (batch, next)
     }
+}
+
+/// What one read found: new entries, or a reset (the newest page, older entries before
+/// `before`).
+#[derive(Debug, Default)]
+pub struct Batch {
+    pub entries: Vec<TranscriptEntry>,
+    pub reset: bool,
+    pub before: Option<u64>,
 }
 
 fn subagent_files(main: &Path) -> Vec<PathBuf> {
@@ -154,9 +178,9 @@ where
     while leased(&session_id, Instant::now()) {
         tokio::time::sleep(TICK).await;
         let current = cursor;
-        let (entries, next, current) = match tokio::task::spawn_blocking(move || {
-            let (e, n) = current.read();
-            (e, n, current)
+        let (batch, next, current) = match tokio::task::spawn_blocking(move || {
+            let (b, n) = current.read();
+            (b, n, current)
         })
         .await
         {
@@ -167,13 +191,15 @@ where
                 return;
             }
         };
-        if entries.is_empty() {
+        if batch.entries.is_empty() && !batch.reset {
             cursor = next;
             continue;
         }
         let push = TranscriptPush {
-            entries,
+            entries: batch.entries,
             after: next.after,
+            reset: batch.reset,
+            before: batch.before,
         };
         cursor = if post(push).await { next } else { current };
     }
@@ -197,6 +223,31 @@ mod tests {
             lease("lease-test", 10, now + Duration::from_secs(16)),
             "an expired lease starts anew"
         );
+    }
+
+    #[test]
+    fn a_rewind_under_the_tail_is_posted_as_a_reset() {
+        use crate::fleet::claude::chain::sample as b;
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("s.jsonl");
+        let rows = b::branched();
+        std::fs::write(&main, b::jsonl(&rows[..18])).unwrap();
+        let cursor = Cursor::new(main.clone(), 0);
+        let (batch, cursor) = cursor.read();
+        assert!(!batch.reset);
+        assert!(batch.entries.iter().any(|e| e.uuid == b::u(21)));
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&main)
+            .unwrap();
+        f.write_all(b::jsonl(&rows[18..]).as_bytes()).unwrap();
+        let (batch, cursor) = cursor.read();
+        assert!(batch.reset, "the view has a dead branch");
+        assert!(batch.entries.iter().all(|e| e.uuid != b::u(21)));
+        assert_eq!(batch.entries.last().unwrap().uuid, b::u(32));
+        assert_eq!(cursor.after, std::fs::metadata(&main).unwrap().len());
+        let (batch, _) = cursor.read();
+        assert!(!batch.reset && batch.entries.is_empty());
     }
 
     #[tokio::test]
