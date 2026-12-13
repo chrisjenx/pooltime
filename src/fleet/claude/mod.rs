@@ -11,10 +11,12 @@ pub mod commands;
 pub mod jobfiles;
 pub mod list;
 pub mod load;
+pub mod lock;
 pub mod peek;
 pub mod pins;
 pub mod prs;
 pub mod reply;
+pub mod rewind;
 pub mod state;
 pub mod transcript;
 

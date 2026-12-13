@@ -79,7 +79,7 @@ async fn page(state: &Shared, machine: &str, command: Command) -> Result<Transcr
     Ok(ok_result(out.result)?.transcript.unwrap_or_default())
 }
 
-/// `GET /fleet/v1/sessions/{id}/{transcript|transcript_page|files}`.
+/// `GET /fleet/v1/sessions/{id}/{transcript|transcript_page|files|rewind-points}`.
 pub async fn session_get(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -116,6 +116,14 @@ pub async fn session_get(
                 run_command(&state, machine, Command::ListFiles { dir, query: q.q }).await?;
             let files = ok_result(out.result)?.files.unwrap_or_default();
             Ok(Json(json!({ "files": files })).into_response())
+        }
+        "rewind-points" => {
+            let Json(out) =
+                run_command(&state, machine, Command::RewindPoints { session_id }).await?;
+            let points = ok_result(out.result)?.rewind_points.ok_or_else(|| {
+                ApiError::new(StatusCode::BAD_GATEWAY, "the agent sent no points")
+            })?;
+            Ok(Json(points).into_response())
         }
         _ => Err(ApiError::new(
             StatusCode::NOT_FOUND,

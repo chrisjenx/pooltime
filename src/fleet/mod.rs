@@ -6,6 +6,7 @@ pub mod claude;
 pub mod git;
 pub mod join;
 pub mod proto;
+pub mod rewind;
 pub mod server;
 pub mod service;
 pub mod tls;

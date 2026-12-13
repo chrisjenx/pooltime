@@ -46,6 +46,9 @@ pub struct AgentConfig {
     /// Claude Code files shared with the other machines through a mounted folder.
     #[serde(default)]
     pub share: super::share::ShareConfig,
+    /// Whether sessions may be rewound here.
+    #[serde(default, skip_serializing_if = "RewindConfig::is_default")]
+    pub rewind: RewindConfig,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
@@ -73,6 +76,37 @@ impl Default for CleanupConfig {
             worktree_idle_hours: 24,
             interval_minutes: 30,
             caches: Vec::new(),
+        }
+    }
+}
+
+/// `[rewind]`: rewinding sessions to an earlier prompt (`docs/fleet.md`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RewindConfig {
+    pub enabled: bool,
+    /// Try on Claude Code versions outside the tested range.
+    pub any_claude_version: bool,
+}
+
+impl Default for RewindConfig {
+    fn default() -> Self {
+        RewindConfig {
+            enabled: true,
+            any_claude_version: false,
+        }
+    }
+}
+
+impl RewindConfig {
+    fn is_default(&self) -> bool {
+        *self == RewindConfig::default()
+    }
+
+    pub fn gate(&self) -> crate::fleet::claude::rewind::Gate {
+        crate::fleet::claude::rewind::Gate {
+            enabled: self.enabled,
+            any_version: self.any_claude_version,
         }
     }
 }
@@ -127,6 +161,7 @@ impl AgentConfig {
             auto_update: default_auto_update(),
             cleanup: CleanupConfig::default(),
             share: Default::default(),
+            rewind: RewindConfig::default(),
             report_every: default_report_every(),
         }
     }

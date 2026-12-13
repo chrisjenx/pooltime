@@ -10,13 +10,13 @@ use super::reply::Delivery;
 use super::ClaudeCli;
 
 /// How long a quick reply waits for a stopped session to restart before answering.
-const RESTART_WAIT: std::time::Duration = if cfg!(test) {
+pub(super) const RESTART_WAIT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(300)
 } else {
     std::time::Duration::from_secs(10)
 };
 /// How long a restart may take before it is given up (the reply stays queued).
-const RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+pub(super) const RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// How long a dispatch waits for its new job to appear in `claude agents`, and how often it looks.
 const LIST_WAIT: std::time::Duration = if cfg!(test) {
@@ -120,11 +120,13 @@ impl ClaudeCli {
     }
 
     pub async fn stop_session(&self, session_id: &str) -> Result<()> {
+        let _turn = super::lock::wait(session_id).await?;
         let job_id = self.job_id_for_session(session_id).await?;
         self.stop(&job_id).await
     }
 
     pub async fn remove_session(&self, session_id: &str) -> Result<()> {
+        let _turn = super::lock::wait(session_id).await?;
         let job_id = self.job_id_for_session(session_id).await?;
         self.remove(&job_id).await
     }
@@ -178,6 +180,8 @@ impl ClaudeCli {
         if text.trim().is_empty() {
             bail!("a reply cannot be empty");
         }
+        // Not while a rewind has the session stopped: the reply would wake it before the cut.
+        let _turn = super::lock::wait(session_id).await?;
         let job_id = self.job_id_for_session(session_id).await?;
         if !valid_job_id(&job_id) {
             bail!("invalid job id");

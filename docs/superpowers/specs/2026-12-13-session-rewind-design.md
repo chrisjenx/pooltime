@@ -180,14 +180,22 @@ it with its usual "does not support this command").
 
 - `points` are the prompts of the live conversation, oldest first.
 - `text` is a preview: redacted like transcripts, at most 300 characters (`truncated` says so).
-- `files` are the files Claude Code's snapshots show changed at or after this prompt (paths
-  relative to the session's folder; at most 200).
+- `files` are the files a code restore to this prompt would overwrite or delete (paths relative
+  to the session's folder; at most 200). The brief's first idea, the union of later snapshots'
+  tracked files and deltas, lists every file ever tracked (snapshots carry all of them) and
+  misses a file edited again in the last turn (that leaves no row until the next prompt).
+  Instead each tracked file's state at the prompt (its backup in that prompt's snapshot, or for
+  a file first tracked later, its first backup) is compared with the file on disk; files and
+  backups are hashed once each.
 - `conversation` is false for the first prompt (no row to cut at).
 - `code` is false, with a reason in `code_unavailable`, when Claude Code has no snapshot of that
   prompt, it is older than the last 100 snapshots, or a backup it needs is gone (swept).
 - `supported`/`unsupported`: the machine's Claude Code version is outside the tested range (or
   rewind is turned off); the reason is a sentence for the user.
 - `busy`: a turn is running; a rewind would be refused unless forced.
+
+In the agent command (`Command::Rewind`) `mode` travels as a string, so a mode an older agent
+does not know fails that one command instead of the agent's whole poll.
 
 `POST /fleet/v1/sessions/{id}/rewind` (view or admin token), body
 `{"message_uuid": "…", "mode": "conversation" | "code" | "both", "force": false, "dry_run": false}`
@@ -201,7 +209,6 @@ outcome; errors as `ok: false` and `error`):
   "prompt": "Fix the login redirect and add a test",
   "restore": ["src/auth.rs"],
   "delete": ["tests/redirect.rs"],
-  "unchanged": 0,
   "safety_ref": "refs/pooltime/rewind/<session>/20261213T173012Z",
   "safety_commit": "3f2c…",
   "restarted": true,
@@ -209,7 +216,8 @@ outcome; errors as `ok: false` and `error`):
 }
 ```
 
-- `prompt`: the chosen prompt's whole text (redacted, at most 64 KiB) to put in the composer.
+- `prompt`: the chosen prompt's whole text (redacted, at most 64 KiB, `prompt_truncated` when
+  cut) to put in the composer.
 - `restore` / `delete`: the files the code restore overwrites with their earlier content, or
   deletes because they did not exist yet. With `dry_run` nothing happens and these are what
   would happen (the confirm step); `safety_ref` is then `null`.

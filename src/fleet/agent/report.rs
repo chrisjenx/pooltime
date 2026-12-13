@@ -45,6 +45,7 @@ pub fn build(
             capability::MODEL,
             capability::TRANSCRIPT,
             capability::LIST_FILES,
+            capability::REWIND,
         ]
         .map(String::from)
         .to_vec(),
@@ -181,7 +182,8 @@ mod tests {
                 "peek",
                 "model",
                 "transcript",
-                "list_files"
+                "list_files",
+                "rewind"
             ]
         );
         assert_eq!(r.protocol, PROTOCOL_VERSION);
