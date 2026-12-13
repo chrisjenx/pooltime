@@ -70,6 +70,7 @@ import androidx.compose.foundation.layout.widthIn
 import dev.pooltime.ui.components.FullScreenEditor
 import dev.pooltime.ui.components.TabletopSplit
 import dev.pooltime.ui.components.imeVisible
+import dev.pooltime.ui.components.rememberComposerFocus
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.foundation.layout.heightIn
@@ -223,7 +224,12 @@ fun ChatScreen(conversationId: String, onBack: () -> Unit) {
     val haptics = rememberHaptics()
     val uri = LocalUriHandler.current
     val links = remember { LinkHandler { t -> webLink(t)?.let { runCatching { uri.openUri(it) } } } }
-    val pick = rememberImagePicker { vm.addImage(it.base64) }
+    val pickImage = rememberImagePicker { vm.addImage(it.base64) }
+    val focus = rememberComposerFocus()
+    val pick = {
+        focus.leave()
+        pickImage()
+    }
     var modelMenu by remember { mutableStateOf(false) }
     val list = rememberLazyListState()
     // The box's own text and cursor; the ViewModel keeps (and saves) the draft text (D53).
@@ -256,6 +262,7 @@ fun ChatScreen(conversationId: String, onBack: () -> Unit) {
             onStop = { haptics.confirm(); vm.stop() },
             onSend = { haptics.confirm(); follow = true; vm.send() },
             modifier = mod,
+            focus = focus,
             extra = {
                 // The model, next to attach: the top bar's model line goes while typing.
                 if (typing) {
@@ -418,6 +425,7 @@ private fun ChatComposer(
     onSend: () -> Unit,
     modifier: Modifier = Modifier,
     extra: @Composable RowScope.() -> Unit = {},
+    focus: dev.pooltime.ui.components.ComposerFocus? = null,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     val canSend = value.text.isNotBlank() || images > 0
@@ -441,7 +449,7 @@ private fun ChatComposer(
                 }
             }
             // The field takes the whole width; the buttons sit in a slim row under it (D52).
-            ComposerField(value, onValue, "Message Claude", enabled = true, onExpand = { expanded = true })
+            ComposerField(value, onValue, "Message Claude", enabled = true, onExpand = { expanded = true }, focus = focus)
             ComposerActions(
                 start = {
                     IconButton(onClick = onAttach) { Icon(Icons.Default.Add, "Attach a photo") }

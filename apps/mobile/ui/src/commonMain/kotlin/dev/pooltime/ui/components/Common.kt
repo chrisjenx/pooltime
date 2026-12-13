@@ -65,6 +65,11 @@ import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.PrTone
 import dev.pooltime.core.sessions.badgeRgb
 import dev.pooltime.core.sessions.processAlive
+import dev.pooltime.core.sessions.pulses
+import dev.pooltime.ui.platform.reduceMotion
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import dev.pooltime.core.sessions.prTone
 import dev.pooltime.core.sessions.stateGroup
 import dev.pooltime.ui.theme.LocalStatusColors
@@ -97,19 +102,24 @@ fun stateColor(s: FleetSession): Color {
 @Composable
 fun StateGlyph(s: FleetSession, modifier: Modifier = Modifier, size: Int = 12) {
     val color = stateColor(s)
-    val live = processAlive(s) && (s.state == SessionState.Working || s.state == SessionState.Unknown) &&
-        stateGroup(s) == Group.Working
-    val pulse = if (live) {
-        val t = rememberInfiniteTransition(label = "pulse")
-        val a by t.animateFloat(0.35f, 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "a")
-        a
-    } else {
-        1f
-    }
+    // Working now (a turn, or work it started): a ring grows out of the dot and fades, like a ping,
+    // so a running session stands out in the list. Still for idle, scheduled, waiting and finished.
+    val live = pulses(s) && !reduceMotion()
     val exited = !processAlive(s) && stateGroup(s) != Group.NeedsInput
+    val fill = if (exited) color.copy(alpha = 0.35f) else color
+    if (!live) {
+        Box(modifier.size(size.dp).clip(CircleShape).background(fill).semantics { stateDescription = "still" })
+        return
+    }
+    val t = rememberInfiniteTransition(label = "pulse")
+    val p by t.animateFloat(0f, 1f, infiniteRepeatable(tween(1400), RepeatMode.Restart), label = "p")
     Box(
-        modifier.size(size.dp).alpha(pulse).clip(CircleShape)
-            .background(if (exited) color.copy(alpha = 0.35f) else color),
+        modifier.size(size.dp).semantics { stateDescription = "working" }.drawBehind {
+            val r = this.size.minDimension / 2
+            // The ring: from the dot's edge out to twice its radius, fading out.
+            drawCircle(color, radius = r * (1f + p), alpha = 0.45f * (1f - p))
+            drawCircle(color, radius = r * (0.85f + 0.15f * (1f - p)))
+        },
     )
 }
 

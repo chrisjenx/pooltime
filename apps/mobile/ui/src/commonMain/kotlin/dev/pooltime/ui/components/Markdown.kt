@@ -58,7 +58,10 @@ import dev.pooltime.core.markdown.Span
 import dev.pooltime.core.markdown.Tok
 import dev.pooltime.core.markdown.highlight
 import dev.pooltime.core.markdown.parseMarkdown
+import dev.pooltime.core.transcript.codeSpanPath
 import dev.pooltime.core.transcript.fileLinks
+import dev.pooltime.core.transcript.linkTargetPath
+import androidx.compose.runtime.compositionLocalOf
 import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Mono
 
@@ -68,12 +71,19 @@ fun interface LinkHandler {
     fun open(target: String)
 }
 
-/** `file:` + path for links to files on the session's machine. */
+/**
+ * `file:` + a file reference for links to files on the session's machine: absolute, `~/…` or
+ * relative to the session's folder (the screen resolves it, see `resolveFilePath`).
+ */
 const val FILE_LINK = "file:"
+
+/** Messages already parsed off the main thread (by text), from the transcript's view model. */
+val LocalParsedMarkdown = compositionLocalOf<Map<String, List<MdBlock>>> { emptyMap() }
 
 @Composable
 fun MarkdownText(text: String, onLink: LinkHandler, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.bodyLarge) {
-    val parts = remember(text) { groupTables(parseMarkdown(text)) }
+    val pre = LocalParsedMarkdown.current[text]
+    val parts = remember(text, pre) { groupTables(pre ?: parseMarkdown(text)) }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
         for (p in parts) {
             when (p) {
@@ -211,7 +221,7 @@ private fun Block(b: MdBlock, onLink: LinkHandler, style: TextStyle) {
             },
             fontWeight = FontWeight.SemiBold,
         )
-        is MdBlock.Paragraph -> Text(inline(b.text, onLink, linkColor, codeBg), style = style)
+        is MdBlock.Paragraph -> Text(remember(b, onLink, linkColor, codeBg) { inline(b.text, onLink, linkColor, codeBg) }, style = style)
         is MdBlock.Quote -> Row(Modifier.height(IntrinsicSize.Min)) {
             // The bar runs the quote's full height.
             Box(Modifier.width(3.dp).fillMaxHeight().padding(vertical = Spacing.xxs).background(MaterialTheme.colorScheme.outlineVariant))
@@ -227,7 +237,7 @@ private fun Block(b: MdBlock, onLink: LinkHandler, style: TextStyle) {
             }
             // A minimum, not a fixed width: "10." at a large font scale must not wrap.
             Text(bullet, style = style, maxLines = 1, softWrap = false, modifier = Modifier.widthIn(min = if (b.ordered) 26.dp else 18.dp).padding(end = Spacing.xs))
-            Text(inline(b.text, onLink, linkColor, codeBg), style = style)
+            Text(remember(b, onLink, linkColor, codeBg) { inline(b.text, onLink, linkColor, codeBg) }, style = style)
         }
         is MdBlock.TableRow -> Table(listOf(b), onLink) // runs are grouped by MarkdownText
         is MdBlock.Code -> CodeBlock(b.code, b.lang)
@@ -255,13 +265,49 @@ fun inline(spans: List<Span>, onLink: LinkHandler, linkColor: Color, codeBg: Col
         is Span.Bold -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { plain(s.text) }
         is Span.Italic -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { plain(s.text) }
         is Span.Code -> {
-            val path = fileLinks(s.text).singleOrNull()?.takeIf { it.first == s.text.indices }?.second
+            val path = codeSpanPath(s.text)
             withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg)) {
                 if (path != null) link(s.text, FILE_LINK + path) else append(s.text)
             }
         }
-        is Span.Link -> link(s.text, if (s.url.startsWith("/") || s.url.startsWith("file://")) FILE_LINK + s.url.removePrefix("file://") else s.url)
+        is Span.Link -> link(s.text, linkTargetPath(s.url)?.let { FILE_LINK + it } ?: s.url)
     }
+}
+
+private val URL_RE = Regex("""https?://[^\s<>"'`)\]]+[^\s<>"'`)\].,;:!?]""")
+
+/**
+ * [text] with its web links and file references tappable (plain text: command output, tool
+ * results, prompts). Built off the composition by the caller's `remember`.
+ */
+fun linkified(text: String, onLink: LinkHandler, linkColor: Color, base: AnnotatedString? = null): AnnotatedString = buildAnnotatedString {
+    if (base != null) append(base) else append(text)
+    val style = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+    val taken = ArrayList<IntRange>()
+    for (m in URL_RE.findAll(text)) {
+        taken += m.range
+        addLink(LinkAnnotation.Clickable(m.value, style) { onLink.open(m.value) }, m.range.first, m.range.last + 1)
+    }
+    for ((range, path) in fileLinks(text)) {
+        if (taken.any { range.first <= it.last && it.first <= range.last }) continue
+        addLink(LinkAnnotation.Clickable(FILE_LINK + path, style) { onLink.open(FILE_LINK + path) }, range.first, range.last + 1)
+    }
+}
+
+/** Plain text with tappable links and file references (see [linkified]). */
+@Composable
+fun LinkedText(
+    text: String,
+    onLink: LinkHandler,
+    modifier: Modifier = Modifier,
+    style: TextStyle = MaterialTheme.typography.bodyMedium,
+    color: Color = Color.Unspecified,
+    maxLines: Int = Int.MAX_VALUE,
+    softWrap: Boolean = true,
+) {
+    val linkColor = MaterialTheme.colorScheme.primary
+    val annotated = remember(text, onLink, linkColor) { linkified(text, onLink, linkColor) }
+    Text(annotated, modifier, style = style, color = color, maxLines = maxLines, softWrap = softWrap, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
 }
 
 /**
@@ -270,12 +316,12 @@ fun inline(spans: List<Span>, onLink: LinkHandler, linkColor: Color, codeBg: Col
  * are left alone).
  */
 @Composable
-fun CodeBlock(code: String, lang: String = "", maxLines: Int = Int.MAX_VALUE) {
+fun CodeBlock(code: String, lang: String = "", maxLines: Int = Int.MAX_VALUE, onLink: LinkHandler? = null) {
     val clipboard = LocalClipboardManager.current
     val colors = LocalStatusColors.current
     val keyword = MaterialTheme.colorScheme.primary
-    val text = remember(code, lang, keyword) {
-        buildAnnotatedString {
+    val text = remember(code, lang, keyword, onLink) {
+        val highlighted = buildAnnotatedString {
             for (t in highlight(code, lang)) {
                 when (t.kind) {
                     Tok.Plain -> append(t.text)
@@ -286,6 +332,8 @@ fun CodeBlock(code: String, lang: String = "", maxLines: Int = Int.MAX_VALUE) {
                 }
             }
         }
+        // Paths and URLs in commands and output open like any link.
+        if (onLink != null) linkified(code, onLink, keyword, highlighted) else highlighted
     }
     Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerHighest, modifier = Modifier.fillMaxWidth()) {
         Column {

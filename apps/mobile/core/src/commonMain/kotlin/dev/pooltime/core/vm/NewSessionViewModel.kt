@@ -9,6 +9,8 @@ import dev.pooltime.core.drafts.Draft
 import dev.pooltime.core.drafts.DraftImage
 import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.drafts.DraftStore
+import dev.pooltime.core.drafts.insertOnOwnLine
+import dev.pooltime.core.drafts.removeOwnLine
 import dev.pooltime.core.sessions.NewSessionRequest
 import dev.pooltime.core.sessions.RepoChoice
 import dev.pooltime.core.sessions.Targets
@@ -81,13 +83,13 @@ class NewSessionViewModel(private val repo: SessionsRepository, private val draf
     fun addImage(ext: String, base64: String) {
         local.update {
             val id = (it.images.maxOfOrNull { i -> i.id } ?: 0) + 1
-            it.copy(images = it.images + PastedImage(id, ext, base64), prompt = (it.prompt.trimEnd() + " [Image #$id]").trimStart())
+            it.copy(images = it.images + PastedImage(id, ext, base64), prompt = insertOnOwnLine(it.prompt, -1, -1, "[Image #$id]").text)
         }
         saveDraft()
     }
 
     fun removeImage(id: Int) {
-        local.update { it.copy(images = it.images.filterNot { i -> i.id == id }, prompt = it.prompt.replace("[Image #$id]", "").trim()) }
+        local.update { it.copy(images = it.images.filterNot { i -> i.id == id }, prompt = removeOwnLine(it.prompt, "[Image #$id]", it.prompt.length).text) }
         saveDraft()
     }
 

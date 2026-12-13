@@ -43,6 +43,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.FocusManager
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import dev.pooltime.core.util.nowMs
+import kotlinx.coroutines.delay
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -65,6 +76,80 @@ import androidx.navigationevent.compose.rememberNavigationEventState
 /** Whether the soft keyboard is up (to tighten the chrome around a composer, D52). */
 @Composable
 fun imeVisible(): Boolean = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+/**
+ * A composer's focus, so the keyboard never comes back by itself. A text field that keeps the focus
+ * after its keyboard was put away raises the keyboard again whenever its window gets the focus back
+ * (back from the photo picker, another app, a dialog or menu, a file opened beside it). So:
+ * putting the keyboard away also lets go of the field's focus; leaving the screen (a file, the
+ * picker, the app going to the background) lets go too and remembers whether the user was typing;
+ * coming back gives the focus (and the keyboard) back only then.
+ */
+@Stable
+class ComposerFocus internal constructor(private val manager: FocusManager, private val resume: MutableState<Boolean>) {
+    val requester = FocusRequester()
+    var focused by mutableStateOf(false)
+        internal set
+    internal var ime by mutableStateOf(false)
+
+    /** When the user last typed with the keyboard up (the keyboard starts hiding before a pause is seen). */
+    internal var typingAt = 0L
+
+    private val typing: Boolean get() = (focused && ime) || (focused && nowMs() - typingAt < TYPING_GRACE_MS)
+
+    /** Leaving (opening a file, the photo picker, the app going away): drop the focus, remember if typing. */
+    fun leave() {
+        if (!resume.value) resume.value = typing
+        if (focused) manager.clearFocus(force = true)
+    }
+
+    /** Back: the focus (and so the keyboard) returns only if the user was typing when they left. */
+    fun back() {
+        if (!resume.value) return
+        resume.value = false
+        runCatching { requester.requestFocus() }
+    }
+
+    internal fun release() {
+        if (focused) manager.clearFocus(force = true)
+    }
+
+    private companion object {
+        const val TYPING_GRACE_MS = 800L
+    }
+}
+
+/** See [ComposerFocus]; pass it to the composer's field. */
+@Composable
+fun rememberComposerFocus(): ComposerFocus {
+    val manager = LocalFocusManager.current
+    val resume = rememberSaveable { mutableStateOf(false) }
+    val f = remember(manager) { ComposerFocus(manager, resume) }
+    val ime = imeVisible()
+    f.ime = ime
+    if (ime && f.focused) f.typingAt = nowMs()
+    // The keyboard was put away (back, the keyboard's own button) while the field kept the focus:
+    // let go of it. A short wait lets a keyboard that is only switching (or a fold) come back first.
+    var wasUp by remember { mutableStateOf(false) }
+    LaunchedEffect(ime) {
+        if (ime) {
+            wasUp = true
+        } else if (wasUp) {
+            wasUp = false
+            delay(350)
+            f.release()
+        }
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { f.leave() }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { f.back() }
+    // Back on this screen after it left composition (a file opened over it on a phone).
+    LaunchedEffect(f) { f.back() }
+    return f
+}
+
+/** Attach a [ComposerFocus] to a text field. */
+fun Modifier.composerFocus(f: ComposerFocus?): Modifier =
+    if (f == null) this else this.focusRequester(f.requester).onFocusChanged { f.focused = it.isFocused }
 
 /**
  * [fraction] of the window's height above the keyboard, at most [max] and at least [min]: caps for
@@ -96,6 +181,7 @@ fun ComposerField(
     enabled: Boolean,
     onExpand: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    focus: ComposerFocus? = null,
 ) {
     // Of the height above the keyboard: with the keyboard up (and large fonts) 40 % of the whole
     // window left the conversation a sliver.
@@ -111,7 +197,7 @@ fun ComposerField(
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
             onTextLayout = { lines = it.lineCount },
-            modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp, max = maxHeight).testTag(COMPOSER_FIELD)
+            modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp, max = maxHeight).composerFocus(focus).testTag(COMPOSER_FIELD)
                 .padding(start = Spacing.l, end = if (expand) 44.dp else Spacing.l, top = 10.dp, bottom = 2.dp),
             decorationBox = { inner ->
                 Box(contentAlignment = Alignment.CenterStart) {

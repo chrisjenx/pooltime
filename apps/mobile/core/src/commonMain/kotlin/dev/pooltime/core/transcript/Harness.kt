@@ -1,0 +1,200 @@
+package dev.pooltime.core.transcript
+
+import kotlin.time.ExperimentalTime
+import kotlin.time.Instant
+
+/**
+ * User-role text that Claude Code (the harness) wrote, not the user: background task notifications,
+ * system reminders, slash command echoes and their output, interrupt markers and messages from
+ * other agents. [parseUserText] splits a user text block into these and the user's own words, so
+ * the transcript shows only the latter as "you said" bubbles.
+ */
+sealed interface UserPart {
+    /** The user's own words. */
+    data class Plain(val text: String) : UserPart
+
+    /** `<task-notification>`: a background task (shell, subagent, monitor, workflow, MCP task) ended or changed. */
+    data class TaskNotice(
+        val taskId: String?,
+        val toolUseId: String?,
+        val status: String?,
+        val summary: String?,
+        val result: String?,
+        val outputFile: String?,
+    ) : UserPart
+
+    /** `<system-reminder>`: context the harness gave the model. */
+    data class Reminder(val text: String) : UserPart
+
+    /** A slash command the user ran: `/name args`. */
+    data class Command(val name: String, val args: String) : UserPart
+
+    /** What a local slash command printed (`<local-command-stdout>` / `-stderr`). */
+    data class CommandOutput(val text: String, val error: Boolean) : UserPart
+
+    /** `[Request interrupted by user…]`. */
+    data class Interrupted(val text: String) : UserPart
+
+    /** A message from another agent (a teammate, SendMessage). */
+    data class AgentMessage(val from: String?, val text: String) : UserPart
+}
+
+private val TAG_RE = Regex(
+    """<(task-notification|system-reminder|command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat|agent-message|teammate-message)(\s[^>]*)?>([\s\S]*?)</\1>""",
+)
+private val ATTR_RE = Regex("""([\w-]+)\s*=\s*"([^"]*)"""")
+private val INTERRUPTED_RE = Regex("""^\[Request interrupted by user[^\]]*]\s*$""")
+
+private fun inner(xml: String, tag: String): String? =
+    Regex("""<$tag>([\s\S]*?)</$tag>""").find(xml)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+
+/** A preamble line the harness may put before a notification is short; longer text is the user's. */
+private const val MAX_PREAMBLE = 300
+
+/** [text] (one user text block) as the user's words and the harness's parts, in order. */
+fun parseUserText(text: String): List<UserPart> {
+    val trimmed = text.trim()
+    if (INTERRUPTED_RE.matches(trimmed)) return listOf(UserPart.Interrupted(trimmed.removePrefix("[").removeSuffix("]")))
+    if ('<' !in text) return listOf(UserPart.Plain(text))
+    val parts = ArrayList<UserPart>()
+    val plain = StringBuilder()
+    var command: String? = null
+    var args = ""
+    var last = 0
+    for (m in TAG_RE.findAll(text)) {
+        plain.append(text, last, m.range.first)
+        last = m.range.last + 1
+        val body = m.groupValues[3]
+        when (m.groupValues[1]) {
+            "task-notification" -> parts += UserPart.TaskNotice(
+                taskId = inner(body, "task-id"),
+                toolUseId = inner(body, "tool-use-id"),
+                status = inner(body, "status")?.lowercase(),
+                summary = inner(body, "summary"),
+                result = inner(body, "result"),
+                outputFile = inner(body, "output-file"),
+            )
+            "system-reminder" -> parts += UserPart.Reminder(body.trim())
+            "command-name" -> command = body.trim()
+            "command-message" -> if (command == null) command = body.trim()
+            "command-args" -> args = body.trim()
+            "local-command-stdout" -> if (body.isNotBlank()) parts += UserPart.CommandOutput(body.trim(), error = false)
+            "local-command-stderr" -> if (body.isNotBlank()) parts += UserPart.CommandOutput(body.trim(), error = true)
+            "local-command-caveat" -> {}
+            else -> {
+                val attrs = ATTR_RE.findAll(m.groupValues[2]).associate { it.groupValues[1] to it.groupValues[2] }
+                val from = attrs["from"] ?: attrs["sender"] ?: attrs["name"] ?: attrs["agent"] ?: attrs["teammate_id"]
+                parts += UserPart.AgentMessage(from, body.trim())
+            }
+        }
+    }
+    plain.append(text, last, text.length)
+    command?.let { c -> parts.add(0, UserPart.Command(if (c.startsWith("/")) c else "/$c", args)) }
+    val rest = plain.toString().trim()
+    val notice = parts.any { it is UserPart.TaskNotice }
+    when {
+        rest.isEmpty() -> {}
+        // The harness's own line before a notification ("A background task finished:").
+        notice && rest.length <= MAX_PREAMBLE && '\n' !in rest -> {}
+        INTERRUPTED_RE.matches(rest) -> parts += UserPart.Interrupted(rest.removePrefix("[").removeSuffix("]"))
+        else -> parts.add(0, UserPart.Plain(rest))
+    }
+    return parts
+}
+
+/** [text] without `<system-reminder>` blocks (Claude Code appends them to some tool results). */
+fun stripReminders(text: String): String =
+    if ("<system-reminder>" !in text) text else text.replace(Regex("""\s*<system-reminder>[\s\S]*?</system-reminder>\s*"""), "\n").trim()
+
+// --- Work items: tool calls, subagents, background shells, monitors, workflows, MCP tasks ---
+
+/** What kind of work a call is, for its icon. */
+enum class WorkKind { Tool, Subagent, Shell, Mcp, Monitor, Workflow, Task }
+
+/** The state of background work a call started, from its `<task-notification>`. */
+enum class TaskStatus { Running, Completed, Failed, Killed }
+
+data class TaskInfo(
+    val id: String?,
+    val status: TaskStatus,
+    val summary: String? = null,
+    val result: String? = null,
+    /** When the notification arrived (ISO 8601), the end of the work. */
+    val endedAt: String? = null,
+)
+
+fun taskStatus(s: String?): TaskStatus = when (s?.lowercase()) {
+    null, "", "running", "started", "in_progress", "pending" -> TaskStatus.Running
+    "completed", "complete", "done", "success", "succeeded" -> TaskStatus.Completed
+    "killed", "stopped", "cancelled", "canceled", "aborted" -> TaskStatus.Killed
+    else -> TaskStatus.Failed
+}
+
+private val LAUNCH_ID_RES = listOf(
+    Regex("""(?i)\bwith ID:\s*([\w-]{4,})"""),
+    Regex("""(?i)\bagentId:\s*([\w-]{4,})"""),
+    Regex("""(?i)\btask[ _-]?id["':=\s]+([\w-]{4,})"""),
+    Regex("""(?i)\b(?:monitor|workflow|task|shell)\s+(?:id\s+)?([a-z0-9]{6,}[\w-]*)\s+(?:started|launched|running)"""),
+)
+private val LAUNCHED_RE = Regex("""(?i)(running in (?:the )?background|launched successfully|started in (?:the )?background|async agent|is now running|monitor started|workflow started)""")
+
+/** The id of the background task [call]'s result says it started, or null when it ran in the foreground. */
+fun launchedTaskId(call: ToolCall): String? {
+    val r = call.result ?: return null
+    if (r.isError) return null
+    val background = call.input["run_in_background"]?.toString() == "true" || LAUNCHED_RE.containsMatchIn(r.text)
+    if (!background) return null
+    return r.agentId?.takeIf { it.isNotBlank() } ?: LAUNCH_ID_RES.firstNotNullOfOrNull { it.find(r.text)?.groupValues?.get(1) } ?: ""
+}
+
+/** The kind of work [call] is. */
+val ToolCall.workKind: WorkKind
+    get() = when {
+        name == NOTIFICATION_TOOL -> task?.summary?.let(::kindOfSummary) ?: WorkKind.Task
+        kind == ToolKind.Agent -> WorkKind.Subagent
+        name == "Monitor" -> WorkKind.Monitor
+        name == "Workflow" -> WorkKind.Workflow
+        kind == ToolKind.Mcp -> WorkKind.Mcp
+        kind == ToolKind.Bash && (input["run_in_background"]?.toString() == "true" || task != null) -> WorkKind.Shell
+        else -> WorkKind.Tool
+    }
+
+private fun kindOfSummary(s: String): WorkKind = when {
+    s.contains("command", ignoreCase = true) || s.contains("shell", ignoreCase = true) -> WorkKind.Shell
+    s.contains("agent", ignoreCase = true) && !s.contains("MCP", ignoreCase = true) -> WorkKind.Subagent
+    s.contains("MCP", ignoreCase = true) -> WorkKind.Mcp
+    s.contains("monitor", ignoreCase = true) -> WorkKind.Monitor
+    s.contains("workflow", ignoreCase = true) -> WorkKind.Workflow
+    else -> WorkKind.Task
+}
+
+/** The name given to a notification no call in view started (its start is on an older page or gone). */
+const val NOTIFICATION_TOOL = "BackgroundTask"
+
+/** Still running: no result yet, or background work it started that has not reported back. */
+val ToolCall.active: Boolean get() = result == null || task?.status == TaskStatus.Running
+
+/** Finished with an error (the call's result, or its background work). */
+val ToolCall.failed: Boolean
+    get() = result?.isError == true || task?.status == TaskStatus.Failed || task?.status == TaskStatus.Killed
+
+@OptIn(ExperimentalTime::class)
+fun isoMs(iso: String?): Long? = iso?.let { runCatching { Instant.parse(it).toEpochMilliseconds() }.getOrNull() }
+
+/** How long [call] ran ("8s", "3m 05s", "1h 02m"); while active, up to [now]. Null without times. */
+fun durationOf(call: ToolCall, now: Long): String? {
+    val start = isoMs(call.startedAt) ?: return null
+    val end = (if (call.active) now else isoMs(call.task?.endedAt ?: call.endedAt)) ?: return null
+    return formatDuration(end - start)
+}
+
+fun formatDuration(ms: Long): String? {
+    if (ms < 0) return null
+    val s = ms / 1000
+    return when {
+        s < 1 -> "<1s"
+        s < 60 -> "${s}s"
+        s < 3600 -> "${s / 60}m ${(s % 60).toString().padStart(2, '0')}s"
+        else -> "${s / 3600}h ${((s % 3600) / 60).toString().padStart(2, '0')}m"
+    }
+}

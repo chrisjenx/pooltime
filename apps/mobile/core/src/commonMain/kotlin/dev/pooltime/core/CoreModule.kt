@@ -54,6 +54,7 @@ val coreModule: Module = module {
     viewModelOf(::NewSessionViewModel)
     viewModelOf(::SettingsViewModel)
     viewModelOf(::PoolViewModel)
-    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get()) }
+    single { dev.pooltime.core.repo.TranscriptCache(get()) { dev.pooltime.core.util.nowMs() } }
+    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull()) }
     viewModel { (machine: String, path: String) -> FileViewerViewModel(machine, path, get()) }
 }

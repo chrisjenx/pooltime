@@ -194,7 +194,7 @@ class LayoutTest {
     @Test
     fun singleQuestionIsARadioGroupWithOtherAndSubmit() {
         var sent: String? = null
-        show { QuestionCard(askCall(multiQuestion = false), busy = false) { sent = it } }
+        show { QuestionCard(askCall(multiQuestion = false), busy = false, onLink = {}) { sent = it } }
         rule.onNodeWithText("Submit").assertIsNotEnabled()
         rule.onNodeWithText("Files").performScrollTo().performClick()
         rule.onNodeWithText("Memory").performScrollTo().performClick()
@@ -207,10 +207,10 @@ class LayoutTest {
     @Test
     fun severalQuestionsGoOneAtATimeAndSubmitAll() {
         var sent: String? = null
-        show { QuestionCard(askCall(multiQuestion = true), busy = false) { sent = it } }
+        show { QuestionCard(askCall(multiQuestion = true), busy = false, onLink = {}) { sent = it } }
         rule.onNodeWithText("SQLite (Recommended)").performScrollTo().performClick()
-        rule.onNodeWithText("Submit").assertIsNotEnabled()
-        rule.onNodeWithText("Next").performClick()
+        rule.onNodeWithText("Submit (1/2)").assertIsNotEnabled()
+        rule.onNodeWithText("Next question").performClick()
         // The second question is a multi-select: checkboxes, several at once, and "Other".
         rule.onNodeWithText("Android").performScrollTo().performClick()
         rule.onNodeWithText("iOS").performScrollTo().performClick()
@@ -224,7 +224,7 @@ class LayoutTest {
     @Test
     fun questionPicksSurviveRecreation() {
         val restore = StateRestorationTester(rule)
-        restore.setContent { PooltimeTheme(ThemeMode.Light) { QuestionCard(askCall(multiQuestion = false), busy = false) {} } }
+        restore.setContent { PooltimeTheme(ThemeMode.Light) { QuestionCard(askCall(multiQuestion = false), busy = false, onLink = {}) {} } }
         rule.onNodeWithText("Files").performScrollTo().performClick()
         restore.emulateSavedInstanceStateRestore()
         rule.onAllNodes(isSelectable() and isSelected()).assertCountEquals(1)

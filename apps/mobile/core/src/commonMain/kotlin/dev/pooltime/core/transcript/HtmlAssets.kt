@@ -1,0 +1,139 @@
+package dev.pooltime.core.transcript
+
+import dev.pooltime.core.util.relativeFileLink
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlin.io.encoding.Base64
+
+/**
+ * An HTML mock's own files (stylesheets, images, fonts, scripts it loads by a relative path) put
+ * into the page itself, so a sandboxed web view that loads nothing from anywhere shows the page as
+ * it was designed. Fetched from the session's machine through [fetch], a few at a time (the
+ * fleet's proxy limits requests per second), at most [MAX_ASSETS] of them and [MAX_TOTAL] bytes.
+ * Remote URLs are left as they are; the web view blocks them.
+ */
+object HtmlAssets {
+    const val MAX_ASSETS = 40
+    const val MAX_ASSET = 5 shl 20
+    const val MAX_TOTAL = 12 shl 20
+    const val PARALLEL = 3
+
+    data class Result(val html: String, val inlined: Int, val missing: List<String>)
+
+    private val LINK_RE = Regex("""<link\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val SCRIPT_RE = Regex("""<script\b([^>]*)\bsrc\s*=\s*(["'])([^"']+)\2([^>]*)>\s*</script>""", RegexOption.IGNORE_CASE)
+    private val SRC_RE = Regex("""(\s(?:src|poster|href|xlink:href)\s*=\s*)(["'])([^"']+)\2""", RegexOption.IGNORE_CASE)
+    private val URL_RE = Regex("""url\(\s*(["']?)([^"')]+)\1\s*\)""", RegexOption.IGNORE_CASE)
+    private val ATTR_HREF = Regex("""\bhref\s*=\s*(["'])([^"']+)\1""", RegexOption.IGNORE_CASE)
+    private val ATTR_REL = Regex("""\brel\s*=\s*(["'])([^"']+)\1""", RegexOption.IGNORE_CASE)
+    private val TAG_NAME = Regex("""<(img|source|video|audio|image|use|input|embed|track|iframe)\b""", RegexOption.IGNORE_CASE)
+
+    /** A path relative to the page (not a URL, `data:`, an anchor or protocol-relative). */
+    private fun local(ref: String): Boolean {
+        val r = ref.trim()
+        if (r.isEmpty() || r.startsWith("#") || r.startsWith("//") || r.startsWith("data:", true) || r.startsWith("blob:", true)) return false
+        val scheme = r.substringBefore(':', "")
+        return scheme.isEmpty() || !scheme.all { it.isLetterOrDigit() || it == '+' || it == '-' || it == '.' } || r.startsWith("file://")
+    }
+
+    private fun target(page: String, ref: String): String? {
+        val r = ref.trim()
+        if (r.startsWith("file://")) return r.removePrefix("file://").substringBefore('#').substringBefore('?').replace("%20", " ")
+        if (r.startsWith("/")) return r.substringBefore('#').substringBefore('?').replace("%20", " ")
+        return relativeFileLink(page, r)
+    }
+
+    private fun dataUri(path: String, bytes: ByteArray) = "data:" + mimeOf(path) + ";base64," + Base64.encode(bytes)
+
+    /**
+     * [html] (the page at [path]) with its local assets inlined. [scripts]: local scripts are
+     * inlined too (they only run when the viewer allows scripts).
+     */
+    suspend fun inline(html: String, path: String, scripts: Boolean, fetch: suspend (String) -> ByteArray?): Result = coroutineScope {
+        // What the page refers to, resolved to paths on the machine.
+        val refs = LinkedHashSet<String>()
+        fun want(ref: String) {
+            if (refs.size < MAX_ASSETS && local(ref)) target(path, ref)?.let { refs += it }
+        }
+        for (m in LINK_RE.findAll(html)) {
+            val rel = ATTR_REL.find(m.value)?.groupValues?.get(2)?.lowercase().orEmpty()
+            if ("stylesheet" in rel || "icon" in rel || "preload" in rel) ATTR_HREF.find(m.value)?.let { want(it.groupValues[2]) }
+        }
+        if (scripts) for (m in SCRIPT_RE.findAll(html)) want(m.groupValues[3])
+        for (m in SRC_RE.findAll(html)) {
+            // Scripts are SCRIPT_RE's (and only wanted when they may run).
+            if (html.regionMatches(html.lastIndexOf('<', m.range.first).coerceAtLeast(0), "<script", 0, 7, ignoreCase = true)) continue
+            // `href` only on asset tags (`<image href>`, `<use xlink:href>`), never on `<a>`.
+            val attr = m.groupValues[1].trim().lowercase()
+            if (attr.startsWith("href") || attr.startsWith("xlink")) {
+                val tagStart = html.lastIndexOf('<', m.range.first)
+                if (tagStart < 0 || TAG_NAME.matchAt(html, tagStart) == null) continue
+            }
+            want(m.groupValues[3])
+        }
+        for (m in URL_RE.findAll(html)) want(m.groupValues[2])
+        val gate = Semaphore(PARALLEL)
+        var total = 0
+        val fetched = refs.map { p -> p to async { gate.withPermit { runCatching { fetch(p) }.getOrNull() } } }
+            .associate { (p, d) -> p to d.await()?.takeIf { it.size <= MAX_ASSET } }
+            .filterValues { b -> b != null && (total + b.size <= MAX_TOTAL).also { if (it) total += b.size } }
+            .mapValues { it.value!! }
+        // Stylesheets bring their own `url(...)`s (fonts, backgrounds), relative to the stylesheet.
+        val cssRefs = LinkedHashMap<String, String>()
+        for ((p, bytes) in fetched) {
+            if (!p.endsWith(".css", ignoreCase = true)) continue
+            for (m in URL_RE.findAll(bytes.decodeToString())) {
+                val ref = m.groupValues[2]
+                if (local(ref) && cssRefs.size + fetched.size < MAX_ASSETS) target(p, ref)?.let { cssRefs[it] = it }
+            }
+        }
+        val more = cssRefs.keys.filter { it !in fetched }
+            .map { p -> p to async { gate.withPermit { runCatching { fetch(p) }.getOrNull() } } }
+            .associate { (p, d) -> p to d.await()?.takeIf { it.size <= MAX_ASSET } }
+            .filterValues { b -> b != null && (total + b.size <= MAX_TOTAL).also { if (it) total += b.size } }
+            .mapValues { it.value!! }
+        val all = fetched + more
+
+        fun cssInlined(cssPath: String, css: String): String = URL_RE.replace(css) { m ->
+            val ref = m.groupValues[2]
+            val p = if (local(ref)) target(cssPath, ref) else null
+            val b = p?.let { all[it] }
+            if (p != null && b != null) "url(\"${dataUri(p, b)}\")" else m.value
+        }
+
+        var out = LINK_RE.replace(html) { m ->
+            val rel = ATTR_REL.find(m.value)?.groupValues?.get(2)?.lowercase().orEmpty()
+            val href = ATTR_HREF.find(m.value)?.groupValues?.get(2) ?: return@replace m.value
+            val p = if (local(href)) target(path, href) else null
+            val b = p?.let { all[it] } ?: return@replace m.value
+            when {
+                "stylesheet" in rel -> "<style>/* ${p.substringAfterLast('/')} */\n" + cssInlined(p, b.decodeToString()).replace("</style", "<\\/style") + "\n</style>"
+                else -> m.value.replace(href, dataUri(p, b))
+            }
+        }
+        if (scripts) {
+            out = SCRIPT_RE.replace(out) { m ->
+                val p = if (local(m.groupValues[3])) target(path, m.groupValues[3]) else null
+                val b = p?.let { all[it] } ?: return@replace m.value
+                val attrs = (m.groupValues[1] + m.groupValues[4]).trim()
+                "<script" + (if (attrs.isEmpty()) "" else " $attrs") + ">" + b.decodeToString().replace("</script", "<\\/script") + "</script>"
+            }
+        }
+        out = SRC_RE.replace(out) { m ->
+            val attr = m.groupValues[1].trim().lowercase()
+            if (attr.startsWith("href") || attr.startsWith("xlink")) {
+                val tagStart = out.lastIndexOf('<', m.range.first)
+                if (tagStart < 0 || TAG_NAME.matchAt(out, tagStart) == null) return@replace m.value
+            }
+            val ref = m.groupValues[3]
+            val p = if (local(ref)) target(path, ref) else null
+            val b = p?.let { all[it] }
+            if (p == null || b == null || p.endsWith(".css", true) || p.endsWith(".js", true)) m.value
+            else m.groupValues[1] + m.groupValues[2] + dataUri(p, b) + m.groupValues[2]
+        }
+        out = cssInlined(path, out)
+        Result(out, all.size, refs.filter { it !in all })
+    }
+}

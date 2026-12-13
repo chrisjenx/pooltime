@@ -14,7 +14,7 @@ sealed interface Row {
      */
     data class Group(override val key: String, val members: List<Item>, val calls: List<ToolCall>) : Row {
         /** The call still running, shown in the collapsed row. */
-        val running: ToolCall? get() = calls.lastOrNull { it.running }
+        val running: ToolCall? get() = calls.lastOrNull { it.active }
     }
 }
 
@@ -40,7 +40,7 @@ fun groupTools(items: List<Item>, min: Int = 2): List<Row> {
             val it = items[j]
             if (it.groupable()) {
                 end = j + 1
-            } else if (it !is Item.Thinking) {
+            } else if (it !is Item.Thinking && !(it is Item.Notice && it.kind == NoticeKind.Reminder)) {
                 break
             }
             j++

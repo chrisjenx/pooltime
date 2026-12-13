@@ -176,11 +176,23 @@ class FleetApi(
         decode(checked(resp).bodyAsText(), FileList.serializer()).files
     }
 
-    /** A file on [machine] (only under its repos and temp folders, up to 25 MiB). */
+    /**
+     * A file on [machine] (only under its repos, temp folders and session folders, up to 25 MiB). A
+     * proxy in front of the server may limit requests per second (a page's assets come in a burst):
+     * a 429 is retried after its `Retry-After` (at most [FILE_RETRIES] times).
+     */
     suspend fun file(machine: String, path: String): ByteArray = call {
-        val resp = http.request {
-            fleet(HttpMethod.Get, "/files/${seg(machine)}?path=${path.encodeURLParameter()}")
-            timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
+        var tries = 0
+        var resp: HttpResponse
+        while (true) {
+            resp = http.request {
+                fleet(HttpMethod.Get, "/files/${seg(machine)}?path=${path.encodeURLParameter()}")
+                timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
+            }
+            if (resp.status.value != 429 || tries >= FILE_RETRIES) break
+            tries++
+            val wait = resp.headers[HttpHeaders.RetryAfter]?.trim()?.toLongOrNull()?.coerceIn(1, 10)?.times(1000) ?: (500L shl tries)
+            kotlinx.coroutines.delay(wait)
         }
         checked(resp).readRawBytes()
     }
@@ -313,6 +325,7 @@ class FleetApi(
         const val SNAPSHOT_TIMEOUT = 15_000L
         const val EVENTS_IDLE_TIMEOUT = 45_000L
         const val STREAM_IDLE_TIMEOUT = 120_000L
+        const val FILE_RETRIES = 3
 
         internal fun seg(s: String): String = s.encodeURLPathPart()
 

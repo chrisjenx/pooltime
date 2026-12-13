@@ -45,6 +45,24 @@ class FleetApiTest {
     )
 
     @Test
+    fun aFileIsRetriedWhenTheProxyLimitsRequests() = runTest {
+        var n = 0
+        val a = api {
+            n++
+            if (n < 3) respond("""{"error":"too many requests"}""", HttpStatusCode.TooManyRequests, headersOf(HttpHeaders.RetryAfter, "1"))
+            else respond("PNG", HttpStatusCode.OK)
+        }
+        assertEquals("PNG", a.file("mini-1", "/Users/me/My Designs/a.png").decodeToString())
+        assertEquals(3, n)
+        assertEquals("/fleet/v1/files/mini-1", seen.first().first.url.encodedPath)
+        assertEquals("/Users/me/My Designs/a.png", seen.first().first.url.parameters["path"])
+        // It gives up after a few tries.
+        val b = api { respond("{}", HttpStatusCode.TooManyRequests, headersOf(HttpHeaders.RetryAfter, "1")) }
+        val e = assertFailsWith<ApiError.Server> { b.file("mini-1", "/tmp/a.png") }
+        assertEquals(429, e.status)
+    }
+
+    @Test
     fun everyRequestCarriesVersionAndToken() = runTest {
         val a = api { respond("""{"machines":[],"sessions":[]}""", HttpStatusCode.OK, json) }
         a.snapshot()

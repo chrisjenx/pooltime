@@ -8,11 +8,19 @@ import dev.pooltime.core.proto.PastedImage
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.SessionsRepository
+import dev.pooltime.core.repo.TranscriptCache
 import dev.pooltime.core.repo.TranscriptRepository
+import dev.pooltime.core.markdown.MdBlock
+import dev.pooltime.core.markdown.parseMarkdown
+import dev.pooltime.core.transcript.NoticeKind
+import dev.pooltime.core.sessions.pulses
+import dev.pooltime.core.sessions.runningTurn
 import dev.pooltime.core.drafts.Draft
 import dev.pooltime.core.drafts.DraftImage
 import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.drafts.DraftStore
+import dev.pooltime.core.drafts.insertOnOwnLine
+import dev.pooltime.core.drafts.removeOwnLine
 import dev.pooltime.core.util.debugLog
 import dev.pooltime.core.transcript.Item
 import dev.pooltime.core.transcript.Suggestion
@@ -63,6 +71,9 @@ data class SessionDetailUi(
      * value arriving a frame late would undo the newest keystrokes.
      */
     val replyEdit: Int = 0,
+    /** The composer's cursor or selection in [reply] (kept with the draft); -1: the end. */
+    val selStart: Int = -1,
+    val selEnd: Int = -1,
     val images: List<PastedImage> = emptyList(),
     val busy: Boolean = false,
     /** Completions for the `/` or `@` word at the cursor. */
@@ -88,6 +99,14 @@ data class TranscriptUi(
     /** Options Claude listed in its last message and asked to pick from, as tappable chips. */
     val choices: List<String> = emptyList(),
     val receivedAt: Long = 0,
+    /** The session runs a turn now: "working…" shows at the end. */
+    val working: Boolean = false,
+    /** The session (or work it started) runs: open calls show a spinner; otherwise they are just unfinished. */
+    val live: Boolean = false,
+    /** Messages parsed as markdown off the main thread, by text, for the rows to use. */
+    val markdown: Map<String, List<MdBlock>> = emptyMap(),
+    /** Shown from the device's copy while the stream connects. */
+    val cached: Boolean = false,
 )
 
 class SessionDetailViewModel(
@@ -95,9 +114,29 @@ class SessionDetailViewModel(
     private val repo: SessionsRepository,
     private val connection: ConnectionRepository,
     private val drafts: DraftStore,
+    cache: TranscriptCache? = null,
 ) : ViewModel() {
     private val draftKey = DraftKeys.session(sessionId)
-    private val transcriptRepo = TranscriptRepository(connection, sessionId, viewModelScope, log = ::debugLog)
+    private val transcriptRepo = TranscriptRepository(connection, sessionId, viewModelScope, log = ::debugLog, cache = cache)
+
+    /** Markdown parsed so far, by text: each message is parsed once, off the main thread. */
+    private val parsed = HashMap<String, List<MdBlock>>()
+
+    private fun markdownOf(items: List<Item>, subagents: Map<String, List<Item>>): Map<String, List<MdBlock>> {
+        val out = HashMap<String, List<MdBlock>>()
+        fun add(t: String) {
+            if (t.isNotBlank()) out[t] = parsed.getOrPut(t) { parseMarkdown(t) }
+        }
+        for (list in sequenceOf(items) + subagents.values.asSequence()) for (it in list) when (it) {
+            is Item.AssistantText -> add(it.text)
+            is Item.UserText -> add(it.text)
+            is Item.Notice -> if (it.kind == NoticeKind.AgentMessage) add(it.text)
+            else -> {}
+        }
+        // Forget texts no longer shown (a rewritten transcript).
+        if (parsed.size > out.size * 2 + 64) parsed.keys.retainAll(out.keys)
+        return out
+    }
 
     /** Questions and plans answered from here: hidden at once, whatever the transcript says next. */
     private val answered = MutableStateFlow<Set<String>>(emptySet())
@@ -112,12 +151,18 @@ class SessionDetailViewModel(
             val live = session?.let { needsInput(it) || it.state == SessionState.Working || it.state == SessionState.Unknown } ?: true
             // Choices in plain text: only once the turn ended (the session waits, idles or is done).
             val idle = session?.let { stateGroup(it) != Group.Working } ?: false
-            val question = openQuestion(items)?.takeIf { live && it.id !in done }
-            val plan = openPlan(items)?.takeIf { live && it.id !in done }
+            // A cached copy may be behind: no cards or chips from it until the server answers.
+            val question = openQuestion(items)?.takeIf { live && it.id !in done && !t.cached }
+            val plan = openPlan(items)?.takeIf { live && it.id !in done && !t.cached }
+            val subs = t.subagents.mapValues { (_, e) -> buildItems(e) }
             TranscriptUi(
                 items = items,
                 rows = groupTools(items),
-                subagents = t.subagents.mapValues { (_, e) -> buildItems(e) },
+                subagents = subs,
+                markdown = markdownOf(items, subs),
+                cached = t.cached,
+                working = session?.let(::runningTurn) == true && !t.cached,
+                live = session?.let(::pulses) == true,
                 loaded = t.loaded,
                 canLoadOlder = t.before != null,
                 loadingOlder = t.loadingOlder,
@@ -126,7 +171,7 @@ class SessionDetailViewModel(
                 // Hidden once answered from here: an answer may not show up in the transcript.
                 question = question,
                 plan = plan,
-                choices = if (idle && question == null && plan == null) closingChoices(items).orEmpty() else emptyList(),
+                choices = if (idle && question == null && plan == null && !t.cached) closingChoices(items).orEmpty() else emptyList(),
                 receivedAt = t.receivedAt,
             )
         }
@@ -144,12 +189,20 @@ class SessionDetailViewModel(
     // The reply being typed comes back from its draft (D53).
     private val local = MutableStateFlow(
         // replyEdit 1: the draft is an edit the field has not taken yet (the flow starts at 0).
-        drafts.load(draftKey).let { d -> SessionDetailUi(reply = d.text, replyEdit = 1, images = d.images.map { PastedImage(it.id, it.type, it.data) }) },
+        drafts.load(draftKey).let { d ->
+            SessionDetailUi(reply = d.text, replyEdit = 1, selStart = d.selStart, selEnd = d.selEnd, images = d.images.map { PastedImage(it.id, it.type, it.data) })
+        },
     )
 
     private fun saveDraft() {
         val l = local.value
-        drafts.update(draftKey, Draft(l.reply, l.images.map { DraftImage(it.id, it.ext, it.data) }))
+        drafts.update(draftKey, Draft(l.reply, l.images.map { DraftImage(it.id, it.ext, it.data) }, l.selStart, l.selEnd))
+    }
+
+    /** Write the draft (and its cursor) now: before the photo picker, which may outlive this process. */
+    fun saveNow() {
+        saveDraft()
+        drafts.flush()
     }
 
     override fun onCleared() {
@@ -173,16 +226,16 @@ class SessionDetailViewModel(
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionDetailUi())
 
     fun setReply(text: String) {
-        local.update { it.copy(reply = text, replyEdit = it.replyEdit + 1) }
+        local.update { it.copy(reply = text, selStart = text.length, selEnd = text.length, replyEdit = it.replyEdit + 1) }
         saveDraft()
     }
 
     private var trigger: Trigger? = null
     private var lookup: Job? = null
 
-    /** The composer changed: update the text and the `/` / `@` suggestions for the cursor. */
-    fun onComposer(text: String, cursor: Int) {
-        local.update { it.copy(reply = text) }
+    /** The composer changed: update the text, its cursor or selection, and the `/` / `@` suggestions for the cursor. */
+    fun onComposer(text: String, cursor: Int, selStart: Int = cursor) {
+        local.update { it.copy(reply = text, selStart = minOf(selStart, cursor), selEnd = maxOf(selStart, cursor)) }
         saveDraft()
         val t = triggerAt(text, cursor)
         trigger = t
@@ -214,13 +267,17 @@ class SessionDetailViewModel(
         val (text, cursor) = apply(local.value.reply, t, s)
         trigger = null
         lookup?.cancel()
-        local.update { it.copy(reply = text, suggestions = emptyList()) }
+        local.update { it.copy(reply = text, selStart = cursor, selEnd = cursor, suggestions = emptyList()) }
         saveDraft()
         return text to cursor
     }
 
     /** A chip of an option Claude listed: it goes in the reply (on a line of its own after any text). */
-    fun useChoice(choice: String) = setReply(withChoice(local.value.reply, choice))
+    fun useChoice(choice: String) {
+        val text = withChoice(local.value.reply, choice)
+        local.update { it.copy(reply = text, selStart = text.length, selEnd = text.length, replyEdit = it.replyEdit + 1) }
+        saveDraft()
+    }
 
     /** Answer the open question (or a plan prompt) with [text], as the session's next message. */
     fun answer(text: String) {
@@ -238,17 +295,24 @@ class SessionDetailViewModel(
         return api.file(machine, path)
     }
 
-    /** Attach an image; its `[Image #n]` tag goes at the end of the reply. */
+    /**
+     * Attach an image: its `[Image #n]` tag goes where the composer's cursor was (in place of a
+     * selection), on a line of its own, and the cursor goes after it.
+     */
     fun addImage(ext: String, base64: String) {
         local.update {
             val id = (it.images.maxOfOrNull { i -> i.id } ?: 0) + 1
-            it.copy(images = it.images + PastedImage(id, ext, base64), reply = (it.reply.trimEnd() + " [Image #$id]").trimStart(), replyEdit = it.replyEdit + 1)
+            val put = insertOnOwnLine(it.reply, it.selStart, it.selEnd, "[Image #$id]")
+            it.copy(images = it.images + PastedImage(id, ext, base64), reply = put.text, selStart = put.cursor, selEnd = put.cursor, replyEdit = it.replyEdit + 1)
         }
         saveDraft()
     }
 
     fun removeImage(id: Int) {
-        local.update { it.copy(images = it.images.filterNot { i -> i.id == id }, reply = it.reply.replace("[Image #$id]", "").trim(), replyEdit = it.replyEdit + 1) }
+        local.update {
+            val out = removeOwnLine(it.reply, "[Image #$id]", if (it.selEnd < 0) it.reply.length else it.selEnd)
+            it.copy(images = it.images.filterNot { i -> i.id == id }, reply = out.text, selStart = out.cursor, selEnd = out.cursor, replyEdit = it.replyEdit + 1)
+        }
         saveDraft()
     }
 
@@ -276,7 +340,7 @@ class SessionDetailViewModel(
         // The draft goes only once the server took the reply; a failed send keeps it. No "sent"
         // note: the reply shows in the conversation at once. Errors still do.
         act(null, after = {
-            local.update { it.copy(reply = "", images = emptyList(), replyEdit = it.replyEdit + 1) }
+            local.update { it.copy(reply = "", selStart = -1, selEnd = -1, images = emptyList(), replyEdit = it.replyEdit + 1) }
             drafts.clear(draftKey)
         }) {
             repo.reply(sessionId, l.reply.trim(), l.images)

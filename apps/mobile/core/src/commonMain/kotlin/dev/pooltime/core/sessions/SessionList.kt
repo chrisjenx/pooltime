@@ -319,3 +319,29 @@ fun badgeRgb(name: String): Long? = when (name.lowercase()) {
     "cyan" -> 0x0891b2
     else -> null
 }
+
+/**
+ * Whether the list's dot for [s] moves: the session works now, running a turn (activity active) or
+ * waiting on work it started (background). Still for idle, scheduled, waiting and finished sessions.
+ * Older agents report no activity: then a busy status (or a working state with a live process) counts.
+ */
+fun pulses(s: FleetSession): Boolean {
+    if (needsInput(s)) return false
+    if (s.state != SessionState.Working && s.state != SessionState.Unknown) return false
+    return when (activityOf(s)) {
+        ActivityKind.Active, ActivityKind.Background -> true
+        ActivityKind.Idle, ActivityKind.Scheduled -> false
+        else -> s.status != null && s.status != SessionStatus.Idle
+    }
+}
+
+/** Whether [s] is running a turn right now (the transcript shows "working…" at its end). */
+fun runningTurn(s: FleetSession): Boolean {
+    if (needsInput(s)) return false
+    if (s.state != SessionState.Working && s.state != SessionState.Unknown) return false
+    return when (activityOf(s)) {
+        ActivityKind.Active -> true
+        null -> s.status == SessionStatus.Busy
+        else -> false
+    }
+}

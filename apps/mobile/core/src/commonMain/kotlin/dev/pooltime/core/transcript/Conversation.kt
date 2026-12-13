@@ -17,7 +17,13 @@ sealed interface Item {
     data class AssistantText(override val key: String, val text: String, val truncated: Boolean) : Item
     data class Thinking(override val key: String, val text: String) : Item
     data class Tool(override val key: String, val call: ToolCall) : Item
+
+    /** Something the harness wrote in the user's turn (not the user's words): see [NoticeKind]. */
+    data class Notice(override val key: String, val kind: NoticeKind, val text: String, val from: String? = null) : Item
 }
+
+/** What a [Item.Notice] is. */
+enum class NoticeKind { Reminder, Command, CommandOutput, CommandError, Interrupted, AgentMessage }
 
 enum class ToolKind {
     Bash, Read, Edit, MultiEdit, Write, NotebookEdit, Grep, Glob, WebFetch, WebSearch, TodoWrite,
@@ -41,6 +47,11 @@ data class ToolCall(
     val input: JsonObject,
     val result: ToolResult?,
     val truncated: Boolean = false,
+    /** When the call was made and when its result came (ISO 8601, as Claude Code wrote them). */
+    val startedAt: String? = null,
+    val endedAt: String? = null,
+    /** Background work the call started (a shell, subagent, monitor, workflow or MCP task), once known. */
+    val task: TaskInfo? = null,
 ) {
     val kind: ToolKind get() = ToolKind.of(name)
     val running: Boolean get() = result == null
@@ -72,17 +83,48 @@ fun basename(path: String): String = path.trimEnd('/').substringAfterLast('/')
 
 /**
  * Rows for [entries] (one thread: the session's, or one subagent's): text, thinking and tool calls,
- * each call paired with its result wherever that result sits.
+ * each call paired with its result wherever that result sits and with the `<task-notification>` of
+ * background work it started. What the harness wrote in the user's turn (notifications, reminders,
+ * slash command echoes, interrupts, other agents' messages) never shows as the user's words.
  */
 fun buildItems(entries: List<TranscriptEntry>): List<Item> {
-    val results = HashMap<String, ToolResult>()
-    for (e in entries) for (b in e.blocks) {
-        if (b.type == Block.TOOL_RESULT && b.toolUseId.isNotEmpty()) {
-            results[b.toolUseId] = ToolResult(b.text, b.isError, b.images, b.agentId, b.truncated)
+    val results = HashMap<String, Pair<ToolResult, String?>>()
+    // Each user text block, parsed once.
+    val parsed = HashMap<Pair<Int, Int>, List<UserPart>>()
+    val notices = ArrayList<Pair<UserPart.TaskNotice, String?>>()
+    entries.forEachIndexed { ei, e ->
+        e.blocks.forEachIndexed { bi, b ->
+            if (b.type == Block.TOOL_RESULT && b.toolUseId.isNotEmpty()) {
+                results[b.toolUseId] = ToolResult(stripReminders(b.text), b.isError, b.images, b.agentId, b.truncated) to e.at
+            } else if (b.type == Block.TEXT && e.role == "user" && b.text.isNotBlank()) {
+                val parts = parseUserText(b.text)
+                parsed[ei to bi] = parts
+                for (p in parts) if (p is UserPart.TaskNotice) notices += p to e.at
+            }
         }
     }
+    // Calls by id, and the background work each started, to pair notifications with their start.
+    val calls = LinkedHashMap<String, ToolCall>()
+    val byTask = HashMap<String, String>()
+    for (e in entries) for (b in e.blocks) {
+        if (b.type != Block.TOOL_USE) continue
+        val r = results[b.id]
+        var call = ToolCall(b.id, b.name, (b.input as? JsonObject) ?: JsonObject(emptyMap()), r?.first, b.truncated, e.at, r?.second)
+        launchedTaskId(call)?.let { id ->
+            call = call.copy(task = TaskInfo(id.ifEmpty { null }, TaskStatus.Running))
+            if (id.isNotEmpty()) byTask[id] = b.id
+        }
+        calls[b.id] = call
+    }
+    val claimed = HashSet<UserPart.TaskNotice>()
+    for ((n, at) in notices) {
+        val id = n.toolUseId?.takeIf { it in calls } ?: n.taskId?.let { byTask[it] } ?: continue
+        val c = calls[id] ?: continue
+        calls[id] = c.copy(task = TaskInfo(n.taskId ?: c.task?.id, taskStatus(n.status), n.summary, n.result, at))
+        claimed += n
+    }
     val out = ArrayList<Item>(entries.size)
-    for (e in entries) {
+    entries.forEachIndexed { ei, e ->
         val base = e.uuid.ifEmpty { "o${e.offset}" }
         val images = e.blocks.count { it.type == Block.IMAGE }
         var imagesShown = false
@@ -90,18 +132,33 @@ fun buildItems(entries: List<TranscriptEntry>): List<Item> {
             val key = "$base:$i"
             when (b.type) {
                 Block.TEXT -> if (b.text.isNotBlank()) {
-                    out += if (e.role == "user") {
-                        imagesShown = true
-                        Item.UserText(key, b.text, images, e.at)
+                    if (e.role == "user") {
+                        val parts = parsed[ei to i].orEmpty()
+                        parts.forEachIndexed { k, p ->
+                            val pk = if (k == 0) key else "$key:$k"
+                            when (p) {
+                                is UserPart.Plain -> if (p.text.isNotBlank()) {
+                                    imagesShown = true
+                                    out += Item.UserText(pk, p.text.trim(), images, e.at)
+                                }
+                                is UserPart.TaskNotice -> if (p !in claimed) {
+                                    // Its start is on an older page (or gone): the notification stands alone.
+                                    val task = TaskInfo(p.taskId, taskStatus(p.status), p.summary, p.result, e.at)
+                                    out += Item.Tool(pk, ToolCall("task:" + (p.taskId ?: pk), NOTIFICATION_TOOL, JsonObject(emptyMap()), ToolResult(p.summary.orEmpty(), task.status == TaskStatus.Failed, 0, null, false), startedAt = null, endedAt = e.at, task = task))
+                                }
+                                is UserPart.Reminder -> out += Item.Notice(pk, NoticeKind.Reminder, p.text)
+                                is UserPart.Command -> out += Item.Notice(pk, NoticeKind.Command, (p.name + " " + p.args).trim())
+                                is UserPart.CommandOutput -> out += Item.Notice(pk, if (p.error) NoticeKind.CommandError else NoticeKind.CommandOutput, p.text)
+                                is UserPart.Interrupted -> out += Item.Notice(pk, NoticeKind.Interrupted, p.text)
+                                is UserPart.AgentMessage -> out += Item.Notice(pk, NoticeKind.AgentMessage, p.text, p.from)
+                            }
+                        }
                     } else {
-                        Item.AssistantText(key, b.text, b.truncated)
+                        out += Item.AssistantText(key, b.text, b.truncated)
                     }
                 }
                 Block.THINKING -> if (b.text.isNotBlank()) out += Item.Thinking(key, b.text)
-                Block.TOOL_USE -> out += Item.Tool(
-                    key,
-                    ToolCall(b.id, b.name, (b.input as? JsonObject) ?: JsonObject(emptyMap()), results[b.id], b.truncated),
-                )
+                Block.TOOL_USE -> out += Item.Tool(key, calls[b.id] ?: ToolCall(b.id, b.name, (b.input as? JsonObject) ?: JsonObject(emptyMap()), null, b.truncated, e.at))
             }
         }
         if (images > 0 && !imagesShown && e.role == "user") out += Item.UserText("$base:img", "", images, e.at)
@@ -249,7 +306,7 @@ private fun label(item: String): String {
 
 /** [textChoices] of the conversation's last message, when Claude ended its turn with it. */
 fun closingChoices(items: List<Item>): List<String>? {
-    val last = items.lastOrNull { it !is Item.Thinking } as? Item.AssistantText ?: return null
+    val last = items.lastOrNull { it !is Item.Thinking && !(it is Item.Notice && it.kind == NoticeKind.Reminder) } as? Item.AssistantText ?: return null
     return textChoices(last.text)
 }
 
@@ -301,29 +358,3 @@ fun editsOf(call: ToolCall): List<Pair<String, String>> = when (call.kind) {
     ToolKind.Write -> listOf("" to call.str("content"))
     else -> emptyList()
 }
-
-// --- Links ---
-
-private val IMAGE_EXT = setOf("png", "jpg", "jpeg", "gif", "webp")
-
-/** What a linked file is, by extension, for picking a viewer. */
-enum class FileKind { Image, Pdf, Markdown, Html, Text }
-
-fun fileKind(path: String): FileKind = when (path.substringAfterLast('.', "").lowercase()) {
-    in IMAGE_EXT -> FileKind.Image
-    "pdf" -> FileKind.Pdf
-    "md", "markdown" -> FileKind.Markdown
-    "html", "htm" -> FileKind.Html
-    else -> FileKind.Text
-}
-
-private val PATH_RE = Regex("""(?:file://)?(/(?:[\w.@+-]+/)*[\w.@+-]+\.[A-Za-z0-9]{1,8})""")
-
-/** Absolute file paths (with an extension) and `file://` links in [text], as ranges and paths. */
-fun fileLinks(text: String): List<Pair<IntRange, String>> =
-    PATH_RE.findAll(text).mapNotNull { m ->
-        val before = if (m.range.first > 0) text[m.range.first - 1] else ' '
-        // Not part of a URL (https://host/a.png) or a relative path (src/a.rs).
-        if (before.isLetterOrDigit() || before == '/' || before == ':' || before == '.') null
-        else m.range to m.groupValues[1].replace("%20", " ")
-    }.toList()
