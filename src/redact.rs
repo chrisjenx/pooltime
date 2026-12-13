@@ -75,9 +75,16 @@ fn secret_key(id: &str) -> bool {
 
 /// `text` with every credential replaced by `mark` (the key or token prefix stays visible).
 pub fn redact(text: &str, mark: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    redact_prefix(text, mark, usize::MAX)
+}
+
+/// The start of [`redact`]`(text, mark)`: all of it when that is at most `max` bytes, else a
+/// prefix of it longer than `max`, without masking further into `text` than that needs (what is
+/// cut off later anyway, as in a long tool result, isn't scanned).
+pub fn redact_prefix(text: &str, mark: &str, max: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max.saturating_add(64)));
     let mut i = 0;
-    while i < text.len() {
+    while i < text.len() && out.len() <= max {
         let rest = &text[i..];
         let at_word_start = i == 0 || !word_char(text[..i].chars().next_back().unwrap_or(' '));
         if let Some(n) = pem_block(rest) {
@@ -241,6 +248,35 @@ mod tests {
         assert!(out.ends_with("done"));
         let cert = "-----BEGIN CERTIFICATE-----\nPUBLIC\n-----END CERTIFICATE-----";
         assert_eq!(r(cert), cert, "certificates are public");
+    }
+
+    #[test]
+    fn a_prefix_is_the_start_of_the_whole() {
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nFAKE\n-----END RSA PRIVATE KEY-----";
+        let text = format!("héllo token=FAKE1234 then {pem} and ghp_FAKEFAKEFAKE ✓ ").repeat(20);
+        let whole = r(&text);
+        for max in [
+            0,
+            1,
+            5,
+            6,
+            7,
+            30,
+            100,
+            101,
+            500,
+            whole.len() - 1,
+            whole.len(),
+            1 << 20,
+        ] {
+            let p = redact_prefix(&text, "•••", max);
+            assert!(whole.starts_with(&p), "{max}");
+            assert!(p.len() > max || p == whole, "{max}");
+        }
+        // A key block that starts in the prefix and ends far beyond it is still masked.
+        let long = format!("x {}", pem.replace("FAKE", &"FAKE".repeat(10_000)));
+        let p = redact_prefix(&long, "•••", 40);
+        assert!(!p.contains("FAKEFAKE"), "{p}");
     }
 
     #[test]
