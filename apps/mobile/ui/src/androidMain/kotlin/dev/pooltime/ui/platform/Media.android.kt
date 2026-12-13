@@ -22,6 +22,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -100,21 +102,30 @@ actual fun PdfView(bytes: ByteArray, modifier: Modifier) {
 }
 
 @Composable
-actual fun HtmlView(html: String, modifier: Modifier) {
-    AndroidView(
-        factory = { ctx ->
-            WebView(ctx).apply {
-                settings.javaScriptEnabled = false
-                settings.blockNetworkLoads = true
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                // The page is shown, never left: a tapped link goes nowhere.
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
+actual fun HtmlView(html: String, modifier: Modifier, path: String, scripts: Boolean, onLink: (String) -> Unit) {
+    val link by rememberUpdatedState(onLink)
+    // A new web view when scripts are switched: settings apply to the next load only.
+    key(scripts) {
+        AndroidView(
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    settings.javaScriptEnabled = scripts
+                    settings.blockNetworkLoads = true
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    settings.builtInZoomControls = true
+                    settings.displayZoomControls = false
+                    // The page is shown, never left: a tapped link goes to the app (another file, the browser).
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                            if (request.isForMainFrame && request.hasGesture()) link(pageLink(request.url.toString()))
+                            return true
+                        }
+                    }
                 }
-            }
-        },
-        update = { it.loadDataWithBaseURL(null, sandboxed(html), "text/html", "utf-8", null) },
-        modifier = modifier,
-    )
+            },
+            update = { it.loadDataWithBaseURL(pageBase(path), sandboxed(html, scripts), "text/html", "utf-8", null) },
+            modifier = modifier,
+        )
+    }
 }

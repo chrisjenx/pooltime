@@ -36,6 +36,24 @@ import dev.pooltime.core.util.nowMs
 import dev.pooltime.core.vm.TranscriptUi
 import dev.pooltime.ui.components.CenteredMessage
 import dev.pooltime.ui.components.LinkHandler
+import dev.pooltime.ui.components.LocalParsedMarkdown
+import dev.pooltime.ui.platform.reduceMotion
+import dev.pooltime.ui.theme.LocalStatusColors
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
@@ -91,7 +109,7 @@ fun TranscriptList(
     // The keyboard opening shrinks the list: stay on the newest message.
     LaunchedEffect(list) {
         snapshotFlow { list.layoutInfo.viewportSize.height }.distinctUntilChanged().collect {
-            if (stick) list.scrollToItem(count + 1)
+            if (stick) list.scrollToItem(lastIndex(list, count))
         }
     }
     LaunchedEffect(list) {
@@ -102,12 +120,20 @@ fun TranscriptList(
         val added = if (lastKey == null) ui.items.size else if (at < 0) 0 else ui.items.size - 1 - at
         lastKey = ui.items.lastOrNull()?.key
         if (added <= 0) return@LaunchedEffect
-        if (stick) list.animateScrollToItem(ui.rows.size + 1) else unread += added
+        if (stick) list.animateScrollToItem(lastIndex(list, ui.rows.size)) else unread += added
+    }
+    // The server's copy replaced the device's: stay on the newest message.
+    LaunchedEffect(ui.cached) {
+        if (!ui.cached && stick) list.scrollToItem(lastIndex(list, ui.rows.size))
     }
     if (ui.receivedAt > 0) {
         // Measures push-to-frame latency on a device (debug log only).
         SideEffect { debugLog("transcript composed ${nowMs() - ui.receivedAt} ms after the batch arrived") }
     }
+    // The first frame with rows (debug log only): with the open-time lines from the repository,
+    // where opening a session spends its time.
+    LaunchedEffect(Unit) { debugLog("transcript first frame: ${ui.rows.size} rows" + if (ui.cached) " (cached copy)" else "") }
+    CompositionLocalProvider(LocalParsedMarkdown provides ui.markdown, LocalTranscriptLive provides ui.live) {
     Box(modifier) {
         LazyColumn(state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp), modifier = Modifier.fillMaxWidth()) {
             item(key = "older", contentType = "older") {
@@ -125,12 +151,13 @@ fun TranscriptList(
                     is Row.Group -> ToolGroupRow(r, onLink, subagents)
                 }
             }
+            if (ui.working) item(key = "working", contentType = "working") { WorkingRow() }
             item(key = "end", contentType = "end") { Box(Modifier.padding(4.dp)) }
         }
         if (!stick && unread > 0) {
             SmallFloatingActionButton(
                 onClick = {
-                    scope.launch { list.animateScrollToItem(ui.rows.size + 1) }
+                    scope.launch { list.animateScrollToItem(lastIndex(list, ui.rows.size)) }
                     unread = 0
                     stick = true
                 },
@@ -138,7 +165,39 @@ fun TranscriptList(
             ) { Text("  $unread new ↓  ", style = MaterialTheme.typography.labelLarge) }
         }
     }
+    }
 }
+
+/** "Working…" at the end of the conversation while the session runs a turn; the dots move unless the system asks for less motion. */
+@Composable
+fun WorkingRow() {
+    val still = reduceMotion()
+    val color = LocalStatusColors.current.working
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 8.dp).semantics(mergeDescendants = true) { contentDescription = "Claude is working" },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (still) {
+            Box(Modifier.size(8.dp).clip(CircleShape).background(color))
+        } else {
+            val t = rememberInfiniteTransition(label = "working")
+            for (i in 0 until 3) {
+                val a by t.animateFloat(
+                    0.25f, 1f,
+                    infiniteRepeatable(tween(600, delayMillis = i * 200), RepeatMode.Reverse),
+                    label = "dot$i",
+                )
+                Box(Modifier.padding(end = 4.dp).size(7.dp).alpha(a).clip(CircleShape).background(color))
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        Text("Working…", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/** The list's last item ("end"): after the rows, and the working row when it shows. */
+private fun lastIndex(list: androidx.compose.foundation.lazy.LazyListState, rows: Int): Int =
+    maxOf(rows + 1, list.layoutInfo.totalItemsCount - 1)
 
 /**
  * Which subagent an Agent call ran: its result names it; a call still running gets the newest

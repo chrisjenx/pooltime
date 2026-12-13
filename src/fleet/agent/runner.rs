@@ -735,20 +735,49 @@ async fn handle(
         }
         Command::ReadFile { path } => {
             let mut roots = super::files::roots(cfg);
-            // Plus the job folders of the sessions this machine reports now. An agent runs
+            let mut folders: Vec<String> = Vec::new();
+            let mut protected = vec![crate::config::Paths::resolve().home, state_dir(cfg)];
+            // Plus the job folders of the sessions this machine reports now, and the git work
+            // trees of those still running (`--all` also lists finished ones; a finished
+            // session's folder is still readable when it is in a configured repo). An agent runs
             // sessions in one Claude config dir; `job_roots` takes the dir, so more would each
             // add their own.
-            match cli.job_ids().await {
-                Ok(ids) => roots.extend(super::files::job_roots(
-                    &cli.resolved_config_dir(),
-                    ids.iter().map(String::as_str),
-                )),
+            match cli.list_without_prs().await {
+                Ok(sessions) => {
+                    let config_dir = cli.resolved_config_dir();
+                    roots.extend(super::files::job_roots(
+                        &config_dir,
+                        sessions.iter().map(|s| s.job_id.as_str()),
+                    ));
+                    protected.push(config_dir);
+                    folders = sessions
+                        .iter()
+                        .filter(|s| {
+                            matches!(
+                                s.state,
+                                crate::fleet::proto::SessionState::Working
+                                    | crate::fleet::proto::SessionState::Blocked
+                            )
+                        })
+                        .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
+                        .collect();
+                }
                 Err(e) => tracing::warn!("claude agents failed: {e:#}"),
             }
+            let repos = super::files::repo_roots(cfg);
             let path = path.clone();
-            let bytes = tokio::task::spawn_blocking(move || super::files::read(&roots, &path))
-                .await?
-                .map_err(anyhow::Error::msg)?;
+            let bytes = tokio::task::spawn_blocking(move || {
+                roots.extend(super::files::session_roots(
+                    folders.iter().map(String::as_str),
+                    crate::config::home_dir().as_deref(),
+                    &repos,
+                    &protected,
+                    super::files::git_toplevel,
+                ));
+                super::files::read(&roots, &path)
+            })
+            .await?
+            .map_err(anyhow::Error::msg)?;
             use base64::Engine;
             Ok(CommandResult {
                 ok: true,

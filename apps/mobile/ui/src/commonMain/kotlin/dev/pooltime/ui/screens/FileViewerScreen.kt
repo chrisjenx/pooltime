@@ -1,72 +1,159 @@
 package dev.pooltime.ui.screens
 
-import dev.pooltime.ui.components.BarTitle
-import dev.pooltime.ui.components.barHeight
-import dev.pooltime.ui.components.scaffoldTopAndSides
-import dev.pooltime.ui.theme.Spacing
-import dev.pooltime.core.util.relativeFileLink
-import dev.pooltime.core.util.webLink
+import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.platform.testTag
+
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.transcript.FileKind
 import dev.pooltime.core.transcript.basename
+import dev.pooltime.core.transcript.designKindLabel
+import dev.pooltime.core.transcript.looksLikeText
+import dev.pooltime.core.transcript.mimeOf
+import dev.pooltime.core.transcript.resolveFilePath
+import dev.pooltime.core.util.webLink
 import dev.pooltime.core.vm.FileUi
 import dev.pooltime.core.vm.FileViewerViewModel
+import dev.pooltime.ui.components.BarTitle
 import dev.pooltime.ui.components.CenteredMessage
 import dev.pooltime.ui.components.CodeBlock
 import dev.pooltime.ui.components.FILE_LINK
 import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.components.MarkdownText
+import dev.pooltime.ui.components.barHeight
+import dev.pooltime.ui.components.scaffoldTopAndSides
 import dev.pooltime.ui.platform.HtmlView
 import dev.pooltime.ui.platform.PdfView
+import dev.pooltime.ui.platform.rememberFileHandoff
+import dev.pooltime.ui.theme.Spacing
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.decodeToImageBitmap
 import org.koin.compose.viewmodel.koinViewModel
 import org.koin.core.parameter.parametersOf
+import kotlin.io.encoding.Base64
 
-/** A file on a session's machine: images, PDFs, Markdown, sandboxed HTML, or highlighted text. */
+/**
+ * A file on a session's machine: images, SVG, PDFs, Markdown, HTML (sandboxed, its own files
+ * inlined, scripts off unless switched on, or its source), text, and for design and other files the
+ * app cannot show, what it is and "Open with" another app. Every file can be opened with or shared
+ * to another app.
+ */
 @Composable
 fun FileViewerScreen(machine: String, path: String, onBack: () -> Unit, onOpenFile: (String) -> Unit) {
     val vm: FileViewerViewModel = koinViewModel(key = "$machine:$path") { parametersOf(machine, path) }
     val ui by vm.ui.collectAsStateWithLifecycle()
+    val scripts by vm.scripts.collectAsStateWithLifecycle()
     val uri = LocalUriHandler.current
-    val links = remember {
-        LinkHandler { t ->
+    val handoff = rememberFileHandoff()
+    // A link inside the file: a web link to the browser, a file next to it (or anywhere on the
+    // machine) to this viewer.
+    val open: (String) -> Unit = remember(path) {
+        { t ->
             when {
-                t.startsWith(FILE_LINK) -> onOpenFile(t.removePrefix(FILE_LINK))
-                else -> webLink(t)?.let { runCatching { uri.openUri(it) } } ?: relativeFileLink(path, t)?.let(onOpenFile)
+                t.startsWith(FILE_LINK) -> resolveFilePath(t.removePrefix(FILE_LINK), path.substringBeforeLast('/'))?.let(onOpenFile)
+                webLink(t) != null -> runCatching { uri.openUri(webLink(t)!!) }
+                t.startsWith("/") || t.startsWith("~/") -> onOpenFile(t)
+                else -> vm.linkTarget(t)?.let(onOpenFile)
             }
         }
     }
+    val links = remember(open) { LinkHandler { open(it) } }
+    var leaving by remember { mutableStateOf<String?>(null) }
+    leaving?.let { url ->
+        AlertDialog(
+            onDismissRequest = { leaving = null },
+            title = { Text("Open this link?") },
+            text = {
+                Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
+                    Text("The page's scripts are running, so the address may carry what the page read. It opens in the browser:")
+                    Text(url, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(top = Spacing.s).testTag(LEAVE_URL))
+                }
+            },
+            confirmButton = { TextButton(onClick = { leaving = null; runCatching { uri.openUri(url) } }) { Text("Open") } },
+            dismissButton = { TextButton(onClick = { leaving = null }) { Text("Cancel") } },
+        )
+    }
+    var source by rememberSaveable(path) { mutableStateOf(false) }
+    var asText by rememberSaveable(path) { mutableStateOf(false) }
+    var menu by remember { mutableStateOf(false) }
+    val loaded = ui as? FileUi.Loaded
+    val kind = loaded?.kind
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { BarTitle(basename(path), "$machine · $path") },
                 expandedHeight = barHeight(),
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } },
+                actions = {
+                    if (kind == FileKind.Html || kind == FileKind.Svg) {
+                        TextButton(onClick = { source = !source }) { Text(if (source) "Page" else "Source") }
+                    }
+                    if (loaded != null) {
+                        IconButton(onClick = { handoff(basename(path), loaded.bytes, mimeOf(path), false) }) { Icon(Icons.Default.Share, "Share") }
+                        IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
+                        DropdownMenu(menu, { menu = false }) {
+                            DropdownMenuItem(text = { Text("Open with…") }, onClick = {
+                                menu = false
+                                handoff(basename(path), loaded.bytes, mimeOf(path), true)
+                            })
+                            if (kind == FileKind.Html) {
+                                DropdownMenuItem(
+                                    text = { Text("Run the page's scripts") },
+                                    trailingIcon = { Checkbox(scripts, null) },
+                                    onClick = {
+                                        menu = false
+                                        vm.setScripts(!scripts)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },
@@ -77,24 +164,124 @@ fun FileViewerScreen(machine: String, path: String, onBack: () -> Unit, onOpenFi
             when (val u = ui) {
                 FileUi.Loading -> CenteredMessage("Loading…", null, loading = true)
                 is FileUi.Failed -> CenteredMessage("Couldn't open the file", u.message, "Try again", vm::load)
-                is FileUi.Loaded -> when (u.kind) {
-                    FileKind.Image -> {
-                        val bmp = remember(u) { runCatching { u.bytes.decodeToImageBitmap() }.getOrNull() }
-                        if (bmp == null) CenteredMessage("Not an image this device can show", null)
-                        else Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                            Image(bmp, basename(path), Modifier.fillMaxWidth().padding(bottom = bottom), contentScale = ContentScale.FillWidth)
+                is FileUi.Loaded -> when {
+                    (u.kind == FileKind.Html || u.kind == FileKind.Svg) && source -> TextFile(u, path, links, bottom)
+                    u.kind == FileKind.Image -> ImageFile(u, path, bottom) { handoff(basename(path), u.bytes, mimeOf(path), true) }
+                    u.kind == FileKind.Svg -> HtmlView(
+                        "<body style=\"margin:0\"><img style=\"width:100%;height:auto\" src=\"data:image/svg+xml;base64,${Base64.encode(u.bytes)}\"></body>",
+                        Modifier.fillMaxSize().padding(bottom = bottom),
+                        path,
+                    )
+                    u.kind == FileKind.Pdf -> PdfView(u.bytes, Modifier.fillMaxSize().padding(bottom = bottom))
+                    u.kind == FileKind.Html -> Column(Modifier.fillMaxSize().padding(bottom = bottom)) {
+                        if (u.missing > 0) {
+                            Text(
+                                "${u.missing} file(s) the page uses could not be fetched from $machine",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = Spacing.m, vertical = Spacing.xs),
+                            )
+                        }
+                        HtmlView(u.html ?: u.text, Modifier.fillMaxSize(), path, scripts) { l ->
+                            // Another of the machine's files opens here; a web link in the browser,
+                            // after a look at the whole address when the page's scripts run (a
+                            // script can write what it read into a link).
+                            when {
+                                l.startsWith("/") || l.startsWith("~/") -> onOpenFile(l)
+                                scripts -> webLink(l)?.let { leaving = it }
+                                else -> webLink(l)?.let { runCatching { uri.openUri(it) } }
+                            }
                         }
                     }
-                    FileKind.Pdf -> PdfView(u.bytes, Modifier.fillMaxSize().padding(bottom = bottom))
-                    FileKind.Html -> HtmlView(u.text, Modifier.fillMaxSize().padding(bottom = bottom))
-                    FileKind.Markdown -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Spacing.l).padding(bottom = bottom)) {
+                    u.kind == FileKind.Markdown -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Spacing.l).padding(bottom = bottom)) {
                         MarkdownText(u.text, links)
                     }
-                    FileKind.Text -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Spacing.m).padding(bottom = bottom)) {
-                        CodeBlock(u.text, path.substringAfterLast('.', ""))
-                    }
+                    (u.kind == FileKind.Design || u.kind == FileKind.Binary) && asText -> TextFile(u, path, links, bottom)
+                    u.kind == FileKind.Design || u.kind == FileKind.Binary -> OtherFile(
+                        u, path, machine,
+                        canText = remember(u) { looksLikeText(u.bytes) },
+                        onText = { asText = true },
+                        onOpenWith = { handoff(basename(path), u.bytes, mimeOf(path), true) },
+                        onShare = { handoff(basename(path), u.bytes, mimeOf(path), false) },
+                    )
+                    else -> TextFile(u, path, links, bottom)
                 }
             }
         }
     }
 }
+
+@Composable
+private fun TextFile(u: FileUi.Loaded, path: String, links: LinkHandler, bottom: androidx.compose.ui.unit.Dp) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Spacing.m).padding(bottom = bottom)) {
+        if (u.cut) {
+            Text(
+                "Showing the first ${FileUi.MAX_TEXT / 1000} thousand characters of ${sizeOf(u.bytes.size)}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = Spacing.s),
+            )
+        }
+        CodeBlock(u.text, path.substringAfterLast('.', ""), onLink = links)
+    }
+}
+
+/** An image, decoded off the main thread (a large screenshot takes a while). */
+@Composable
+private fun ImageFile(u: FileUi.Loaded, path: String, bottom: androidx.compose.ui.unit.Dp, onOpenWith: () -> Unit) {
+    val bmp by produceState<Result<ImageBitmap>?>(null, u) {
+        value = withContext(Dispatchers.Default) { runCatching { u.bytes.decodeToImageBitmap() } }
+    }
+    when (val b = bmp) {
+        null -> CenteredMessage("Loading…", null, loading = true)
+        else -> b.getOrNull()?.let { img ->
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                Image(img, basename(path), Modifier.fillMaxWidth().padding(bottom = bottom), contentScale = ContentScale.FillWidth)
+            }
+        } ?: CenteredMessage("Not an image this device can show", "Open it with another app instead.", "Open with…", onOpenWith)
+    }
+}
+
+/** A design file (or another file the app can't show): what it is, and other apps to open it with. */
+@Composable
+private fun OtherFile(
+    u: FileUi.Loaded,
+    path: String,
+    machine: String,
+    canText: Boolean,
+    onText: () -> Unit,
+    onOpenWith: () -> Unit,
+    onShare: () -> Unit,
+) {
+    Box(Modifier.fillMaxSize().padding(Spacing.l), contentAlignment = Alignment.TopCenter) {
+        Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth()) {
+            Column(Modifier.padding(Spacing.l), verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                Text(basename(path), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    (if (u.kind == FileKind.Design) designKindLabel(path) else "A file this app can't show") + " · " + sizeOf(u.bytes.size),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text("$machine · $path", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    "Open it in an app on this device that knows the format, or share it.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                    FilledTonalButton(onClick = onOpenWith) { Text("Open with…") }
+                    OutlinedButton(onClick = onShare) { Text("Share") }
+                }
+                if (canText) TextButton(onClick = onText) { Text("View as text") }
+            }
+        }
+    }
+}
+
+private fun sizeOf(n: Int): String = when {
+    n < 1024 -> "$n bytes"
+    n < 1024 * 1024 -> "${n / 1024} KB"
+    else -> "${(n / 1024.0 / 1024.0 * 10).toInt() / 10.0} MB"
+}
+
+/** The full address shown before leaving a page whose scripts run. */
+const val LEAVE_URL = "leave-url"

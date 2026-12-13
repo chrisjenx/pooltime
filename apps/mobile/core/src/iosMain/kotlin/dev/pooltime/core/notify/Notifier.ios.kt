@@ -4,6 +4,7 @@ import platform.UserNotifications.UNAuthorizationOptionAlert
 import platform.UserNotifications.UNAuthorizationOptionBadge
 import platform.UserNotifications.UNAuthorizationOptionSound
 import platform.UserNotifications.UNMutableNotificationContent
+import platform.UserNotifications.UNNotification
 import platform.UserNotifications.UNNotificationCategory
 import platform.UserNotifications.UNNotificationRequest
 import platform.UserNotifications.UNNotificationSound
@@ -56,7 +57,17 @@ class IosNotifier : Notifier {
     }
 
     override fun clear(sessionId: String) {
-        center.removeDeliveredNotificationsWithIdentifiers(listOf(id(sessionId)))
+        // A remote push's identifier is its apns-collapse-id: the session id.
+        center.removeDeliveredNotificationsWithIdentifiers(listOf(id(sessionId), sessionId))
+    }
+
+    override fun clearAllBut(waiting: Set<String>) {
+        center.getDeliveredNotificationsWithCompletionHandler { delivered ->
+            val gone = delivered.orEmpty().mapNotNull { it as? UNNotification }
+                .filter { (it.request.content.userInfo["session"] as? String) !in waiting }
+                .map { it.request.identifier }
+            if (gone.isNotEmpty()) center.removeDeliveredNotificationsWithIdentifiers(gone)
+        }
     }
 
     private fun id(sessionId: String) = "session-$sessionId"

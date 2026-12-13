@@ -31,6 +31,13 @@ import io.ktor.utils.io.ByteReadChannel
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import dev.pooltime.core.repo.TranscriptCache
+import dev.pooltime.core.store.MemoryFileCache
+import dev.pooltime.core.proto.TranscriptEntry
+import dev.pooltime.core.proto.Block
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlin.test.assertFalse
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -94,9 +101,9 @@ class TranscriptTest {
     }
 
     @Test
-    fun fileLinksFindAbsolutePathsOnly() {
-        val links = fileLinks("See /Users/me/src/app/shot.png and file:///tmp/report.html, not src/a.rs or https://example.com/x.png").map { it.second }
-        assertEquals(listOf("/Users/me/src/app/shot.png", "/tmp/report.html"), links)
+    fun fileLinksFindPathsButNotUrls() {
+        val links = fileLinks("See /Users/me/src/app/shot.png and file:///tmp/report.html, src/a.rs, not https://example.com/x.png").map { it.second }
+        assertEquals(listOf("/Users/me/src/app/shot.png", "/tmp/report.html", "src/a.rs"), links)
     }
 
     @Test
@@ -138,7 +145,7 @@ class TranscriptTest {
         }
         val store = CredentialStore(MemoryStore()).apply { save(creds) }
         val conn = ConnectionRepository(store) { s, _, t -> FleetApi(engine, s, t) }
-        val repo = TranscriptRepository(conn, "s-1", backgroundScope)
+        val repo = TranscriptRepository(conn, "s-1", backgroundScope, io = StandardTestDispatcher(testScheduler))
         repo.start()
         runCurrent()
         assertEquals(listOf("e1", "e2"), repo.state.value.entries.map { it.uuid })
@@ -158,12 +165,78 @@ class TranscriptTest {
     }
 
     @Test
+    fun theCachedCopyShowsAtOnceAndTheServersHistoryReplacesIt() = runTest {
+        val files = MemoryFileCache()
+        val cache = TranscriptCache(files) { 1L }
+        val old = (1..3).map { TranscriptEntry(offset = it * 10L, uuid = "c$it", role = "assistant", blocks = listOf(Block(type = Block.TEXT, text = "cached $it"))) }
+        cache.save("s-1", old, before = 5)
+        val engine = testEngine(testScheduler) {
+            delay(2_000) // a slow first answer (a big transcript on a busy machine)
+            respond(
+                sse("history" to """{"entries":[{"uuid":"n1","role":"assistant","blocks":[{"type":"text","text":"fresh"}]}],"before":40,"after":100}"""),
+                HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream"),
+            )
+        }
+        val store = CredentialStore(MemoryStore()).apply { save(creds) }
+        val conn = ConnectionRepository(store) { s, _, t -> FleetApi(engine, s, t) }
+        val repo = TranscriptRepository(conn, "s-1", backgroundScope, cache = cache, io = StandardTestDispatcher(testScheduler))
+        repo.start()
+        runCurrent()
+        // Shown before the server answers.
+        assertTrue(repo.state.value.loaded && repo.state.value.cached)
+        assertEquals(listOf("c1", "c2", "c3"), repo.state.value.entries.map { it.uuid })
+        assertEquals(5L, repo.state.value.before)
+        advanceTimeBy(2_001)
+        runCurrent()
+        assertEquals(listOf("n1"), repo.state.value.entries.map { it.uuid })
+        assertFalse(repo.state.value.cached)
+        // The fresh copy is saved for next time.
+        advanceTimeBy(3_000)
+        runCurrent()
+        assertEquals(listOf("n1"), cache.load("s-1")!!.entries.map { it.uuid })
+    }
+
+    @Test
+    fun theCacheKeepsTheNewestEntriesAndResumesPagingFromThem() = runTest {
+        val cache = TranscriptCache(MemoryFileCache()) { 1L }
+        val many = (1..400).map { TranscriptEntry(offset = it * 100L, uuid = "e$it", role = "user", blocks = listOf(Block(type = Block.TEXT, text = "m$it"))) }
+        cache.save("s", many, before = null)
+        val saved = cache.load("s")!!
+        assertEquals(TranscriptCache.MAX_ENTRIES, saved.entries.size)
+        assertEquals("e400", saved.entries.last().uuid)
+        assertEquals(saved.entries.first().offset, saved.before, "older pages load from the first kept entry")
+        cache.clearAll()
+        assertNull(cache.load("s"))
+    }
+
+    @Test
+    fun clearingTheCacheRemovesEveryTranscriptAndCountsBytes() = runTest {
+        var shared = 0
+        val files = object : dev.pooltime.core.store.FileCache by MemoryFileCache() {
+            override fun clearShared() {
+                shared++
+            }
+        }
+        val cache = TranscriptCache(files) { 1L }
+        cache.save("s", listOf(TranscriptEntry(uuid = "a", role = "user", blocks = listOf(Block(type = Block.TEXT, text = "x")))), before = null)
+        // A file the index lost (an interrupted write) goes too.
+        files.write("transcript-orphan.json", "{}")
+        files.write("snapshot.json", "{}")
+        cache.clearAll()
+        assertEquals(listOf("snapshot.json"), files.names())
+        assertEquals(1, shared)
+        // The size cap is in bytes: four-byte characters count four times.
+        assertEquals(4, TranscriptCache.utf8Size("\uD83D\uDE00"))
+        assertEquals(6, TranscriptCache.utf8Size("é✓a"))
+    }
+
+    @Test
     fun aServerWithoutTheTranscriptRouteFallsBackAtOnce() = runTest {
         // A fleet server from before transcripts answers the GET with 405 (the route is POST only).
         val engine = testEngine(testScheduler) { respond("", HttpStatusCode.MethodNotAllowed) }
         val store = CredentialStore(MemoryStore()).apply { save(creds) }
         val conn = ConnectionRepository(store) { s, _, t -> FleetApi(engine, s, t) }
-        val repo = TranscriptRepository(conn, "s-1", backgroundScope)
+        val repo = TranscriptRepository(conn, "s-1", backgroundScope, io = StandardTestDispatcher(testScheduler))
         repo.start()
         runCurrent()
         assertTrue(repo.state.value.unsupported)

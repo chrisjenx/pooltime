@@ -49,6 +49,35 @@ import dev.pooltime.core.transcript.editsOf
 import dev.pooltime.core.transcript.lineDiff
 import dev.pooltime.core.transcript.questionsOf
 import dev.pooltime.core.transcript.todosOf
+import dev.pooltime.core.transcript.NOTIFICATION_TOOL
+import dev.pooltime.core.transcript.NoticeKind
+import dev.pooltime.core.transcript.TaskInfo
+import dev.pooltime.core.transcript.TaskStatus
+import dev.pooltime.core.transcript.WorkKind
+import dev.pooltime.core.transcript.active
+import dev.pooltime.core.transcript.durationOf
+import dev.pooltime.core.transcript.failed
+import dev.pooltime.core.transcript.workKind
+import dev.pooltime.core.util.nowMs
+import dev.pooltime.ui.components.LinkedText
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.delay
 import dev.pooltime.ui.components.CodeBlock
 import dev.pooltime.ui.components.FILE_LINK
 import dev.pooltime.ui.components.LinkHandler
@@ -78,7 +107,102 @@ fun ItemRow(item: Item, onLink: LinkHandler, subagents: Subagents, depth: Int = 
         is Item.AssistantText -> MarkdownText(item.text, onLink, Modifier.fillMaxWidth().padding(vertical = 4.dp))
         is Item.Thinking -> ThinkingRow(item.text)
         is Item.Tool -> ToolCard(item.call, onLink, subagents, depth)
+        is Item.Notice -> NoticeRow(item, onLink)
     }
+}
+
+/** Whether the session (or work it started) runs now: open calls spin only then. */
+val LocalTranscriptLive = compositionLocalOf { false }
+
+/**
+ * What the harness wrote in the user's turn, never as the user's words: a reminder is a dim chip
+ * (tap for its text), a slash command shows as `/cmd args`, its output as a small code block, an
+ * interrupt as a note, and another agent's message as a card.
+ */
+@Composable
+fun NoticeRow(n: Item.Notice, onLink: LinkHandler) {
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    when (n.kind) {
+        NoticeKind.Reminder -> {
+            var open by rememberSaveable(n.key) { mutableStateOf(false) }
+            Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                Text(
+                    if (open) "system reminder ▾" else "system reminder ▸",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = dim.copy(alpha = 0.7f),
+                    modifier = Modifier.clip(MaterialTheme.shapes.small).clickable { open = !open }.padding(horizontal = 6.dp, vertical = 4.dp),
+                )
+                if (open) LinkedText(n.text, onLink, Modifier.padding(start = 6.dp), style = MaterialTheme.typography.bodySmall, color = dim)
+            }
+        }
+        NoticeKind.Command -> Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.CenterEnd) {
+            Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)) {
+                Text(n.text, style = Mono, color = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+            }
+        }
+        NoticeKind.CommandOutput, NoticeKind.CommandError -> Box(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+            if (n.kind == NoticeKind.CommandError) {
+                Text(n.text, style = Mono, color = MaterialTheme.colorScheme.error, maxLines = 12, softWrap = false, modifier = Modifier.horizontalScroll(rememberScrollState()))
+            } else {
+                CodeBlock(n.text, "output", maxLines = 12, onLink = onLink)
+            }
+        }
+        NoticeKind.Interrupted -> Text(
+            "Interrupted" + (if ("tool use" in n.text) " (while a tool ran)" else ""),
+            style = MaterialTheme.typography.labelMedium,
+            color = dim,
+            fontStyle = FontStyle.Italic,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        )
+        NoticeKind.AgentMessage -> Surface(
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        ) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Email, null, Modifier.size(16.dp), tint = dim)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Message from " + (n.from ?: "another agent"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                }
+                MarkdownText(n.text, onLink, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+    }
+}
+
+/** The icon for a kind of work. */
+private fun iconOf(kind: WorkKind): ImageVector = when (kind) {
+    WorkKind.Tool -> Icons.Default.Build
+    WorkKind.Subagent -> Icons.Default.Person
+    WorkKind.Shell -> Icons.Default.PlayArrow
+    WorkKind.Mcp -> Icons.Default.Share
+    WorkKind.Monitor -> Icons.Default.Notifications
+    WorkKind.Workflow -> Icons.Default.List
+    WorkKind.Task -> Icons.Default.Refresh
+}
+
+private fun kindWord(kind: WorkKind): String = when (kind) {
+    WorkKind.Tool -> "Tool"
+    WorkKind.Subagent -> "Subagent"
+    WorkKind.Shell -> "Background shell"
+    WorkKind.Mcp -> "MCP task"
+    WorkKind.Monitor -> "Monitor"
+    WorkKind.Workflow -> "Workflow"
+    WorkKind.Task -> "Background task"
+}
+
+/** "running", "done" or "failed", and for how long; the time ticks while it runs. */
+@Composable
+private fun durationText(call: ToolCall, live: Boolean): String? {
+    val ticking = call.active && live
+    val now by produceState(nowMs(), call.id, ticking) {
+        while (ticking) {
+            value = nowMs()
+            delay(1_000)
+        }
+    }
+    return durationOf(call, if (ticking) now else nowMs())?.takeIf { !call.active || ticking }
 }
 
 @Composable
@@ -118,7 +242,7 @@ private fun ThinkingRow(text: String) {
     }
 }
 
-private fun label(kind: ToolKind, call: ToolCall): String = when (kind) {
+private fun label(kind: ToolKind, call: ToolCall): String = if (call.name == NOTIFICATION_TOOL) kindWord(call.workKind) else when (kind) {
     ToolKind.Agent -> "Agent" + (call.str("subagent_type").takeIf { it.isNotBlank() }?.let { " · $it" } ?: "")
     ToolKind.AskUserQuestion -> "Question"
     ToolKind.ExitPlanMode -> "Plan"
@@ -127,12 +251,16 @@ private fun label(kind: ToolKind, call: ToolCall): String = when (kind) {
     else -> call.shortName
 }
 
+/** A spinner while the call (or work it started) runs and the session is live; else a dot by outcome. */
 @Composable
 private fun StatusDot(call: ToolCall) {
     val c = LocalStatusColors.current
+    val live = LocalTranscriptLive.current
     when {
-        call.running -> CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
-        else -> Box(Modifier.size(9.dp).clip(CircleShape).background(if (call.result!!.isError) c.failed else c.done))
+        call.active && live -> CircularProgressIndicator(Modifier.size(12.dp).semantics { contentDescription = "running" }, strokeWidth = 1.5.dp)
+        // Never finished (the session stopped meanwhile): a hollow dot.
+        call.active -> Box(Modifier.size(9.dp).clip(CircleShape).border(1.5.dp, c.muted, CircleShape))
+        else -> Box(Modifier.size(9.dp).clip(CircleShape).background(if (call.failed) c.failed else c.done))
     }
 }
 
@@ -150,37 +278,85 @@ fun ToolCard(call: ToolCall, onLink: LinkHandler, subagents: Subagents, depth: I
         modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).animateContentSize(),
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val live = LocalTranscriptLive.current
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StatusDot(call)
                 Spacer(Modifier.width(8.dp))
+                Icon(iconOf(call.workKind), kindWord(call.workKind), Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(6.dp))
                 // Capped so a long MCP name cannot push the summary off the card.
                 Text(label(kind, call), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 200.dp))
                 Spacer(Modifier.width(Spacing.s))
                 Text(
-                    call.summary,
+                    if (call.name == NOTIFICATION_TOOL) call.task?.summary.orEmpty() else call.summary,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                durationText(call, live)?.let {
+                    Spacer(Modifier.width(Spacing.xs))
+                    Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                }
             }
-            if (open) ToolBody(call, onLink, subagents, depth)
+            if (open) {
+                if (call.name != NOTIFICATION_TOOL) ToolBody(call, onLink, subagents, depth)
+                call.task?.let { TaskBody(it, call.active && live, onLink) }
+            }
         }
     }
 }
 
 @Composable
-private fun ResultText(call: ToolCall, maxLines: Int = 40, lang: String = "") {
+private fun ResultText(call: ToolCall, onLink: LinkHandler, maxLines: Int = 40, lang: String = "") {
     val r = call.result ?: return
     if (r.text.isBlank() && r.images == 0) return
     if (r.isError) {
         // Output keeps its lines whole and scrolls sideways, like a code block.
-        Text(r.text, style = Mono, color = MaterialTheme.colorScheme.error, maxLines = maxLines, softWrap = false, modifier = Modifier.horizontalScroll(rememberScrollState()))
+        LinkedText(r.text, onLink, Modifier.horizontalScroll(rememberScrollState()), style = Mono, color = MaterialTheme.colorScheme.error, maxLines = maxLines, softWrap = false)
     } else if (r.text.isNotBlank()) {
-        CodeBlock(r.text + if (r.truncated) "\n…" else "", lang, maxLines = maxLines)
+        ResultBlock(r.text + if (r.truncated) "\n…" else "", onLink, lang, maxLines)
     }
     if (r.images > 0) Text("${r.images} image(s) in the result", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+/** A result as a code block with tappable paths; JSON pretty-printed, folded to a few lines until "Show all". */
+@Composable
+private fun ResultBlock(text: String, onLink: LinkHandler, lang: String = "", maxLines: Int = 40) {
+    val json = remember(text) { prettyJson(text) }
+    var all by rememberSaveable(text.hashCode()) { mutableStateOf(false) }
+    val shown = json ?: text
+    val cap = if (json != null && !all) JSON_FOLDED else maxLines
+    CodeBlock(shown, if (json != null) "json" else lang, maxLines = cap, onLink = onLink)
+    if (json != null && !all && shown.lineSequence().count() > JSON_FOLDED) {
+        TextButton(onClick = { all = true }) { Text("Show all", style = MaterialTheme.typography.labelMedium) }
+    }
+}
+
+private const val JSON_FOLDED = 8
+
+/** [text] pretty-printed when it is a JSON object or array, else null. */
+private fun prettyJson(text: String): String? {
+    val t = text.trim()
+    if (!(t.startsWith("{") && t.endsWith("}")) && !(t.startsWith("[") && t.endsWith("]"))) return null
+    return runCatching { pretty.encodeToString(JsonElement.serializer(), Json.parseToJsonElement(t)) }.getOrNull()
+}
+
+/** What background work a call started reported: its state, summary and result. */
+@Composable
+private fun TaskBody(task: TaskInfo, running: Boolean, onLink: LinkHandler) {
+    val c = LocalStatusColors.current
+    val (word, color) = when {
+        running -> "Running in the background" to c.working
+        task.status == TaskStatus.Running -> "Started in the background (no report yet)" to c.muted
+        task.status == TaskStatus.Completed -> "Finished" to c.done
+        task.status == TaskStatus.Killed -> "Stopped" to c.failed
+        else -> "Failed" to c.failed
+    }
+    Text(word, style = MaterialTheme.typography.labelMedium, color = color, fontWeight = FontWeight.SemiBold)
+    task.summary?.takeIf { it.isNotBlank() }?.let { LinkedText(it, onLink, style = MaterialTheme.typography.bodyMedium) }
+    task.result?.takeIf { it.isNotBlank() }?.let { ResultBlock(it, onLink) }
 }
 
 @Composable
@@ -195,41 +371,41 @@ private fun PathLink(path: String, onLink: LinkHandler) {
 private fun ToolBody(call: ToolCall, onLink: LinkHandler, subagents: Subagents, depth: Int) {
     when (call.kind) {
         ToolKind.Bash -> {
-            CodeBlock(call.str("command"), "sh")
-            ResultText(call)
+            CodeBlock(call.str("command"), "sh", onLink = onLink)
+            ResultText(call, onLink)
         }
         ToolKind.Read, ToolKind.NotebookEdit -> {
             PathLink(call.str("file_path").ifBlank { call.str("notebook_path") }, onLink)
-            ResultText(call, maxLines = 30, lang = call.str("file_path").substringAfterLast('.', ""))
+            ResultText(call, onLink, maxLines = 30, lang = call.str("file_path").substringAfterLast('.', ""))
         }
         ToolKind.Edit, ToolKind.MultiEdit, ToolKind.Write -> {
             PathLink(call.str("file_path"), onLink)
             for ((old, new) in editsOf(call)) DiffView(old, new)
-            if (call.result?.isError == true) ResultText(call)
+            if (call.result?.isError == true) ResultText(call, onLink)
         }
         ToolKind.Grep, ToolKind.Glob -> {
-            Text(listOf(call.str("pattern"), call.str("path"), call.str("glob")).filter { it.isNotBlank() }.joinToString("  in  "), style = Mono)
-            ResultText(call, maxLines = 30)
+            LinkedText(listOf(call.str("pattern"), call.str("path"), call.str("glob")).filter { it.isNotBlank() }.joinToString("  in  "), onLink, style = Mono)
+            ResultText(call, onLink, maxLines = 30)
         }
         ToolKind.WebFetch, ToolKind.WebSearch -> {
             val target = call.str("url").ifBlank { call.str("query") }
             if (call.kind == ToolKind.WebFetch) TextButton(onClick = { onLink.open(target) }) { Text(target, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-            else Text(target, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            else LinkedText(target, onLink, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium))
             call.result?.let { if (it.text.isNotBlank()) MarkdownText(it.text, onLink, style = MaterialTheme.typography.bodyMedium) }
         }
         ToolKind.TodoWrite -> TodoList(call)
         ToolKind.AskUserQuestion -> {
             for (q in questionsOf(call.input)) {
-                Text(q.question, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                for (o in q.options) Text("• " + o.label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                MarkdownText(q.question, onLink, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium))
+                for (o in q.options) MarkdownText("• " + o.label + (o.description?.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""), onLink, style = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurfaceVariant))
             }
-            call.result?.let { Text("Answer: " + it.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold) }
+            call.result?.let { LinkedText("Answer: " + it.text, onLink, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)) }
         }
         ToolKind.ExitPlanMode -> MarkdownText(call.str("plan"), onLink, style = MaterialTheme.typography.bodyMedium)
         ToolKind.Agent -> AgentBody(call, onLink, subagents, depth)
         else -> {
-            if (call.input.isNotEmpty()) CodeBlock(pretty.encodeToString(JsonElement.serializer(), call.input), "json", maxLines = 30)
-            ResultText(call)
+            if (call.input.isNotEmpty()) CodeBlock(pretty.encodeToString(JsonElement.serializer(), call.input), "json", maxLines = 30, onLink = onLink)
+            ResultText(call, onLink)
         }
     }
 }
@@ -237,7 +413,7 @@ private fun ToolBody(call: ToolCall, onLink: LinkHandler, subagents: Subagents, 
 @Composable
 private fun AgentBody(call: ToolCall, onLink: LinkHandler, subagents: Subagents, depth: Int) {
     val prompt = call.str("prompt")
-    if (prompt.isNotBlank()) Text(prompt, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 6, overflow = TextOverflow.Ellipsis)
+    if (prompt.isNotBlank()) LinkedText(prompt, onLink, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 6)
     val agent = subagents.agentOf(call)
     val rows = agent?.let { subagents.items[it] }.orEmpty()
     if (agent != null && rows.isEmpty()) LaunchedEffect(agent) { subagents.load(agent) }
@@ -328,8 +504,8 @@ fun ToolGroupRow(group: Row.Group, onLink: LinkHandler, subagents: Subagents, de
                 Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
                     for (call in group.calls.takeLast(10)) {
                         val color = when {
-                            call.running -> c.working
-                            call.result!!.isError -> c.failed
+                            call.active -> c.working
+                            call.failed -> c.failed
                             else -> c.done
                         }
                         Box(Modifier.size(7.dp).clip(CircleShape).background(color))
@@ -346,7 +522,7 @@ fun ToolGroupRow(group: Row.Group, onLink: LinkHandler, subagents: Subagents, de
                 )
                 Text(if (open) "▾" else "▸", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            val running = group.running
+            val running = group.running?.takeIf { LocalTranscriptLive.current }
             if (running != null && !open) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)

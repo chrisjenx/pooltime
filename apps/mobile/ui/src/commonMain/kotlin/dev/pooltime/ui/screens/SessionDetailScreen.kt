@@ -94,6 +94,11 @@ import dev.pooltime.ui.components.barHeight
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.platform.LocalDensity
 import org.koin.compose.viewmodel.koinViewModel
+import dev.pooltime.core.transcript.resolveFilePath
+import dev.pooltime.ui.components.rememberComposerFocus
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.launch
 import org.koin.core.parameter.parametersOf
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -123,19 +128,50 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
     }
     val uri = LocalUriHandler.current
     val s = ui.session
-    val links = remember(s?.machine) {
+    val focus = rememberComposerFocus()
+    val scope = rememberCoroutineScope()
+    // A file reference opens on the session's machine: absolute, `~/…` (the machine's home) or
+    // relative to the session's folder.
+    val links = remember(s?.machine, s?.cwd, s?.projectDir) {
         LinkHandler { t ->
-            if (t.startsWith(FILE_LINK)) s?.machine?.let { onOpenFile(it, t.removePrefix(FILE_LINK)) }
-            else webLink(t)?.let { runCatching { uri.openUri(it) } }
+            if (t.startsWith(FILE_LINK)) {
+                val machine = s?.machine ?: return@LinkHandler
+                val path = resolveFilePath(t.removePrefix(FILE_LINK), s.cwd.ifEmpty { s.projectDir })
+                if (path == null) {
+                    scope.launch { snackbar.showSnackbar("Can't tell which folder ${t.removePrefix(FILE_LINK)} is in") }
+                    return@LinkHandler
+                }
+                // The composer lets go of the focus, so coming back never raises the keyboard by itself.
+                focus.leave()
+                onOpenFile(machine, path)
+            } else {
+                webLink(t)?.let { runCatching { uri.openUri(it) } }
+            }
         }
     }
-    var composer by remember { mutableStateOf(TextFieldValue(ui.reply, TextRange(ui.reply.length))) }
+    fun fieldValue(): TextFieldValue {
+        val len = ui.reply.length
+        val a = ui.selStart.takeIf { it in 0..len } ?: len
+        val b = ui.selEnd.takeIf { it in a..len } ?: a
+        return TextFieldValue(ui.reply, TextRange(a, b))
+    }
+    // Saved: the cursor survives the photo picker even when this process was killed meanwhile.
+    var composer by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(fieldValue()) }
     // Only edits made elsewhere (a choice chip, an image, a send) come back into the field; typed
     // text stays the field's own, so a late update cannot drop keystrokes.
     LaunchedEffect(ui.replyEdit) {
-        if (ui.reply != composer.text) composer = TextFieldValue(ui.reply, TextRange(ui.reply.length))
+        if (ui.reply != composer.text) composer = fieldValue()
     }
     val pickImage = rememberImagePicker { vm.addImage(it.ext, it.base64) }
+    val attach = {
+        // Where the tag goes is saved now: the picker may outlive this process.
+        vm.saveNow()
+        focus.leave()
+        pickImage()
+    }
+    // A message sent while a question is open would answer it (Claude Code takes the session's next
+    // message as the answer): ask first.
+    var confirmSend by remember { mutableStateOf(false) }
     val typing = imeVisible()
     val composerBox: @Composable (Modifier) -> Unit = { mod ->
         if (s != null) {
@@ -145,25 +181,31 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                 value = composer,
                 onValue = {
                     composer = it
-                    vm.onComposer(it.text, it.selection.end)
+                    vm.onComposer(it.text, it.selection.end, it.selection.start)
                 },
                 suggestions = ui.suggestions,
                 onPick = { sug -> vm.pick(sug)?.let { (t, c) -> composer = TextFieldValue(t, TextRange(c)) } },
                 images = ui.images,
                 onRemoveImage = vm::removeImage,
-                onAttach = if (canImages) pickImage else null,
+                onAttach = if (canImages) attach else null,
                 busy = ui.busy,
                 enabled = canReply && !ui.gone,
                 hint = when {
                     ui.gone -> "This session is no longer in the fleet"
                     !canReply -> "This machine's agent can't take replies (update pooltime there)"
+                    transcript.question != null -> "Message (the question above is still open)"
                     s.state == SessionState.Blocked -> "Answer ${s.name}…"
                     else -> "Message, / for commands, @ for files"
                 },
                 onSend = {
-                    haptics.confirm()
-                    vm.sendReply()
+                    if (transcript.question != null) {
+                        confirmSend = true
+                    } else {
+                        haptics.confirm()
+                        vm.sendReply()
+                    }
                 },
+                focus = focus,
                 title = "Reply to ${s.name}",
                 modifier = mod,
                 top = {
@@ -171,7 +213,7 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                     val p = transcript.plan
                     if (q != null || p != null) {
                         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                            if (q != null) QuestionCard(q, ui.busy) { haptics.confirm(); vm.answer(it) }
+                            if (q != null) QuestionCard(q, ui.busy, links) { haptics.confirm(); vm.answer(it) }
                             else if (p != null) PlanCard(p, ui.busy, links) { haptics.confirm(); vm.answer(it) }
                         }
                     } else if (transcript.choices.isNotEmpty()) {
@@ -271,6 +313,26 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                 }) { Text("Rename") }
             },
             dismissButton = { TextButton(onClick = { renaming = false }) { Text("Cancel") } },
+        )
+    }
+    if (confirmSend) {
+        AlertDialog(
+            onDismissRequest = { confirmSend = false },
+            title = { Text("Claude is waiting on its question") },
+            text = {
+                Text(
+                    "Claude Code takes the next message as the answer to the open question, as if typed in its Other field. " +
+                        "To answer with a choice, use the card above.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmSend = false
+                    haptics.confirm()
+                    vm.sendReply()
+                }) { Text("Send as the answer") }
+            },
+            dismissButton = { TextButton(onClick = { confirmSend = false }) { Text("Cancel") } },
         )
     }
     if (confirmRemove && s != null) {

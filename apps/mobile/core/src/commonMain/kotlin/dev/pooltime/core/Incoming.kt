@@ -2,6 +2,7 @@ package dev.pooltime.core
 
 import dev.pooltime.core.drafts.Draft
 import dev.pooltime.core.drafts.DraftImage
+import dev.pooltime.core.drafts.insertOnOwnLine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -68,16 +69,21 @@ fun sharedText(subject: String?, text: String?): String =
 fun sharedJpeg(base64: String, n: Int) = DraftImage(n, "image/jpeg", base64)
 
 /**
- * A share placed into a composer's draft: its text goes under what was already typed, its images
- * after the draft's, numbered on from them. A session prompt refers to its images as `[Image #n]`
- * and names them by extension; a chat keeps media types.
+ * A share placed into a composer's draft: its text and image tags go where the draft's cursor was
+ * left (the end when unknown), on lines of their own; its images after the draft's, numbered on from
+ * them. A session prompt refers to its images as `[Image #n]` and names them by extension; a chat
+ * keeps media types.
  */
 fun Draft.withShared(s: Shared, session: Boolean): Draft {
     var next = (images.maxOfOrNull { it.id } ?: 0) + 1
     val added = s.images.map { it.copy(id = next++, type = if (session) "jpg" else "image/jpeg") }
-    val refs = if (session) added.joinToString(" ") { "[Image #${it.id}]" } else ""
-    val text = listOf(text.trimEnd(), s.text.trim(), refs).filter { it.isNotEmpty() }.joinToString("\n\n")
-    return Draft(text, images + added)
+    val refs = if (session) added.map { "[Image #${it.id}]" } else emptyList()
+    val insert = (listOf(s.text.trim()).filter { it.isNotEmpty() } + refs).joinToString("\n")
+    if (insert.isEmpty()) return copy(images = images + added)
+    val start = if (selStart in 0..text.length) selStart else text.length
+    val end = if (selEnd in start..text.length) selEnd else start
+    val out = insertOnOwnLine(text, start, end, insert)
+    return Draft(out.text, images + added, out.cursor, out.cursor)
 }
 
 /**

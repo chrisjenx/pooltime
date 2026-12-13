@@ -1,5 +1,20 @@
 package dev.pooltime.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import dev.pooltime.ui.components.rememberHaptics
+import kotlinx.coroutines.launch
+
 import dev.pooltime.ui.components.imeVisible
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
@@ -115,6 +130,20 @@ private fun Main() {
     val settings by koinInject<SettingsRepository>().settings.collectAsStateWithLifecycle()
     val askPermission = rememberNotificationPermission()
     LaunchedEffect(waiting) { waiting.start() }
+    // In the foreground a session that starts waiting gets no system notification: a tick and a
+    // short banner over the screen instead (none for the session on screen).
+    val cue = remember { SnackbarHostState() }
+    val haptics = rememberHaptics()
+    LaunchedEffect(waiting) {
+        waiting.inApp.collect { alert ->
+            haptics.confirm()
+            cue.currentSnackbarData?.dismiss()
+            launch {
+                val r = cue.showSnackbar("${alert.title} needs you", actionLabel = "Open", withDismissAction = true, duration = SnackbarDuration.Short)
+                if (r == SnackbarResult.ActionPerformed) nav = nav.openSession(alert.sessionId)
+            }
+        }
+    }
     // Remote push: keep this device's token registered with the fleet server (inert without Firebase).
     val push = koinInject<dev.pooltime.core.push.PushRegistrar>()
     LaunchedEffect(push) { push.start() }
@@ -227,7 +256,10 @@ private fun Main() {
         layoutType = chrome,
         containerColor = MaterialTheme.colorScheme.background,
     ) {
-        AppNavDisplay(nav, onBack = ::back, split = split, provider = provider)
+        Box(Modifier.fillMaxSize()) {
+            AppNavDisplay(nav, onBack = ::back, split = split, provider = provider)
+            SnackbarHost(cue, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp).testTag(WAITING_CUE))
+        }
     }
 }
 
@@ -267,3 +299,6 @@ private fun ShareChooser(shared: Shared, onPick: (NewTarget) -> Unit, onDismiss:
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
+
+/** The banner shown in the app for a session that starts waiting (instead of a notification). */
+const val WAITING_CUE = "waiting-cue"

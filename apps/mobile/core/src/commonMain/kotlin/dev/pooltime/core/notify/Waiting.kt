@@ -3,7 +3,17 @@ package dev.pooltime.core.notify
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
-import kotlinx.coroutines.flow.distinctUntilChanged
+import dev.pooltime.core.repo.SessionsState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -14,7 +24,12 @@ data class WaitingAlert(val sessionId: String, val title: String, val body: Stri
 /** Shows a local notification; the platform decides how (and asks for permission once). */
 interface Notifier {
     fun waiting(alert: WaitingAlert)
+
+    /** Clears the session's notifications: the app's own and a remote push's. */
     fun clear(sessionId: String)
+
+    /** Clears every notification of the app except those of the sessions in [waiting]. */
+    fun clearAllBut(waiting: Set<String>)
 }
 
 /**
@@ -57,20 +72,54 @@ fun alertOf(s: FleetSession): WaitingAlert {
 }
 
 /**
- * Follows the live sessions and notifies when one starts waiting, unless notifications are off in
- * the settings or the session is on screen ([viewing]). It sees what the stream sees, so it works
- * while the app runs (the stream pauses in the background; remote push is not built).
+ * Whether the app is in the foreground: one of its windows is on screen (split screen and a
+ * window beside another app count). The platform keeps it: on Android the process lifecycle, on
+ * iOS the application's state. While it is, the app posts no system notifications (D41).
+ */
+object AppForeground {
+    private val state = MutableStateFlow(false)
+    val visible: StateFlow<Boolean> = state.asStateFlow()
+
+    fun set(visible: Boolean) {
+        state.value = visible
+    }
+}
+
+/**
+ * Follows the live sessions and tells the user when one starts waiting, unless notifications are
+ * off in the settings or the session is on screen ([viewing]).
+ *
+ * - In the background (or with the screen off): a system notification, as before.
+ * - In the foreground (any screen, any tab, split screen too): never a system notification; the
+ *   list already shows it, and [inApp] carries a quiet in-app cue instead. Coming back to the
+ *   foreground clears the notifications of sessions that no longer wait (local ones and remote
+ *   pushes alike), once the stream's first fresh snapshot says which still do.
+ *
+ * It sees what the stream sees, which runs while the app is open; remote push covers the rest.
  */
 class WaitingNotifications(
-    private val sessions: dev.pooltime.core.repo.SessionsRepository,
-    private val settings: dev.pooltime.core.repo.SettingsRepository,
+    private val states: Flow<SessionsState>,
+    private val notificationsOn: () -> Boolean,
     private val notifier: Notifier,
-    private val scope: kotlinx.coroutines.CoroutineScope,
+    private val scope: CoroutineScope,
+    private val foreground: StateFlow<Boolean> = AppForeground.visible,
 ) {
+    constructor(
+        sessions: dev.pooltime.core.repo.SessionsRepository,
+        settings: dev.pooltime.core.repo.SettingsRepository,
+        notifier: Notifier,
+        scope: CoroutineScope,
+    ) : this(sessions.state, { settings.settings.value.notifications }, notifier, scope)
+
     private val watcher = WaitingWatcher()
-    private var job: kotlinx.coroutines.Job? = null
+    private var job: Job? = null
+    private val cues = MutableSharedFlow<WaitingAlert>(extraBufferCapacity = 8)
+
+    /** A session started waiting while the app is on screen (not the one open): a cue, not a notification. */
+    val inApp: SharedFlow<WaitingAlert> = cues.asSharedFlow()
 
     /** The session on screen, if any: no notification for it. */
+    @kotlin.concurrent.Volatile
     var viewing: String? = null
         set(value) {
             field = value
@@ -79,18 +128,39 @@ class WaitingNotifications(
 
     fun start() {
         if (job?.isActive == true) return
+        // One collector for both, so the sweep flag is only ever touched by it. Every fresh state
+        // counts (not only a changed snapshot): the first after a return to the foreground sweeps
+        // even when nothing changed while away.
+        val signals = merge(
+            foreground.map { Signal.Foreground(it) },
+            states.filter { !it.cached && it.snapshot != null }.map { Signal.Fresh(it.snapshot!!) },
+        )
         job = scope.launch {
-            sessions.state
-                .filter { !it.cached && it.snapshot != null }
-                .map { it.snapshot!! }
-                .distinctUntilChanged()
-                .collect { snap ->
-                    val (started, ended) = watcher.next(snap)
-                    ended.forEach(notifier::clear)
-                    if (!settings.settings.value.notifications) return@collect
-                    started.filter { it.sessionId != viewing }.forEach(notifier::waiting)
+            var sweep = false
+            signals.collect { sig ->
+                when (sig) {
+                    is Signal.Foreground -> if (sig.on) sweep = true
+                    is Signal.Fresh -> {
+                        val snap = sig.snapshot
+                        val (started, ended) = watcher.next(snap)
+                        ended.forEach(notifier::clear)
+                        val shown = foreground.value
+                        if (shown && sweep) {
+                            sweep = false
+                            notifier.clearAllBut(snap.sessions.filter { it.state == SessionState.Blocked }.map { it.sessionId }.toSet())
+                        }
+                        if (!notificationsOn()) return@collect
+                        val fresh = started.filter { it.sessionId != viewing }
+                        if (shown) fresh.forEach { cues.tryEmit(it) } else fresh.forEach(notifier::waiting)
+                    }
                 }
+            }
         }
+    }
+
+    private sealed interface Signal {
+        data class Foreground(val on: Boolean) : Signal
+        class Fresh(val snapshot: Snapshot) : Signal
     }
 
     /** After leaving the fleet. */

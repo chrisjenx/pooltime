@@ -21,7 +21,7 @@ struct iOSApp: App {
     }
 }
 
-/// Shows "session waiting" notifications while the app is open, and opens the session on tap
+/// Keeps notifications out of the way while the app is open, and opens the session on tap
 /// (local ones and remote pushes alike: both carry the session id).
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
@@ -58,13 +58,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        // A remote push (it carries "event") while the app is open is not shown: the app raises its
-        // own notification for a session that starts waiting.
-        if notification.request.content.userInfo["event"] != nil {
-            completionHandler([])
-        } else {
-            completionHandler([.banner, .sound])
-        }
+        // Nothing is shown while the app is open (a remote push arriving then, or a local one posted
+        // just before the app came forward): the list already shows it, and the app gives its own
+        // quiet cue for a session that starts waiting.
+        completionHandler([])
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {

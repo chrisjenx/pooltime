@@ -127,7 +127,13 @@ fn read_tail(path: &Path) -> Option<String> {
 
 /// `s` with credentials masked ([`crate::redact`]).
 pub fn redact(s: &str) -> String {
-    crate::redact::redact(s, "•••")
+    redact_prefix(s, usize::MAX)
+}
+
+/// The start of [`redact`]`(s)`: all of it when that is at most `max` bytes, else a prefix of it
+/// longer than `max` ([`crate::redact::redact_prefix`]).
+pub fn redact_prefix(s: &str, max: usize) -> String {
+    crate::redact::redact_prefix(s, "•••", max)
 }
 
 fn cut(s: &str, max: usize) -> String {
