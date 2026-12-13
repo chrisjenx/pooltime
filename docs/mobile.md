@@ -163,6 +163,35 @@ keyboard's mic key.
 |---|---|---|---|
 | ![](img/mobile/android-composer-slash.png) | ![](img/mobile/android-composer-mention.png) | ![](img/mobile/android-composer-typing.png) | ![](img/mobile/android-composer-expanded.png) |
 
+## Rewinding a session
+
+As Claude Code's Esc Esc (`/rewind`): put the conversation, the code or both back to just before one
+of your prompts, then edit that prompt and send it again. Open it with **Rewind…** in a session's
+menu, or long press one of your messages and pick **Rewind to here** (the long press also has
+**Copy**).
+
+1. **Prompts**, newest first: each with its time, how many files Claude Code changed after it, and
+   whether images came with it. Prompts from before the last compaction are greyed out with the
+   reason (Claude Code can't rewind to them).
+2. **What to restore**: **Restore code and conversation**, **Restore conversation**, **Restore
+   code** or **Never mind**. One the prompt doesn't allow is greyed with the reason (the session's
+   first prompt has no conversation to go back to; a prompt without a file snapshot has no code).
+3. **Confirm**: for the code, a dry run lists the files that will be restored and deleted (tap a
+   count to show or hide them), warns about files the git safety ref won't hold (outside the
+   checkout, or no checkout), and says a safety ref (`refs/pooltime/rewind/…`) is made. The
+   conversation alone goes at once. When Claude is mid-turn the button is **Stop and rewind**.
+4. **Running**: a line under the top bar while the agent stops, restores, cuts and restarts the
+   session (up to a few minutes). The session stays usable, a second rewind waits for this one, and
+   leaving the session does not cancel it (the prompt then waits in its draft).
+5. **Done**: the conversation reloads at the cut, the prompt is in the composer with the keyboard
+   up (images are not put back; the confirmation says so), and the safety ref can be copied. On a
+   failure the agent's whole message shows: it says what was already changed and where the safety
+   ref is.
+
+The session's machine needs an agent with the `rewind` capability and a tested Claude Code version;
+otherwise the menu and the long press say why. How the agent does it, and its limits (files
+changed by Bash or subagents are not restored): [fleet.md](fleet.md#rewinding-a-session).
+
 ## Shortcuts and sharing
 
 Long press the app icon for **New session** and **New chat** (Android shortcuts, iOS quick actions);

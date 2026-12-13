@@ -100,6 +100,19 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import kotlinx.coroutines.launch
 import org.koin.core.parameter.parametersOf
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import dev.pooltime.core.rewind.RewindAvailability
+import dev.pooltime.core.rewind.RewindSheet
+import dev.pooltime.core.rewind.rewindAvailability
+import dev.pooltime.ui.screens.transcript.LocalPromptActions
+import dev.pooltime.ui.screens.transcript.PromptActions
+import dev.pooltime.ui.screens.transcript.RewindDoneBanner
+import dev.pooltime.ui.screens.transcript.RewindErrorDialog
+import dev.pooltime.ui.screens.transcript.RewindProgress
+import dev.pooltime.ui.screens.transcript.RewindSheetContent
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -113,6 +126,8 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
     var renaming by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf(false) }
+    val rewind by vm.rewind.ui.collectAsStateWithLifecycle()
+    val clipboard = LocalClipboardManager.current
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
     LaunchedEffect(vm) { vm.closed.collect { onBack() } }
     // The live transcript follows the screen: paused in the background or under another screen.
@@ -161,6 +176,12 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
     // text stays the field's own, so a late update cannot drop keystrokes.
     LaunchedEffect(ui.replyEdit) {
         if (ui.reply != composer.text) composer = fieldValue()
+    }
+    // A rewound prompt was put in the composer: raise the keyboard to edit it.
+    LaunchedEffect(vm) { vm.focusComposer.collect { focus.request() } }
+    val canRewind = rewindAvailability(ui.machine, rewind.points)
+    val promptActions = remember(canRewind, rewind.running != null) {
+        PromptActions(canRewind, rewind.running != null) { uuid -> focus.leave(); vm.openRewind(uuid) }
     }
     val pickImage = rememberImagePicker { vm.addImage(it.ext, it.base64) }
     val attach = {
@@ -257,6 +278,24 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                                     menu = false
                                     renaming = true
                                 })
+                                if (canRewind != RewindAvailability.Unknown) {
+                                    val why = (canRewind as? RewindAvailability.Unavailable)?.reason
+                                        ?: "A rewind is running.".takeIf { rewind.running != null }
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text("Rewind…")
+                                                if (why != null) Text(why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
+                                        },
+                                        enabled = why == null,
+                                        onClick = {
+                                            menu = false
+                                            focus.leave()
+                                            vm.openRewind()
+                                        },
+                                    )
+                                }
                                 DropdownMenuItem(text = { Text("Stop") }, onClick = {
                                     menu = false
                                     vm.stop()
@@ -273,6 +312,14 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
                 if (!typing) LinkBanner(if (transcript.unsupported) ui.link else transcript.link) {}
+                // A rewind runs for minutes: a line under the bar, and the session stays usable.
+                rewind.running?.let { RewindProgress(it) }
+                    ?: rewind.done?.let { d ->
+                        RewindDoneBanner(d, onCopy = { ref ->
+                            clipboard.setText(AnnotatedString(ref))
+                            scope.launch { snackbar.showSnackbar("Copied the safety ref") }
+                        }, onDismiss = vm.rewind::dismissDone)
+                    }
             }
         },
         snackbarHost = { SnackbarHost(snackbar) },
@@ -291,7 +338,9 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
             }
             return@Scaffold
         }
-        TranscriptList(transcript, links, vm::loadOlder, vm::loadSubagent, Modifier.padding(pad).fillMaxSize())
+        CompositionLocalProvider(LocalPromptActions provides promptActions) {
+            TranscriptList(transcript, links, vm::loadOlder, vm::loadSubagent, Modifier.padding(pad).fillMaxSize())
+        }
     }
     }
     TabletopSplit(normal = { screen(true) }, top = { screen(false) }, bottom = { composerBox(Modifier.fillMaxSize()) })
@@ -299,6 +348,23 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
         ModalBottomSheet(onDismissRequest = { info = false }) {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) { SessionInfo(s, ui) }
         }
+    }
+    if (rewind.sheet != null) {
+        ModalBottomSheet(onDismissRequest = vm.rewind::dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+            RewindSheetContent(
+                rewind,
+                now = nowMs(),
+                onPick = vm.rewind::pick,
+                onChoose = vm::chooseRewind,
+                onConfirm = { haptics.confirm(); vm.rewind.confirm() },
+                onRetry = { if (rewind.sheet is RewindSheet.Confirm) vm.rewind.retryPreview() else vm.openRewind() },
+                onBack = vm.rewind::back,
+                onDismiss = vm.rewind::dismiss,
+            )
+        }
+    }
+    rewind.error?.let { err ->
+        RewindErrorDialog(err, onCopy = { clipboard.setText(AnnotatedString(it)) }, onDismiss = vm.rewind::dismissError)
     }
     if (renaming && s != null) {
         var name by remember { mutableStateOf(s.name) }

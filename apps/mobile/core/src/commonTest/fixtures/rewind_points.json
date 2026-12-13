@@ -1,0 +1,55 @@
+{
+  "session_id": "a1b20001-8b4d-4c7a-9e21-5d0b7a9c3f6c",
+  "supported": true,
+  "cc_version": "2.1.346",
+  "busy": false,
+  "points": [
+    {
+      "uuid": "0b1c0000-0000-4000-8000-000000000001",
+      "at": "2026-12-13T17:02:16.160Z",
+      "text": "Set up the project",
+      "files": [],
+      "conversation": false,
+      "conversation_unavailable": "it is from before the conversation was compacted, and Claude Code can only rewind to messages after the last compaction",
+      "code": false,
+      "code_unavailable": "it is from before the conversation was compacted, and Claude Code can only rewind to messages after the last compaction"
+    },
+    {
+      "uuid": "0b1c0000-0000-4000-8000-000000000002",
+      "at": "2026-12-13T17:09:16.160Z",
+      "text": "Fix the login redirect and add a test",
+      "files": [
+        "src/auth.rs",
+        "tests/redirect.rs"
+      ],
+      "conversation": false,
+      "conversation_unavailable": "it is the session's first message: start a new session with it instead (its code can be restored)",
+      "code": true
+    },
+    {
+      "uuid": "0b1c0000-0000-4000-8000-000000000003",
+      "at": "2026-12-13T17:21:16.160Z",
+      "text": "This screenshot shows the bug [Image #1]",
+      "images": 1,
+      "files": [
+        "src/auth.rs",
+        "../shared/config.toml"
+      ],
+      "conversation": true,
+      "code": true,
+      "uncovered": [
+        "../shared/config.toml"
+      ]
+    },
+    {
+      "uuid": "0b1c0000-0000-4000-8000-000000000004",
+      "at": "2026-12-13T17:28:16.160Z",
+      "text": "Now refactor the session store refactor the session store refactor the session store refactor the session store refactor the session store refactor the session store refactor the session store refactor the session store refactor the session store refactor the session store refactor the session store ",
+      "truncated": true,
+      "files": [],
+      "conversation": true,
+      "code": false,
+      "code_unavailable": "Claude Code has no file snapshot for this message"
+    }
+  ]
+}

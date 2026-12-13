@@ -58,6 +58,13 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import dev.pooltime.core.proto.Capability
+import dev.pooltime.core.proto.RewindMode
+import dev.pooltime.core.proto.RewindOutcome
+import dev.pooltime.core.proto.RewindPoint
+import dev.pooltime.core.rewind.Rewinds
+import dev.pooltime.core.rewind.SessionRewind
+import dev.pooltime.core.rewind.promptForComposer
 
 data class SessionDetailUi(
     val session: FleetSession? = null,
@@ -108,6 +115,8 @@ data class TranscriptUi(
     val markdown: Map<String, List<MdBlock>> = emptyMap(),
     /** Shown from the device's copy while the stream connects. */
     val cached: Boolean = false,
+    /** Bumped when the server's history replaced the rows (a rewind's reset): back to the newest. */
+    val generation: Int = 0,
 )
 
 class SessionDetailViewModel(
@@ -116,6 +125,7 @@ class SessionDetailViewModel(
     private val connection: ConnectionRepository,
     private val drafts: DraftStore,
     cache: TranscriptCache? = null,
+    rewinds: Rewinds? = null,
 ) : ViewModel() {
     private val draftKey = DraftKeys.session(sessionId)
     private val transcriptRepo = TranscriptRepository(connection, sessionId, viewModelScope, log = ::debugLog, cache = cache)
@@ -192,6 +202,7 @@ class SessionDetailViewModel(
                 plan = plan,
                 choices = if (idle && question == null && plan == null && !t.cached) closingChoices(items).orEmpty() else emptyList(),
                 receivedAt = t.receivedAt,
+                generation = t.generation,
             )
         }
     }
@@ -226,6 +237,7 @@ class SessionDetailViewModel(
     }
 
     override fun onCleared() {
+        if (rewind.listener === rewound) rewind.listener = null
         drafts.flush()
     }
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
@@ -373,6 +385,39 @@ class SessionDetailViewModel(
     }
 
     fun rename(name: String) = act("Renamed") { repo.rename(sessionId, name) }
+
+    // --- Rewind (as Claude Code's Esc Esc): the flow outlives this screen, see [SessionRewind].
+
+    /** This session's rewind: the sheet, a rewind running, its result. */
+    val rewind: SessionRewind = rewinds?.of(sessionId) ?: SessionRewind(sessionId, viewModelScope, { connection.api() }, drafts)
+
+    private val _focusComposer = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    /** Emits when the composer should take the focus (a rewound prompt was put in it). */
+    val focusComposer: SharedFlow<Unit> = _focusComposer
+
+    /** A finished rewind: its prompt replaces the composer's text (without its images). */
+    private val rewound: (RewindOutcome, RewindPoint) -> Unit = { out, _ ->
+        val text = promptForComposer(out.prompt)
+        local.update { it.copy(reply = text, images = emptyList(), selStart = text.length, selEnd = text.length, replyEdit = it.replyEdit + 1) }
+        saveDraft()
+        _focusComposer.tryEmit(Unit)
+        // A live stream gets the reset pushed; a broken one catches up with it on reconnecting.
+        if (out.mode.conversation) transcriptRepo.reconnect()
+    }
+
+    init {
+        rewind.listener = rewound
+        // Learn once whether the machine can rewind, so the menu and long press can say so.
+        viewModelScope.launch {
+            ui.map { it.machine?.capabilities?.contains(Capability.REWIND) == true }.distinctUntilChanged().collect { if (it) rewind.check() }
+        }
+    }
+
+    /** Open the rewind picker; with [target] (a prompt's uuid) at that prompt's modes. */
+    fun openRewind(target: String? = null) = rewind.open(target)
+
+    fun chooseRewind(mode: RewindMode) = rewind.choose(mode, liveBusy = ui.value.session?.let(::runningTurn) == true)
     fun stop() = act("Stopped") { repo.stopSession(sessionId) }
     fun remove() = act("Removed", after = { _closed.tryEmit(Unit) }) { repo.removeSession(sessionId) }
 }

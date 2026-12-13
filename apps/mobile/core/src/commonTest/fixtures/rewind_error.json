@@ -1,0 +1,9 @@
+{
+  "machine": "mini-1",
+  "result": {
+    "ok": false,
+    "error": "The files were restored; the work tree from before is kept in refs/pooltime/rewind/a1b20001-8b4d-4c7a-9e21-5d0b7a9c3f6c/20261213T173012.204Z (3f2c9a1); the session was started again.: Claude Code did not cut the conversation (No message found)",
+    "job_id": null,
+    "session_id": null
+  }
+}

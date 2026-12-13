@@ -1,0 +1,27 @@
+{
+  "machine": "mini-1",
+  "result": {
+    "ok": true,
+    "error": null,
+    "job_id": null,
+    "session_id": null,
+    "rewind": {
+      "mode": "both",
+      "message_uuid": "0b1c0000-0000-4000-8000-000000000003",
+      "prompt": "This screenshot shows the bug [Image #1]\nand the redirect loops",
+      "restore": [
+        "src/auth.rs",
+        "../shared/config.toml"
+      ],
+      "delete": [
+        "tests/redirect.rs"
+      ],
+      "uncovered": [
+        "../shared/config.toml"
+      ],
+      "safety_ref": "refs/pooltime/rewind/a1b20001-8b4d-4c7a-9e21-5d0b7a9c3f6c/20261213T173012.204Z",
+      "safety_commit": "3f2c9a1b7d4e5f60718293a4b5c6d7e8f9012345",
+      "restarted": true
+    }
+  }
+}

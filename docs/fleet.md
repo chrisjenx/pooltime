@@ -526,7 +526,8 @@ A session can be rewound to one of its earlier prompts, as Claude Code's own rew
 `/rewind`) does, through its machine's agent: put back the **conversation**, the **code**, or
 **both** to just before that prompt, and continue from there with the prompt to edit. In
 `pooltime view`, open the session and press Esc twice, which is Claude Code's own rewind; the
-phone app gets its own (design: `docs/superpowers/specs/2026-12-13-session-rewind-design.md`).
+phone app has its own ([mobile.md](mobile.md#rewinding-a-session); design:
+`docs/superpowers/specs/2026-12-13-session-rewind-design.md`).
 
 **Routes** (view or admin token):
 

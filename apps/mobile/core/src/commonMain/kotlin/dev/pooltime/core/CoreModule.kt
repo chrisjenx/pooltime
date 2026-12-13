@@ -55,6 +55,8 @@ val coreModule: Module = module {
     viewModelOf(::SettingsViewModel)
     viewModelOf(::PoolViewModel)
     single { dev.pooltime.core.repo.TranscriptCache(get()) { dev.pooltime.core.util.nowMs() } }
-    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull()) }
+    // Rewinds outlive the session screen (one can take minutes): app-wide, like the repositories.
+    single { dev.pooltime.core.rewind.Rewinds(get(), { get<ConnectionRepository>().api() }, get()) }
+    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get()) }
     viewModel { (machine: String, path: String) -> FileViewerViewModel(machine, path, get()) }
 }
