@@ -4,6 +4,17 @@
 
 ### Added
 
+- Fleet: rewind a session to one of its earlier prompts, as Claude Code's Esc Esc does: the
+  conversation, the code, or both. `GET /fleet/v1/sessions/{id}/rewind-points` lists the prompts
+  of the live conversation with the files a code restore would change;
+  `POST /fleet/v1/sessions/{id}/rewind` does it on the session's machine with Claude Code's own
+  `--rewind-files` and `--resume-session-at`, after stopping it and keeping a git checkout's work
+  tree (with any ignored files the restore touches) in a `refs/pooltime/rewind/…` safety ref, and
+  answers with the prompt to edit and send. A running turn needs `force`; replies to the session
+  wait for the rewind and the restart after it. If a step fails, the error says what was done and
+  names the safety ref. Prompts from before the last compaction can't be rewound to (Claude Code
+  refuses them). Tested with Claude Code 2.1.346 (`[rewind]` in `agent.toml` turns it off or
+  allows other versions). See [docs/fleet.md](docs/fleet.md#rewinding-a-session).
 - Phone app: rewind a session from the phone, as Claude Code's Esc Esc / `/rewind` does. **Rewind…**
   in the session's menu, or a long press on one of your prompts and **Rewind to here**, opens a
   sheet of your prompts, newest first, with their time, how many files changed since and whether
@@ -17,6 +28,15 @@
   the app says so), and the safety ref can be copied. A failure shows the agent's whole message. A
   machine whose agent or Claude Code can't rewind says why instead. See
   [docs/mobile.md](docs/mobile.md#rewinding-a-session).
+
+### Fixed
+
+- Fleet: a session's transcript (the phone app's conversation view, pages and peek) no longer
+  shows turns that were rewound away, whether by Esc Esc in Claude Code or by pooltime. Claude
+  Code keeps them in the file as a dead branch; the agent now follows the live conversation (and
+  the side branches parallel tool calls make). A view watching a session when it is rewound
+  starts over from the newest page. Each transcript is indexed once and then read only where it
+  grew, so a 300 MB transcript costs a few hundred milliseconds once.
 
 ## 1.10.0 - 2026-12-13
 
@@ -64,18 +84,6 @@
 - Phone app: a session opens on the copy of its conversation kept from last time (the newest 150
   entries, kept unencrypted in the app's private cache and removed when the phone leaves the fleet)
   while the live one loads, and the conversation is parsed and laid out off the main thread.
-- Fleet: rewind a session to one of its earlier prompts, as Claude Code's Esc Esc does: the
-  conversation, the code, or both. `GET /fleet/v1/sessions/{id}/rewind-points` lists the prompts
-  of the live conversation with the files a code restore would change;
-  `POST /fleet/v1/sessions/{id}/rewind` does it on the session's machine with Claude Code's own
-  `--rewind-files` and `--resume-session-at`, after stopping it and keeping a git checkout's work
-  tree (with any ignored files the restore touches) in a `refs/pooltime/rewind/…` safety ref, and
-  answers with the prompt to edit and send. A running turn needs `force`; replies to the session
-  wait for the rewind and the restart after it. If a step fails, the error says what was done and
-  names the safety ref. Prompts from before the last compaction can't be rewound to (Claude Code
-  refuses them). Tested with Claude Code 2.1.346 (`[rewind]` in `agent.toml` turns it off or
-  allows other versions). The phone app's screens for it come in a later release. See
-  [docs/fleet.md](docs/fleet.md#rewinding-a-session).
 
 ### Fixed
 
@@ -96,12 +104,6 @@
   is passed on too, so text you typed that contains harness tags shows as you typed it.
 - Fleet agent: opening a very large session's transcript is several times faster (the first page
   of a 120 MB transcript: 130 ms to 18 ms).
-- Fleet: a session's transcript (the phone app's conversation view, pages and peek) no longer
-  shows turns that were rewound away, whether by Esc Esc in Claude Code or by pooltime. Claude
-  Code keeps them in the file as a dead branch; the agent now follows the live conversation (and
-  the side branches parallel tool calls make). A view watching a session when it is rewound
-  starts over from the newest page. Each transcript is indexed once and then read only where it
-  grew, so a 300 MB transcript costs a few hundred milliseconds once.
 
 ## 1.9.0 - 2026-12-13
 
