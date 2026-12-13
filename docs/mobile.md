@@ -96,11 +96,21 @@ Swipe a session row right to pin or unpin it, left to stop it.
 A path in a session (markdown, a tool call, command output, a question) is a link: absolute,
 `~/…`, `file://…`, relative to the session's folder, quoted or with escaped spaces. The file comes
 from the session's machine (`GET /fleet/v1/files/{machine}`, at most 25 MiB, from a registered repo
-or the session's own folder; see [fleet.md](fleet.md)). HTML opens as a page with its local
-stylesheets, images and fonts inlined and nothing loaded from the network; scripts stay off unless
-turned on from the menu, and Source shows the markup. SVG, images, PDF, markdown and code show as
-themselves; design files and other binaries get a card with Open with… and Share. A 429 from a
-proxy's rate limit is retried after the wait it asks for.
+or the session's own git work tree; see [fleet.md](fleet.md)). Keys, credentials and `.env` files
+are refused ("refused: sensitive file"), by the agent and by the app before it asks. HTML opens as
+a page with its stylesheets, images and fonts inlined, but only files inside the page's own folder
+(not dotfiles, not secrets, not absolute paths elsewhere), and nothing loaded from the network.
+Scripts stay off unless turned on from the menu; while they run, a web link the page opens is shown
+in full and opens only after you confirm (a script could write what it read into it). WebRTC is
+switched off for the page's scripts as far as the web view allows (a content security policy does
+not cover it everywhere). On iOS the page's storage lasts only as long as the view. Source shows
+the markup. SVG, images, PDF, markdown and code show as themselves; design files and other binaries
+get a card with Open with… and Share. A 429 from a proxy's rate limit is retried after the wait it
+asks for (up to a minute; seconds or a date).
+
+A session opens on the copy of its conversation kept from last time (its newest 150 entries, up to
+30 sessions), stored unencrypted in the app's private cache like the session list, and removed
+with the copies of files handed to other apps when the phone leaves the fleet.
 
 ## Large screens and foldables
 

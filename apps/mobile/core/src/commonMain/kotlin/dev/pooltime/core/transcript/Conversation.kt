@@ -97,7 +97,7 @@ fun buildItems(entries: List<TranscriptEntry>): List<Item> {
             if (b.type == Block.TOOL_RESULT && b.toolUseId.isNotEmpty()) {
                 results[b.toolUseId] = ToolResult(stripReminders(b.text), b.isError, b.images, b.agentId, b.truncated) to e.at
             } else if (b.type == Block.TEXT && e.role == "user" && b.text.isNotBlank()) {
-                val parts = parseUserText(b.text)
+                val parts = parseUserText(b.text, authorOf(e))
                 parsed[ei to bi] = parts
                 for (p in parts) if (p is UserPart.TaskNotice) notices += p to e.at
             }

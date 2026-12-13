@@ -470,7 +470,7 @@ class Transcript:
         self.n = 0
         self.subs = {}
 
-    def add(self, role, blocks, gap=8, at=None):
+    def add(self, role, blocks, gap=8, at=None, origin=None, meta=False):
         if at is None:
             self.clock += gap * 1000
             at = self.clock
@@ -478,6 +478,11 @@ class Transcript:
              "role": role, "blocks": blocks}
         if self.agent_id:
             e["agent_id"] = self.agent_id
+        # Who wrote a user row (Claude Code's origin.kind): the harness's rows say so.
+        if origin:
+            e["origin"] = origin
+        if meta:
+            e["meta"] = True
         self.n += 1
         self.entries.append(e)
         # Roughly the size of Claude Code's line for it (they carry far more fields).
@@ -796,7 +801,7 @@ def transcript_big(seed, start):
     while t.n < BIG_ENTRIES:
         i += 1
         t.user(f"Step {i}: tighten the limiter for route group {i % 17} and show me what changed.", gap=20)
-        t.add("user", [text("<system-reminder>The task tools have not been used recently.</system-reminder>")], 1)
+        t.add("user", [text("<system-reminder>The task tools have not been used recently.</system-reminder>")], 1, origin="system")
         t.say(thinking("Look at the route table first, then the bucket sizes."), gap=3)
         body = "\n\n".join([
             f"## Round {i}",
@@ -815,7 +820,8 @@ def transcript_big(seed, start):
             t.add("assistant", [tool_use(tid, "Bash", {"command": "cargo bench", "description": "Benchmark", "run_in_background": True})], 2)
             t.add("user", [tool_result(tid, f"Command running in background with ID: {task}. Output is being written to: /tmp/claude-1000/tasks/{task}.output")], 1)
             t.add("user", [text(f"<task-notification>\n<task-id>{task}</task-id>\n<tool-use-id>{tid}</tool-use-id>\n<status>completed</status>\n"
-                                f"<summary>Background command \"Benchmark\" completed (exit code 0)</summary>\n</task-notification>")], 40)
+                                f"<summary>Background command \"Benchmark\" completed (exit code 0)</summary>\n</task-notification>")], 40,
+                  origin="task-notification")
     return t
 
 
@@ -825,7 +831,7 @@ def transcript_files(seed, start):
     a background shell with its notification and the harness's own messages."""
     t = Transcript(seed, start_ms=start)
     t.user("Make a checkout mock and export the hero for the design review.")
-    t.add("user", [text("<command-name>/design-review</command-name>\n<command-message>design-review</command-message>\n<command-args>checkout</command-args>")], 2)
+    t.add("user", [text("<command-name>/design-review</command-name>\n<command-message>design-review</command-message>\n<command-args>checkout</command-args>")], 2, origin="command")
     t.tool("Write", {"file_path": f"{HOME}/src/site/design/checkout.html", "content": MOCK_HTML},
            f"File created successfully at: {HOME}/src/site/design/checkout.html")
     t.tool("Write", {"file_path": f"{HOME}/src/site/design/styles/mock.css", "content": MOCK_CSS},
@@ -838,7 +844,8 @@ def transcript_files(seed, start):
     t.tool("mcp__designs__export_board", {"board": "Checkout flow"},
            json.dumps({"ok": True, "files": [f"{HOME}/src/site/design/img/hero.png", f"{HOME}/src/site/design/img/logo.svg"], "pages": 2}))
     t.add("user", [text("<task-notification>\n<task-id>bexp4k2</task-id>\n<tool-use-id>" + tid + "</tool-use-id>\n<status>completed</status>\n"
-                        "<summary>Background command \"Export the hero image\" completed (exit code 0)</summary>\n</task-notification>")], 25)
+                        "<summary>Background command \"Export the hero image\" completed (exit code 0)</summary>\n</task-notification>")], 25,
+          origin="task-notification")
     t.say(text(
         "The mock is ready:\n\n"
         "- Page: design/checkout.html (relative to the repo), also `design/confirm.html`\n"

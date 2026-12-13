@@ -63,6 +63,15 @@ fun pageLink(url: String): String {
 
 /** Shared by both platforms: forbid every network load (and scripts unless [scripts]); inline styles and data: files only. */
 fun sandboxed(html: String, scripts: Boolean = false): String =
-    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; media-src data:; style-src 'unsafe-inline' data:; font-src data:" +
+    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; media-src data:; style-src 'unsafe-inline' data:; font-src data:; form-action 'none'; webrtc 'block'" +
         (if (scripts) "; script-src 'unsafe-inline'" else "") + "\">" +
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" + html
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+        (if (scripts) NO_WEBRTC else "") + html
+
+/**
+ * Runs before the page's own scripts: no WebRTC, whose connections a content security policy
+ * does not cover everywhere (best effort; the web views load nothing else from the network).
+ */
+private const val NO_WEBRTC = "<script>(function(){for(const k of ['RTCPeerConnection','webkitRTCPeerConnection'," +
+    "'RTCDataChannel','RTCSessionDescription','RTCIceCandidate']){try{Object.defineProperty(window,k,{value:undefined," +
+    "writable:false,configurable:false})}catch(e){}}})();</script>"

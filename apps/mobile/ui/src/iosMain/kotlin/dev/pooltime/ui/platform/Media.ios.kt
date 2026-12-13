@@ -34,6 +34,7 @@ import platform.WebKit.WKNavigationActionPolicy
 import platform.WebKit.WKNavigationDelegateProtocol
 import platform.WebKit.WKWebView
 import platform.WebKit.WKWebViewConfiguration
+import platform.WebKit.WKWebsiteDataStore
 import platform.darwin.NSObject
 import platform.darwin.dispatch_async
 import platform.darwin.dispatch_get_main_queue
@@ -110,7 +111,11 @@ actual fun HtmlView(html: String, modifier: Modifier, path: String, scripts: Boo
         onlyFirstLoad.onLink = onLink
         UIKitView(
             factory = {
-                val config = WKWebViewConfiguration().apply { defaultWebpagePreferences.allowsContentJavaScript = scripts }
+                val config = WKWebViewConfiguration().apply {
+                    defaultWebpagePreferences.allowsContentJavaScript = scripts
+                    // Nothing the page stores (cookies, local storage) outlives the view.
+                    websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore()
+                }
                 WKWebView(frame = CGRectZero.readValue(), configuration = config).apply {
                     navigationDelegate = onlyFirstLoad
                     loadHTMLString(sandboxed(html, scripts), baseURL = NSURL.URLWithString(pageBase(path)))

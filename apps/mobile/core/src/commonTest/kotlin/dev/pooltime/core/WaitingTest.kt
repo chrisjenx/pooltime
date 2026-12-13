@@ -119,10 +119,18 @@ class WaitingNotificationsTest {
         states.value = live(s("a", SessionState.Done), s("b", SessionState.Blocked))
         testScheduler.runCurrent()
         assertEquals(listOf(setOf("b")), rec.kept)
+        // Away and back with nothing changed: the stream's same snapshot still sweeps.
+        fg.value = false
+        testScheduler.runCurrent()
+        fg.value = true
+        testScheduler.runCurrent()
+        states.value = states.value.copy(updatedAt = 2)
+        testScheduler.runCurrent()
+        assertEquals(listOf(setOf("b"), setOf("b")), rec.kept)
         // Once per return to the foreground.
         states.value = live(s("a", SessionState.Working), s("b", SessionState.Blocked))
         testScheduler.runCurrent()
-        assertEquals(1, rec.kept.size)
+        assertEquals(2, rec.kept.size)
         // A cached copy says nothing about what waits now.
         fg.value = false
         testScheduler.runCurrent()
@@ -130,7 +138,7 @@ class WaitingNotificationsTest {
         testScheduler.runCurrent()
         states.value = live(s("c", SessionState.Blocked)).copy(cached = true)
         testScheduler.runCurrent()
-        assertEquals(1, rec.kept.size)
+        assertEquals(2, rec.kept.size)
     }
 
     @Test

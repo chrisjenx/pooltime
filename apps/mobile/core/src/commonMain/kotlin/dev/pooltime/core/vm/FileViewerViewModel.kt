@@ -1,5 +1,6 @@
 package dev.pooltime.core.vm
 
+import dev.pooltime.core.transcript.sensitivePath
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.pooltime.core.repo.ConnectionRepository
@@ -60,6 +61,11 @@ class FileViewerViewModel(
     }
 
     fun load() {
+        // The agent refuses these anyway (keys, credentials, `.env`); no need to ask.
+        if (sensitivePath(path)) {
+            _ui.value = FileUi.Failed("refused: sensitive file ($path)")
+            return
+        }
         _ui.value = FileUi.Loading
         viewModelScope.launch {
             _ui.value = try {

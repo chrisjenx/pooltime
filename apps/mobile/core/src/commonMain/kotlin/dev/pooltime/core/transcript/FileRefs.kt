@@ -91,8 +91,13 @@ fun looksLikeText(bytes: ByteArray): Boolean {
         runCatching { bytes.copyOf((n - 3).coerceAtLeast(0)).decodeToString(throwOnInvalidSequence = true) }.isSuccess
 }
 
-// A path segment: word characters, `.@+-`, `%20` and a shell-escaped space (`\ `).
-private const val SEG = """(?:[\w.@+\-]|%20|\\ )+"""
+// A path segment: word characters, `.@+-`, `%20` and a shell-escaped space (`\ `). Written as runs
+// of plain characters (a possessive-free loop the JVM matches without recursing per character): a
+// per-character alternation overflowed the stack on long base64 runs.
+private const val SEG = """[\w.@+\-]+(?:(?:%20|\\ )[\w.@+\-]*)*"""
+
+/** Longer whitespace-separated tokens are never paths worth linking (base64, minified code). */
+private const val MAX_TOKEN = 1024
 // An extension: 1 to 8 letters and digits, at least one a letter (not `1/2.5`).
 private const val EXT = """\.(?=[A-Za-z0-9]{0,7}[A-Za-z])[A-Za-z0-9]{1,8}"""
 
@@ -102,7 +107,7 @@ private val PATH_RE = Regex(
 )
 
 /** A whole quoted path (it may hold spaces): `"/Users/me/My Designs/a.pen"`. */
-private val QUOTED_RE = Regex("""(["'`])((?:file://)?(?:/|~/|\.{1,2}/)[^"'`\n]*?$EXT)\1""")
+private val QUOTED_RE = Regex("""(["'`])((?:file://)?(?:/|~/|\.{1,2}/)[^"'`\n]{0,1024}?$EXT)\1""")
 
 /** A bare file name a code span may name: `index.html` (the extension must be a known file type). */
 private val BARE_RE = Regex("""[\w@+\-][\w.@+\-]*$EXT""")
@@ -130,15 +135,36 @@ fun fileLinks(text: String): List<Pair<IntRange, String>> {
         val g = m.groups[2]!!
         out += g.range to clean(g.value)
     }
-    for (m in PATH_RE.findAll(text)) {
-        if (out.any { m.range.first <= it.first.last && it.first.first <= m.range.last }) continue
-        val before = if (m.range.first > 0) text[m.range.first - 1] else ' '
-        if (badBefore(before)) continue
-        // A relative path right after a scheme-less host (`example.com/a.html`) is still a path; one
-        // inside a URL was ruled out above by the `/` or `.` before it.
-        out += m.range to clean(m.value)
+    // Path patterns run on one token at a time, and never on a long one: the regex engine recurses
+    // per repetition, and a long run of `a/a/a/…` or base64 would overflow a thread's stack.
+    for (tok in tokens(text)) {
+        if (tok.last - tok.first + 1 > MAX_TOKEN || '/' !in text.subSequence(tok.first, tok.last + 1)) continue
+        for (m in PATH_RE.findAll(text.subSequence(tok.first, tok.last + 1))) {
+            val range = (m.range.first + tok.first)..(m.range.last + tok.first)
+            if (out.any { range.first <= it.first.last && it.first.first <= range.last }) continue
+            val before = if (range.first > 0) text[range.first - 1] else ' '
+            if (badBefore(before)) continue
+            // A relative path right after a scheme-less host (`example.com/a.html`) is still a path;
+            // one inside a URL was ruled out above by the `/` or `.` before it.
+            out += range to clean(m.value)
+        }
     }
     return out.sortedBy { it.first.first }
+}
+
+/** Whitespace-separated tokens of [text] (a shell-escaped space `\ ` does not separate). */
+private fun tokens(text: CharSequence): Sequence<IntRange> = sequence {
+    var start = -1
+    for (i in text.indices) {
+        val sep = text[i].isWhitespace() && !(text[i] == ' ' && i > 0 && text[i - 1] == '\\')
+        if (sep) {
+            if (start >= 0) yield(start until i)
+            start = -1
+        } else if (start < 0) {
+            start = i
+        }
+    }
+    if (start >= 0) yield(start until text.length)
 }
 
 /** The path a whole code span names (`src/a.rs`, `/tmp/x y.png`, `index.html`), or null. */
@@ -196,4 +222,26 @@ fun resolveFilePath(ref: String, cwd: String?): String? {
         return "~/" + tail.joinToString("/")
     }
     return "/" + parts.joinToString("/")
+}
+
+private val SENSITIVE_DIRS = setOf(".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "Keychains")
+private val SENSITIVE_NAMES = setOf(".netrc", ".git-credentials", ".npmrc", ".pypirc", ".env")
+private val SENSITIVE_EXT = setOf("pem", "key", "p12", "pfx")
+private val HARMLESS_SUFFIX = listOf(".example", ".sample", ".template")
+
+/**
+ * Whether [path] names a secret the fleet agent refuses to serve (keys, credentials, `.env`
+ * files, `.git/config`): the same list as the agent's, so the app never even asks for one.
+ */
+fun sensitivePath(path: String): Boolean {
+    val parts = path.split('/').filter { it.isNotEmpty() }
+    if (parts.dropLast(1).any { it in SENSITIVE_DIRS }) return true
+    if (parts.size >= 2 && parts[parts.size - 2] == ".git" && parts.last() == "config") return true
+    val name = parts.lastOrNull() ?: return false
+    if (name in SENSITIVE_DIRS) return true
+    if (HARMLESS_SUFFIX.any { name.endsWith(it) }) return false
+    val lower = name.lowercase()
+    return name in SENSITIVE_NAMES || name.startsWith(".env.") ||
+        lower.substringAfterLast('.', "") in SENSITIVE_EXT ||
+        lower.startsWith("id_rsa") || lower.startsWith("id_ed25519") || lower.startsWith("id_ecdsa") || ".keychain" in lower
 }

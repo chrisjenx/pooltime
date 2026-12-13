@@ -1,5 +1,10 @@
 package dev.pooltime.ui.screens
 
+import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.platform.testTag
+
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -98,6 +103,21 @@ fun FileViewerScreen(machine: String, path: String, onBack: () -> Unit, onOpenFi
         }
     }
     val links = remember(open) { LinkHandler { open(it) } }
+    var leaving by remember { mutableStateOf<String?>(null) }
+    leaving?.let { url ->
+        AlertDialog(
+            onDismissRequest = { leaving = null },
+            title = { Text("Open this link?") },
+            text = {
+                Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
+                    Text("The page's scripts are running, so the address may carry what the page read. It opens in the browser:")
+                    Text(url, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(top = Spacing.s).testTag(LEAVE_URL))
+                }
+            },
+            confirmButton = { TextButton(onClick = { leaving = null; runCatching { uri.openUri(url) } }) { Text("Open") } },
+            dismissButton = { TextButton(onClick = { leaving = null }) { Text("Cancel") } },
+        )
+    }
     var source by rememberSaveable(path) { mutableStateOf(false) }
     var asText by rememberSaveable(path) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
@@ -163,8 +183,14 @@ fun FileViewerScreen(machine: String, path: String, onBack: () -> Unit, onOpenFi
                             )
                         }
                         HtmlView(u.html ?: u.text, Modifier.fillMaxSize(), path, scripts) { l ->
-                            // Another of the machine's files opens here; a web link in the browser.
-                            if (l.startsWith("/") || l.startsWith("~/")) onOpenFile(l) else webLink(l)?.let { runCatching { uri.openUri(it) } }
+                            // Another of the machine's files opens here; a web link in the browser,
+                            // after a look at the whole address when the page's scripts run (a
+                            // script can write what it read into a link).
+                            when {
+                                l.startsWith("/") || l.startsWith("~/") -> onOpenFile(l)
+                                scripts -> webLink(l)?.let { leaving = it }
+                                else -> webLink(l)?.let { runCatching { uri.openUri(it) } }
+                            }
                         }
                     }
                     u.kind == FileKind.Markdown -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Spacing.l).padding(bottom = bottom)) {
@@ -256,3 +282,6 @@ private fun sizeOf(n: Int): String = when {
     n < 1024 * 1024 -> "${n / 1024} KB"
     else -> "${(n / 1024.0 / 1024.0 * 10).toInt() / 10.0} MB"
 }
+
+/** The full address shown before leaving a page whose scripts run. */
+const val LEAVE_URL = "leave-url"

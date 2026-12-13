@@ -197,7 +197,7 @@ class TranscriptTest {
     }
 
     @Test
-    fun theCacheKeepsTheNewestEntriesAndResumesPagingFromThem() {
+    fun theCacheKeepsTheNewestEntriesAndResumesPagingFromThem() = runTest {
         val cache = TranscriptCache(MemoryFileCache()) { 1L }
         val many = (1..400).map { TranscriptEntry(offset = it * 100L, uuid = "e$it", role = "user", blocks = listOf(Block(type = Block.TEXT, text = "m$it"))) }
         cache.save("s", many, before = null)
@@ -207,6 +207,27 @@ class TranscriptTest {
         assertEquals(saved.entries.first().offset, saved.before, "older pages load from the first kept entry")
         cache.clearAll()
         assertNull(cache.load("s"))
+    }
+
+    @Test
+    fun clearingTheCacheRemovesEveryTranscriptAndCountsBytes() = runTest {
+        var shared = 0
+        val files = object : dev.pooltime.core.store.FileCache by MemoryFileCache() {
+            override fun clearShared() {
+                shared++
+            }
+        }
+        val cache = TranscriptCache(files) { 1L }
+        cache.save("s", listOf(TranscriptEntry(uuid = "a", role = "user", blocks = listOf(Block(type = Block.TEXT, text = "x")))), before = null)
+        // A file the index lost (an interrupted write) goes too.
+        files.write("transcript-orphan.json", "{}")
+        files.write("snapshot.json", "{}")
+        cache.clearAll()
+        assertEquals(listOf("snapshot.json"), files.names())
+        assertEquals(1, shared)
+        // The size cap is in bytes: four-byte characters count four times.
+        assertEquals(4, TranscriptCache.utf8Size("\uD83D\uDE00"))
+        assertEquals(6, TranscriptCache.utf8Size("é✓a"))
     }
 
     @Test

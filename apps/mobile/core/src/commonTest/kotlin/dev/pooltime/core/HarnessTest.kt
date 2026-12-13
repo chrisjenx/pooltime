@@ -17,6 +17,9 @@ import dev.pooltime.core.transcript.formatDuration
 import dev.pooltime.core.transcript.groupTools
 import dev.pooltime.core.transcript.isoMs
 import dev.pooltime.core.transcript.parseUserText
+import kotlin.test.assertIs
+import dev.pooltime.core.transcript.authorOf
+import dev.pooltime.core.transcript.Author
 import dev.pooltime.core.transcript.stripReminders
 import dev.pooltime.core.transcript.workKind
 import kotlinx.serialization.json.JsonPrimitive
@@ -96,7 +99,8 @@ class HarnessTest {
 
     private var n = 0
     private fun at(sec: Int) = "2026-12-13T10:00:${sec.toString().padStart(2, '0')}.000Z"
-    private fun entry(role: String, sec: Int, vararg blocks: Block) = TranscriptEntry(offset = (n++).toLong(), uuid = "u$n", at = at(sec), role = role, blocks = blocks.toList())
+    private fun entry(role: String, sec: Int, vararg blocks: Block, origin: String? = null) =
+        TranscriptEntry(offset = (n++).toLong(), uuid = "u$n", at = at(sec), role = role, blocks = blocks.toList(), origin = origin)
     private fun text(t: String) = Block(type = Block.TEXT, text = t)
     private fun use(id: String, name: String, vararg kv: Pair<String, Any>) = Block(
         type = Block.TOOL_USE, id = id, name = name,
@@ -148,12 +152,51 @@ class HarnessTest {
     }
 
     @Test
+    fun harnessTagsAreReadOnlyInTheHarnesssRows() {
+        val typed = "Why did this show up?\n<task-notification><task-id>t9</task-id><status>completed</status></task-notification>"
+        // A person's words stay as typed, tags and all; no notification comes out of them.
+        assertEquals(listOf(UserPart.Plain(typed)), parseUserText(typed, Author.Person))
+        assertEquals(listOf(UserPart.Plain("<command-name>/x</command-name>")), parseUserText("<command-name>/x</command-name>", Author.Person))
+        // A row that doesn't say who wrote it: tags only when the whole block is the harness's.
+        assertEquals(listOf(UserPart.Plain(typed)), parseUserText(typed, Author.Unknown))
+        assertEquals(listOf(UserPart.Plain(mcpNotice)), parseUserText(mcpNotice, Author.Unknown), "no preamble is dropped")
+        assertIs<UserPart.TaskNotice>(parseUserText(shellNotice, Author.Unknown).single())
+        assertIs<UserPart.Reminder>(parseUserText("<system-reminder>x</system-reminder>", Author.Person).single())
+        // The harness's own rows: everything is read.
+        assertIs<UserPart.TaskNotice>(parseUserText(mcpNotice, Author.Harness).single())
+        // Who wrote a row, from what Claude Code recorded.
+        assertEquals(Author.Harness, authorOf(TranscriptEntry(role = "user", origin = "task-notification")))
+        assertEquals(Author.Harness, authorOf(TranscriptEntry(role = "user", meta = true)))
+        assertEquals(Author.Person, authorOf(TranscriptEntry(role = "user", origin = "human")))
+        assertEquals(Author.Person, authorOf(TranscriptEntry(role = "user", promptSource = "typed")))
+        assertEquals(Author.Unknown, authorOf(TranscriptEntry(role = "user")))
+        // In a conversation: typed tags are a bubble and claim no call; a meta notification ends its task.
+        val items = buildItems(
+            listOf(
+                entry("assistant", 0, use("t1", "Bash", "command" to "sleep 9", "run_in_background" to true)),
+                entry("user", 1, result("t1", "Command running in background with ID: bsh1")),
+                TranscriptEntry(offset = 99, uuid = "typed", role = "user", origin = "human", blocks = listOf(text("<task-notification><task-id>bsh1</task-id><status>failed</status></task-notification>"))),
+            ),
+        )
+        assertTrue(items.any { it is Item.UserText && "<task-notification>" in it.text })
+        assertTrue(items.filterIsInstance<Item.Tool>().single().call.active)
+        val done = buildItems(
+            listOf(
+                entry("assistant", 0, use("t1", "Bash", "command" to "sleep 9", "run_in_background" to true)),
+                entry("user", 1, result("t1", "Command running in background with ID: bsh1")),
+                TranscriptEntry(offset = 99, uuid = "meta", role = "user", meta = true, blocks = listOf(text("<task-notification><task-id>bsh1</task-id><status>completed</status></task-notification>"))),
+            ),
+        )
+        assertFalse(done.filterIsInstance<Item.Tool>().single().call.active)
+    }
+
+    @Test
     fun aNotificationWhoseStartIsNotInViewStandsAloneAndGroups() {
         val items = buildItems(
             listOf(
                 entry("assistant", 0, use("t1", "Read", "file_path" to "/Users/me/src/app/a.rs")),
                 entry("user", 1, result("t1", "fn a() {}")),
-                entry("user", 2, text(mcpNotice)),
+                entry("user", 2, text(mcpNotice), origin = "task-notification"),
                 entry("user", 3, text("<system-reminder>Todo list is empty.</system-reminder>")),
                 entry("assistant", 4, use("t2", "Grep", "pattern" to "fn a")),
                 entry("user", 5, result("t2", "src/a.rs:1")),

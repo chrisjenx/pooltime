@@ -18,6 +18,12 @@ data class TranscriptEntry(
     /** Set for a subagent's own entries. */
     @SerialName("agent_id") val agentId: String? = null,
     val blocks: List<Block> = emptyList(),
+    /** Who wrote a user row, as Claude Code records it (`origin.kind`): `task-notification`, … */
+    val origin: String? = null,
+    /** How a person's prompt came in (Claude Code's `promptSource`), when it says. */
+    @SerialName("prompt_source") val promptSource: String? = null,
+    /** A row Claude Code marks as meta (only a background task's notification is sent). */
+    val meta: Boolean = false,
 )
 
 /** One piece of a message; [type] says which fields apply. Unknown types are kept and skipped. */

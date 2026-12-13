@@ -13,7 +13,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -113,13 +113,13 @@ class WaitingNotifications(
 
     private val watcher = WaitingWatcher()
     private var job: Job? = null
-    private var sweep = false
     private val cues = MutableSharedFlow<WaitingAlert>(extraBufferCapacity = 8)
 
     /** A session started waiting while the app is on screen (not the one open): a cue, not a notification. */
     val inApp: SharedFlow<WaitingAlert> = cues.asSharedFlow()
 
     /** The session on screen, if any: no notification for it. */
+    @kotlin.concurrent.Volatile
     var viewing: String? = null
         set(value) {
             field = value
@@ -128,25 +128,39 @@ class WaitingNotifications(
 
     fun start() {
         if (job?.isActive == true) return
+        // One collector for both, so the sweep flag is only ever touched by it. Every fresh state
+        // counts (not only a changed snapshot): the first after a return to the foreground sweeps
+        // even when nothing changed while away.
+        val signals = merge(
+            foreground.map { Signal.Foreground(it) },
+            states.filter { !it.cached && it.snapshot != null }.map { Signal.Fresh(it.snapshot!!) },
+        )
         job = scope.launch {
-            launch { foreground.collect { if (it) sweep = true } }
-            states
-                .filter { !it.cached && it.snapshot != null }
-                .map { it.snapshot!! }
-                .distinctUntilChanged()
-                .collect { snap ->
-                    val (started, ended) = watcher.next(snap)
-                    ended.forEach(notifier::clear)
-                    val shown = foreground.value
-                    if (shown && sweep) {
-                        sweep = false
-                        notifier.clearAllBut(snap.sessions.filter { it.state == SessionState.Blocked }.map { it.sessionId }.toSet())
+            var sweep = false
+            signals.collect { sig ->
+                when (sig) {
+                    is Signal.Foreground -> if (sig.on) sweep = true
+                    is Signal.Fresh -> {
+                        val snap = sig.snapshot
+                        val (started, ended) = watcher.next(snap)
+                        ended.forEach(notifier::clear)
+                        val shown = foreground.value
+                        if (shown && sweep) {
+                            sweep = false
+                            notifier.clearAllBut(snap.sessions.filter { it.state == SessionState.Blocked }.map { it.sessionId }.toSet())
+                        }
+                        if (!notificationsOn()) return@collect
+                        val fresh = started.filter { it.sessionId != viewing }
+                        if (shown) fresh.forEach { cues.tryEmit(it) } else fresh.forEach(notifier::waiting)
                     }
-                    if (!notificationsOn()) return@collect
-                    val fresh = started.filter { it.sessionId != viewing }
-                    if (shown) fresh.forEach { cues.tryEmit(it) } else fresh.forEach(notifier::waiting)
                 }
+            }
         }
+    }
+
+    private sealed interface Signal {
+        data class Foreground(val on: Boolean) : Signal
+        class Fresh(val snapshot: Snapshot) : Signal
     }
 
     /** After leaving the fleet. */

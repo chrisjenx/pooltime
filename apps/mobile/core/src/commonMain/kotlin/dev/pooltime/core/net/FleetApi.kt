@@ -1,5 +1,6 @@
 package dev.pooltime.core.net
 
+import io.ktor.http.fromHttpToGmtDate
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.ErrorBody
 import dev.pooltime.core.proto.FleetJson
@@ -191,7 +192,7 @@ class FleetApi(
             }
             if (resp.status.value != 429 || tries >= FILE_RETRIES) break
             tries++
-            val wait = resp.headers[HttpHeaders.RetryAfter]?.trim()?.toLongOrNull()?.coerceIn(1, 10)?.times(1000) ?: (500L shl tries)
+            val wait = retryAfterMs(resp.headers[HttpHeaders.RetryAfter], dev.pooltime.core.util.nowMs()) ?: (500L shl tries)
             kotlinx.coroutines.delay(wait)
         }
         checked(resp).readRawBytes()
@@ -326,6 +327,21 @@ class FleetApi(
         const val EVENTS_IDLE_TIMEOUT = 45_000L
         const val STREAM_IDLE_TIMEOUT = 120_000L
         const val FILE_RETRIES = 3
+
+        /** The longest `Retry-After` honoured; a longer one is waited this long. */
+        const val MAX_RETRY_AFTER_MS = 60_000L
+
+        /**
+         * A `Retry-After` value as milliseconds to wait from [now]: seconds, or an HTTP date;
+         * between 1 s and [MAX_RETRY_AFTER_MS]. Null when absent or unreadable.
+         */
+        internal fun retryAfterMs(value: String?, now: Long): Long? {
+            val v = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val ms = v.toLongOrNull()?.times(1000)
+                ?: runCatching { v.fromHttpToGmtDate().timestamp - now }.getOrNull()
+                ?: return null
+            return ms.coerceIn(1_000, MAX_RETRY_AFTER_MS)
+        }
 
         internal fun seg(s: String): String = s.encodeURLPathPart()
 

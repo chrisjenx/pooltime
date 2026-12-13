@@ -40,7 +40,8 @@ class HtmlAssetsTest {
         assertTrue("data:image/png;base64," in r.html, "the stylesheet's background and the inline style")
         assertTrue("data:font/woff2;base64," in r.html, "the stylesheet's font, relative to the stylesheet")
         assertTrue("src=\"data:image/svg+xml;base64," in r.html)
-        assertTrue("src=\"data:image/jpeg;base64," in r.html)
+        assertFalse("data:image/jpeg" in r.html, "outside the page's folder: not fetched")
+        assertFalse("/Users/me/src/site/shared/hero.jpg" in asked)
         assertTrue("https://cdn.example.com/x.css" in r.html, "remote stays (the viewer blocks it)")
         assertTrue("<a href=\"img/bg.png\">" in r.html, "links to pages are not assets")
         assertTrue("<script src=\"app.js\"></script>" in r.html, "scripts off: not fetched")
@@ -61,5 +62,28 @@ class HtmlAssetsTest {
         val r = HtmlAssets.inline(many, page, scripts = false) { n++; "x".encodeToByteArray() }
         assertEquals(HtmlAssets.MAX_ASSETS, n)
         assertEquals(HtmlAssets.MAX_ASSETS, r.inlined)
+    }
+
+    @Test
+    fun onlyFilesInsideThePagesFolderAreFetched() = runTest {
+        val asked = ArrayList<String>()
+        val page = """
+            <img src="/Users/me/.ssh/id_ed25519"><img src="file:///etc/hosts"><img src="../../../.aws/credentials">
+            <img src=".env"><img src="keys/server.pem"><img src=".git/config"><img src="a/.hidden/x.png">
+            <img src="/Users/me/src/site/mock/img/ok.png"><img src="file:///Users/me/src/site/mock/img/ok2.png">
+            <img src="img/../img/ok3.png"><img src=".env.example"><link rel="stylesheet" href="styles/evil.css">
+        """.trimIndent()
+        val css = "a{background:url(/Users/me/.ssh/id_rsa)} b{background:url(../../secret.png)} c{background:url(../img/fine.png)}"
+        HtmlAssets.inline(page, this@HtmlAssetsTest.page, scripts = false) { p ->
+            asked += p
+            if (p.endsWith("evil.css")) css.encodeToByteArray() else "x".encodeToByteArray()
+        }
+        assertEquals(
+            setOf(
+                "/Users/me/src/site/mock/img/ok.png", "/Users/me/src/site/mock/img/ok2.png", "/Users/me/src/site/mock/img/ok3.png",
+                "/Users/me/src/site/mock/styles/evil.css", "/Users/me/src/site/mock/img/fine.png",
+            ),
+            asked.toSet(),
+        )
     }
 }

@@ -51,8 +51,43 @@ private fun inner(xml: String, tag: String): String? =
 /** A preamble line the harness may put before a notification is short; longer text is the user's. */
 private const val MAX_PREAMBLE = 300
 
-/** [text] (one user text block) as the user's words and the harness's parts, in order. */
-fun parseUserText(text: String): List<UserPart> {
+/** Who wrote a user row: the harness, a person, or unknown (a transcript that doesn't say). */
+enum class Author { Harness, Person, Unknown }
+
+private val PERSON_ORIGINS = setOf("human", "user", "typed", "prompt", "person")
+
+/**
+ * The author of [e] (a user row): what Claude Code recorded (`isMeta`, `origin.kind`,
+ * `promptSource`); [Author.Unknown] when it recorded nothing.
+ */
+fun authorOf(e: dev.pooltime.core.proto.TranscriptEntry): Author = when {
+    e.meta -> Author.Harness
+    e.origin != null -> if (e.origin.lowercase() in PERSON_ORIGINS) Author.Person else Author.Harness
+    e.promptSource != null -> Author.Person
+    else -> Author.Unknown
+}
+
+/**
+ * [text] (one user text block) as the user's words and the harness's parts, in order, by [author]:
+ * - [Author.Harness]: every harness tag is read, and a short line before a notification dropped.
+ * - [Author.Person]: the text as typed, tags and all; only a block that is nothing but one
+ *   `<system-reminder>` (which Claude Code adds as a block of its own) is the harness's.
+ * - [Author.Unknown]: the harness's only when the whole block is harness parts (or the interrupt
+ *   line); anything else is the person's words, verbatim.
+ */
+fun parseUserText(text: String, author: Author = Author.Harness): List<UserPart> = when (author) {
+    Author.Harness -> parseHarness(text, dropPreamble = true)
+    Author.Person -> {
+        val t = text.trim()
+        val single = t.startsWith("<system-reminder>") && t.endsWith("</system-reminder>") && t.indexOf("<system-reminder>", 1) < 0
+        if (single) parseHarness(t, dropPreamble = false) else listOf(UserPart.Plain(text))
+    }
+    Author.Unknown -> parseHarness(text, dropPreamble = false).let { parts ->
+        if (parts.any { it is UserPart.Plain }) listOf(UserPart.Plain(text)) else parts
+    }
+}
+
+private fun parseHarness(text: String, dropPreamble: Boolean): List<UserPart> {
     val trimmed = text.trim()
     if (INTERRUPTED_RE.matches(trimmed)) return listOf(UserPart.Interrupted(trimmed.removePrefix("[").removeSuffix("]")))
     if ('<' !in text) return listOf(UserPart.Plain(text))
@@ -95,7 +130,7 @@ fun parseUserText(text: String): List<UserPart> {
     when {
         rest.isEmpty() -> {}
         // The harness's own line before a notification ("A background task finished:").
-        notice && rest.length <= MAX_PREAMBLE && '\n' !in rest -> {}
+        dropPreamble && notice && rest.length <= MAX_PREAMBLE && '\n' !in rest -> {}
         INTERRUPTED_RE.matches(rest) -> parts += UserPart.Interrupted(rest.removePrefix("[").removeSuffix("]"))
         else -> parts.add(0, UserPart.Plain(rest))
     }

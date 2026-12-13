@@ -38,11 +38,24 @@ object HtmlAssets {
         return scheme.isEmpty() || !scheme.all { it.isLetterOrDigit() || it == '+' || it == '-' || it == '.' } || r.startsWith("file://")
     }
 
-    private fun target(page: String, ref: String): String? {
+    /**
+     * [ref] (written in the file at [from]) as a path on the machine, only when it lies inside the
+     * folder of the [page] (or below): a page can't pull in `~/.ssh/id_ed25519`, `/etc/hosts` or
+     * a dotfile by naming it, nor anything on the agent's list of secrets ([sensitivePath]).
+     * Absolute and `file://` references count only when they point inside that folder too.
+     */
+    private fun target(page: String, from: String, ref: String): String? {
         val r = ref.trim()
-        if (r.startsWith("file://")) return r.removePrefix("file://").substringBefore('#').substringBefore('?').replace("%20", " ")
-        if (r.startsWith("/")) return r.substringBefore('#').substringBefore('?').replace("%20", " ")
-        return relativeFileLink(page, r)
+        val p = when {
+            r.startsWith("file://") || r.startsWith("/") ->
+                relativeFileLink("/x", "." + r.removePrefix("file://").substringBefore('#').substringBefore('?'))
+            else -> relativeFileLink(from, r)
+        } ?: return null
+        val root = page.substringBeforeLast('/', "")
+        if (root.isEmpty() || !p.startsWith("$root/")) return null
+        val inside = p.removePrefix("$root/").split('/')
+        if (inside.any { it.isEmpty() || it.startsWith('.') }) return null
+        return p.takeUnless { sensitivePath(it) }
     }
 
     private fun dataUri(path: String, bytes: ByteArray) = "data:" + mimeOf(path) + ";base64," + Base64.encode(bytes)
@@ -55,7 +68,7 @@ object HtmlAssets {
         // What the page refers to, resolved to paths on the machine.
         val refs = LinkedHashSet<String>()
         fun want(ref: String) {
-            if (refs.size < MAX_ASSETS && local(ref)) target(path, ref)?.let { refs += it }
+            if (refs.size < MAX_ASSETS && local(ref)) target(path, path, ref)?.let { refs += it }
         }
         for (m in LINK_RE.findAll(html)) {
             val rel = ATTR_REL.find(m.value)?.groupValues?.get(2)?.lowercase().orEmpty()
@@ -86,7 +99,7 @@ object HtmlAssets {
             if (!p.endsWith(".css", ignoreCase = true)) continue
             for (m in URL_RE.findAll(bytes.decodeToString())) {
                 val ref = m.groupValues[2]
-                if (local(ref) && cssRefs.size + fetched.size < MAX_ASSETS) target(p, ref)?.let { cssRefs[it] = it }
+                if (local(ref) && cssRefs.size + fetched.size < MAX_ASSETS) target(path, p, ref)?.let { cssRefs[it] = it }
             }
         }
         val more = cssRefs.keys.filter { it !in fetched }
@@ -98,7 +111,7 @@ object HtmlAssets {
 
         fun cssInlined(cssPath: String, css: String): String = URL_RE.replace(css) { m ->
             val ref = m.groupValues[2]
-            val p = if (local(ref)) target(cssPath, ref) else null
+            val p = if (local(ref)) target(path, cssPath, ref) else null
             val b = p?.let { all[it] }
             if (p != null && b != null) "url(\"${dataUri(p, b)}\")" else m.value
         }
@@ -106,7 +119,7 @@ object HtmlAssets {
         var out = LINK_RE.replace(html) { m ->
             val rel = ATTR_REL.find(m.value)?.groupValues?.get(2)?.lowercase().orEmpty()
             val href = ATTR_HREF.find(m.value)?.groupValues?.get(2) ?: return@replace m.value
-            val p = if (local(href)) target(path, href) else null
+            val p = if (local(href)) target(path, path, href) else null
             val b = p?.let { all[it] } ?: return@replace m.value
             when {
                 "stylesheet" in rel -> "<style>/* ${p.substringAfterLast('/')} */\n" + cssInlined(p, b.decodeToString()).replace("</style", "<\\/style") + "\n</style>"
@@ -115,7 +128,7 @@ object HtmlAssets {
         }
         if (scripts) {
             out = SCRIPT_RE.replace(out) { m ->
-                val p = if (local(m.groupValues[3])) target(path, m.groupValues[3]) else null
+                val p = if (local(m.groupValues[3])) target(path, path, m.groupValues[3]) else null
                 val b = p?.let { all[it] } ?: return@replace m.value
                 val attrs = (m.groupValues[1] + m.groupValues[4]).trim()
                 "<script" + (if (attrs.isEmpty()) "" else " $attrs") + ">" + b.decodeToString().replace("</script", "<\\/script") + "</script>"
@@ -128,7 +141,7 @@ object HtmlAssets {
                 if (tagStart < 0 || TAG_NAME.matchAt(out, tagStart) == null) return@replace m.value
             }
             val ref = m.groupValues[3]
-            val p = if (local(ref)) target(path, ref) else null
+            val p = if (local(ref)) target(path, path, ref) else null
             val b = p?.let { all[it] }
             if (p == null || b == null || p.endsWith(".css", true) || p.endsWith(".js", true)) m.value
             else m.groupValues[1] + m.groupValues[2] + dataUri(p, b) + m.groupValues[2]

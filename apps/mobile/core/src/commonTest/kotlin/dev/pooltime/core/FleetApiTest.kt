@@ -11,6 +11,7 @@ import io.ktor.client.engine.mock.toByteArray
 import io.ktor.client.request.HttpRequestData
 import io.ktor.client.request.HttpResponseData
 import io.ktor.http.HttpHeaders
+import io.ktor.http.toHttpDate
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
@@ -43,6 +44,17 @@ class FleetApiTest {
         "https://fleet.example.lan:3470/",
         token,
     )
+
+    @Test
+    fun retryAfterIsSecondsOrADateWithinAMinute() {
+        val now = 1_800_000_000_000L
+        assertEquals(5_000L, FleetApi.retryAfterMs("5", now))
+        assertEquals(60_000L, FleetApi.retryAfterMs("600", now))
+        assertEquals(1_000L, FleetApi.retryAfterMs("0", now))
+        assertEquals(30_000L, FleetApi.retryAfterMs(io.ktor.util.date.GMTDate(now + 30_000).toHttpDate(), now))
+        assertEquals(null, FleetApi.retryAfterMs("soon", now))
+        assertEquals(null, FleetApi.retryAfterMs(null, now))
+    }
 
     @Test
     fun aFileIsRetriedWhenTheProxyLimitsRequests() = runTest {
