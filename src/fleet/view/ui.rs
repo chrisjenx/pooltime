@@ -81,7 +81,12 @@ fn counts_line(app: &App) -> String {
     parts.join(" · ")
 }
 
-fn header(app: &App) -> Vec<Line<'static>> {
+/// The logo's width, before each header line's text.
+const LOGO_WIDTH: usize = 11;
+
+/// The header, `width` wide: the logo beside the versions, where new sessions go with the
+/// pool line after it (shortened, then left out, to fit), and the session counts.
+fn header(app: &App, width: u16) -> Vec<Line<'static>> {
     let logo = Style::new().fg(ORANGE);
     let placement = match app.placement() {
         Some(m) => format!("on {m}"),
@@ -102,10 +107,21 @@ fn header(app: &App) -> Vec<Line<'static>> {
             ),
             Span::styled(version, grey()),
         ]),
-        Line::from(vec![
-            Span::styled("▝▜██████▀  ", logo),
-            Span::styled(format!("New sessions: {placement}"), grey()),
-        ]),
+        Line::from({
+            let new = format!("New sessions: {placement}");
+            let room = (width as usize).saturating_sub(LOGO_WIDTH + new.chars().count() + 3);
+            let mut spans = vec![Span::styled("▝▜██████▀  ", logo), Span::styled(new, grey())];
+            let pool = app
+                .pool
+                .as_ref()
+                .map(|p| super::pool::spans(p, room, GREY, AMBER, ROSE))
+                .unwrap_or_default();
+            if !pool.is_empty() {
+                spans.push(Span::raw("   "));
+                spans.extend(pool);
+            }
+            spans
+        }),
         Line::from(vec![
             Span::styled(" ▝▝   ▝▝   ", logo),
             Span::styled(counts_line(app), grey()),
@@ -576,16 +592,28 @@ fn run_span(text: String, bold: bool) -> Span<'static> {
     }
 }
 
+/// A PR's line: `#N title  state`. While its title and state are unknown, a dim `…` (with why,
+/// when looking them up failed) stands in for them.
 fn pr_line(pr: &PrInfo, width: usize) -> Line<'static> {
     let color = Style::new().fg(tone_color(pr_tone(pr)));
     let num = format!("#{}", pr.number);
     let state = pr.state.clone();
     let room = width.saturating_sub(num.chars().count() + state.chars().count() + 2);
-    let title = truncate(&pr.title, room);
+    let unknown = pr.title.is_empty() && pr.state.is_empty();
+    let (title, title_style) = if unknown {
+        let text = match pr.lookup_error.as_str() {
+            "" => "…".to_owned(),
+            why => format!("… {why}"),
+        };
+        (truncate(&text, room), Style::new().fg(DARK_GREY))
+    } else {
+        (truncate(&pr.title, room), Style::new())
+    };
     let fill = room.saturating_sub(title.chars().count());
     Line::from(vec![
         Span::styled(num, color),
-        Span::raw(format!(" {title}")),
+        Span::raw(" "),
+        Span::styled(title, title_style),
         Span::raw(" ".repeat(fill + 1)),
         Span::styled(state, color),
     ])
@@ -652,19 +680,9 @@ fn wrapped(
     input: &super::input::Input,
     width: u16,
 ) -> (Vec<Line<'static>>, (usize, usize)) {
-    let room = (width as usize).saturating_sub(3).max(1);
+    let room = input_room(width);
     let chars: Vec<char> = input.text.chars().collect();
-    let mut rows: Vec<(usize, usize)> = Vec::new();
-    let mut at = 0;
-    for logical in input.text.split('\n') {
-        let len = logical.chars().count();
-        rows.extend(
-            wrap_row(&chars[at..at + len], room)
-                .into_iter()
-                .map(|(a, b)| (at + a, at + b)),
-        );
-        at += len + 1;
-    }
+    let rows = input.rows(room);
     // The cursor sits on the last row starting at or before it.
     let cursor = input.cursor.min(chars.len());
     let cur_line = rows.iter().rposition(|(a, _)| *a <= cursor).unwrap_or(0);
@@ -687,21 +705,14 @@ fn wrapped(
     (lines, (cur_line, cur_col))
 }
 
-/// Row ranges of one line wrapped at `room` characters, breaking after a space where it can.
-fn wrap_row(line: &[char], room: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    while line.len() - start > room {
-        let hard = start + room;
-        let cut = line[start..hard]
-            .iter()
-            .rposition(|c| *c == ' ')
-            .map_or(hard, |i| start + i + 1);
-        out.push((start, cut));
-        start = cut;
-    }
-    out.push((start, line.len()));
-    out
+/// Characters a row of an input `width` wide holds after its `❯ ` and a cursor column.
+pub fn input_room(width: u16) -> usize {
+    (width as usize).saturating_sub(3).max(1)
+}
+
+/// The peek box's text width in a terminal `width` wide.
+pub fn peek_inner(width: u16) -> u16 {
+    width.saturating_sub(4)
 }
 
 /// Completions above the prompt, as Claude Code lists them: the picked one marked `❯`, the
@@ -1086,7 +1097,7 @@ impl Hit {
 fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let width = area.width as usize;
     let peeking = app.selected_session().filter(|_| app.peek);
-    let inner_w = area.width.saturating_sub(4);
+    let inner_w = peek_inner(area.width);
     let peek_parts = peeking.map(|s| (peek_body(s, inner_w as usize), reply_lines(app, inner_w)));
     let input = input_lines(app, area.width);
     let suggestions = if app.peek {
@@ -1186,7 +1197,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     let (m, hit) = model(app, area, now, now_ms);
     let a = &m.areas;
 
-    frame.render_widget(Paragraph::new(header(app)), a.head);
+    frame.render_widget(Paragraph::new(header(app, a.head.width)), a.head);
 
     if !m.suggestions.is_empty() {
         let more = m.suggestions.len() - m.suggestions.len().min(SUGGESTIONS_SHOWN);
@@ -1341,7 +1352,7 @@ pub fn render_opening(
     let area = frame.area();
     let [head, body] =
         Layout::vertical([Constraint::Length(HEAD_HEIGHT), Constraint::Min(0)]).areas(area);
-    frame.render_widget(Paragraph::new(header(app)), head);
+    frame.render_widget(Paragraph::new(header(app, head.width)), head);
     let lines = opening_lines(s, waiting, area.width as usize);
     let top = body
         .height
@@ -1372,7 +1383,64 @@ mod tests {
         assert_eq!(cursor, (3, 11));
         app.input.cursor = 13; // the `l` of `login`
         assert_eq!(input_lines(&app, 15).1, (1, 7));
-        assert_eq!(wrap_row(&['a'; 5], 2), [(0, 2), (2, 4), (4, 5)]);
+        assert_eq!(
+            super::super::input::wrap_row(&['a'; 5], 2),
+            [(0, 2), (2, 4), (4, 5)]
+        );
+    }
+
+    #[test]
+    fn the_pool_line_sits_beside_new_sessions_and_never_wraps() {
+        use super::super::pool::{Pool, Runway};
+        let mut app = App::new(None);
+        let text = |l: &Line| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        assert!(!text(&header(&app, 120)[2]).contains("pool"));
+        app.pool = Some(Pool {
+            accounts: 3,
+            states: vec![("ok", 3)],
+            week: Some(0.3),
+            runway: Runway::Lasts,
+            ..Pool::default()
+        });
+        let wide = text(&header(&app, 120)[2]);
+        assert!(
+            wide.ends_with("placed automatically   pool 3 subs: 3 ok · runway ok · week ▰▰▱▱▱ 30%"),
+            "{wide}"
+        );
+        for width in [70, 60, 50] {
+            let line = text(&header(&app, width)[2]);
+            assert!(line.chars().count() <= width as usize, "{width}: {line}");
+        }
+        assert!(!text(&header(&app, 50)[2]).contains("pool"));
+    }
+
+    #[test]
+    fn a_pr_without_title_or_state_shows_a_dim_placeholder_and_why() {
+        let text = |l: &Line| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        let mut pr = PrInfo {
+            number: 34,
+            ..PrInfo::default()
+        };
+        let l = pr_line(&pr, 30);
+        assert_eq!(text(&l).trim_end(), "#34 …");
+        assert_eq!(l.spans[2].style.fg, Some(DARK_GREY));
+        pr.lookup_error = "gh not signed in".into();
+        assert_eq!(text(&pr_line(&pr, 30)).trim_end(), "#34 … gh not signed in");
+        pr.title = "Fix it".into();
+        pr.state = "merged".into();
+        let l = pr_line(&pr, 20);
+        assert_eq!(text(&l), "#34 Fix it    merged");
+        assert_eq!(l.spans[2].style.fg, None);
     }
 
     #[test]

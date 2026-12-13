@@ -31,6 +31,46 @@
   (still for idle, scheduled and finished ones), running work rows show a spinner, and the end of
   the conversation shows "Working…" while Claude's turn runs. All of it stays still with animations
   turned off (Android's animator scale, iOS Reduce Motion).
+
+### Added
+
+- Phone app: file links open from anywhere in a session: markdown, tool calls, command output and
+  results, and the question card. Paths may be absolute, `~/…`, `file://…`, relative to the
+  session's folder (`./`, `../`, `src/a.rs`), quoted with spaces or with escaped spaces.
+- Phone app: the file viewer shows each kind as itself: HTML as a page (the stylesheets, images and
+  fonts in its own folder inlined, never dotfiles, secrets or files elsewhere; no network; scripts
+  off unless turned on from the menu, and then a web link opens only after showing its full
+  address; links between pages open in the viewer) or as source; SVG; images; PDF; markdown; code and text (long files
+  show their first part). Design files (Sketch, Figma, Pencil, Photoshop and the like) and other
+  binaries get a card with their size and Open with… / Share, and "View as text".
+- Phone app: a session opens on the copy of its conversation kept from last time (the newest 150
+  entries, kept unencrypted in the app's private cache and removed when the phone leaves the fleet)
+  while the live one loads, and the conversation is parsed and laid out off the main thread.
+
+### Fixed
+
+- Phone app: the keyboard no longer comes back by itself after viewing an image or a file, the
+  photo picker, or switching apps. It returns only if you were typing when you left.
+- Phone app: an attached or shared image's `[Image #n]` goes where the cursor was (on its own
+  line), not at the end of the text. The cursor is kept through the photo picker and when the app
+  is closed in the background.
+- Phone app: opening a file is retried when the server's rate limit answers 429, after the wait
+  it asks for.
+- Fleet agent: files in a live session's git work tree open from the phone even when it is not a
+  registered repo (only inside the home folder, never a dot-folder or `~/Library`, never Claude's,
+  Codex's or pooltime's folders), and `~/` paths work. Keys, credentials, `.env` files and
+  `.git/config` are refused under every root ("refused: sensitive file"), and a file is opened
+  once and checked again by what was opened (no special files, no swapped symlinks).
+- Fleet agent: a subagent's background tasks no longer look like they run forever: Claude Code
+  marks their notifications as meta rows, which the agent now passes on. Who wrote each user row
+  is passed on too, so text you typed that contains harness tags shows as you typed it.
+- Fleet agent: opening a very large session's transcript is several times faster (the first page
+  of a 120 MB transcript: 130 ms to 18 ms).
+
+## 1.9.0 - 2026-12-13
+
+### Changed
+
 - Phone app: the composer is laid out like the Claude and ChatGPT apps. The text field takes the
   whole width with small insets and no outlined box, and grows to the same cap as before; a slim
   row under it holds attach, the mic (and, in chat while typing, the model) on the left and Send on
@@ -55,44 +95,35 @@
 
 ### Added
 
-- Phone app: file links open from anywhere in a session: markdown, tool calls, command output and
-  results, and the question card. Paths may be absolute, `~/…`, `file://…`, relative to the
-  session's folder (`./`, `../`, `src/a.rs`), quoted with spaces or with escaped spaces.
-- Phone app: the file viewer shows each kind as itself: HTML as a page (the stylesheets, images and
-  fonts in its own folder inlined, never dotfiles, secrets or files elsewhere; no network; scripts
-  off unless turned on from the menu, and then a web link opens only after showing its full
-  address; links between pages open in the viewer) or as source; SVG; images; PDF; markdown; code and text (long files
-  show their first part). Design files (Sketch, Figma, Pencil, Photoshop and the like) and other
-  binaries get a card with their size and Open with… / Share, and "View as text".
-- Phone app: a session opens on the copy of its conversation kept from last time (the newest 150
-  entries, kept unencrypted in the app's private cache and removed when the phone leaves the fleet)
-  while the live one loads, and the conversation is parsed and laid out off the main thread.
 - Phone app: when the list and the detail sit side by side (an unfolded foldable, a tablet, a
   phone in landscape), a handle between them drags to make the conversation wider or the list
   wider. The list stays between 240 dp and whichever is smaller of 60 % of the width or what
   leaves the detail 320 dp; a double tap on the handle (or the "Reset pane widths" accessibility
   action) goes back to the default. Where it was left is kept per window size and posture, so an
   unfolded foldable and a tablet each keep their own.
+- `pooltime view`: the header shows the pool beside "New sessions": accounts by state, time to
+  empty, and weekly and 5-hour usage, the same numbers as `pooltime status`. It turns rose when an
+  account needs signing in and amber when capacity is low. It is read every 30 s from the fleet
+  server's pool (admin token) or else this machine's daemon, and shortens to fit narrow
+  terminals. `pool_status = false` in `view.toml` turns it off.
+- `pooltime view`: in a prompt or quick reply of more than one row (lines or wrapping), `↑`/`↓`
+  move the cursor between rows, keeping its column, as in Claude Code's prompt. On the first row
+  `↑`, and on the last row `↓`, move in the list, where Claude Code would step through its
+  history.
 
 ### Fixed
 
-- Phone app: the keyboard no longer comes back by itself after viewing an image or a file, the
-  photo picker, or switching apps. It returns only if you were typing when you left.
-- Phone app: an attached or shared image's `[Image #n]` goes where the cursor was (on its own
-  line), not at the end of the text. The cursor is kept through the photo picker and when the app
-  is closed in the background.
-- Phone app: opening a file is retried when the server's rate limit answers 429, after the wait
-  it asks for.
-- Fleet agent: files in a live session's git work tree open from the phone even when it is not a
-  registered repo (only inside the home folder, never a dot-folder or `~/Library`, never Claude's,
-  Codex's or pooltime's folders), and `~/` paths work. Keys, credentials, `.env` files and
-  `.git/config` are refused under every root ("refused: sensitive file"), and a file is opened
-  once and checked again by what was opened (no special files, no swapped symlinks).
-- Fleet agent: a subagent's background tasks no longer look like they run forever: Claude Code
-  marks their notifications as meta rows, which the agent now passes on. Who wrote each user row
-  is passed on too, so text you typed that contains harness tags shows as you typed it.
-- Fleet agent: opening a very large session's transcript is several times faster (the first page
-  of a 120 MB transcript: 130 ms to 18 ms).
+- Fleet: a session's PRs list their title and state again. They came only from Claude Code's PR
+  status cache, which holds only the PRs Claude Code looked up itself and can go days unwritten.
+  Every PR opened since its last write showed as a bare grey number. The agent now asks GitHub
+  for PRs the cache does not know, and re-checks open ones: one `gh api graphql` query per
+  repository covers up to 50 PRs, a few queries per background round. Until a PR is known the
+  view shows a dim `…`, followed by why when the lookup fails (`gh not signed in`,
+  `rate limited`, …).
+- `pooltime view`: `Enter` on an inline rename (`Ctrl+R`) left unchanged no longer writes the
+  old name back over a name the session gave itself meanwhile. Tests now cover that a session
+  renaming itself, or moving in the list, leaves the name being typed alone.
+
 - Phone app: code blocks, edit diffs and command output never wrap their lines: each line stays
   whole in the monospace font and the block scrolls sideways. Fences longer than three backticks
   are recognised.

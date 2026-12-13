@@ -41,6 +41,8 @@ pub struct PrScanner {
     projects: Mutex<HashMap<String, String>>,
     /// The parsed PR status cache, reparsed only when its size or mtime changes.
     status: Mutex<Option<StatusCache>>,
+    /// Title and state asked of GitHub for the PRs the cache does not know.
+    lookups: super::pr_status::PrStatus,
 }
 
 struct StatusCache {
@@ -167,6 +169,11 @@ struct FileScan {
 
 impl PrScanner {
     pub fn with_lookup(lookup: BranchLookup) -> PrScanner {
+        Self::with_lookups(lookup, super::pr_status::PrStatus::default())
+    }
+
+    /// [`Self::with_lookup`], asking GitHub for PR status with `lookups`.
+    pub fn with_lookups(lookup: BranchLookup, lookups: super::pr_status::PrStatus) -> PrScanner {
         PrScanner {
             files: Mutex::default(),
             branches: Arc::default(),
@@ -175,6 +182,7 @@ impl PrScanner {
             repos: Mutex::default(),
             projects: Mutex::default(),
             status: Mutex::default(),
+            lookups,
         }
     }
 
@@ -340,6 +348,40 @@ impl PrScanner {
         }
         drop(files);
         self.add_branch_prs(sessions, &mut cache, config_dir);
+        self.add_looked_up(sessions);
+    }
+
+    /// Title and state from GitHub for every listed PR: what was looked up wins over the
+    /// cache (which can be days old), and PRs still unknown or possibly changed (open ones)
+    /// are asked about in the background, the listed order (each session's newest first)
+    /// first. A PR still unknown carries why lookups fail, if they do.
+    fn add_looked_up(&self, sessions: &mut [(SessionInfo, Option<PathBuf>)]) {
+        let failure = self.lookups.failure();
+        let mut wanted: Vec<String> = Vec::new();
+        for (info, _) in sessions.iter_mut() {
+            for p in &mut info.prs {
+                let known = self.lookups.get(&p.url);
+                if let Some(k) = known.as_ref().filter(|k| !k.state.is_empty()) {
+                    if !k.title.is_empty() {
+                        p.title = k.title.clone();
+                    }
+                    p.state = k.state.clone();
+                }
+                if p.state.is_empty() {
+                    p.lookup_error = match &known {
+                        Some(_) => super::pr_status::NOT_FOUND.to_owned(),
+                        None => failure.clone(),
+                    };
+                }
+                if known.is_some() || matches!(p.state.as_str(), "" | "open" | "draft") {
+                    wanted.push(p.url.clone());
+                }
+            }
+            if let (Some(badge), Some(first)) = (info.pr.as_mut(), info.prs.first()) {
+                badge.state = first.state.clone();
+            }
+        }
+        self.lookups.want(&wanted);
     }
 }
 
@@ -921,6 +963,62 @@ mod tests {
         );
         let badge = s[0].0.pr.as_ref().unwrap();
         assert_eq!((badge.number, badge.url.as_str()), (3, C));
+    }
+
+    #[test]
+    fn prs_the_cache_does_not_know_are_looked_up_in_one_query() {
+        use crate::fleet::claude::pr_status::tests::{calls, fake_gh, settle};
+        use crate::fleet::claude::pr_status::PrStatus;
+        let dir = tempfile::tempdir().unwrap();
+        // The cache knows the oldest PR only (Claude Code stopped writing it).
+        let cache = format!(r#"{{"{A}":{{"title":"Old","state":"MERGED"}}}}"#);
+        std::fs::write(dir.path().join(CACHE_FILE), cache).unwrap();
+        let t = dir.path().join("t.jsonl");
+        append(&t, &format!("{}\n{}\n", link(A), link(B)));
+        let answer = r#"{"data":{"repository":{"p22":{"number":22,"title":"Ship","state":"MERGED","isDraft":false}}}}"#;
+        let gh = fake_gh(dir.path(), &format!("echo '{answer}'"));
+        let scanner = PrScanner::with_lookups(|_, _| None, PrStatus::with_gh(gh));
+        let mut s = sessions(&t);
+        scanner.apply(dir.path(), &mut s);
+        // Unknown for now, with no failure to show: the view shows a placeholder.
+        let p = &s[0].0.prs[0];
+        assert_eq!(
+            (p.url.as_str(), p.title.as_str(), p.state.as_str()),
+            (B, "", "")
+        );
+        assert_eq!(p.lookup_error, "");
+        settle(&scanner.lookups);
+        let mut s = sessions(&t);
+        scanner.apply(dir.path(), &mut s);
+        let got: Vec<(&str, &str)> = s[0]
+            .0
+            .prs
+            .iter()
+            .map(|p| (p.title.as_str(), p.state.as_str()))
+            .collect();
+        assert_eq!(got, [("Ship", "merged"), ("Old", "merged")]);
+        assert_eq!(s[0].0.pr.as_ref().unwrap().state, "merged");
+        // Only the PR the cache did not know was asked about, once.
+        settle(&scanner.lookups);
+        let c = calls(dir.path());
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(c[0].contains("p22:") && !c[0].contains("p1:"), "{}", c[0]);
+    }
+
+    #[test]
+    fn a_failed_lookup_says_why_on_the_unknown_prs() {
+        use crate::fleet::claude::pr_status::tests::{fake_gh, settle};
+        use crate::fleet::claude::pr_status::PrStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("t.jsonl");
+        append(&t, &format!("{}\n", link(B)));
+        let gh = fake_gh(dir.path(), "echo 'gh: API rate limit exceeded' >&2; exit 1");
+        let scanner = PrScanner::with_lookups(|_, _| None, PrStatus::with_gh(gh));
+        scanner.apply(dir.path(), &mut sessions(&t));
+        settle(&scanner.lookups);
+        let mut s = sessions(&t);
+        scanner.apply(dir.path(), &mut s);
+        assert_eq!(s[0].0.prs[0].lookup_error, "rate limited");
     }
 
     #[test]

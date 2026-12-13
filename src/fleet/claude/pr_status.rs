@@ -1,0 +1,491 @@
+//! Title and state of the PRs sessions link, asked of GitHub with `gh api graphql`: one query
+//! per repository for up to [`PER_QUERY`] numbers, a few queries per round, in the background.
+//! Claude Code's own PR status cache only holds the PRs Claude Code itself looked up (it can go
+//! days without writing one), so on its own it leaves most linked PRs with only a number.
+//!
+//! Answers are remembered per url and asked again when they may have changed (an open PR soon,
+//! a merged one rarely). When `gh` fails, rounds pause for a while and the reason
+//! ([`PrStatus::failure`]) is shown in place of the unknown titles.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+/// PR numbers asked per `gh api graphql` call.
+pub const PER_QUERY: usize = 50;
+/// Calls per background round; the rest wait for the next round.
+const QUERIES_PER_ROUND: usize = 4;
+const GH_TIMEOUT: Duration = Duration::from_secs(20);
+
+const RECHECK_OPEN: Duration = Duration::from_secs(120);
+const RECHECK_CLOSED: Duration = Duration::from_secs(600);
+const RECHECK_MERGED: Duration = Duration::from_secs(3600);
+const RECHECK_MISSING: Duration = Duration::from_secs(1800);
+
+/// Shown for a PR GitHub says does not exist (or this account cannot see).
+pub const NOT_FOUND: &str = "not found";
+
+/// What GitHub said of one PR.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Known {
+    pub title: String,
+    /// `open`, `merged`, `closed` or `draft`; empty when GitHub has no such PR.
+    pub state: String,
+    checked: Option<Instant>,
+}
+
+impl Known {
+    fn due(&self, now: Instant) -> bool {
+        let every = match self.state.as_str() {
+            "open" | "draft" => RECHECK_OPEN,
+            "closed" => RECHECK_CLOSED,
+            "merged" => RECHECK_MERGED,
+            _ => RECHECK_MISSING,
+        };
+        self.checked
+            .is_none_or(|at| now.saturating_duration_since(at) >= every)
+    }
+}
+
+/// Why a round failed, and when the next may start.
+#[derive(Clone, Debug, PartialEq)]
+struct Failure {
+    reason: String,
+    retry_at: Instant,
+}
+
+#[derive(Default)]
+struct Shared {
+    known: HashMap<String, Known>,
+    busy: bool,
+    failure: Option<Failure>,
+}
+
+/// The PR status lookups of one agent.
+pub struct PrStatus {
+    gh: PathBuf,
+    shared: Arc<Mutex<Shared>>,
+}
+
+impl Default for PrStatus {
+    /// `gh` on `PATH`; in tests a program that does not exist, so no test reaches GitHub.
+    fn default() -> Self {
+        Self::with_gh(if cfg!(test) { "/nonexistent/gh" } else { "gh" })
+    }
+}
+
+impl PrStatus {
+    /// Lookups made with the `gh` program at `gh` (a fake one in tests).
+    pub fn with_gh(gh: impl Into<PathBuf>) -> PrStatus {
+        PrStatus {
+            gh: gh.into(),
+            shared: Arc::default(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What GitHub last said of `url`, if it was asked.
+    pub fn get(&self, url: &str) -> Option<Known> {
+        self.lock().known.get(url).cloned()
+    }
+
+    /// Why lookups fail now (`gh not signed in`, `rate limited`, …); empty while they work.
+    pub fn failure(&self) -> String {
+        self.lock()
+            .failure
+            .as_ref()
+            .map(|f| f.reason.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether a round is running.
+    pub fn busy(&self) -> bool {
+        self.lock().busy
+    }
+
+    /// Ask GitHub, in the background, about the urls of `wanted` (most wanted first) it was
+    /// never asked about or whose answer may be out of date. Urls not in `wanted` are
+    /// forgotten. One round at a time; none while a failure's pause lasts.
+    pub fn want(&self, wanted: &[String]) {
+        let now = Instant::now();
+        let mut held = self.lock();
+        held.known.retain(|url, _| wanted.contains(url));
+        if held.busy || held.failure.as_ref().is_some_and(|f| now < f.retry_at) {
+            return;
+        }
+        let mut due: Vec<String> = Vec::new();
+        for url in wanted {
+            if due.contains(url) || held.known.get(url).is_some_and(|k| !k.due(now)) {
+                continue;
+            }
+            due.push(url.clone());
+        }
+        let batches = batches(&due);
+        if batches.is_empty() {
+            return;
+        }
+        held.busy = true;
+        drop(held);
+        let (gh, shared) = (self.gh.clone(), self.shared.clone());
+        std::thread::spawn(move || {
+            let mut answers = Vec::new();
+            let mut failure = None;
+            for (repo, numbers) in batches {
+                match query(&gh, &repo, &numbers) {
+                    Ok(found) => answers.push((repo, numbers, found)),
+                    Err(reason) => {
+                        failure = Some(reason);
+                        break;
+                    }
+                }
+            }
+            let now = Instant::now();
+            let mut held = shared.lock().unwrap_or_else(|e| e.into_inner());
+            for (repo, numbers, mut found) in answers {
+                for n in numbers {
+                    let url = format!("https://github.com/{repo}/pull/{n}");
+                    let mut k = found.remove(&n).unwrap_or_default();
+                    k.checked = Some(now);
+                    held.known.insert(url, k);
+                }
+            }
+            held.failure = failure.map(|reason| Failure {
+                retry_at: now + pause_after(&reason),
+                reason,
+            });
+            held.busy = false;
+        });
+    }
+}
+
+/// How long rounds pause after a failure.
+fn pause_after(reason: &str) -> Duration {
+    match reason {
+        "rate limited" => Duration::from_secs(600),
+        "gh not signed in" | "gh not installed" => Duration::from_secs(300),
+        _ => Duration::from_secs(60),
+    }
+}
+
+/// `due` urls grouped into `(owner/repo, numbers)` calls, in the order first wanted, at most
+/// [`QUERIES_PER_ROUND`] of them.
+fn batches(due: &[String]) -> Vec<(String, Vec<u64>)> {
+    let mut out: Vec<(String, Vec<u64>)> = Vec::new();
+    for url in due {
+        let Some((repo, n)) = parse_url(url) else {
+            continue;
+        };
+        match out
+            .iter()
+            .position(|(r, ns)| *r == repo && ns.len() < PER_QUERY)
+        {
+            Some(i) => out[i].1.push(n),
+            None if out.len() < QUERIES_PER_ROUND => out.push((repo, vec![n])),
+            None => {}
+        }
+    }
+    out
+}
+
+/// `https://github.com/owner/repo/pull/12` → (`owner/repo`, 12), only for names that are safe
+/// to put in a query.
+fn parse_url(url: &str) -> Option<(String, u64)> {
+    let rest = url.strip_prefix("https://github.com/")?;
+    let mut parts = rest.split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    if parts.next()? != "pull" {
+        return None;
+    }
+    let n = parts.next()?.parse().ok()?;
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    };
+    (ok(owner) && ok(repo) && parts.next().is_none()).then(|| (format!("{owner}/{repo}"), n))
+}
+
+/// The GraphQL query for `numbers` of `repo`.
+fn graphql(repo: &str, numbers: &[u64]) -> String {
+    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+    let fields: String = numbers
+        .iter()
+        .map(|n| format!(" p{n}:pullRequest(number:{n}){{number title state isDraft}}"))
+        .collect();
+    format!("query{{repository(owner:\"{owner}\",name:\"{name}\"){{{fields} }}}}")
+}
+
+/// One `gh api graphql` call: what GitHub said of each number it knows (one it does not is
+/// left out), or why the call failed.
+fn query(gh: &std::path::Path, repo: &str, numbers: &[u64]) -> Result<HashMap<u64, Known>, String> {
+    let q = graphql(repo, numbers);
+    let mut cmd = Command::new(gh);
+    cmd.args(["api", "graphql", "-f"])
+        .arg(format!("query={q}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match crate::util::spawn_retrying(&mut cmd) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("gh not installed".into()),
+        Err(_) => return Err("PR lookup failed".into()),
+    };
+    // Read both pipes while waiting, so a long answer never blocks the child.
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut out = String::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_string(&mut out);
+            }
+            out
+        })
+    };
+    let out = reader(child.stdout.take().map(|p| Box::new(p) as _));
+    let err = reader(child.stderr.take().map(|p| Box::new(p) as _));
+    let waited = crate::util::wait_with_deadline(&mut child, GH_TIMEOUT, Duration::from_millis(50));
+    let (out, err) = (
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default(),
+    );
+    match waited {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err("gh timed out".into()),
+        Err(_) => return Err("PR lookup failed".into()),
+    }
+    parse_answer(&out, &err)
+}
+
+/// `gh api graphql`'s output: `data` even when some numbers are unknown (gh then exits 1, with
+/// `NOT_FOUND` errors beside the data); otherwise why it failed.
+pub fn parse_answer(stdout: &str, stderr: &str) -> Result<HashMap<u64, Known>, String> {
+    let v: Value = serde_json::from_str(stdout).unwrap_or(Value::Null);
+    let errors = v["errors"].as_array().cloned().unwrap_or_default();
+    let limited = |s: &str| s.to_ascii_lowercase().contains("rate limit");
+    if errors
+        .iter()
+        .any(|e| e["type"] == "RATE_LIMITED" || e["message"].as_str().is_some_and(limited))
+    {
+        return Err("rate limited".into());
+    }
+    let Some(data) = v.get("data").filter(|d| d.is_object()) else {
+        return Err(failure_reason(&format!("{stdout}\n{stderr}")));
+    };
+    let mut out = HashMap::new();
+    let Some(prs) = data["repository"].as_object() else {
+        // No such repository (or no access to it): every number is unknown.
+        return Ok(out);
+    };
+    for pr in prs.values() {
+        let Some(n) = pr["number"].as_u64() else {
+            continue;
+        };
+        let state = match (pr["state"].as_str(), pr["isDraft"].as_bool()) {
+            (Some("OPEN"), Some(true)) => "draft".to_owned(),
+            (Some(s), _) => super::prs::map_state(s),
+            (None, _) => String::new(),
+        };
+        out.insert(
+            n,
+            Known {
+                title: pr["title"].as_str().unwrap_or_default().to_owned(),
+                state,
+                checked: None,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// A short reason for a failed call from what `gh` printed.
+fn failure_reason(text: &str) -> String {
+    let t = text.to_ascii_lowercase();
+    if t.contains("rate limit") {
+        "rate limited"
+    } else if t.contains("gh auth login")
+        || t.contains("not logged in")
+        || t.contains("authentication")
+        || t.contains("bad credentials")
+        || t.contains("http 401")
+    {
+        "gh not signed in"
+    } else {
+        "PR lookup failed"
+    }
+    .into()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const A: &str = "https://github.com/acme/app/pull/34";
+    const B: &str = "https://github.com/acme/app/pull/55";
+
+    /// A fake `gh` in `dir` that logs its arguments to `dir/calls` and runs `body`.
+    pub(crate) fn fake_gh(dir: &std::path::Path, body: &str) -> PathBuf {
+        let p = dir.join("gh");
+        let log = dir.join("calls");
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{body}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    pub(crate) fn calls(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub(crate) fn settle(s: &PrStatus) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while s.busy() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    const ANSWER: &str = r#"{"data":{"repository":{"p34":{"number":34,"title":"Fix the view","state":"MERGED","isDraft":false},"p55":{"number":55,"title":"Draft one","state":"OPEN","isDraft":true},"p99":null}},"errors":[{"type":"NOT_FOUND","path":["repository","p99"],"message":"Could not resolve to a PullRequest with the number of 99."}]}"#;
+
+    #[test]
+    fn one_query_answers_many_numbers_and_unknown_ones_are_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(dir.path(), &format!("echo '{ANSWER}'\nexit 1"));
+        let s = PrStatus::with_gh(gh);
+        let missing = "https://github.com/acme/app/pull/99".to_owned();
+        let wanted = vec![B.to_owned(), A.to_owned(), missing.clone()];
+        s.want(&wanted);
+        settle(&s);
+        let got = |u: &str| s.get(u).map(|k| (k.title, k.state));
+        assert_eq!(got(A), Some(("Fix the view".into(), "merged".into())));
+        assert_eq!(got(B), Some(("Draft one".into(), "draft".into())));
+        assert_eq!(got(&missing), Some((String::new(), String::new())));
+        assert_eq!(s.failure(), "");
+        let c = calls(dir.path());
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(c[0].starts_with("api graphql -f query="), "{}", c[0]);
+        assert!(c[0].contains(r#"repository(owner:"acme",name:"app")"#));
+        assert!(c[0].contains("p55:pullRequest(number:55)") && c[0].contains("p99:"));
+        // Answered and not yet due: no second call.
+        s.want(&wanted);
+        settle(&s);
+        assert_eq!(calls(dir.path()).len(), 1);
+        // Urls no longer wanted are forgotten.
+        s.want(&[A.to_owned()]);
+        assert!(s.get(B).is_none());
+    }
+
+    #[test]
+    fn many_numbers_split_into_capped_queries_over_rounds() {
+        let due: Vec<String> = (1..=300)
+            .map(|n| format!("https://github.com/acme/app/pull/{n}"))
+            .chain(["https://github.com/other/lib/pull/7".to_owned()])
+            .collect();
+        let b = batches(&due);
+        assert_eq!(b.len(), QUERIES_PER_ROUND);
+        assert!(b
+            .iter()
+            .all(|(r, ns)| r == "acme/app" && ns.len() == PER_QUERY));
+        assert_eq!(b[0].1[0], 1);
+        // A round asks the first wanted; what is left waits for the next round.
+        let rest = &due[QUERIES_PER_ROUND * PER_QUERY..];
+        let b = batches(rest);
+        assert_eq!(b.last().unwrap(), &("other/lib".to_owned(), vec![7]));
+        assert!(batches(&["https://example.com/a/b/pull/1".to_owned()]).is_empty());
+        assert!(batches(&[r#"https://github.com/a"b/c/pull/1"#.to_owned()]).is_empty());
+    }
+
+    #[test]
+    fn failures_have_short_reasons_and_pause_the_rounds() {
+        for (out, err, want) in [
+            (
+                "",
+                "To get started with GitHub CLI, please run:  gh auth login",
+                "gh not signed in",
+            ),
+            (
+                "",
+                "HTTP 401: Bad credentials (https://api.github.com/graphql)",
+                "gh not signed in",
+            ),
+            (
+                r#"{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}"#,
+                "",
+                "rate limited",
+            ),
+            ("", "gh: API rate limit exceeded for user", "rate limited"),
+            ("", "error connecting to api.github.com", "PR lookup failed"),
+            ("not json", "", "PR lookup failed"),
+        ] {
+            assert_eq!(parse_answer(out, err).unwrap_err(), want, "{err}{out}");
+        }
+        // A repository GitHub does not know: every number unknown, not a failure.
+        let gone = r#"{"data":{"repository":null},"errors":[{"type":"NOT_FOUND"}]}"#;
+        assert!(parse_answer(gone, "").unwrap().is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            dir.path(),
+            "echo 'To get started with GitHub CLI, please run:  gh auth login' >&2\nexit 4",
+        );
+        let s = PrStatus::with_gh(gh);
+        s.want(&[A.to_owned()]);
+        settle(&s);
+        assert_eq!(s.failure(), "gh not signed in");
+        assert!(s.get(A).is_none());
+        // Paused: no new call until the pause ends.
+        s.want(&[A.to_owned()]);
+        settle(&s);
+        assert_eq!(calls(dir.path()).len(), 1);
+
+        let s = PrStatus::with_gh(dir.path().join("no-such-gh"));
+        s.want(&[A.to_owned()]);
+        settle(&s);
+        assert_eq!(s.failure(), "gh not installed");
+    }
+
+    #[test]
+    fn answers_are_asked_again_when_they_may_have_changed() {
+        let at = Instant::now();
+        let known = |state: &str, ago: u64| Known {
+            title: String::new(),
+            state: state.into(),
+            checked: at.checked_sub(Duration::from_secs(ago)),
+        };
+        assert!(!known("open", 60).due(at));
+        assert!(known("open", 130).due(at));
+        assert!(!known("merged", 1800).due(at));
+        assert!(known("merged", 3700).due(at));
+        assert!(!known("", 600).due(at));
+        assert!(Known::default().due(at));
+    }
+
+    #[test]
+    fn the_query_names_each_number_once_per_alias() {
+        assert_eq!(
+            graphql("acme/app", &[3, 12]),
+            "query{repository(owner:\"acme\",name:\"app\"){ \
+             p3:pullRequest(number:3){number title state isDraft} \
+             p12:pullRequest(number:12){number title state isDraft} }}"
+        );
+        assert_eq!(parse_url(A), Some(("acme/app".into(), 34)));
+        assert_eq!(parse_url("https://github.com/acme/app/pull/x"), None);
+        assert_eq!(parse_url("https://github.com/acme/app/issues/3"), None);
+    }
+}

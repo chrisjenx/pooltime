@@ -12,6 +12,7 @@ pub mod list;
 pub mod load;
 pub mod peek;
 pub mod pins;
+pub mod pr_status;
 pub mod prs;
 pub mod reply;
 pub mod state;
