@@ -7,6 +7,7 @@ pub mod escapes;
 pub mod input;
 pub mod links;
 pub mod model;
+pub mod pool;
 pub mod relay;
 pub mod ui;
 
@@ -32,6 +33,7 @@ use ratatui::Terminal;
 use self::app::{Action, App};
 use self::client::{Client, ViewConfig};
 use self::model::RowId;
+use crate::config::Paths;
 use crate::fleet::agent::AgentConfig;
 use crate::fleet::proto::{CommandResult, FleetSession, Snapshot};
 use crate::util::now_ms;
@@ -48,6 +50,8 @@ enum Msg {
     CcVersion(String),
     /// A newer pooltime release is out.
     Release(String),
+    /// The pool line's latest value.
+    Pool(pool::Pool),
     /// A change to this session was refused.
     Failed {
         session_id: String,
@@ -113,10 +117,23 @@ impl Drop for Screen {
     }
 }
 
-/// Run the interactive view until the user quits.
-pub async fn run(cfg: ViewConfig, fleet_dir: &Path) -> anyhow::Result<()> {
+/// Run the interactive view until the user quits. `paths` is this machine's pooltime home,
+/// whose daemon the header's pool line falls back to.
+pub async fn run(cfg: ViewConfig, fleet_dir: &Path, paths: &Paths) -> anyhow::Result<()> {
     let client = Client::new(&cfg)?;
     let (tx, rx) = channel::<Msg>();
+    let pool_task = pool::enabled(fleet_dir).then(|| {
+        let fleet = crate::fleet::tls::client_for(cfg.trust, &cfg.cert)
+            .ok()
+            .map(|http| {
+                crate::cli::client::Client::via_fleet(&cfg.server, http, cfg.token.clone())
+            });
+        let sources = pool::Sources::new(fleet, Some(paths.clone()));
+        let tx = tx.clone();
+        tokio::spawn(pool::follow(sources, move |p| {
+            let _ = tx.send(Msg::Pool(p));
+        }))
+    });
     let follower = {
         let (client, tx) = (client.clone(), tx.clone());
         tokio::spawn(async move {
@@ -157,6 +174,9 @@ pub async fn run(cfg: ViewConfig, fleet_dir: &Path) -> anyhow::Result<()> {
     relay::drop_spares();
     let res = res?;
     follower.abort();
+    if let Some(t) = pool_task {
+        t.abort();
+    }
     ViewState { place: res? }.save(fleet_dir);
     Ok(())
 }
@@ -213,6 +233,7 @@ fn ui_loop(
             .area;
         paint_links(&hit.links)?;
         app.page = hit.list_rows().saturating_sub(1).max(1);
+        app.width = size.width;
         let mut action = Action::None;
         let mut wait = FRAME;
         // Whether an event since the frame may have moved what is on screen.
@@ -498,6 +519,7 @@ fn drain(app: &mut App, rx: &Receiver<Msg>, now: Instant) {
             }
             Msg::Snapshot(None) => app.connected = false,
             Msg::CcVersion(v) => app.local_cc = Some(v),
+            Msg::Pool(p) => app.pool = Some(p),
             Msg::Release(v) => app.set_status(
                 format!("pooltime {v} is out: run `pooltime update`"),
                 false,

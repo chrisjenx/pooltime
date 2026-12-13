@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Files handed to other apps from the file viewer (copies of files from a session's machine). -->
+<paths>
+    <cache-path name="shared" path="shared/" />
+</paths>

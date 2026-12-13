@@ -37,12 +37,24 @@ class IncomingTest {
     fun a_share_goes_under_the_draft_with_images_numbered_on() {
         val d = Draft("half typed [Image #1]", listOf(DraftImage(1, "jpg", "AAA")))
         val placed = d.withShared(Shared("https://example.com/a", listOf(sharedJpeg("BBB", 1), sharedJpeg("CCC", 2))), session = true)
-        assertEquals("half typed [Image #1]\n\nhttps://example.com/a\n\n[Image #2] [Image #3]", placed.text)
+        assertEquals("half typed [Image #1]\nhttps://example.com/a\n[Image #2]\n[Image #3]", placed.text)
         assertEquals(listOf(1, 2, 3), placed.images.map { it.id })
         assertEquals(listOf("jpg", "jpg", "jpg"), placed.images.map { it.type })
         val chat = Draft().withShared(Shared("text", listOf(sharedJpeg("BBB", 1))), session = false)
         assertEquals("text", chat.text)
         assertEquals("image/jpeg", chat.images.single().type)
+    }
+
+    @Test
+    fun a_share_goes_where_the_cursor_was_left() {
+        // The cursor after "Look at", with text after it: the tags go on their own lines there.
+        val d = Draft("Look at and fix it", selStart = 7, selEnd = 7)
+        val placed = d.withShared(Shared("", listOf(sharedJpeg("BBB", 1))), session = true)
+        assertEquals("Look at\n[Image #1]\nand fix it", placed.text)
+        assertEquals("Look at\n[Image #1]\n".length, placed.selStart)
+        // A selection is replaced.
+        val sel = Draft("Use THIS one", selStart = 4, selEnd = 8).withShared(Shared("", listOf(sharedJpeg("BBB", 1))), session = true)
+        assertEquals("Use\n[Image #1]\none", sel.text)
     }
 
     @Test

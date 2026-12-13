@@ -41,10 +41,11 @@ class FcmPushProvider(private val context: Context) : PushProvider {
 }
 
 /**
- * Receives token rotations and pushes. A push that arrives while the app is open is dropped: the
- * app already raises its own notification for a session that starts waiting (D41). In the
- * background the system shows the push itself; its tap opens [MainActivity] with the push's data,
- * whose `url` is `pooltime://session/<id>`.
+ * Receives token rotations and pushes. A push that arrives while the app is in the foreground is
+ * dropped: no system notifications while the app is on screen (D41); the list already shows the
+ * change. In the background the system shows the push itself (tagged with its session id, so the
+ * app can clear it); its tap opens [MainActivity] with the push's data, whose `url` is
+ * `pooltime://session/<id>`.
  */
 class PooltimeMessagingService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
@@ -52,7 +53,9 @@ class PooltimeMessagingService : FirebaseMessagingService() {
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
-        // Foreground: nothing to do (see above).
+        // Only pushes that arrive in the foreground (and data-only ones) come here, and none is
+        // shown: the app posts nothing while it is on screen (AppForeground), and in the background
+        // the system has already shown the push itself.
     }
 }
 

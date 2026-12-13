@@ -15,7 +15,11 @@ import kotlinx.serialization.json.Json
 @Serializable
 data class DraftImage(val id: Int, val type: String, val data: String)
 
-data class Draft(val text: String = "", val images: List<DraftImage> = emptyList()) {
+/**
+ * What a composer holds. [selStart]..[selEnd] is the cursor or selection in [text] (-1: unknown,
+ * the end), kept so an image added after the photo picker goes where the cursor was.
+ */
+data class Draft(val text: String = "", val images: List<DraftImage> = emptyList(), val selStart: Int = -1, val selEnd: Int = -1) {
     val isEmpty: Boolean get() = text.isBlank() && images.isEmpty()
 }
 
@@ -49,7 +53,7 @@ class DraftStore(
         pending[key]?.let { return it }
         val row = q.draft(key).executeAsOneOrNull() ?: return Draft()
         val images = runCatching { json.decodeFromString(imagesSer, row.images) }.getOrDefault(emptyList())
-        return Draft(row.text, images)
+        return Draft(row.text, images, row.sel_start.toInt(), row.sel_end.toInt())
     }
 
     fun update(key: String, draft: Draft) {
@@ -85,6 +89,6 @@ class DraftStore(
     private fun write(key: String) {
         val d = pending.remove(key) ?: return
         jobs.remove(key)?.cancel()
-        if (d.isEmpty) q.deleteDraft(key) else q.saveDraft(key, d.text, json.encodeToString(imagesSer, d.images), clock())
+        if (d.isEmpty) q.deleteDraft(key) else q.saveDraft(key, d.text, json.encodeToString(imagesSer, d.images), clock(), d.selStart.toLong(), d.selEnd.toLong())
     }
 }

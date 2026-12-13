@@ -44,6 +44,8 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Button
+import androidx.compose.foundation.background
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -76,6 +78,7 @@ import dev.pooltime.core.transcript.ToolCall
 import dev.pooltime.core.transcript.answerText
 import dev.pooltime.core.transcript.questionsOf
 import dev.pooltime.ui.components.ComposerField
+import dev.pooltime.ui.components.ComposerFocus
 import dev.pooltime.ui.components.ComposerActions
 import androidx.compose.foundation.layout.RowScope
 import dev.pooltime.ui.components.FullScreenEditor
@@ -92,10 +95,15 @@ import androidx.compose.foundation.layout.FlowRow
  * The question a waiting session asks (`AskUserQuestion`), answered like Claude Code's own dialog:
  * radio buttons for a single choice, checkboxes for several, an "Other" choice with its own text,
  * then Submit. Several questions in one call go one at a time behind tabs (their headers), and
- * Submit sends every answer once each question has one.
+ * Submit sends every answer once each question has one. The question, the options and their
+ * descriptions are markdown with tappable links (files open in the viewer). The card is capped to
+ * part of the window (its body scrolls, Submit stays in view) and folds to one line.
+ *
+ * Its "Other" text is its own: the composer under it never fills or picks it, and Submit never
+ * reads the composer.
  */
 @Composable
-fun QuestionCard(call: ToolCall, busy: Boolean, onAnswer: (String) -> Unit) {
+fun QuestionCard(call: ToolCall, busy: Boolean, onLink: LinkHandler, onAnswer: (String) -> Unit) {
     val questions = remember(call.id) { questionsOf(call.input) }
     // Kept through folding, rotating and the app being killed in the background.
     var picks by rememberSaveable(call.id, stateSaver = PicksSaver) { mutableStateOf(Picks()) }
@@ -105,11 +113,14 @@ fun QuestionCard(call: ToolCall, busy: Boolean, onAnswer: (String) -> Unit) {
     var folded by rememberSaveable(call.id) { mutableStateOf(false) }
     Surface(shape = MaterialTheme.shapes.medium, color = accent.copy(alpha = 0.10f), modifier = Modifier.fillMaxWidth().testTag(QUESTION_CARD)) {
         if (folded || questions.isEmpty()) {
-            Row(Modifier.fillMaxWidth().clickable { folded = false }.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClickLabel = "Show the question") { folded = false }.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text("Claude is asking", style = MaterialTheme.typography.labelLarge, color = accent, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.width(8.dp))
-                Text(questions.firstOrNull()?.question.orEmpty(), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                if (questions.isNotEmpty()) Text(" ▴", color = accent)
+                Text(plainOf(questions.firstOrNull()?.question.orEmpty()), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                if (questions.isNotEmpty()) Text(" Show ▴", style = MaterialTheme.typography.labelMedium, color = accent)
             }
             return@Surface
         }
@@ -117,16 +128,22 @@ fun QuestionCard(call: ToolCall, busy: Boolean, onAnswer: (String) -> Unit) {
         val q = questions[i]
         val last = i == questions.lastIndex
         // Capped (by the window's height too, so a phone in landscape keeps its conversation and top
-        // bar) so the conversation above stays in view; a long question scrolls.
-        Column(Modifier.heightIn(max = windowShare(0.4f, max = 380.dp)).padding(vertical = 10.dp)) {
-            Row(Modifier.fillMaxWidth().clickable { folded = true }.padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Claude is asking", style = MaterialTheme.typography.labelLarge, color = accent, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+        // bar) so the conversation above stays in view; the body scrolls, the buttons stay.
+        Column(Modifier.heightIn(max = windowShare(0.5f, max = 460.dp)).padding(top = 6.dp, bottom = 8.dp)) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 40.dp).clickable(onClickLabel = "Hide the question") { folded = true }.padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Claude is asking" + if (questions.size > 1) " · ${i + 1} of ${questions.size}" else "",
+                    style = MaterialTheme.typography.labelLarge, color = accent, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
+                )
                 Text("Hide ▾", style = MaterialTheme.typography.labelMedium, color = accent)
             }
             if (questions.size > 1) {
                 // One tab per question, ticked once answered, like the CLI's header row.
                 Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 4.dp),
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
                 ) {
                     questions.forEachIndexed { k, qq ->
@@ -142,20 +159,27 @@ fun QuestionCard(call: ToolCall, busy: Boolean, onAnswer: (String) -> Unit) {
             Column(
                 Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 6.dp).selectableGroup(),
             ) {
-                Text(q.question, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                MarkdownText(
+                    q.question, onLink,
+                    Modifier.padding(horizontal = 8.dp, vertical = 6.dp).testTag(QUESTION_TEXT),
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                )
                 if (q.multiSelect) {
-                    Text("Choose any", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 8.dp))
+                    Text("Choose any", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 8.dp))
                 }
-                for (o in q.options) {
+                q.options.forEachIndexed { n, o ->
                     ChoiceRow(
                         multi = q.multiSelect,
                         on = picks.isChosen(i, o.label),
                         enabled = !busy,
                         onClick = { picks = picks.toggle(q, i, o.label) },
                     ) {
-                        Text(o.label, style = MaterialTheme.typography.bodyMedium, fontWeight = if (o.recommended) FontWeight.SemiBold else null)
+                        MarkdownText(
+                            "${n + 1}. " + o.label, onLink,
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = if (o.recommended) FontWeight.SemiBold else FontWeight.Medium),
+                        )
                         o.description?.takeIf { it.isNotBlank() }?.let {
-                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            MarkdownText(it, onLink, style = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurfaceVariant))
                         }
                     }
                 }
@@ -164,8 +188,9 @@ fun QuestionCard(call: ToolCall, busy: Boolean, onAnswer: (String) -> Unit) {
                     TextField(
                         value = picks.other[i].orEmpty(),
                         onValueChange = { picks = picks.typeOther(q, i, it) },
-                        placeholder = { Text("Other…") },
+                        placeholder = { Text("Other: type your own answer") },
                         enabled = !busy,
+                        textStyle = MaterialTheme.typography.bodyLarge,
                         colors = TextFieldDefaults.colors(
                             focusedContainerColor = Color.Transparent,
                             unfocusedContainerColor = Color.Transparent,
@@ -176,21 +201,28 @@ fun QuestionCard(call: ToolCall, busy: Boolean, onAnswer: (String) -> Unit) {
                 }
             }
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(top = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(Spacing.s, Alignment.End),
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(Spacing.s),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (!last) {
-                    OutlinedButton(onClick = { page = i + 1 }, enabled = !busy) { Text("Next") }
-                }
                 val complete = picks.complete(questions)
-                FilledTonalButton(onClick = { onAnswer(answerText(questions, picks)) }, enabled = !busy && complete) {
-                    Text("Submit")
+                if (!last) {
+                    OutlinedButton(onClick = { page = i + 1 }, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text("Next question") }
+                }
+                Button(
+                    onClick = { onAnswer(answerText(questions, picks)) },
+                    enabled = !busy && complete,
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag(QUESTION_SUBMIT),
+                ) {
+                    Text(if (complete || questions.size == 1) "Submit" else "Submit (${questions.indices.count { picks.answer(questions[it], it) != null }}/${questions.size})")
                 }
             }
         }
     }
 }
+
+/** [md] without markdown marks, for a one-line preview. */
+private fun plainOf(md: String): String = md.replace("**", "").replace("`", "").replace(Regex("""\[([^\]]+)]\([^)]*\)"""), "$1").lines().firstOrNull { it.isNotBlank() }.orEmpty()
 
 /** [Picks] as a list of strings: "c<index>\t<label>", "o<index>" (Other on), "t<index>\t<text>". */
 private val PicksSaver = listSaver<Picks, String>(
@@ -213,21 +245,24 @@ private val PicksSaver = listSaver<Picks, String>(
     },
 )
 
-/** Test tag of the question card. */
+/** Test tags of the question card, its question text and its Submit button. */
 const val QUESTION_CARD = "question-card"
+const val QUESTION_TEXT = "question-text"
+const val QUESTION_SUBMIT = "question-submit"
 
 /** One choice of a question: a radio button or a checkbox and its content, all one touch target. */
 @Composable
 private fun ChoiceRow(multi: Boolean, on: Boolean, enabled: Boolean, onClick: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val select = if (multi) Modifier.toggleable(value = on, enabled = enabled, role = Role.Checkbox) { onClick() }
     else Modifier.selectable(selected = on, enabled = enabled, role = Role.RadioButton, onClick = onClick)
+    val bg = if (on) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f) else Color.Transparent
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(MaterialTheme.shapes.small).then(select).padding(end = 8.dp),
+        Modifier.fillMaxWidth().padding(vertical = 2.dp).heightIn(min = 56.dp).clip(MaterialTheme.shapes.medium).background(bg).then(select).padding(end = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (multi) Checkbox(on, null, enabled = enabled, modifier = Modifier.padding(horizontal = 8.dp))
-        else RadioButton(on, null, enabled = enabled, modifier = Modifier.padding(horizontal = 8.dp))
-        Column(Modifier.weight(1f).padding(vertical = 6.dp)) { content() }
+        if (multi) Checkbox(on, null, enabled = enabled, modifier = Modifier.padding(horizontal = 12.dp))
+        else RadioButton(on, null, enabled = enabled, modifier = Modifier.padding(horizontal = 12.dp))
+        Column(Modifier.weight(1f).padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) { content() }
     }
 }
 
@@ -312,6 +347,7 @@ fun Composer(
     title: String = "Reply",
     extra: @Composable RowScope.() -> Unit = {},
     top: @Composable () -> Unit = {},
+    focus: ComposerFocus? = null,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     val canSend = enabled && !busy && value.text.isNotBlank()
@@ -361,7 +397,7 @@ fun Composer(
                 }
             }
             // The field takes the whole width; the buttons sit in a slim row under it (D52).
-            ComposerField(value, onValue, hint, enabled, onExpand = { expanded = true })
+            ComposerField(value, onValue, hint, enabled, onExpand = { expanded = true }, focus = focus)
             ComposerActions(
                 start = {
                     if (onAttach != null) IconButton(onClick = onAttach, enabled = enabled) { Icon(Icons.Default.Add, "Attach a photo") }

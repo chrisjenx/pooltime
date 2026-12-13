@@ -1,8 +1,9 @@
 //! Files a view asks for (a screenshot or mock a session points at): only from under the
-//! machine's repos, repo roots, temp dirs and its sessions' own job folders, never its home or
-//! Claude config dir at large.
+//! machine's repos, repo roots, temp dirs, its sessions' own job folders and the git work trees
+//! its running sessions work in, never its home, hidden folders or Claude config dir at large,
+//! and never a credentials file (keys, `.env`, `.ssh/`, …) wherever it is.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::config::{expand_home, AgentConfig};
 use crate::fleet::claude::jobfiles::job_path;
@@ -12,10 +13,16 @@ pub const MAX_FILE: u64 = 25 << 20;
 
 /// Folders files may come from, as configured (resolved when read).
 pub fn roots(cfg: &AgentConfig) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = cfg.all_repos().values().map(|p| expand_home(p)).collect();
-    roots.extend(cfg.repo_roots.iter().map(|r| expand_home(r)));
+    let mut roots = repo_roots(cfg);
     roots.push(std::env::temp_dir());
     roots.push(PathBuf::from("/tmp"));
+    roots
+}
+
+/// The configured repos and repo roots (as configured, resolved when read).
+pub fn repo_roots(cfg: &AgentConfig) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = cfg.all_repos().values().map(|p| expand_home(p)).collect();
+    roots.extend(cfg.repo_roots.iter().map(|r| expand_home(r)));
     roots
 }
 
@@ -45,59 +52,340 @@ pub fn job_roots<'a>(
         .collect()
 }
 
-/// The content of the regular file at `path` when it lies under one of `roots` (symlinks
-/// resolved on both sides) and is at most [`MAX_FILE`].
+/// The git work trees (resolved) holding the working folders of the sessions running on this
+/// machine now (`cwd`, and the folder each was started in), where a session writes its mocks and
+/// designs. The root is the work tree's top level (per `toplevel`, normally [`git_toplevel`]),
+/// not the folder itself, and it counts only when it is:
+/// - strictly inside `home`, under a first folder that is neither hidden (`.ssh`, `.config`,
+///   `.claude*`, …) nor `Library`, or inside one of `repos` (the configured repos and roots);
+/// - not `home`, `/` or a folder above home, and not inside or holding one of `protected`, nor
+///   `~/.pooltime`, `~/.codex` or any `~/.claude*` profile;
+/// - not under `/dev`, `/proc` or `/sys`.
+///
+/// A folder outside a git work tree is never a root, nor is anything when `home` is unknown.
+/// Symlinks are resolved before those checks, on the folder and on the top level.
+pub fn session_roots<'a>(
+    folders: impl IntoIterator<Item = &'a str>,
+    home: Option<&Path>,
+    repos: &[PathBuf],
+    protected: &[PathBuf],
+    toplevel: impl Fn(&Path) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let Some(home) = home.and_then(|h| h.canonicalize().ok()) else {
+        return Vec::new();
+    };
+    if home.parent().is_none() {
+        return Vec::new();
+    }
+    let resolve = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let repos: Vec<PathBuf> = repos.iter().filter_map(|r| r.canonicalize().ok()).collect();
+    // A protected entry that is home or above it would hold every folder; files directly in
+    // home are never under a root anyway (each root is strictly inside a folder in home).
+    let protected: Vec<PathBuf> = protected
+        .iter()
+        .map(|p| resolve(p))
+        .chain([home.join(".pooltime"), home.join(".codex")].map(|p| resolve(&p)))
+        .filter(|p| p.is_absolute() && !home.starts_with(p))
+        .collect();
+    let allowed = |top: &Path| {
+        // Under home, the first folder decides (whatever the configured roots say); elsewhere
+        // only a configured repo or root does.
+        let placed = match top.strip_prefix(&home) {
+            Ok(rest) => match rest.components().next() {
+                Some(Component::Normal(first)) => {
+                    let first = first.to_string_lossy();
+                    !first.starts_with('.') && !first.eq_ignore_ascii_case("Library")
+                }
+                _ => false,
+            },
+            Err(_) => repos.iter().any(|r| top.starts_with(r)),
+        };
+        placed
+            && top.parent().is_some()
+            && !home.starts_with(top)
+            && !special(top)
+            && !protected
+                .iter()
+                .any(|p| top.starts_with(p) || p.starts_with(top))
+    };
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for folder in folders {
+        if folder.is_empty() || !Path::new(folder).is_absolute() {
+            continue;
+        }
+        let Ok(real) = Path::new(folder).canonicalize() else {
+            continue;
+        };
+        if seen.contains(&real) || !real.is_dir() || !allowed(&real) {
+            continue;
+        }
+        seen.push(real.clone());
+        let Some(top) = toplevel(&real).and_then(|t| t.canonicalize().ok()) else {
+            continue;
+        };
+        if real.starts_with(&top) && top.is_dir() && allowed(&top) && !out.contains(&top) {
+            out.push(top);
+        }
+    }
+    out
+}
+
+/// The top level of the git work tree `dir` is in (`git rev-parse --show-toplevel`, local only),
+/// or `None` outside one.
+pub fn git_toplevel(dir: &Path) -> Option<PathBuf> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let top = String::from_utf8(out.stdout).ok()?;
+    let top = top.trim_end_matches(['\n', '\r']);
+    (!top.is_empty()).then(|| PathBuf::from(top))
+}
+
+/// Kernel and device trees, never read from whatever the roots say.
+fn special(p: &Path) -> bool {
+    ["/dev", "/proc", "/sys"].iter().any(|s| p.starts_with(s))
+}
+
+/// Folders whose content is never sent, wherever they are.
+const SENSITIVE_DIRS: [&str; 7] = [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    "keychains",
+];
+/// File names never sent (unless they end `.example`, `.sample` or `.template`).
+const SENSITIVE_NAMES: [&str; 5] = [".netrc", ".git-credentials", ".npmrc", ".pypirc", ".env"];
+
+/// Whether `p` names (or lies in) a credentials file or folder: a component in
+/// [`SENSITIVE_DIRS`], a file name in [`SENSITIVE_NAMES`] or `.env.*`, a key or certificate
+/// (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `*.keychain*`), or
+/// a git repo's `config`. Case is ignored, as on macOS's file system.
+pub fn sensitive(p: &Path) -> bool {
+    let names: Vec<String> = p
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if names.iter().any(|n| SENSITIVE_DIRS.contains(&n.as_str())) {
+        return true;
+    }
+    let Some(name) = names.last() else {
+        return false;
+    };
+    let in_git = names[..names.len() - 1].iter().any(|n| n == ".git");
+    let example = [".example", ".sample", ".template"]
+        .iter()
+        .any(|e| name.ends_with(e));
+    let secret_name =
+        (SENSITIVE_NAMES.contains(&name.as_str()) || name.starts_with(".env.")) && !example;
+    let key = [".pem", ".key", ".p12", ".pfx"]
+        .iter()
+        .any(|e| name.ends_with(e))
+        || ["id_rsa", "id_ed25519", "id_ecdsa"]
+            .iter()
+            .any(|k| name.starts_with(k))
+        || name.contains(".keychain");
+    secret_name || key || (in_git && name == "config")
+}
+
+/// `Err` for a path that must not be sent whatever the roots: a sensitive file, or one under
+/// `/dev`, `/proc` or `/sys`.
+fn guard(p: &Path, shown: &str) -> Result<(), String> {
+    if sensitive(p) {
+        return Err(format!("refused: sensitive file {shown}"));
+    }
+    if special(p) {
+        return Err(format!("refused: {shown} is a device or kernel file"));
+    }
+    Ok(())
+}
+
+/// `roots`, resolved (missing ones left out).
+fn resolved(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots.iter().filter_map(|r| r.canonicalize().ok()).collect()
+}
+
+/// The folder directly in `home` that holds `p` when it is hidden (`.claude`, `.pooltime`,
+/// `.ssh`, …) or `Library`: config and credentials live there.
+fn private_top(p: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let home = home?;
+    let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let first = p.strip_prefix(&home).ok()?.components().next()?;
+    let name = first.as_os_str().to_string_lossy();
+    (name.starts_with('.') || name.eq_ignore_ascii_case("Library")).then(|| home.join(first))
+}
+
+/// Whether `p` lies under one of `roots` (resolved). Inside a hidden folder of home (or
+/// `~/Library`) only a root inside that folder counts (a session's job folder), never a broad one
+/// such as a repo root configured as `~`, which would otherwise expose Claude's credentials or
+/// pooltime's agent config.
+fn covered(roots: &[PathBuf], p: &Path, home: Option<&Path>) -> bool {
+    let top = private_top(p, home);
+    roots
+        .iter()
+        .any(|r| p.starts_with(r) && top.as_ref().is_none_or(|t| r.starts_with(t)))
+}
+
+/// `path` with a leading `~` (alone or as `~/…`) replaced by `home`: transcripts show paths that
+/// way, and a view can't know this machine's home.
+fn expand_tilde(path: &str, home: Option<&Path>) -> PathBuf {
+    match (path, home) {
+        ("~", Some(home)) => home.to_path_buf(),
+        (p, Some(home)) if p.starts_with("~/") => home.join(&p[2..]),
+        (p, _) => PathBuf::from(p),
+    }
+}
+
+/// The content of the regular file at `path` (`~/…` meaning this machine's home) when it lies
+/// under one of `roots` (symlinks resolved on both sides), is not [`sensitive`], and is at most
+/// [`MAX_FILE`]. The file is opened once, without following a final symlink or blocking on a
+/// pipe, and the checks are made again on where the open file really is.
 pub fn read(roots: &[PathBuf], path: &str) -> Result<Vec<u8>, String> {
+    read_in(roots, path, crate::config::home_dir().as_deref())
+}
+
+fn read_in(roots: &[PathBuf], path: &str, home: Option<&Path>) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
     let refuse =
         || format!("{path} is not under this machine's repos, temp folders or session job folders");
-    let real = Path::new(path)
+    let too_big = |len: u64| {
+        format!(
+            "{path} is {} MiB; the limit is {} MiB",
+            len >> 20,
+            MAX_FILE >> 20
+        )
+    };
+    let given = expand_tilde(path, home);
+    guard(&given, path)?;
+    let real = given
         .canonicalize()
         .map_err(|_| format!("no file at {path}"))?;
-    let allowed = roots
-        .iter()
-        .filter_map(|r| r.canonicalize().ok())
-        .any(|r| real.starts_with(&r));
-    if !allowed {
-        return Err(refuse());
-    }
-    let meta = std::fs::metadata(&real).map_err(|e| e.to_string())?;
+    let roots = resolved(roots);
+    let check = |p: &Path| {
+        guard(p, path)?;
+        if covered(&roots, p, home) {
+            Ok(())
+        } else {
+            Err(refuse())
+        }
+    };
+    check(&real)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&real)
+        .map_err(|_| format!("no file at {path}"))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err(format!("{path} is not a file"));
     }
     if meta.len() > MAX_FILE {
-        return Err(format!(
-            "{path} is {} MiB; the limit is {} MiB",
-            meta.len() >> 20,
-            MAX_FILE >> 20
-        ));
+        return Err(too_big(meta.len()));
     }
-    std::fs::read(&real).map_err(|e| e.to_string())
+    let opened = fd_path(&file).ok_or_else(|| format!("can't tell where {path} is"))?;
+    check(&opened)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(too_big(bytes.len() as u64));
+    }
+    Ok(bytes)
+}
+
+/// Where the open `file` really is, per the kernel.
+#[cfg(target_os = "macos")]
+fn fd_path(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+    let mut buf = vec![0u8; libc::MAXPATHLEN as usize];
+    // SAFETY: F_GETPATH writes at most MAXPATHLEN bytes, NUL-terminated, into `buf`.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if rc == -1 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0)?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
+}
+
+/// Where the open `file` really is, per the kernel.
+#[cfg(target_os = "linux")]
+fn fd_path(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::unix::io::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+/// Elsewhere the open file's path can't be checked, so nothing is sent.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn fd_path(_file: &std::fs::File) -> Option<PathBuf> {
+    None
 }
 
 /// Most paths [`list`] returns.
 pub const MAX_LISTED: usize = 200;
 /// Most paths looked at in one listing.
 const MAX_SCANNED: usize = 50_000;
+/// How deep a listing outside a git repo goes.
+const MAX_DEPTH: usize = 12;
+/// Folders a listing outside a git repo doesn't go into (besides hidden ones): build output,
+/// dependencies and macOS's `Library`.
+const SKIPPED_DIRS: [&str; 6] = [
+    "node_modules",
+    "target",
+    "__pycache__",
+    "Pods",
+    "DerivedData",
+    "Library",
+];
 
-/// Paths (relative to `dir`, which must lie under one of `roots`) whose path contains `query`
-/// (case-insensitive), shortest first: git's tracked and untracked-but-not-ignored files, or a
-/// capped walk outside a repo.
+/// Paths (relative to `dir`, which must lie under one of `roots`; `~/…` meaning this machine's
+/// home) whose path contains `query` (case-insensitive), shortest first: git's tracked and
+/// untracked-but-not-ignored files, or a capped walk outside a repo. [`sensitive`] paths are
+/// left out, and a sensitive `dir` is refused.
 pub fn list(roots: &[PathBuf], dir: &str, query: &str) -> Result<Vec<String>, String> {
-    let real = Path::new(dir)
+    list_in(roots, dir, query, crate::config::home_dir().as_deref())
+}
+
+fn list_in(
+    roots: &[PathBuf],
+    dir: &str,
+    query: &str,
+    home: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let given = expand_tilde(dir, home);
+    guard(&given, dir)?;
+    let real = given
         .canonicalize()
         .map_err(|_| format!("no folder at {dir}"))?;
-    let allowed = roots
-        .iter()
-        .filter_map(|r| r.canonicalize().ok())
-        .any(|r| real.starts_with(&r));
+    guard(&real, dir)?;
+    let allowed = covered(&resolved(roots), &real, home);
     if !allowed || !real.is_dir() {
         return Err(format!("{dir} is not under this machine's repos"));
     }
-    let all = git_files(&real).unwrap_or_else(|| walk(&real));
+    let all = git_files(&real).unwrap_or_else(|| walk(&real, MAX_SCANNED));
     let q = query.to_lowercase();
     let mut hits: Vec<String> = all
         .into_iter()
-        .filter(|p| p.to_lowercase().contains(&q))
+        .filter(|p| p.to_lowercase().contains(&q) && !sensitive(Path::new(p)))
         .collect();
     hits.sort_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
     hits.truncate(MAX_LISTED);
@@ -122,24 +410,33 @@ fn git_files(dir: &Path) -> Option<Vec<String>> {
     })
 }
 
-fn walk(dir: &Path) -> Vec<String> {
+/// The files under `dir`, looking at no more than `max_scanned` entries (folders included) and
+/// [`MAX_DEPTH`] folders deep, skipping hidden, [`SKIPPED_DIRS`] and sensitive folders and not
+/// following symlinks.
+fn walk(dir: &Path, max_scanned: usize) -> Vec<String> {
     let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
+    let mut scanned = 0usize;
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((d, depth)) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else {
             continue;
         };
         for e in rd.flatten() {
-            if out.len() >= MAX_SCANNED {
+            scanned += 1;
+            if scanned > max_scanned {
                 return out;
             }
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || name == "node_modules" || name == "target" {
+            if name.starts_with('.') || SKIPPED_DIRS.contains(&name.as_str()) {
                 continue;
             }
             let p = e.path();
             match e.file_type() {
-                Ok(t) if t.is_dir() => stack.push(p),
+                Ok(t) if t.is_dir() => {
+                    if depth + 1 < MAX_DEPTH && !sensitive(Path::new(&name)) {
+                        stack.push((p, depth + 1));
+                    }
+                }
                 Ok(t) if t.is_file() => {
                     if let Ok(rel) = p.strip_prefix(dir) {
                         out.push(rel.to_string_lossy().into_owned());
@@ -263,5 +560,517 @@ mod tests {
         assert!(job_roots(&cfg, ["home", "alias"]).is_empty());
         let roots = job_roots(&cfg, ["home"]);
         assert!(read(&roots, &s(&cfg.join("jobs/home/.credentials.json"))).is_err());
+    }
+
+    #[test]
+    fn a_tilde_path_means_this_machines_home() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let repo = home.join("src/app");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("mock.html"), b"<p>").unwrap();
+        std::fs::write(home.join("notes.txt"), b"no").unwrap();
+        let roots = vec![repo.clone()];
+        let h = Some(home.as_path());
+        assert_eq!(read_in(&roots, "~/src/app/mock.html", h).unwrap(), b"<p>");
+        // The same root checks apply afterwards.
+        let err = read_in(&roots, "~/notes.txt", h).unwrap_err();
+        assert!(err.starts_with("~/notes.txt is not under"));
+        assert!(read_in(&roots, "~/src/app/../../notes.txt", h).is_err());
+        assert!(read_in(&roots, "~", h).is_err());
+        // Only a leading `~/` or a bare `~` is expanded.
+        assert!(read_in(&roots, "~src/app/mock.html", h).is_err());
+        assert!(read_in(&roots, "~/src/app/mock.html", None).is_err());
+        assert_eq!(
+            list_in(&roots, "~/src/app", "mock", h).unwrap(),
+            ["mock.html"]
+        );
+        assert_eq!(expand_tilde("~", h), home);
+        assert_eq!(expand_tilde("/x/~/y", h), PathBuf::from("/x/~/y"));
+    }
+
+    /// A home holding a project folder, a plain folder, a Claude config dir, pooltime's own
+    /// folder and the folders no session root may be: credentials, settings, another Claude
+    /// profile, Codex.
+    fn home_dir() -> (tempfile::TempDir, PathBuf, Vec<PathBuf>) {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        for sub in [
+            "src/app/design",
+            "git/notes",
+            ".claude/projects",
+            ".claude-x/projects",
+            ".pooltime/fleet",
+            ".codex",
+            ".ssh",
+            ".aws",
+            ".config/gh",
+            "Library/Keychains",
+        ] {
+            std::fs::create_dir_all(home.join(sub)).unwrap();
+        }
+        let protected = vec![home.join(".claude"), home.join(".pooltime")];
+        (d, home, protected)
+    }
+
+    /// `src/app` is a git work tree; nothing else is.
+    fn app_tree(home: &Path) -> impl Fn(&Path) -> Option<PathBuf> {
+        let app = home.join("src/app").canonicalize().unwrap();
+        move |p: &Path| p.starts_with(&app).then(|| app.clone())
+    }
+
+    /// Every folder is a work tree of its own, so only where it is decides.
+    fn every_tree(p: &Path) -> Option<PathBuf> {
+        Some(p.to_path_buf())
+    }
+
+    #[test]
+    fn a_sessions_work_tree_is_a_root() {
+        let (_d, home, protected) = home_dir();
+        let app = home.join("src/app");
+        std::fs::write(app.join("design/mock.html"), b"<p>").unwrap();
+        let (cwd, project) = (s(&app.join("design")), s(&app));
+        let roots = session_roots(
+            [cwd.as_str(), project.as_str()],
+            Some(&home),
+            &[],
+            &protected,
+            app_tree(&home),
+        );
+        // Both folders are in one work tree: its top level is the one root.
+        assert_eq!(roots, [app.canonicalize().unwrap()]);
+        let mock = app.join("design/mock.html");
+        assert_eq!(read_in(&roots, &s(&mock), None).unwrap(), b"<p>");
+    }
+
+    #[test]
+    fn folders_outside_home_or_in_hidden_folders_are_never_session_roots() {
+        let (d, home, protected) = home_dir();
+        for sub in ["etc", "Library"] {
+            std::fs::create_dir_all(d.path().join(sub)).unwrap();
+        }
+        let refused = [
+            "/etc".to_owned(),
+            "/Library".to_owned(),
+            "/dev".to_owned(),
+            "/".to_owned(),
+            s(&d.path().join("etc")),
+            s(&d.path().join("Library")),
+            s(d.path()),
+            s(&home),
+            s(&home.join("src/..")),
+            s(&home.join(".ssh")),
+            s(&home.join(".aws")),
+            s(&home.join(".config")),
+            s(&home.join(".config/gh")),
+            s(&home.join("Library")),
+            s(&home.join("Library/Keychains")),
+            s(&home.join(".claude")),
+            s(&home.join(".claude/projects")),
+            s(&home.join(".claude-x")),
+            s(&home.join(".claude-x/projects")),
+            s(&home.join(".pooltime/fleet")),
+            s(&home.join(".codex")),
+            String::new(),
+            "relative/dir".to_owned(),
+            s(&home.join("missing")),
+        ];
+        for f in &refused {
+            let got = session_roots([f.as_str()], Some(&home), &[], &protected, every_tree);
+            assert!(got.is_empty(), "{f} was accepted as {got:?}");
+        }
+        // Without a known home nothing is accepted.
+        let app = s(&home.join("src/app"));
+        assert!(session_roots([app.as_str()], None, &[], &protected, every_tree).is_empty());
+    }
+
+    #[test]
+    fn a_folder_outside_a_work_tree_or_in_one_at_home_is_not_a_session_root() {
+        let (_d, home, protected) = home_dir();
+        let notes = s(&home.join("git/notes"));
+        let git = s(&home.join("git"));
+        // `~/git` and `~/git/notes` are in no work tree.
+        let none = |_: &Path| None;
+        assert!(session_roots(
+            [git.as_str(), notes.as_str()],
+            Some(&home),
+            &[],
+            &protected,
+            none
+        )
+        .is_empty());
+        // A home that is itself a work tree doesn't make its folders roots.
+        let h = home.canonicalize().unwrap();
+        let at_home = move |_: &Path| Some(h.clone());
+        assert!(session_roots([notes.as_str()], Some(&home), &[], &protected, at_home).is_empty());
+        // Nor does a top level in a hidden folder, or one that doesn't hold the folder.
+        for top in [home.join(".ssh"), home.join("src/app")] {
+            let t = top.clone();
+            let got = session_roots(
+                [notes.as_str()],
+                Some(&home),
+                &[],
+                &protected,
+                move |_: &Path| Some(t.clone()),
+            );
+            assert!(got.is_empty(), "{top:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn protected_folders_hold_back_session_roots_but_home_as_one_does_not() {
+        let (d, home, _) = home_dir();
+        let app = s(&home.join("src/app"));
+        // A folder holding the config dir (here one outside home, in a configured root) is
+        // refused.
+        let outside = d.path().join("cfgparent");
+        std::fs::create_dir_all(outside.join("claude")).unwrap();
+        let repos = vec![d.path().to_path_buf()];
+        let prot = vec![outside.join("claude")];
+        assert!(session_roots(
+            [s(&outside).as_str()],
+            Some(&home),
+            &repos,
+            &prot,
+            every_tree
+        )
+        .is_empty());
+        // A folder outside home in a configured root is a root.
+        let roots = session_roots(
+            [s(&outside.join("claude")).as_str()],
+            Some(&home),
+            &repos,
+            &[],
+            every_tree,
+        );
+        assert_eq!(roots.len(), 1);
+        // A configured root of home itself doesn't open its hidden folders.
+        let repos = vec![home.clone()];
+        for f in [".ssh", ".pooltime/fleet", ".codex", ".claude-x"] {
+            let f = s(&home.join(f));
+            assert!(session_roots([f.as_str()], Some(&home), &repos, &[], every_tree).is_empty());
+        }
+        // A state dir (or `POOLTIME_HOME`) that is home itself, or above it, protects nothing
+        // more, rather than everything.
+        let prot = vec![home.clone(), PathBuf::from("/"), d.path().join("elsewhere")];
+        let roots = session_roots([app.as_str()], Some(&home), &[], &prot, app_tree(&home));
+        assert_eq!(roots.len(), 1);
+    }
+
+    #[test]
+    fn a_symlink_to_home_or_a_hidden_folder_is_not_a_session_root() {
+        let (_d, home, protected) = home_dir();
+        let app = home.join("src/app");
+        std::os::unix::fs::symlink(&home, app.join("up")).unwrap();
+        std::os::unix::fs::symlink(home.join(".claude"), app.join("cfg")).unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh"), app.join("keys")).unwrap();
+        std::os::unix::fs::symlink("/etc", app.join("etc")).unwrap();
+        std::os::unix::fs::symlink(&app, home.join("app-link")).unwrap();
+        for f in ["up", "cfg", "keys", "etc", "design/../up"] {
+            let f = s(&app.join(f));
+            let got = session_roots([f.as_str()], Some(&home), &[], &protected, every_tree);
+            assert!(got.is_empty(), "{f} was accepted");
+        }
+        // A top level that is a link to a hidden folder is resolved, then refused.
+        let link = app.join("keys");
+        let got = session_roots(
+            [s(&app).as_str()],
+            Some(&home),
+            &[],
+            &protected,
+            move |_: &Path| Some(link.clone()),
+        );
+        assert!(got.is_empty());
+        // A link to a normal folder counts as the work tree it is in.
+        let roots = session_roots(
+            [s(&home.join("app-link")).as_str()],
+            Some(&home),
+            &[],
+            &protected,
+            app_tree(&home),
+        );
+        assert_eq!(roots, [app.canonicalize().unwrap()]);
+        // So does everything through a home that is a link.
+        let home_link = home.parent().unwrap().join("home-link");
+        std::os::unix::fs::symlink(&home, &home_link).unwrap();
+        let roots = session_roots(
+            [s(&home_link.join("src/app/design")).as_str()],
+            Some(&home_link),
+            &[],
+            &protected,
+            app_tree(&home),
+        );
+        assert_eq!(roots, [app.canonicalize().unwrap()]);
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn a_real_git_work_tree_is_found_and_one_at_home_is_refused() {
+        let (_d, home, protected) = home_dir();
+        let app = home.join("src/app");
+        if !git(&app, &["init", "-q"]) {
+            eprintln!("git is not available; skipped");
+            return;
+        }
+        let design = s(&app.join("design"));
+        let roots = session_roots(
+            [design.as_str()],
+            Some(&home),
+            &[],
+            &protected,
+            git_toplevel,
+        );
+        assert_eq!(roots, [app.canonicalize().unwrap()]);
+        // Outside any work tree there is no top level.
+        let notes = s(&home.join("git/notes"));
+        assert!(
+            session_roots([notes.as_str()], Some(&home), &[], &protected, git_toplevel).is_empty()
+        );
+        // A home that is a work tree is never the root of a plain folder in it.
+        assert!(git(&home, &["init", "-q"]));
+        assert_eq!(
+            git_toplevel(&home.join("git/notes")).map(|t| t.canonicalize().unwrap()),
+            Some(home.canonicalize().unwrap())
+        );
+        assert!(
+            session_roots([notes.as_str()], Some(&home), &[], &protected, git_toplevel).is_empty()
+        );
+        // The nested work tree still is one.
+        let roots = session_roots(
+            [design.as_str()],
+            Some(&home),
+            &[],
+            &protected,
+            git_toplevel,
+        );
+        assert_eq!(roots, [app.canonicalize().unwrap()]);
+    }
+
+    /// A repo root and its files.
+    fn repo_with(files: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        for f in files {
+            let p = repo.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        }
+        (d, repo)
+    }
+
+    const SENSITIVE: [&str; 27] = [
+        ".ssh/id_x",
+        ".SSH/notes.txt",
+        ".gnupg/pubring.kbx",
+        ".aws/credentials",
+        ".azure/config.json",
+        ".kube/config",
+        ".docker/config.json",
+        "Keychains/login.db",
+        ".netrc",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        ".env",
+        ".ENV",
+        ".env.local",
+        ".env.production",
+        "certs/server.pem",
+        "tls.key",
+        "cert.p12",
+        "cert.pfx",
+        "id_rsa",
+        "id_rsa.pub",
+        "id_ed25519",
+        "id_ecdsa_sk",
+        "login.keychain-db",
+        ".git/config",
+        ".git/modules/sub/config",
+    ];
+
+    #[test]
+    fn a_root_of_home_never_opens_its_hidden_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        for f in [
+            ".claude/.credentials.json",
+            ".claude/jobs/j1/mock.html",
+            ".pooltime/fleet/agent.toml",
+            "Library/Preferences/x.plist",
+            "src/app/page.html",
+        ] {
+            let p = home.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x").unwrap();
+        }
+        // A repo root configured as `~`, plus one session's job folder.
+        let roots = vec![home.clone(), home.join(".claude/jobs/j1")];
+        let h = Some(home.as_path());
+        for f in [
+            "~/.claude/.credentials.json",
+            "~/.pooltime/fleet/agent.toml",
+            "~/Library/Preferences/x.plist",
+        ] {
+            assert!(read_in(&roots, f, h).is_err(), "{f}");
+        }
+        assert!(list_in(&roots, "~/.claude", "", h).is_err());
+        assert_eq!(read_in(&roots, "~/src/app/page.html", h).unwrap(), b"x");
+        assert_eq!(
+            read_in(&roots, "~/.claude/jobs/j1/mock.html", h).unwrap(),
+            b"x"
+        );
+    }
+
+    #[test]
+    fn sensitive_files_are_refused_under_any_root() {
+        let (_d, repo) = repo_with(&SENSITIVE);
+        let roots = vec![repo.clone()];
+        for f in SENSITIVE {
+            let err = read_in(&roots, &s(&repo.join(f)), None).unwrap_err();
+            assert!(err.starts_with("refused: sensitive file"), "{f}: {err}");
+        }
+        // Before looking whether it is there.
+        let err = read_in(&roots, "~/.ssh/id_ed25519", Some(&repo)).unwrap_err();
+        assert!(err.starts_with("refused: sensitive file"), "{err}");
+        let err = read_in(&roots, &s(&repo.join(".aws/missing")), None).unwrap_err();
+        assert!(err.starts_with("refused: sensitive file"), "{err}");
+        // Through a link too.
+        std::os::unix::fs::symlink(repo.join(".ssh/id_x"), repo.join("shot.png")).unwrap();
+        let err = read_in(&roots, &s(&repo.join("shot.png")), None).unwrap_err();
+        assert!(err.starts_with("refused: sensitive file"), "{err}");
+    }
+
+    #[test]
+    fn look_alikes_and_examples_are_read() {
+        let ok = [
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            ".environment",
+            "config",
+            "src/config",
+            "keys.md",
+            "docs/ssh.md",
+            ".gitignore",
+        ];
+        let (_d, repo) = repo_with(&ok);
+        let roots = vec![repo.clone()];
+        for f in ok {
+            assert_eq!(
+                read_in(&roots, &s(&repo.join(f)), None).unwrap(),
+                b"x",
+                "{f}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_kernel_and_special_files_are_refused() {
+        let (_d, repo) = repo_with(&["a.txt"]);
+        let all = vec![PathBuf::from("/"), repo.clone()];
+        for f in [
+            "/dev/null",
+            "/dev/zero",
+            "/dev/fd/0",
+            "/proc/self/environ",
+            "/sys/x",
+        ] {
+            assert!(read_in(&all, f, None).is_err(), "{f}");
+        }
+        assert!(read_in(&all, "/dev/zero", None)
+            .unwrap_err()
+            .starts_with("refused:"));
+        std::os::unix::fs::symlink("/dev/zero", repo.join("zero.png")).unwrap();
+        let err = read_in(&all, &s(&repo.join("zero.png")), None).unwrap_err();
+        assert!(err.starts_with("refused:"), "{err}");
+        // A named pipe is neither waited on nor read.
+        let fifo = repo.join("pipe.png");
+        let c = std::ffi::CString::new(s(&fifo)).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let err = read_in(std::slice::from_ref(&repo), &s(&fifo), None).unwrap_err();
+        assert!(err.ends_with("is not a file"), "{err}");
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_refused() {
+        let (_d, repo) = repo_with(&["big.bin"]);
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(repo.join("big.bin"))
+            .unwrap();
+        f.set_len(MAX_FILE + 1).unwrap();
+        let err =
+            read_in(std::slice::from_ref(&repo), &s(&repo.join("big.bin")), None).unwrap_err();
+        assert!(err.contains("the limit is 25 MiB"), "{err}");
+        f.set_len(MAX_FILE).unwrap();
+        let got = read_in(std::slice::from_ref(&repo), &s(&repo.join("big.bin")), None).unwrap();
+        assert_eq!(got.len() as u64, MAX_FILE);
+    }
+
+    #[test]
+    fn an_open_files_path_is_where_it_really_is() {
+        let (_d, repo) = repo_with(&["a.txt"]);
+        let real = repo.join("a.txt").canonicalize().unwrap();
+        let f = std::fs::File::open(&real).unwrap();
+        assert_eq!(fd_path(&f).unwrap(), real);
+    }
+
+    #[test]
+    fn listings_leave_out_sensitive_files_and_refuse_sensitive_folders() {
+        let (_d, repo) = repo_with(&[
+            "src/main.rs",
+            "server.pem",
+            "secrets/id_rsa",
+            "Keychains/login.db",
+            ".ssh/id_x",
+        ]);
+        let roots = vec![repo.clone()];
+        let got = list_in(&roots, &s(&repo), "", None).unwrap();
+        assert_eq!(got, ["src/main.rs"]);
+        for dir in [".ssh", "Keychains"] {
+            let err = list_in(&roots, &s(&repo.join(dir)), "", None).unwrap_err();
+            assert!(err.starts_with("refused: sensitive file"), "{dir}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_walk_is_capped_in_depth_entries_and_heavy_folders() {
+        let deep: String = (0..MAX_DEPTH + 2).map(|i| format!("d{i}/")).collect();
+        let (_d, repo) = repo_with(&[
+            "top.txt",
+            "d0/d1/near.txt",
+            &format!("{deep}far.txt"),
+            "Library/Caches/x.txt",
+            "Pods/p.txt",
+            "__pycache__/c.pyc",
+        ]);
+        let got = walk(&repo, MAX_SCANNED);
+        assert!(got.contains(&"top.txt".to_owned()));
+        assert!(got.contains(&"d0/d1/near.txt".to_owned()));
+        assert!(!got.iter().any(|p| p.ends_with("far.txt")), "{got:?}");
+        for skipped in ["Library/", "Pods/", "__pycache__/"] {
+            assert!(!got.iter().any(|p| p.starts_with(skipped)), "{got:?}");
+        }
+        // Folders count toward the entries looked at.
+        let wide = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            std::fs::create_dir_all(wide.path().join(format!("e{i}"))).unwrap();
+            std::fs::write(wide.path().join(format!("e{i}/f")), b"").unwrap();
+        }
+        assert_eq!(walk(wide.path(), MAX_SCANNED).len(), 20);
+        assert!(walk(wide.path(), 20).is_empty());
+        assert!(walk(wide.path(), 25).len() < 20);
     }
 }

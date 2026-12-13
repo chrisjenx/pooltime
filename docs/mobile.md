@@ -91,6 +91,27 @@ the iOS edge swipe. `apps/mobile/tools/back_walk.sh` walks it on a folded foldab
 
 Swipe a session row right to pin or unpin it, left to stop it.
 
+### Linked files
+
+A path in a session (markdown, a tool call, command output, a question) is a link: absolute,
+`~/…`, `file://…`, relative to the session's folder, quoted or with escaped spaces. The file comes
+from the session's machine (`GET /fleet/v1/files/{machine}`, at most 25 MiB, from a registered repo
+or the session's own git work tree; see [fleet.md](fleet.md)). Keys, credentials and `.env` files
+are refused ("refused: sensitive file"), by the agent and by the app before it asks. HTML opens as
+a page with its stylesheets, images and fonts inlined, but only files inside the page's own folder
+(not dotfiles, not secrets, not absolute paths elsewhere), and nothing loaded from the network.
+Scripts stay off unless turned on from the menu; while they run, a web link the page opens is shown
+in full and opens only after you confirm (a script could write what it read into it). WebRTC is
+switched off for the page's scripts as far as the web view allows (a content security policy does
+not cover it everywhere). On iOS the page's storage lasts only as long as the view. Source shows
+the markup. SVG, images, PDF, markdown and code show as themselves; design files and other binaries
+get a card with Open with… and Share. A 429 from a proxy's rate limit is retried after the wait it
+asks for (up to a minute; seconds or a date).
+
+A session opens on the copy of its conversation kept from last time (its newest 150 entries, up to
+30 sessions), stored unencrypted in the app's private cache like the session list, and removed
+with the copies of files handed to other apps when the phone leaves the fleet.
+
 ## Large screens and foldables
 
 On a tablet, an unfolded foldable or a phone in landscape, the list and the open session (or chat)
@@ -178,9 +199,13 @@ stops following it and a button jumps back to the latest.
 
 The Pool tab is fetched when you open it and on pull to refresh (the pool does not push its
 status). With **Notify when a session waits for you** on (Settings), a session that starts asking a
-question raises a notification while the app is open; tapping it opens the session. With remote push
-set up ([push.md](push.md)) the fleet server also notifies the phone when the app is closed;
-Settings shows whether push is registered.
+question is announced without getting in the way: while the app is in the foreground (any screen,
+split screen too) there is no system notification, only a haptic tick and a short "… needs you"
+banner with Open (nothing for the session on screen). The live list only runs while the app is
+open, so notifications on a closed app or a locked phone come from remote push
+([push.md](push.md)): the fleet server notifies the phone, a push that arrives while the app is
+open is not shown, and coming back to the app clears the notifications of sessions that no longer
+wait. Settings shows whether push is registered.
 
 | Pool (iOS) | Accounts (iOS) | Pool (Android) | A session starts waiting (Android) | The notification |
 |---|---|---|---|---|
@@ -216,5 +241,6 @@ Options listed in text, as chips (Android):
 ## Known gaps
 
 - **Remote push needs your own Firebase project** ([push.md](push.md)); without it the app notices
-  sessions that start waiting only while it is open.
+  sessions that start waiting only while it is open, and then with an in-app banner, not a
+  notification.
 - No live terminal attach (the terminal view's `Enter`): reply covers answering a waiting session.

@@ -268,6 +268,19 @@ The screen copies Claude Code's agent view: a header, the session list, a
 machine tag. The right of the hint line says where the next new session runs
 (`on any machine · ctrl+o`, or a machine and project).
 
+Beside "New sessions: …" the header shows the pool: accounts by state, the time to empty from
+the runway forecast, the week's usage and the mean 5-hour usage, for example
+`pool 6 subs: 1 billing · 5 ok · runway ok · week ▰▰▱▱▱ 30% · 5h 12%`. These are the same
+numbers as `pooltime status` and the MCP `pool_health` and `pool_usage` tools. The accounts turn
+rose when one needs signing in again. A part turns amber when capacity is low: the week 90% used,
+no account ready, or the pool running out before its reset. On a narrow terminal the 5-hour
+usage goes first, then the weekly usage shortens and goes, then the runway; the line never wraps.
+The pool is the fleet server's when the view's token is an admin's and the server runs inside a
+pool (`/fleet/v1/pool/…`). Otherwise it is the daemon on this machine, read with the management
+key in its pooltime home. With neither, the line is left out. The view asks again every 30 s in
+the background and keeps the last value when a read fails. `pool_status = false` in the view's
+`view.toml` (in the fleet folder) turns the line off.
+
 ### List modes
 
 `Ctrl+S` cycles through three screens:
@@ -309,7 +322,7 @@ the Working group. The phone app groups and counts sessions the same way.
 
 | Key | Does |
 |---|---|
-| `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` | move |
+| `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` | move (in a prompt or quick reply of more than one row, `↑`/`↓` move the cursor between rows first, see below) |
 | `Enter`, `→` | open the session (on a group header, `Enter` folds or unfolds it) |
 | `←` on an empty prompt, inside a session | back to the list |
 | `Ctrl+]` | leave a session at once, from anywhere |
@@ -333,7 +346,13 @@ the Working group. The phone app groups and counts sessions the same way.
 | `Ctrl+Z`, `/exit`, `/quit` | quit |
 
 Readline editing works in the input (`Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Opt+B`,
-`Opt+F`). The mouse wheel moves the cursor; the row under the pointer is shaded; click a row to
+`Opt+F`). When the prompt or a quick reply spans more than one row on screen, whether from new lines
+or wrapping, `↑`/`↓` move the cursor up or down a row, keeping its column where the row is long
+enough. This matches Claude Code's prompt, which also moves by visual row. On the first row `↑`, and on the last row `↓`, move in the list
+instead, where Claude Code would step through its prompt history. Text on one row leaves `↑`/`↓`
+to the list, and open completions keep them. While renaming (`Ctrl+R`), the name you type
+stays as it is even if the session renames itself meanwhile: `Enter` saves your name, `Esc`
+shows the session's current one, and `Enter` on a name left unchanged renames nothing. The mouse wheel moves the cursor; the row under the pointer is shaded; click a row to
 open it (or fold its group); click a PR number to open it in the
 browser. While the view has the mouse, select text with Shift-drag (Option-drag in iTerm2).
 
@@ -341,6 +360,16 @@ A session's PRs are the ones its transcript links (Claude Code notes each PR it 
 pushed), plus any PR whose head is the session's own worktree branch, found with `gh pr list` on
 the agent's machine (so a PR opened by a tool or another session still shows). That lookup
 needs `gh` signed in there; without it, only linked PRs show.
+
+Titles and states come from Claude Code's PR status cache (`gh-pr-status-cache.json`) when it
+has them. That cache only holds PRs Claude Code looked up itself, and it can go days without
+being written, so the agent also asks GitHub: one `gh api graphql` query per repository covers
+up to 50 PRs, and up to 4 queries run per background round. PRs not covered wait for the next
+round. Answers are asked again every 2 minutes for an open PR, every 10 minutes for a closed one
+and every hour for a merged one. GitHub's answer wins over the cache. While a PR's title and state
+are unknown the view shows a dim `…`. When the lookup fails it adds why: `gh not signed in`,
+`gh not installed`, `rate limited`, `not found` or `PR lookup failed`. A failed round pauses the
+lookups for 1 to 10 minutes, depending on the reason.
 
 ### Opening a session
 
@@ -435,12 +464,26 @@ PDFs and text show in place. Every machine's files share the one loopback addres
 served with `X-Content-Type-Options: nosniff` and, except PDFs (browsers show those in their own
 viewer and refuse them sandboxed), `Content-Security-Policy: sandbox`: an HTML mock's scripts
 don't run, so one machine's page can't read another's files. The view fetches it through the fleet server from that machine's
-agent, which only sends files under its repos, repo roots and temp folders, and under the job
-folder (`<Claude config dir>/jobs/<id>/`, where a background session keeps its scratch files) of a
-session it reports right now, up to 25 MiB. Symlinks are resolved first, so nothing leaves those
-folders, and nothing else in the Claude config dir (credentials, settings, `projects/`, other or
-finished-and-removed jobs, `jobs/` itself) is ever sent. A refused file answers `PATH is not under
-this machine's repos, temp folders or session job folders`. Each
+agent, which only sends files under its repos, repo roots and temp folders, under the job folder
+(`<Claude config dir>/jobs/<id>/`, where a background session keeps its scratch files) of each
+session it reports right now, and under the git work tree (its top level, per `git rev-parse
+--show-toplevel`) of each session still running (working or blocked; finished ones count only
+through a configured repo), up to 25 MiB. Such a work tree must be strictly inside your home
+under a first folder that is neither hidden (`.ssh`, `.config`, `.claude*`, …) nor `Library`, or
+inside a configured repo or repo root; it is never your home (a home that is itself a git repo
+makes no root), `/`, a folder above home, `/dev`, `/proc` or `/sys`, or in or holding the Claude
+config dir, `~/.pooltime` (and `POOLTIME_HOME`), `~/.codex` or the agent's own folder. A folder
+outside a git work tree makes no root. A path starting `~/` means that machine's home. Symlinks
+are resolved first, the file is opened once without following a last link or waiting on a pipe,
+and the checks run again on where the open file really is, so nothing leaves those folders, only
+regular files are sent, and nothing else in the Claude config dir (credentials, settings,
+`projects/`, other or finished-and-removed jobs, `jobs/` itself) is ever sent. Under any root,
+credentials are never sent or listed: anything in `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`,
+`.docker` or `Keychains`, `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`, `.env` and `.env.*`
+(but `*.example`, `*.sample` and `*.template` are fine), `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+`id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `*.keychain*` and a repo's `.git/config`; they answer
+`refused: sensitive file PATH`. Any other refused file answers `PATH is not under this machine's
+repos, temp folders or session job folders`. Each
 view run uses a new random token in its links. Sessions on the view's own machine keep their
 paths as they are.
 
@@ -457,7 +500,9 @@ the last page or batch) to resume after a reconnect without gaps.
 
 `GET /fleet/v1/sessions/{id}/transcript_page?before=` pages back through older messages
 (`?agent=ID` reads a subagent's transcript), and `GET /fleet/v1/sessions/{id}/files?q=` lists
-files in the session's folder for `@` mentions (git's files, 200 at most).
+files in the session's folder for `@` mentions (git's files, 200 at most; outside a git repo a
+walk at most 12 folders deep that skips hidden, build and dependency folders; credentials files
+are left out and a credentials folder is refused).
 
 Only the live conversation is sent. Claude Code's transcript is a tree: a rewind (Esc Esc in
 Claude Code, or [pooltime's](#rewinding-a-session)) continues from the row before the chosen
@@ -823,8 +868,9 @@ machine's report as before.
 - **Roles.**
   - `machine` (an agent): report its sessions, take commands.
   - `view`: list sessions and machines, follow live updates, start, stop, remove, pin, rename,
-    reorder, reply to and rewind sessions, and fetch files from under a machine's repos, repo roots,
-    temp folders and its sessions' job folders (see [Files from remote sessions](#files-from-remote-sessions)).
+    reorder, reply to and rewind sessions, and fetch files from under a machine's repos, repo
+    roots, temp folders, its sessions' job folders and its running sessions' git work trees, never
+    credentials files (see [Files from remote sessions](#files-from-remote-sessions)).
   - `admin`: everything a view can do, plus the pool the server runs in (`pooltime serve` with
     `[fleet]`): `pooltime view status` shows its accounts, and `pooltime view login NAME` signs an
     account in from here (open the URL in any browser, paste the code it shows; a new name creates

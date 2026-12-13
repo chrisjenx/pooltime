@@ -1,5 +1,6 @@
 package dev.pooltime.core.net
 
+import io.ktor.http.fromHttpToGmtDate
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.ErrorBody
 import dev.pooltime.core.proto.FleetJson
@@ -176,11 +177,23 @@ class FleetApi(
         decode(checked(resp).bodyAsText(), FileList.serializer()).files
     }
 
-    /** A file on [machine] (only under its repos and temp folders, up to 25 MiB). */
+    /**
+     * A file on [machine] (only under its repos, temp folders and session folders, up to 25 MiB). A
+     * proxy in front of the server may limit requests per second (a page's assets come in a burst):
+     * a 429 is retried after its `Retry-After` (at most [FILE_RETRIES] times).
+     */
     suspend fun file(machine: String, path: String): ByteArray = call {
-        val resp = http.request {
-            fleet(HttpMethod.Get, "/files/${seg(machine)}?path=${path.encodeURLParameter()}")
-            timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
+        var tries = 0
+        var resp: HttpResponse
+        while (true) {
+            resp = http.request {
+                fleet(HttpMethod.Get, "/files/${seg(machine)}?path=${path.encodeURLParameter()}")
+                timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
+            }
+            if (resp.status.value != 429 || tries >= FILE_RETRIES) break
+            tries++
+            val wait = retryAfterMs(resp.headers[HttpHeaders.RetryAfter], dev.pooltime.core.util.nowMs()) ?: (500L shl tries)
+            kotlinx.coroutines.delay(wait)
         }
         checked(resp).readRawBytes()
     }
@@ -313,6 +326,22 @@ class FleetApi(
         const val SNAPSHOT_TIMEOUT = 15_000L
         const val EVENTS_IDLE_TIMEOUT = 45_000L
         const val STREAM_IDLE_TIMEOUT = 120_000L
+        const val FILE_RETRIES = 3
+
+        /** The longest `Retry-After` honoured; a longer one is waited this long. */
+        const val MAX_RETRY_AFTER_MS = 60_000L
+
+        /**
+         * A `Retry-After` value as milliseconds to wait from [now]: seconds, or an HTTP date;
+         * between 1 s and [MAX_RETRY_AFTER_MS]. Null when absent or unreadable.
+         */
+        internal fun retryAfterMs(value: String?, now: Long): Long? {
+            val v = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val ms = v.toLongOrNull()?.times(1000)
+                ?: runCatching { v.fromHttpToGmtDate().timestamp - now }.getOrNull()
+                ?: return null
+            return ms.coerceIn(1_000, MAX_RETRY_AFTER_MS)
+        }
 
         internal fun seg(s: String): String = s.encodeURLPathPart()
 

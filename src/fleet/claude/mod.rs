@@ -14,6 +14,7 @@ pub mod load;
 pub mod lock;
 pub mod peek;
 pub mod pins;
+pub mod pr_status;
 pub mod prs;
 pub mod reply;
 pub mod rewind;

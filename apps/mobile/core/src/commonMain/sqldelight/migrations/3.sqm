@@ -1,0 +1,3 @@
+-- v3 -> v4: the composer's cursor is kept with its draft.
+ALTER TABLE draft ADD COLUMN sel_start INTEGER NOT NULL DEFAULT -1;
+ALTER TABLE draft ADD COLUMN sel_end INTEGER NOT NULL DEFAULT -1;

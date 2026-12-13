@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
-use super::peek::{job_for_session, read_state, redact, transcript_path};
+use super::peek::{job_for_session, read_state, redact_prefix, transcript_path};
 use super::ClaudeCli;
 use crate::fleet::transcript::{Block, TranscriptEntry, TranscriptPage, DEFAULT_PAGE, MAX_PAGE};
 
@@ -96,8 +96,8 @@ impl Keep {
         }
     }
 
-    fn entry(&self, line: &str, offset: u64, agent_id: Option<&str>) -> Option<TranscriptEntry> {
-        let e = entry(line, offset, agent_id)?;
+    fn entry(&self, line: &[u8], offset: u64, agent_id: Option<&str>) -> Option<TranscriptEntry> {
+        let e = entry_at(line, offset, agent_id)?;
         match self {
             Keep::All => Some(e),
             Keep::Live(ix) => ix.get().shows(&e.uuid).then_some(e),
@@ -150,7 +150,7 @@ pub fn page_after(
         if n == 0 || line.last() != Some(&b'\n') {
             break; // the end, or a line still being written
         }
-        if let Some(e) = keep.entry(&String::from_utf8_lossy(&line), pos, agent_id) {
+        if let Some(e) = keep.entry(&line, pos, agent_id) {
             bytes += size_of(&e);
             entries.push(e);
         }
@@ -197,23 +197,52 @@ pub fn page_before(
 }
 
 fn page_before_with(
-    keep: &Keep,
+    rows: &Keep,
     path: &Path,
     before: Option<u64>,
     limit: Option<u32>,
     agent_id: Option<&str>,
 ) -> Result<TranscriptPage> {
+    page_before_in(rows, path, before, limit, agent_id, FIRST_WINDOW, MAX_SCAN)
+}
+
+/// [`page_before`] of the rows `rows` keeps, reading back windows from `first_window` bytes,
+/// doubling up to `max_scan`. Each window reads and parses only the bytes before the previous
+/// one: whole lines from them, plus the line the previous window started inside, now that it is
+/// whole.
+fn page_before_in(
+    rows: &Keep,
+    path: &Path,
+    before: Option<u64>,
+    limit: Option<u32>,
+    agent_id: Option<&str>,
+    first_window: u64,
+    max_scan: u64,
+) -> Result<TranscriptPage> {
     let limit = page_limit(limit);
     let mut f = std::fs::File::open(path).context("open the transcript")?;
     let len = f.metadata()?.len();
     let end = before.map_or(len, |b| b.min(len));
-    let mut window = FIRST_WINDOW;
+    // Entries of the whole lines read so far, oldest first.
+    let mut all: Vec<TranscriptEntry> = Vec::new();
+    // The bytes from the window's start up to its first whole line (part of a line that may
+    // start earlier), read but not parsed yet.
+    let mut head: Vec<u8> = Vec::new();
+    // Bytes before this are not read yet.
+    let mut read_from = end;
+    // Just past the last line end before `end`, once one is seen.
+    let mut last_end: Option<u64> = None;
+    let mut window = first_window;
     loop {
         let start = end.saturating_sub(window);
+        // `buf` is the bytes from `start` up to the first whole line already parsed (or `end`).
+        let mut buf = vec![0u8; (read_from - start) as usize];
         f.seek(SeekFrom::Start(start))?;
-        let mut buf = vec![0u8; (end - start) as usize];
         f.read_exact(&mut buf)?;
-        // Whole lines only: skip a partial first line (unless at the start) and a partial last one.
+        buf.append(&mut head);
+        read_from = start;
+        // Whole lines only: skip a partial first line (unless at the start) and a partial last
+        // one (only possible while no line end has been seen).
         let first = if start == 0 {
             0
         } else {
@@ -222,22 +251,29 @@ fn page_before_with(
                 None => buf.len(),
             }
         };
-        let last = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        let mut all = Vec::new();
+        let stop = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        if last_end.is_none() && stop > 0 {
+            last_end = Some(start + stop as u64);
+        }
+        let mut older = Vec::new();
         let mut pos = first;
-        while pos < last {
+        while pos < stop {
             let nl = pos
-                + buf[pos..last]
+                + buf[pos..stop]
                     .iter()
                     .position(|&b| b == b'\n')
-                    .unwrap_or(last - pos);
-            let off = start + pos as u64;
-            if let Some(e) = keep.entry(&String::from_utf8_lossy(&buf[pos..nl]), off, agent_id) {
-                all.push(e);
+                    .unwrap_or(stop - pos);
+            if let Some(e) = rows.entry(&buf[pos..nl], start + pos as u64, agent_id) {
+                older.push(e);
             }
             pos = nl + 1;
         }
-        let enough = all.len() >= limit || start == 0 || window >= MAX_SCAN;
+        older.append(&mut all);
+        all = older;
+        buf.truncate(first);
+        head = buf;
+        let first = start + first as u64;
+        let enough = all.len() >= limit || start == 0 || window >= max_scan;
         if !enough {
             window *= 2;
             continue;
@@ -257,12 +293,12 @@ fn page_before_with(
         let before = if at_start {
             None
         } else {
-            Some(entries.first().map_or(start + first as u64, |e| e.offset))
+            Some(entries.first().map_or(first, |e| e.offset))
         };
         return Ok(TranscriptPage {
             entries,
             before,
-            after: start + last.max(first) as u64,
+            after: last_end.unwrap_or(first),
             more: false,
             reset: false,
             agent_id: agent_id.map(str::to_owned),
@@ -287,15 +323,20 @@ fn cap(s: &str, max: usize, truncated: &mut bool) -> String {
     format!("{}…", &s[..end])
 }
 
+/// `s` redacted and capped at `max` bytes. Only as much of `s` is redacted as the cap keeps.
 fn clean_text(s: &str, max: usize) -> (String, bool) {
     let mut t = false;
-    (cap(&redact(s), max, &mut t), t)
+    (cap(&redact_prefix(s, max), max, &mut t), t)
 }
 
 /// A tool call's input with every string redacted and capped.
 fn clean_input(v: &Value, truncated: &mut bool) -> Value {
     match v {
-        Value::String(s) => Value::String(cap(&redact(s), MAX_INPUT_STRING, truncated)),
+        Value::String(s) => Value::String(cap(
+            &redact_prefix(s, MAX_INPUT_STRING),
+            MAX_INPUT_STRING,
+            truncated,
+        )),
         Value::Array(a) => Value::Array(a.iter().map(|x| clean_input(x, truncated)).collect()),
         Value::Object(o) => Value::Object(
             o.iter()
@@ -326,6 +367,111 @@ fn result_text(content: Option<&Value>) -> (String, u32) {
     }
 }
 
+/// [`entry`] of a raw line, skipping lines that certainly aren't messages without parsing them.
+fn entry_at(line: &[u8], offset: u64, agent_id: Option<&str>) -> Option<TranscriptEntry> {
+    if !may_be_message(line) {
+        return None;
+    }
+    entry(&String::from_utf8_lossy(line), offset, agent_id)
+}
+
+/// Whether `line` may be a user or assistant row, read cheaply: `false` only when it is certainly
+/// not one ([`entry`] would skip it), because it is a JSON object none of whose top-level
+/// `"type"` keys is `"user"` or `"assistant"` (Claude Code's progress, system, summary, snapshot
+/// and request lines). Anything this doesn't read plainly (not an object, escapes in a key or in
+/// the type) is a maybe, left to [`entry`].
+fn may_be_message(line: &[u8]) -> bool {
+    let ws = |mut i: usize| {
+        while matches!(line.get(i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            i += 1;
+        }
+        i
+    };
+    let mut i = ws(0);
+    if line.get(i) != Some(&b'{') {
+        return true;
+    }
+    i = ws(i + 1);
+    if line.get(i) == Some(&b'}') {
+        return false;
+    }
+    loop {
+        let Some((key, next)) = plain_string(line, i) else {
+            return true;
+        };
+        i = ws(next);
+        if line.get(i) != Some(&b':') {
+            return true;
+        }
+        i = ws(i + 1);
+        if key == b"type" && line.get(i) == Some(&b'"') {
+            match plain_string(line, i) {
+                Some((b"user" | b"assistant", _)) | None => return true,
+                Some((_, next)) => i = next,
+            }
+        } else {
+            match skip_value(line, i) {
+                Some(next) => i = next,
+                None => return true,
+            }
+        }
+        i = ws(i);
+        match line.get(i) {
+            Some(b',') => i = ws(i + 1),
+            Some(b'}') => return false,
+            _ => return true,
+        }
+    }
+}
+
+/// The string starting at `line[i]` (a `"`) when it has no escapes, and the index after it.
+fn plain_string(line: &[u8], i: usize) -> Option<(&[u8], usize)> {
+    if line.get(i) != Some(&b'"') {
+        return None;
+    }
+    let len = line[i + 1..]
+        .iter()
+        .position(|&b| b == b'"' || b == b'\\')?;
+    (line[i + 1 + len] == b'"').then(|| (&line[i + 1..i + 1 + len], i + len + 2))
+}
+
+/// The index just after the JSON value starting at `line[i]`, read loosely (strings with their
+/// escapes, nested objects and arrays by depth); `None` when it runs off the end.
+fn skip_value(line: &[u8], mut i: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    loop {
+        match *line.get(i)? {
+            b'"' => {
+                i += 1;
+                loop {
+                    i += line
+                        .get(i..)?
+                        .iter()
+                        .position(|&b| b == b'"' || b == b'\\')?;
+                    if line[i] == b'"' {
+                        break;
+                    }
+                    i += 2;
+                }
+                i += 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' if depth > 0 => {
+                depth -= 1;
+                i += 1;
+            }
+            b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r' if depth == 0 => return Some(i),
+            _ => i += 1,
+        }
+        if depth == 0 && i > 0 && matches!(line[i - 1], b'"' | b'}' | b']') {
+            return Some(i);
+        }
+    }
+}
+
 /// One JSONL line as an entry, when it is a user or assistant message with something to show.
 pub fn entry(line: &str, offset: u64, agent_id: Option<&str>) -> Option<TranscriptEntry> {
     let row: Value = serde_json::from_str(line.trim_end()).ok()?;
@@ -334,10 +480,21 @@ pub fn entry(line: &str, offset: u64, agent_id: Option<&str>) -> Option<Transcri
         return None;
     }
     let flag = |k: &str| row.get(k).and_then(Value::as_bool) == Some(true);
-    if flag("isMeta") || (agent_id.is_none() && flag("isSidechain")) {
+    let content = row.pointer("/message/content")?;
+    let origin = row
+        .pointer("/origin/kind")
+        .or_else(|| row.get("origin"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    // Meta rows are Claude Code's own, not the user's: all are skipped but a task notification
+    // (subagent transcripts mark every one meta), which says a background task has finished.
+    let meta = flag("isMeta");
+    if meta && !is_task_notification(origin.as_deref(), content) {
         return None;
     }
-    let content = row.pointer("/message/content")?;
+    if agent_id.is_none() && flag("isSidechain") {
+        return None;
+    }
     let mut blocks = Vec::new();
     match content {
         Value::String(s) if !s.trim().is_empty() => {
@@ -406,7 +563,26 @@ pub fn entry(line: &str, offset: u64, agent_id: Option<&str>) -> Option<Transcri
         role: role.to_owned(),
         agent_id: agent_id.map(str::to_owned).or_else(|| str_of("agentId")),
         blocks,
+        origin,
+        prompt_source: str_of("promptSource"),
+        meta,
     })
+}
+
+/// Whether a row is a `<task-notification>`: its origin says so, or its text (a string or the
+/// first text block) starts with the tag.
+fn is_task_notification(origin: Option<&str>, content: &Value) -> bool {
+    let text = match content {
+        Value::String(s) => Some(s.as_str()),
+        Value::Array(parts) => parts
+            .iter()
+            .find(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str),
+        _ => None,
+    };
+    origin == Some("task-notification")
+        || text.is_some_and(|t| t.trim_start().starts_with("<task-notification>"))
 }
 
 /// Anonymised transcript lines in Claude Code's shapes, for tests here and the mobile fixtures.
@@ -694,6 +870,53 @@ mod tests {
     }
 
     #[test]
+    fn task_notification_meta_rows_are_kept_and_marked() {
+        let by_origin = r#"{"type":"user","isMeta":true,"uuid":"n1","origin":{"kind":"task-notification"},"promptSource":"system","message":{"role":"user","content":"Task done"}}"#;
+        let e = entry(by_origin, 0, Some("a1")).unwrap();
+        assert!(e.meta);
+        assert_eq!(e.origin.as_deref(), Some("task-notification"));
+        assert_eq!(e.prompt_source.as_deref(), Some("system"));
+        let by_text = r#"{"type":"user","isMeta":true,"uuid":"n2","message":{"role":"user","content":[{"type":"text","text":"  <task-notification><task-id>t1</task-id></task-notification>"}]}}"#;
+        let e = entry(by_text, 0, None).unwrap();
+        assert!(e.meta);
+        assert_eq!(e.origin, None);
+        let as_string = r#"{"type":"user","isMeta":true,"uuid":"n3","message":{"role":"user","content":"<task-notification>x</task-notification>"}}"#;
+        assert!(entry(as_string, 0, None).unwrap().meta);
+        // A plain-string origin is taken as it is.
+        let plain =
+            r#"{"type":"user","uuid":"p","origin":"cli","message":{"role":"user","content":"hi"}}"#;
+        let e = entry(plain, 0, None).unwrap();
+        assert_eq!(e.origin.as_deref(), Some("cli"));
+        assert!(!e.meta);
+        for l in [by_origin, by_text, as_string] {
+            assert!(may_be_message(l.as_bytes()), "{l}");
+        }
+    }
+
+    #[test]
+    fn other_meta_rows_are_dropped() {
+        let rows = [
+            r#"{"type":"user","isMeta":true,"uuid":"m","message":{"role":"user","content":"<local-command-caveat>"}}"#,
+            r#"{"type":"user","isMeta":true,"uuid":"m","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"note <task-notification>"}]}}"#,
+        ];
+        for l in rows {
+            assert!(entry(l, 0, None).is_none(), "{l}");
+            assert!(entry(l, 0, Some("a1")).is_none(), "{l}");
+        }
+        // An ordinary row says nothing about origin, source or meta on the wire.
+        let e = entry(
+            r#"{"type":"user","uuid":"u","message":{"content":"hi"}}"#,
+            0,
+            None,
+        )
+        .unwrap();
+        let v = serde_json::to_value(&e).unwrap();
+        for k in ["origin", "prompt_source", "meta"] {
+            assert!(v.get(k).is_none(), "{k} was sent");
+        }
+    }
+
+    #[test]
     fn sidechain_rows_are_kept_only_in_subagent_files() {
         let rows = sample::subagent();
         let line = rows[0].to_string();
@@ -708,6 +931,189 @@ mod tests {
             subagent_dir(Path::new("/p/s.jsonl")),
             Path::new("/p/s/subagents")
         );
+    }
+
+    /// The straightforward `page_before`: every window read and every line parsed in full.
+    fn reference_page_before(
+        path: &Path,
+        before: Option<u64>,
+        limit: Option<u32>,
+        agent_id: Option<&str>,
+        first_window: u64,
+        max_scan: u64,
+    ) -> TranscriptPage {
+        let limit = page_limit(limit);
+        let buf_all = std::fs::read(path).unwrap();
+        let len = buf_all.len() as u64;
+        let end = before.map_or(len, |b| b.min(len));
+        let mut window = first_window;
+        loop {
+            let start = end.saturating_sub(window);
+            let buf = &buf_all[start as usize..end as usize];
+            let first = if start == 0 {
+                0
+            } else {
+                buf.iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(buf.len(), |i| i + 1)
+            };
+            let last = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            let mut all = Vec::new();
+            let mut pos = first;
+            while pos < last {
+                let nl = pos + buf[pos..last].iter().position(|&b| b == b'\n').unwrap();
+                let off = start + pos as u64;
+                if let Some(e) = entry(&String::from_utf8_lossy(&buf[pos..nl]), off, agent_id) {
+                    all.push(e);
+                }
+                pos = nl + 1;
+            }
+            if !(all.len() >= limit || start == 0 || window >= max_scan) {
+                window *= 2;
+                continue;
+            }
+            let total = all.len();
+            let (mut bytes, mut keep) = (0, 0);
+            for e in all.iter().rev() {
+                bytes += size_of(e);
+                if keep > 0 && (keep >= limit || bytes > MAX_PAGE_BYTES) {
+                    break;
+                }
+                keep += 1;
+            }
+            let entries: Vec<TranscriptEntry> = all.into_iter().skip(total - keep).collect();
+            let before = if start == 0 && keep == total {
+                None
+            } else {
+                Some(entries.first().map_or(start + first as u64, |e| e.offset))
+            };
+            return TranscriptPage {
+                entries,
+                before,
+                after: start + last.max(first) as u64,
+                more: false,
+                reset: false,
+                agent_id: agent_id.map(str::to_owned),
+            };
+        }
+    }
+
+    #[test]
+    fn paging_back_matches_the_straightforward_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.jsonl");
+        let sizes = synth::Sizes {
+            small: 150,
+            big_min: 1_500,
+            big_max: 12_000,
+        };
+        synth::write(&p, 120_000, &sizes, 3);
+        // A line still being written at the end.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(br#"{"type":"user","message":{"content":"half"#)
+            .unwrap();
+        let text = std::fs::read(&p).unwrap();
+        let len = text.len() as u64;
+        let starts: Vec<u64> = std::iter::once(0)
+            .chain(
+                text.iter()
+                    .enumerate()
+                    .filter(|(_, &b)| b == b'\n')
+                    .map(|(i, _)| i as u64 + 1),
+            )
+            .collect();
+        let mut r = synth::Rng::new(11);
+        let mut befores: Vec<Option<u64>> = vec![None, Some(0), Some(1), Some(len + 9)];
+        for _ in 0..20 {
+            befores.push(Some(starts[r.below(starts.len())]));
+            befores.push(Some(r.below(len as usize) as u64));
+        }
+        for (first_window, max_scan) in [(64, 2_048), (700, 50_000), (5_000, 200_000)] {
+            for &before in &befores {
+                for limit in [Some(1), Some(7), None] {
+                    let want =
+                        reference_page_before(&p, before, limit, None, first_window, max_scan);
+                    let got = page_before_in(
+                        &Keep::of(&p, None),
+                        &p,
+                        before,
+                        limit,
+                        None,
+                        first_window,
+                        max_scan,
+                    )
+                    .unwrap();
+                    assert_eq!(got, want, "{before:?} {limit:?} {first_window} {max_scan}");
+                }
+            }
+        }
+        // And a page of a subagent's file, where sidechain rows count.
+        let sub = write(dir.path(), "a.jsonl", &sample::jsonl(&sample::subagent()));
+        let agent = Some("a0000000000000001");
+        let want = reference_page_before(&sub, None, None, agent, 64, 1024);
+        assert_eq!(
+            page_before_in(&Keep::All, &sub, None, None, agent, 64, 1024).unwrap(),
+            want
+        );
+        assert_eq!(want.entries.len(), 2);
+    }
+
+    #[test]
+    fn only_lines_that_cannot_be_messages_are_skipped_unread() {
+        let skipped = [
+            r#"{"type":"progress","data":{"type":"user","message":{"content":"x"}}}"#,
+            r#"{"data":"\"type\":\"user\"","type":"system"}"#,
+            r#" { "type" : "summary" , "summary" : "s" } "#,
+            r#"{"parentUuid":null,"type":"queue-operation","content":[1,{"a":"}"}],"n":-1.5e3}"#,
+            r#"{"type":1,"message":{"content":"x"}}"#,
+            r#"{"message":{"content":"x"}}"#,
+            "{}",
+        ];
+        for l in skipped {
+            assert!(!may_be_message(l.as_bytes()), "{l}");
+            assert!(entry(l, 0, None).is_none(), "{l}");
+        }
+        let kept = [
+            r#"{"type":"user","message":{"content":"hi"}}"#,
+            r#"{"uuid":"u","type" :"assistant","message":{"content":"hi"}}"#,
+            r#"{"type":"progress","type":"user","message":{"content":"hi"}}"#,
+            r#"{"type":"user","message":{"content":"hi"}}"#,
+            r#"{"type":"user","message":{"content":"hi"}}"#,
+            r#"{"type":"progress","data":"unterminated"#,
+            r#"["type","user"]"#,
+            "not json",
+            "",
+        ];
+        for l in kept {
+            assert!(may_be_message(l.as_bytes()), "{l}");
+        }
+        // Escaped keys and types are real messages to serde, so they must be parsed.
+        assert!(entry(kept[3], 0, None).is_some());
+        assert!(entry(kept[4], 0, None).is_some());
+        // Every made-up and sample line: a skipped one is never an entry.
+        let mut r = synth::Rng::new(5);
+        let sizes = synth::Sizes {
+            small: 200,
+            big_min: 1_000,
+            big_max: 5_000,
+        };
+        let mut lines: Vec<String> = (0..2_000).map(|n| synth::line(&mut r, n, &sizes)).collect();
+        lines.extend(sample::session().iter().map(|v| v.to_string()));
+        lines.extend(sample::subagent().iter().map(|v| v.to_string()));
+        let mut skips = 0;
+        for l in &lines {
+            if !may_be_message(l.as_bytes()) {
+                skips += 1;
+                assert!(entry(l, 0, Some("a")).is_none(), "{l}");
+            } else if entry(l, 0, None).is_none() {
+                // Meta rows and the like are parsed and then skipped.
+                assert!(
+                    l.contains(r#""type":"user""#) || l.contains(r#""type":"assistant""#),
+                    "{l}"
+                );
+            }
+        }
+        assert!(skips > 500, "{skips}");
     }
 
     #[test]
@@ -772,6 +1178,275 @@ mod tests {
                 assert!(text.len() <= MAX_TEXT + '…'.len_utf8());
             }
             b => panic!("{b:?}"),
+        }
+    }
+
+    /// Made-up transcripts in Claude Code's shapes, with line sizes drawn from `sizes`.
+    mod synth {
+        use serde_json::{json, Value};
+
+        /// Line sizes (bytes, roughly) of the made-up rows.
+        pub struct Sizes {
+            pub small: usize,
+            pub big_min: usize,
+            pub big_max: usize,
+        }
+
+        pub const REAL: Sizes = Sizes {
+            small: 2_000,
+            big_min: 200_000,
+            big_max: 2_000_000,
+        };
+
+        pub struct Rng(u64);
+
+        impl Rng {
+            pub fn new(seed: u64) -> Rng {
+                Rng(seed.wrapping_mul(6364136223846793005).wrapping_add(1))
+            }
+            pub fn next(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0 >> 33
+            }
+            pub fn below(&mut self, n: usize) -> usize {
+                (self.next() % n.max(1) as u64) as usize
+            }
+            fn between(&mut self, lo: usize, hi: usize) -> usize {
+                lo + self.below(hi.saturating_sub(lo) + 1)
+            }
+        }
+
+        const WORDS: &[&str] = &[
+            "the",
+            "redirect",
+            "handler",
+            "drops",
+            "next",
+            "parameter",
+            "fn",
+            "let",
+            "cargo",
+            "test",
+            "passed",
+            "\"quoted\"",
+            "line\nbreak",
+            "tab\there",
+            "é",
+            "→",
+            "ok",
+            "src/auth.rs",
+            "{",
+            "}",
+            "[x]",
+            "\\path",
+            "token",
+            "value",
+            "if",
+            "else",
+            "match",
+        ];
+
+        fn text(r: &mut Rng, bytes: usize) -> String {
+            let mut s = String::with_capacity(bytes + 16);
+            while s.len() < bytes {
+                s.push_str(WORDS[r.below(WORDS.len())]);
+                s.push(' ');
+            }
+            s
+        }
+
+        fn base64ish(r: &mut Rng, bytes: usize) -> String {
+            const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut s = String::with_capacity(bytes);
+            let mut x = r.next();
+            for i in 0..bytes {
+                if i % 10 == 0 {
+                    x = r.next();
+                }
+                s.push(A[(x as usize >> ((i % 10) * 6)) & 63] as char);
+            }
+            s
+        }
+
+        fn message(kind: &str, n: usize, content: Value) -> Value {
+            json!({
+                "parentUuid": format!("p-{n}"), "isSidechain": false, "userType": "external",
+                "cwd": "/Users/me/src/app", "sessionId": "00000000-0000-4000-8000-000000000001",
+                "version": "2.0.0", "gitBranch": "main", "type": kind,
+                "message": {"role": kind, "content": content},
+                "uuid": format!("{kind}-{n}"), "timestamp": "2026-12-11T10:00:00.000Z",
+            })
+        }
+
+        /// One made-up line (no newline) for row number `n`.
+        pub fn line(r: &mut Rng, n: usize, sz: &Sizes) -> String {
+            let k = r.between(sz.small / 8, sz.small * 2);
+            let img = r.between(sz.big_min, sz.big_max / 2);
+            let row = match r.below(100) {
+                0..=4 => message("user", n, json!(text(r, k))),
+                5..=19 => message(
+                    "assistant",
+                    n,
+                    json!([
+                        {"type": "thinking", "thinking": text(r, k), "signature": "sig"},
+                        {"type": "text", "text": text(r, k / 2)},
+                    ]),
+                ),
+                20..=39 => message(
+                    "assistant",
+                    n,
+                    json!([{"type": "tool_use", "id": format!("toolu_{n}"), "name": "Bash",
+                        "input": {"command": text(r, k / 4), "description": "Run it"}}]),
+                ),
+                40..=59 => {
+                    let big = r.below(25) == 0;
+                    let len = if big {
+                        r.between(sz.big_min, sz.big_max)
+                    } else {
+                        k * 3
+                    };
+                    let mut row = message(
+                        "user",
+                        n,
+                        json!([{"type": "tool_result", "tool_use_id": format!("toolu_{n}"),
+                            "content": text(r, len), "is_error": r.below(20) == 0}]),
+                    );
+                    row["toolUseResult"] =
+                        json!({"stdout": text(r, len.min(sz.small)), "stderr": ""});
+                    row
+                }
+                60..=61 => message(
+                    "user",
+                    n,
+                    json!([{"type": "tool_result", "tool_use_id": format!("toolu_{n}"), "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                            "data": base64ish(r, img)}},
+                        {"type": "text", "text": "screenshot"},
+                    ]}]),
+                ),
+                62..=63 => {
+                    let mut row = message("user", n, json!(text(r, k)));
+                    row["isMeta"] = json!(true);
+                    row
+                }
+                64..=73 => json!({"type": "attachment", "uuid": format!("att-{n}"),
+                    "attachment": {"type": "file", "content": text(r, k * 2)}}),
+                74..=81 => json!({"type": "api-request-blob", "uuid": format!("blob-{n}"),
+                    "blob": base64ish(r, k * 3)}),
+                82..=86 => json!({"type": "api-request", "uuid": format!("req-{n}"),
+                    "request": {"model": "m", "messages": [{"role": "user", "content": text(r, k)}]}}),
+                87..=90 => {
+                    json!({"parentUuid": null, "type": "queue-operation", "operation": "enqueue",
+                    "content": text(r, k)})
+                }
+                91..=94 => {
+                    json!({"type": "system", "subtype": "info", "content": text(r, k),
+                    "level": "info", "uuid": format!("sys-{n}")})
+                }
+                95..=96 => json!({"type": "progress", "data": {"type": "agent_progress",
+                    "message": {"type": "assistant", "message": {"content": [{"type": "text", "text": text(r, k)}]}}},
+                    "uuid": format!("prog-{n}")}),
+                97 => {
+                    json!({"type": "summary", "summary": "Fixing the redirect", "leafUuid": format!("l-{n}")})
+                }
+                _ => json!({"type": "file-history-snapshot", "messageId": format!("m-{n}"),
+                    "snapshot": {"trackedFileBackups": {"src/auth.rs": {"backupFileName": "x", "version": 1}}}}),
+            };
+            row.to_string()
+        }
+
+        /// A file of at least `bytes` made-up lines.
+        pub fn write(path: &std::path::Path, bytes: u64, sz: &Sizes, seed: u64) {
+            use std::io::Write;
+            let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+            let mut r = Rng::new(seed);
+            let (mut n, mut written) = (0, 0u64);
+            while written < bytes {
+                let l = line(&mut r, n, sz);
+                writeln!(f, "{l}").unwrap();
+                written += l.len() as u64 + 1;
+                n += 1;
+            }
+            f.flush().unwrap();
+        }
+    }
+
+    /// This thread's CPU time, so the timings hold up on a busy machine.
+    fn cpu_ms() -> f64 {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` is a valid timespec for the call to fill.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        t.tv_sec as f64 * 1000.0 + t.tv_nsec as f64 / 1e6
+    }
+
+    /// The fastest of seven runs of `f`: (thread CPU ms, wall ms).
+    fn ms(mut f: impl FnMut()) -> String {
+        let (mut cpu, mut wall) = (f64::MAX, f64::MAX);
+        for _ in 0..7 {
+            let (c, t) = (cpu_ms(), std::time::Instant::now());
+            f();
+            wall = wall.min(t.elapsed().as_secs_f64() * 1000.0);
+            cpu = cpu.min(cpu_ms() - c);
+        }
+        format!("{cpu:.1} ms cpu ({wall:.1} ms wall)")
+    }
+
+    /// Timings on a 100+ MB made-up transcript:
+    /// `cargo test --release --lib transcript_timings -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn transcript_timings() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("big.jsonl");
+        synth::write(&p, 120 << 20, &synth::REAL, 7);
+        let len = std::fs::metadata(&p).unwrap().len();
+        eprintln!("file: {} MB", len >> 20);
+        // Warm the page cache so the numbers are about the code, not the disk.
+        std::fs::read(&p).unwrap();
+        let mut first = None;
+        let t = ms(|| first = Some(page_before(&p, None, None, None).unwrap()));
+        let first = first.unwrap();
+        eprintln!("page_before(end): {t}, {} entries", first.entries.len());
+        let mut older = None;
+        let t = ms(|| older = Some(page_before(&p, first.before, None, None).unwrap()));
+        eprintln!(
+            "page_before(next older page): {t}, {} entries",
+            older.unwrap().entries.len()
+        );
+        let mid = page_after(&p, len / 2, Some(1), None).unwrap().after;
+        let t = ms(|| drop(page_before(&p, Some(mid), None, None).unwrap()));
+        eprintln!("page_before(middle): {t}");
+        let t = ms(|| drop(page_before(&p, Some(mid), Some(MAX_PAGE), None).unwrap()));
+        eprintln!("page_before(middle, {MAX_PAGE}): {t}");
+        let t = ms(|| drop(page_after(&p, first.after, None, None).unwrap()));
+        eprintln!("page_after(end): {t}");
+        let near = first.entries.first().map_or(0, |e| e.offset);
+        let t = ms(|| drop(page_after(&p, near, None, None).unwrap()));
+        eprintln!("page_after(first page's start): {t}");
+        let t = ms(|| drop(page_after(&p, 0, Some(MAX_PAGE), None).unwrap()));
+        eprintln!("page_after(0, {MAX_PAGE}): {t}");
+
+        // The transcript file lookup scans every job's state.json.
+        for jobs in [20, 200, 2000] {
+            let cfg = dir.path().join(format!("cfg{jobs}"));
+            for i in 0..jobs {
+                let job = cfg.join("jobs").join(format!("job{i:05}"));
+                std::fs::create_dir_all(&job).unwrap();
+                let state = serde_json::json!({
+                    "sessionId": format!("00000000-0000-4000-8000-{i:012}"),
+                    "linkScanPath": "/Users/me/.claude/projects/x/s.jsonl",
+                    "notes": "x".repeat(3000),
+                });
+                std::fs::write(job.join("state.json"), state.to_string()).unwrap();
+            }
+            let t = ms(|| assert!(job_for_session(&cfg, "missing").is_none()));
+            eprintln!("job_for_session over {jobs} jobs (not found): {t}");
         }
     }
 }

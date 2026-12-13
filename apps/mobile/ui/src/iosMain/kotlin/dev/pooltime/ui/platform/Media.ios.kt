@@ -1,7 +1,9 @@
 package dev.pooltime.ui.platform
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
+import platform.Foundation.NSURL
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.UIKitView
 import kotlinx.cinterop.BetaInteropApi
@@ -32,6 +34,7 @@ import platform.WebKit.WKNavigationActionPolicy
 import platform.WebKit.WKNavigationDelegateProtocol
 import platform.WebKit.WKWebView
 import platform.WebKit.WKWebViewConfiguration
+import platform.WebKit.WKWebsiteDataStore
 import platform.darwin.NSObject
 import platform.darwin.dispatch_async
 import platform.darwin.dispatch_get_main_queue
@@ -100,31 +103,47 @@ actual fun PdfView(bytes: ByteArray, modifier: Modifier) {
 
 @OptIn(ExperimentalForeignApi::class)
 @Composable
-actual fun HtmlView(html: String, modifier: Modifier) {
-    // The web view holds its navigation delegate weakly; this keeps it alive with the view.
-    val onlyFirstLoad = remember { OnlyFirstLoad() }
-    UIKitView(
-        factory = {
-            val config = WKWebViewConfiguration().apply { defaultWebpagePreferences.allowsContentJavaScript = false }
-            WKWebView(frame = CGRectZero.readValue(), configuration = config).apply {
-                navigationDelegate = onlyFirstLoad
-                loadHTMLString(sandboxed(html), baseURL = null)
-            }
-        },
-        modifier = modifier,
-    )
+actual fun HtmlView(html: String, modifier: Modifier, path: String, scripts: Boolean, onLink: (String) -> Unit) {
+    // A new web view when scripts are switched; it holds its navigation delegate weakly, so the
+    // composition keeps the delegate alive.
+    key(scripts, html) {
+        val onlyFirstLoad = remember { OnlyFirstLoad() }
+        onlyFirstLoad.onLink = onLink
+        UIKitView(
+            factory = {
+                val config = WKWebViewConfiguration().apply {
+                    defaultWebpagePreferences.allowsContentJavaScript = scripts
+                    // Nothing the page stores (cookies, local storage) outlives the view.
+                    websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore()
+                }
+                WKWebView(frame = CGRectZero.readValue(), configuration = config).apply {
+                    navigationDelegate = onlyFirstLoad
+                    loadHTMLString(sandboxed(html, scripts), baseURL = NSURL.URLWithString(pageBase(path)))
+                }
+            },
+            modifier = modifier,
+        )
+    }
 }
 
-/** Allows the page's own load and cancels every navigation after it (a tapped link goes nowhere). */
+/** Allows the page's own load and cancels every navigation after it, handing a tapped link to the app. */
 private class OnlyFirstLoad : NSObject(), WKNavigationDelegateProtocol {
     private var loaded = false
+    var onLink: (String) -> Unit = {}
 
     override fun webView(
         webView: WKWebView,
         decidePolicyForNavigationAction: WKNavigationAction,
         decisionHandler: (WKNavigationActionPolicy) -> Unit,
     ) {
-        decisionHandler(if (loaded) WKNavigationActionPolicy.WKNavigationActionPolicyCancel else WKNavigationActionPolicy.WKNavigationActionPolicyAllow)
-        loaded = true
+        if (!loaded) {
+            loaded = true
+            decisionHandler(WKNavigationActionPolicy.WKNavigationActionPolicyAllow)
+            return
+        }
+        decisionHandler(WKNavigationActionPolicy.WKNavigationActionPolicyCancel)
+        if (decidePolicyForNavigationAction.navigationType == platform.WebKit.WKNavigationTypeLinkActivated) {
+            decidePolicyForNavigationAction.request.URL?.absoluteString?.let { onLink(pageLink(it)) }
+        }
     }
 }

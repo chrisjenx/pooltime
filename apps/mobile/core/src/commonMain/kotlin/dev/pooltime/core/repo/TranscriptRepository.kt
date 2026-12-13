@@ -6,7 +6,11 @@ import dev.pooltime.core.net.TranscriptEvent
 import dev.pooltime.core.proto.TranscriptEntry
 import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +36,8 @@ data class TranscriptState(
     val unsupported: Boolean = false,
     /** When the last live batch arrived (ms), for measuring and "updated" labels. */
     val receivedAt: Long = 0,
+    /** What is shown came from the device cache; the server's history has not answered yet. */
+    val cached: Boolean = false,
 )
 
 /**
@@ -47,6 +53,9 @@ class TranscriptRepository(
     private val backoffMax: Duration = 15.seconds,
     private val clock: () -> Long = ::nowMs,
     private val log: (String) -> Unit = {},
+    private val cache: TranscriptCache? = null,
+    /** Where the stream's bytes are read and decoded: off the main thread (pages can be ~1 MB). */
+    private val io: CoroutineDispatcher = Dispatchers.Default,
 ) {
     private val _state = MutableStateFlow(TranscriptState())
     val state: StateFlow<TranscriptState> = _state.asStateFlow()
@@ -54,15 +63,47 @@ class TranscriptRepository(
     private var after: Long? = null
     private val seen = HashSet<String>()
 
+    /** When [start] was last called, for the open-time measurements in the debug log. */
+    private var startedAt = 0L
+    private var saveJob: Job? = null
+
     fun start() {
         if (job?.isActive == true || _state.value.unsupported) return
-        job = scope.launch { follow() }
+        startedAt = clock()
+        log("transcript $sessionId: open")
+        job = scope.launch {
+            if (!_state.value.loaded) showCached()
+            follow()
+        }
     }
 
     fun stop() {
         job?.cancel()
         job = null
         _state.update { it.copy(link = Link.Idle) }
+        saveSoon(0)
+    }
+
+    /** The device's copy of the newest entries, at once, while the stream connects. */
+    private suspend fun showCached() {
+        val c = cache ?: return
+        val saved = withContext(io) { runCatching { c.load(sessionId) }.getOrNull() } ?: return
+        if (_state.value.loaded) return
+        seen.clear()
+        _state.update { merge(it.copy(entries = emptyList(), subagents = emptyMap(), before = saved.before), saved.entries).copy(loaded = true, cached = true) }
+        log("transcript $sessionId: cached copy shown after ${clock() - startedAt} ms (${saved.entries.size} entries)")
+    }
+
+    /** Save the newest entries for the next open, [delayMs] after the last change. */
+    private fun saveSoon(delayMs: Long = 2_000) {
+        val c = cache ?: return
+        saveJob?.cancel()
+        saveJob = scope.launch {
+            if (delayMs > 0) delay(delayMs)
+            val s = _state.value
+            if (!s.loaded || s.cached || s.entries.isEmpty()) return@launch
+            withContext(io) { runCatching { c.save(sessionId, s.entries, s.before) } }
+        }
     }
 
     private fun keyOf(e: TranscriptEntry) = (e.agentId ?: "") + "/" + e.uuid.ifEmpty { "o${e.offset}" }
@@ -88,7 +129,7 @@ class TranscriptRepository(
             _state.update { if (it.link is Link.Reconnecting) it else it.copy(link = Link.Connecting) }
             var error: ApiError? = null
             try {
-                api.transcript(sessionId, after).collect { ev ->
+                api.transcript(sessionId, after).flowOn(io).collect { ev ->
                     wait = backoffMin
                     when (ev) {
                         is TranscriptEvent.History -> {
@@ -97,14 +138,17 @@ class TranscriptRepository(
                             if (!resumed) seen.clear()
                             _state.update {
                                 val base = if (resumed) it else it.copy(entries = emptyList(), subagents = emptyMap(), before = p.before)
-                                merge(base, p.entries).copy(loaded = true, link = Link.Live)
+                                merge(base, p.entries).copy(loaded = true, cached = false, link = Link.Live)
                             }
                             after = p.after
+                            if (!resumed) log("transcript $sessionId: history (${p.entries.size} entries) after ${clock() - startedAt} ms")
+                            saveSoon()
                         }
                         is TranscriptEvent.Entries -> {
                             val now = clock()
                             _state.update { merge(it, ev.push.entries).copy(link = Link.Live, receivedAt = now) }
                             after = ev.push.after
+                            saveSoon()
                             log("transcript batch at $now (${ev.push.entries.size} entries)")
                         }
                     }

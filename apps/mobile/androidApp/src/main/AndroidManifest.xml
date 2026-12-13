@@ -54,6 +54,15 @@
             </intent-filter>
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
         </activity>
+        <!-- A file from a session's machine handed to another app ("Open with", "Share"): a copy in
+             the cache's shared/ folder, readable only by the app the user picks (a read grant). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
+        </provider>
         <!-- Remote push (docs/push.md); inert until Firebase is configured. -->
         <service
             android:name=".PooltimeMessagingService"

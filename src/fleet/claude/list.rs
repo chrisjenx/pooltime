@@ -27,8 +27,9 @@ impl ClaudeCli {
         Ok(rows.into_iter().map(|(info, _)| info).collect())
     }
 
-    /// Job ids of every session `claude agents` lists on this machine. Skips the PR scan.
-    pub async fn job_ids(&self) -> Result<Vec<String>> {
+    /// Every session `claude agents` lists on this machine, as [`ClaudeCli::list`] but without
+    /// the PR scan.
+    pub async fn list_without_prs(&self) -> Result<Vec<SessionInfo>> {
         let out = self.run(&["agents", "--json", "--all"], None).await?;
         let config_dir = self.resolved_config_dir();
         Ok(
@@ -36,7 +37,7 @@ impl ClaudeCli {
                 .await
                 .context("reading job files")??
                 .into_iter()
-                .map(|(s, _)| s.job_id)
+                .map(|(s, _)| s)
                 .collect(),
         )
     }
