@@ -57,6 +57,12 @@ data class SessionDetailUi(
     val gone: Boolean = false,
     val link: Link = Link.Idle,
     val reply: String = "",
+    /**
+     * Bumped when [reply] changes other than by typing (a choice chip, an image tag, a send): the
+     * screen then takes [reply] into its field. Typing never round-trips through here, as a stale
+     * value arriving a frame late would undo the newest keystrokes.
+     */
+    val replyEdit: Int = 0,
     val images: List<PastedImage> = emptyList(),
     val busy: Boolean = false,
     /** Completions for the `/` or `@` word at the cursor. */
@@ -137,7 +143,8 @@ class SessionDetailViewModel(
 
     // The reply being typed comes back from its draft (D53).
     private val local = MutableStateFlow(
-        drafts.load(draftKey).let { d -> SessionDetailUi(reply = d.text, images = d.images.map { PastedImage(it.id, it.type, it.data) }) },
+        // replyEdit 1: the draft is an edit the field has not taken yet (the flow starts at 0).
+        drafts.load(draftKey).let { d -> SessionDetailUi(reply = d.text, replyEdit = 1, images = d.images.map { PastedImage(it.id, it.type, it.data) }) },
     )
 
     private fun saveDraft() {
@@ -166,7 +173,7 @@ class SessionDetailViewModel(
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionDetailUi())
 
     fun setReply(text: String) {
-        local.update { it.copy(reply = text) }
+        local.update { it.copy(reply = text, replyEdit = it.replyEdit + 1) }
         saveDraft()
     }
 
@@ -235,13 +242,13 @@ class SessionDetailViewModel(
     fun addImage(ext: String, base64: String) {
         local.update {
             val id = (it.images.maxOfOrNull { i -> i.id } ?: 0) + 1
-            it.copy(images = it.images + PastedImage(id, ext, base64), reply = (it.reply.trimEnd() + " [Image #$id]").trimStart())
+            it.copy(images = it.images + PastedImage(id, ext, base64), reply = (it.reply.trimEnd() + " [Image #$id]").trimStart(), replyEdit = it.replyEdit + 1)
         }
         saveDraft()
     }
 
     fun removeImage(id: Int) {
-        local.update { it.copy(images = it.images.filterNot { i -> i.id == id }, reply = it.reply.replace("[Image #$id]", "").trim()) }
+        local.update { it.copy(images = it.images.filterNot { i -> i.id == id }, reply = it.reply.replace("[Image #$id]", "").trim(), replyEdit = it.replyEdit + 1) }
         saveDraft()
     }
 
@@ -269,7 +276,7 @@ class SessionDetailViewModel(
         // The draft goes only once the server took the reply; a failed send keeps it. No "sent"
         // note: the reply shows in the conversation at once. Errors still do.
         act(null, after = {
-            local.update { it.copy(reply = "", images = emptyList()) }
+            local.update { it.copy(reply = "", images = emptyList(), replyEdit = it.replyEdit + 1) }
             drafts.clear(draftKey)
         }) {
             repo.reply(sessionId, l.reply.trim(), l.images)

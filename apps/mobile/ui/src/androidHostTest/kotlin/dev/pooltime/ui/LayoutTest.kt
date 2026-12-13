@@ -15,6 +15,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.isOn
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.isSelectable
@@ -218,6 +219,16 @@ class LayoutTest {
         rule.onNodeWithText("Submit").assertIsEnabled().performClick()
         assertEquals("Store: SQLite (Recommended)\nPlatforms: Android, iOS, Desktop", sent)
         shot("question-multi-fs2")
+    }
+
+    @Test
+    fun questionPicksSurviveRecreation() {
+        val restore = StateRestorationTester(rule)
+        restore.setContent { PooltimeTheme(ThemeMode.Light) { QuestionCard(askCall(multiQuestion = false), busy = false) {} } }
+        rule.onNodeWithText("Files").performScrollTo().performClick()
+        restore.emulateSavedInstanceStateRestore()
+        rule.onAllNodes(isSelectable() and isSelected()).assertCountEquals(1)
+        rule.onNodeWithText("Submit").assertIsEnabled()
     }
 
     @Test

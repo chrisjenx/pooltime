@@ -130,7 +130,9 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
         }
     }
     var composer by remember { mutableStateOf(TextFieldValue(ui.reply, TextRange(ui.reply.length))) }
-    LaunchedEffect(ui.reply) {
+    // Only edits made elsewhere (a choice chip, an image, a send) come back into the field; typed
+    // text stays the field's own, so a late update cannot drop keystrokes.
+    LaunchedEffect(ui.replyEdit) {
         if (ui.reply != composer.text) composer = TextFieldValue(ui.reply, TextRange(ui.reply.length))
     }
     val pickImage = rememberImagePicker { vm.addImage(it.ext, it.base64) }

@@ -126,7 +126,7 @@ fun ComposerField(
             // Exactly as wide as the text's end padding, so it never sits over the text.
             Box(
                 Modifier.align(Alignment.TopEnd).padding(top = Spacing.xs, end = Spacing.xs).size(40.dp).clip(CircleShape)
-                    .clickable(onClick = onExpand!!).semantics { contentDescription = "Expand the editor" },
+                    .clickable(onClick = onExpand).semantics { contentDescription = "Expand the editor" },
                 contentAlignment = Alignment.Center,
             ) { Text("⤢", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         }

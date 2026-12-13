@@ -31,7 +31,8 @@ Usage (a throwaway server; never point this at a real fleet):
                transcript entries every few seconds and one session flips between working and
                needs-input every ~45 s
   --set        primary (6 sessions, the default) or secondary (2 sessions), so two fake machines
-               do not report the same sessions
+               do not report the same sessions; choices (1 session: Claude listed options in text
+               and asks which, for the phone's choice chips and a long code line)
 """
 
 import argparse
@@ -769,6 +770,21 @@ def catalogue(machine, which):
                           "description": "Run the e2e test 10 times"}, "2"),
             ], "It races the redirect: the test clicks before the session cookie is set."),
             finished_at=now - 25 * h, detail="Stopped while re-running the test")
+    elif which == "choices":
+        # Options written as text, ending in a question (the phone shows them as chips), and a
+        # code block with a line too long for a phone (it scrolls sideways, never wraps).
+        add("cache-strategy", "speed up cold start", "app", "blocked", 9 * m, "green",
+            lambda i, st: transcript_short(i, st, "Cold start is slow. Find out why and fix it.", [
+                ("Bash", {"command": "npm run profile:start", "description": "Profile a cold start"},
+                 "boot 1840 ms\n  config 120 ms\n  cache warm 1310 ms\n  first render 410 ms"),
+            ], "Most of the cold start is the cache warming up before the first screen:\n\n"
+               "```ts\nawait cache.warm({ routes: allRoutes, images: true, translations: allLocales, prefetchUserData: true });\n```\n\n"
+               "There are three ways to go:\n\n"
+               "1. **Warm it after the first render.** The first screen shows at once; the rest warms in the background.\n"
+               "2. **Warm only the first screen's routes.** Smaller change, about half the gain.\n"
+               "3. **Leave it.** Nothing changes.\n\n"
+               "Which one should I do?"),
+            waiting_for="input", needs="Which one should I do?", detail="Asking how to warm the cache")
     else:
         add("write-release-notes", "write release notes", "site", "done", 7 * h, "cyan",
             lambda i, st: transcript_short(i, st, "Draft release notes for 2.4 from the merged PRs.", [
@@ -1225,7 +1241,7 @@ def main():
     p.add_argument("--name", default="mini-1", help="expected machine name (default mini-1)")
     p.add_argument("--state-file", help="where the machine token is kept")
     p.add_argument("--scenario", choices=["static", "live"], default="static")
-    p.add_argument("--set", choices=["primary", "secondary"], default=None,
+    p.add_argument("--set", choices=["primary", "secondary", "choices"], default=None,
                    help="session set (default: primary, or secondary for a name with 'studio')")
     p.add_argument("--rejoin", action="store_true", help="redeem --code even if the state file exists")
     args = p.parse_args()

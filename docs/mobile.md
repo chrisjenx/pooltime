@@ -93,7 +93,10 @@ Swipe a session row right to pin or unpin it, left to stop it.
 
 On a tablet, an unfolded foldable or a phone in landscape, the list and the open session (or chat)
 sit side by side and the tabs become a rail; a linked file opens in a third pane when there is room.
-Panes keep clear of a foldable's hinge. Half open and lying flat (tabletop), a session shows the
+Panes keep clear of a foldable's hinge. Drag the handle between the list and the
+open session to give the conversation more room (or the list); a double tap on the handle resets
+it. The width is kept per window size and posture: an unfolded foldable, a tablet and a phone in
+landscape each remember their own. Half open and lying flat (tabletop), a session shows the
 transcript above the fold and the composer below it. Scroll positions, what you typed and the open
 screen survive folding, rotating and the app being killed in the background.
 
@@ -121,13 +124,17 @@ screenshots to `apps/mobile/ui/build/outputs/roborazzi/`.
 
 ## Composer and drafts
 
-The composer grows with what you type; past three lines the expand button opens a full-screen
-editor. While typing, the top bar shrinks and the tabs and banners step aside. What you type is kept
+The text field takes the composer's whole width and grows with what you type; past three lines the
+expand button opens a full-screen editor. Attach and the mic sit in a slim row under it on the
+left (in chat, while typing, the model too), Send on the right. While typing, the top bar shrinks and the tabs and banners step aside. What you type is kept
 per session, per chat and for a new session (attachments too), on the device: leaving the screen,
 switching apps, rotating, folding or the app being killed do not lose it. Sending clears it.
 
-On Android the mic button (shown while the field is empty) dictates with the system speech
-recogniser; on iOS use the keyboard's mic key.
+Voice input on Android is a setting (Settings, Voice input). **Keyboard** (the default) leaves
+dictation to the keyboard's mic key: on Gboard that is where Rambler and its other voice typing
+modes are, and no app can start those from outside the keyboard. **Built-in** adds a mic button
+(while the field is empty) that opens the system speech recogniser instead. On iOS use the
+keyboard's mic key.
 
 | Slash commands | Mentions | Typing | Full-screen editor |
 |---|---|---|---|
@@ -181,6 +188,15 @@ Settings (dark), with the push line (the fleet server card is cut from the shot)
 
 ![](img/mobile/android-settings-dark.png)
 
+A question Claude asks with `AskUserQuestion` is answered on a card like Claude Code's own dialog:
+radio buttons (one choice) or checkboxes (several), an "Other" choice with its own text, then
+**Submit**; several questions in one call go one at a time behind tabs. The answer goes to the
+session as its next message (the chosen labels; with several questions one `Header: answer` line
+each), the only input path the phone has. When Claude instead lists a few options in plain text
+and ends by asking which, they show as chips over the composer; a tap puts the option in the reply
+to send as it is or with more words. Code blocks, diffs and command output keep their lines whole
+and scroll sideways.
+
 A session (Android): a waiting question, back-to-back tool calls folded into one row (tap to
 expand), a linked file, a new session, and in dark; and on iOS, streaming in:
 
@@ -190,6 +206,10 @@ expand), a linked file, a new session, and in dark; and on iOS, streaming in:
 | | | | | |
 |---|---|---|---|---|
 | ![](img/mobile/android-session-question.png) | ![](img/mobile/android-session-tools.png) | ![](img/mobile/android-file-markdown.png) | ![](img/mobile/android-new-session.png) | ![](img/mobile/android-session-detail-dark.png) |
+
+Options listed in text, as chips (Android):
+
+![](img/mobile/android-session-choices.png)
 
 ## Known gaps
 

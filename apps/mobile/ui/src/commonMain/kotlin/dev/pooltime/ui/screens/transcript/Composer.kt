@@ -61,6 +61,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -96,7 +97,8 @@ import androidx.compose.foundation.layout.FlowRow
 @Composable
 fun QuestionCard(call: ToolCall, busy: Boolean, onAnswer: (String) -> Unit) {
     val questions = remember(call.id) { questionsOf(call.input) }
-    var picks by remember(call.id) { mutableStateOf(Picks()) }
+    // Kept through folding, rotating and the app being killed in the background.
+    var picks by rememberSaveable(call.id, stateSaver = PicksSaver) { mutableStateOf(Picks()) }
     var page by rememberSaveable(call.id) { mutableIntStateOf(0) }
     val accent = LocalStatusColors.current.needsInput
     // Folds to one line so the conversation above can be read before answering.
@@ -190,6 +192,27 @@ fun QuestionCard(call: ToolCall, busy: Boolean, onAnswer: (String) -> Unit) {
     }
 }
 
+/** [Picks] as a list of strings: "c<index>\t<label>", "o<index>" (Other on), "t<index>\t<text>". */
+private val PicksSaver = listSaver<Picks, String>(
+    save = { p ->
+        p.chosen.flatMap { (i, ls) -> ls.map { "c$i\t$it" } } + p.otherOn.map { "o$it" } + p.other.map { (i, t) -> "t$i\t$t" }
+    },
+    restore = { list ->
+        var p = Picks()
+        for (e in list) {
+            val i = e.drop(1).substringBefore('\t').toIntOrNull() ?: continue
+            val v = e.substringAfter('\t', "")
+            p = when (e.first()) {
+                'c' -> p.copy(chosen = p.chosen + (i to (p.chosen[i].orEmpty() + v)))
+                'o' -> p.copy(otherOn = p.otherOn + i)
+                't' -> p.copy(other = p.other + (i to v))
+                else -> p
+            }
+        }
+        p
+    },
+)
+
 /** Test tag of the question card. */
 const val QUESTION_CARD = "question-card"
 
@@ -215,7 +238,7 @@ private fun ChoiceRow(multi: Boolean, on: Boolean, enabled: Boolean, onClick: ()
 @Composable
 fun ChoiceChips(choices: List<String>, enabled: Boolean, onPick: (String) -> Unit) {
     Row(
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = Spacing.m).testTag(CHOICE_CHIPS),
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = Spacing.m).padding(top = Spacing.s).testTag(CHOICE_CHIPS),
         horizontalArrangement = Arrangement.spacedBy(Spacing.s),
         verticalAlignment = Alignment.CenterVertically,
     ) {
