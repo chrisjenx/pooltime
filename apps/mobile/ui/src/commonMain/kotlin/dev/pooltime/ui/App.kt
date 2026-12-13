@@ -1,5 +1,6 @@
 package dev.pooltime.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -15,12 +16,6 @@ import androidx.compose.ui.unit.dp
 import dev.pooltime.ui.components.rememberHaptics
 import kotlinx.coroutines.launch
 
-import dev.pooltime.ui.components.imeVisible
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AccountCircle
-import androidx.compose.material.icons.filled.Email
-import androidx.compose.material.icons.filled.List
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
@@ -34,11 +29,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import dev.pooltime.ui.theme.Spacing
-import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
-import androidx.compose.material3.adaptive.currentWindowAdaptiveInfo
-import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
-import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffoldDefaults
-import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteType
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
@@ -51,7 +41,6 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.runtime.entryProvider
-import androidx.window.core.layout.WindowSizeClass
 import dev.pooltime.core.DeepLinks
 import dev.pooltime.core.Incoming
 import dev.pooltime.core.NewTarget
@@ -59,6 +48,7 @@ import dev.pooltime.core.Shared
 import dev.pooltime.core.chat.ChatRepository
 import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.withShared
+import dev.pooltime.core.sessions.counts
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.nav.NavState
 import dev.pooltime.core.nav.Route
@@ -101,7 +91,6 @@ private val NavSaver = Saver<MutableState<NavState>, String>(
 
 private const val FALLBACK_MODEL = "claude-sonnet-4-5"
 
-@OptIn(ExperimentalMaterial3AdaptiveApi::class)
 @Composable
 private fun Main() {
     // Navigation 3: the back stacks are ours (D43), one per tab, in one saved value.
@@ -197,14 +186,23 @@ private fun Main() {
         )
     }
 
+    // The switcher's badge: how many sessions wait for you.
+    val sessionsState by sessions.state.collectAsStateWithLifecycle()
+    val needsInput = remember(sessionsState.snapshot) { sessionsState.snapshot?.let(::counts)?.blocked ?: 0 }
+    fun select(t: Tab) {
+        nav = nav.select(t)
+    }
+
     val provider: (Route) -> NavEntry<Route> = entryProvider {
         entry<Route.Sessions>(metadata = Panes.sessions) {
-            SessionsScreen(
-                selectedId = nav.openSessionId,
-                onOpen = { go(Route.Session(it.sessionId)) },
-                onNew = { go(Route.NewSession) },
-                onSettings = { go(Route.Settings) },
-            )
+            TabFrame(Tab.Sessions, ::select, needsInput) {
+                SessionsScreen(
+                    selectedId = nav.openSessionId,
+                    onOpen = { go(Route.Session(it.sessionId)) },
+                    onNew = { go(Route.NewSession) },
+                    onSettings = { go(Route.Settings) },
+                )
+            }
         }
         entry<Route.Session>(metadata = Panes.session) { r ->
             SessionDetailScreen(r.id, onBack = ::back, onOpenFile = { machine, path -> go(Route.File(machine, path)) })
@@ -215,64 +213,27 @@ private fun Main() {
         entry<Route.NewSession> { NewSessionScreen(onClose = ::back, onStarted = { back() }) }
         entry<Route.Settings> { SettingsScreen(onBack = ::back) }
         entry<Route.Chats>(metadata = Panes.chats) {
-            ChatListScreen(selectedId = nav.openChatId, onOpen = { go(Route.Chat(it)) })
+            TabFrame(Tab.Chat, ::select, needsInput) {
+                ChatListScreen(selectedId = nav.openChatId, onOpen = { go(Route.Chat(it)) })
+            }
         }
         entry<Route.Chat>(metadata = Panes.chat) { r ->
             ChatScreen(r.id, onBack = ::back)
         }
-        entry<Route.Pool> { PoolScreen() }
+        entry<Route.Pool> { TabFrame(Tab.Pool, ::select, needsInput) { PoolScreen() } }
     }
 
     // The visible stack in the log (route kinds only), so a scripted back walk can check where it is.
     LaunchedEffect(nav) { dev.pooltime.core.util.debugLog("nav: " + nav.visible.joinToString(" > ") { it::class.simpleName ?: "?" }) }
 
-    val info = currentWindowAdaptiveInfo()
-    val wide = info.windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND)
-    val short = !info.windowSizeClass.isHeightAtLeastBreakpoint(WindowSizeClass.HEIGHT_DP_MEDIUM_LOWER_BOUND)
-    val top = nav.visible.last()
-    val atRoot = Tab.entries.any { it.root == top }
-    // Phones: tabs on the top-level screens only, and not while typing. Wide windows: a rail, always.
-    // A phone in landscape (wide but short) gets the rail too: a bottom bar there takes a fifth of
-    // the height from the list and the conversation. Tabletop keeps Material's choice.
-    val chrome = when {
-        wide && short && !info.windowPosture.isTabletop -> NavigationSuiteType.NavigationRail
-        wide -> NavigationSuiteScaffoldDefaults.calculateFromAdaptiveInfo(info)
-        atRoot && !imeVisible() -> NavigationSuiteType.NavigationBar
-        else -> NavigationSuiteType.None
-    }
+    // No rail on wide windows (it took width from the list and the session): each tab's top-level
+    // screen carries the switcher under it (TabFrame), on a phone and beside a session alike.
     // The list and the detail side by side get a handle between them to drag (and double tap).
     val split = rememberResizableSplit()
-    NavigationSuiteScaffold(
-        navigationSuiteItems = {
-            for (t in Tab.entries) {
-                item(
-                    selected = nav.tab == t,
-                    onClick = { nav = nav.select(t) },
-                    icon = { Icon(tabIcon(t), null) },
-                    label = { Text(tabLabel(t)) },
-                )
-            }
-        },
-        layoutType = chrome,
-        containerColor = MaterialTheme.colorScheme.background,
-    ) {
-        Box(Modifier.fillMaxSize()) {
-            AppNavDisplay(nav, onBack = ::back, split = split, provider = provider)
-            SnackbarHost(cue, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp).testTag(WAITING_CUE))
-        }
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        AppNavDisplay(nav, onBack = ::back, split = split, provider = provider)
+        SnackbarHost(cue, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp).testTag(WAITING_CUE))
     }
-}
-
-private fun tabLabel(t: Tab) = when (t) {
-    Tab.Sessions -> "Sessions"
-    Tab.Chat -> "Chat"
-    Tab.Pool -> "Pool"
-}
-
-private fun tabIcon(t: Tab) = when (t) {
-    Tab.Sessions -> Icons.Default.List
-    Tab.Chat -> Icons.Default.Email
-    Tab.Pool -> Icons.Default.AccountCircle
 }
 
 /** Something was shared into the app: start a session or a chat with it. */

@@ -17,6 +17,18 @@
   allows other versions). The phone app's screens for it come in a later release. See
   [docs/fleet.md](docs/fleet.md#rewinding-a-session).
 
+### Changed
+
+- Phone app: no navigation rail on an unfolded foldable, a tablet or a phone in landscape: the
+  Sessions, Chat and Pool switcher is a short bar under the list pane only, as it is under the list
+  on a phone, so the open session gets the width back and keeps the full height. Sessions shows a
+  badge with the number of sessions waiting for you. Settings stays in the session list's top bar.
+- Phone app: a session's title gets the row's full width and up to two lines before it is cut off;
+  the age moves to the line under it with the machine, folder and PRs.
+- Phone app: a session's colour is a solid bar down the leading edge of its row (it was a small dot
+  beside the name), and shows beside its name in the session's header too. The colours are tuned
+  per theme so each stays at least 3:1 against the background and a selected row.
+
 ### Fixed
 
 - Fleet: a session's transcript (the phone app's conversation view, pages and peek) no longer

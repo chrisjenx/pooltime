@@ -63,11 +63,13 @@ import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.PrTone
-import dev.pooltime.core.sessions.badgeRgb
 import dev.pooltime.core.sessions.processAlive
 import dev.pooltime.core.sessions.pulses
 import dev.pooltime.ui.platform.reduceMotion
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import dev.pooltime.core.sessions.prTone
@@ -154,11 +156,29 @@ fun Pill(text: String, color: Color, modifier: Modifier = Modifier, filled: Bool
     }
 }
 
-/** Claude Code's agent colour behind a session name, when it has one. */
+/** The session's Claude Code colour (`/color`) in this theme, or null when it has none. */
 @Composable
-fun NameBadge(s: FleetSession) {
-    val rgb = s.color?.let(::badgeRgb) ?: return
-    Box(Modifier.size(8.dp).clip(CircleShape).background(Color(0xFF000000 or rgb)))
+fun sessionColor(s: FleetSession): Color? = s.color?.lowercase()?.let { LocalStatusColors.current.sessionColors[it] }
+
+/** The width of a session's colour bar on the leading edge of its row. */
+val SessionColorBarWidth = 6.dp
+
+/**
+ * A solid bar of [color] down the leading edge, the full height: the session's colour in the list,
+ * easy to scan by. Nothing is drawn for a session without one (its row keeps the same insets).
+ */
+fun Modifier.sessionColorBar(color: Color?): Modifier =
+    if (color == null) this else drawBehind {
+        val w = SessionColorBarWidth.toPx()
+        val x = if (layoutDirection == LayoutDirection.Rtl) size.width - w else 0f
+        drawRect(color, topLeft = Offset(x, 0f), size = Size(w, size.height))
+    }
+
+/** The session's colour beside its name in a header: the list's bar, short and rounded. */
+@Composable
+fun SessionColorMark(s: FleetSession, modifier: Modifier = Modifier, height: Dp = 24.dp) {
+    val color = sessionColor(s) ?: return
+    Box(modifier.size(width = SessionColorBarWidth, height = height).clip(RoundedCornerShape(50)).background(color))
 }
 
 @Composable
