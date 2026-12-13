@@ -156,6 +156,11 @@ The service runs with the `PATH` of the shell that installed it, so `claude`, `g
 the same way. If `CLAUDE_CONFIG_DIR` is set and the agent has no `--claude-config-dir`, install saves
 it to the agent's config, since a service doesn't see your shell's environment.
 
+On macOS the service is an `Interactive` launchd job. launchd runs a job without that at a lower
+priority, and so does every `claude` it starts, which on a Mac busy with builds made replies from
+the phone take seconds. A service installed by an earlier release keeps its old definition until
+you run `pooltime agent service install` again.
+
 `--name NAME` gives the service its own name (`dev.pooltime.fleet-agent.NAME` on macOS,
 `pooltime-fleet-agent-NAME.service` on Linux), so a second agent with its own `POOLTIME_HOME`, e.g.
 a sandbox, can run beside the default one. Pass the same `--name` to `uninstall`.

@@ -20,6 +20,16 @@
 
 ### Fixed
 
+- Fleet agent: a reply from the phone or a view no longer takes seconds while the Mac is busy
+  (3 to 8 seconds under heavy builds, now a few milliseconds). Two causes: launchd ran the agent
+  service at a low priority (a job with no `ProcessType` gets 20, not 31), and every reply
+  started `claude agents` (inheriting it) to find the session's job. The service is now
+  `Interactive`, and a reply finds the job from Claude Code's job files, listing only when they
+  don't name it or the job turns out not to run. Run `pooltime agent service install` (and
+  `pooltime server service install` for a fleet server) again to update an installed service.
+- Fleet agent: one log line per reply says how long each step took and what Claude Code's
+  background service answered to each try (`codes=[ESTARTING×3 0–1ms, ok 0ms]`), never the
+  text.
 - Fleet: a session's transcript (the phone app's conversation view, pages and peek) no longer
   shows turns that were rewound away, whether by Esc Esc in Claude Code or by pooltime. Claude
   Code keeps them in the file as a dead branch; the agent now follows the live conversation (and

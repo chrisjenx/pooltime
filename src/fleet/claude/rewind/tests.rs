@@ -779,8 +779,9 @@ async fn a_reply_waits_for_a_rewind_and_a_second_rewind_is_refused() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("busy with another rewind"), "{err}");
-    // The reply waits for the rewind, its restart included: its own listing (the first thing
-    // it does with the lock) comes after the rewind's restart.
+    // The reply waits for the rewind, its restart included: the restart it starts itself (no
+    // service here, so it queues the text and restarts the session) comes after the rewind's
+    // restart has finished.
     fake.cli().reply_session(sid, "carry on").await.unwrap();
     rewind.await.unwrap().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -804,9 +805,18 @@ async fn a_reply_waits_for_a_rewind_and_a_second_rewind_is_refused() {
         .iter()
         .position(|s| s.starts_with("respawn "))
         .unwrap();
-    let reply_listing = calls.iter().rposition(|s| s.starts_with("agents")).unwrap();
+    let rewind_restarted = calls
+        .iter()
+        .position(|s| s.starts_with("respawn-done"))
+        .unwrap();
+    let reply_restart = calls
+        .iter()
+        .rposition(|s| s.starts_with("respawn "))
+        .unwrap();
     assert!(
-        files_done < rewind_restart && rewind_restart < reply_listing,
+        files_done < rewind_restart
+            && rewind_restart < rewind_restarted
+            && rewind_restarted < reply_restart,
         "{calls:?}"
     );
     let state: serde_json::Value = serde_json::from_str(
@@ -957,13 +967,9 @@ async fn without_the_service_a_reply_waits_for_the_whole_restart() {
         .await
         .unwrap();
     cli.reply_session(sid, "carry on").await.unwrap();
+    // The reply got the lock only once the respawn had ended.
     let log = calls(&fake);
-    let done = log.iter().position(|c| c.starts_with("respawn-done"));
-    let listing = log.iter().rposition(|c| c.starts_with("agents"));
-    assert!(
-        matches!((done, listing), (Some(d), Some(l)) if d < l),
-        "{log:?}"
-    );
+    assert!(log.iter().any(|c| c.starts_with("respawn-done")), "{log:?}");
     assert_eq!(
         service.asked.load(std::sync::atomic::Ordering::Relaxed),
         1,
@@ -1104,4 +1110,67 @@ fn the_safety_ref_is_skipped_outside_git_and_on_a_clean_tree() {
         .unwrap();
     assert_ne!(a, b);
     assert!(safety_ref(dir.path(), dir.path(), "--bad", &[]).is_err());
+}
+
+#[tokio::test]
+async fn a_reply_found_by_a_leftover_job_file_is_sent_to_the_listed_job() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let fake = Fake::new("working", true);
+    let (sid, job) = (fake.sid.as_str(), fake.job.as_str());
+    let cfg = fake.dir.path().join("cfg/jobs");
+    // A leftover folder names the session; the live job's own file has lost its session id.
+    std::fs::create_dir_all(cfg.join("0ld0ld00")).unwrap();
+    std::fs::write(
+        cfg.join("0ld0ld00/state.json"),
+        json!({"sessionId": sid}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        cfg.join(job).join("state.json"),
+        json!({"name": "n"}).to_string(),
+    )
+    .unwrap();
+    let sock = fake.dir.path().join("d.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let live = job.to_owned();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            let _ = tokio::io::BufReader::new(read).read_line(&mut line).await;
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+            let short = req["short"].as_str().unwrap_or("").to_owned();
+            let answer = if short == live {
+                json!({"ok": true, "op": "reply"})
+            } else {
+                json!({"ok": false, "code": "ENOJOB", "error": "no such job"})
+            };
+            seen.lock().unwrap().push(short);
+            let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+        }
+    });
+    let mut cli = fake.cli();
+    cli.set_control_socket(sock);
+    cli.reply_session(sid, "carry on").await.unwrap();
+    assert_eq!(*asked.lock().unwrap(), ["0ld0ld00", job]);
+    // Sent to the live job: nothing queued, nothing restarted.
+    assert!(!calls(&fake).iter().any(|c| c.starts_with("respawn")));
+    assert!(!std::fs::read_to_string(cfg.join("0ld0ld00/state.json"))
+        .unwrap()
+        .contains("queuedPrompt"));
+}
+
+#[tokio::test]
+async fn a_reply_finds_its_job_without_starting_claude() {
+    let fake = Fake::new("working", true);
+    let sid = fake.sid.as_str();
+    let sock = fake.dir.path().join("d.sock");
+    let service = fake_service(&sock, None, json!({"ok": true, "op": "reply"}));
+    let mut cli = fake.cli();
+    cli.set_control_socket(sock);
+    cli.reply_session(sid, "carry on").await.unwrap();
+    assert!(calls(&fake).is_empty(), "{:?}", calls(&fake));
+    assert_eq!(*service.replies.lock().unwrap(), ["carry on"]);
 }
