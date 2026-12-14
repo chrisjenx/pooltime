@@ -21,6 +21,46 @@ const BUSY_RETRIES: u32 = 10;
 // While the session restarts (`ERESPAWNING`), which takes longer, a reply retries until its
 // deadline (`ClaudeCli::reply_session`'s, inside the server's wait for the answer).
 
+/// The service requests a reply made: each one's answer code (`ok`, the service's code, or
+/// `unreachable` / `no-answer`) and how long it took. Never the text or the key.
+#[derive(Debug, Default)]
+pub struct Trace {
+    tries: Vec<(String, u64)>,
+}
+
+impl Trace {
+    fn push(&mut self, code: &str, took: Duration) {
+        self.tries.push((
+            code.to_owned(),
+            took.as_millis().try_into().unwrap_or(u64::MAX),
+        ));
+    }
+
+    /// The tries, a run of the same answer as one: `[ENOREPLY×12 0–3ms, ok 1ms]`.
+    pub fn summary(&self) -> String {
+        let mut runs: Vec<(&str, usize, u64, u64)> = Vec::new();
+        for (code, ms) in &self.tries {
+            match runs.last_mut() {
+                Some((c, n, lo, hi)) if c == code => {
+                    *n += 1;
+                    *lo = (*lo).min(*ms);
+                    *hi = (*hi).max(*ms);
+                }
+                _ => runs.push((code, 1, *ms, *ms)),
+            }
+        }
+        let parts: Vec<String> = runs
+            .iter()
+            .map(|(c, n, lo, hi)| match (n, lo == hi) {
+                (1, _) => format!("{c} {lo}ms"),
+                (_, true) => format!("{c}×{n} {lo}ms"),
+                _ => format!("{c}×{n} {lo}–{hi}ms"),
+            })
+            .collect();
+        format!("[{}]", parts.join(", "))
+    }
+}
+
 /// How a reply went.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Delivery {
@@ -127,15 +167,16 @@ fn our_socket(config_dir: &Path) -> Result<PathBuf, String> {
 }
 
 /// Send `text` to job `job_id` as the user's next message, through the service socket `sock`,
-/// answering by `deadline`.
+/// answering by `deadline`. Each request goes in `trace`.
 pub async fn reply_at(
     sock: &Path,
     config_dir: &Path,
     job_id: &str,
     text: &str,
     deadline: Instant,
+    trace: &mut Trace,
 ) -> Delivery {
-    send(sock, config_dir, job_id, text, RETRY_EVERY, deadline).await
+    send(sock, config_dir, job_id, text, RETRY_EVERY, deadline, trace).await
 }
 
 /// Whether the service has a live worker for job `job_id` (`has`: present and alive, even if it
@@ -172,9 +213,10 @@ impl super::ClaudeCli {
         job_id: &str,
         text: &str,
         deadline: Instant,
+        trace: &mut Trace,
     ) -> Delivery {
         match self.service_socket(config_dir) {
-            Ok(sock) => reply_at(&sock, config_dir, job_id, text, deadline).await,
+            Ok(sock) => reply_at(&sock, config_dir, job_id, text, deadline, trace).await,
             Err(e) => Delivery::Unreachable(e),
         }
     }
@@ -193,6 +235,7 @@ async fn send(
     text: &str,
     retry_every: Duration,
     deadline: Instant,
+    trace: &mut Trace,
 ) -> Delivery {
     let mut key = control_key(config_dir);
     let mut busy = 0;
@@ -212,23 +255,32 @@ async fn send(
                 None => Delivery::Failed("no time left to send the reply".into()),
             };
         }
-        let v = match request(sock, &body, REQUEST_TIMEOUT.min(left)).await {
+        let asked = Instant::now();
+        let answer = request(sock, &body, REQUEST_TIMEOUT.min(left)).await;
+        let took = asked.elapsed();
+        let v = match answer {
             Answer::Value(v) => v,
             Answer::NoAnswer {
                 connected: false,
                 error,
-            } => return Delivery::Unreachable(error),
+            } => {
+                trace.push("unreachable", took);
+                return Delivery::Unreachable(error);
+            }
             Answer::NoAnswer {
                 connected: true,
                 error,
             } => {
-                return Delivery::Failed(format!("{error}; the reply may or may not have arrived"))
+                trace.push("no-answer", took);
+                return Delivery::Failed(format!("{error}; the reply may or may not have arrived"));
             }
         };
         if v.get("ok").and_then(Value::as_bool) == Some(true) {
+            trace.push("ok", took);
             return Delivery::Sent;
         }
         let code = v.get("code").and_then(Value::as_str).unwrap_or("");
+        trace.push(if code.is_empty() { "error" } else { code }, took);
         let error = v
             .get("error")
             .and_then(Value::as_str)
@@ -298,6 +350,17 @@ mod tests {
         seen
     }
 
+    #[test]
+    fn a_trace_sums_up_runs_of_the_same_answer() {
+        let mut t = Trace::default();
+        for ms in [0, 3, 1] {
+            t.push("ENOREPLY", Duration::from_millis(ms));
+        }
+        t.push("ok", Duration::from_millis(1));
+        assert_eq!(t.summary(), "[ENOREPLY×3 0–3ms, ok 1ms]");
+        assert_eq!(Trace::default().summary(), "[]");
+    }
+
     fn far() -> Instant {
         Instant::now() + Duration::from_secs(60)
     }
@@ -318,6 +381,7 @@ mod tests {
             "t",
             Duration::from_millis(20),
             started + Duration::from_millis(400),
+            &mut Trace::default(),
         )
         .await;
         assert!(
@@ -357,6 +421,7 @@ mod tests {
             "hi there",
             Duration::ZERO,
             far(),
+            &mut Trace::default(),
         )
         .await;
         assert_eq!(got, Delivery::Sent);
@@ -381,21 +446,48 @@ mod tests {
             ],
         );
         assert_eq!(
-            send(&sock, cfg.path(), "a", "t", Duration::ZERO, far()).await,
+            send(
+                &sock,
+                cfg.path(),
+                "a",
+                "t",
+                Duration::ZERO,
+                far(),
+                &mut Trace::default()
+            )
+            .await,
             Delivery::NotRunning
         );
         assert_eq!(
-            send(&sock, cfg.path(), "a", "t", Duration::ZERO, far()).await,
+            send(
+                &sock,
+                cfg.path(),
+                "a",
+                "t",
+                Duration::ZERO,
+                far(),
+                &mut Trace::default()
+            )
+            .await,
             Delivery::Failed("malformed request".into())
         );
         // Connected but no answer: the reply may have arrived, so it is not "unreachable".
         assert!(matches!(
-            send(&sock, cfg.path(), "a", "t", Duration::ZERO, far()).await,
+            send(&sock, cfg.path(), "a", "t", Duration::ZERO, far(), &mut Trace::default()).await,
             Delivery::Failed(e) if e.contains("may or may not")
         ));
         let missing = cfg.path().join("none.sock");
         assert!(matches!(
-            send(&missing, cfg.path(), "a", "t", Duration::ZERO, far()).await,
+            send(
+                &missing,
+                cfg.path(),
+                "a",
+                "t",
+                Duration::ZERO,
+                far(),
+                &mut Trace::default()
+            )
+            .await,
             Delivery::Unreachable(_)
         ));
     }
@@ -451,7 +543,16 @@ mod tests {
             auths
         });
         assert_eq!(
-            send(&sock, cfg.path(), "a", "t", Duration::ZERO, far()).await,
+            send(
+                &sock,
+                cfg.path(),
+                "a",
+                "t",
+                Duration::ZERO,
+                far(),
+                &mut Trace::default()
+            )
+            .await,
             Delivery::Sent
         );
         assert_eq!(server.await.unwrap(), [json!("old"), json!("new")]);

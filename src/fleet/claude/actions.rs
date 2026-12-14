@@ -21,6 +21,18 @@ pub(super) const RESTART_WAIT: std::time::Duration = if cfg!(test) {
 /// (`fleet::server::Settings::command_wait`, a minute), so a view never times out on a reply
 /// that is still being delivered (and sends it twice when it tries again).
 pub const REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(50);
+
+/// What a reply's log line says about it.
+#[derive(Default)]
+struct ReplyTiming {
+    lock: Option<std::time::Duration>,
+    lookup: Option<std::time::Duration>,
+    lookup_via: &'static str,
+    service: Option<std::time::Duration>,
+    trace: super::reply::Trace,
+    path: &'static str,
+}
+
 /// How long a restart may take before it is given up (the reply stays queued).
 pub(super) const RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
@@ -187,7 +199,9 @@ impl ClaudeCli {
             .await
     }
 
-    /// [`Self::reply_session`], answering within `budget`.
+    /// [`Self::reply_session`], answering within `budget`. Logs one line per reply: how long
+    /// each step took, what the service answered to each request, and how it ended (never the
+    /// text).
     pub(super) async fn reply_session_within(
         &self,
         session_id: &str,
@@ -197,21 +211,89 @@ impl ClaudeCli {
         if text.trim().is_empty() {
             bail!("a reply cannot be empty");
         }
-        let deadline = tokio::time::Instant::now() + budget;
+        let started = tokio::time::Instant::now();
+        let mut timing = ReplyTiming::default();
+        let res = self
+            .reply_timed(session_id, text, started + budget, &mut timing)
+            .await;
+        let ms = |d: Option<std::time::Duration>| {
+            d.map_or_else(|| "-".to_owned(), |d| d.as_millis().to_string())
+        };
+        tracing::info!(
+            session = %session_id,
+            path = if res.is_err() { "failed" } else { timing.path },
+            lock_ms = %ms(timing.lock),
+            lookup_ms = %ms(timing.lookup),
+            lookup = timing.lookup_via,
+            service_ms = %ms(timing.service),
+            codes = %timing.trace.summary(),
+            total_ms = started.elapsed().as_millis() as u64,
+            "reply"
+        );
+        res
+    }
+
+    async fn reply_timed(
+        &self,
+        session_id: &str,
+        text: &str,
+        deadline: tokio::time::Instant,
+        timing: &mut ReplyTiming,
+    ) -> Result<()> {
         let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
         // Not while a rewind has the session stopped: the reply would wake it before the cut.
+        let step = tokio::time::Instant::now();
         let _turn = super::lock::wait_for(session_id, super::lock::WAIT.min(left())).await?;
-        let job_id = tokio::time::timeout(left(), self.job_id_for_session(session_id))
-            .await
-            .map_err(|_| anyhow::anyhow!("finding the session took too long"))??;
+        timing.lock = Some(step.elapsed());
+        // The job from its files (no `claude` to start, nothing asked of the service), else from
+        // the listing.
+        let step = tokio::time::Instant::now();
+        let dir = self.resolved_config_dir();
+        let (d, sid) = (dir.clone(), session_id.to_owned());
+        let from_files =
+            tokio::task::spawn_blocking(move || super::peek::job_for_session(&d, &sid))
+                .await
+                .ok()
+                .flatten()
+                .filter(|j| valid_job_id(j));
+        timing.lookup_via = if from_files.is_some() {
+            "files"
+        } else {
+            "listing"
+        };
+        let mut job_id = match from_files.clone() {
+            Some(j) => j,
+            None => self.listed_job(session_id, left()).await?,
+        };
+        timing.lookup = Some(step.elapsed());
         if !valid_job_id(&job_id) {
             bail!("invalid job id");
         }
-        let dir = self.resolved_config_dir();
-        match self.deliver(&dir, &job_id, text, deadline).await {
-            Delivery::Sent => Ok(()),
+        let step = tokio::time::Instant::now();
+        let mut delivery = self
+            .deliver(&dir, &job_id, text, deadline, &mut timing.trace)
+            .await;
+        // Not running per the job files: make sure of the job with the listing before queueing
+        // and restarting (a leftover job folder could name the session too).
+        if from_files.is_some() && matches!(delivery, Delivery::NotRunning) {
+            let listed = self.listed_job(session_id, left()).await?;
+            if listed != job_id && valid_job_id(&listed) {
+                timing.lookup_via = "files, then listing";
+                job_id = listed;
+                delivery = self
+                    .deliver(&dir, &job_id, text, deadline, &mut timing.trace)
+                    .await;
+            }
+        }
+        timing.service = Some(step.elapsed());
+        match delivery {
+            Delivery::Sent => {
+                timing.path = "sent";
+                Ok(())
+            }
             Delivery::Failed(e) => bail!("could not send the reply: {e}"),
             missed @ (Delivery::NotRunning | Delivery::Unreachable(_)) => {
+                timing.path = "restart";
                 let (d, j, t) = (dir.clone(), job_id.clone(), text.to_owned());
                 tokio::task::spawn_blocking(move || super::jobfiles::queue_prompt(&d, &j, &t))
                     .await??;
@@ -219,6 +301,13 @@ impl ClaudeCli {
                     .await
             }
         }
+    }
+
+    /// The session's job per `claude agents`, within `wait`.
+    async fn listed_job(&self, session_id: &str, wait: std::time::Duration) -> Result<String> {
+        tokio::time::timeout(wait, self.job_id_for_session(session_id))
+            .await
+            .map_err(|_| anyhow::anyhow!("finding the session took too long"))?
     }
 
     /// Restart a session so it sends its queued prompt. A session with a long conversation can

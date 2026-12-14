@@ -35,6 +35,13 @@ fn plist_snapshot() {
 }
 
 #[test]
+fn the_plist_runs_the_daemon_as_an_interactive_job() {
+    // launchd runs a job without `ProcessType` at a lower priority (20, not 31).
+    let plist = render_launchd_plist(Path::new("/usr/local/bin/pooltime"), &fake_paths());
+    assert!(plist.contains("<key>ProcessType</key>\n  <string>Interactive</string>"));
+}
+
+#[test]
 fn systemd_unit_snapshot() {
     insta::assert_snapshot!(render_systemd_unit(
         Path::new("/usr/local/bin/pooltime"),

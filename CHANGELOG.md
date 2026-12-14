@@ -52,6 +52,22 @@
   (and keep loading while you rest at the top, until the screen is filled or the session's start is
   reached), what you are reading stays in place, a line at the top shows "Loading earlier
   messages…", and a failed page says so with Retry instead of silently stopping.
+- Fleet agent: a reply from the phone or a view no longer takes seconds while the Mac is busy
+  (3 to 8 seconds under heavy builds, now a few milliseconds). Two causes: launchd ran the agent
+  service at a low priority (a job with no `ProcessType` gets 20, not 31), and every reply
+  started `claude agents` (inheriting it) to find the session's job. The service is now
+  `Interactive`, and a reply finds the job from Claude Code's job files, listing only when they
+  don't name it or the job turns out not to run. Run `pooltime agent service install` (and
+  `pooltime server service install` for a fleet server) again to update an installed service.
+- Pool service (macOS): `pooltime serve --supervise` now runs as an `Interactive` launchd job too.
+  Without a `ProcessType` launchd ran it at priority 20 instead of 31, behind a busy Mac's builds,
+  while it sits in every Claude Code request. Run `pooltime service install` once to apply it
+  (`pooltime update` alone moves the service in place and keeps launchd's old settings);
+  `service install` also counts a loaded job that launchd doesn't run as interactive as
+  changed.
+- Fleet agent: one log line per reply says how long each step took and what Claude Code's
+  background service answered to each try (`codes=[ESTARTING×3 0–1ms, ok 0ms]`), never the
+  text.
 - Fleet: a session whose turn has ended while the subagents, background shells or MCP tasks it
   started are still running now shows as Working (with "waiting on …") in `pooltime view` and the
   phone app, not Completed. Claude Code marks such a session `done`; the agent now reports its
