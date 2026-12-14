@@ -32,6 +32,11 @@
 
 ### Fixed
 
+- Fleet: a session whose turn has ended while the subagents, background shells or MCP tasks it
+  started are still running now shows as Working (with "waiting on …") in `pooltime view` and the
+  phone app, not Completed. Claude Code marks such a session `done`; the agent now reports its
+  pending work either way. The phone's "finished" notification waits for that work too.
+
 - Fleet: a session's transcript (the phone app's conversation view, pages and peek) no longer
   shows turns that were rewound away, whether by Esc Esc in Claude Code or by pooltime. Claude
   Code keeps them in the file as a dead branch; the agent now follows the live conversation (and
