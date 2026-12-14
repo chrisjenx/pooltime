@@ -156,15 +156,6 @@ fun TranscriptList(
         lastKey = ui.items.lastOrNull()?.key
         list.scrollToItem(end)
     }
-    // The server's history replaced the rows (a rewind's reset, a reconnect from scratch): the old
-    // position means nothing now, so go to the newest message.
-    LaunchedEffect(ui.generation) {
-        if (ui.generation <= 1) return@LaunchedEffect
-        stick = true
-        unread = 0
-        lastKey = ui.items.lastOrNull()?.key
-        list.scrollToItem(lastIndex(list, ui.rows.size))
-    }
     // The server's copy replaced the device's: stay on the newest message.
     LaunchedEffect(ui.cached) {
         if (!ui.cached && stick) list.scrollToItem(end)
