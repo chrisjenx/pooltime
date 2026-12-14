@@ -347,7 +347,7 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
             return@Scaffold
         }
         CompositionLocalProvider(LocalPromptActions provides promptActions) {
-            TranscriptList(transcript, links, vm::loadOlder, vm::loadSubagent, Modifier.padding(pad).fillMaxSize())
+            TranscriptList(transcript, links, vm::loadOlder, vm::loadSubagent, Modifier.padding(pad).fillMaxSize(), onRetryOlder = vm::retryOlder)
         }
     }
     }
