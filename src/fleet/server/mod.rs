@@ -32,7 +32,8 @@ pub use routes::router;
 pub struct Settings {
     /// A machine unheard of for this long is offline.
     pub stale_after: Duration,
-    /// How long a dispatch, stop or remove waits for the agent's result.
+    /// How long a dispatch, stop or remove waits for the agent's result. A reply's own limit on
+    /// the agent (`fleet::claude::actions::REPLY_DEADLINE`) is kept under the default.
     pub command_wait: Duration,
     /// The pool's inference URL as machines reach it: when set, a joining machine also gets its
     /// own proxy key (the daemon's `[fleet] inference_url`).

@@ -244,9 +244,10 @@ outcome; errors as `ok: false` and `error`):
 - `restarted`: the session was running before and has been started again (or is still starting;
   it comes back idle at the cut). A session that was stopped stays stopped.
 
-The agent's steps have a fixed budget (`claude::rewind::BUDGET`, 6 minutes: four `claude` calls
-of up to 20 s each before and at the stop, two git steps of up to 45 s, the two flags of up to
-90 s each, and the 10 s wait for the restart), and the server waits that budget plus a minute
+The agent's steps have a fixed budget (`claude::rewind::BUDGET`, about 8 minutes: five `claude`
+calls of up to 20 s each before and at the stop, two git steps of up to 45 s, four reads of the
+prompts and file history (or of the cut) of up to 20 s, the two flags of up to 90 s each, and
+the 10 s wait for the restart), and the server waits that budget plus a minute
 for the answer (`claude::rewind::ANSWER_WAIT`, other commands: 1 minute), so a slow rewind still
 reaches the view with its prompt instead of a timeout.
 
@@ -278,13 +279,15 @@ For `rewind` (all on the session's machine, in the session's folder):
 6. Work out the plan: which tracked files differ from their state at the prompt (restore) and
    which did not exist then (delete), and which of them a safety ref would not hold. `dry_run`
    answers with it here.
-7. Refuse a running turn (working, blocked on a question, subagents or background shells) unless
-   `force`.
+7. Read the job's row again (the steps so far can take a while, and a reply may have started a
+   turn) and refuse a running turn (working, blocked on a question, subagents or background
+   shells) unless `force`.
 8. `claude stop <job>`. From here on, a failure answers as in [Errors](#wire-format) and the job
    is started again if it was running.
 9. Code modes: work the plan out again (nothing runs now). In a git checkout with changes, or
    when a file to restore or delete exists in it: record the work tree (tracked and untracked
-   files, plus every file to restore or delete even when ignored, `git add -f`) as a commit
+   files, plus every file to restore or delete even when ignored, `git add -f` with
+   `GIT_LITERAL_PATHSPECS=1` so a name like `:foo` is that file) as a commit
    through a temporary index, and create `refs/pooltime/rewind/<session>/<UTC time with
    milliseconds>` at it (`update-ref <name> <commit> ""`: created, never moved). The real index
    and work tree are not touched. `git stash create` was the first idea, but it leaves untracked
@@ -296,8 +299,17 @@ For `rewind` (all on the session's machine, in the session's folder):
     and check that the live chain now ends past the cut, holds the parent and not the prompt, and
     that no assistant row was written.
 12. If the job was running before, `claude respawn <job>`. The answer waits 10 seconds for it at
-    most (a long session takes longer to come back); the lock is held until the restart ends,
-    so a reply sent meanwhile waits for it.
+    most (a long session takes longer to come back). The lock is held until the background
+    service has the new worker (its `has` op says `present` and `alive`, asked every 100 ms) or
+    the respawn ends. Before that a reply would find no job (`ENOJOB`), queue its text and
+    respawn the session a second time, and a prompt queued while a respawn starts can be lost:
+    on 2.1.346 the respawn rewrote the job's state over a `queuedPrompt` written 0.4 s into it,
+    and one written 0.2 s in was left queued and not sent. Once the service has the worker, a
+    reply goes to it and waits while it loads (`ERESPAWNING`), like any reply to a starting
+    session. The first answer that can't say (no socket, a service without `has`) stops the
+    asking, and the lock is then kept to the end of the respawn. A reply has one limit for all
+    of it (`REPLY_DEADLINE`, 50 seconds: the wait for the lock, finding the job and the
+    service's retries), under the server's minute, so the view gets its answer.
 13. Answer with the outcome.
 
 `rewind-points` reads the transcript index (below) and the snapshot rows only; it runs no
