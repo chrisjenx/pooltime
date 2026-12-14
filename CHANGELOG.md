@@ -37,6 +37,8 @@
   `wk 3.7 used · 5.0 left`, and every part shortens before any is dropped), instead of the
   accounts' rolling 7-day windows summed (`7d 16% used`, which is still shown when the burn report
   can't be read). The separate `this week:` line of `pooltime status` is merged into the pool line.
+  The Claude Code status line segment reads `pool 5/6 · wk 3.7 used · 5.0 left` (the rolling
+  `7d 16% used` without the usage history); its cache file gains `week_used` and `left_now`.
   The MCP `pool_usage` tool answers with a `summary` (`week_used`, `on_pace`, `left_now`, `text`).
   The phone app's Pool tab shows "3.7 of 6 subscriptions used this week · on pace for 3.7" and its
   bar measures the week, with "5 left now" under it (it showed the rolling sum as this week's use).
