@@ -46,6 +46,12 @@
 
 ### Fixed
 
+- Phone app: scrolling up through a long session keeps loading earlier messages. Before, one page
+  loaded at the top and the next only after scrolling down and up again, and the rows being read
+  jumped down as the page went in above them. Now pages load while you are near the oldest message
+  (and keep loading while you rest at the top, until the screen is filled or the session's start is
+  reached), what you are reading stays in place, a line at the top shows "Loading earlier
+  messages…", and a failed page says so with Retry instead of silently stopping.
 - Fleet agent: a reply from the phone or a view no longer takes seconds while the Mac is busy
   (3 to 8 seconds under heavy builds, now a few milliseconds). Two causes: launchd ran the agent
   service at a low priority (a job with no `ProcessType` gets 20, not 31), and every reply

@@ -28,6 +28,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.pooltime.core.transcript.Item
+import dev.pooltime.core.transcript.OlderCheck
+import dev.pooltime.core.transcript.PREFETCH_ROWS
+import dev.pooltime.core.transcript.wantsOlder
+import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.derivedStateOf
 import dev.pooltime.core.transcript.Row
 import dev.pooltime.core.transcript.ToolCall
 import dev.pooltime.core.transcript.ToolKind
@@ -60,7 +66,11 @@ import kotlinx.coroutines.launch
 
 /**
  * The conversation, oldest at the top. It sticks to the newest message while the user is at the
- * bottom; scrolled up, new messages only raise a "new" pill. Reaching the top loads older pages.
+ * bottom; scrolled up, new messages only raise a "new" pill. Near the top, older pages load (see
+ * [wantsOlder]): asked for from where the reader is, as a state, and looked at again after each page,
+ * so resting at the top keeps loading. Older rows go in above the row being read, which stays put:
+ * the list keeps its first visible item by key, so the top of the list is always a row (the loading
+ * and retry line floats over it), never a fixed header that would become the anchor.
  */
 @Composable
 fun TranscriptList(
@@ -69,6 +79,7 @@ fun TranscriptList(
     onLoadOlder: () -> Unit,
     onLoadSubagent: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onRetryOlder: () -> Unit = onLoadOlder,
 ) {
     if (!ui.loaded) {
         Box(modifier) { CenteredMessage("Loading the conversation…", null, loading = true) }
@@ -78,14 +89,17 @@ fun TranscriptList(
         Box(modifier) { CenteredMessage("Nothing here yet", "Messages appear as the session writes them.") }
         return
     }
-    val list = rememberLazyListState(initialFirstVisibleItemIndex = ui.rows.size + 1)
+    val list = rememberLazyListState(initialFirstVisibleItemIndex = endIndex(ui))
     val scope = rememberCoroutineScope()
     var stick by remember { mutableStateOf(true) }
     var unread by remember { mutableIntStateOf(0) }
     // The newest item seen: only items after it are new (older pages prepend and are not news).
     var lastKey by remember { mutableStateOf(ui.items.lastOrNull()?.key) }
     val canOlder by rememberUpdatedState(ui.canLoadOlder)
-    val count by rememberUpdatedState(ui.rows.size)
+    val loadingOlder by rememberUpdatedState(ui.loadingOlder)
+    val olderFailed by rememberUpdatedState(ui.olderError != null)
+    val olderLoads by rememberUpdatedState(ui.olderLoads)
+    val end by rememberUpdatedState(endIndex(ui))
     val loadOlder by rememberUpdatedState(onLoadOlder)
     val subagents = remember { Subagents(onLoadSubagent) }
     LaunchedEffect(ui.subagents, ui.items) {
@@ -109,18 +123,29 @@ fun TranscriptList(
     // The keyboard opening shrinks the list: stay on the newest message.
     LaunchedEffect(list) {
         snapshotFlow { list.layoutInfo.viewportSize.height }.distinctUntilChanged().collect {
-            if (stick) list.scrollToItem(lastIndex(list, count))
+            if (stick) list.scrollToItem(end)
         }
     }
+    // Older pages: wanted while the reader is near the oldest row; looked at again whenever a page
+    // request ends, even if nothing on screen moved (a page landing above keeps the reader in place).
+    // One request per round: the screen's copy of "loading" lags the request by a frame, so
+    // scrolling meanwhile must not ask again; the round ends when the request does.
+    var askedIn by remember { mutableIntStateOf(-1) }
     LaunchedEffect(list) {
-        snapshotFlow { list.firstVisibleItemIndex }.distinctUntilChanged().filter { it == 0 }.collect { if (canOlder) loadOlder() }
+        snapshotFlow { OlderCheck(wantsOlder(list.firstVisibleItemIndex, canOlder, loadingOlder, olderFailed), olderLoads) }
+            .distinctUntilChanged()
+            .filter { it.wanted && it.pagesEnded != askedIn }
+            .collect {
+                askedIn = it.pagesEnded
+                loadOlder()
+            }
     }
     LaunchedEffect(ui.items.size) {
         val at = ui.items.indexOfLast { it.key == lastKey }
         val added = if (lastKey == null) ui.items.size else if (at < 0) 0 else ui.items.size - 1 - at
         lastKey = ui.items.lastOrNull()?.key
         if (added <= 0) return@LaunchedEffect
-        if (stick) list.animateScrollToItem(lastIndex(list, ui.rows.size)) else unread += added
+        if (stick) list.animateScrollToItem(end) else unread += added
     }
     // The server's history replaced the rows (a rewind's reset, a reconnect from scratch): the old
     // position means nothing now, so go to the newest message.
@@ -129,11 +154,11 @@ fun TranscriptList(
         stick = true
         unread = 0
         lastKey = ui.items.lastOrNull()?.key
-        list.scrollToItem(lastIndex(list, ui.rows.size))
+        list.scrollToItem(end)
     }
     // The server's copy replaced the device's: stay on the newest message.
     LaunchedEffect(ui.cached) {
-        if (!ui.cached && stick) list.scrollToItem(lastIndex(list, ui.rows.size))
+        if (!ui.cached && stick) list.scrollToItem(end)
     }
     if (ui.receivedAt > 0) {
         // Measures push-to-frame latency on a device (debug log only).
@@ -145,12 +170,12 @@ fun TranscriptList(
     CompositionLocalProvider(LocalParsedMarkdown provides ui.markdown, LocalTranscriptLive provides ui.live) {
     Box(modifier) {
         LazyColumn(state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp), modifier = Modifier.fillMaxWidth()) {
-            item(key = "older", contentType = "older") {
-                Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
-                    when {
-                        ui.loadingOlder -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                        ui.canLoadOlder -> Text("Scroll up for earlier messages", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        else -> Text("Start of the session", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // Only once nothing older is left: a header at the top while pages can still come would
+            // be the item the list keeps in place, and the rows being read would jump down.
+            if (!ui.canLoadOlder) {
+                item(key = "start", contentType = "start") {
+                    Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
+                        Text("Start of the session", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -163,10 +188,15 @@ fun TranscriptList(
             if (ui.working) item(key = "working", contentType = "working") { WorkingRow() }
             item(key = "end", contentType = "end") { Box(Modifier.padding(4.dp)) }
         }
+        // Loading earlier messages, or why they didn't come, floating at the top while near it.
+        val nearTop by remember { derivedStateOf { list.firstVisibleItemIndex < PREFETCH_ROWS } }
+        if (nearTop && (ui.loadingOlder || ui.olderError != null)) {
+            OlderLine(ui.loadingOlder, ui.olderError, { askedIn = ui.olderLoads; onRetryOlder() }, Modifier.align(Alignment.TopCenter).padding(top = 8.dp))
+        }
         if (!stick && unread > 0) {
             SmallFloatingActionButton(
                 onClick = {
-                    scope.launch { list.animateScrollToItem(lastIndex(list, ui.rows.size)) }
+                    scope.launch { list.animateScrollToItem(end) }
                     unread = 0
                     stick = true
                 },
@@ -204,9 +234,25 @@ fun WorkingRow() {
     }
 }
 
-/** The list's last item ("end"): after the rows, and the working row when it shows. */
-private fun lastIndex(list: androidx.compose.foundation.lazy.LazyListState, rows: Int): Int =
-    maxOf(rows + 1, list.layoutInfo.totalItemsCount - 1)
+/** The list's last item ("end"): after the start line (once shown), the rows and the working row. */
+private fun endIndex(ui: TranscriptUi): Int = (if (ui.canLoadOlder) 0 else 1) + ui.rows.size + (if (ui.working) 1 else 0)
+
+/** "Loading earlier messages…", or that they failed with Retry. */
+@Composable
+private fun OlderLine(loading: Boolean, error: String?, onRetry: () -> Unit, modifier: Modifier = Modifier) {
+    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh, shadowElevation = 2.dp, modifier = modifier) {
+        Row(Modifier.padding(start = 14.dp, end = if (error != null) 4.dp else 14.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (loading) {
+                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(8.dp))
+                Text("Loading earlier messages…", style = MaterialTheme.typography.labelMedium)
+            } else {
+                Text("Couldn't load earlier messages", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
+                TextButton(onClick = onRetry) { Text("Retry") }
+            }
+        }
+    }
+}
 
 /**
  * Which subagent an Agent call ran: its result names it; a call still running gets the newest

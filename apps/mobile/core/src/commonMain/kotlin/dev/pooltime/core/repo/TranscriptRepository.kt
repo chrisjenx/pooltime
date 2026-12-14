@@ -30,6 +30,10 @@ data class TranscriptState(
     val before: Long? = null,
     val loaded: Boolean = false,
     val loadingOlder: Boolean = false,
+    /** The last older page failed: no more are asked for until [TranscriptRepository.retryOlder]. */
+    val olderError: String? = null,
+    /** Bumped each time an older page request ends (loaded, empty, dropped or failed). */
+    val olderLoads: Int = 0,
     val link: Link = Link.Idle,
     /** The session's agent (409) or the server (404/405: no transcript route) predates
      *  transcripts: show the peek instead. */
@@ -152,7 +156,7 @@ class TranscriptRepository(
                             val resumed = after != null && !p.reset
                             if (!resumed) seen.clear()
                             _state.update {
-                                val base = if (resumed) it else it.copy(entries = emptyList(), subagents = emptyMap(), before = p.before, generation = it.generation + 1)
+                                val base = if (resumed) it else it.copy(entries = emptyList(), subagents = emptyMap(), before = p.before, generation = it.generation + 1, olderError = null)
                                 merge(base, p.entries).copy(loaded = true, cached = false, link = Link.Live)
                             }
                             after = p.after
@@ -191,20 +195,39 @@ class TranscriptRepository(
         }
     }
 
-    /** Load the page before the oldest entry shown. */
+    /**
+     * Load the page before the oldest entry shown: one request at a time, none after the start or
+     * while the last one failed. A page that lands after the history was replaced (a rewind's reset,
+     * a reconnect from scratch) belongs to the old rows and is dropped.
+     */
     suspend fun loadOlder() {
         val s = _state.value
         val before = s.before ?: return
-        if (s.loadingOlder) return
+        if (s.loadingOlder || s.olderError != null) return
         val api = connection.api() ?: return
+        val generation = s.generation
         _state.update { it.copy(loadingOlder = true) }
         try {
             val page = api.transcriptPage(sessionId, before = before)
-            _state.update { merge(it, page.entries, older = true).copy(before = page.before, loadingOlder = false) }
+            _state.update {
+                val ended = it.copy(loadingOlder = false, olderLoads = it.olderLoads + 1)
+                if (it.generation != generation || it.before != before) return@update ended
+                // A page that does not go further back is the start: asking again would loop.
+                merge(ended, page.entries, older = true).copy(before = page.before?.takeIf { b -> b < before })
+            }
+        } catch (e: CancellationException) {
+            _state.update { it.copy(loadingOlder = false, olderLoads = it.olderLoads + 1) }
+            throw e
         } catch (e: Exception) {
-            _state.update { it.copy(loadingOlder = false) }
-            if (e is CancellationException) throw e
+            val msg = (e as? ApiError)?.message ?: e.message ?: "the page failed"
+            _state.update { it.copy(loadingOlder = false, olderError = msg, olderLoads = it.olderLoads + 1) }
         }
+    }
+
+    /** Retry after a failed older page. */
+    suspend fun retryOlder() {
+        _state.update { it.copy(olderError = null) }
+        loadOlder()
     }
 
     /** Load a subagent's transcript so far (its live entries arrive with the session's). */

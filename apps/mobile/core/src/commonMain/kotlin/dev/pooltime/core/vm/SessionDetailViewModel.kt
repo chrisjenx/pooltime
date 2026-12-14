@@ -97,6 +97,10 @@ data class TranscriptUi(
     val loaded: Boolean = false,
     val canLoadOlder: Boolean = false,
     val loadingOlder: Boolean = false,
+    /** The last older page failed (shown with Retry; no more pages are asked for until then). */
+    val olderError: String? = null,
+    /** Bumped each time an older page request ends, so the list looks again at whether it needs one. */
+    val olderLoads: Int = 0,
     val link: Link = Link.Idle,
     /** Old agent: no transcript, show the peek. */
     val unsupported: Boolean = false,
@@ -195,6 +199,8 @@ class SessionDetailViewModel(
                 loaded = t.loaded,
                 canLoadOlder = t.before != null,
                 loadingOlder = t.loadingOlder,
+                olderError = t.olderError,
+                olderLoads = t.olderLoads,
                 link = t.link,
                 unsupported = t.unsupported,
                 // Hidden once answered from here: an answer may not show up in the transcript.
@@ -215,6 +221,7 @@ class SessionDetailViewModel(
     fun startTranscript() = transcriptRepo.start()
     fun stopTranscript() = transcriptRepo.stop()
     fun loadOlder() { viewModelScope.launch { transcriptRepo.loadOlder() } }
+    fun retryOlder() { viewModelScope.launch { transcriptRepo.retryOlder() } }
     fun loadSubagent(agentId: String) { viewModelScope.launch { transcriptRepo.loadSubagent(agentId) } }
 
     // The reply being typed comes back from its draft (D53).
