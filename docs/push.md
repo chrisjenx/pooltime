@@ -129,6 +129,7 @@ Troubleshooting:
 | Settings says "enable [fleet.push] on the fleet server" | `enabled = true` and a readable `service_account`, then restart the server |
 | `push-test` says VIEW has no registered devices | open the app once with notifications on (and allowed by the OS) |
 | `push-test`: "dropped 1 unregistered token" | the app was reinstalled or its data cleared; open it again to register a fresh token |
+| `push-test` says sent, but nothing shows | the app hides notifications while it is open on screen: put it in the background and test again |
 | Nothing arrives on iOS | a real device, signed with your team, the APNs key uploaded in Firebase, notifications allowed |
 | Revoked a phone | `pooltime server revoke phone` also drops its push tokens |
 | Settings says the server is "too old for remote push" | upgrade pooltime on the fleet server |
@@ -152,8 +153,20 @@ step and tell the person exactly what to do (and what to paste back), never prin
 and keep every downloaded file out of git (`apps/mobile/.gitignore` already ignores the two app
 config files).
 
-1. **Human**: `firebase login` and `gcloud auth login` (interactive browser sign-in). Check with
-   `firebase projects:list`.
+1. **Human**: sign the CLIs in (interactive browser sign-in). Keep the credentials to this project
+   when the machine's global `gcloud`/`firebase` logins belong to other work: both tools take a
+   config folder from the environment.
+
+   ```sh
+   export XDG_CONFIG_HOME=~/.config/pooltime-cloud/firebase   # firebase-tools' login
+   export CLOUDSDK_CONFIG=~/.config/pooltime-cloud/gcloud      # gcloud's login
+   firebase login --interactive
+   gcloud auth login
+   ```
+
+   firebase-tools notices it runs under an AI agent (such as Claude Code) and then offers only a
+   copy-the-code sign-in; `--interactive`, in a terminal, gives the usual browser sign-in instead.
+   Check with `firebase projects:list`.
 2. Create the project and apps (pick a unique id):
 
    ```sh
@@ -166,16 +179,22 @@ config files).
 
    If `projects:create` is refused (organisation policy, terms not accepted), hand step 1 of the
    console guide above to the human and continue from `apps:create`.
-3. Service account key, straight to its final place with mode 0600 (the Firebase Admin SDK
-   account is created with the project; find it with
-   `gcloud iam service-accounts list --project pooltime-<suffix>`):
+3. Service account key, straight to its final place with mode 0600. A dedicated account that can
+   only send messages is enough (a new project may not have the Firebase Admin SDK account until
+   its console page is opened):
 
    ```sh
+   gcloud services enable iam.googleapis.com --project pooltime-<suffix>
+   gcloud iam service-accounts create pooltime-push --project pooltime-<suffix>
+   gcloud projects add-iam-policy-binding pooltime-<suffix> --condition=None \
+     --member serviceAccount:pooltime-push@pooltime-<suffix>.iam.gserviceaccount.com \
+     --role roles/firebasecloudmessaging.admin
    umask 077
    gcloud iam service-accounts keys create ~/.pooltime/firebase-service-account.json \
-     --iam-account firebase-adminsdk-<id>@pooltime-<suffix>.iam.gserviceaccount.com
+     --iam-account pooltime-push@pooltime-<suffix>.iam.gserviceaccount.com
    ```
 
+   A role just granted can take a minute to apply: the first `push-test` may report a failure.
    If key creation is disabled by policy: **Human** downloads it from the console (step 4) and
    moves it there.
 4. Write the `[fleet.push]` block (step 5) into the fleet server's `config.toml`, restart the
