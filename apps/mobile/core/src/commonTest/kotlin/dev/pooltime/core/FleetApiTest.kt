@@ -68,10 +68,21 @@ class FleetApiTest {
         assertEquals(3, n)
         assertEquals("/fleet/v1/files/mini-1", seen.first().first.url.encodedPath)
         assertEquals("/Users/me/My Designs/a.png", seen.first().first.url.parameters["path"])
+        // No session: the request is what older servers and agents know.
+        assertEquals(null, seen.first().first.url.parameters["session"])
         // It gives up after a few tries.
         val b = api { respond("{}", HttpStatusCode.TooManyRequests, headersOf(HttpHeaders.RetryAfter, "1")) }
         val e = assertFailsWith<ApiError.Server> { b.file("mini-1", "/tmp/a.png") }
         assertEquals(429, e.status)
+    }
+
+    @Test
+    fun aFileOpenedFromASessionNamesTheSession() = runTest {
+        val a = api { respond("x", HttpStatusCode.OK) }
+        a.file("mini-1", "/Users/me/mocks/proj-1/spec.md", "s-1 2")
+        val url = seen.single().first.url
+        assertEquals("/Users/me/mocks/proj-1/spec.md", url.parameters["path"])
+        assertEquals("s-1 2", url.parameters["session"])
     }
 
     @Test

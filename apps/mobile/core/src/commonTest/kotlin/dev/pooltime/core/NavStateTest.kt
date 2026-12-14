@@ -87,6 +87,16 @@ class NavStateTest {
     }
 
     @Test
+    fun a_file_keeps_the_session_it_was_opened_from_across_a_restore() {
+        val s = start.navigate(Route.Session("a")).navigate(Route.File("m", "/x.html", "a"))
+        assertEquals(s, NavState.restore(s.save()))
+        // Saved by an older app (no session): it opens as before, without one.
+        val old = start.navigate(Route.Session("a")).navigate(Route.File("m", "/x.html")).save()
+        kotlin.test.assertFalse("session" in old)
+        assertEquals(Route.File("m", "/x.html", ""), NavState.restore(old).visible.last())
+    }
+
+    @Test
     fun the_current_detail_is_what_a_list_highlights() {
         val s = start.navigate(Route.Session("a")).navigate(Route.File("m", "/x.txt"))
         assertEquals("a", s.openSessionId)

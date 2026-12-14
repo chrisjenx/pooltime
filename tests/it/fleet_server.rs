@@ -1776,3 +1776,62 @@ async fn a_reset_push_reaches_the_view_as_a_history_event() {
     assert_eq!((page.after, page.before), (300, Some(120)));
     assert_eq!(page.entries[0].uuid, "u9");
 }
+
+/// `GET /fleet/v1/files/{machine}` hands the agent the session the view reads (the phone app
+/// sends `session=`) so it may open what that session's transcript names; an older view without
+/// it asks as before.
+#[tokio::test]
+async fn a_file_request_carries_the_session_when_the_view_names_one() {
+    let f = start(Settings::default()).await;
+    let m_token = f.join(Role::Machine, "mini-1").await;
+    let v = f.join(Role::View, "phone").await;
+    let mut m = machine("mini-1", &["app"], 0);
+    m.capabilities.push("files".into());
+    f.report(&m_token, &m).await;
+    for (query, session) in [
+        (
+            "path=%2FUsers%2Fme%2Fmocks%2Fspec.md&session=s-1",
+            Some("s-1"),
+        ),
+        ("path=%2FUsers%2Fme%2Fmocks%2Fspec.md", None),
+        ("path=%2FUsers%2Fme%2Fmocks%2Fspec.md&session=", None),
+    ] {
+        let file = {
+            let (client, url, token) = (
+                f.client.clone(),
+                format!("{}/fleet/v1/files/mini-1?{query}", f.base),
+                v.clone(),
+            );
+            tokio::spawn(async move {
+                let r = client
+                    .get(url)
+                    .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .unwrap();
+                (r.status().as_u16(), r.bytes().await.unwrap())
+            })
+        };
+        let cmds: Vec<QueuedCommand> = f
+            .req("GET", "/fleet/v1/commands?wait=10", Some(&m_token), None)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            cmds[0].command,
+            FleetCommand::ReadFile {
+                path: "/Users/me/mocks/spec.md".into(),
+                session_id: session.map(str::to_owned),
+            },
+            "{query}"
+        );
+        let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
+        let result = json!({"ok": true, "data": "aGk="});
+        f.req("POST", &path, Some(&m_token), Some(result)).await;
+        let (status, body) = file.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(&body[..], b"hi");
+    }
+}

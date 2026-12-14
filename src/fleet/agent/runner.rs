@@ -736,9 +736,12 @@ async fn handle(
             cli.move_pin(session_id, *to).await?;
             Ok(done(session_id))
         }
-        Command::ReadFile { path } => {
+        Command::ReadFile { path, session_id } => {
             let mut roots = super::files::roots(cfg);
             let mut folders: Vec<String> = Vec::new();
+            // The session the view reads: its folders (for relative references) and transcript.
+            let session_id = session_id.as_deref().filter(|s| !s.is_empty());
+            let mut session_folders: Vec<String> = Vec::new();
             let mut protected = vec![crate::config::Paths::resolve().home, state_dir(cfg)];
             // Plus the job folders of the sessions this machine reports now, and the git work
             // trees of those still running (`--all` also lists finished ones; a finished
@@ -753,6 +756,13 @@ async fn handle(
                         sessions.iter().map(|s| s.job_id.as_str()),
                     ));
                     protected.push(config_dir);
+                    if let Some(sid) = session_id {
+                        session_folders = sessions
+                            .iter()
+                            .filter(|s| s.session_id == sid)
+                            .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
+                            .collect();
+                    }
                     folders = sessions
                         .iter()
                         .filter(|s| {
@@ -767,17 +777,36 @@ async fn handle(
                 }
                 Err(e) => tracing::warn!("claude agents failed: {e:#}"),
             }
+            // An unknown session (or one without a transcript here) names nothing.
+            let transcript = match session_id {
+                Some(sid) => cli.transcript_file(sid, None).await.ok(),
+                None => None,
+            };
+            let with_session = session_id.is_some();
             let repos = super::files::repo_roots(cfg);
             let path = path.clone();
             let bytes = tokio::task::spawn_blocking(move || {
+                let home = crate::config::home_dir();
                 roots.extend(super::files::session_roots(
                     folders.iter().map(String::as_str),
-                    crate::config::home_dir().as_deref(),
+                    home.as_deref(),
                     &repos,
                     &protected,
                     super::files::git_toplevel,
                 ));
-                super::files::read(&roots, &path)
+                let refs = with_session.then(|| match &transcript {
+                    Some(t) => crate::fleet::claude::refs::SessionRefs::of(
+                        t,
+                        &session_folders,
+                        home.as_deref(),
+                    ),
+                    None => crate::fleet::claude::refs::SessionRefs::none(),
+                });
+                let session = refs.as_ref().map(|refs| super::files::SessionFiles {
+                    refs,
+                    protected: &protected,
+                });
+                super::files::read_for(&roots, &path, session.as_ref())
             })
             .await?
             .map_err(anyhow::Error::msg)?;
@@ -925,7 +954,7 @@ fn start_dir(repo: &Path, subdir: Option<&str>) -> Option<std::path::PathBuf> {
 fn target_of(command: &Command) -> &str {
     match command {
         Command::Dispatch { repo, .. } => repo,
-        Command::ReadFile { path } => path,
+        Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
         Command::Stop { session_id }
         | Command::Remove { session_id }

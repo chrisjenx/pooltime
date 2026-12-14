@@ -441,9 +441,12 @@ pub enum Command {
         to: u32,
     },
     /// Send the file at `path` back (base64 in the result's `data`): only under the agent's
-    /// repos, repo roots and temp dirs.
+    /// repos, repo roots and temp dirs, plus what the transcript of `session_id` (when given)
+    /// names in the home folder. Older views send no session.
     ReadFile {
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     /// Read the session's transcript: its open question, latest text, recent tool calls.
     Peek {
@@ -650,6 +653,31 @@ mod tests {
             degraded: false,
             ..SessionInfo::default()
         }
+    }
+
+    #[test]
+    fn a_file_request_from_an_older_view_has_no_session() {
+        let old: Command =
+            serde_json::from_value(json!({"kind": "read_file", "path": "/a.md"})).unwrap();
+        assert_eq!(
+            old,
+            Command::ReadFile {
+                path: "/a.md".into(),
+                session_id: None
+            }
+        );
+        // Without a session the command is what older agents know, word for word.
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            json!({"kind": "read_file", "path": "/a.md"})
+        );
+        let new = Command::ReadFile {
+            path: "/a.md".into(),
+            session_id: Some("s-1".into()),
+        };
+        let v = serde_json::to_value(&new).unwrap();
+        assert_eq!(v["session_id"], "s-1");
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), new);
     }
 
     #[test]

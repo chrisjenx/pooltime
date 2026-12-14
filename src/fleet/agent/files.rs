@@ -1,7 +1,9 @@
 //! Files a view asks for (a screenshot or mock a session points at): only from under the
 //! machine's repos, repo roots, temp dirs, its sessions' own job folders and the git work trees
-//! its running sessions work in, never its home, hidden folders or Claude config dir at large,
-//! and never a credentials file (keys, `.env`, `.ssh/`, …) wherever it is.
+//! its running sessions work in, plus, for a view that says which session it reads, the files that
+//! session's transcript names (and the assets of the HTML pages it names) in the home folder;
+//! never its home, hidden folders or Claude config dir at large, and never a credentials file
+//! (keys, `.env`, `.ssh/`, …) wherever it is.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -252,6 +254,32 @@ fn expand_tilde(path: &str, home: Option<&Path>) -> PathBuf {
     }
 }
 
+/// What one session's transcript names (see `claude::refs`).
+pub trait Referenced {
+    /// Whether it names the file at `p` (absolute, `.` and `..` folded, symlinks as written).
+    fn names(&self, p: &Path) -> bool;
+    /// The HTML pages it names directly in the folder `dir` (absolute, folded).
+    fn pages_in(&self, dir: &Path) -> Vec<PathBuf>;
+}
+
+/// The files one session opens besides the roots: those its transcript names, and the assets of
+/// the HTML pages it names, when they are in the home folder, outside its hidden folders and
+/// `~/Library`, and in none of `protected` (the Claude config dir, pooltime's state dir, …).
+pub struct SessionFiles<'a> {
+    pub refs: &'a dyn Referenced,
+    pub protected: &'a [PathBuf],
+}
+
+/// How far below an HTML page's folder its assets may be.
+const MAX_ASSET_DEPTH: usize = 6;
+/// What a page loads by a relative path (stylesheets, scripts, images, fonts, media) and the pages
+/// it links to: the only files an HTML page opens for itself.
+const ASSET_EXT: [&str; 26] = [
+    "css", "js", "mjs", "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg", "ico", "woff",
+    "woff2", "ttf", "otf", "eot", "mp4", "webm", "mp3", "wav", "ogg", "m4a", "html", "htm",
+    "xhtml",
+];
+
 /// The content of the regular file at `path` (`~/…` meaning this machine's home) when it lies
 /// under one of `roots` (symlinks resolved on both sides), is not [`sensitive`], and is at most
 /// [`MAX_FILE`]. The file is opened once, without following a final symlink or blocking on a
@@ -260,12 +288,156 @@ pub fn read(roots: &[PathBuf], path: &str) -> Result<Vec<u8>, String> {
     read_in(roots, path, crate::config::home_dir().as_deref())
 }
 
+/// [`read`], and for a view reading `session` also what that session names ([`SessionFiles`]).
+pub fn read_for(
+    roots: &[PathBuf],
+    path: &str,
+    session: Option<&SessionFiles>,
+) -> Result<Vec<u8>, String> {
+    read_with(roots, path, crate::config::home_dir().as_deref(), session)
+}
+
 fn read_in(roots: &[PathBuf], path: &str, home: Option<&Path>) -> Result<Vec<u8>, String> {
+    read_with(roots, path, home, None)
+}
+
+/// Where a session's reference may open a file: strictly inside `home`, under a first folder
+/// that is neither hidden nor `Library`, and in none of `protected`, nor `/dev`, `/proc` or
+/// `/sys`. `p` is resolved.
+fn session_place(p: &Path, home: &Path, protected: &[PathBuf]) -> bool {
+    let placed = match p.strip_prefix(home) {
+        Ok(rest) => match rest.components().next() {
+            Some(Component::Normal(first)) => {
+                let first = first.to_string_lossy();
+                !first.starts_with('.') && !first.eq_ignore_ascii_case("Library")
+            }
+            _ => false,
+        },
+        Err(_) => false,
+    };
+    placed && !special(p) && !protected.iter().any(|d| p.starts_with(d))
+}
+
+/// Why a session reference does or doesn't open the resolved file `real` (asked for as `lex`,
+/// folded, and found open at `at`).
+enum Grant {
+    Yes,
+    NotNamed,
+    Elsewhere,
+}
+
+fn session_grant(
+    s: &SessionFiles,
+    lex: &Path,
+    real: &Path,
+    at: &Path,
+    home: Option<&Path>,
+) -> Grant {
+    let Some(home) = home.and_then(|h| h.canonicalize().ok()) else {
+        return Grant::Elsewhere;
+    };
+    let protected: Vec<PathBuf> = s
+        .protected
+        .iter()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .filter(|p| p.is_absolute() && !home.starts_with(p))
+        .collect();
+    let place = |p: &Path| session_place(p, &home, &protected);
+    // The file itself is named (as asked for, or where it really is); a file found open
+    // somewhere else than it resolved to counts only when that is named too.
+    let named = (s.refs.names(lex) || s.refs.names(real)) && (at == real || s.refs.names(at));
+    if named {
+        return if place(real) && place(at) {
+            Grant::Yes
+        } else {
+            Grant::Elsewhere
+        };
+    }
+    if at == real && asset_of_named_page(s, lex, real, &place) {
+        return Grant::Yes;
+    }
+    Grant::NotNamed
+}
+
+/// Whether `lex` (resolved to `real`) is an asset of an HTML page the session names: a file of a
+/// type a page loads ([`ASSET_EXT`]), at most [`MAX_ASSET_DEPTH`] folders below the folder of a
+/// named page that may itself be sent, through no hidden folder, and really inside that folder.
+fn asset_of_named_page(
+    s: &SessionFiles,
+    lex: &Path,
+    real: &Path,
+    place: &dyn Fn(&Path) -> bool,
+) -> bool {
+    let ext = lex
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ASSET_EXT.contains(&ext.as_str()) {
+        return false;
+    }
+    for (depth, dir) in lex.ancestors().skip(1).enumerate() {
+        if depth >= MAX_ASSET_DEPTH {
+            break;
+        }
+        let Ok(below) = lex.strip_prefix(dir) else {
+            break;
+        };
+        if below
+            .components()
+            .any(|c| !matches!(c, Component::Normal(n) if !n.to_string_lossy().starts_with('.')))
+        {
+            break;
+        }
+        for page in s.refs.pages_in(dir) {
+            if guard(&page, "").is_err() {
+                continue;
+            }
+            let Ok(rp) = page.canonicalize() else {
+                continue;
+            };
+            let Some(folder) = rp.parent() else {
+                continue;
+            };
+            let inside = real.strip_prefix(folder).is_ok_and(|r| {
+                r.components().all(
+                    |c| matches!(c, Component::Normal(n) if !n.to_string_lossy().starts_with('.')),
+                )
+            });
+            if inside
+                && rp.is_file()
+                && guard(&rp, "").is_ok()
+                && place(&rp)
+                && place(folder)
+                && place(real)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn read_with(
+    roots: &[PathBuf],
+    path: &str,
+    home: Option<&Path>,
+    session: Option<&SessionFiles>,
+) -> Result<Vec<u8>, String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let refuse =
-        || format!("{path} is not under this machine's repos, temp folders or session job folders");
+    const ROOTS: &str = "this machine's repos, temp folders or session job folders";
+    let refuse = |grant: Option<Grant>| match grant {
+        None => format!("{path} is not under {ROOTS}"),
+        Some(Grant::NotNamed | Grant::Yes) => {
+            format!("{path} is not referenced by this session and not under {ROOTS}")
+        }
+        Some(Grant::Elsewhere) => format!(
+            "{path} is referenced by this session but not under {ROOTS}, and a session's \
+             references only open files in the home folder outside its hidden folders, \
+             ~/Library and the Claude and pooltime folders"
+        ),
+    };
     let too_big = |len: u64| {
         format!(
             "{path} is {} MiB; the limit is {} MiB",
@@ -278,13 +450,16 @@ fn read_in(roots: &[PathBuf], path: &str, home: Option<&Path>) -> Result<Vec<u8>
     let real = given
         .canonicalize()
         .map_err(|_| format!("no file at {path}"))?;
+    let lex = crate::fleet::claude::refs::fold(&given);
     let roots = resolved(roots);
     let check = |p: &Path| {
         guard(p, path)?;
         if covered(&roots, p, home) {
-            Ok(())
-        } else {
-            Err(refuse())
+            return Ok(());
+        }
+        match session.map(|s| session_grant(s, &lex, &real, p, home)) {
+            Some(Grant::Yes) => Ok(()),
+            grant => Err(refuse(grant)),
         }
     };
     check(&real)?;
@@ -1043,6 +1218,262 @@ mod tests {
             let err = list_in(&roots, &s(&repo.join(dir)), "", None).unwrap_err();
             assert!(err.starts_with("refused: sensitive file"), "{dir}: {err}");
         }
+    }
+
+    /// A home whose session wrote mocks outside any root: `mocks/proj-1/spec.md`, an HTML page
+    /// `mocks/proj-1/x/x.html` with its assets, and files it never named; plus credentials it
+    /// named. The transcript is in `.claude/projects/p/s.jsonl`.
+    struct Session {
+        _d: tempfile::TempDir,
+        home: PathBuf,
+        transcript: PathBuf,
+    }
+
+    impl Session {
+        fn new(named: &[&str], texts: &[&str]) -> Session {
+            let d = tempfile::tempdir().unwrap();
+            let home = d.path().join("home");
+            for f in [
+                "mocks/proj-1/spec.md",
+                "mocks/proj-1/unnamed.md",
+                "mocks/proj-1/other.css",
+                "mocks/proj-1/x/x.html",
+                "mocks/proj-1/x/css/site.css",
+                "mocks/proj-1/x/img/logo.png",
+                "mocks/proj-1/x/notes.txt",
+                "mocks/proj-1/x/.hidden/a.css",
+                "mocks/proj-1/.env",
+                "proj/out/report.md",
+                ".ssh/id_x",
+                ".config/gh/hosts.yml",
+                "cfg/claude/settings.json",
+            ] {
+                let p = home.join(f);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, b"x").unwrap();
+            }
+            let transcript = home.join(".claude/projects/p/s.jsonl");
+            std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            let mut body = String::new();
+            for n in named {
+                let path = s(&home.join(n));
+                body += &format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "type": "assistant", "cwd": s(&home.join("proj")),
+                        "message": {"content": [{"type": "tool_use", "name": "Write",
+                            "input": {"file_path": path, "content": "x"}}]}
+                    })
+                );
+            }
+            for t in texts {
+                body += &format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "type": "assistant", "cwd": s(&home.join("proj")),
+                        "message": {"content": [{"type": "text", "text": t}]}
+                    })
+                );
+            }
+            std::fs::write(&transcript, body).unwrap();
+            Session {
+                _d: d,
+                home,
+                transcript,
+            }
+        }
+
+        /// Read `rel` (in home) as a view of this session would, with no roots.
+        fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+            self.read_as(rel, &[])
+        }
+
+        fn read_as(&self, rel: &str, folders: &[String]) -> Result<Vec<u8>, String> {
+            let refs = crate::fleet::claude::refs::SessionRefs::of(
+                &self.transcript,
+                folders,
+                Some(&self.home),
+            );
+            let protected = [self.home.join("cfg/claude")];
+            let session = SessionFiles {
+                refs: &refs,
+                protected: &protected,
+            };
+            read_with(
+                &[],
+                &s(&self.home.join(rel)),
+                Some(&self.home),
+                Some(&session),
+            )
+        }
+    }
+
+    #[test]
+    fn a_file_the_session_named_is_read_outside_the_roots() {
+        let t = Session::new(&["mocks/proj-1/spec.md"], &[]);
+        assert_eq!(t.read("mocks/proj-1/spec.md").unwrap(), b"x");
+        // Named as `~/…` too.
+        let t = Session::new(&[], &["see ~/mocks/proj-1/spec.md"]);
+        assert_eq!(t.read("mocks/proj-1/spec.md").unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_file_the_session_never_named_is_refused_and_says_why() {
+        let t = Session::new(&["mocks/proj-1/spec.md"], &[]);
+        let err = t.read("mocks/proj-1/unnamed.md").unwrap_err();
+        assert!(
+            err.ends_with(
+                "is not referenced by this session and not under this machine's repos, \
+                 temp folders or session job folders"
+            ),
+            "{err}"
+        );
+        // A folded escape is the file it lands on.
+        assert!(t.read("mocks/proj-1/x/../unnamed.md").is_err());
+    }
+
+    #[test]
+    fn a_named_credentials_file_or_private_folder_is_refused() {
+        let t = Session::new(
+            &[
+                "mocks/proj-1/.env",
+                ".ssh/id_x",
+                ".config/gh/hosts.yml",
+                ".claude/projects/p/s.jsonl",
+                "cfg/claude/settings.json",
+            ],
+            &[],
+        );
+        for f in ["mocks/proj-1/.env", ".ssh/id_x"] {
+            let err = t.read(f).unwrap_err();
+            assert!(err.starts_with("refused: sensitive file"), "{f}: {err}");
+        }
+        for f in [
+            ".config/gh/hosts.yml",
+            ".claude/projects/p/s.jsonl",
+            "cfg/claude/settings.json",
+        ] {
+            let err = t.read(f).unwrap_err();
+            assert!(
+                err.contains("is referenced by this session but"),
+                "{f}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_named_link_into_a_private_place_is_refused() {
+        let t = Session::new(
+            &[
+                "mocks/proj-1/link.yml",
+                "mocks/proj-1/key.png",
+                "mocks/proj-1/up/spec.md",
+            ],
+            &[],
+        );
+        let m = t.home.join("mocks/proj-1");
+        std::os::unix::fs::symlink(t.home.join(".config/gh/hosts.yml"), m.join("link.yml"))
+            .unwrap();
+        std::os::unix::fs::symlink(t.home.join(".ssh/id_x"), m.join("key.png")).unwrap();
+        std::os::unix::fs::symlink(t.home.join(".config"), m.join("up")).unwrap();
+        assert!(t.read("mocks/proj-1/link.yml").is_err());
+        let err = t.read("mocks/proj-1/key.png").unwrap_err();
+        assert!(err.starts_with("refused: sensitive file"), "{err}");
+        assert!(t.read("mocks/proj-1/up/gh/hosts.yml").is_err());
+    }
+
+    #[test]
+    fn a_relative_reference_resolves_against_the_sessions_folder() {
+        // Against the folder the row was written in.
+        let t = Session::new(&[], &["I wrote out/report.md"]);
+        assert_eq!(t.read("proj/out/report.md").unwrap(), b"x");
+        // And against the session's folder, as the app resolves it.
+        let t = Session::new(&[], &["see x/x.html"]);
+        assert!(t.read("mocks/proj-1/x/x.html").is_err());
+        let folder = [s(&t.home.join("mocks/proj-1"))];
+        assert_eq!(t.read_as("mocks/proj-1/x/x.html", &folder).unwrap(), b"x");
+        assert!(t.read_as("mocks/proj-1/spec.md", &folder).is_err());
+    }
+
+    #[test]
+    fn a_named_html_pages_assets_are_read_but_nothing_beside_or_above_it() {
+        let t = Session::new(&["mocks/proj-1/x/x.html"], &[]);
+        assert_eq!(t.read("mocks/proj-1/x/x.html").unwrap(), b"x");
+        assert_eq!(t.read("mocks/proj-1/x/css/site.css").unwrap(), b"x");
+        assert_eq!(t.read("mocks/proj-1/x/img/logo.png").unwrap(), b"x");
+        // Not a type a page loads, in a hidden folder, beside or above the page's folder.
+        for f in [
+            "mocks/proj-1/x/notes.txt",
+            "mocks/proj-1/x/.hidden/a.css",
+            "mocks/proj-1/other.css",
+            "mocks/proj-1/x/../other.css",
+            "mocks/proj-1/x/css/../../other.css",
+        ] {
+            assert!(t.read(f).is_err(), "{f}");
+        }
+        // An asset that links out of the page's folder.
+        let x = t.home.join("mocks/proj-1/x");
+        std::os::unix::fs::symlink(t.home.join("mocks/proj-1/other.css"), x.join("out.css"))
+            .unwrap();
+        assert!(t.read("mocks/proj-1/x/out.css").is_err());
+        // A page that is gone opens nothing.
+        std::fs::remove_file(x.join("x.html")).unwrap();
+        assert!(t.read("mocks/proj-1/x/css/site.css").is_err());
+    }
+
+    #[test]
+    fn a_page_in_a_private_folder_opens_no_assets() {
+        let t = Session::new(&[".config/site/index.html"], &[]);
+        let site = t.home.join(".config/site");
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(site.join("index.html"), b"<p>").unwrap();
+        std::fs::write(site.join("a.css"), b"x").unwrap();
+        assert!(t.read(".config/site/a.css").is_err());
+    }
+
+    #[test]
+    fn a_request_without_a_session_reads_only_the_roots_as_before() {
+        let t = Session::new(&["mocks/proj-1/spec.md"], &[]);
+        let spec = s(&t.home.join("mocks/proj-1/spec.md"));
+        let err = read_in(&[], &spec, Some(&t.home)).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "{spec} is not under this machine's repos, temp folders or session job folders"
+            )
+        );
+        let roots = vec![t.home.join("mocks")];
+        assert_eq!(read_in(&roots, &spec, Some(&t.home)).unwrap(), b"x");
+        // A session whose transcript is unknown names nothing.
+        let none = crate::fleet::claude::refs::SessionRefs::none();
+        let session = SessionFiles {
+            refs: &none,
+            protected: &[],
+        };
+        let err = read_with(&[], &spec, Some(&t.home), Some(&session)).unwrap_err();
+        assert!(err.contains("not referenced by this session"), "{err}");
+        assert_eq!(
+            read_with(&roots, &spec, Some(&t.home), Some(&session)).unwrap(),
+            b"x"
+        );
+    }
+
+    #[test]
+    fn a_reference_added_later_is_found() {
+        let t = Session::new(&["mocks/proj-1/spec.md"], &[]);
+        assert!(t.read("mocks/proj-1/unnamed.md").is_err());
+        let line = serde_json::json!({
+            "type": "user", "cwd": s(&t.home.join("proj")),
+            "message": {"content": format!("and {}", s(&t.home.join("mocks/proj-1/unnamed.md")))}
+        });
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&t.transcript)
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+        assert_eq!(t.read("mocks/proj-1/unnamed.md").unwrap(), b"x");
+        assert_eq!(t.read("mocks/proj-1/spec.md").unwrap(), b"x");
     }
 
     #[test]

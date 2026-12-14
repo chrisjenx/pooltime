@@ -495,6 +495,34 @@ repos, temp folders or session job folders`. Each
 view run uses a new random token in its links. Sessions on the view's own machine keep their
 paths as they are.
 
+**Files a session names.** A view that says which session it opens a file from
+(`GET /fleet/v1/files/{machine}?path=PATH&session=ID`; the phone app does, the desktop view does
+not yet) may also open the files that session's transcript, or one of its subagents' transcripts,
+names, wherever the session put them:
+
+- the `file_path`, `notebook_path` or `path` of a tool call (Write, Edit, MultiEdit, Read,
+  NotebookEdit, …) and the file a tool answered with;
+- a path in the text of a user or assistant message or of a tool result: absolute, `~/…`,
+  `file://…`, or relative (resolved against the folder the session was in when it wrote it, and
+  against the session's folder, as the app resolves it).
+
+An HTML page the session names also opens what it loads from its own folder: stylesheets,
+scripts, images, fonts, media and the pages it links to (`css`, `js`, `png`, `svg`, `woff2`,
+`html`, …), at most six folders below the page and through no hidden folder, and only while the
+page itself is there and may be sent; `../` out of that folder is refused. Such a file (and such a
+page's folder) must be strictly inside your home, under a first folder that is neither hidden
+(`.ssh`, `.config`, `.claude*`, …) nor `Library`, and not in the Claude config dir, `~/.pooltime`
+(or `POOLTIME_HOME`) or the agent's own folder; a page directly in your home opens no assets.
+Files outside your home open only through the folders above. Every other check still holds, and
+wins: credentials are refused wherever they are, links are resolved first (a named link into
+`~/.ssh` or `~/.config` is refused), the file is opened once without following a last link, the
+open file is checked again where it really is, only regular files up to 25 MiB are sent, and
+nothing is ever written. The agent reads a transcript once and then only what is appended, so a
+request doesn't rescan a large transcript. A file the session never named answers `PATH is not
+referenced by this session and not under this machine's repos, temp folders or session job
+folders`; a named one in a place that is never sent answers `PATH is referenced by this session
+but not under …`, with the reason. Without `session` (older apps and servers) nothing changes.
+
 ## Session transcripts
 
 A view can read a session's whole conversation, live (the phone app does; see `docs/mobile.md`).

@@ -84,8 +84,8 @@ import kotlin.io.encoding.Base64
  * to another app.
  */
 @Composable
-fun FileViewerScreen(machine: String, path: String, onBack: () -> Unit, onOpenFile: (String) -> Unit) {
-    val vm: FileViewerViewModel = koinViewModel(key = "$machine:$path") { parametersOf(machine, path) }
+fun FileViewerScreen(machine: String, path: String, session: String, onBack: () -> Unit, onOpenFile: (String) -> Unit) {
+    val vm: FileViewerViewModel = koinViewModel(key = "$machine:$path:$session") { parametersOf(machine, path, session) }
     val ui by vm.ui.collectAsStateWithLifecycle()
     val scripts by vm.scripts.collectAsStateWithLifecycle()
     val uri = LocalUriHandler.current
