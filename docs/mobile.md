@@ -167,8 +167,8 @@ screen survive folding, rotating and the app being killed in the background.
 
 Every screen is checked at Android font scale 2.0 and iOS accessibility text sizes, in landscape and
 with the keyboard up: titles and chips ellipsize or wrap instead of clipping, top bars grow with their
-text, and cards stacked above the composer (a question, a plan) are capped by the window's height so
-the conversation stays in view. In the session list a title gets the row's full width and up to two
+text, and a question or plan card (which takes the composer's place while open) is capped by the
+height above the keyboard so the conversation stays in view. In the session list a title gets the row's full width and up to two
 lines; content keeps clear of the camera cutout on either side. Wide tables and code blocks scroll sideways.
 `./gradlew :ui:testAndroidHostTest -Proborazzi.test.record=true` also writes the checked layouts as
 screenshots to `apps/mobile/ui/build/outputs/roborazzi/`.

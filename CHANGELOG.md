@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Phone app: an open question or plan takes the composer's place instead of stacking on top of it,
+  so more of the conversation stays in view. **Reply in chat** (or the fold arrow) folds the card to
+  one line and brings the composer back; a card that arrives while you type starts folded. The card
+  is denser and easier to read: the question tabs share the top row with Hide, choices are 48 dp
+  instead of 56 dp, a long option description shows two lines until you expand it or pick the
+  option, and the card sits on the composer's surface with an accent rule instead of a faint tint.
+
 ## 1.13.0 - 2026-12-14
 
 ### Added

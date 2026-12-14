@@ -36,7 +36,8 @@ Usage (a throwaway server; never point this at a real fleet):
                with a long transcript (--big-entries, default 4000) for measuring how fast a session
                opens, and one linking files of every kind: an HTML mock with its own stylesheet and
                images, SVG, design files, paths with spaces, relative and ~/ paths, background tasks
-               and the harness's own messages)
+               and the harness's own messages); questions (sessions waiting on three questions at
+               once, on one question, and on a plan, for the phone's question and plan cards)
 """
 
 import argparse
@@ -705,6 +706,58 @@ def transcript_login(seed, start):
     return t
 
 
+ASK_EXPORT = {"questions": [
+    {"question": "Which format should the usage export write by default?", "header": "Format", "multiSelect": False,
+     "options": [
+         {"label": "CSV (Recommended)",
+          "description": "Opens in any spreadsheet; one row per request with the account, model, tokens and cost. "
+                         "Large months stay small because numbers are not quoted."},
+         {"label": "JSON lines", "description": "One object per line; easy to pipe into `jq`, harder to read by eye"},
+         {"label": "Parquet", "description": "Smallest and fastest for analytics tools, but needs a reader"},
+     ]},
+    {"question": "Which columns should it include?", "header": "Columns", "multiSelect": True,
+     "options": [
+         {"label": "Cost", "description": "Estimated from the published prices at the time of the request"},
+         {"label": "Project", "description": "The folder the session ran in"},
+         {"label": "Latency", "description": "Time to first token and total time"},
+     ]},
+    {"question": "Where should the file go?", "header": "Folder", "multiSelect": False,
+     "options": [
+         {"label": "Downloads", "description": "~/Downloads/usage-YYYY-MM.csv"},
+         {"label": "Next to the database", "description": "Inside the pooltime home folder"},
+     ]},
+]}
+
+
+def transcript_export(seed, start):
+    """A session waiting on three questions at once (tabs on the phone)."""
+    return _ask_after(seed, start, "Add a usage export to the dashboard.", ASK_EXPORT,
+                      "The export button is wired up. Three choices before I write the file:")
+
+
+def transcript_plan_open(seed, start):
+    """A session waiting on its plan (ExitPlanMode still open)."""
+    t = transcript_short(seed, start, "Plan how to split the settings screen into tabs.", [
+        ("Grep", {"pattern": "SettingsSection", "path": "src", "output_mode": "count"}, "src/settings/index.tsx:14"),
+    ], "I read the settings screen; here is the plan.")
+    t.open_tool("ExitPlanMode", {"plan": "## Split settings into tabs\n\n"
+                                          "1. Move each `SettingsSection` into its own route under `/settings/*`\n"
+                                          "2. Add a tab bar component with **General**, **Accounts**, **Notifications**\n"
+                                          "3. Keep the old anchors (`#accounts`) as redirects for a release\n"
+                                          "4. Update the e2e tests in `tests/e2e/settings.spec.ts`\n"
+                                          "5. Screenshot both themes for the PR"})
+    return t
+
+
+def _ask_after(seed, start, prompt, ask, lead):
+    t = transcript_short(seed, start, prompt, [
+        ("Read", {"file_path": f"{HOME}/src/app/src/routes/dashboard.ts"}, cat_n("export {};\n")),
+    ], "Read the dashboard routes.")
+    t.say(text(lead))
+    t.open_tool("AskUserQuestion", ask)
+    return t
+
+
 def transcript_limiter(seed, start):
     t = Transcript(seed, start_ms=start)
     t.user("Add a rate limiter to the API: 20 requests burst, 5/s per API key. Return 429 with a "
@@ -938,6 +991,17 @@ def catalogue(machine, which):
         add("design-files", "checkout mock for review", "site", "blocked", 30 * m, "orange",
             transcript_files, waiting_for="input", needs="Which checkout layout should ship?",
             detail="Asking which layout should ship")
+    elif which == "questions":
+        # Open questions and an open plan, for the phone's question and plan cards.
+        add("usage-export", "add usage export", "app", "blocked", 6 * m, "blue",
+            transcript_export, waiting_for="input", needs=ASK_EXPORT["questions"][0]["question"],
+            detail="Asking about the export format")
+        add("redirect-choice", "fix login redirect", "app", "blocked", 12 * m, "purple",
+            lambda i, st: _ask_after(i, st, "Fix the login redirect.", ASK_REDIRECT,
+                                     "One decision before I push the last commit:"),
+            waiting_for="input", needs=ASK_REDIRECT["questions"][0]["question"], detail="Asking which redirect should win")
+        add("settings-tabs", "split settings into tabs", "app", "blocked", 20 * m, "green",
+            transcript_plan_open, waiting_for="input", needs="Plan ready for review", detail="Waiting on the plan")
     elif which == "choices":
         # Options written as text, ending in a question (the phone shows them as chips), and a
         # code block with a line too long for a phone (it scrolls sideways, never wraps).
@@ -1415,7 +1479,7 @@ def main():
     p.add_argument("--big-entries", type=int, default=4000, help="entries in the big set's long transcript")
     p.add_argument("--page-delay-ms", type=int, default=0,
                    help="answer each transcript page this much later (a real agent reading a big transcript, a slow link)")
-    p.add_argument("--set", choices=["primary", "secondary", "choices", "big"], default=None,
+    p.add_argument("--set", choices=["primary", "secondary", "choices", "big", "questions"], default=None,
                    help="session set (default: primary, or secondary for a name with 'studio')")
     p.add_argument("--rejoin", action="store_true", help="redeem --code even if the state file exists")
     args = p.parse_args()

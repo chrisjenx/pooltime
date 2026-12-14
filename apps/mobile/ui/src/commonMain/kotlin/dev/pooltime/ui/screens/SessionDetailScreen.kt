@@ -67,8 +67,7 @@ import dev.pooltime.ui.components.FILE_LINK
 import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.platform.rememberImagePicker
 import dev.pooltime.ui.screens.transcript.Composer
-import dev.pooltime.ui.screens.transcript.PlanCard
-import dev.pooltime.ui.screens.transcript.QuestionCard
+import dev.pooltime.ui.screens.transcript.AskOrReply
 import dev.pooltime.ui.screens.transcript.ChoiceChips
 import dev.pooltime.ui.screens.transcript.TranscriptList
 import androidx.compose.material.icons.filled.Info
@@ -199,50 +198,56 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
         if (s != null) {
             val canReply = ui.machine?.capabilities?.contains(Capability.REPLY) != false
             val canImages = ui.machine?.capabilities?.contains(Capability.IMAGES) == true
-            Composer(
-                value = composer,
-                onValue = {
-                    composer = it
-                    vm.onComposer(it.text, it.selection.end, it.selection.start)
-                },
-                suggestions = ui.suggestions,
-                onPick = { sug -> vm.pick(sug)?.let { (t, c) -> composer = TextFieldValue(t, TextRange(c)) } },
-                images = ui.images,
-                onRemoveImage = vm::removeImage,
-                onAttach = if (canImages) attach else null,
+            // An open question or plan takes the composer's place; folding it brings the field back.
+            AskOrReply(
+                question = transcript.question,
+                plan = transcript.plan,
                 busy = ui.busy,
-                enabled = canReply && !ui.gone,
-                hint = when {
-                    ui.gone -> "This session is no longer in the fleet"
-                    !canReply -> "This machine's agent can't take replies (update pooltime there)"
-                    transcript.question != null -> "Message (the question above is still open)"
-                    s.state == SessionState.Blocked -> "Answer ${s.name}…"
-                    else -> "Message, / for commands, @ for files"
-                },
-                onSend = {
-                    if (transcript.question != null) {
-                        confirmSend = true
-                    } else {
-                        haptics.confirm()
-                        vm.sendReply()
-                    }
-                },
-                focus = focus,
-                title = "Reply to ${s.name}",
-                modifier = mod,
-                top = {
-                    val q = transcript.question
-                    val p = transcript.plan
-                    if (q != null || p != null) {
-                        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                            if (q != null) QuestionCard(q, ui.busy, links) { haptics.confirm(); vm.answer(it) }
-                            else if (p != null) PlanCard(p, ui.busy, links) { haptics.confirm(); vm.answer(it) }
-                        }
-                    } else if (transcript.choices.isNotEmpty()) {
+                onLink = links,
+                onAnswer = { haptics.confirm(); vm.answer(it) },
+                startFolded = focus.focused,
+                onReplyInChat = { if (canReply && !ui.gone) focus.request() },
+                noCard = {
+                    if (transcript.choices.isNotEmpty()) {
                         ChoiceChips(transcript.choices, enabled = canReply && !ui.gone) { haptics.tap(); vm.useChoice(it) }
                     }
                 },
-            )
+            ) { showField, top ->
+                Composer(
+                    value = composer,
+                    onValue = {
+                        composer = it
+                        vm.onComposer(it.text, it.selection.end, it.selection.start)
+                    },
+                    suggestions = ui.suggestions,
+                    onPick = { sug -> vm.pick(sug)?.let { (t, c) -> composer = TextFieldValue(t, TextRange(c)) } },
+                    images = ui.images,
+                    onRemoveImage = vm::removeImage,
+                    onAttach = if (canImages) attach else null,
+                    busy = ui.busy,
+                    enabled = canReply && !ui.gone,
+                    hint = when {
+                        ui.gone -> "This session is no longer in the fleet"
+                        !canReply -> "This machine's agent can't take replies (update pooltime there)"
+                        transcript.question != null -> "Message (the question above is still open)"
+                        s.state == SessionState.Blocked -> "Answer ${s.name}…"
+                        else -> "Message, / for commands, @ for files"
+                    },
+                    onSend = {
+                        if (transcript.question != null) {
+                            confirmSend = true
+                        } else {
+                            haptics.confirm()
+                            vm.sendReply()
+                        }
+                    },
+                    focus = focus,
+                    title = "Reply to ${s.name}",
+                    modifier = mod,
+                    top = top,
+                    showField = showField,
+                )
+            }
         }
     }
     val screen: @Composable (Boolean) -> Unit = { withComposer ->
