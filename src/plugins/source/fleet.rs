@@ -3,7 +3,7 @@
 
 use anyhow::bail;
 use async_trait::async_trait;
-use pooltime_plugin::{Peek, Repo, StartParams, StartResult};
+use pooltime_plugin::{Peek, PushResult, Repo, StartParams, StartResult};
 use tokio::sync::watch;
 
 use super::{name_from_prompt, no_transcript, repos_of, NotFound, Snap, Source, SourceState, Task};
@@ -181,5 +181,14 @@ impl Source for FleetSource {
             None => std::sync::Arc::new(self.snapshot().await?),
         };
         Ok(repos_of(&snap))
+    }
+
+    async fn push(&self) -> anyhow::Result<PushResult> {
+        let p = self.client.push_config().await?;
+        Ok(PushResult {
+            enabled: p.enabled,
+            events: p.events,
+            devices: p.devices as u64,
+        })
     }
 }

@@ -14,6 +14,11 @@
 //! - Posted and unanswered for `remind_after` → re-posted at the bottom once (outside quiet hours,
 //!   and not while the owner is in the session).
 //! - Session removed → deleted.
+//! - Deferred to the app: when a card is due but the fleet already pushes `needs_input` to the
+//!   owner's phone ([`Inputs::app_covers`]), no card; the entry waits `Deferred`. Still waiting
+//!   `escalate_after` after the wait began → the card is posted once (outside quiet hours, not
+//!   while the owner is in the session), with no reminder after it. Not waiting any more →
+//!   forgotten, nothing posted.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,6 +34,9 @@ pub struct Timing {
     pub grace_ms: u64,
     /// `None` = no reminders.
     pub remind_after_ms: Option<u64>,
+    /// After a deferral to the app, post the card this long after the wait began; `None` =
+    /// never.
+    pub escalate_after_ms: Option<u64>,
 }
 
 /// What the app must do.
@@ -58,6 +66,11 @@ pub enum Phase {
     },
     /// No card until the signature changes.
     Quiet,
+    /// Left to the pooltime app's push; escalated to a card at `escalate_at` (`None` = never).
+    Deferred {
+        since: u64,
+        escalate_at: Option<u64>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +82,10 @@ pub struct Entry {
     pub waiting: bool,
     /// When the current wait began (for "waited 3h" in the header).
     pub wait_since: u64,
+    /// The card is (being) posted as the escalation of a deferral: no deferral again and no
+    /// reminder for this wait.
+    #[serde(default)]
+    pub escalated: bool,
 }
 
 /// What the app knows when it ticks.
@@ -79,6 +96,9 @@ pub struct Inputs {
     pub present: BTreeSet<String>,
     /// The end of the current quiet hours (ms), if it is quiet now.
     pub quiet_until: Option<u64>,
+    /// The fleet pushes `needs_input` to at least one of the owner's devices (and the owner
+    /// wants Slack to defer to it): due cards are deferred instead of posted.
+    pub app_covers: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +148,7 @@ impl Machine {
                 sig: sig.to_string(),
                 waiting: true,
                 wait_since: posted_at,
+                escalated: false,
             },
         );
     }
@@ -148,6 +169,7 @@ impl Machine {
                         sig: sig.to_string(),
                         waiting: true,
                         wait_since: now,
+                        escalated: false,
                     },
                 );
             }
@@ -159,11 +181,11 @@ impl Machine {
             e.wait_since = now;
         }
         match &mut e.phase {
-            Phase::Pending { .. } if !waiting => {
+            Phase::Pending { .. } | Phase::Deferred { .. } if !waiting => {
                 self.entries.remove(sid);
                 vec![]
             }
-            Phase::Pending { .. } => {
+            Phase::Pending { .. } | Phase::Deferred { .. } => {
                 e.sig = sig.to_string();
                 vec![]
             }
@@ -179,8 +201,9 @@ impl Machine {
                     return vec![];
                 }
                 e.sig = sig.to_string();
-                // Something new in the same card earns its one reminder again.
-                if remind_at.is_none() {
+                // Something new in the same card earns its one reminder again (an escalation is
+                // the only one its wait gets).
+                if remind_at.is_none() && !e.escalated {
                     *remind_at = remind.map(|r| now + r);
                 }
                 vec![Effect::Update(sid.to_string())]
@@ -193,6 +216,7 @@ impl Machine {
                         due: now + grace,
                     };
                     e.wait_since = now;
+                    e.escalated = false;
                 }
                 vec![]
             }
@@ -241,7 +265,7 @@ impl Machine {
             Some(e) if matches!(e.phase, Phase::Pending { .. }) => {
                 e.phase = Phase::Posted {
                     posted_at: now,
-                    remind_at: remind.map(|r| now + r),
+                    remind_at: remind.filter(|_| !e.escalated).map(|r| now + r),
                     leaving: None,
                 };
                 true
@@ -261,12 +285,24 @@ impl Machine {
         }
     }
 
-    /// Sessions whose card (or reminder) is due now and so need a presence reading.
+    /// Whether a card is due now that the app's push may cover ([`Inputs::app_covers`]).
+    pub fn needs_app(&self, now: u64) -> bool {
+        self.entries.values().any(|e| {
+            !e.escalated && e.waiting && matches!(e.phase, Phase::Pending { due, .. } if due <= now)
+        })
+    }
+
+    /// Sessions whose card (or reminder, or escalation) is due now and so need a presence
+    /// reading.
     pub fn needs_presence(&self, now: u64) -> Vec<String> {
         self.entries
             .iter()
             .filter(|(_, e)| match e.phase {
                 Phase::Pending { due, .. } => e.waiting && due <= now,
+                Phase::Deferred {
+                    escalate_at: Some(at),
+                    ..
+                } => e.waiting && at <= now,
                 Phase::Posted {
                     remind_at: Some(r),
                     leaving: None,
@@ -289,14 +325,40 @@ impl Machine {
         let mut gone = Vec::new();
         for (sid, e) in self.entries.iter_mut() {
             match &mut e.phase {
-                Phase::Pending { due, .. } if e.waiting && *due <= now => {
+                Phase::Pending { due, since } if e.waiting && *due <= now => {
                     if let Some(until) = inputs.quiet_until.filter(|u| *u > now) {
                         *due = until;
                     } else if inputs.present.contains(sid) {
                         *due = now + PRESENCE_RECHECK_MS;
+                    } else if inputs.app_covers && !e.escalated {
+                        // The phone got (or gets) a push: no card, unless it is still waiting
+                        // `escalate_after` into the wait.
+                        let since = *since;
+                        e.phase = Phase::Deferred {
+                            since,
+                            escalate_at: self.timing.escalate_after_ms.map(|x| since + x),
+                        };
                     } else {
                         // Don't post twice while the app is posting.
                         *due = u64::MAX;
+                        out.push(Effect::Post(sid.clone()));
+                    }
+                }
+                Phase::Deferred {
+                    since,
+                    escalate_at: Some(at),
+                } if e.waiting && *at <= now => {
+                    if let Some(until) = inputs.quiet_until.filter(|u| *u > now) {
+                        *at = until;
+                    } else if inputs.present.contains(sid) {
+                        *at = now + PRESENCE_RECHECK_MS;
+                    } else {
+                        // Once: the card goes up as usual, with no deferral or reminder after.
+                        e.escalated = true;
+                        e.phase = Phase::Pending {
+                            since: *since,
+                            due: u64::MAX,
+                        };
                         out.push(Effect::Post(sid.clone()));
                     }
                 }
@@ -337,6 +399,10 @@ impl Machine {
             .values()
             .filter_map(|e| match e.phase {
                 Phase::Pending { due, .. } if e.waiting && due != u64::MAX => Some(due),
+                Phase::Deferred {
+                    escalate_at: Some(at),
+                    ..
+                } if e.waiting => Some(at),
                 Phase::Posted {
                     leaving: Some(l), ..
                 } => Some(l + DEBOUNCE_MS),
@@ -362,6 +428,7 @@ mod tests {
         Machine::new(Timing {
             grace_ms: 15 * S,
             remind_after_ms: Some(3 * 3600 * S),
+            escalate_after_ms: Some(15 * 60 * S),
         })
     }
 
@@ -401,7 +468,7 @@ mod tests {
         m.observe("a", true, "q1", T0);
         let here = Inputs {
             present: ["a".to_string()].into(),
-            quiet_until: None,
+            ..Inputs::default()
         };
         assert!(m.tick(T0 + 15 * S, &here).is_empty());
         assert_eq!(m.next_deadline(), Some(T0 + 45 * S));
@@ -513,6 +580,7 @@ mod tests {
         let mut m = Machine::new(Timing {
             grace_ms: 0,
             remind_after_ms: None,
+            escalate_after_ms: None,
         });
         m.observe("a", true, "q1", T0);
         post(&mut m, "a", T0);
@@ -526,14 +594,14 @@ mod tests {
         post(&mut m, "a", T0);
         let r = T0 + 3 * 3600 * S;
         let quiet = Inputs {
-            present: Default::default(),
             quiet_until: Some(r + 3600 * S),
+            ..Inputs::default()
         };
         assert!(m.tick(r, &quiet).is_empty());
         assert_eq!(m.next_deadline(), Some(r + 3600 * S));
         let here = Inputs {
             present: ["a".to_string()].into(),
-            quiet_until: None,
+            ..Inputs::default()
         };
         assert!(m.tick(r + 3600 * S, &here).is_empty());
         assert_eq!(
@@ -549,8 +617,8 @@ mod tests {
         m.observe("b", true, "q1", T0 + S);
         let end = T0 + 8 * 3600 * S;
         let quiet = Inputs {
-            present: Default::default(),
             quiet_until: Some(end),
+            ..Inputs::default()
         };
         assert!(m.tick(T0 + 20 * S, &quiet).is_empty());
         assert_eq!(m.next_deadline(), Some(end));
@@ -626,5 +694,120 @@ mod tests {
         m.observe("a", false, "q1", T0 + 20 * S);
         m.observe("a", true, "q1", T0 + 30 * S);
         assert_eq!(m.entry("a").unwrap().wait_since, T0 + 30 * S);
+    }
+
+    fn app() -> Inputs {
+        Inputs {
+            app_covers: true,
+            ..Inputs::default()
+        }
+    }
+
+    #[test]
+    fn the_app_covers_it_no_card_then_one_escalation_after_15m() {
+        let mut m = m();
+        m.observe("a", true, "q1", T0);
+        assert!(m.needs_app(T0 + 15 * S));
+        assert!(m.tick(T0 + 15 * S, &app()).is_empty(), "deferred, no card");
+        assert!(!m.has_card("a") && !m.needs_app(T0 + 16 * S));
+        let at = T0 + 15 * 60 * S;
+        assert_eq!(m.next_deadline(), Some(at));
+        assert!(m.tick(at - 1, &app()).is_empty());
+        assert_eq!(m.needs_presence(at), vec!["a".to_string()]);
+        // Escalation ignores the app: it is the point.
+        assert_eq!(m.tick(at, &app()), vec![Effect::Post("a".into())]);
+        assert!(m.posted_ok("a", at));
+        assert!(m.has_card("a"));
+        assert_eq!(m.next_deadline(), None, "no reminder after an escalation");
+        assert!(m.tick(at + 10 * 3600 * S, &app()).is_empty(), "never again");
+        // A new question in the escalated card edits it but earns no reminder.
+        assert_eq!(
+            m.observe("a", true, "q2", at + 60 * S),
+            vec![Effect::Update("a".into())]
+        );
+        assert_eq!(m.next_deadline(), None);
+    }
+
+    #[test]
+    fn an_escalation_is_cancelled_when_the_session_stops_waiting() {
+        let mut m = m();
+        m.observe("a", true, "q1", T0);
+        assert!(m.tick(T0 + 15 * S, &app()).is_empty());
+        // Answered on the phone.
+        assert!(m.observe("a", false, "q1", T0 + 5 * 60 * S).is_empty());
+        assert!(m.entry("a").is_none());
+        assert_eq!(m.next_deadline(), None);
+        assert!(m.tick(T0 + 15 * 60 * S, &app()).is_empty());
+        // Waiting again is a new wait: deferred again, with its own clock.
+        m.observe("a", true, "q2", T0 + 20 * 60 * S);
+        assert!(m.tick(T0 + 20 * 60 * S + 15 * S, &app()).is_empty());
+        assert_eq!(m.next_deadline(), Some(T0 + 35 * 60 * S));
+    }
+
+    #[test]
+    fn escalation_off_defers_for_good() {
+        let mut m = Machine::new(Timing {
+            grace_ms: 15 * S,
+            remind_after_ms: Some(3 * 3600 * S),
+            escalate_after_ms: None,
+        });
+        m.observe("a", true, "q1", T0);
+        assert!(m.tick(T0 + 15 * S, &app()).is_empty());
+        assert_eq!(m.next_deadline(), None);
+        assert!(m.tick(T0 + 48 * 3600 * S, &none()).is_empty());
+        assert!(!m.has_card("a"));
+    }
+
+    #[test]
+    fn without_the_app_the_card_posts_as_before() {
+        let mut m = m();
+        m.observe("a", true, "q1", T0);
+        assert_eq!(m.tick(T0 + 15 * S, &none()), vec![Effect::Post("a".into())]);
+    }
+
+    #[test]
+    fn an_escalation_waits_for_quiet_hours_and_presence_and_retries_a_failed_post() {
+        let mut m = m();
+        m.observe("a", true, "q1", T0);
+        m.tick(T0 + 15 * S, &app());
+        let at = T0 + 15 * 60 * S;
+        let quiet = Inputs {
+            quiet_until: Some(at + 3600 * S),
+            app_covers: true,
+            ..Inputs::default()
+        };
+        assert!(m.tick(at, &quiet).is_empty());
+        assert_eq!(m.next_deadline(), Some(at + 3600 * S));
+        let here = Inputs {
+            present: ["a".to_string()].into(),
+            app_covers: true,
+            ..Inputs::default()
+        };
+        assert!(m.tick(at + 3600 * S, &here).is_empty());
+        let t = at + 3600 * S + 30 * S;
+        assert_eq!(m.tick(t, &app()), vec![Effect::Post("a".into())]);
+        // Slack is down: retried later as a card, not deferred again.
+        m.post_failed("a", t);
+        assert!(!m.needs_app(t + 30 * S));
+        assert_eq!(m.tick(t + 30 * S, &app()), vec![Effect::Post("a".into())]);
+    }
+
+    #[test]
+    fn a_new_question_while_deferred_keeps_the_wait_clock() {
+        let mut m = m();
+        m.observe("a", true, "q1", T0);
+        m.tick(T0 + 15 * S, &app());
+        assert!(m.observe("a", true, "q2", T0 + 60 * S).is_empty());
+        assert_eq!(m.entry("a").unwrap().sig, "q2");
+        assert_eq!(m.next_deadline(), Some(T0 + 15 * 60 * S));
+    }
+
+    #[test]
+    fn dismissing_a_deferred_session_quiets_it() {
+        let mut m = m();
+        m.observe("a", true, "q1", T0);
+        m.tick(T0 + 15 * S, &app());
+        assert!(m.dismissed("a").is_empty());
+        assert!(m.tick(T0 + 15 * 60 * S, &none()).is_empty());
     }
 }

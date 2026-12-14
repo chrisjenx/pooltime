@@ -696,8 +696,10 @@ and outcomes, never device tokens.
 **Routes** (view or admin token; machine tokens get 403; errors are `{"error": "..."}`):
 
 - `GET /fleet/v1/push`: `{"enabled": true, "events": ["needs_input", "finished"], "android":
-  {...} or null, "registered": 1}`. `enabled` is true only when pushes are on and the service
-  account loaded; `registered` counts this view's devices.
+  {...} or null, "registered": 1, "devices": 2}`. `enabled` is true only when pushes are on and
+  the service account loaded; `registered` counts this view's devices, `devices` those of every
+  view together (how many devices a push reaches; the Slack plugin reads it to leave
+  notifications to the app). Counts only, never tokens.
 - `POST /fleet/v1/push/register` `{"token": "<FCM registration token>", "platform": "android"}`
   (or `"ios"`): stores the device token, also while pushes are off (turning them on later needs
   nothing from the phone). Answers `{"enabled": bool}`. Tokens are 1 to 4096 printable ASCII

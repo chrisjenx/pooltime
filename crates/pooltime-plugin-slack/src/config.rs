@@ -41,6 +41,12 @@ pub struct Settings {
     pub models: Vec<String>,
     /// Slack Web API base (tests point it at a fake server).
     pub slack_api_url: String,
+    /// Leave a waiting session to the pooltime app when the fleet pushes `needs_input` to at
+    /// least one of the owner's devices: no card then (until escalation).
+    pub defer_to_app: bool,
+    /// A session the app was told about and that still waits this long after it began gets
+    /// its card in Slack once; `None` = never.
+    pub escalate_after: Option<Duration>,
 }
 
 pub const DEFAULT_API_URL: &str = "https://slack.com/api";
@@ -122,6 +128,20 @@ fn duration(cfg: &Map<String, Value>, key: &str, default: Duration) -> Result<Du
     }
 }
 
+/// A duration that `"off"`, `false` or zero turns off.
+fn optional_duration(
+    cfg: &Map<String, Value>,
+    key: &str,
+    default: Duration,
+) -> Result<Option<Duration>> {
+    let d = match cfg.get(key) {
+        Some(Value::String(s)) if s.trim() == "off" => return Ok(None),
+        Some(Value::Bool(false)) => return Ok(None),
+        _ => duration(cfg, key, default)?,
+    };
+    Ok((!d.is_zero()).then_some(d))
+}
+
 impl Settings {
     pub fn from_config(cfg: &Map<String, Value>) -> Result<Settings> {
         let owner = match (string(cfg, "user")?, string(cfg, "user_email")?) {
@@ -132,6 +152,11 @@ impl Settings {
             ),
         };
         let remind = duration(cfg, "remind_after", Duration::from_secs(3 * 3600))?;
+        let defer_to_app = match cfg.get("defer_to_app") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(other) => bail!("defer_to_app: expected true or false, got {other}"),
+        };
         let quiet = match cfg.get("quiet_hours") {
             None | Some(Value::Null) => QuietSetting::Slack,
             Some(Value::String(s)) => parse_quiet(s)?,
@@ -175,6 +200,8 @@ impl Settings {
                 .unwrap_or_else(|| DEFAULT_API_URL.into())
                 .trim_end_matches('/')
                 .to_string(),
+            defer_to_app,
+            escalate_after: optional_duration(cfg, "escalate_after", Duration::from_secs(15 * 60))?,
         })
     }
 }
@@ -200,6 +227,27 @@ mod tests {
         assert_eq!((s.linear_workspace, s.linear_prefix), (None, None));
         assert_eq!(s.models, ["opus", "sonnet", "haiku"]);
         assert_eq!(s.slack_api_url, "https://slack.com/api");
+        assert!(s.defer_to_app);
+        assert_eq!(s.escalate_after, Some(Duration::from_secs(900)));
+    }
+
+    #[test]
+    fn deferring_to_the_app_and_escalation() {
+        let s = |v: Value| Settings::from_config(&cfg(v)).unwrap();
+        let x = s(json!({"user": "U1", "defer_to_app": false, "escalate_after": "5m"}));
+        assert!(!x.defer_to_app);
+        assert_eq!(x.escalate_after, Some(Duration::from_secs(300)));
+        for off in [json!("off"), json!(false), json!("0s"), json!(0)] {
+            let x = s(json!({"user": "U1", "escalate_after": off}));
+            assert_eq!(x.escalate_after, None, "{off}");
+        }
+        for bad in [
+            json!({"user": "U1", "defer_to_app": "yes"}),
+            json!({"user": "U1", "escalate_after": "later"}),
+            json!({"user": "U1", "escalate_after": true}),
+        ] {
+            assert!(Settings::from_config(&cfg(bad.clone())).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod app;
 pub mod blocks;
 pub mod cards;
 pub mod config;
+pub mod defer;
 pub mod mrkdwn;
 pub mod quiet;
 pub mod redact;

@@ -20,6 +20,7 @@ use tokio::time::Instant;
 use crate::blocks::{self, CardView};
 use crate::cards::{self, Effect, Inputs, Machine, Timing};
 use crate::config::{Owner, QuietSetting, Settings};
+use crate::defer::{self, PushCache};
 use crate::mrkdwn::{self, esc, Links};
 use crate::quiet;
 use crate::redact::{cut, redact};
@@ -118,6 +119,10 @@ struct State {
     no_uploads: bool,
     /// Questions of open Answer… modals (`session:tool_use_id`), for validation in the ack.
     modal_questions: HashMap<String, Vec<Question>>,
+    /// The last `host.push` reading.
+    push: PushCache,
+    /// Whether the last reading deferred to the app (logged when it changes).
+    deferring: Option<bool>,
 }
 
 pub struct App {
@@ -445,9 +450,11 @@ impl App {
             );
         }
         if !reminder {
+            let escalated = self.st().cards.entry(sid).is_some_and(|e| e.escalated);
+            let what = if escalated { "escalated card" } else { "card" };
             self.log(
                 "info",
-                &format!("card for {sid} ({} on {})", sess.name, sess.machine),
+                &format!("{what} for {sid} ({} on {})", sess.name, sess.machine),
             );
         }
         self.upload_images(sid, &sess, &peek).await;
@@ -663,6 +670,8 @@ impl App {
         let now = self.now();
         let due = self.st().cards.needs_presence(now);
         if !due.is_empty() {
+            let needs_app = self.st().cards.needs_app(now);
+            let app_covers = needs_app && self.app_covers(now).await;
             let quiet_until = self.quiet_until(now).await;
             let mut present_set = BTreeSet::new();
             if quiet_until.is_none() && self.settings.presence {
@@ -679,6 +688,7 @@ impl App {
                 &Inputs {
                     present: present_set,
                     quiet_until,
+                    app_covers,
                 },
             );
             self.exec(effects).await;
@@ -692,6 +702,47 @@ impl App {
             self.st().next_check = self.now() + self.settings.self_check.as_millis() as u64;
             self.self_check().await;
         }
+    }
+
+    /// Whether the fleet pushes `needs_input` to one of the owner's devices, so a due card is
+    /// left to the app (`defer_to_app`). Cached for a minute; `false` when the host can't tell.
+    async fn app_covers(&self, now: u64) -> bool {
+        if !self.settings.defer_to_app {
+            return false;
+        }
+        let cached = self.st().push.get(now);
+        let reading = match cached {
+            Some(r) => r,
+            None => {
+                let r =
+                    match tokio::time::timeout(defer::ASK_TIMEOUT, self.host.push_status()).await {
+                        Ok(Ok(r)) => Some(r),
+                        Ok(Err(e)) => {
+                            self.log("debug", &format!("host.push: {e}"));
+                            None
+                        }
+                        Err(_) => {
+                            self.log("debug", "host.push: no answer");
+                            None
+                        }
+                    };
+                self.st().push.put(now, r.clone());
+                r
+            }
+        };
+        let covers = defer::covers(reading.as_ref(), defer::NEEDS_INPUT);
+        let changed = self.st().deferring.replace(covers) != Some(covers);
+        if changed {
+            self.log(
+                "info",
+                if covers {
+                    "the pooltime app gets needs-input pushes: cards wait for escalation"
+                } else {
+                    "no app push reaches a device: cards post as usual"
+                },
+            );
+        }
+        covers
     }
 
     /// The end of the quiet hours `now` falls in (ms), if any.
@@ -1556,6 +1607,7 @@ pub async fn run_with(mut plugin: Plugin, transport: Option<Arc<dyn Transport>>)
     let timing = Timing {
         grace_ms: settings.grace.as_millis() as u64,
         remind_after_ms: settings.remind_after.map(|d| d.as_millis() as u64),
+        escalate_after_ms: settings.escalate_after.map(|d| d.as_millis() as u64),
     };
     let socket_status = Arc::new(socket::Status::new_down());
     let start = Instant::now();
@@ -1592,6 +1644,8 @@ pub async fn run_with(mut plugin: Plugin, transport: Option<Arc<dyn Transport>>)
             dnd: None,
             no_uploads: false,
             modal_questions: HashMap::new(),
+            push: PushCache::default(),
+            deferring: None,
         }),
         wake: Notify::new(),
         socket: socket_status.clone(),

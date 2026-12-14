@@ -4,6 +4,17 @@
 
 ### Added
 
+- Slack (Claude Jobs) no longer doubles the phone's push: when the fleet server pushes
+  `needs_input` to at least one registered device of any view, a waiting session gets no Slack
+  card. If it still waits `escalate_after` (default 15 min) into the wait, the card is posted once
+  as the reminder; never again, and not at all once the session stopped waiting. New
+  `[plugins.slack]` settings `defer_to_app = true` and `escalate_after = "15m"` (`"off"` never
+  escalates). The fleet is asked through a new plugin method, `host.push` (under
+  `presence:read`), cached for a minute; when it can't answer, cards post as before. Watch
+  messages, thread replies, notes, the Home tab and the self-check are unchanged. `GET
+  /fleet/v1/push` adds `devices`, the devices of every view together (a count only). See
+  [docs/plugins-slack.md](docs/plugins-slack.md#with-the-pooltime-app-on-your-phone).
+
 - Phone app: GIFs and animated WebPs play in the file viewer (Android 9+ through `ImageDecoder`,
   iOS through Skia's codecs), and images pinch and double-tap to zoom and pan while zoomed, never
   past their edges; another file starts fitted. Video (`mp4`, `m4v`, `mov`, `webm`, `mkv`, `3gp`)

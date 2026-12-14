@@ -60,6 +60,8 @@ user = "U0123456789"              # or: user_email = "user@example.com"
 # remind_after = "3h"             # "0s" turns reminders off
 # quiet_hours = "slack"           # "slack" (your Do Not Disturb, else 22:00-08:00), "22:00-08:00", or "off"
 # presence = true                 # no card while you're in the session
+# defer_to_app = true             # no card when the pooltime app already gets the push (below)
+# escalate_after = "15m"          # ...unless still waiting this long; "off" never escalates
 # self_check = "1h"
 # models = ["opus", "sonnet", "haiku"]
 # linear_workspace = "acme"       # both set: ACME-123 links to Linear
@@ -87,7 +89,7 @@ on **one** machine only: two copies on one Slack app would split clicks and doub
 Capabilities it asks for: `sessions:read`, `sessions:peek` (open question, latest text, tool
 calls), `sessions:reply`, `sessions:control` (Stop), `sessions:start` (Start a job…),
 `files:read` (images a session points at) and `presence:read` (keyboard/mouse idle on this
-machine).
+machine, and whether your phone gets pooltime's push notifications).
 
 ## When you get a card
 
@@ -105,6 +107,32 @@ machine).
   Slack leaves a "message deleted" stub.
 - Cards are remembered across restarts: on start, cards whose session still waits are kept, the
   rest are deleted.
+
+## With the pooltime app on your phone
+
+If the fleet server sends push notifications ([docs/push.md](push.md)) and your phone is
+registered for them, you'd hear about a waiting session twice: a push and a Slack card. By
+default Slack steps back:
+
+- When a card is due, the plugin asks the fleet (`host.push`) whether it pushes `needs_input` to
+  at least one device of any of your views. If it does, **no card**. The answer is cached for a
+  minute.
+- **Escalation:** a session still waiting `escalate_after` (15 min) after it started waiting gets
+  its card once, as usual (quiet hours and "you're in it" still apply), so nothing sits unnoticed
+  for long. That card gets no `remind_after` reminder; it is the reminder. Once the session stops
+  waiting (you answered on the phone), nothing is posted. `escalate_after = "off"` never
+  escalates.
+- **Fails open:** push off on the server, `needs_input` not among its `events`, no registered
+  device, or the fleet can't be reached (or the daemon is older than this feature): cards post
+  exactly as before.
+- `defer_to_app = false` always posts cards.
+
+Only the cards duplicate a push. Everything else is unchanged: watch messages, thread replies and
+notes, answers and launch confirmations, the Home tab and the self-check message. The plugin never
+posts for finished sessions, which the app may also push.
+
+Escalation timers live in memory: after a plugin restart, a session that still waits starts a new
+`escalate_after` from then.
 
 ## What a card shows
 

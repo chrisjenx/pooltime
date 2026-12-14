@@ -55,6 +55,7 @@ pub mod methods {
     pub const LOG: &str = "log";
     pub const HOST_INFO: &str = "host.info";
     pub const HOST_PRESENCE: &str = "host.presence";
+    pub const HOST_PUSH: &str = "host.push";
     pub const KV_GET: &str = "kv.get";
     pub const KV_SET: &str = "kv.set";
     pub const KV_DELETE: &str = "kv.delete";
@@ -90,7 +91,7 @@ pub mod methods {
             SESSIONS_START => caps::SESSIONS_START,
             FILES_READ => caps::FILES_READ,
             POOL_STATUS => caps::POOL_READ,
-            HOST_PRESENCE => caps::PRESENCE_READ,
+            HOST_PRESENCE | HOST_PUSH => caps::PRESENCE_READ,
             _ => return None,
         })
     }
@@ -568,10 +569,59 @@ pub struct PresenceResult {
     pub idle_secs: Option<u64>,
 }
 
+/// `host.push`: whether the fleet sends the owner's phone push notifications, so a notifier can
+/// leave those events to the app. Counts only, never device tokens.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PushResult {
+    /// The fleet server sends pushes (on, and its service account loaded). `false` without a
+    /// fleet.
+    pub enabled: bool,
+    /// What a push announces: `needs_input`, `finished`.
+    pub events: Vec<String>,
+    /// Devices registered by any of the owner's views: how many a push reaches.
+    pub devices: u64,
+}
+
+impl PushResult {
+    /// A push for `event` reaches at least one device.
+    pub fn reaches(&self, event: &str) -> bool {
+        self.enabled && self.devices > 0 && self.events.iter().any(|e| e == event)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_push_reaches_a_device_only_when_on_for_the_event_with_one_registered() {
+        let on = PushResult {
+            enabled: true,
+            events: vec!["needs_input".into(), "finished".into()],
+            devices: 1,
+        };
+        assert!(on.reaches("needs_input") && on.reaches("finished"));
+        assert!(!on.reaches("test"));
+        assert!(!PushResult {
+            enabled: false,
+            ..on.clone()
+        }
+        .reaches("needs_input"));
+        assert!(!PushResult {
+            devices: 0,
+            ..on.clone()
+        }
+        .reaches("needs_input"));
+        assert!(!PushResult {
+            events: vec!["finished".into()],
+            ..on
+        }
+        .reaches("needs_input"));
+        let old: PushResult = serde_json::from_value(json!({})).unwrap();
+        assert!(!old.reaches("needs_input"), "an older host answers nothing");
+    }
 
     #[test]
     fn session_keeps_unknown_fields_and_derives_waiting() {

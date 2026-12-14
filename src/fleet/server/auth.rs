@@ -586,6 +586,15 @@ impl FleetAuth {
         Ok(n as usize)
     }
 
+    /// How many devices every view has registered for pushes together: the devices a push
+    /// reaches. A count only, never the tokens.
+    pub fn push_count_all(&self) -> anyhow::Result<usize> {
+        let n: i64 = self
+            .conn()
+            .query_row("SELECT COUNT(*) FROM push_tokens", [], |r| r.get(0))?;
+        Ok(n as usize)
+    }
+
     /// Every registered push token, or only those of the views called `name`, oldest first.
     pub fn push_tokens(&self, name: Option<&str>) -> anyhow::Result<Vec<PushToken>> {
         let conn = self.conn();
@@ -973,6 +982,7 @@ mod tests {
         a.push_register(&tab, "tok-2", Platform::Ios).unwrap();
         assert_eq!(a.push_count(&phone).unwrap(), 9);
         assert_eq!(a.push_count(&tab).unwrap(), 1);
+        assert_eq!(a.push_count_all().unwrap(), 10, "every view's devices");
         // Unregister only touches one's own; dropping touches anyone's.
         a.push_unregister(&phone, "tok-2").unwrap();
         assert_eq!(a.push_count(&tab).unwrap(), 1);
