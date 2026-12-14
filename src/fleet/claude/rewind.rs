@@ -41,14 +41,21 @@ const HASH_LIMIT: u64 = 32 << 20;
 const STEP_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a git step (finding the checkout, building the safety ref) may take.
 const GIT_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long reading the transcript and file history for the prompts (or checking the cut) may
+/// take.
+const SURVEY_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often a restart after a rewind asks the background service whether it has the worker.
+const PRESENT_EVERY: Duration = Duration::from_millis(100);
 /// The longest a rewind runs before it answers: the `claude` calls before the stop (the
-/// version and up to two listings) and the stop itself (4 × the CLI timeout), finding the
-/// checkout and building the safety ref (2 × [`GIT_TIMEOUT`]), the two flags
+/// version, up to three listings) and the stop itself (5 × the CLI timeout), finding the
+/// checkout and building the safety ref (2 × [`GIT_TIMEOUT`]), reading the prompts before the
+/// stop and twice after it and checking the cut (4 × [`SURVEY_TIMEOUT`]), the two flags
 /// (2 × [`STEP_TIMEOUT`]) and the wait for the restart (on success, or the one that undoes the
 /// stop after a failure; never both). Keep in step with the steps in [`ClaudeCli::rewind`].
 pub const BUDGET: Duration = Duration::from_secs(
-    4 * super::CLI_TIMEOUT.as_secs()
+    5 * super::CLI_TIMEOUT.as_secs()
         + 2 * GIT_TIMEOUT.as_secs()
+        + 4 * SURVEY_TIMEOUT.as_secs()
         + 2 * STEP_TIMEOUT.as_secs()
         + super::actions::RESTART_WAIT.as_secs()
         + 1,
@@ -499,7 +506,13 @@ fn not_a_repo(stderr: &str) -> bool {
 /// (git missing, a checkout git refuses to read, a timeout) is an error, so a code restore stops
 /// before anything changes instead of going ahead without a safety ref.
 pub fn checkout_top(dir: &Path) -> Result<Option<PathBuf>> {
-    let out = crate::fleet::git::git(dir, &["rev-parse", "--show-toplevel"])
+    // In English, whatever the locale: the "not a git repository" message is read below.
+    let out = crate::fleet::git::command()
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .env("LC_ALL", "C")
+        .output()
         .context("running git to find the checkout (is git installed?)")?;
     if out.status.success() {
         let top = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -591,8 +604,13 @@ pub fn safety_ref(
     let head = git_out(&top, &["rev-parse", "--verify", "--quiet", "HEAD"])
         .map(|h| h.trim().to_owned())
         .filter(|h| !h.is_empty());
-    let run = |args: &[&str]| -> Result<String> {
-        let out = command()
+    let run_with = |args: &[&str], literal: bool| -> Result<String> {
+        let mut cmd = command();
+        if literal {
+            // Paths as they are: `:foo` or `*.rs` name a file, not pathspec magic.
+            cmd.env("GIT_LITERAL_PATHSPECS", "1");
+        }
+        let out = cmd
             .arg("-C")
             .arg(&top)
             .args(args)
@@ -613,6 +631,7 @@ pub fn safety_ref(
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     };
+    let run = |args: &[&str]| run_with(args, false);
     if !index.exists() {
         match &head {
             Some(_) => run(&["read-tree", "HEAD"])?,
@@ -624,7 +643,7 @@ pub fn safety_ref(
     for chunk in forced.chunks(100) {
         let mut args = vec!["add", "-f", "--"];
         args.extend(chunk.iter().map(String::as_str));
-        run(&args)?;
+        run_with(&args, true)?;
     }
     let tree = run(&["write-tree"])?;
     let stamp = time::OffsetDateTime::now_utc();
@@ -731,7 +750,13 @@ impl ClaudeCli {
             transcript.to_path_buf(),
             cwd.to_path_buf(),
         );
-        tokio::task::spawn_blocking(move || survey(&dir, &sid, &t, &c)).await?
+        tokio::time::timeout(
+            SURVEY_TIMEOUT,
+            tokio::task::spawn_blocking(move || survey(&dir, &sid, &t, &c)),
+        )
+        .await
+        .map_err(|_| anyhow!("reading the session's prompts and file history took too long"))?
+        .context("reading the session's prompts")?
     }
 
     /// The checkout `dir` is in, off the async workers and within [`GIT_TIMEOUT`].
@@ -786,14 +811,15 @@ impl ClaudeCli {
         if !valid_job_id(&req.message_uuid) {
             bail!("not a message id");
         }
-        // Held until the session is back (to the end of its restart), so nothing wakes it
-        // between the stop and the cut, or while it restarts.
+        // Held until the background service has the restarted worker (see
+        // `restart_after_rewind`), so nothing wakes the session between the stop and the cut,
+        // or restarts it a second time while it comes back.
         let lock = if req.dry_run {
             None
         } else {
             Some(super::lock::take(session_id)?)
         };
-        let (row, running, cwd, transcript) = self.rewind_target(session_id).await?;
+        let (_, _, cwd, transcript) = self.rewind_target(session_id).await?;
         let point = self
             .point_of(session_id, &transcript, &cwd, &req.message_uuid)
             .await?;
@@ -837,6 +863,9 @@ impl ClaudeCli {
         if req.dry_run {
             return Ok(outcome);
         }
+        // Read again: finding the checkout and the files can take a while, and a reply may have
+        // started a turn meanwhile.
+        let (row, running) = self.session_row(session_id).await?;
         if busy(&row) && !req.force {
             bail!(
                 "the session is in the middle of a turn; a rewind would stop it (send force to \
@@ -991,16 +1020,20 @@ impl ClaudeCli {
                 chain::id_of(&parent),
                 chain::id_of(&req.message_uuid),
             );
-            let check = tokio::task::spawn_blocking(move || -> Result<(bool, bool)> {
-                let ix = chain::open(&t)?;
-                let ix = ix.get();
-                let wrote = ix.indexed_to() > before;
-                if ix.assistants_after(before) > 0 {
-                    bail!("Claude Code answered instead of only cutting");
-                }
-                Ok((wrote, ix.on_chain(cut) && !ix.on_chain(prompt)))
-            })
-            .await??;
+            let check = tokio::time::timeout(
+                SURVEY_TIMEOUT,
+                tokio::task::spawn_blocking(move || -> Result<(bool, bool)> {
+                    let ix = chain::open(&t)?;
+                    let ix = ix.get();
+                    let wrote = ix.indexed_to() > before;
+                    if ix.assistants_after(before) > 0 {
+                        bail!("Claude Code answered instead of only cutting");
+                    }
+                    Ok((wrote, ix.on_chain(cut) && !ix.on_chain(prompt)))
+                }),
+            )
+            .await
+            .map_err(|_| anyhow!("checking the cut took too long"))???;
             done.cut = check.0;
             if !check.1 {
                 bail!("the conversation does not end at the cut");
@@ -1010,8 +1043,13 @@ impl ClaudeCli {
     }
 
     /// `claude respawn` the job, waiting a little for it (a long session takes a while to come
-    /// back; it carries on in the background, holding `lock` until it is done). Whether it is
-    /// coming back.
+    /// back; it carries on in the background). Whether it is coming back.
+    ///
+    /// `lock` is held until the background service has the new worker (or the respawn ends):
+    /// before that, a reply finds no job, queues its text and restarts the session a second
+    /// time, and a prompt queued while a respawn starts can be lost (seen with 2.1.346: the
+    /// respawn rewrites the job's state over it). Once the service has the worker, a reply goes
+    /// to it and waits while it loads, like any reply to a starting session, so it is let go.
     async fn restart_after_rewind(
         &self,
         job: &str,
@@ -1019,9 +1057,28 @@ impl ClaudeCli {
     ) -> bool {
         let (cli, job) = (self.clone(), job.to_owned());
         let restart = tokio::spawn(async move {
-            let res = cli
-                .run_for(&["respawn", &job], None, super::actions::RESTART_TIMEOUT)
-                .await;
+            let mut lock = lock;
+            // Asked until it says yes; given up at its first "can't say" (no socket, one that
+            // isn't private, a service without `has`), when the lock is kept to the end.
+            let mut ask = true;
+            let args = ["respawn", job.as_str()];
+            let respawn = cli.run_for(&args, None, super::actions::RESTART_TIMEOUT);
+            tokio::pin!(respawn);
+            let res = loop {
+                tokio::select! {
+                    res = &mut respawn => break res,
+                    _ = tokio::time::sleep(PRESENT_EVERY), if ask && lock.is_some() => {
+                        match cli.job_present(&job).await {
+                            Some(true) => {
+                                tracing::info!(job = %job, "a rewound session is back with the background service; replies go to it");
+                                drop(lock.take());
+                            }
+                            Some(false) => {}
+                            None => ask = false,
+                        }
+                    }
+                }
+            };
             drop(lock);
             if let Err(e) = &res {
                 tracing::warn!(job = %job, error = %format!("{e:#}"), "a rewound session did not restart; it starts with the next reply");

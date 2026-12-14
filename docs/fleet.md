@@ -547,8 +547,8 @@ phone app has its own ([mobile.md](mobile.md#rewinding-a-session); design:
   with `result.rewind`: `prompt` (the prompt's text, to edit and send), `restore` and `delete`
   (the files changed, at most 200 each), `uncovered`, `safety_ref`/`safety_commit`, and
   `restarted`. `dry_run` only says what would change, and works on a busy session without
-  `force`. The server waits up to 7 minutes for the answer: the agent's steps are each limited
-  so that all of them fit in 6.
+  `force`. The server waits up to 9 minutes for the answer: the agent's steps are each limited
+  so that all of them fit in 8.
 
 **What the agent does**, on the session's machine and in its folder:
 
@@ -576,8 +576,9 @@ phone app has its own ([mobile.md](mobile.md#rewinding-a-session); design:
    with two system rows and nothing a view shows. The agent then checks that the conversation
    ends at the cut.
 6. Starts the session again with `claude respawn` if it was running: it comes back idle at the
-   cut, and the next reply continues from there. The lock is held until it is back, so a reply
-   sent meanwhile waits for it.
+   cut, and the next reply continues from there. The lock is held until Claude Code's background
+   service has the restarted session (a reply before that would restart it a second time); a
+   reply after that goes to it and waits while it loads.
 
 **Limits.** Claude Code only snapshots files its edit tools change: changes made through Bash,
 by subagents or outside Claude Code are not put back. It keeps the last 100 snapshots of a

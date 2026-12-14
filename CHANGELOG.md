@@ -10,8 +10,9 @@
   `POST /fleet/v1/sessions/{id}/rewind` does it on the session's machine with Claude Code's own
   `--rewind-files` and `--resume-session-at`, after stopping it and keeping a git checkout's work
   tree (with any ignored files the restore touches) in a `refs/pooltime/rewind/…` safety ref, and
-  answers with the prompt to edit and send. A running turn needs `force`; replies to the session
-  wait for the rewind and the restart after it. If a step fails, the error says what was done and
+  answers with the prompt to edit and send. A running turn needs `force`; a reply, stop or
+  removal of the session waits while it is rewound, until Claude Code's background service has
+  it back (a reply then waits while it loads). If a step fails, the error says what was done and
   names the safety ref. Prompts from before the last compaction can't be rewound to (Claude Code
   refuses them). Tested with Claude Code 2.1.346 (`[rewind]` in `agent.toml` turns it off or
   allows other versions). See [docs/fleet.md](docs/fleet.md#rewinding-a-session).
@@ -25,9 +26,23 @@
   mid-turn asks for **Stop and rewind**. A line under the bar shows the rewind running (it can take
   minutes; the session stays usable, and leaving it does not cancel it); afterwards the
   conversation reloads at the cut, the prompt is back in the composer to edit (its images are not:
-  the app says so), and the safety ref can be copied. A failure shows the agent's whole message. A
-  machine whose agent or Claude Code can't rewind says why instead. See
+  the app says so; text typed meanwhile is kept, with **Use rewound prompt** to swap it), and the
+  safety ref can be copied. A failure shows the agent's whole message; no answer at all (a dropped
+  connection) says the rewind may still be running or done. A machine whose agent or Claude Code
+  can't rewind says why instead. A reverse proxy needs a 10-minute read timeout for it. See
   [docs/mobile.md](docs/mobile.md#rewinding-a-session).
+
+### Changed
+
+- Phone app: no navigation rail on an unfolded foldable, a tablet or a phone in landscape: the
+  Sessions, Chat and Pool switcher is a short bar under the list pane only, as it is under the list
+  on a phone, so the open session gets the width back and keeps the full height. Sessions shows a
+  badge with the number of sessions waiting for you. Settings stays in the session list's top bar.
+- Phone app: a session's title gets the row's full width and up to two lines before it is cut off;
+  the age moves to the line under it with the machine, folder and PRs.
+- Phone app: a session's colour is a solid bar down the leading edge of its row (it was a small dot
+  beside the name), and shows beside its name in the session's header too. The colours are tuned
+  per theme so each stays at least 3:1 against the background and a selected row.
 
 ### Fixed
 
@@ -37,6 +52,20 @@
   the side branches parallel tool calls make). A view watching a session when it is rewound
   starts over from the newest page. Each transcript is indexed once and then read only where it
   grew, so a 300 MB transcript costs a few hundred milliseconds once.
+- Fleet: a reply sent while a rewound session restarts no longer fails with "the session is being
+  rewound" when the restart is slow. The rewind lets replies through as soon as Claude Code's
+  background service has the restarted session, and a reply then waits while it loads instead of
+  queueing a second restart (a prompt queued during a restart can be lost). Stops and removals
+  wait the same way.
+- Fleet agent: a reply to a session that is restarting waits for it (was 12 seconds) until the
+  reply's own limit of 50 seconds, which covers waiting for a rewind too. It always answers
+  before the server's minute is up, so a view never times out on a reply that may still be
+  delivered (and sends it twice when tried again).
+- Fleet: a rewind reads the session's state again just before it stops it (a turn started
+  meanwhile needs `force`), its safety ref keeps files whose names look like git pathspec magic
+  (`:foo`), git's "not a git repository" is read in English whatever the locale, and reading the
+  prompts and checking the cut have time limits (the server now waits up to 9 minutes for a
+  rewind).
 
 ## 1.10.0 - 2026-12-13
 

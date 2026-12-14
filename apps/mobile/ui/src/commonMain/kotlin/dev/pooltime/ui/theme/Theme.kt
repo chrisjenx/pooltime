@@ -101,14 +101,16 @@ data class StatusColors(
     val merged: Color,
     /** The selected row (the terminal view's lavender highlight). */
     val selected: Color,
+    /** Claude Code's session colours by name ([Palette.SessionColors]). */
+    val sessionColors: Map<String, Color>,
 )
 
 private val LightStatus = Palette.Light.run {
-    StatusColors(needsInput = warn, working = accent, done = ok, failed = bad, muted = Color(0xFF8A929D), merged = info, selected = Palette.lavender.copy(alpha = 0.28f))
+    StatusColors(needsInput = warn, working = accent, done = ok, failed = bad, muted = Color(0xFF8A929D), merged = info, selected = Palette.lavender.copy(alpha = 0.28f), sessionColors = Palette.SessionColors.light)
 }
 
 private val DarkStatus = Palette.Dark.run {
-    StatusColors(needsInput = warn, working = accent, done = ok, failed = bad, muted = Color(0xFF7D8793), merged = info, selected = Palette.lavender.copy(alpha = 0.16f))
+    StatusColors(needsInput = warn, working = accent, done = ok, failed = bad, muted = Color(0xFF7D8793), merged = info, selected = Palette.lavender.copy(alpha = 0.16f), sessionColors = Palette.SessionColors.dark)
 }
 
 val LocalStatusColors = staticCompositionLocalOf { LightStatus }

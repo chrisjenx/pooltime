@@ -89,7 +89,10 @@ leaves. That holds for the system back button, the predictive back gesture, the 
 the iOS edge swipe. `apps/mobile/tools/back_walk.sh` walks it on a folded foldable; the
 `Back*PaneTest` host tests check one and two panes; the iOS UI test checks the swipe.
 
-Swipe a session row right to pin or unpin it, left to stop it.
+A session row gives its title the full width and up to two lines; what it needs, its machine and
+folder, its PRs and its age sit on the lines under it. A session's Claude Code colour (`/color`) is
+a solid bar down the row's leading edge and beside its name in the session's header, in shades that
+stay visible on both themes. Swipe a session row right to pin or unpin it, left to stop it.
 
 ### Linked files
 
@@ -115,7 +118,9 @@ with the copies of files handed to other apps when the phone leaves the fleet.
 ## Large screens and foldables
 
 On a tablet, an unfolded foldable or a phone in landscape, the list and the open session (or chat)
-sit side by side and the tabs become a rail; a linked file opens in a third pane when there is room.
+sit side by side; a linked file opens in a third pane when there is room. There is no rail taking
+width from either pane: the Sessions, Chat and Pool switcher sits under the list pane only, as it
+sits under the list on a phone, with the number of sessions waiting for you on Sessions.
 Panes keep clear of a foldable's hinge. Drag the handle between the list and the
 open session to give the conversation more room (or the list); a double tap on the handle resets
 it. The width is kept per window size and posture: an unfolded foldable, a tablet and a phone in
@@ -136,8 +141,8 @@ screen survive folding, rotating and the app being killed in the background.
 Every screen is checked at Android font scale 2.0 and iOS accessibility text sizes, in landscape and
 with the keyboard up: titles and chips ellipsize or wrap instead of clipping, top bars grow with their
 text, and cards stacked above the composer (a question, a plan) are capped by the window's height so
-the conversation stays in view. A phone in landscape gets the navigation rail; content keeps clear of
-the camera cutout on either side. Wide tables and code blocks scroll sideways.
+the conversation stays in view. In the session list a title gets the row's full width and up to two
+lines; content keeps clear of the camera cutout on either side. Wide tables and code blocks scroll sideways.
 `./gradlew :ui:testAndroidHostTest -Proborazzi.test.record=true` also writes the checked layouts as
 screenshots to `apps/mobile/ui/build/outputs/roborazzi/`.
 
