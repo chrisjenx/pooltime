@@ -10,6 +10,7 @@ import org.koin.dsl.module
 
 actual fun platformModule(): Module = module {
     single<FileCache> { AndroidFileCache(androidContext()) }
+    single { dev.pooltime.core.media.MediaCache(dev.pooltime.core.media.AndroidMediaFiles(androidContext()), io = kotlinx.coroutines.Dispatchers.IO) }
     single<SecureStore> { KeystoreStore(androidContext()) }
     single<dev.pooltime.core.notify.Notifier> { dev.pooltime.core.notify.AndroidNotifier(androidContext()) }
     single<app.cash.sqldelight.db.SqlDriver> {

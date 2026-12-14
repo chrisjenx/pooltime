@@ -62,6 +62,7 @@ kotlin {
             implementation(project.dependencies.platform(libs.koin.bom))
             implementation(libs.koin.compose)
             implementation(libs.koin.compose.viewmodel)
+            implementation(libs.telephoto.zoomable)
         }
         getByName("androidHostTest").dependencies {
             implementation(libs.junit)
@@ -77,6 +78,8 @@ kotlin {
             implementation(libs.camerax.lifecycle)
             implementation(libs.camerax.view)
             implementation(libs.mlkit.barcode)
+            implementation(libs.media3.exoplayer)
+            implementation(libs.media3.ui.compose.material3)
         }
     }
 }

@@ -33,8 +33,9 @@ class IosFileCache : FileCache {
     override fun names(): List<String> =
         NSFileManager.defaultManager.contentsOfDirectoryAtPath(dir, null)?.mapNotNull { it as? String }.orEmpty()
 
-    /** `tmp/shared`, where the file viewer puts what it hands to other apps. */
+    /** `tmp/shared`, where the file viewer puts what it hands to other apps, and the copies its players play. */
     override fun clearShared() {
         NSFileManager.defaultManager.removeItemAtPath(NSTemporaryDirectory() + "shared", null)
+        NSFileManager.defaultManager.removeItemAtPath(dev.pooltime.core.media.IosMediaFiles.mediaDir(), null)
     }
 }

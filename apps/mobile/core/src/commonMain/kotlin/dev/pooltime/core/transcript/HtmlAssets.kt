@@ -150,3 +150,17 @@ object HtmlAssets {
         Result(out, all.size, refs.filter { it !in all })
     }
 }
+
+/** An event handler attribute in a tag (`onclick=`, `onload =`), at most a few KiB into the tag. */
+private val HANDLER_RE = Regex("""<[a-zA-Z][^<>]{0,4096}?\son[a-zA-Z]{3,24}\s*=""")
+
+/** A `javascript:` link target. */
+private val JS_LINK_RE = Regex("""\b(?:href|src|action)\s*=\s*["']?\s*javascript:""", RegexOption.IGNORE_CASE)
+
+/**
+ * Whether the page [html] needs scripts to work: a `<script>` element, an event handler attribute
+ * (`onclick=`) or a `javascript:` link. Scripts are off by default, so such a page may show little
+ * or nothing until they are switched on.
+ */
+fun pageUsesScripts(html: String): Boolean =
+    html.contains("<script", ignoreCase = true) || HANDLER_RE.containsMatchIn(html) || JS_LINK_RE.containsMatchIn(html)

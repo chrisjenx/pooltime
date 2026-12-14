@@ -9,6 +9,7 @@ import org.koin.dsl.module
 
 actual fun platformModule(): Module = module {
     single<FileCache> { IosFileCache() }
+    single { dev.pooltime.core.media.MediaCache(dev.pooltime.core.media.IosMediaFiles()) }
     single<SecureStore> { KeychainStore().also { it.wipeIfFreshInstall() } }
     single<dev.pooltime.core.notify.Notifier> { dev.pooltime.core.notify.IosNotifier() }
     single<app.cash.sqldelight.db.SqlDriver> {

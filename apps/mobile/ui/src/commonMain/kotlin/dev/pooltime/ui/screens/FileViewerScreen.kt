@@ -5,27 +5,32 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.platform.testTag
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -43,10 +48,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.transcript.FileKind
@@ -66,22 +70,24 @@ import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.components.MarkdownText
 import dev.pooltime.ui.components.barHeight
 import dev.pooltime.ui.components.scaffoldTopAndSides
+import dev.pooltime.ui.components.MediaIcons
+import dev.pooltime.ui.components.ZoomableImage
 import dev.pooltime.ui.platform.HtmlView
+import dev.pooltime.ui.platform.MediaPlayer
+import dev.pooltime.ui.platform.rememberDecodedImage
 import dev.pooltime.ui.platform.PdfView
 import dev.pooltime.ui.platform.rememberFileHandoff
 import dev.pooltime.ui.theme.Spacing
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import org.jetbrains.compose.resources.decodeToImageBitmap
 import org.koin.compose.viewmodel.koinViewModel
 import org.koin.core.parameter.parametersOf
 import kotlin.io.encoding.Base64
 
 /**
- * A file on a session's machine: images, SVG, PDFs, Markdown, HTML (sandboxed, its own files
+ * A file on a session's machine: images (animated ones play; pinch or double-tap to zoom), video
+ * and audio (played from an app-private copy), SVG, PDFs, Markdown, HTML (sandboxed, its own files
  * inlined, scripts off unless switched on, or its source), text, and for design and other files the
  * app cannot show, what it is and "Open with" another app. Every file can be opened with or shared
- * to another app.
+ * to another app. A file over the fleet agent's cap says so, with its size.
  */
 @Composable
 fun FileViewerScreen(machine: String, path: String, session: String, onBack: () -> Unit, onOpenFile: (String) -> Unit) {
@@ -164,9 +170,13 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
             when (val u = ui) {
                 FileUi.Loading -> CenteredMessage("Loading…", null, loading = true)
                 is FileUi.Failed -> CenteredMessage("Couldn't open the file", u.message, "Try again", vm::load)
+                is FileUi.TooBig -> TooBigFile(u, machine)
                 is FileUi.Loaded -> when {
                     (u.kind == FileKind.Html || u.kind == FileKind.Svg) && source -> TextFile(u, path, links, bottom)
                     u.kind == FileKind.Image -> ImageFile(u, path, bottom) { handoff(basename(path), u.bytes, mimeOf(path), true) }
+                    u.kind == FileKind.Video || u.kind == FileKind.Audio -> MediaFileView(u, vm, bottom) {
+                        handoff(basename(path), u.bytes, mimeOf(path), true)
+                    }
                     u.kind == FileKind.Svg -> HtmlView(
                         "<body style=\"margin:0\"><img style=\"width:100%;height:auto\" src=\"data:image/svg+xml;base64,${Base64.encode(u.bytes)}\"></body>",
                         Modifier.fillMaxSize().padding(bottom = bottom),
@@ -174,6 +184,11 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
                     )
                     u.kind == FileKind.Pdf -> PdfView(u.bytes, Modifier.fillMaxSize().padding(bottom = bottom))
                     u.kind == FileKind.Html -> Column(Modifier.fillMaxSize().padding(bottom = bottom)) {
+                        if (u.usesScripts && !scripts) {
+                            ScriptsBanner(machine, onRun = { vm.setScripts(true) }, onAlways = vm::alwaysRunScripts)
+                        } else if (u.usesScripts) {
+                            ScriptsOn(onOff = { vm.setScripts(false) })
+                        }
                         if (u.missing > 0) {
                             Text(
                                 "${u.missing} file(s) the page uses could not be fetched from $machine",
@@ -226,21 +241,100 @@ private fun TextFile(u: FileUi.Loaded, path: String, links: LinkHandler, bottom:
     }
 }
 
-/** An image, decoded off the main thread (a large screenshot takes a while). */
+/**
+ * An image, decoded off the main thread (a large screenshot takes a while), animated when it has
+ * frames, fitted to the space and zoomable.
+ */
 @Composable
 private fun ImageFile(u: FileUi.Loaded, path: String, bottom: androidx.compose.ui.unit.Dp, onOpenWith: () -> Unit) {
-    val bmp by produceState<Result<ImageBitmap>?>(null, u) {
-        value = withContext(Dispatchers.Default) { runCatching { u.bytes.decodeToImageBitmap() } }
-    }
-    when (val b = bmp) {
+    when (val b = rememberDecodedImage(u.bytes)) {
         null -> CenteredMessage("Loading…", null, loading = true)
-        else -> b.getOrNull()?.let { img ->
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                Image(img, basename(path), Modifier.fillMaxWidth().padding(bottom = bottom), contentScale = ContentScale.FillWidth)
-            }
+        else -> b.getOrNull()?.let { painter ->
+            ZoomableImage(painter, basename(path), key = path, modifier = Modifier.fillMaxSize().padding(bottom = bottom))
         } ?: CenteredMessage("Not an image this device can show", "Open it with another app instead.", "Open with…", onOpenWith)
     }
 }
+
+/**
+ * A video or audio file, played from a copy in the app's cache that exists while the player is
+ * shown. A file the platform can't play offers other apps.
+ */
+@Composable
+private fun MediaFileView(u: FileUi.Loaded, vm: FileViewerViewModel, bottom: androidx.compose.ui.unit.Dp, onOpenWith: () -> Unit) {
+    var failed by remember(u) { mutableStateOf<String?>(null) }
+    val copy by produceState<Result<dev.pooltime.core.media.MediaFile?>?>(null, u) {
+        val f = vm.acquireMedia()
+        value = Result.success(f)
+        awaitDispose { f?.let(vm::releaseMedia) }
+    }
+    val video = u.kind == FileKind.Video
+    val c = copy
+    when {
+        failed != null -> CenteredMessage("Can't play this on the phone", "${failed}. Open it with another app instead.", "Open with…", onOpenWith)
+        c == null -> CenteredMessage("Loading…", null, loading = true)
+        c.getOrNull() == null -> CenteredMessage("Couldn't get the file ready to play", "Open it with another app instead.", "Open with…", onOpenWith)
+        video -> MediaPlayer(c.getOrNull()!!.path, true, Modifier.fillMaxSize().padding(bottom = bottom)) { failed = it }
+        else -> Box(Modifier.fillMaxSize().padding(bottom = bottom).padding(Spacing.l), contentAlignment = Alignment.Center) {
+            MediaPlayer(c.getOrNull()!!.path, false, Modifier.widthIn(max = 640.dp).fillMaxWidth().height(AUDIO_HEIGHT)) { failed = it }
+        }
+    }
+}
+
+private val AUDIO_HEIGHT = 240.dp
+
+/** A file over the fleet agent's cap: its size and the limit, and no retry (it would fail again). */
+@Composable
+internal fun TooBigFile(u: FileUi.TooBig, machine: String) {
+    CenteredMessage(
+        u.tooLarge.message,
+        "The fleet agent sends files of up to ${u.tooLarge.limitMb} MB. Open it on $machine instead.",
+    )
+}
+
+/**
+ * Above a page that has scripts while they are off (it may show little until they run): run them
+ * for this page, or always for [machine]'s pages (Settings can turn that off again).
+ */
+@Composable
+internal fun ScriptsBanner(machine: String, onRun: () -> Unit, onAlways: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth().testTag(SCRIPTS_BANNER)) {
+        Column(Modifier.padding(horizontal = Spacing.m, vertical = Spacing.s)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(MediaIcons.Code, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSecondaryContainer)
+                Text(
+                    "This page uses scripts — they're off.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.padding(start = Spacing.s),
+                )
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                Button(onClick = onRun) { Text("Run scripts") }
+                TextButton(onClick = onAlways) { Text("Always for $machine", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            }
+        }
+    }
+}
+
+/** A page running its scripts: a chip that switches them off for this page. */
+@Composable
+internal fun ScriptsOn(onOff: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = Spacing.m, vertical = Spacing.xs), horizontalArrangement = Arrangement.End) {
+        InputChip(
+            selected = true,
+            onClick = onOff,
+            label = { Text("Scripts on") },
+            trailingIcon = { Icon(Icons.Default.Close, "Switch the page's scripts off", Modifier.size(16.dp)) },
+            modifier = Modifier.testTag(SCRIPTS_ON),
+        )
+    }
+}
+
+/** The banner above a page whose scripts are off. */
+const val SCRIPTS_BANNER = "scripts-banner"
+
+/** The chip above a page whose scripts run. */
+const val SCRIPTS_ON = "scripts-on"
 
 /** A design file (or another file the app can't show): what it is, and other apps to open it with. */
 @Composable

@@ -140,6 +140,17 @@ fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = koinViewModel()) 
                 color = if (push is PushStatus.Failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (push is PushStatus.Failed) TextButton(onClick = vm::retryPush) { Text("Try again") }
+            if (settings.scriptMachines.isNotEmpty()) {
+                Gap(24)
+                SectionLabel("Pages that run their scripts")
+                Gap(4)
+                for (m in settings.scriptMachines.sorted()) Toggle(m, true) { vm.setScriptsAlways(m, it) }
+                Text(
+                    "HTML pages from these machines open with their scripts running, still sandboxed: nothing is loaded from the network. Switch a machine off to be asked again.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Gap(24)
             OutlinedButton(onClick = { confirmLeave = true }, modifier = Modifier.fillMaxWidth()) {
                 Text("Leave this fleet", color = MaterialTheme.colorScheme.error)
