@@ -106,6 +106,18 @@ pub struct NewSession<'a> {
     pub client_ref: Option<&'a str>,
 }
 
+/// What `GET /fleet/v1/push` tells a view (the parts a client uses).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct PushConfig {
+    pub enabled: bool,
+    pub events: Vec<String>,
+    /// Devices this view registered.
+    pub registered: usize,
+    /// Devices every view registered together.
+    pub devices: usize,
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -153,6 +165,18 @@ impl Client {
         let resp = self
             .request(reqwest::Method::GET, "/sessions")
             .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Self::decode(resp).await
+    }
+
+    /// `GET /push`: whether the server pushes, what, and to how many devices. A server older
+    /// than the `devices` count answers 0 devices.
+    pub async fn push_config(&self) -> anyhow::Result<PushConfig> {
+        let resp = self
+            .request(reqwest::Method::GET, "/push")
+            .timeout(Duration::from_secs(10))
             .send()
             .await
             .context("reach the fleet server")?;

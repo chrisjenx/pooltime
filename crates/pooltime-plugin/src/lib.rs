@@ -246,6 +246,11 @@ impl Host {
         self.0.call(methods::HOST_PRESENCE, &Value::Null).await
     }
 
+    /// Whether the fleet pushes events to the owner's phone (`presence:read`).
+    pub async fn push_status(&self) -> Result<PushResult, Error> {
+        self.0.call(methods::HOST_PUSH, &Value::Null).await
+    }
+
     pub async fn kv_get(&self, key: &str) -> Result<Option<Value>, Error> {
         let r: KvValue = self
             .0

@@ -767,6 +767,7 @@ async fn push_get(
         events: state.push.cfg.events.clone(),
         android: state.push.cfg.android.clone(),
         registered: state.auth.push_count(&p).map_err(internal)?,
+        devices: state.auth.push_count_all().map_err(internal)?,
     }))
 }
 

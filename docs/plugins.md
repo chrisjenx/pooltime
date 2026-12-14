@@ -139,7 +139,7 @@ until you grant it again (`pooltime plugin install DIR` once more).
 | `sessions:start` | `sessions.start`: start a new session |
 | `files:read` | `files.read`: a file from a machine (only repos and temp folders, as its agent allows) |
 | `pool:read` | `pool.status`: accounts, usage, health |
-| `presence:read` | `host.presence`: seconds since the last keyboard or mouse input on the daemon's machine |
+| `presence:read` | `host.presence`: seconds since the last keyboard or mouse input on the daemon's machine; `host.push`: whether the owner's phone gets the fleet's push notifications |
 
 Every plugin may log, use its key-value store and read the secrets configured for it.
 
@@ -194,6 +194,7 @@ answer unknown requests with error `-32601`.
 | `files.read` | `{machine, path}` | `{data (base64), bytes}` |
 | `pool.status` | | the pool's status JSON (as `pooltime status --json`) |
 | `host.presence` | | `{idle_secs}` (`null` when unknown) |
+| `host.push` | | `{enabled, events, devices}`: the fleet pushes `events` (`needs_input`, `finished`) to `devices` devices of any of the owner's views; `enabled: false` without a fleet. A source error when the fleet can't be reached. Counts only, never tokens |
 
 A **session** is the fleet's session: `session_id` (its identity), `machine`, `name`, `state`
 (`working`, `blocked` = waiting on you, `done`, `failed`, `stopped`), `status`, `needs` (what a

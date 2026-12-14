@@ -446,6 +446,7 @@ fn push_config_fixture() {
             sender_id: "123456789012".into(),
         }),
         registered: 1,
+        devices: 2,
     };
     let text = pretty(&v);
     assert_eq!(serde_json::from_str::<PushConfigView>(&text).unwrap(), v);

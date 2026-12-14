@@ -400,6 +400,7 @@ pub async fn handle(ctx: &ConnCtx, method: &str, p: Value) -> Result<Value, RpcE
         methods::HOST_PRESENCE => ok(PresenceResult {
             idle_secs: ctx.services.idle_secs().await,
         }),
+        methods::HOST_PUSH => ok(source.push().await.map_err(source_err)?),
         _ => Err(err(
             codes::METHOD_NOT_FOUND,
             format!("unknown method {method}"),
@@ -670,6 +671,7 @@ mod tests {
             ),
             (methods::POOL_STATUS, Value::Null),
             (methods::HOST_PRESENCE, Value::Null),
+            (methods::HOST_PUSH, Value::Null),
         ]
     }
 
@@ -736,6 +738,9 @@ mod tests {
         assert_eq!(v, json!({"data": "cG5n", "bytes": 3}));
         let v = r.call(methods::HOST_PRESENCE, Value::Null).await.unwrap();
         assert_eq!(v, json!({"idle_secs": 42}));
+        // No fleet behind the source: nothing pushes.
+        let v = r.call(methods::HOST_PUSH, Value::Null).await.unwrap();
+        assert_eq!(v, json!({"enabled": false, "events": [], "devices": 0}));
         let v = r
             .call(
                 methods::SESSIONS_START,

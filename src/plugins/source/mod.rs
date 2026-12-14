@@ -11,7 +11,7 @@ pub mod select;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pooltime_plugin::{Machine, Peek, Repo, Session, StartParams, StartResult};
+use pooltime_plugin::{Machine, Peek, PushResult, Repo, Session, StartParams, StartResult};
 use tokio::sync::watch;
 
 pub use select::{open, Opened};
@@ -105,6 +105,10 @@ pub trait Source: Send + Sync {
     async fn read_file(&self, machine: &str, path: &str) -> anyhow::Result<Vec<u8>>;
     /// The repos sessions may start in, each with its machine.
     async fn repos(&self) -> anyhow::Result<Vec<Repo>>;
+    /// Whether the fleet pushes events to the owner's phone. Without a fleet nothing does.
+    async fn push(&self) -> anyhow::Result<PushResult> {
+        Ok(PushResult::default())
+    }
 }
 
 /// The peek of a session whose transcript cannot be read: only `needs` is known.

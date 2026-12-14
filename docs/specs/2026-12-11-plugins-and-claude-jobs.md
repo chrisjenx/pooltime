@@ -124,6 +124,7 @@ per-direction. Unknown fields are ignored; unknown notifications are ignored; un
 | `files.read` | `files:read` | `{machine, path}` → `{data (base64), bytes}` (the agent's file rules) |
 | `pool.status` | `pool:read` | → the daemon's `/api/v1/status` JSON |
 | `host.presence` | `presence:read` | → `{idle_secs?}` (host machine keyboard/mouse idle) |
+| `host.push` | `presence:read` | → `{enabled, events, devices}` (whether the fleet's push notifications reach the owner's phone; added after v1.12) |
 
 `Session` = the fleet session (`session_id`, `job_id`, `machine`, `name`, `cwd`, `project`,
 `project_dir`, `kind`, `state`, `status`, `needs`, `detail`, `waiting_for`, `created_at`,

@@ -144,7 +144,7 @@ async fn a_session_that_blocks_pushes_once_to_registered_devices() {
         .unwrap();
     assert_eq!(
         r,
-        json!({"enabled": true, "events": ["needs_input", "finished"], "android": null, "registered": 0})
+        json!({"enabled": true, "events": ["needs_input", "finished"], "android": null, "registered": 0, "devices": 0})
     );
     let reg =
         |token: &'static str, platform: &'static str| json!({"token": token, "platform": platform});
@@ -185,7 +185,23 @@ async fn a_session_that_blocks_pushes_once_to_registered_devices() {
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(r["registered"], 1);
+    assert_eq!(
+        (r["registered"].clone(), r["devices"].clone()),
+        (json!(1), json!(1))
+    );
+    // Another view (the Slack plugin's internal one, say) registered nothing itself, but sees
+    // that a push reaches a device.
+    let other = f.join(Role::View, "laptop").await;
+    let r = f
+        .req("GET", "/fleet/v1/push", Some(&other), None)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        (r["registered"].clone(), r["devices"].clone()),
+        (json!(0), json!(1))
+    );
 
     // Baseline: two working sessions. Then one blocks with a question.
     let mut report = machine("mini-1", &["app"], 2);

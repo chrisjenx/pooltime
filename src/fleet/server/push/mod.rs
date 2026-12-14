@@ -27,6 +27,11 @@ pub struct PushConfigView {
     pub android: Option<AndroidPushCfg>,
     /// Devices this view has registered.
     pub registered: usize,
+    /// Devices all views have registered together: how many a push reaches. Lets a notifier
+    /// (the Slack plugin, under its own internal view) tell whether the owner's phone already
+    /// gets an event. A count only.
+    #[serde(default)]
+    pub devices: usize,
 }
 
 /// The longest session name a push shows.

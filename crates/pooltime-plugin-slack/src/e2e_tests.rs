@@ -29,6 +29,8 @@ struct Harness {
     host_calls: Arc<Mutex<Vec<(String, Value)>>>,
     frames: mpsc::UnboundedSender<String>,
     acks: Arc<Mutex<Vec<String>>>,
+    /// What `host.push` answers; `None` = the fleet can't be reached (a `SOURCE` error).
+    push: Arc<Mutex<Option<Value>>>,
     plugin: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
@@ -91,6 +93,15 @@ async fn start() -> Harness {
 }
 
 async fn start_with(kv_init: HashMap<String, Value>) -> Harness {
+    start_opts(kv_init, json!({}), Some(json!({}))).await
+}
+
+/// `config` is merged over the test settings; `push` is `host.push`'s first answer.
+async fn start_opts(
+    kv_init: HashMap<String, Value>,
+    config: Value,
+    push: Option<Value>,
+) -> Harness {
     let slack = Fake::default();
     let order = slack.order.clone();
     let base = serve(slack.clone()).await;
@@ -151,10 +162,14 @@ async fn start_with(kv_init: HashMap<String, Value>) -> Harness {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         crate::run(p).await
     });
+    let mut cfg = json!({"user": OWNER, "grace": "0s", "quiet_hours": "off", "presence": false,
+                         "slack_api_url": base});
+    for (k, v) in config.as_object().cloned().unwrap_or_default() {
+        cfg[k] = v;
+    }
     let init = json!({"protocol_versions": [1], "host": {"name": "pooltime", "version": "1"},
         "plugin": {"name": "slack", "data_dir": "/tmp/x"},
-        "config": {"user": OWNER, "grace": "0s", "quiet_hours": "off", "presence": false,
-                   "slack_api_url": base},
+        "config": cfg,
         "granted": crate::CAPABILITIES, "source": "local"});
     let r: InitializeResult = host.call(methods::INITIALIZE, &init).await.unwrap();
     assert_eq!(r.name, "slack");
@@ -163,13 +178,15 @@ async fn start_with(kv_init: HashMap<String, Value>) -> Harness {
     let peeks: Arc<Mutex<HashMap<String, Peek>>> = Arc::default();
     let kv: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(kv_init));
     let host_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
-    let (h, o, rp, pk, kv2, hc) = (
+    let push = Arc::new(Mutex::new(push));
+    let (h, o, rp, pk, kv2, hc, pu) = (
         host.clone(),
         order.clone(),
         replies.clone(),
         peeks.clone(),
         kv.clone(),
         host_calls.clone(),
+        push.clone(),
     );
     tokio::spawn(async move {
         while let Some(m) = host_in.recv().await {
@@ -218,6 +235,11 @@ async fn start_with(kv_init: HashMap<String, Value>) -> Harness {
                     Ok(json!({"machine": "mini-1"}))
                 }
                 "host.presence" => Ok(json!({})),
+                "host.push" => pu
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| RpcError::new(codes::SOURCE, "reach the fleet server")),
                 "repos.list" => Ok(json!({"repos": [
                     {"machine": "mini-1", "name": "app", "path": "/Users/me/git/app"},
                     {"machine": "laptop", "name": "app", "path": "/Users/me/git/app"}]})),
@@ -238,6 +260,7 @@ async fn start_with(kv_init: HashMap<String, Value>) -> Harness {
         host_calls,
         frames,
         acks,
+        push,
         plugin,
     }
 }
@@ -255,6 +278,22 @@ impl Harness {
                 ..Event::default()
             },
         );
+    }
+
+    fn changed(&self, sid: &str, state: &str) {
+        self.host.notify(
+            methods::EVENT,
+            &Event {
+                kind: events::SESSION_CHANGED.into(),
+                at: 2,
+                session: Some(session(sid, state)),
+                ..Event::default()
+            },
+        );
+    }
+
+    fn cards(&self) -> usize {
+        self.slack.calls("chat.postMessage").len()
     }
 
     fn click(&self, envelope: &str, action: &str, value: Value) {
@@ -720,5 +759,100 @@ async fn a_restart_deletes_stale_cards_and_watches_found_in_kv() {
         !kv.contains_key("card/gone") && !kv.contains_key("watch/gone")
     })
     .await;
+    h.shutdown().await;
+}
+
+/// The phone gets `needs_input` pushes: on, for that event, to one device.
+fn app_on() -> Option<Value> {
+    Some(json!({"enabled": true, "events": ["needs_input", "finished"], "devices": 1}))
+}
+
+#[tokio::test]
+async fn with_the_app_registered_slack_defers_then_escalates_once() {
+    let h = start_opts(HashMap::new(), json!({"escalate_after": "1s"}), app_on()).await;
+    h.waiting("s1", question("s1", vec![q("Which?", &["A", "B"])]));
+    until("the push check", || !h.host_calls("host.push").is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(h.cards(), 0, "deferred to the app");
+    // Still waiting a second into the wait: one card.
+    h.card_for("s1").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(h.cards(), 1, "escalated once, never again");
+    // A second session within the minute: the cached answer, no second ask.
+    h.waiting("s2", question("s2", vec![q("Which?", &["A", "B"])]));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.host_calls("host.push").len(), 1, "cached");
+    assert_eq!(h.cards(), 1, "s2 deferred too");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_escalation_is_cancelled_when_the_session_stops_waiting() {
+    let h = start_opts(HashMap::new(), json!({"escalate_after": "1s"}), app_on()).await;
+    h.waiting("s1", question("s1", vec![q("Which?", &["A", "B"])]));
+    until("the push check", || !h.host_calls("host.push").is_empty()).await;
+    // Answered on the phone.
+    h.changed("s1", "working");
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert_eq!(h.cards(), 0);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn escalation_off_never_posts_while_the_app_covers_it() {
+    let h = start_opts(HashMap::new(), json!({"escalate_after": "off"}), app_on()).await;
+    h.waiting("s1", question("s1", vec![q("Which?", &["A", "B"])]));
+    until("the push check", || !h.host_calls("host.push").is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(h.cards(), 0);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn slack_posts_as_before_when_the_app_does_not_cover_it() {
+    let cases = [
+        (
+            "push off",
+            json!({}),
+            Some(json!({"enabled": false, "events": ["needs_input"], "devices": 1})),
+        ),
+        (
+            "event off",
+            json!({}),
+            Some(json!({"enabled": true, "events": ["finished"], "devices": 1})),
+        ),
+        (
+            "no device",
+            json!({}),
+            Some(json!({"enabled": true, "events": ["needs_input"], "devices": 0})),
+        ),
+        ("fleet unreachable", json!({}), None),
+        ("defer_to_app off", json!({"defer_to_app": false}), app_on()),
+    ];
+    for (why, config, push) in cases {
+        let h = start_opts(HashMap::new(), config, push).await;
+        h.waiting("s1", question("s1", vec![q("Which?", &["A", "B"])]));
+        tokio::time::timeout(Duration::from_secs(10), h.card_for("s1"))
+            .await
+            .unwrap_or_else(|_| panic!("{why}: no card"));
+        if why == "defer_to_app off" {
+            assert!(
+                h.host_calls("host.push").is_empty(),
+                "{why}: not even asked"
+            );
+        }
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_check_is_cached_for_the_minute_and_slack_keeps_posting() {
+    let h = start_opts(HashMap::new(), json!({}), None).await;
+    h.waiting("s1", question("s1", vec![q("Which?", &["A", "B"])]));
+    h.card_for("s1").await;
+    *h.push.lock().unwrap() = app_on();
+    h.waiting("s2", question("s2", vec![q("Which?", &["A", "B"])]));
+    h.card_for("s2").await;
+    assert_eq!(h.host_calls("host.push").len(), 1, "the failure is cached");
     h.shutdown().await;
 }

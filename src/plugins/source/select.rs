@@ -263,6 +263,22 @@ mod tests {
         assert_eq!(p.machine, "mini-1");
         let e = src.peek("nope", None).await.unwrap_err();
         assert!(e.downcast_ref::<NotFound>().is_some());
+        // Push: off on this server; the device count covers every view, not just ours.
+        let p = src.push().await.unwrap();
+        assert_eq!((p.enabled, p.devices), (false, 0));
+        let phone = crate::fleet::server::auth::Principal {
+            role: Role::View,
+            name: "phone".into(),
+        };
+        server
+            .auth
+            .push_register(
+                &phone,
+                "device-token",
+                crate::fleet::server::auth::Platform::Android,
+            )
+            .unwrap();
+        assert_eq!(src.push().await.unwrap().devices, 1);
         // A second start replaces the first token: one row, the first no longer valid.
         let (again, minted2) = server.open("plugins:test", None).unwrap();
         let rows = |server: &FleetServerRef| {
