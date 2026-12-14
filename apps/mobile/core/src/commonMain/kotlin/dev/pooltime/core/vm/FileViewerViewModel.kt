@@ -3,14 +3,22 @@ package dev.pooltime.core.vm
 import dev.pooltime.core.transcript.sensitivePath
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.pooltime.core.media.MediaCache
+import dev.pooltime.core.media.MediaFile
+import dev.pooltime.core.media.TooLarge
 import dev.pooltime.core.repo.ConnectionRepository
+import dev.pooltime.core.repo.SettingsRepository
 import dev.pooltime.core.transcript.FileKind
 import dev.pooltime.core.transcript.HtmlAssets
 import dev.pooltime.core.transcript.fileKind
 import dev.pooltime.core.transcript.looksLikeText
+import dev.pooltime.core.transcript.mediaExt
+import dev.pooltime.core.transcript.pageUsesScripts
+import dev.pooltime.core.transcript.sniffKind
 import dev.pooltime.core.util.relativeFileLink
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,12 +29,25 @@ sealed interface FileUi {
     data object Loading : FileUi
     data class Failed(val message: String) : FileUi
 
+    /** The file is over the fleet agent's cap: nothing to retry. */
+    data class TooBig(val tooLarge: TooLarge) : FileUi
+
     /**
      * [kind] is what the viewer shows: by extension, except that a file without a known type that is
-     * not text shows as binary (metadata and open with). [html] is a page with its local assets
-     * inlined (for [FileKind.Html]); [text] the text, cut at [MAX_TEXT] characters.
+     * not text shows as what its first bytes say (an image, a video) or else as binary (metadata
+     * and open with). [html] is a page with its local assets inlined (for [FileKind.Html]);
+     * [usesScripts] whether the page has scripts (they are off unless switched on); [text] the
+     * text, cut at [MAX_TEXT] characters. [mediaExt] is the extension a played copy of a video or
+     * audio file gets.
      */
-    class Loaded(val kind: FileKind, val bytes: ByteArray, val html: String? = null, val missing: Int = 0) : FileUi {
+    class Loaded(
+        val kind: FileKind,
+        val bytes: ByteArray,
+        val html: String? = null,
+        val missing: Int = 0,
+        val usesScripts: Boolean = false,
+        val mediaExt: String? = null,
+    ) : FileUi {
         val text: String by lazy { bytes.decodeToString().let { if (it.length > MAX_TEXT) it.take(MAX_TEXT) + "\n…" else it } }
         val cut: Boolean get() = bytes.size > MAX_TEXT
     }
@@ -40,20 +61,29 @@ sealed interface FileUi {
 /**
  * A file a transcript links to, fetched from the session's machine through the fleet server. [session]
  * (empty when not known) lets the agent open what that session's transcript names, and the assets
- * of an HTML page it names.
+ * of an HTML page it names. [media] holds the copies videos and audio play from; [settings] the
+ * machines whose pages run their scripts.
  */
 class FileViewerViewModel(
     val machine: String,
     val path: String,
     private val connection: ConnectionRepository,
     val session: String = "",
+    private val media: MediaCache? = null,
+    private val settings: SettingsRepository? = null,
 ) : ViewModel() {
     private val _ui = MutableStateFlow<FileUi>(FileUi.Loading)
     val ui: StateFlow<FileUi> = _ui.asStateFlow()
 
-    /** An HTML page's scripts run (off by default; nothing is ever loaded from the network). */
-    private val _scripts = MutableStateFlow(false)
+    /**
+     * An HTML page's scripts run: off by default, on from the start for a machine whose pages
+     * always run them. Nothing is ever loaded from the network either way.
+     */
+    private val _scripts = MutableStateFlow(settings?.scriptsAlways(machine) == true)
     val scripts: StateFlow<Boolean> = _scripts.asStateFlow()
+
+    /** Copies being played, released when their player goes or with the view model. */
+    private val playing = mutableListOf<MediaFile>()
 
     init {
         load()
@@ -63,6 +93,41 @@ class FileViewerViewModel(
         if (_scripts.value == on) return
         _scripts.value = on
         if (fileKind(path) == FileKind.Html) load()
+    }
+
+    /** "Always for <machine>": this machine's pages run their scripts from now on, this one too. */
+    fun alwaysRunScripts() {
+        settings?.setScriptsAlways(machine, true)
+        setScripts(true)
+    }
+
+    /**
+     * A copy of the loaded video or audio file for a player to play, held until [releaseMedia];
+     * null without a media cache (previews) or when the copy cannot be written.
+     */
+    suspend fun acquireMedia(): MediaFile? {
+        val u = _ui.value as? FileUi.Loaded ?: return null
+        val cache = media ?: return null
+        return try {
+            // Kept track of even when the player left meanwhile: it goes with the view model then.
+            withContext(NonCancellable) { cache.acquire(u.mediaExt ?: "bin", u.bytes).also { playing += it } }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** The player showing [file] is gone. */
+    fun releaseMedia(file: MediaFile) {
+        playing.remove(file)
+        val cache = media ?: return
+        // Outlives the screen's scope: the copy goes even when the screen is closing.
+        kotlinx.coroutines.CoroutineScope(Dispatchers.Default).launch(NonCancellable) { cache.release(file) }
+    }
+
+    override fun onCleared() {
+        playing.toList().forEach(::releaseMedia)
     }
 
     fun load() {
@@ -77,19 +142,28 @@ class FileViewerViewModel(
                 val api = connection.api() ?: error("not joined")
                 val bytes = api.file(machine, path, session)
                 var kind = fileKind(path)
-                if (kind == FileKind.Text && !withContext(Dispatchers.Default) { looksLikeText(bytes) }) kind = FileKind.Binary
-                if (kind == FileKind.Html) {
-                    val r = HtmlAssets.inline(withContext(Dispatchers.Default) { bytes.decodeToString() }, path, _scripts.value) { p ->
-                        runCatching { api.file(machine, p, session) }.getOrNull()
+                var ext = mediaExt(path)
+                if (kind == FileKind.Text && !withContext(Dispatchers.Default) { looksLikeText(bytes) }) {
+                    // No extension to go by: the first bytes may still say what it is.
+                    val sniffed = sniffKind(bytes)
+                    kind = sniffed?.first ?: FileKind.Binary
+                    ext = sniffed?.second
+                }
+                when (kind) {
+                    FileKind.Html -> {
+                        val text = withContext(Dispatchers.Default) { bytes.decodeToString() }
+                        val r = HtmlAssets.inline(text, path, _scripts.value) { p ->
+                            runCatching { api.file(machine, p, session) }.getOrNull()
+                        }
+                        FileUi.Loaded(kind, bytes, r.html, r.missing.size, usesScripts = withContext(Dispatchers.Default) { pageUsesScripts(text) })
                     }
-                    FileUi.Loaded(kind, bytes, r.html, r.missing.size)
-                } else {
-                    FileUi.Loaded(kind, bytes)
+                    FileKind.Video, FileKind.Audio -> FileUi.Loaded(kind, bytes, mediaExt = ext)
+                    else -> FileUi.Loaded(kind, bytes)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                FileUi.Failed(e.message ?: "could not load the file")
+                TooLarge.parse(e.message)?.let { FileUi.TooBig(it) } ?: FileUi.Failed(e.message ?: "could not load the file")
             }
         }
     }

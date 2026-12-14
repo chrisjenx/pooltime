@@ -105,13 +105,38 @@ hidden folders and `~/Library` when the session's transcript names it; see
 are refused ("refused: sensitive file"), by the agent and by the app before it asks. HTML opens as
 a page with its stylesheets, images and fonts inlined, but only files inside the page's own folder
 (not dotfiles, not secrets, not absolute paths elsewhere), and nothing loaded from the network.
-Scripts stay off unless turned on from the menu; while they run, a web link the page opens is shown
-in full and opens only after you confirm (a script could write what it read into it). WebRTC is
-switched off for the page's scripts as far as the web view allows (a content security policy does
-not cover it everywhere). On iOS the page's storage lasts only as long as the view. Source shows
-the markup. SVG, images, PDF, markdown and code show as themselves; design files and other binaries
-get a card with Open with… and Share. A 429 from a proxy's rate limit is retried after the wait it
-asks for (up to a minute; seconds or a date).
+Scripts stay off by default. A page that has scripts (a `<script>`, an `on…=` handler or a
+`javascript:` link) shows a banner above it, "This page uses scripts — they're off.", with **Run
+scripts** (this page) and **Always for** *machine* (that machine's pages open with their scripts
+running from then on). A page running its scripts shows a **Scripts on** chip that switches them
+off for that page; Settings lists the machines whose pages always run them, each with a switch to
+stop, and leaving the fleet forgets them. The menu's "Run the page's scripts" still works. Running
+scripts changes nothing else: nothing is loaded from the network, only inline scripts run, and
+while they run, a web link the page opens is shown in full and opens only after you confirm (a
+script could write what it read into it). WebRTC is switched off for the page's scripts as far as
+the web view allows (a content security policy does not cover it everywhere). On iOS the page's
+storage lasts only as long as the view. Source shows the markup. Pages and SVG pinch to zoom in the
+web view.
+
+Images fit the space; pinch or double-tap to zoom (double-tap fills the space, the width of a tall
+screenshot, or doubles the size) and pan while zoomed, never past the image's edges. Another file
+starts fitted. GIFs and animated WebPs play (Android 9 and later through `ImageDecoder`, the first
+frame before that; iOS through Skia's codecs, frame by frame); an animated PNG shows where the
+platform's decoder animates it and as a still otherwise. Video (`mp4`, `m4v`, `mov`, `webm`, `mkv`,
+`3gp`) and audio (`mp3`, `m4a`, `aac`, `wav`, `ogg`, `opus`, `flac`) play with the platform's
+controls: Media3's ExoPlayer with its Material 3 controls on Android (play and pause, skips, a
+scrubber, mute, full screen for a video), AVKit's player on iOS (which also has picture in
+picture; WebM, Ogg and MKV are not AVFoundation formats, so on an iPhone they offer Open with…).
+Nothing plays by itself, and playback pauses when the app goes to the background. The fleet API
+sends a file's bytes, not a URL a player can fetch with the device's token, so the viewer writes a
+copy into the app's private cache (`cache/media`) while its player is on screen and deletes it when
+the player goes; copies no player shows are evicted to keep the folder under 80 MiB, and the folder
+is emptied at start and when the phone leaves the fleet. A file with no extension is recognised by
+its first bytes (PNG, JPEG, GIF, WebP, PDF, MP4/MOV/M4A, WebM, WAV, Ogg, FLAC, MP3). A file over the
+agent's 25 MiB cap says so: "Too large to open on the phone (31 MB, limit 25 MB)". PDF, markdown
+and code show as themselves; design files and other binaries get a card with Open with… and
+Share. A 429 from a proxy's rate limit is retried after the wait it asks for (up to a minute;
+seconds or a date).
 
 A session opens on the copy of its conversation kept from last time (its newest 150 entries, up to
 30 sessions), stored unencrypted in the app's private cache like the session list, and removed
@@ -286,3 +311,5 @@ Options listed in text, as chips (Android):
   sessions that start waiting only while it is open, and then with an in-app banner, not a
   notification.
 - No live terminal attach (the terminal view's `Enter`): reply covers answering a waiting session.
+- Video and audio are fetched whole (up to the agent's 25 MiB cap) before they play; there is no
+  streaming with range requests yet.

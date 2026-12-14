@@ -19,6 +19,8 @@ data class AppSettings(
     val haptics: Boolean = true,
     val notifications: Boolean = true,
     val voice: VoiceInput = VoiceInput.Keyboard,
+    /** Machines whose HTML pages open with their scripts running ("Always for <machine>"). */
+    val scriptMachines: Set<String> = emptySet(),
 )
 
 /** Small app preferences that change the UI live. */
@@ -29,6 +31,7 @@ class SettingsRepository(private val prefs: Preferences) {
             haptics = prefs.get("haptics") != "off",
             notifications = prefs.get("notifications") != "off",
             voice = prefs.get("voice")?.let { v -> VoiceInput.entries.firstOrNull { it.name == v } } ?: VoiceInput.Keyboard,
+            scriptMachines = prefs.get(SCRIPT_MACHINES)?.split('\n')?.filter { it.isNotEmpty() }?.toSet().orEmpty(),
         ),
     )
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
@@ -51,5 +54,26 @@ class SettingsRepository(private val prefs: Preferences) {
     fun setVoice(v: VoiceInput) {
         prefs.set("voice", v.name)
         _settings.value = _settings.value.copy(voice = v)
+    }
+
+    /** Whether [machine]'s HTML pages open with their scripts running. */
+    fun scriptsAlways(machine: String): Boolean = machine in _settings.value.scriptMachines
+
+    /** Remembers (or forgets) running the scripts of [machine]'s pages. */
+    fun setScriptsAlways(machine: String, on: Boolean) {
+        val now = _settings.value.scriptMachines.let { if (on) it + machine else it - machine }
+        // Machine names never hold a newline (they are host names).
+        prefs.set(SCRIPT_MACHINES, now.sorted().joinToString("\n").ifEmpty { null })
+        _settings.value = _settings.value.copy(scriptMachines = now)
+    }
+
+    /** Forgets every machine's choice (leaving the fleet). */
+    fun clearScriptMachines() {
+        prefs.set(SCRIPT_MACHINES, null)
+        _settings.value = _settings.value.copy(scriptMachines = emptySet())
+    }
+
+    private companion object {
+        const val SCRIPT_MACHINES = "scripts.machines"
     }
 }

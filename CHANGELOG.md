@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Phone app: GIFs and animated WebPs play in the file viewer (Android 9+ through `ImageDecoder`,
+  iOS through Skia's codecs), and images pinch and double-tap to zoom and pan while zoomed, never
+  past their edges; another file starts fitted. Video (`mp4`, `m4v`, `mov`, `webm`, `mkv`, `3gp`)
+  and audio (`mp3`, `m4a`, `aac`, `wav`, `ogg`, `opus`, `flac`) play with the platform's controls:
+  Media3's ExoPlayer with its Material 3 controls on Android (play and pause, skips, a scrubber,
+  mute, full screen), AVKit's player on iOS. They play from a copy in the app's private cache that
+  lives while the player is on screen (at most 80 MiB of copies no player shows). A file without an
+  extension is recognised by its first bytes. A file over the agent's 25 MiB cap now says "Too
+  large to open on the phone (31 MB, limit 25 MB)" instead of a generic error. See
+  [docs/mobile.md](docs/mobile.md#linked-files).
+- Phone app: an HTML page with scripts shows a banner while they are off ("This page uses scripts —
+  they're off.") with **Run scripts** and **Always for** *machine*, remembered per machine; such a
+  page then opens with a **Scripts on** chip that switches them off for the page, and Settings
+  lists the machines to stop it. The sandbox is unchanged: nothing is loaded from the network.
+
 ## 1.12.0 - 2026-12-14
 
 ### Fixed

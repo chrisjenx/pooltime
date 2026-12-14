@@ -10,17 +10,24 @@ package dev.pooltime.core.transcript
 
 private val IMAGE_EXT = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "avif")
 private val DESIGN_EXT = setOf("pen", "fig", "sketch", "psd", "ai", "xd", "afdesign", "afphoto", "indd", "xcf", "kra", "procreate")
+private val VIDEO_EXT = setOf("mp4", "m4v", "mov", "webm", "mkv", "3gp")
+private val AUDIO_EXT = setOf("mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac")
 private val BINARY_EXT = setOf(
     "zip", "gz", "tgz", "tar", "bz2", "xz", "7z", "rar", "jar", "apk", "aab", "ipa", "dmg", "exe", "so", "dylib", "a", "o",
-    "class", "wasm", "bin", "db", "sqlite", "mp4", "mov", "webm", "mkv", "mp3", "wav", "m4a", "ogg", "flac", "ttf", "otf",
+    "class", "wasm", "bin", "db", "sqlite", "ttf", "otf",
     "woff", "woff2", "ico", "tiff", "tif", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "key", "numbers", "pages", "heif",
 )
 
-/** What a linked file is, by extension, for picking a viewer. */
-enum class FileKind { Image, Svg, Pdf, Markdown, Html, Design, Binary, Text }
+/**
+ * What a linked file is, by extension, for picking a viewer. [Image] covers animated images too
+ * (GIF, animated WebP): the viewer animates what the platform's decoder reads as several frames.
+ */
+enum class FileKind { Image, Svg, Pdf, Markdown, Html, Video, Audio, Design, Binary, Text }
 
 fun fileKind(path: String): FileKind = when (val ext = path.substringAfterLast('/').substringAfterLast('.', "").lowercase()) {
     in IMAGE_EXT -> FileKind.Image
+    in VIDEO_EXT -> FileKind.Video
+    in AUDIO_EXT -> FileKind.Audio
     "svg" -> FileKind.Svg
     "pdf" -> FileKind.Pdf
     "md", "markdown", "mdx" -> FileKind.Markdown
@@ -56,14 +63,57 @@ fun mimeOf(path: String): String = when (path.substringAfterLast('/').substringA
     "ttf" -> "font/ttf"
     "otf" -> "font/otf"
     "mp4" -> "video/mp4"
+    "m4v" -> "video/x-m4v"
+    "mov" -> "video/quicktime"
     "webm" -> "video/webm"
+    "mkv" -> "video/x-matroska"
+    "3gp" -> "video/3gpp"
     "mp3" -> "audio/mpeg"
+    "m4a" -> "audio/mp4"
+    "aac" -> "audio/aac"
     "wav" -> "audio/wav"
+    "ogg", "oga" -> "audio/ogg"
+    "opus" -> "audio/opus"
+    "flac" -> "audio/flac"
     "psd" -> "image/vnd.adobe.photoshop"
     "ai" -> "application/postscript"
     "zip" -> "application/zip"
     else -> "application/octet-stream"
 }
+
+/**
+ * What [bytes] are by their first bytes, for a file whose extension says nothing (`recording`,
+ * `capture.dat`): an image, a PDF, or a video or audio container, with the extension to give a copy
+ * (players pick a format by it); null when unknown.
+ */
+fun sniffKind(bytes: ByteArray): Pair<FileKind, String>? {
+    fun at(i: Int, sig: String) = bytes.size >= i + sig.length && sig.indices.all { bytes[i + it] == sig[it].code.toByte() }
+    fun u(i: Int) = if (i < bytes.size) bytes[i].toInt() and 0xff else -1
+    return when {
+        u(0) == 0x89 && at(1, "PNG") -> FileKind.Image to "png"
+        u(0) == 0xFF && u(1) == 0xD8 && u(2) == 0xFF -> FileKind.Image to "jpg"
+        at(0, "GIF87a") || at(0, "GIF89a") -> FileKind.Image to "gif"
+        at(0, "RIFF") && at(8, "WEBP") -> FileKind.Image to "webp"
+        at(0, "%PDF-") -> FileKind.Pdf to "pdf"
+        at(4, "ftyp") -> when {
+            at(8, "M4A ") || at(8, "M4B ") -> FileKind.Audio to "m4a"
+            at(8, "qt  ") -> FileKind.Video to "mov"
+            at(8, "avif") || at(8, "avis") -> FileKind.Image to "avif"
+            at(8, "heic") || at(8, "heix") || at(8, "mif1") -> FileKind.Image to "heic"
+            else -> FileKind.Video to "mp4"
+        }
+        u(0) == 0x1A && u(1) == 0x45 && u(2) == 0xDF && u(3) == 0xA3 -> FileKind.Video to "webm"
+        at(0, "RIFF") && at(8, "WAVE") -> FileKind.Audio to "wav"
+        at(0, "OggS") -> FileKind.Audio to "ogg"
+        at(0, "fLaC") -> FileKind.Audio to "flac"
+        at(0, "ID3") || (u(0) == 0xFF && u(1) >= 0xE0 && (u(1) and 0x06) != 0) -> FileKind.Audio to "mp3"
+        else -> null
+    }
+}
+
+/** The extension a played copy of [path] gets: its own when it is a known video or audio one. */
+fun mediaExt(path: String): String? =
+    path.substringAfterLast('/').substringAfterLast('.', "").lowercase().takeIf { it in VIDEO_EXT || it in AUDIO_EXT }
 
 /** What a design file is, for the viewer's card. */
 fun designKindLabel(path: String): String = when (path.substringAfterLast('.', "").lowercase()) {
@@ -116,7 +166,7 @@ private val QUOTED_RE = Regex("""(["'`])((?:file://)?(?:/|~/|\.{1,2}/)[^"'`\n]{0
 /** A bare file name a code span may name: `index.html` (the extension must be a known file type). */
 private val BARE_RE = Regex("""[\w@+\-][\w.@+\-]*$EXT""")
 
-private val BARE_EXT = IMAGE_EXT + DESIGN_EXT + setOf(
+private val BARE_EXT = IMAGE_EXT + DESIGN_EXT + VIDEO_EXT + AUDIO_EXT + setOf(
     "svg", "pdf", "md", "markdown", "html", "htm", "txt", "log", "json", "jsonl", "yaml", "yml", "toml", "csv", "xml",
     "rs", "kt", "kts", "java", "swift", "ts", "tsx", "js", "jsx", "mjs", "py", "rb", "go", "c", "h", "cpp", "hpp", "cs",
     "css", "scss", "sh", "zsh", "sql", "gradle", "lock", "env", "ini", "conf", "cfg", "proto", "graphql", "vue", "svelte",

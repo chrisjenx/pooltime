@@ -33,6 +33,7 @@ class SettingsViewModel(
     fun setHaptics(on: Boolean) = settingsRepo.setHaptics(on)
     fun setNotifications(on: Boolean) = settingsRepo.setNotifications(on)
     fun setVoice(v: dev.pooltime.core.repo.VoiceInput) = settingsRepo.setVoice(v)
+    fun setScriptsAlways(machine: String, on: Boolean) = settingsRepo.setScriptsAlways(machine, on)
 
     /** Forget the token and the fleet (and everything kept from it: the cached session list and
      *  the chat history and drafts); the app returns to the join screen. */
@@ -46,6 +47,7 @@ class SettingsViewModel(
                 chat.clearAll()
                 drafts.clearAll()
                 transcripts.clearAll()
+                settingsRepo.clearScriptMachines()
                 connection.leave()
             }
         }

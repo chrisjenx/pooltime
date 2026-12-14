@@ -18,8 +18,12 @@ class AndroidFileCache(private val context: Context) : FileCache {
     }
     override fun names(): List<String> = dir.list()?.toList().orEmpty()
 
-    /** `cacheDir/shared`, where the file viewer puts what it hands to other apps (`FileProvider`). */
+    /**
+     * `cacheDir/shared`, where the file viewer puts what it hands to other apps (`FileProvider`),
+     * and `cacheDir/media`, the copies its players play.
+     */
     override fun clearShared() {
         File(context.cacheDir, "shared").deleteRecursively()
+        File(context.cacheDir, dev.pooltime.core.media.AndroidMediaFiles.DIR).deleteRecursively()
     }
 }
