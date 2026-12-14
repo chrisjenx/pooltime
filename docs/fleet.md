@@ -518,7 +518,8 @@ and `url(…)` in inline styles), plus the `url(…)`s of a stylesheet the page 
 those files name opens nothing more). URLs longer than 2 KiB are skipped, at most 2,000 are taken
 from a page or stylesheet, at most the 32 nearest named pages and 64 stylesheets are looked into
 per request, and each page and stylesheet is parsed once per version (it is parsed again when its
-size, time or inode changes). Such an asset must be of a type a page loads (`css`, `js`,
+size, modification or change time, or inode changes; at most 256 files and 64 MB of paths are
+kept). Such an asset must be of a type a page loads (`css`, `js`,
 images, fonts, media, `html`), checked on the name asked for and on the file it really is (a
 `logo.png` that links to `notes.txt` is refused), and really inside the page's folder, at most six
 folders down; `../` out of that folder is refused, and so is a file the page doesn't name, even

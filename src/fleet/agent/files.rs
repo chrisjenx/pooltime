@@ -337,8 +337,10 @@ const MAX_URL: usize = 2 << 10;
 /// Most named pages, and most stylesheets, looked into for one request (nearest pages first).
 const MAX_PAGES: usize = 32;
 const MAX_STYLESHEETS: usize = 64;
-/// Pages and stylesheets whose parsed references are kept.
+/// Pages and stylesheets whose parsed references are kept, and the path bytes they may hold in
+/// all (the least recently used go first).
 const PARSED_FILES: usize = 256;
+const PARSED_BYTES: usize = 64 << 20;
 
 /// The content of the regular file at `path` (`~/…` meaning this machine's home) when it lies
 /// under one of `roots` (symlinks resolved on both sides), is not [`sensitive`], and is at most
@@ -523,8 +525,10 @@ fn asset_of_named_page(
     false
 }
 
-/// Which version of a file parsed references belong to: (dev, inode, mtime s, mtime ns, length).
-type Version = (u64, u64, i64, i64, u64);
+/// Which version of a file parsed references belong to: (dev, inode, mtime s, mtime ns, ctime s,
+/// ctime ns, length). The change time is set by the kernel, so a rewrite of the same size whose
+/// modification time was set back (`touch -r`) is still a new version.
+type Version = (u64, u64, i64, i64, i64, i64, u64);
 
 fn version(meta: &std::fs::Metadata) -> Version {
     use std::os::unix::fs::MetadataExt;
@@ -533,15 +537,44 @@ fn version(meta: &std::fs::Metadata) -> Version {
         meta.ino(),
         meta.mtime(),
         meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
         meta.len(),
     )
 }
 
-/// Parsed references by resolved path and whether it was read as a stylesheet: the version, the
-/// references, and when last used.
-type Parsed = HashMap<(PathBuf, bool), (Version, std::sync::Arc<Vec<PathBuf>>, u64)>;
+/// One file's parsed references: its version, the references, when last used, and their path
+/// bytes.
+struct ParsedFile {
+    version: Version,
+    urls: std::sync::Arc<Vec<PathBuf>>,
+    used: u64,
+    bytes: usize,
+}
+
+/// Parsed references by resolved path and whether it was read as a stylesheet.
+type Parsed = HashMap<(PathBuf, bool), ParsedFile>;
 static PARSED: std::sync::LazyLock<std::sync::Mutex<(Parsed, u64)>> =
     std::sync::LazyLock::new(Default::default);
+
+/// Drop the least recently used entries of `parsed` (never `keep`) until it holds at most
+/// `max_files` entries and `max_bytes` path bytes.
+fn evict_parsed(parsed: &mut Parsed, keep: &(PathBuf, bool), max_files: usize, max_bytes: usize) {
+    let mut total: usize = parsed.values().map(|e| e.bytes).sum();
+    while parsed.len() > max_files || total > max_bytes {
+        let Some(oldest) = parsed
+            .iter()
+            .filter(|(k, _)| *k != keep)
+            .min_by_key(|(_, e)| e.used)
+            .map(|(k, _)| k.clone())
+        else {
+            return;
+        };
+        if let Some(e) = parsed.remove(&oldest) {
+            total -= e.bytes;
+        }
+    }
+}
 
 /// The local files the page (or, for `css`, the stylesheet) at `real` (resolved) refers to
 /// ([`urls_in`], [`css_urls`]), parsed once per version of the file.
@@ -552,10 +585,10 @@ fn parsed_urls(real: &Path, css: bool) -> Option<std::sync::Arc<Vec<PathBuf>>> {
         let mut g = PARSED.lock().unwrap_or_else(|p| p.into_inner());
         g.1 += 1;
         let tick = g.1;
-        if let Some((v, urls, used)) = g.0.get_mut(&key) {
-            if *v == now {
-                *used = tick;
-                return Some(urls.clone());
+        if let Some(e) = g.0.get_mut(&key) {
+            if e.version == now {
+                e.used = tick;
+                return Some(e.urls.clone());
             }
         }
     }
@@ -566,15 +599,18 @@ fn parsed_urls(real: &Path, css: bool) -> Option<std::sync::Arc<Vec<PathBuf>>> {
     } else {
         urls_in(&text, base)
     });
+    let bytes = urls.iter().map(|u| u.as_os_str().len()).sum();
     let mut g = PARSED.lock().unwrap_or_else(|p| p.into_inner());
     g.1 += 1;
-    let tick = g.1;
-    if g.0.len() >= PARSED_FILES && !g.0.contains_key(&key) {
-        if let Some(oldest) = g.0.iter().min_by_key(|(_, e)| e.2).map(|(k, _)| k.clone()) {
-            g.0.remove(&oldest);
-        }
-    }
-    g.0.insert(key, (version(&meta), urls.clone(), tick));
+    let used = g.1;
+    let entry = ParsedFile {
+        version: version(&meta),
+        urls: urls.clone(),
+        used,
+        bytes,
+    };
+    g.0.insert(key.clone(), entry);
+    evict_parsed(&mut g.0, &key, PARSED_FILES, PARSED_BYTES);
     Some(urls)
 }
 
@@ -2001,6 +2037,65 @@ mod tests {
         assert!(t.read("mocks/proj-1/x/img/unused.png").is_err());
         let took = started.elapsed();
         assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn the_parsed_cache_drops_the_oldest_past_its_byte_cap() {
+        let entry = |used: u64, bytes: usize| ParsedFile {
+            version: (0, 0, 0, 0, 0, 0, 0),
+            urls: std::sync::Arc::new(Vec::new()),
+            used,
+            bytes,
+        };
+        let key = |n: &str| (PathBuf::from(n), false);
+        let mut parsed: Parsed = HashMap::new();
+        parsed.insert(key("/a"), entry(1, 40));
+        parsed.insert(key("/b"), entry(2, 40));
+        parsed.insert(key("/c"), entry(3, 40));
+        // 120 bytes over a cap of 100: the oldest goes.
+        evict_parsed(&mut parsed, &key("/c"), 10, 100);
+        assert!(!parsed.contains_key(&key("/a")));
+        assert!(parsed.contains_key(&key("/b")) && parsed.contains_key(&key("/c")));
+        // The entry just added is kept even when it alone is over the cap.
+        parsed.insert(key("/d"), entry(4, 500));
+        evict_parsed(&mut parsed, &key("/d"), 10, 100);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed.contains_key(&key("/d")));
+        // And past the file cap, the oldest goes too.
+        for (i, n) in ["/e", "/f", "/g"].iter().enumerate() {
+            parsed.insert(key(n), entry(5 + i as u64, 1));
+        }
+        evict_parsed(&mut parsed, &key("/g"), 2, usize::MAX);
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.contains_key(&key("/f")) && parsed.contains_key(&key("/g")));
+    }
+
+    #[test]
+    fn a_same_size_rewrite_with_its_old_mtime_is_parsed_again() {
+        let t = Session::new(&["mocks/proj-1/x/x.html"], &[]);
+        let x = t.home.join("mocks/proj-1/x");
+        let page = x.join("x.html");
+        std::fs::write(&page, "<img src=\"img/logo.png\">").unwrap();
+        std::fs::create_dir_all(x.join("img")).unwrap();
+        for f in ["img/logo.png", "img/xxxx.png"] {
+            std::fs::write(x.join(f), b"x").unwrap();
+        }
+        assert!(t.read("mocks/proj-1/x/img/logo.png").is_ok());
+        assert!(t.read("mocks/proj-1/x/img/xxxx.png").is_err());
+        let before = std::fs::metadata(&page).unwrap();
+        let mtime = filetime::FileTime::from_last_modification_time(&before);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Same length, other reference, modification time set back.
+        std::fs::write(&page, "<img src=\"img/xxxx.png\">").unwrap();
+        filetime::set_file_mtime(&page, mtime).unwrap();
+        let after = std::fs::metadata(&page).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(
+            filetime::FileTime::from_last_modification_time(&after),
+            mtime
+        );
+        assert!(t.read("mocks/proj-1/x/img/xxxx.png").is_ok());
+        assert!(t.read("mocks/proj-1/x/img/logo.png").is_err());
     }
 
     #[test]
