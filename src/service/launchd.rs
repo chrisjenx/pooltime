@@ -39,6 +39,10 @@ fn xml_escape(s: &str) -> String {
 /// process; its workers live in its process group, so launchd's tracking, `KeepAlive` and
 /// `bootout` cover them). A Homebrew Cellar path is replaced by the stable
 /// `<prefix>/bin/pooltime` symlink so `brew upgrade` does not strand the agent.
+///
+/// `ProcessType` is `Interactive`: launchd runs a job without one (`Standard`) at priority 20
+/// instead of 31, so on a Mac busy with builds the pool answered Claude Code's requests behind
+/// them. A job can't raise itself past that, so it has to be in the plist.
 pub fn render_launchd_plist(bin: &Path, paths: &Paths) -> String {
     let s = |p: &Path| xml_escape(&p.to_string_lossy());
     let bin = stable_bin(bin);
@@ -68,6 +72,8 @@ pub fn render_launchd_plist(bin: &Path, paths: &Paths) -> String {
   <integer>10</integer>
   <key>ExitTimeOut</key>
   <integer>600</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>StandardOutPath</key>
   <string>{out}</string>
   <key>StandardErrorPath</key>
@@ -290,6 +296,8 @@ pub struct Job {
     pub environment: Vec<(String, String)>,
     pub stdout_path: Option<String>,
     pub stderr_path: Option<String>,
+    /// `spawn type = interactive (4)`: how launchd runs it (`ProcessType`).
+    pub spawn_type: Option<String>,
 }
 
 /// Parse `launchctl print <job>`: top-level lines are indented by one tab, the entries of a
@@ -338,13 +346,16 @@ pub fn parse_print(out: &str) -> Job {
             job.stdout_path = Some(p.into());
         } else if let Some(p) = top.strip_prefix("stderr path = ") {
             job.stderr_path = Some(p.into());
+        } else if let Some(t) = top.strip_prefix("spawn type = ") {
+            job.spawn_type = Some(t.into());
         }
     }
     job
 }
 
 /// Whether the loaded `job` runs what [`render_launchd_plist`] writes for `bin`: the same
-/// arguments, `POOLTIME_HOME` and log paths. The other keys (`KeepAlive`, `ThrottleInterval`,
+/// arguments, `POOLTIME_HOME` and log paths, and launchd's spawn type when it shows one
+/// (`interactive`, from `ProcessType`). The other keys (`KeepAlive`, `ThrottleInterval`,
 /// `ExitTimeOut`, ...) are not shown by `launchctl print` in a comparable form: a plist edited
 /// by hand there and not reloaded is not noticed.
 pub fn job_matches(job: &Job, bin: &Path, paths: &Paths) -> bool {
@@ -357,6 +368,10 @@ pub fn job_matches(job: &Job, bin: &Path, paths: &Paths) -> bool {
             .any(|(k, v)| k == "POOLTIME_HOME" && *v == s(&paths.home))
         && job.stdout_path.as_deref() == Some(s(&paths.logs.join("daemon.out")).as_str())
         && job.stderr_path.as_deref() == Some(s(&paths.logs.join("daemon.err")).as_str())
+        && job
+            .spawn_type
+            .as_deref()
+            .is_none_or(|t| t.starts_with("interactive"))
 }
 
 /// The job's pid, and whether the loaded job differs from what the plist for `bin` would load
@@ -460,6 +475,18 @@ mod tests {
                 "POOLTIME_HOME => /Users/u/.pooltime",
             );
         assert!(!job_matches(&parse_print(&inherited), bin, &paths));
+        // Loaded before `ProcessType` was set (launchd's default spawn type): changed.
+        let standard = PRINT.replace(
+            "\tpid = 4242\n",
+            "\tpid = 4242\n\tspawn type = daemon (3)\n",
+        );
+        assert_eq!(
+            parse_print(&standard).spawn_type.as_deref(),
+            Some("daemon (3)")
+        );
+        assert!(!job_matches(&parse_print(&standard), bin, &paths));
+        let interactive = standard.replace("daemon (3)", "interactive (4)");
+        assert!(job_matches(&parse_print(&interactive), bin, &paths));
         // Nothing comparable (an unknown print format): changed.
         assert!(!job_matches(
             &parse_print("state = running\npid = 1\n"),

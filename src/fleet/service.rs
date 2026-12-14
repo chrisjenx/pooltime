@@ -122,6 +122,11 @@ fn xml(s: &str) -> String {
 }
 
 /// The launchd plist: a user agent, or with `run_as` a daemon running as that user.
+///
+/// `ProcessType` is `Interactive`: launchd runs a job without one (`Standard`) at a lower
+/// priority (20 rather than 31, and the `claude` it starts inherits it), and under a busy
+/// machine's builds that made a phone reply take 3 to 8 seconds instead of a fraction of one.
+/// The fleet services answer someone waiting on a phone or a view.
 pub fn render_plist(
     job: &Job,
     bin: &Path,
@@ -169,6 +174,8 @@ pub fn render_plist(
   <true/>
   <key>ThrottleInterval</key>
   <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>StandardOutPath</key>
   <string>{log}</string>
   <key>StandardErrorPath</key>
@@ -530,6 +537,7 @@ mod tests {
         assert!(p.contains("<key>POOLTIME_HOME</key>\n    <string>/h/.pooltime</string>"));
         assert!(p.contains("fleet-server.log"));
         assert!(!p.contains("UserName"), "a user agent names no user");
+        assert!(p.contains("<key>ProcessType</key>\n  <string>Interactive</string>"));
         assert!(!p.contains("<key>HOME</key>"));
     }
 
