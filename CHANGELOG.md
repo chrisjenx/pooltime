@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.13.1 - 2026-12-14
 
 - A new project folder under an agent's `--repo-root` can get its first session before it is a git
   repo: every folder there is offered when starting a session, not just git repos (hidden folders
