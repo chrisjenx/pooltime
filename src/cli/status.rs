@@ -4,8 +4,7 @@
 //!
 //! ```text
 //! pooltime 1.4.0 on 127.0.0.1:3460
-//! pool 2/3 ready · 7d 77% used
-//! this week: 1.4 subs used · on pace for ~2.6 of 3
+//! pool 2/3 ready · week 1.4 subs used (on pace 2.6) · 0.7 left now
 //! ⚠ runway: At the current rate the pool runs out ~14h before the next reset (Thu 09:00)
 //! top projects 24h: acme 62% · widgets 30% · unknown 8%
 //!
@@ -19,14 +18,18 @@
 //! Accounts are listed most severe state first (spec §4: `needs_login > billing >
 //! access_denied > erroring > rate_limited > expiring > ready`), then by id.
 //!
-//! "7d N% used" for the pool is the summed 7-day usage (`pool.seven_day_used_total`, one
-//! account = 1.0) over the number of accounts, so a pool of fresh accounts reads 0% and an
-//! account without a known 7-day window (including one that needs login) counts as fully used
-//! (it has no headroom).
+//! The pool line's usage is this week's: "week N subs used" is what the pool consumed since the
+//! week began and "on pace M" where it ends the week at the current rate (the burn report's
+//! forecast, one account = 1.0). "N left now" is the rolling headroom (`pool.seven_day_left_total`,
+//! the accounts' 7-day windows summed): it jumps up when an account's window resets, so it is no
+//! measure of usage. Without the burn report the line shows "7d N% used" instead of the week: the
+//! summed 7-day usage (`pool.seven_day_used_total`) over the number of accounts, so a pool of
+//! fresh accounts reads 0% and an account without a known 7-day window (including one that needs
+//! login) counts as fully used (it has no headroom).
 //! Per account it is that account's own `seven_day_used`, `-` when unknown. Percentages are
 //! rounded to whole numbers. (The JSON keeps the `seven_day_left*` fields too.)
 //!
-//! The "this week" and "runway" lines come from `GET /api/v1/analytics/burn` (needs the
+//! The week's figures and the "runway" line come from `GET /api/v1/analytics/burn` (needs the
 //! management key); they are left out when that call fails. The runway line
 //! ([`crate::analytics::runway`]) says whether the pool's 7-day quota lasts at the current burn
 //! rate, or when it runs out against the next reset (local time; `⚠` when at least
@@ -187,16 +190,52 @@ pub fn pool_seven_day_used(status: &Value) -> Option<f64> {
         .map(|t| t / n as f64)
 }
 
-/// `this week: 4.9 subs used · on pace for ~6.2 of 7` from `GET /api/v1/analytics/burn`
-/// (without the pace in the week's first hour); `None` when the document lacks the numbers.
-pub fn burn_line(burn: &Value) -> Option<String> {
-    let f = &burn["forecast"];
-    let used = f["subs_used_so_far"].as_f64()?;
-    let n = f["accounts"].as_u64()?;
-    Some(match f["projected"].as_f64() {
-        Some(p) => format!("this week: {used:.1} subs used · on pace for ~{p:.1} of {n}"),
-        None => format!("this week: {used:.1} subs used of {n}"),
+/// The pool's usage in subscriptions (one account = 1.0), as the pool lines show it.
+///
+/// `week_used` is what the pool consumed since this week began (the burn report's forecast) and
+/// `on_pace` where it ends the week at the current rate: they only grow during a week. `left_now`
+/// is the rolling headroom, the accounts' 7-day windows summed: it jumps up whenever an
+/// account's window resets, so it is shown next to the week's figure, never as "usage".
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PoolUse {
+    pub week_used: Option<f64>,
+    pub on_pace: Option<f64>,
+    pub left_now: Option<f64>,
+}
+
+/// [`PoolUse`] from a status document and the burn report when it could be read.
+pub fn pool_use(status: &Value, burn: Option<&Value>) -> PoolUse {
+    let pool = &status["pool"];
+    let n = pool["accounts"].as_u64().unwrap_or(0);
+    let forecast = burn.map(|b| &b["forecast"]);
+    PoolUse {
+        week_used: forecast.and_then(|f| f["subs_used_so_far"].as_f64()),
+        on_pace: forecast.and_then(|f| f["projected"].as_f64()),
+        left_now: (n > 0)
+            .then(|| {
+                pool["seven_day_left_total"].as_f64().or_else(|| {
+                    pool["seven_day_used_total"]
+                        .as_f64()
+                        .map(|u| (n as f64 - u).max(0.0))
+                })
+            })
+            .flatten(),
+    }
+}
+
+/// `week 4.9 subs used (on pace 6.2)` (without the pace in the week's first hour); `None`
+/// without the week's figure.
+pub fn week_text(u: &PoolUse) -> Option<String> {
+    let used = u.week_used?;
+    Some(match u.on_pace {
+        Some(p) => format!("week {used:.1} subs used (on pace {p:.1})"),
+        None => format!("week {used:.1} subs used"),
     })
+}
+
+/// `5.0 left now`: the rolling 7-day headroom.
+pub fn left_text(u: &PoolUse) -> Option<String> {
+    u.left_now.map(|l| format!("{l:.1} left now"))
 }
 
 /// The runway line from the burn document's `runway` at `now` (times in `offset`): `⚠ runway: At
@@ -300,23 +339,25 @@ pub fn render_full(
 ) -> String {
     let pool = &status["pool"];
     let n = pool["accounts"].as_u64().unwrap_or(0);
-    let used = pool_seven_day_used(status);
+    let use_ = pool_use(status, burn);
+    // This week's consumption when the burn report has it, else the rolling 7-day share; then
+    // the rolling headroom.
+    let usage =
+        week_text(&use_).unwrap_or_else(|| format!("7d {} used", pct(pool_seven_day_used(status))));
+    let left = left_text(&use_)
+        .map(|l| format!(" · {l}"))
+        .unwrap_or_default();
     let mut out = format!(
-        "pooltime {} on {addr}\npool {}/{n} ready · 7d {} used\n\n",
+        "pooltime {} on {addr}\npool {}/{n} ready · {usage}{left}\n\n",
         str_of(status, "version"),
         pool["available"].as_u64().unwrap_or(0),
-        pct(used)
     );
     // Right under the pool line (before its blank separator).
     let now = status["now"]
         .as_str()
         .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
         .unwrap_or_else(OffsetDateTime::now_utc);
-    let lines = [
-        burn.and_then(burn_line),
-        burn.and_then(|b| runway_line(b, now, offset)),
-    ];
-    for line in lines.into_iter().flatten() {
+    if let Some(line) = burn.and_then(|b| runway_line(b, now, offset)) {
         out.insert_str(out.len() - 1, &format!("{line}\n"));
     }
     if let Some(line) = projects.and_then(projects_line) {
@@ -379,7 +420,11 @@ mod tests {
             ]
         });
         let out = render(&s, "127.0.0.1:3460");
-        assert!(out.contains("pool 1/2 ready · 7d 20% used"), "{out}");
+        // No burn report: the rolling share, and the headroom (no `seven_day_left_total`: 2 - 0.4).
+        assert!(
+            out.contains("pool 1/2 ready · 7d 20% used · 1.6 left now\n"),
+            "{out}"
+        );
         assert!(
             out.contains("alpha    anthropic  ready        40%"),
             "{out}"
@@ -434,26 +479,33 @@ mod tests {
     }
 
     #[test]
-    fn status_shows_weekly_burn_line() {
+    fn status_shows_this_weeks_usage_beside_the_headroom() {
+        // Most accounts just reset: the rolling sum is low (1.8 of 3), the week's use is not.
         let s = json!({"version": "0.1.0", "pool": {"accounts": 3, "available": 3,
-            "seven_day_used_total": 1.8}, "accounts": []});
+            "seven_day_used_total": 0.4, "seven_day_left_total": 2.6}, "accounts": []});
         let burn = json!({"weeks": [], "idle_accounts": [], "forecast": {"week": "2026-W45",
-            "subs_used_so_far": 1.44, "elapsed_fraction": 0.55, "projected": 2.618, "accounts": 3}});
+            "subs_used_so_far": 2.44, "elapsed_fraction": 0.55, "projected": 3.618, "accounts": 3}});
         let out = render_with_burn(&s, Some(&burn), "x", UtcOffset::UTC);
         assert!(
-            out.contains("pool 3/3 ready · 7d 60% used\nthis week: 1.4 subs used · on pace for ~2.6 of 3\n\n"),
+            out.contains("pool 3/3 ready · week 2.4 subs used (on pace 3.6) · 2.6 left now\n\n"),
             "{out}"
         );
+        assert!(!out.contains("this week"), "one line, not two: {out}");
         let mut early = burn.clone();
         early["forecast"]["projected"] = Value::Null;
         let out = render_with_burn(&s, Some(&early), "x", UtcOffset::UTC);
-        assert!(out.contains("this week: 1.4 subs used of 3\n"), "{out}");
-        // No burn document (endpoint failed): the line is simply absent.
-        assert!(!render_with_burn(&s, None, "x", UtcOffset::UTC).contains("this week"));
         assert!(
-            !render_with_burn(&s, Some(&json!({"error": {}})), "x", UtcOffset::UTC)
-                .contains("this week")
+            out.contains("pool 3/3 ready · week 2.4 subs used · 2.6 left now\n"),
+            "{out}"
         );
+        // No burn document (endpoint failed): the rolling share instead of the week.
+        for b in [None, Some(json!({"error": {}}))] {
+            let out = render_with_burn(&s, b.as_ref(), "x", UtcOffset::UTC);
+            assert!(
+                out.contains("pool 3/3 ready · 7d 13% used · 2.6 left now\n"),
+                "{out}"
+            );
+        }
     }
 
     #[test]
@@ -470,7 +522,7 @@ mod tests {
         let out = render_with_burn(&s, Some(&burn), "x", UtcOffset::UTC);
         assert!(
             out.contains(
-                "on pace for ~3.0 of 2\n⚠ runway: At the current rate the pool runs out ~14h \
+                "(on pace 3.0) · 0.8 left now\n⚠ runway: At the current rate the pool runs out ~14h \
                  before the next reset (Thu 09:00)\n\nno accounts"
             ),
             "{out}"

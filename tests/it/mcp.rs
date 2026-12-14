@@ -155,6 +155,17 @@ async fn mcp_tools_listed() {
     assert!(v["pool"]["seven_day_left_total"].is_number(), "{v}");
     assert!(v["this_week"].is_object(), "{v}");
     assert!(v["forecast"].is_object(), "{v}");
+    // The summary puts this week's use beside the rolling headroom.
+    assert!(v["summary"]["week_used"].is_number(), "{v}");
+    assert_eq!(
+        v["summary"]["left_now"], v["pool"]["seven_day_left_total"],
+        "{v}"
+    );
+    let text = v["summary"]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("week ") && text.ends_with(" left now"),
+        "{text}"
+    );
     assert!(v["runway"]["state"].is_string(), "{v}");
     assert!(!v.to_string().contains("secret-person"));
 
