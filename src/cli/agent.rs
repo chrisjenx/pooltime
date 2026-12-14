@@ -53,7 +53,7 @@ pub enum AgentCmd {
         /// A repo sessions can be dispatched to (repeatable); replaces the list.
         #[arg(long = "repo", value_name = "NAME=PATH", value_parser = parse_repo)]
         repos: Vec<(String, String)>,
-        /// A folder whose git repos are offered too (repeatable); replaces the list. Only
+        /// A folder whose subfolders (git repos or not) are offered too (repeatable); replaces the list. Only
         /// `--repo` repos are cleaned up automatically.
         #[arg(long = "repo-root", value_name = "DIR")]
         repo_roots: Vec<String>,
