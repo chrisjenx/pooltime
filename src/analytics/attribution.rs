@@ -3,7 +3,9 @@
 //! Source: Claude Code's system prompt carries an environment block naming the working
 //! directory (`Primary working directory: /path` in current versions, `Working directory: /path`
 //! inside `<env>` in older ones). [`working_dir`] finds it in the already-parsed request body:
-//! the `system` text first, then the first message's text (some clients put it there). Nothing
+//! the `system` text first, then any `role: "system"` message (current Claude Code sends the
+//! environment block as one, after the first user turn), then the first message's text (some
+//! clients put it there). User and tool turns past the first are never read. Nothing
 //! is parsed twice: the inference handler hands over the `Value` it parsed anyway. Lines longer
 //! than [`MAX_CWD`] bytes are ignored.
 //!
@@ -78,8 +80,18 @@ pub enum DotGit {
 /// The working directory named in a Messages request body, if any (absolute paths of at most
 /// [`MAX_CWD`] bytes only).
 pub fn working_dir(body: &Value) -> Option<&str> {
+    let messages = body["messages"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     texts(&body["system"])
         .find_map(cwd_in)
+        .or_else(|| {
+            messages
+                .iter()
+                .filter(|m| m["role"] == "system")
+                .find_map(|m| texts(&m["content"]).find_map(cwd_in))
+        })
         .or_else(|| texts(&body["messages"][0]["content"]).find_map(cwd_in))
 }
 
@@ -435,6 +447,40 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
         assert_eq!(working_dir(&body), Some("/home/user/src/acme"));
+    }
+
+    /// Claude Code 2.1.3xx: the environment block is a `role: "system"` message after the first
+    /// user turn, not part of `system` (every request was `unknown` before this was read).
+    #[test]
+    fn finds_the_environment_block_in_a_system_role_message() {
+        let body = json!({
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.346;"},
+                {"type": "text", "text": "You are a Claude agent."},
+                {"type": "text", "text": "Use the Bash tool; it runs in the working directories."}
+            ],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "<system-reminder>\nAttribution...\n</system-reminder>"},
+                    {"type": "text", "text": "hi"}
+                ]},
+                {"role": "system", "content": [
+                    {"type": "text", "text": "# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /home/user/src/acme\n - Is a git repository: true\n - Additional working directories:\n  - /home/user/src/other"}
+                ]},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "content": "Primary working directory: /tmp/decoy"},
+                    {"type": "text", "text": "Primary working directory: /tmp/decoy"}
+                ]}
+            ]
+        });
+        assert_eq!(working_dir(&body), Some("/home/user/src/acme"));
+        // A user or tool turn quoting the marker never counts.
+        let quoted = json!({"system": "s", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "user", "content": "Primary working directory: /tmp/decoy"}
+        ]});
+        assert_eq!(working_dir(&quoted), None);
     }
 
     #[test]

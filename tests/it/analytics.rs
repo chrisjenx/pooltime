@@ -324,6 +324,36 @@ async fn one_user_id_in_two_directories_counts_for_both() {
     assert_eq!(unknown["key"], "unknown", "`/` is the plain unknown bucket");
 }
 
+/// Current Claude Code sends the environment block as a `role: "system"` message after the first
+/// user turn (the `system` field has none); its requests still count for their repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn environment_block_in_a_system_role_message_is_attributed() {
+    let fake = FakeAnthropic::start().await;
+    fake.route(MESSAGES, |_, _| Reply::json(200, &ok_message(30, 20)));
+    let pool = Pool::new();
+    let (policy, _) = fast_policy();
+    let provider: Arc<dyn Provider> = Arc::new(pool.provider(&fake, policy));
+    let booted = pool.boot(Boot::default().provider(provider)).await;
+    let mut b = session_body("session-one", None);
+    b["system"] = json!([{"type": "text", "text": "You are a Claude agent."}]);
+    b["messages"] = json!([
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        {"role": "system", "content": [{"type": "text", "text":
+            "# Environment\n - Primary working directory: /home/user/src/acme\n - Is a git repository: true\n"}]},
+    ]);
+    send(booted.addr, &b).await;
+    // The project label is written off the request path: wait for it.
+    let mut v = Value::Null;
+    for _ in 0..100 {
+        v = report_with(booted.addr, 1, 1).await;
+        if v["projects"][0]["project"] == "acme" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never attributed to acme: {v}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn projects_endpoint_serves_the_fixture() {
     let raw = std::fs::read_to_string(concat!(
