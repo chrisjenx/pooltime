@@ -112,7 +112,22 @@ class FileRefsTest {
             "/r/a.key", "/r/c.p12", "/r/c.pfx", "/r/id_rsa", "/r/id_ed25519.pub", "/r/id_ecdsa", "/r/.git/config", "/r/.kube/config",
             "/r/id_rsa.example", "/r/id_ed25519.example", "/Users/me/library/keychains/x", "/r/.git/modules/sub/config", "/r/.ENV",
         )) assertTrue(dev.pooltime.core.transcript.sensitivePath(p), p)
-        for (p in listOf("/r/.env.example", "/r/.env.sample", "/r/.env.template", "/r/src/key.rs", "/r/design/checkout.html", "/r/.github/config.yml")) {
+        // The same list as the agent's (`files::sensitive`).
+        for (p in listOf(
+            "/r/prod.env", "/r/Staging.ENV", "/r/.envrc", "/r/.dev.vars", "/r/infra/terraform.tfstate", "/r/infra/terraform.tfstate.backup",
+            "/r/infra/prod.tfvars", "/r/credentials.json", "/r/Credentials-prod.json", "/r/keys/my-service-account-123.json",
+            "/r/app-firebase-adminsdk-abc12.json", "/r/.pgpass", "/r/.bash_history", "/r/zsh_history", "/r/vault.kdbx", "/r/export.1pux",
+            "/r/old.agilekeychain/data/default/contents.js", "/r/x.opvault/default/profile.js", "/r/office.ovpn", "/r/putty.ppk",
+            "/r/public.asc", "/r/secret.gpg", "/r/AuthKey_ABC.p8", "/r/profile/logins.json", "/r/profile/key4.db",
+            "/r/Chrome/Default/Login Data", "/r/Chrome/Default/Cookies", "/r/firefox/cookies.sqlite",
+            "/r/bitwarden_export_20261213.json", "/r/Bitwarden-Export.csv", "/r/my_passwords.csv", "/r/lastpass_vault.csv",
+            "/r/1Password-export.csv", "/r/keepass-db.csv", "/r/KeePass-export.xml",
+        )) assertTrue(dev.pooltime.core.transcript.sensitivePath(p), p)
+        for (p in listOf(
+            "/r/.env.example", "/r/.env.sample", "/r/.env.template", "/r/src/key.rs", "/r/design/checkout.html", "/r/.github/config.yml",
+            "/r/env.md", "/r/credentials.md", "/r/docs/service-account.md", "/r/history.txt", "/r/cookies.md", "/r/app.js",
+            "/r/bitwarden.md", "/r/docs/export.csv", "/r/passwords.md", "/r/lastpass.txt", "/r/1password.md", "/r/keepass.md", "/r/sitemap.xml",
+        )) {
             assertFalse(dev.pooltime.core.transcript.sensitivePath(p), p)
         }
     }

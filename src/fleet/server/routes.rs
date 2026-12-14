@@ -276,9 +276,13 @@ async fn command_result(
 #[derive(Deserialize)]
 struct FileQuery {
     path: String,
+    /// The session the view reads, whose transcript's references it may open too.
+    #[serde(default)]
+    session: Option<String>,
 }
 
-/// `GET /fleet/v1/files/{machine}?path=`: a file on that machine (see `Command::ReadFile`).
+/// `GET /fleet/v1/files/{machine}?path=[&session=]`: a file on that machine (see
+/// `Command::ReadFile`).
 async fn file(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -286,7 +290,11 @@ async fn file(
     Query(q): Query<FileQuery>,
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers, Role::View)?;
-    let Json(out) = run_command(&state, machine, Command::ReadFile { path: q.path }).await?;
+    let command = Command::ReadFile {
+        path: q.path,
+        session_id: q.session.filter(|s| !s.is_empty()),
+    };
+    let Json(out) = run_command(&state, machine, command).await?;
     let result = out.result;
     if !result.ok {
         return Err(ApiError::new(

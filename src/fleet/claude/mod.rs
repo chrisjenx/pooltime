@@ -16,6 +16,7 @@ pub mod peek;
 pub mod pins;
 pub mod pr_status;
 pub mod prs;
+pub mod refs;
 pub mod reply;
 pub mod rewind;
 pub mod state;

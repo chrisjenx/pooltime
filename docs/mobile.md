@@ -98,8 +98,10 @@ stay visible on both themes. Swipe a session row right to pin or unpin it, left 
 
 A path in a session (markdown, a tool call, command output, a question) is a link: absolute,
 `~/…`, `file://…`, relative to the session's folder, quoted or with escaped spaces. The file comes
-from the session's machine (`GET /fleet/v1/files/{machine}`, at most 25 MiB, from a registered repo
-or the session's own git work tree; see [fleet.md](fleet.md)). Keys, credentials and `.env` files
+from the session's machine (`GET /fleet/v1/files/{machine}?session=…`, at most 25 MiB, from a
+registered repo, the session's own git work tree, or anywhere in the machine's home outside its
+hidden folders and `~/Library` when the session's transcript names it; see
+[fleet.md](fleet.md#files-from-remote-sessions)). Keys, credentials and `.env` files
 are refused ("refused: sensitive file"), by the agent and by the app before it asks. HTML opens as
 a page with its stylesheets, images and fonts inlined, but only files inside the page's own folder
 (not dotfiles, not secrets, not absolute paths elsewhere), and nothing loaded from the network.

@@ -10,7 +10,8 @@ sealed interface Route {
 
     @Serializable data class Session(val id: String) : Route
 
-    @Serializable data class File(val machine: String, val path: String) : Route
+    /** A file on [machine], opened from [session]'s transcript (empty when not known): the agent also opens what that session names. */
+    @Serializable data class File(val machine: String, val path: String, val session: String = "") : Route
 
     @Serializable data object NewSession : Route
 

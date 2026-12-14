@@ -487,13 +487,59 @@ and the checks run again on where the open file really is, so nothing leaves tho
 regular files are sent, and nothing else in the Claude config dir (credentials, settings,
 `projects/`, other or finished-and-removed jobs, `jobs/` itself) is ever sent. Under any root,
 credentials are never sent or listed: anything in `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`,
-`.docker` or `Keychains`, `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`, `.env` and `.env.*`
-(but `*.example`, `*.sample` and `*.template` are fine), `*.pem`, `*.key`, `*.p12`, `*.pfx`,
-`id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `*.keychain*` and a repo's `.git/config`; they answer
+`.docker`, `Keychains`, `*.agilekeychain` or `*.opvault`, `.netrc`, `.git-credentials`, `.npmrc`,
+`.pypirc`, `.pgpass`, `.env`, `.env.*`, `.envrc` and `.dev.vars` (but `*.example`, `*.sample` and
+`*.template` are fine), `*.env`, `*.tfstate*`, `*.tfvars`, `credentials*.json`,
+`*service-account*.json`, `*firebase-adminsdk*.json`, shell histories (`*_history`), `*.pem`,
+`*.key`, `*.p12`, `*.pfx`, `*.p8`, `*.ppk`, `*.asc`, `*.gpg`, `*.kdbx`, `*.1pux`, `*.ovpn`,
+`id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `*.keychain*`, browsers' `logins.json`, `key4.db`,
+`Login Data`, `Cookies` and `cookies.sqlite`, password managers' exports (`*bitwarden*export*`,
+`*passwords*.csv`, `*lastpass*.csv`, `*1password*.csv`, `*keepass*.csv` and `.xml`), and a repo's
+`.git/config` (case ignored); they answer
 `refused: sensitive file PATH`. Any other refused file answers `PATH is not under this machine's
 repos, temp folders or session job folders`. Each
 view run uses a new random token in its links. Sessions on the view's own machine keep their
 paths as they are.
+
+**Files a session names.** A view that says which session it opens a file from
+(`GET /fleet/v1/files/{machine}?path=PATH&session=ID`; the phone app does, the desktop view does
+not yet) may also open the files that session's transcript, or one of its subagents' transcripts,
+names, wherever the session put them:
+
+- the `file_path`, `notebook_path` or `path` of a tool call (Write, Edit, MultiEdit, Read,
+  NotebookEdit, …) and the file a tool answered with;
+- a path in the text of a user or assistant message or of a tool result: absolute, `~/…`,
+  `file://…`, or relative (resolved against the folder the session was in when it wrote it, and
+  against the session's folder, as the app resolves it).
+
+An HTML page the session names also opens the files it loads itself: the agent reads the page
+(up to 2 MiB) and allows only the local URLs its markup names (`src`, `href`, `poster`, `srcset`,
+and `url(…)` in inline styles), plus the `url(…)`s of a stylesheet the page names (one level; what
+those files name opens nothing more). URLs longer than 2 KiB are skipped, at most 2,000 are taken
+from a page or stylesheet, at most the 32 nearest named pages and 64 stylesheets are looked into
+per request, and each page and stylesheet is parsed once per version (it is parsed again when its
+size, time or inode changes). Such an asset must be of a type a page loads (`css`, `js`,
+images, fonts, media, `html`), checked on the name asked for and on the file it really is (a
+`logo.png` that links to `notes.txt` is refused), and really inside the page's folder, at most six
+folders down; `../` out of that folder is refused, and so is a file the page doesn't name, even
+right beside it. The page itself must be there and be one that may be sent. A named file (and a
+page's folder) must be strictly inside your home, under a first folder that is not `Library`,
+through no hidden folder or hidden file at any depth (`~/.config/…`, `~/src/app/.cache/…`,
+`~/notes/.secret.md`), and not in the Claude config dir, `~/.pooltime` (or `POOLTIME_HOME`) or the
+agent's own folder; a page directly in your home opens no assets, and an agent whose home is `/`
+opens nothing this way. A request path with `..` counts as named only when it lands on the file
+it names after links are followed. Files outside your home open only through the folders above. Every other check still holds, and
+wins: credentials are refused wherever they are, links are resolved first (a named link into
+`~/.ssh` or `~/.config` is refused), the file is opened once without following a last link, the
+open file is checked again where it really is, only regular files up to 25 MiB are sent, and
+nothing is ever written. The agent reads a transcript once and then only what is appended, so a
+request doesn't rescan a large transcript; it keeps at most 4 MiB of paths per transcript (2 MiB
+from free text), looks at a session's 32 newest subagent transcripts, and reads files for a
+session a few at a time with transcript pages. Claude Code only appends to a transcript, so a file
+a rewound turn named still opens. A file the session never named answers `PATH is not
+referenced by this session and not under this machine's repos, temp folders or session job
+folders`; a named one in a place that is never sent answers `PATH is referenced by this session
+but not under …`, with the reason. Without `session` (older apps and servers) nothing changes.
 
 ## Session transcripts
 

@@ -495,6 +495,66 @@ async fn command_loop(
 /// Concurrent transcript pages and file listings on this machine.
 static HEAVY_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
+/// How long a file read reuses the session list and a session's transcript path: an HTML page's
+/// assets come in a burst, and each would otherwise run `claude agents --json --all`.
+const FILE_LIST_TTL: Duration = Duration::from_secs(3);
+const TRANSCRIPT_PATH_TTL: Duration = Duration::from_secs(60);
+/// How long a session id without a transcript here is remembered as such.
+const NO_TRANSCRIPT_TTL: Duration = Duration::from_secs(5);
+/// By Claude config dir (and session id).
+type FileSessions = HashMap<PathBuf, (Instant, Vec<crate::fleet::proto::SessionInfo>)>;
+static FILE_SESSIONS: std::sync::LazyLock<Mutex<FileSessions>> =
+    std::sync::LazyLock::new(Default::default);
+type TranscriptPaths = HashMap<(PathBuf, String), (Instant, Option<PathBuf>)>;
+static TRANSCRIPT_PATHS: std::sync::LazyLock<Mutex<TranscriptPaths>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The sessions this machine reports, as listed at most [`FILE_LIST_TTL`] ago.
+async fn sessions_for_files(
+    cli: &ClaudeCli,
+) -> anyhow::Result<Vec<crate::fleet::proto::SessionInfo>> {
+    let key = cli.resolved_config_dir();
+    {
+        let c = FILE_SESSIONS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((at, list)) = c.get(&key) {
+            if at.elapsed() < FILE_LIST_TTL {
+                return Ok(list.clone());
+            }
+        }
+    }
+    let list = cli.list_without_prs().await?;
+    let mut c = FILE_SESSIONS.lock().unwrap_or_else(|p| p.into_inner());
+    c.retain(|_, (at, _)| at.elapsed() < FILE_LIST_TTL);
+    c.insert(key, (Instant::now(), list.clone()));
+    Ok(list)
+}
+
+/// The transcript of `session_id`, as found at most [`TRANSCRIPT_PATH_TTL`] ago (while it is
+/// still there), or `None` when this machine has none (remembered for [`NO_TRANSCRIPT_TTL`], so
+/// an unknown id doesn't list the sessions on every request).
+async fn transcript_for_files(cli: &ClaudeCli, session_id: &str) -> Option<PathBuf> {
+    let key = (cli.resolved_config_dir(), session_id.to_owned());
+    let fresh = |at: &Instant, path: &Option<PathBuf>| match path {
+        Some(p) => at.elapsed() < TRANSCRIPT_PATH_TTL && p.is_file(),
+        None => at.elapsed() < NO_TRANSCRIPT_TTL,
+    };
+    {
+        let c = TRANSCRIPT_PATHS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((at, path)) = c.get(&key) {
+            if fresh(at, path) {
+                return path.clone();
+            }
+        }
+    }
+    let path = cli.transcript_file(session_id, None).await.ok();
+    let mut c = TRANSCRIPT_PATHS.lock().unwrap_or_else(|p| p.into_inner());
+    c.retain(|_, (at, path)| fresh(at, path));
+    if c.len() < 256 {
+        c.insert(key, (Instant::now(), path.clone()));
+    }
+    path
+}
+
 async fn execute(
     cfg: &AgentConfig,
     cli: &ClaudeCli,
@@ -575,6 +635,10 @@ async fn run_command(
         // File reads (transcript pages scan up to 16 MiB, file lists walk a tree) are limited to
         // a few at a time, however many views ask.
         command @ (Command::Transcript { .. }
+        | Command::ReadFile {
+            session_id: Some(_),
+            ..
+        }
         | Command::ListFiles { .. }
         | Command::RewindPoints { .. }
         | Command::Rewind { dry_run: true, .. }) => {
@@ -736,23 +800,36 @@ async fn handle(
             cli.move_pin(session_id, *to).await?;
             Ok(done(session_id))
         }
-        Command::ReadFile { path } => {
+        Command::ReadFile { path, session_id } => {
             let mut roots = super::files::roots(cfg);
             let mut folders: Vec<String> = Vec::new();
-            let mut protected = vec![crate::config::Paths::resolve().home, state_dir(cfg)];
+            // The session the view reads: its folders (for relative references) and transcript.
+            let session_id = session_id.as_deref().filter(|s| !s.is_empty());
+            let mut session_folders: Vec<String> = Vec::new();
+            let config_dir = cli.resolved_config_dir();
+            let protected = vec![
+                crate::config::Paths::resolve().home,
+                state_dir(cfg),
+                config_dir.clone(),
+            ];
             // Plus the job folders of the sessions this machine reports now, and the git work
             // trees of those still running (`--all` also lists finished ones; a finished
             // session's folder is still readable when it is in a configured repo). An agent runs
             // sessions in one Claude config dir; `job_roots` takes the dir, so more would each
             // add their own.
-            match cli.list_without_prs().await {
+            match sessions_for_files(cli).await {
                 Ok(sessions) => {
-                    let config_dir = cli.resolved_config_dir();
                     roots.extend(super::files::job_roots(
                         &config_dir,
                         sessions.iter().map(|s| s.job_id.as_str()),
                     ));
-                    protected.push(config_dir);
+                    if let Some(sid) = session_id {
+                        session_folders = sessions
+                            .iter()
+                            .filter(|s| s.session_id == sid)
+                            .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
+                            .collect();
+                    }
                     folders = sessions
                         .iter()
                         .filter(|s| {
@@ -767,17 +844,36 @@ async fn handle(
                 }
                 Err(e) => tracing::warn!("claude agents failed: {e:#}"),
             }
+            // An unknown session (or one without a transcript here) names nothing.
+            let transcript = match session_id {
+                Some(sid) => transcript_for_files(cli, sid).await,
+                None => None,
+            };
+            let with_session = session_id.is_some();
             let repos = super::files::repo_roots(cfg);
             let path = path.clone();
             let bytes = tokio::task::spawn_blocking(move || {
+                let home = crate::config::home_dir();
                 roots.extend(super::files::session_roots(
                     folders.iter().map(String::as_str),
-                    crate::config::home_dir().as_deref(),
+                    home.as_deref(),
                     &repos,
                     &protected,
                     super::files::git_toplevel,
                 ));
-                super::files::read(&roots, &path)
+                let refs = with_session.then(|| match &transcript {
+                    Some(t) => crate::fleet::claude::refs::SessionRefs::of(
+                        t,
+                        &session_folders,
+                        home.as_deref(),
+                    ),
+                    None => crate::fleet::claude::refs::SessionRefs::none(),
+                });
+                let session = refs.as_ref().map(|refs| super::files::SessionFiles {
+                    refs,
+                    protected: &protected,
+                });
+                super::files::read_for(&roots, &path, session.as_ref())
             })
             .await?
             .map_err(anyhow::Error::msg)?;
@@ -925,7 +1021,7 @@ fn start_dir(repo: &Path, subdir: Option<&str>) -> Option<std::path::PathBuf> {
 fn target_of(command: &Command) -> &str {
     match command {
         Command::Dispatch { repo, .. } => repo,
-        Command::ReadFile { path } => path,
+        Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
         Command::Stop { session_id }
         | Command::Remove { session_id }

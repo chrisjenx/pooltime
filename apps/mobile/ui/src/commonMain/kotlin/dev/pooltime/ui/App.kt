@@ -205,10 +205,10 @@ private fun Main() {
             }
         }
         entry<Route.Session>(metadata = Panes.session) { r ->
-            SessionDetailScreen(r.id, onBack = ::back, onOpenFile = { machine, path -> go(Route.File(machine, path)) })
+            SessionDetailScreen(r.id, onBack = ::back, onOpenFile = { machine, path -> go(Route.File(machine, path, r.id)) })
         }
         entry<Route.File>(metadata = Panes.file) { r ->
-            FileViewerScreen(r.machine, r.path, onBack = ::back, onOpenFile = { go(Route.File(r.machine, it)) })
+            FileViewerScreen(r.machine, r.path, r.session, onBack = ::back, onOpenFile = { go(Route.File(r.machine, it, r.session)) })
         }
         entry<Route.NewSession> { NewSessionScreen(onClose = ::back, onStarted = { back() }) }
         entry<Route.Settings> { SettingsScreen(onBack = ::back) }

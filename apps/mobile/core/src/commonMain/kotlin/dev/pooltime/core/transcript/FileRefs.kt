@@ -229,8 +229,12 @@ fun resolveFilePath(ref: String, cwd: String?): String? {
 }
 
 private val SENSITIVE_DIRS_LOWER = setOf(".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "keychains")
-private val SENSITIVE_NAMES = setOf(".netrc", ".git-credentials", ".npmrc", ".pypirc", ".env")
-private val SENSITIVE_EXT = setOf("pem", "key", "p12", "pfx")
+private val SENSITIVE_BUNDLES = listOf(".agilekeychain", ".opvault")
+private val SENSITIVE_NAMES = setOf(
+    ".netrc", ".git-credentials", ".npmrc", ".pypirc", ".env", ".envrc", ".dev.vars", ".pgpass",
+    "logins.json", "key4.db", "login data", "cookies", "cookies.sqlite",
+)
+private val SENSITIVE_EXT = setOf("pem", "key", "p12", "pfx", "p8", "kdbx", "1pux", "ovpn", "ppk", "asc", "gpg")
 private val HARMLESS_SUFFIX = listOf(".example", ".sample", ".template")
 
 /**
@@ -240,7 +244,7 @@ private val HARMLESS_SUFFIX = listOf(".example", ".sample", ".template")
 fun sensitivePath(path: String): Boolean {
     // Case-insensitive, as the agent (macOS file names are).
     val parts = path.split('/').filter { it.isNotEmpty() }.map { it.lowercase() }
-    if (parts.any { it in SENSITIVE_DIRS_LOWER }) return true
+    if (parts.any { p -> p in SENSITIVE_DIRS_LOWER || SENSITIVE_BUNDLES.any { p.endsWith(it) } }) return true
     val name = parts.lastOrNull() ?: return false
     // `config` in any `.git` folder (submodules too).
     if (name == "config" && ".git" in parts.dropLast(1)) return true
@@ -248,6 +252,14 @@ fun sensitivePath(path: String): Boolean {
     if (name.substringAfterLast('.', "") in SENSITIVE_EXT || name.startsWith("id_rsa") || name.startsWith("id_ed25519") ||
         name.startsWith("id_ecdsa") || ".keychain" in name
     ) return true
+    // Environment and Terraform state files, shell histories, cloud credentials.
+    if (name.endsWith(".env") || ".tfstate" in name || name.endsWith(".tfvars") || name.endsWith("_history")) return true
+    if (name.endsWith(".json") && (name.startsWith("credentials") || "service-account" in name || "firebase-adminsdk" in name)) return true
+    // Password managers' exports.
+    val csv = name.endsWith(".csv")
+    if ("bitwarden" in name && "export" in name) return true
+    if (csv && ("passwords" in name || "lastpass" in name || "1password" in name)) return true
+    if ("keepass" in name && (csv || name.endsWith(".xml"))) return true
     if (HARMLESS_SUFFIX.any { name.endsWith(it) }) return false
     return name in SENSITIVE_NAMES || name.startsWith(".env.")
 }

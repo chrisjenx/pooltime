@@ -181,16 +181,18 @@ class FleetApi(
     }
 
     /**
-     * A file on [machine] (only under its repos, temp folders and session folders, up to 25 MiB). A
-     * proxy in front of the server may limit requests per second (a page's assets come in a burst):
-     * a 429 is retried after its `Retry-After` (at most [FILE_RETRIES] times).
+     * A file on [machine] (only under its repos, temp folders and session folders, up to 25 MiB,
+     * plus what the transcript of [session], when given, names). A proxy in front of the server may
+     * limit requests per second (a page's assets come in a burst): a 429 is retried after its
+     * `Retry-After` (at most [FILE_RETRIES] times).
      */
-    suspend fun file(machine: String, path: String): ByteArray = call {
+    suspend fun file(machine: String, path: String, session: String = ""): ByteArray = call {
         var tries = 0
         var resp: HttpResponse
+        val query = "path=${path.encodeURLParameter()}" + if (session.isEmpty()) "" else "&session=${session.encodeURLParameter()}"
         while (true) {
             resp = http.request {
-                fleet(HttpMethod.Get, "/files/${seg(machine)}?path=${path.encodeURLParameter()}")
+                fleet(HttpMethod.Get, "/files/${seg(machine)}?$query")
                 timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
             }
             if (resp.status.value != 429 || tries >= FILE_RETRIES) break

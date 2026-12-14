@@ -37,11 +37,16 @@ sealed interface FileUi {
     }
 }
 
-/** A file a transcript links to, fetched from the session's machine through the fleet server. */
+/**
+ * A file a transcript links to, fetched from the session's machine through the fleet server. [session]
+ * (empty when not known) lets the agent open what that session's transcript names, and the assets
+ * of an HTML page it names.
+ */
 class FileViewerViewModel(
     val machine: String,
     val path: String,
     private val connection: ConnectionRepository,
+    val session: String = "",
 ) : ViewModel() {
     private val _ui = MutableStateFlow<FileUi>(FileUi.Loading)
     val ui: StateFlow<FileUi> = _ui.asStateFlow()
@@ -70,12 +75,12 @@ class FileViewerViewModel(
         viewModelScope.launch {
             _ui.value = try {
                 val api = connection.api() ?: error("not joined")
-                val bytes = api.file(machine, path)
+                val bytes = api.file(machine, path, session)
                 var kind = fileKind(path)
                 if (kind == FileKind.Text && !withContext(Dispatchers.Default) { looksLikeText(bytes) }) kind = FileKind.Binary
                 if (kind == FileKind.Html) {
                     val r = HtmlAssets.inline(withContext(Dispatchers.Default) { bytes.decodeToString() }, path, _scripts.value) { p ->
-                        runCatching { api.file(machine, p) }.getOrNull()
+                        runCatching { api.file(machine, p, session) }.getOrNull()
                     }
                     FileUi.Loaded(kind, bytes, r.html, r.missing.size)
                 } else {
