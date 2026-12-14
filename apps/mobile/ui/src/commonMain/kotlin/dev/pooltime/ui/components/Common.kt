@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import dev.pooltime.core.sessions.prTone
+import dev.pooltime.core.sessions.doneButWorking
 import dev.pooltime.core.sessions.stateGroup
 import dev.pooltime.ui.theme.LocalStatusColors
 import org.koin.compose.koinInject
@@ -91,7 +92,7 @@ fun stateColor(s: FleetSession): Color {
     return when (s.state) {
         SessionState.Blocked -> c.needsInput
         SessionState.Working, SessionState.Unknown -> c.working
-        SessionState.Done -> c.done
+        SessionState.Done -> if (doneButWorking(s)) c.working else c.done
         SessionState.Failed -> c.failed
         SessionState.Stopped -> c.muted
     }

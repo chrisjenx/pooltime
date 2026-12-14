@@ -26,6 +26,17 @@ pub fn needs_input(s: &FleetSession) -> bool {
         || (s.info.state == SessionState::Working && s.info.status == Some(SessionStatus::Waiting))
 }
 
+/// Working, or its turn ended while work it started (subagents, shells, MCP tasks) still runs:
+/// "finished" waits for that work too.
+fn busy(s: &FleetSession) -> bool {
+    s.info.state == SessionState::Working
+        || (s.info.state == SessionState::Done
+            && s.info
+                .activity
+                .as_ref()
+                .is_some_and(|a| a.kind == ActivityKind::Background))
+}
+
 /// Done for now with a wake-up pending: each cron cycle would otherwise push "finished".
 fn wakes_again(s: &FleetSession) -> bool {
     s.info
@@ -37,6 +48,7 @@ fn wakes_again(s: &FleetSession) -> bool {
 #[derive(Clone, Copy)]
 struct Seen {
     waiting: bool,
+    busy: bool,
     state: SessionState,
     at: Instant,
 }
@@ -65,6 +77,7 @@ impl Detector {
         for s in &snap.sessions {
             let seen = Seen {
                 waiting: needs_input(s),
+                busy: busy(s),
                 state: s.info.state,
                 at: now,
             };
@@ -75,7 +88,8 @@ impl Detector {
             let event = if seen.waiting && !before.is_some_and(|b| b.waiting) {
                 Some(PushEvent::NeedsInput)
             } else if matches!(seen.state, SessionState::Done | SessionState::Failed)
-                && before.is_some_and(|b| b.state == SessionState::Working)
+                && !seen.busy
+                && before.is_some_and(|b| b.busy)
                 && !wakes_again(s)
             {
                 Some(PushEvent::Finished)
@@ -265,6 +279,26 @@ mod tests {
             ..Activity::default()
         });
         assert!(d.next(&snap(vec![parked]), now).is_empty());
+    }
+
+    #[test]
+    fn finished_waits_for_the_background_work_a_turn_started() {
+        use crate::fleet::proto::Activity;
+        let mut d = Detector::default();
+        let now = Instant::now();
+        d.next(&snap(vec![sess("a", SessionState::Working)]), now);
+        // The turn ends while its subagents and shells run on: not finished yet.
+        let mut fanned_out = sess("a", SessionState::Done);
+        fanned_out.info.activity = Some(Activity {
+            kind: ActivityKind::Background,
+            ..Activity::default()
+        });
+        assert!(d.next(&snap(vec![fanned_out]), now).is_empty());
+        // The last of them ends: now it is.
+        assert_eq!(
+            events(&d.next(&snap(vec![sess("a", SessionState::Done)]), now)),
+            [("a", PushEvent::Finished)]
+        );
     }
 
     #[test]

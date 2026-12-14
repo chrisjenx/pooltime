@@ -52,6 +52,11 @@
   (and keep loading while you rest at the top, until the screen is filled or the session's start is
   reached), what you are reading stays in place, a line at the top shows "Loading earlier
   messages…", and a failed page says so with Retry instead of silently stopping.
+- Fleet: a session whose turn has ended while the subagents, background shells or MCP tasks it
+  started are still running now shows as Working (with "waiting on …") in `pooltime view` and the
+  phone app, not Completed. Claude Code marks such a session `done`; the agent now reports its
+  pending work either way. The phone's "finished" notification waits for that work too.
+
 - Fleet: a session's transcript (the phone app's conversation view, pages and peek) no longer
   shows turns that were rewound away, whether by Esc Esc in Claude Code or by pooltime. Claude
   Code keeps them in the file as a dead branch; the agent now follows the live conversation (and
