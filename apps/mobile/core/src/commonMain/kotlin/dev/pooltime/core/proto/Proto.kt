@@ -219,6 +219,8 @@ data class CommandResult(
     val error: String? = null,
     @SerialName("job_id") val jobId: String? = null,
     @SerialName("session_id") val sessionId: String? = null,
+    /** A rewind's answer ([RewindOutcome]). */
+    val rewind: RewindOutcome? = null,
 )
 
 @Serializable
@@ -239,4 +241,5 @@ object Capability {
     const val RENAME = "rename"
     const val REPLY = "reply"
     const val IMAGES = "images"
+    const val REWIND = "rewind"
 }

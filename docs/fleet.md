@@ -105,7 +105,10 @@ the URL's host name, and saves `trust = "system"` in `agent.toml` / `view.toml`.
 pooltime join code" / "update the app"); pinned codes are unchanged. System trust is only as strong as
 the device's trust store: it also honours locally installed root certificates (such as a corporate
 TLS-inspection proxy's), which could then read the token, so prefer pinned codes where you can. A proxy that passes TLS through
-unchanged (SNI routing) needs none of this: the default pinned code keeps working.
+unchanged (SNI routing) needs none of this: the default pinned code keeps working. The proxy's
+read (response) timeout must be at least 10 minutes: a rewind (`POST …/sessions/{id}/rewind`) answers
+only when it is done, after up to about 9 minutes (nginx: `proxy_read_timeout`, see
+[remote-access.md](remote-access.md)).
 
 **Phone app.** The pooltime phone app joins as a view: `pooltime server add-view phone --qr` also
 draws the code as a QR code (on stderr, so `$(pooltime server add-view …)` still captures only the
@@ -526,7 +529,8 @@ A session can be rewound to one of its earlier prompts, as Claude Code's own rew
 `/rewind`) does, through its machine's agent: put back the **conversation**, the **code**, or
 **both** to just before that prompt, and continue from there with the prompt to edit. In
 `pooltime view`, open the session and press Esc twice, which is Claude Code's own rewind; the
-phone app gets its own (design: `docs/superpowers/specs/2026-12-13-session-rewind-design.md`).
+phone app has its own ([mobile.md](mobile.md#rewinding-a-session); design:
+`docs/superpowers/specs/2026-12-13-session-rewind-design.md`).
 
 **Routes** (view or admin token):
 

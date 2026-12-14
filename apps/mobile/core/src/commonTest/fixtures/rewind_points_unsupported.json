@@ -1,0 +1,8 @@
+{
+  "session_id": "a1b20001-8b4d-4c7a-9e21-5d0b7a9c3f6c",
+  "supported": false,
+  "unsupported": "rewind is tested with Claude Code 2.1.346 up to (not including) 2.2.0; this machine has 2.0.12. Update Claude Code, or set [rewind] any_claude_version = true in agent.toml to try anyway",
+  "cc_version": "2.0.12",
+  "busy": true,
+  "points": []
+}

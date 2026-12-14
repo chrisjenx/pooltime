@@ -13,7 +13,8 @@ import kotlinx.serialization.json.contentOrNull
 sealed interface Item {
     val key: String
 
-    data class UserText(override val key: String, val text: String, val images: Int, val at: String?) : Item
+    /** [uuid]: the prompt's transcript row (what a rewind names); empty when the row had none. */
+    data class UserText(override val key: String, val text: String, val images: Int, val at: String?, val uuid: String = "") : Item
     data class AssistantText(override val key: String, val text: String, val truncated: Boolean) : Item
     data class Thinking(override val key: String, val text: String) : Item
     data class Tool(override val key: String, val call: ToolCall) : Item
@@ -139,7 +140,7 @@ fun buildItems(entries: List<TranscriptEntry>): List<Item> {
                             when (p) {
                                 is UserPart.Plain -> if (p.text.isNotBlank()) {
                                     imagesShown = true
-                                    out += Item.UserText(pk, p.text.trim(), images, e.at)
+                                    out += Item.UserText(pk, p.text.trim(), images, e.at, e.uuid)
                                 }
                                 is UserPart.TaskNotice -> if (p !in claimed) {
                                     // Its start is on an older page (or gone): the notification stands alone.
@@ -161,7 +162,7 @@ fun buildItems(entries: List<TranscriptEntry>): List<Item> {
                 Block.TOOL_USE -> out += Item.Tool(key, calls[b.id] ?: ToolCall(b.id, b.name, (b.input as? JsonObject) ?: JsonObject(emptyMap()), null, b.truncated, e.at))
             }
         }
-        if (images > 0 && !imagesShown && e.role == "user") out += Item.UserText("$base:img", "", images, e.at)
+        if (images > 0 && !imagesShown && e.role == "user") out += Item.UserText("$base:img", "", images, e.at, e.uuid)
     }
     return out
 }

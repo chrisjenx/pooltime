@@ -8,6 +8,9 @@ import dev.pooltime.core.proto.JoinCode
 import dev.pooltime.core.proto.JoinResponse
 import dev.pooltime.core.proto.PROTOCOL_VERSION
 import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.proto.RewindOutcome
+import dev.pooltime.core.proto.RewindPoints
+import dev.pooltime.core.proto.RewindRequest
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.VERSION_HEADER
 import dev.pooltime.core.proto.FileList
@@ -231,11 +234,39 @@ class FleetApi(
         )
     }
 
+    /** The prompts the session can be rewound to, and whether its machine can rewind at all. */
+    suspend fun rewindPoints(sessionId: String): RewindPoints = call {
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/sessions/${seg(sessionId)}/rewind-points")
+            timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
+        }
+        decode(checked(resp).bodyAsText(), RewindPoints.serializer())
+    }
+
+    /**
+     * Rewind the session (or, with `dryRun`, say what would change). A real rewind stops the
+     * session, restores and cuts, and starts it again: the server waits up to about 9 minutes for it,
+     * so this waits [REWIND_TIMEOUT]. A refusal or failure is an [ApiError.Server] with the agent's text.
+     */
+    suspend fun rewind(sessionId: String, req: RewindRequest): RewindOutcome {
+        val out = command(
+            "/sessions/${seg(sessionId)}/rewind",
+            FleetJson.encodeToString(RewindRequest.serializer(), req),
+            timeoutMs = if (req.dryRun) COMMAND_TIMEOUT else REWIND_TIMEOUT,
+        )
+        return out.result.rewind ?: throw ApiError.Server(200, "${out.machine}: the agent sent no rewind result")
+    }
+
     /** A command the server hands to an agent; a failed agent result becomes an [ApiError.Server]. */
-    private suspend fun command(path: String, body: String?): CommandOutcome = call {
+    private suspend fun command(path: String, body: String?, timeoutMs: Long = COMMAND_TIMEOUT): CommandOutcome = call {
         val resp = http.request {
             fleet(HttpMethod.Post, path)
-            timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
+            timeout {
+                requestTimeoutMillis = timeoutMs
+                // The answer comes in one piece after minutes of silence: no idle cut-off before it
+                // (iOS would otherwise give up after a minute).
+                if (timeoutMs > COMMAND_TIMEOUT) socketTimeoutMillis = timeoutMs
+            }
             if (body != null) {
                 contentType(ContentType.Application.Json)
                 setBody(body)
@@ -323,6 +354,12 @@ class FleetApi(
     companion object {
         const val CONNECT_TIMEOUT = 10_000L
         const val COMMAND_TIMEOUT = 75_000L
+        /**
+         * A real rewind. Tied to the server's `claude::rewind::ANSWER_WAIT` (the agent's budget plus a
+         * minute, about 8.7 minutes): longer than that, so the server's answer (or its timeout) comes
+         * first. A dry run waits like any command (the server's `command_wait`, 60 s).
+         */
+        const val REWIND_TIMEOUT = 10 * 60_000L
         const val SNAPSHOT_TIMEOUT = 15_000L
         const val EVENTS_IDLE_TIMEOUT = 45_000L
         const val STREAM_IDLE_TIMEOUT = 120_000L

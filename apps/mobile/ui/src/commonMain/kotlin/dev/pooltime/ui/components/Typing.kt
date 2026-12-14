@@ -115,6 +115,11 @@ class ComposerFocus internal constructor(private val manager: FocusManager, priv
         runCatching { requester.requestFocus() }
     }
 
+    /** Take the focus (and raise the keyboard) now: text was put in the composer to edit. */
+    fun request() {
+        runCatching { requester.requestFocus() }
+    }
+
     internal fun release() {
         if (focused) manager.clearFocus(force = true)
     }

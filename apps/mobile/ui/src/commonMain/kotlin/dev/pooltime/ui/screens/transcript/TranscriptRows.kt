@@ -62,6 +62,15 @@ import dev.pooltime.core.util.nowMs
 import dev.pooltime.ui.components.LinkedText
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Email
@@ -103,7 +112,7 @@ class Subagents(val load: (String) -> Unit) {
 @Composable
 fun ItemRow(item: Item, onLink: LinkHandler, subagents: Subagents, depth: Int = 0) {
     when (item) {
-        is Item.UserText -> UserBubble(item, onLink)
+        is Item.UserText -> UserBubble(item, onLink, mainThread = depth == 0)
         is Item.AssistantText -> MarkdownText(item.text, onLink, Modifier.fillMaxWidth().padding(vertical = 4.dp))
         is Item.Thinking -> ThinkingRow(item.text)
         is Item.Tool -> ToolCard(item.call, onLink, subagents, depth)
@@ -205,13 +214,45 @@ private fun durationText(call: ToolCall, live: Boolean): String? {
     return durationOf(call, if (ticking) now else nowMs())?.takeIf { !call.active || ticking }
 }
 
+/**
+ * One of your prompts. In the session's own thread a long press offers Copy and "Rewind to here"
+ * (as Claude Code's Esc Esc), or says why a rewind can't be had.
+ */
 @Composable
-private fun UserBubble(item: Item.UserText, onLink: LinkHandler) {
+private fun UserBubble(item: Item.UserText, onLink: LinkHandler, mainThread: Boolean) {
+    val actions = LocalPromptActions.current?.takeIf { mainThread && item.uuid.isNotEmpty() }
+    var menu by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
     Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.CenterEnd) {
         Surface(
             shape = MaterialTheme.shapes.large,
             color = MaterialTheme.colorScheme.primaryContainer,
-            modifier = Modifier.widthIn(max = 340.dp),
+            modifier = Modifier.widthIn(max = 340.dp).then(
+                if (actions == null) {
+                    Modifier
+                } else {
+                    // A long press opens the menu; no tap action. Screen readers get the actions directly.
+                    val why = actions.whyNot()
+                    Modifier
+                        .pointerInput(actions) {
+                            detectTapGestures(onLongPress = {
+                                actions.onMenu()
+                                menu = true
+                            })
+                        }
+                        .semantics {
+                            onLongClick("Message actions") {
+                                actions.onMenu()
+                                menu = true
+                                true
+                            }
+                            customActions = listOfNotNull(
+                                item.text.takeIf { it.isNotBlank() }?.let { t -> CustomAccessibilityAction("Copy") { clipboard.setText(AnnotatedString(t)); true } },
+                                CustomAccessibilityAction("Rewind to here") { actions.onRewind(item.uuid); true }.takeIf { why == null },
+                            )
+                        }
+                },
+            ),
         ) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 if (item.text.isNotBlank()) {
@@ -224,6 +265,30 @@ private fun UserBubble(item: Item.UserText, onLink: LinkHandler) {
                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
                     )
                 }
+            }
+        }
+        if (actions != null) {
+            DropdownMenu(menu, { menu = false }) {
+                if (item.text.isNotBlank()) {
+                    DropdownMenuItem(text = { Text("Copy") }, onClick = {
+                        clipboard.setText(AnnotatedString(item.text))
+                        menu = false
+                    })
+                }
+                val why = actions.whyNot()
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text("Rewind to here")
+                            if (why != null) Text(why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    },
+                    enabled = why == null,
+                    onClick = {
+                        menu = false
+                        actions.onRewind(item.uuid)
+                    },
+                )
             }
         }
     }

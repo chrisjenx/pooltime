@@ -451,3 +451,124 @@ fn push_config_fixture() {
     assert_eq!(serde_json::from_str::<PushConfigView>(&text).unwrap(), v);
     check("push_config.json", &text);
 }
+
+/// `GET …/rewind-points` (supported, and on an untested Claude Code), and `POST …/rewind`'s
+/// answers: a dry run, a done rewind, and a failure after the stop.
+#[test]
+fn rewind_fixtures() {
+    use pooltime::fleet::rewind::{RewindMode, RewindOutcome, RewindPoint, RewindPoints};
+    let sid = "a1b20001-8b4d-4c7a-9e21-5d0b7a9c3f6c";
+    let at = |m: u32| format!("2026-12-13T17:{m:02}:16.160Z");
+    let pre_compact = "it is from before the conversation was compacted, and Claude Code can only \
+                       rewind to messages after the last compaction";
+    let points = RewindPoints {
+        session_id: sid.into(),
+        supported: true,
+        unsupported: None,
+        cc_version: Some("2.1.346".into()),
+        busy: false,
+        points: vec![
+            // From before a compaction: neither mode.
+            RewindPoint {
+                uuid: "0b1c0000-0000-4000-8000-000000000001".into(),
+                at: Some(at(2)),
+                text: "Set up the project".into(),
+                conversation: false,
+                conversation_unavailable: Some(pre_compact.into()),
+                code: false,
+                code_unavailable: Some(pre_compact.into()),
+                ..RewindPoint::default()
+            },
+            // The first prompt after it: code only (no row before it to cut at).
+            RewindPoint {
+                uuid: "0b1c0000-0000-4000-8000-000000000002".into(),
+                at: Some(at(9)),
+                text: "Fix the login redirect and add a test".into(),
+                files: vec!["src/auth.rs".into(), "tests/redirect.rs".into()],
+                conversation: false,
+                conversation_unavailable: Some(
+                    "it is the session's first message: start a new session with it instead \
+                     (its code can be restored)"
+                        .into(),
+                ),
+                code: true,
+                ..RewindPoint::default()
+            },
+            // With an image, and a file outside the git checkout.
+            RewindPoint {
+                uuid: "0b1c0000-0000-4000-8000-000000000003".into(),
+                at: Some(at(21)),
+                text: "This screenshot shows the bug [Image #1]".into(),
+                images: 1,
+                files: vec!["src/auth.rs".into(), "../shared/config.toml".into()],
+                uncovered: vec!["../shared/config.toml".into()],
+                conversation: true,
+                code: true,
+                ..RewindPoint::default()
+            },
+            // Long, cut at the preview's length; no snapshot.
+            RewindPoint {
+                uuid: "0b1c0000-0000-4000-8000-000000000004".into(),
+                at: Some(at(28)),
+                text: "Now ".to_owned() + &"refactor the session store ".repeat(11),
+                truncated: true,
+                conversation: true,
+                code: false,
+                code_unavailable: Some("Claude Code has no file snapshot for this message".into()),
+                ..RewindPoint::default()
+            },
+        ],
+    };
+    let text = pretty(&points);
+    assert_eq!(serde_json::from_str::<RewindPoints>(&text).unwrap(), points);
+    check("rewind_points.json", &text);
+
+    let unsupported = RewindPoints {
+        session_id: sid.into(),
+        supported: false,
+        unsupported: Some(
+            "rewind is tested with Claude Code 2.1.346 up to (not including) 2.2.0; this machine \
+             has 2.0.12. Update Claude Code, or set [rewind] any_claude_version = true in \
+             agent.toml to try anyway"
+                .into(),
+        ),
+        cc_version: Some("2.0.12".into()),
+        busy: true,
+        points: Vec::new(),
+    };
+    check("rewind_points_unsupported.json", &pretty(&unsupported));
+
+    let outcome = |dry_run: bool| RewindOutcome {
+        mode: RewindMode::Both,
+        message_uuid: "0b1c0000-0000-4000-8000-000000000003".into(),
+        // An image sent from the phone: the agent appended its saved path to the prompt.
+        prompt: "This screenshot shows the bug [Image #1]\nand the redirect loops \
+                 [Image: source: /tmp/pooltime-images/0a1b2c3d-1.png]"
+            .into(),
+        prompt_truncated: false,
+        restore: vec!["src/auth.rs".into(), "../shared/config.toml".into()],
+        delete: vec!["tests/redirect.rs".into()],
+        uncovered: vec!["../shared/config.toml".into()],
+        safety_ref: (!dry_run).then(|| format!("refs/pooltime/rewind/{sid}/20261213T173012.204Z")),
+        safety_commit: (!dry_run).then(|| "3f2c9a1b7d4e5f60718293a4b5c6d7e8f9012345".into()),
+        restarted: !dry_run,
+        dry_run,
+    };
+    let answer = |o: RewindOutcome| {
+        json!({
+            "machine": "mini-1",
+            "result": CommandResult { ok: true, rewind: Some(o), ..CommandResult::default() },
+        })
+    };
+    check("rewind_dry_run.json", &pretty(&answer(outcome(true))));
+    check("rewind_outcome.json", &pretty(&answer(outcome(false))));
+    let failed = json!({
+        "machine": "mini-1",
+        "result": CommandResult::err(
+            "The files were restored; the work tree from before is kept in \
+             refs/pooltime/rewind/a1b20001-8b4d-4c7a-9e21-5d0b7a9c3f6c/20261213T173012.204Z \
+             (3f2c9a1); the session was started again.: the conversation does not end at the cut",
+        ),
+    });
+    check("rewind_error.json", &pretty(&failed));
+}

@@ -38,6 +38,11 @@ data class TranscriptState(
     val receivedAt: Long = 0,
     /** What is shown came from the device cache; the server's history has not answered yet. */
     val cached: Boolean = false,
+    /**
+     * Bumped each time the server's history replaced what was shown (the first page, a reconnect
+     * from scratch, or a reset after a rewind): the list then goes to the newest message.
+     */
+    val generation: Int = 0,
 )
 
 /**
@@ -75,6 +80,16 @@ class TranscriptRepository(
             if (!_state.value.loaded) showCached()
             follow()
         }
+    }
+
+    /**
+     * Follow again from the last position, if following now and the stream is not live: after a
+     * rewind, a reconnect gets the reset page (a live stream gets it pushed anyway).
+     */
+    fun reconnect() {
+        if (job?.isActive != true || _state.value.link == Link.Live) return
+        job?.cancel()
+        job = scope.launch { follow() }
     }
 
     fun stop() {
@@ -137,7 +152,7 @@ class TranscriptRepository(
                             val resumed = after != null && !p.reset
                             if (!resumed) seen.clear()
                             _state.update {
-                                val base = if (resumed) it else it.copy(entries = emptyList(), subagents = emptyMap(), before = p.before)
+                                val base = if (resumed) it else it.copy(entries = emptyList(), subagents = emptyMap(), before = p.before, generation = it.generation + 1)
                                 merge(base, p.entries).copy(loaded = true, cached = false, link = Link.Live)
                             }
                             after = p.after
