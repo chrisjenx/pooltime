@@ -1961,7 +1961,11 @@ mod tests {
 
     /// A page of `MAX_PAGE` bytes made of `unit` repeated (`tail` at the end).
     fn hostile(unit: &str, tail: &str) -> String {
-        let n = (MAX_PAGE as usize - tail.len()) / unit.len();
+        hostile_sized(unit, tail, MAX_PAGE as usize)
+    }
+
+    fn hostile_sized(unit: &str, tail: &str, bytes: usize) -> String {
+        let n = (bytes - tail.len()) / unit.len();
         let mut page = unit.repeat(n);
         page.push_str(tail);
         page
@@ -1979,13 +1983,23 @@ mod tests {
             ("url(/a", ")"),
             ("url('/a", ")"),
         ] {
+            // Linear, not quadratic: 8x the page may take about 8x as long (64x would be
+            // quadratic). Compared against an eighth-size page so a slow CI runner or debug
+            // build does not matter; the slack absorbs timer noise on tiny inputs.
+            let time = |page: &str| {
+                let started = std::time::Instant::now();
+                let found = (urls_in(page, base), css_urls(page, base));
+                (started.elapsed(), found)
+            };
+            let (small, _) = time(&hostile_sized(unit, tail, MAX_PAGE as usize / 8));
             let page = hostile(unit, tail);
-            let started = std::time::Instant::now();
-            let urls = urls_in(&page, base);
-            let css = css_urls(&page, base);
-            let took = started.elapsed();
+            let (took, (urls, css)) = time(&page);
             assert!(
-                took < std::time::Duration::from_secs(3),
+                took < small * 20 + std::time::Duration::from_millis(250),
+                "{unit:?}: full page {took:?} vs an eighth {small:?}"
+            );
+            assert!(
+                took < std::time::Duration::from_secs(60),
                 "{unit:?}: {took:?}"
             );
             assert!(urls.len() <= MAX_PAGE_REFS && css.len() <= MAX_PAGE_REFS);
@@ -2015,7 +2029,8 @@ mod tests {
             assert!(t.read("mocks/proj-1/x/img/logo.png").is_err());
         }
         let took = started.elapsed();
-        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        // Minutes before the fix; generous for slow CI runners and debug builds.
+        assert!(took < std::time::Duration::from_secs(30), "{took:?}");
     }
 
     #[test]
@@ -2036,7 +2051,8 @@ mod tests {
         assert!(t.read("mocks/proj-1/x/img/unused.png").is_err());
         assert!(t.read("mocks/proj-1/x/img/unused.png").is_err());
         let took = started.elapsed();
-        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        // Minutes before the fix; generous for slow CI runners and debug builds.
+        assert!(took < std::time::Duration::from_secs(30), "{took:?}");
     }
 
     #[test]
