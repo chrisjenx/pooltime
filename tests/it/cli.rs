@@ -390,12 +390,17 @@ async fn status_prints_7d_used() {
         h.cli(&["accounts", "add", "gamma"]).success(); // never logged in
 
         let out = stdout_of(&h.cli(&["status"]).success());
-        // Pool line: 2 of 3 ready; 7-day usage 0.4 + 0.9 + 1.0 (gamma, never logged in: no
-        // headroom) = 2.3 of 3 accounts = 77%.
-        assert!(out.contains("2/3 ready"), "{out}");
-        assert!(out.contains("7d 77% used"), "{out}");
+        // Pool line: 2 of 3 ready; this week's use (no history yet: none) beside the rolling
+        // headroom: 7-day usage 0.4 + 0.9 + 1.0 (gamma, never logged in: no headroom) = 2.3 of
+        // 3 accounts, 0.7 left.
+        // (No pace in the week's first hour.)
+        let pool = out.lines().find(|l| l.starts_with("pool ")).unwrap();
+        assert!(
+            pool.starts_with("pool 2/3 ready · week 0.0 subs used"),
+            "{out}"
+        );
+        assert!(pool.ends_with(" · 0.7 left now"), "{out}");
         assert!(out.contains("7D USED"), "{out}");
-        assert!(!out.contains("left"), "{out}");
         let line = |name: &str| {
             out.lines()
                 .find(|l| l.trim_start().starts_with(name))

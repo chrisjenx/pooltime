@@ -143,6 +143,8 @@ private fun SummaryCard(s: PoolSummary) {
                 modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
                 drawStopIndicator = {},
             )
+            Spacer(Modifier.height(6.dp))
+            Text(s.left + " (7-day windows, reset per account)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(12.dp))
             Text(s.available, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (s.attention != null) {

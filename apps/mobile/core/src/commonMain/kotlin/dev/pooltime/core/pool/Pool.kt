@@ -113,10 +113,18 @@ data class Bar(val label: String, val used: Double, val reset: String?)
 data class PoolSummary(
     /** e.g. "2 of 7 accounts available". */
     val available: String,
-    /** e.g. "4.8 of 7 subscriptions used this week". */
+    /**
+     * e.g. "4.8 of 7 subscriptions used this week · on pace for 6.2": what the pool consumed since
+     * the week began (it never drops within a week). Without a forecast, the rolling 7-day figure.
+     */
     val used: String,
-    /** Fraction of the pool's weekly capacity used, 0..1. */
+    /** Fraction of the pool's weekly capacity used, 0..1 (the same figure as [used]). */
     val usedFraction: Double,
+    /**
+     * e.g. "2.2 left now": the rolling headroom (the accounts' 7-day windows summed). It jumps up
+     * when an account's window resets, so it is shown beside the week's use, never as usage.
+     */
+    val left: String,
     val runway: String,
     val runwayHealth: Health,
     val attention: String?,
@@ -147,10 +155,19 @@ fun summarize(status: PoolStatus, burn: PoolBurn?, nowMs: Long): PoolSummary {
         if (status.counts.expiringToday > 0) add("${status.counts.expiringToday} expiring today")
         else if (status.counts.expiring > 0) add("${status.counts.expiring} expiring soon")
     }.joinToString(" · ").ifEmpty { null }
+    val f = burn?.forecast
+    val used = if (f != null) {
+        "${one(f.usedSoFar)} of ${one(total)} subscriptions used this week" +
+            (if (f.elapsed > 0 && f.projected > 0) " · on pace for ${one(f.projected)}" else "")
+    } else {
+        "${one(t.sevenDayUsed)} of ${one(total)} subscriptions used in the last 7 days"
+    }
+    val usedAmount = f?.usedSoFar ?: t.sevenDayUsed
     return PoolSummary(
         available = "${t.available} of ${t.accounts} accounts available",
-        used = "${one(t.sevenDayUsed)} of ${one(total)} subscriptions used this week",
-        usedFraction = if (total > 0) (t.sevenDayUsed / total).coerceIn(0.0, 1.0) else 0.0,
+        used = used,
+        usedFraction = if (total > 0) (usedAmount / total).coerceIn(0.0, 1.0) else 0.0,
+        left = "${one(t.sevenDayLeft)} left now",
         runway = runway,
         runwayHealth = runwayHealth,
         attention = attention,

@@ -19,6 +19,28 @@
   page then opens with a **Scripts on** chip that switches them off for the page, and Settings
   lists the machines to stop it. The sandbox is unchanged: nothing is loaded from the network.
 
+### Fixed
+
+- Usage by project: requests from current Claude Code count for their repository again instead of
+  all landing in `unknown`. Claude Code now sends its environment block (`Primary working
+  directory: …`) as a `role: "system"` message after the first user turn rather than in the
+  `system` field, and only the `system` field and the first message were read. Requests already
+  recorded as `unknown` are not rewritten: the journal keeps only a hash of Claude Code's whole
+  `metadata.user_id` (device id, account and session id), and matching it to a transcript would
+  mean re-hashing every transcript's session id with each Claude profile's device id, which leans
+  on Claude Code's internal JSON layout. A session still running when the daemon is updated has
+  its earlier requests counted for its project too, because a request without a directory takes
+  its session's; the rest leave the journal with retention.
+- Pool lines show this week's use beside the rolling headroom, so an account's 7-day window
+  resetting no longer looks like usage dropping. `pooltime status` and the view's header read
+  `pool 5/6 ready · week 3.7 subs used (on pace 3.7) · 5.0 left now` (narrow headers shorten to
+  `wk 3.7 used · 5.0 left`, and every part shortens before any is dropped), instead of the
+  accounts' rolling 7-day windows summed (`7d 16% used`, which is still shown when the burn report
+  can't be read). The separate `this week:` line of `pooltime status` is merged into the pool line.
+  The MCP `pool_usage` tool answers with a `summary` (`week_used`, `on_pace`, `left_now`, `text`).
+  The phone app's Pool tab shows "3.7 of 6 subscriptions used this week · on pace for 3.7" and its
+  bar measures the week, with "5 left now" under it (it showed the rolling sum as this week's use).
+
 ## 1.12.0 - 2026-12-14
 
 ### Fixed
