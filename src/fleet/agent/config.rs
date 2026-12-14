@@ -30,7 +30,7 @@ pub struct AgentConfig {
     /// Repo name to directory.
     #[serde(default)]
     pub repos: BTreeMap<String, String>,
-    /// Folders whose git repos are offered too (each child with a `.git`), e.g. `~/git`.
+    /// Folders whose subfolders are offered too (git repos or not; hidden ones aren't), e.g. `~/git`.
     /// Only `repos` are ever cleaned up automatically.
     #[serde(default)]
     pub repo_roots: Vec<String>,
@@ -214,8 +214,9 @@ impl AgentConfig {
         }
     }
 
-    /// The configured repos plus every git repo directly under `repo_roots` (configured
-    /// names win).
+    /// The configured repos plus every folder directly under `repo_roots` (configured names
+    /// win). Plain folders count too, so a new project folder can get its first session before
+    /// it is a git repo; hidden ones (`.cache`, …) don't.
     pub fn all_repos(&self) -> BTreeMap<String, String> {
         let mut all = self.repos.clone();
         for root in &self.repo_roots {
@@ -225,10 +226,14 @@ impl AgentConfig {
             };
             for e in dir.flatten() {
                 let p = e.path();
-                if !p.join(".git").exists() {
+                if !p.is_dir() {
                     continue;
                 }
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if let Some(name) = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.starts_with('.'))
+                {
                     all.entry(name.to_owned())
                         .or_insert_with(|| p.to_string_lossy().into_owned());
                 }
@@ -382,17 +387,20 @@ mod tests {
     }
 
     #[test]
-    fn repo_roots_add_their_git_children() {
+    fn repo_roots_add_their_folders() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("one/.git")).unwrap();
+        // A new project folder, not yet a git repo: sessions can start there too.
         std::fs::create_dir_all(root.path().join("plain")).unwrap();
         std::fs::create_dir_all(root.path().join("app/.git")).unwrap();
+        std::fs::create_dir_all(root.path().join(".cache")).unwrap();
+        std::fs::write(root.path().join("notes.md"), "").unwrap();
         let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
         c.repos.insert("app".into(), "/configured/app".into());
         c.repo_roots
             .push(root.path().to_string_lossy().into_owned());
         let all = c.all_repos();
-        assert_eq!(all.keys().collect::<Vec<_>>(), ["app", "one"]);
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["app", "one", "plain"]);
         assert_eq!(all["app"], "/configured/app");
     }
 

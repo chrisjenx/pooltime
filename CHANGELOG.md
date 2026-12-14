@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A new project folder under an agent's `--repo-root` can get its first session before it is a git
+  repo: every folder there is offered when starting a session, not just git repos (hidden folders
+  stay out).
 - Phone app: an open question or plan takes the composer's place instead of stacking on top of it,
   so more of the conversation stays in view. **Reply in chat** (or the fold arrow) folds the card to
   one line and brings the composer back; a card that arrives while you type starts folded. The card
