@@ -169,13 +169,37 @@ const SENSITIVE_DIRS: [&str; 7] = [
     ".docker",
     "keychains",
 ];
-/// File names never sent (unless they end `.example`, `.sample` or `.template`).
-const SENSITIVE_NAMES: [&str; 5] = [".netrc", ".git-credentials", ".npmrc", ".pypirc", ".env"];
+/// File names never sent (unless they end `.example`, `.sample` or `.template`): credentials,
+/// environment files and browsers' saved logins and cookies.
+const SENSITIVE_NAMES: [&str; 13] = [
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".env",
+    ".envrc",
+    ".dev.vars",
+    ".pgpass",
+    "logins.json",
+    "key4.db",
+    "login data",
+    "cookies",
+    "cookies.sqlite",
+];
+/// Extensions of keys, certificates, password vaults and VPN profiles, never sent.
+const SENSITIVE_EXT: [&str; 11] = [
+    ".pem", ".key", ".p12", ".pfx", ".p8", ".kdbx", ".1pux", ".ovpn", ".ppk", ".asc", ".gpg",
+];
+/// Password-manager bundles (folders), never sent from.
+const SENSITIVE_BUNDLES: [&str; 2] = [".agilekeychain", ".opvault"];
 
 /// Whether `p` names (or lies in) a credentials file or folder: a component in
-/// [`SENSITIVE_DIRS`], a file name in [`SENSITIVE_NAMES`] or `.env.*`, a key or certificate
-/// (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `*.keychain*`), or
-/// a git repo's `config`. Case is ignored, as on macOS's file system.
+/// [`SENSITIVE_DIRS`] or ending in one of [`SENSITIVE_BUNDLES`], a file name in
+/// [`SENSITIVE_NAMES`] or `.env.*`, a key, certificate or vault ([`SENSITIVE_EXT`], `id_rsa*`,
+/// `id_ed25519*`, `id_ecdsa*`, `*.keychain*`), an environment or Terraform state file (`*.env`,
+/// `*.tfstate*`, `*.tfvars`), a cloud credentials file (`credentials*.json`,
+/// `*service-account*.json`, `*firebase-adminsdk*.json`), a shell history (`*_history`), or a
+/// git repo's `config`. Case is ignored, as on macOS's file system.
 pub fn sensitive(p: &Path) -> bool {
     let names: Vec<String> = p
         .components()
@@ -184,7 +208,9 @@ pub fn sensitive(p: &Path) -> bool {
             _ => None,
         })
         .collect();
-    if names.iter().any(|n| SENSITIVE_DIRS.contains(&n.as_str())) {
+    if names.iter().any(|n| {
+        SENSITIVE_DIRS.contains(&n.as_str()) || SENSITIVE_BUNDLES.iter().any(|b| n.ends_with(b))
+    }) {
         return true;
     }
     let Some(name) = names.last() else {
@@ -196,13 +222,20 @@ pub fn sensitive(p: &Path) -> bool {
         .any(|e| name.ends_with(e));
     let secret_name =
         (SENSITIVE_NAMES.contains(&name.as_str()) || name.starts_with(".env.")) && !example;
-    let key = [".pem", ".key", ".p12", ".pfx"]
-        .iter()
-        .any(|e| name.ends_with(e))
+    let json = name.ends_with(".json");
+    let key = SENSITIVE_EXT.iter().any(|e| name.ends_with(e))
         || ["id_rsa", "id_ed25519", "id_ecdsa"]
             .iter()
             .any(|k| name.starts_with(k))
-        || name.contains(".keychain");
+        || name.contains(".keychain")
+        || name.ends_with(".env")
+        || name.contains(".tfstate")
+        || name.ends_with(".tfvars")
+        || name.ends_with("_history")
+        || (json
+            && (name.starts_with("credentials")
+                || name.contains("service-account")
+                || name.contains("firebase-adminsdk")));
     secret_name || key || (in_git && name == "config")
 }
 
@@ -279,6 +312,11 @@ const ASSET_EXT: [&str; 26] = [
     "woff2", "ttf", "otf", "eot", "mp4", "webm", "mp3", "wav", "ogg", "m4a", "html", "htm",
     "xhtml",
 ];
+/// The largest page (and stylesheet) read for the assets it refers to.
+const MAX_PAGE: u64 = 2 << 20;
+/// Most references taken from one page or stylesheet, and most stylesheets of a page looked into.
+const MAX_PAGE_REFS: usize = 500;
+const MAX_STYLESHEETS: usize = 20;
 
 /// The content of the regular file at `path` (`~/…` meaning this machine's home) when it lies
 /// under one of `roots` (symlinks resolved on both sides), is not [`sensitive`], and is at most
@@ -301,21 +339,24 @@ fn read_in(roots: &[PathBuf], path: &str, home: Option<&Path>) -> Result<Vec<u8>
     read_with(roots, path, home, None)
 }
 
-/// Where a session's reference may open a file: strictly inside `home`, under a first folder
-/// that is neither hidden nor `Library`, and in none of `protected`, nor `/dev`, `/proc` or
-/// `/sys`. `p` is resolved.
+/// Where a session's reference may open a file: strictly inside `home`, through no hidden folder
+/// (nor a hidden file) at any depth, under a first folder that is not `Library`, and in none of
+/// `protected`, nor `/dev`, `/proc` or `/sys`. `p` is resolved.
 fn session_place(p: &Path, home: &Path, protected: &[PathBuf]) -> bool {
-    let placed = match p.strip_prefix(home) {
-        Ok(rest) => match rest.components().next() {
-            Some(Component::Normal(first)) => {
-                let first = first.to_string_lossy();
-                !first.starts_with('.') && !first.eq_ignore_ascii_case("Library")
-            }
-            _ => false,
-        },
-        Err(_) => false,
+    let Ok(rest) = p.strip_prefix(home) else {
+        return false;
     };
-    placed && !special(p) && !protected.iter().any(|d| p.starts_with(d))
+    let first_ok = match rest.components().next() {
+        Some(Component::Normal(first)) => !first.to_string_lossy().eq_ignore_ascii_case("Library"),
+        _ => false,
+    };
+    first_ok && plain(rest) && !special(p) && !protected.iter().any(|d| p.starts_with(d))
+}
+
+/// Whether every component of the relative path `p` is a plain name that is not hidden.
+fn plain(p: &Path) -> bool {
+    p.components()
+        .all(|c| matches!(c, Component::Normal(n) if !n.to_string_lossy().starts_with('.')))
 }
 
 /// Why a session reference does or doesn't open the resolved file `real` (asked for as `lex`,
@@ -336,6 +377,10 @@ fn session_grant(
     let Some(home) = home.and_then(|h| h.canonicalize().ok()) else {
         return Grant::Elsewhere;
     };
+    // A home of `/` would hold every file.
+    if home.parent().is_none() {
+        return Grant::Elsewhere;
+    }
     let protected: Vec<PathBuf> = s
         .protected
         .iter()
@@ -359,62 +404,227 @@ fn session_grant(
     Grant::NotNamed
 }
 
-/// Whether `lex` (resolved to `real`) is an asset of an HTML page the session names: a file of a
-/// type a page loads ([`ASSET_EXT`]), at most [`MAX_ASSET_DEPTH`] folders below the folder of a
-/// named page that may itself be sent, through no hidden folder, and really inside that folder.
+/// The lowercase extension of `p`'s name.
+fn ext_of(p: &Path) -> String {
+    p.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Whether `real` (asked for as `lex`) is an asset a page the session names refers to: a file of
+/// a type a page loads ([`ASSET_EXT`], by its name as asked for and where it really is), that the
+/// page's own markup or inline styles name by a relative (or absolute) URL, or that a stylesheet
+/// the page names refers to by `url(…)` (one level, no further), really inside the page's folder,
+/// at most [`MAX_ASSET_DEPTH`] folders below it and through no hidden folder. The page must be
+/// one that may be sent itself, and not directly in home.
 fn asset_of_named_page(
     s: &SessionFiles,
     lex: &Path,
     real: &Path,
     place: &dyn Fn(&Path) -> bool,
 ) -> bool {
-    let ext = lex
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !ASSET_EXT.contains(&ext.as_str()) {
+    let (want, have) = (ext_of(lex), ext_of(real));
+    if !ASSET_EXT.contains(&want.as_str()) || !ASSET_EXT.contains(&have.as_str()) {
         return false;
     }
-    for (depth, dir) in lex.ancestors().skip(1).enumerate() {
-        if depth >= MAX_ASSET_DEPTH {
-            break;
-        }
-        let Ok(below) = lex.strip_prefix(dir) else {
-            break;
-        };
-        if below
-            .components()
-            .any(|c| !matches!(c, Component::Normal(n) if !n.to_string_lossy().starts_with('.')))
-        {
-            break;
-        }
+    if !place(real) {
+        return false;
+    }
+    let matches = |cand: &Path| cand == real || cand.canonicalize().is_ok_and(|c| c == real);
+    // Pages named in the folders above the file as asked for, and above where it really is.
+    let mut dirs: Vec<&Path> = lex.ancestors().skip(1).take(MAX_ASSET_DEPTH).collect();
+    dirs.extend(real.ancestors().skip(1).take(MAX_ASSET_DEPTH));
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
         for page in s.refs.pages_in(dir) {
-            if guard(&page, "").is_err() {
+            if seen.contains(&page) {
                 continue;
             }
-            let Ok(rp) = page.canonicalize() else {
+            seen.push(page.clone());
+            let Some((rp, folder)) = sendable_page(&page, place) else {
                 continue;
             };
-            let Some(folder) = rp.parent() else {
+            let below = match real.strip_prefix(&folder) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            if below.components().count() > MAX_ASSET_DEPTH || !plain(below) {
+                continue;
+            }
+            let Some(html) = read_small(&rp) else {
                 continue;
             };
-            let inside = real.strip_prefix(folder).is_ok_and(|r| {
-                r.components().all(
-                    |c| matches!(c, Component::Normal(n) if !n.to_string_lossy().starts_with('.')),
-                )
-            });
-            if inside
-                && rp.is_file()
-                && guard(&rp, "").is_ok()
-                && place(&rp)
-                && place(folder)
-                && place(real)
-            {
+            let refs = urls_in(&html, &folder);
+            if refs.iter().any(|r| matches(r)) {
                 return true;
+            }
+            // A stylesheet the page names brings what it refers to (relative to itself).
+            for css in refs
+                .iter()
+                .filter(|r| ext_of(r) == "css")
+                .take(MAX_STYLESHEETS)
+            {
+                let Ok(css_real) = css.canonicalize() else {
+                    continue;
+                };
+                let inside = css_real
+                    .strip_prefix(&folder)
+                    .is_ok_and(|b| plain(b) && b.components().count() <= MAX_ASSET_DEPTH);
+                if !inside || !place(&css_real) || guard(&css_real, "").is_err() {
+                    continue;
+                }
+                let Some(sheet) = read_small(&css_real) else {
+                    continue;
+                };
+                let base = css_real.parent().unwrap_or(&folder);
+                if css_urls(&sheet, base).iter().any(|r| matches(r)) {
+                    return true;
+                }
             }
         }
     }
     false
+}
+
+/// The named page `page`, resolved, with its folder, when it may be sent itself: not sensitive,
+/// a regular HTML file, in a place a session grant opens, and not directly in home.
+fn sendable_page(page: &Path, place: &dyn Fn(&Path) -> bool) -> Option<(PathBuf, PathBuf)> {
+    guard(page, "").ok()?;
+    let rp = page.canonicalize().ok()?;
+    let folder = rp.parent()?.to_path_buf();
+    let html = ["html", "htm", "xhtml"].contains(&ext_of(&rp).as_str());
+    (html && rp.is_file() && guard(&rp, "").is_ok() && place(&rp) && place(&folder))
+        .then_some((rp, folder))
+}
+
+/// The text of the regular file at `real` (resolved) when it is at most [`MAX_PAGE`], opened as
+/// [`read`] opens files: no final symlink followed, no pipe waited on, and only when the open
+/// file really is `real`.
+fn read_small(real: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(real)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_PAGE || fd_path(&file)? != real {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PAGE).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The local files a page's markup refers to (`src`, `href`, `poster`, `srcset` and CSS `url(…)`
+/// in inline styles), as paths: relative ones joined to `base` (the page's folder), absolute and
+/// `file://` ones as they are, `.` and `..` folded. Web links, `data:`, anchors and the like are
+/// left out.
+fn urls_in(html: &str, base: &Path) -> Vec<PathBuf> {
+    let lower = html.to_ascii_lowercase();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for attr in ["src", "href", "poster", "srcset"] {
+        let mut from = 0;
+        while let Some(i) = lower[from..].find(attr).map(|i| i + from) {
+            from = i + attr.len();
+            let before = lower[..i].chars().next_back();
+            if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let rest = &html[from..];
+            let trimmed = rest.trim_start();
+            let Some(value) = trimmed.strip_prefix('=') else {
+                continue;
+            };
+            let value = value.trim_start();
+            let v = match value.chars().next() {
+                Some(q @ ('"' | '\'')) => value[1..].split(q).next().unwrap_or(""),
+                _ => value
+                    .split(|c: char| c.is_whitespace() || c == '>')
+                    .next()
+                    .unwrap_or(""),
+            };
+            if attr == "srcset" {
+                for part in v.split(',') {
+                    if let Some(u) = part.split_whitespace().next() {
+                        push_url(&mut out, u, base);
+                    }
+                }
+            } else {
+                push_url(&mut out, v, base);
+            }
+            if out.len() >= MAX_PAGE_REFS {
+                return out;
+            }
+        }
+    }
+    out.extend(css_urls(html, base));
+    out.truncate(MAX_PAGE_REFS);
+    out
+}
+
+/// The local files CSS `url(…)`s in `css` refer to, relative to `base`.
+fn css_urls(css: &str, base: &Path) -> Vec<PathBuf> {
+    let lower = css.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("url(").map(|i| i + from) {
+        from = i + 4;
+        let Some(end) = css[from..].find(')') else {
+            break;
+        };
+        let v = css[from..from + end]
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'');
+        push_url(&mut out, v, base);
+        if out.len() >= MAX_PAGE_REFS {
+            break;
+        }
+    }
+    out
+}
+
+/// Keep the local reference `url` (relative to `base`) as a path.
+fn push_url(out: &mut Vec<PathBuf>, url: &str, base: &Path) {
+    let u = url.trim();
+    let lower = u.to_ascii_lowercase();
+    if u.is_empty()
+        || u.starts_with('#')
+        || u.starts_with("//")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+    {
+        return;
+    }
+    let (u, absolute) = match u.strip_prefix("file://") {
+        Some(rest) => (rest, true),
+        None => {
+            let scheme = u.split_once(':').map(|(s, _)| s);
+            if scheme.is_some_and(|s| {
+                !s.is_empty()
+                    && !s.contains('/')
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            }) {
+                return;
+            }
+            (u, u.starts_with('/'))
+        }
+    };
+    let u = u.split(['#', '?']).next().unwrap_or("").replace("%20", " ");
+    if u.is_empty() {
+        return;
+    }
+    let p = if absolute {
+        PathBuf::from(&u)
+    } else {
+        base.join(&u)
+    };
+    let p = crate::fleet::claude::refs::fold(&p);
+    if !out.contains(&p) {
+        out.push(p);
+    }
 }
 
 fn read_with(
@@ -450,7 +660,17 @@ fn read_with(
     let real = given
         .canonicalize()
         .map_err(|_| format!("no file at {path}"))?;
-    let lex = crate::fleet::claude::refs::fold(&given);
+    // `..` is folded without following links, so a folded path that climbs out of a link names
+    // another file than the one it opens: then only where it really is counts.
+    let lex = {
+        let folded = crate::fleet::claude::refs::fold(&given);
+        let climbs = given.components().any(|c| c == Component::ParentDir);
+        if !climbs || folded.canonicalize().is_ok_and(|f| f == real) {
+            folded
+        } else {
+            real.clone()
+        }
+    };
     let roots = resolved(roots);
     let check = |p: &Path| {
         guard(p, path)?;
@@ -1107,6 +1327,69 @@ mod tests {
         );
     }
 
+    /// The credentials, vaults, histories and browser-profile files added for session grants.
+    const MORE_SENSITIVE: [&str; 33] = [
+        "prod.env",
+        "Staging.ENV",
+        ".envrc",
+        ".dev.vars",
+        "infra/terraform.tfstate",
+        "infra/terraform.tfstate.backup",
+        "infra/prod.tfvars",
+        "credentials.json",
+        "Credentials-prod.json",
+        "keys/my-service-account-123.json",
+        "app-firebase-adminsdk-abc12.json",
+        ".pgpass",
+        ".bash_history",
+        "zsh_history",
+        ".python_history",
+        "vault.kdbx",
+        "export.1pux",
+        "old.agilekeychain/data/default/contents.js",
+        "x.opvault/default/profile.js",
+        "office.ovpn",
+        "putty.ppk",
+        "public.asc",
+        "secret.gpg",
+        "AuthKey_ABC.p8",
+        "profile/logins.json",
+        "profile/key4.db",
+        "Chrome/Default/Login Data",
+        "Chrome/Default/Cookies",
+        "firefox/cookies.sqlite",
+        "LOGINS.JSON",
+        "ok/../.envrc",
+        "a/.Dev.Vars",
+        "x.KDBX",
+    ];
+
+    #[test]
+    fn more_credentials_vaults_and_browser_files_are_sensitive() {
+        for f in MORE_SENSITIVE {
+            assert!(sensitive(Path::new(f)), "{f}");
+        }
+        let (_d, repo) = repo_with(&MORE_SENSITIVE);
+        let roots = vec![repo.clone()];
+        for f in MORE_SENSITIVE {
+            let err = read_in(&roots, &s(&repo.join(f)), None).unwrap_err();
+            assert!(err.starts_with("refused: sensitive file"), "{f}: {err}");
+        }
+        for f in [
+            "env.md",
+            "src/environment.ts",
+            "credentials.md",
+            "docs/service-account.md",
+            "history.txt",
+            "cookies.md",
+            "logins.ts",
+            "tfvars.md",
+            "app.js",
+        ] {
+            assert!(!sensitive(Path::new(f)), "{f}");
+        }
+    }
+
     #[test]
     fn sensitive_files_are_refused_under_any_root() {
         let (_d, repo) = repo_with(&SENSITIVE);
@@ -1395,14 +1678,66 @@ mod tests {
         assert!(t.read_as("mocks/proj-1/spec.md", &folder).is_err());
     }
 
-    #[test]
-    fn a_named_html_pages_assets_are_read_but_nothing_beside_or_above_it() {
-        let t = Session::new(&["mocks/proj-1/x/x.html"], &[]);
-        assert_eq!(t.read("mocks/proj-1/x/x.html").unwrap(), b"x");
-        assert_eq!(t.read("mocks/proj-1/x/css/site.css").unwrap(), b"x");
-        assert_eq!(t.read("mocks/proj-1/x/img/logo.png").unwrap(), b"x");
-        // Not a type a page loads, in a hidden folder, beside or above the page's folder.
+    /// The page `mocks/proj-1/x/x.html` refers to a stylesheet, an image, a `srcset` picture, an
+    /// inline style's background and (out of its folder) `../other.css`; the stylesheet to a font.
+    fn with_page(t: &Session) -> PathBuf {
+        let x = t.home.join("mocks/proj-1/x");
+        let page = r#"<html><head><link rel="stylesheet" href="css/site.css?v=2">
+            <style>body { background: url('img/bg.png') }</style></head>
+            <body><img src="img/logo.png#a"><img srcset="img/a.png 1x, img/b.png 2x">
+            <a href="../other.css">up</a><img src="https://example.com/r.png">
+            <img data-src="img/lazy.png"><img src=".hidden/a.css"></body></html>"#;
+        std::fs::write(x.join("x.html"), page).unwrap();
+        std::fs::write(
+            x.join("css/site.css"),
+            "@font-face{src:url(\"../fonts/f.woff2\")}",
+        )
+        .unwrap();
         for f in [
+            "img/bg.png",
+            "img/a.png",
+            "img/b.png",
+            "img/lazy.png",
+            "img/unused.png",
+            "fonts/f.woff2",
+            "fonts/g.woff2",
+            "css/other.css",
+        ] {
+            std::fs::create_dir_all(x.join(f).parent().unwrap()).unwrap();
+            std::fs::write(x.join(f), b"x").unwrap();
+        }
+        x
+    }
+
+    #[test]
+    fn a_named_pages_referenced_assets_are_read() {
+        let t = Session::new(&["mocks/proj-1/x/x.html"], &[]);
+        with_page(&t);
+        assert!(t.read("mocks/proj-1/x/x.html").is_ok());
+        for f in [
+            "mocks/proj-1/x/css/site.css",
+            "mocks/proj-1/x/img/logo.png",
+            "mocks/proj-1/x/img/bg.png",
+            "mocks/proj-1/x/img/a.png",
+            "mocks/proj-1/x/img/b.png",
+            "mocks/proj-1/x/img/lazy.png",
+            // From the stylesheet, relative to it.
+            "mocks/proj-1/x/fonts/f.woff2",
+        ] {
+            assert!(t.read(f).is_ok(), "{f}");
+        }
+    }
+
+    #[test]
+    fn what_a_named_page_doesnt_refer_to_or_lies_outside_its_folder_is_refused() {
+        let t = Session::new(&["mocks/proj-1/x/x.html"], &[]);
+        let x = with_page(&t);
+        for f in [
+            // Siblings the page never names.
+            "mocks/proj-1/x/img/unused.png",
+            "mocks/proj-1/x/css/other.css",
+            "mocks/proj-1/x/fonts/g.woff2",
+            // Not a type a page loads, in a hidden folder, beside or above the page's folder.
             "mocks/proj-1/x/notes.txt",
             "mocks/proj-1/x/.hidden/a.css",
             "mocks/proj-1/other.css",
@@ -1411,14 +1746,81 @@ mod tests {
         ] {
             assert!(t.read(f).is_err(), "{f}");
         }
-        // An asset that links out of the page's folder.
-        let x = t.home.join("mocks/proj-1/x");
-        std::os::unix::fs::symlink(t.home.join("mocks/proj-1/other.css"), x.join("out.css"))
-            .unwrap();
-        assert!(t.read("mocks/proj-1/x/out.css").is_err());
+        // A referenced asset that links out of the page's folder.
+        std::fs::remove_file(x.join("img/logo.png")).unwrap();
+        std::os::unix::fs::symlink(
+            t.home.join("mocks/proj-1/other.css"),
+            x.join("img/logo.png"),
+        )
+        .unwrap();
+        assert!(t.read("mocks/proj-1/x/img/logo.png").is_err());
         // A page that is gone opens nothing.
         std::fs::remove_file(x.join("x.html")).unwrap();
         assert!(t.read("mocks/proj-1/x/css/site.css").is_err());
+    }
+
+    #[test]
+    fn a_referenced_asset_that_is_really_another_type_is_refused() {
+        let t = Session::new(&["mocks/proj-1/x/x.html"], &[]);
+        let x = with_page(&t);
+        std::fs::create_dir_all(x.join("notes")).unwrap();
+        std::fs::write(x.join("notes/diary.txt"), b"dear diary").unwrap();
+        std::fs::remove_file(x.join("img/a.png")).unwrap();
+        std::os::unix::fs::symlink(x.join("notes/diary.txt"), x.join("img/a.png")).unwrap();
+        assert!(t.read("mocks/proj-1/x/img/a.png").is_err());
+    }
+
+    #[test]
+    fn a_folded_climb_out_of_a_link_is_not_the_named_file() {
+        let t = Session::new(&["mocks/proj-1/spec.md"], &[]);
+        let private = t.home.join("docs/private");
+        std::fs::create_dir_all(private.join("sub")).unwrap();
+        std::fs::write(private.join("spec.md"), b"secret").unwrap();
+        std::os::unix::fs::symlink(private.join("sub"), t.home.join("mocks/proj-1/lnk")).unwrap();
+        // Folded, `lnk/../spec.md` is the named file; opened, it is `docs/private/spec.md`.
+        let err = t.read("mocks/proj-1/lnk/../spec.md").unwrap_err();
+        assert!(err.contains("not referenced by this session"), "{err}");
+        // A climb that lands where it says still counts.
+        assert_eq!(t.read("mocks/proj-1/x/../spec.md").unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_home_of_root_opens_nothing_through_a_session() {
+        let t = Session::new(&["mocks/proj-1/spec.md"], &[]);
+        let refs = crate::fleet::claude::refs::SessionRefs::of(&t.transcript, &[], Some(&t.home));
+        let session = SessionFiles {
+            refs: &refs,
+            protected: &[],
+        };
+        let spec = s(&t.home.join("mocks/proj-1/spec.md"));
+        let err = read_with(&[], &spec, Some(Path::new("/")), Some(&session)).unwrap_err();
+        assert!(err.contains("is referenced by this session but"), "{err}");
+    }
+
+    #[test]
+    fn a_named_file_in_a_hidden_folder_at_any_depth_is_refused() {
+        let t = Session::new(
+            &[
+                "mocks/.private/a.md",
+                "mocks/proj-1/.cache/b.md",
+                "mocks/proj-1/.notes.md",
+            ],
+            &[],
+        );
+        for f in [
+            "mocks/.private/a.md",
+            "mocks/proj-1/.cache/b.md",
+            "mocks/proj-1/.notes.md",
+        ] {
+            let p = t.home.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+            let err = t.read(f).unwrap_err();
+            assert!(
+                err.contains("is referenced by this session but"),
+                "{f}: {err}"
+            );
+        }
     }
 
     #[test]

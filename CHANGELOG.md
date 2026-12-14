@@ -11,14 +11,20 @@
   and the agent then also sends the files that session's transcript, or one of its subagents',
   names: as a `file_path`/`path`/`notebook_path` of a tool call (Write, Edit, Read, …), a file a
   tool answered with, or a path in the text of a message or tool result (relative ones resolved
-  against the session's folder). An HTML page it names brings its stylesheets, scripts, images,
-  fonts and media from its own folder (up to six folders down, through no hidden folder). Such a
-  file must be in your home folder, outside its hidden folders (`~/.ssh`, `~/.config`, `~/.claude*`,
-  …), `~/Library` and the Claude and pooltime folders; credentials stay refused wherever they are,
-  links are resolved first, and the open file is checked again where it really is. The agent reads
+  against the session's folder). An HTML page it names brings only the stylesheets, scripts, images,
+  fonts and media its own markup names (and the `url(…)`s of a stylesheet it names), from inside
+  its own folder; a file of another type behind an asset's name is refused. Such a file must be in
+  your home folder, through no hidden folder or hidden file at any depth (`~/.ssh`, `~/.config`,
+  `~/src/app/.cache`, …), outside `~/Library` and the Claude and pooltime folders; credentials stay
+  refused wherever they are, links are resolved first, and the open file is checked again where it
+  really is. The agent reads
   each transcript once and then only what is appended. A refusal now says why ("not referenced by
   this session and not under …", or "referenced by this session but …"). Older apps and the
-  desktop view, which send no session, get today's behaviour. See
+  desktop view, which send no session, get today's behaviour. The agent and the app also refuse
+  more credentials files everywhere: `*.env`, `.envrc`, `.dev.vars`, Terraform state and
+  variables, cloud credentials JSON, `.pgpass`, shell histories, password vaults (`*.kdbx`,
+  `*.1pux`, 1Password bundles), `*.ovpn`, `*.ppk`, `*.asc`, `*.gpg`, `*.p8`, and browsers' saved
+  logins and cookies. See
   [docs/fleet.md](docs/fleet.md#files-from-remote-sessions).
 
 ## 1.11.0 - 2026-12-13

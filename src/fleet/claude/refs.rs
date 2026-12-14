@@ -9,6 +9,16 @@
 //! [`Refs`] is built once per file and then extended with the lines appended since, like
 //! [`super::chain::Index`], so a big transcript is read in full once per agent process. This only
 //! says what a transcript names; whether such a file may be sent is `agent::files`'s call.
+//!
+//! Claude Code only appends to a transcript (a rewind or compaction adds rows and leaves the old
+//! ones in the file), so a reference once read stays: a file a dead branch named still opens,
+//! which is what the session did name. A file that shrinks or is replaced (another inode) is read
+//! again from the start; one rewritten in place at the same or a larger size is not noticed, and
+//! its old references stay until the agent restarts.
+//!
+//! Memory is bounded: each file keeps at most [`MAX_REF_BYTES`] of paths (free text stops adding
+//! at [`MAX_TEXT_BYTES`]), and the cache drops the least recently used files past
+//! [`CACHE_FILES`] files or [`MAX_CACHE_BYTES`] bytes, never those of the session being read.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -18,19 +28,24 @@ use std::sync::{Arc, LazyLock, Mutex};
 use serde_json::Value;
 
 /// Transcript files whose references are kept in memory (a session and its subagents count one
-/// each); the least recently used goes first.
-const CACHE_FILES: usize = 128;
-/// References taken from free text (not tool inputs) per file: a session that printed a huge
-/// listing stops adding them there.
-const MAX_TEXT_REFS: usize = 100_000;
+/// each); the least recently used goes first. Well above one session's files
+/// (1 + [`MAX_SUBAGENTS`]), so reading a session never drops its own.
+const CACHE_FILES: usize = 4 * (MAX_SUBAGENTS + 1);
+/// Path bytes kept per file, from anywhere.
+const MAX_REF_BYTES: usize = 4 << 20;
+/// Path bytes taken from free text (not tool inputs) per file: a session that printed a huge
+/// listing stops adding them there, while its tool calls still count.
+const MAX_TEXT_BYTES: usize = 2 << 20;
+/// Path bytes kept by the whole cache (at least one whole session's worth).
+const MAX_CACHE_BYTES: usize = 192 << 20;
 /// Longer whitespace-separated tokens are not looked at (base64, minified code).
 const MAX_TOKEN: usize = 512;
 /// The longest quoted path (it may hold spaces).
 const MAX_QUOTED: usize = 1024;
 /// The longest path kept.
 const MAX_PATH: usize = 4096;
-/// Most subagent transcripts of one session looked at.
-const MAX_SUBAGENTS: usize = 200;
+/// Most subagent transcripts of one session looked at (the newest).
+const MAX_SUBAGENTS: usize = 32;
 
 /// What one transcript file refers to.
 #[derive(Default)]
@@ -45,7 +60,9 @@ pub struct Refs {
     pages: HashMap<PathBuf, Vec<PathBuf>>,
     /// The HTML pages in `relative`, by relative folder (`""` for the folder itself).
     relative_pages: HashMap<String, Vec<String>>,
-    text_refs: usize,
+    /// Path bytes kept, in all and from free text.
+    bytes: usize,
+    text_bytes: usize,
 }
 
 impl Refs {
@@ -84,6 +101,11 @@ impl Refs {
     /// Bytes read so far.
     pub fn indexed_to(&self) -> u64 {
         self.indexed_to
+    }
+
+    /// Path bytes kept.
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     /// Whether this transcript names the file at `p` (absolute, folded), directly or relative to
@@ -201,7 +223,7 @@ impl Refs {
             return;
         }
         for p in paths_in_text(text) {
-            if self.text_refs >= MAX_TEXT_REFS {
+            if self.text_bytes >= MAX_TEXT_BYTES {
                 return;
             }
             self.add(&p, at, true);
@@ -211,10 +233,10 @@ impl Refs {
     /// Keep the reference `raw` (as written), resolved per `at`.
     fn add(&mut self, raw: &str, at: &Base, from_text: bool) {
         let r = clean(raw.trim());
-        if r.is_empty() || r.len() > MAX_PATH || r.contains('\0') {
+        if r.is_empty() || r.len() > MAX_PATH || r.contains('\0') || self.bytes >= MAX_REF_BYTES {
             return;
         }
-        let before = self.files.len() + self.relative.len();
+        let before = self.bytes;
         let abs = if r.starts_with('/') {
             Some(fold(Path::new(&r)))
         } else if r == "~" || r.starts_with("~/") {
@@ -226,10 +248,14 @@ impl Refs {
                     let (dir, _) = rel.rsplit_once('/').unwrap_or(("", &rel));
                     let pages = self.relative_pages.entry(dir.to_owned()).or_default();
                     if !pages.contains(&rel) {
+                        self.bytes += rel.len();
                         pages.push(rel.clone());
                     }
                 }
-                self.relative.insert(rel);
+                let len = rel.len();
+                if self.relative.insert(rel) {
+                    self.bytes += len;
+                }
             }
             at.cwd.map(|c| fold(&c.join(&r)))
         };
@@ -238,14 +264,18 @@ impl Refs {
                 if let Some(dir) = abs.parent() {
                     let pages = self.pages.entry(dir.to_path_buf()).or_default();
                     if !pages.contains(&abs) {
+                        self.bytes += abs.as_os_str().len();
                         pages.push(abs.clone());
                     }
                 }
             }
-            self.files.insert(abs);
+            let len = abs.as_os_str().len();
+            if self.files.insert(abs) {
+                self.bytes += len;
+            }
         }
         if from_text {
-            self.text_refs += self.files.len() + self.relative.len() - before;
+            self.text_bytes += self.bytes - before;
         }
     }
 }
@@ -422,41 +452,72 @@ fn ident(_: &std::fs::Metadata) -> (u64, u64) {
 
 #[derive(Default)]
 struct Cache {
-    files: HashMap<PathBuf, (Arc<Mutex<Refs>>, u64)>,
+    /// Each file's references, when last used, and their path bytes then.
+    files: HashMap<PathBuf, (Arc<Mutex<Refs>>, u64, usize)>,
     tick: u64,
 }
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
 
+fn cache() -> std::sync::MutexGuard<'static, Cache> {
+    CACHE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 fn cached(path: &Path) -> Arc<Mutex<Refs>> {
-    let mut c = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut c = cache();
     c.tick += 1;
     let tick = c.tick;
-    if let Some((r, used)) = c.files.get_mut(path) {
+    if let Some((r, used, _)) = c.files.get_mut(path) {
         *used = tick;
         return r.clone();
     }
-    if c.files.len() >= CACHE_FILES {
-        if let Some(oldest) = c
+    let r = Arc::new(Mutex::new(Refs::default()));
+    c.files.insert(path.to_path_buf(), (r.clone(), tick, 0));
+    r
+}
+
+/// Note `path`'s size, then drop the least recently used files past [`CACHE_FILES`] or
+/// [`MAX_CACHE_BYTES`], except those in `keep`.
+fn settle(path: &Path, bytes: usize, keep: &[PathBuf]) {
+    let mut c = cache();
+    if let Some(e) = c.files.get_mut(path) {
+        e.2 = bytes;
+    }
+    loop {
+        let total: usize = c.files.values().map(|e| e.2).sum();
+        if c.files.len() <= CACHE_FILES && total <= MAX_CACHE_BYTES {
+            return;
+        }
+        let Some(oldest) = c
             .files
             .iter()
-            .min_by_key(|(_, (_, used))| *used)
+            .filter(|(p, _)| p.as_path() != path && !keep.contains(p))
+            .min_by_key(|(_, e)| e.1)
             .map(|(p, _)| p.clone())
-        {
-            c.files.remove(&oldest);
-        }
+        else {
+            return;
+        };
+        c.files.remove(&oldest);
     }
-    let r = Arc::new(Mutex::new(Refs::default()));
-    c.files.insert(path.to_path_buf(), (r.clone(), tick));
-    r
 }
 
 /// `path`'s references, brought up to date with what was appended.
 pub fn open(path: &Path, home: Option<&Path>) -> std::io::Result<Arc<Mutex<Refs>>> {
+    open_keeping(path, home, &[])
+}
+
+fn open_keeping(
+    path: &Path,
+    home: Option<&Path>,
+    keep: &[PathBuf],
+) -> std::io::Result<Arc<Mutex<Refs>>> {
     let r = cached(path);
-    r.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .update(path, home)?;
+    let bytes = {
+        let mut g = r.lock().unwrap_or_else(|p| p.into_inner());
+        g.update(path, home)?;
+        g.bytes()
+    };
+    settle(path, bytes, keep);
     Ok(r)
 }
 
@@ -481,16 +542,23 @@ impl SessionRefs {
     pub fn of(main: &Path, cwds: &[String], home: Option<&Path>) -> SessionRefs {
         let mut paths = vec![main.to_path_buf()];
         if let Ok(rd) = std::fs::read_dir(super::transcript::subagent_dir(main)) {
-            let mut subs: Vec<PathBuf> = rd
+            let mut subs: Vec<(std::time::SystemTime, PathBuf)> = rd
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| super::transcript::subagent_id(p).is_some())
+                .map(|p| {
+                    let modified = p.metadata().and_then(|m| m.modified());
+                    (modified.unwrap_or(std::time::UNIX_EPOCH), p)
+                })
                 .collect();
-            subs.sort();
-            subs.truncate(MAX_SUBAGENTS);
-            paths.extend(subs);
+            // The newest first.
+            subs.sort_by(|a, b| b.cmp(a));
+            paths.extend(subs.into_iter().take(MAX_SUBAGENTS).map(|(_, p)| p));
         }
-        let files = paths.iter().filter_map(|p| open(p, home).ok()).collect();
+        let files = paths
+            .iter()
+            .filter_map(|p| open_keeping(p, home, &paths).ok())
+            .collect();
         let cwds = cwds
             .iter()
             .filter(|c| !c.is_empty())
@@ -685,6 +753,57 @@ mod tests {
         assert!(s.names(Path::new("/w/main.md")));
         assert!(s.names(Path::new("/w/sub.md")));
         assert!(!s.names(Path::new("/w/no.md")));
+    }
+
+    #[test]
+    fn a_session_with_many_subagents_keeps_its_own_index() {
+        let d = tempfile::tempdir().unwrap();
+        let main = d.path().join("s.jsonl");
+        std::fs::write(&main, write_tool("/w", "/w/main.md")).unwrap();
+        let subs = super::super::transcript::subagent_dir(&main);
+        std::fs::create_dir_all(&subs).unwrap();
+        for i in 0..MAX_SUBAGENTS + 8 {
+            let f = subs.join(format!("agent-a{i}.jsonl"));
+            std::fs::write(f, write_tool("/w", &format!("/w/sub{i}.md"))).unwrap();
+        }
+        let first = SessionRefs::of(&main, &[], None);
+        assert_eq!(first.files.len(), MAX_SUBAGENTS + 1);
+        assert!(first.names(Path::new("/w/main.md")));
+        let again = SessionRefs::of(&main, &[], None);
+        // The same index, not one built again.
+        assert!(Arc::ptr_eq(&first.files[0], &again.files[0]));
+        assert!(cache().files.contains_key(&main));
+    }
+
+    #[test]
+    fn a_files_references_are_capped_in_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("s.jsonl");
+        let mut f = std::fs::File::create(&t).unwrap();
+        // About 3 MiB of paths in text: more than free text may add.
+        let line: String = (0..2_000)
+            .map(|i| format!("/w/some/long/folder/name/file-{i:05}.md "))
+            .collect();
+        for i in 0..80 {
+            let text = line.replace("/w/", &format!("/w{i}/"));
+            f.write_all(text_row("assistant", "/w", &text).as_bytes())
+                .unwrap();
+        }
+        // A tool call after that still counts.
+        f.write_all(write_tool("/w", "/w/late.md").as_bytes())
+            .unwrap();
+        drop(f);
+        let r = open(&t, None).unwrap();
+        let r = r.lock().unwrap();
+        assert!(
+            r.bytes() <= MAX_TEXT_BYTES + 2 * MAX_PATH + 64,
+            "{}",
+            r.bytes()
+        );
+        assert!(r.bytes() >= MAX_TEXT_BYTES);
+        assert!(r.names(Path::new("/w/late.md"), &[]));
+        assert!(r.names(Path::new("/w0/some/long/folder/name/file-00000.md"), &[]));
+        assert!(!r.names(Path::new("/w79/some/long/folder/name/file-01999.md"), &[]));
     }
 
     #[test]
