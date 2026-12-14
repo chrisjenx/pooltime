@@ -28,6 +28,11 @@
   logins and cookies. See
   [docs/fleet.md](docs/fleet.md#files-from-remote-sessions).
 
+- Fleet agent: the cache of what named HTML pages and stylesheets refer to also stops at 64 MB of
+  paths (it kept up to 256 files whatever their size), dropping the least recently used first, and
+  a page rewritten at the same size with its old modification time set back (`touch -r`) is read
+  again (its change time is now part of the cache key).
+
 ## 1.11.0 - 2026-12-13
 
 ### Added
