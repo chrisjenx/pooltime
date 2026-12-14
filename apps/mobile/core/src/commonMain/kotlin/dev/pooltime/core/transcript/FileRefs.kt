@@ -255,6 +255,11 @@ fun sensitivePath(path: String): Boolean {
     // Environment and Terraform state files, shell histories, cloud credentials.
     if (name.endsWith(".env") || ".tfstate" in name || name.endsWith(".tfvars") || name.endsWith("_history")) return true
     if (name.endsWith(".json") && (name.startsWith("credentials") || "service-account" in name || "firebase-adminsdk" in name)) return true
+    // Password managers' exports.
+    val csv = name.endsWith(".csv")
+    if ("bitwarden" in name && "export" in name) return true
+    if (csv && ("passwords" in name || "lastpass" in name || "1password" in name)) return true
+    if ("keepass" in name && (csv || name.endsWith(".xml"))) return true
     if (HARMLESS_SUFFIX.any { name.endsWith(it) }) return false
     return name in SENSITIVE_NAMES || name.startsWith(".env.")
 }

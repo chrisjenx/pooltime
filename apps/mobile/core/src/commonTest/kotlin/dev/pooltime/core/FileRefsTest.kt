@@ -120,10 +120,13 @@ class FileRefsTest {
             "/r/old.agilekeychain/data/default/contents.js", "/r/x.opvault/default/profile.js", "/r/office.ovpn", "/r/putty.ppk",
             "/r/public.asc", "/r/secret.gpg", "/r/AuthKey_ABC.p8", "/r/profile/logins.json", "/r/profile/key4.db",
             "/r/Chrome/Default/Login Data", "/r/Chrome/Default/Cookies", "/r/firefox/cookies.sqlite",
+            "/r/bitwarden_export_20261213.json", "/r/Bitwarden-Export.csv", "/r/my_passwords.csv", "/r/lastpass_vault.csv",
+            "/r/1Password-export.csv", "/r/keepass-db.csv", "/r/KeePass-export.xml",
         )) assertTrue(dev.pooltime.core.transcript.sensitivePath(p), p)
         for (p in listOf(
             "/r/.env.example", "/r/.env.sample", "/r/.env.template", "/r/src/key.rs", "/r/design/checkout.html", "/r/.github/config.yml",
             "/r/env.md", "/r/credentials.md", "/r/docs/service-account.md", "/r/history.txt", "/r/cookies.md", "/r/app.js",
+            "/r/bitwarden.md", "/r/docs/export.csv", "/r/passwords.md", "/r/lastpass.txt", "/r/1password.md", "/r/keepass.md", "/r/sitemap.xml",
         )) {
             assertFalse(dev.pooltime.core.transcript.sensitivePath(p), p)
         }

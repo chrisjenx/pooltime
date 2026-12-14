@@ -499,11 +499,13 @@ static HEAVY_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4
 /// assets come in a burst, and each would otherwise run `claude agents --json --all`.
 const FILE_LIST_TTL: Duration = Duration::from_secs(3);
 const TRANSCRIPT_PATH_TTL: Duration = Duration::from_secs(60);
+/// How long a session id without a transcript here is remembered as such.
+const NO_TRANSCRIPT_TTL: Duration = Duration::from_secs(5);
 /// By Claude config dir (and session id).
 type FileSessions = HashMap<PathBuf, (Instant, Vec<crate::fleet::proto::SessionInfo>)>;
 static FILE_SESSIONS: std::sync::LazyLock<Mutex<FileSessions>> =
     std::sync::LazyLock::new(Default::default);
-type TranscriptPaths = HashMap<(PathBuf, String), (Instant, PathBuf)>;
+type TranscriptPaths = HashMap<(PathBuf, String), (Instant, Option<PathBuf>)>;
 static TRANSCRIPT_PATHS: std::sync::LazyLock<Mutex<TranscriptPaths>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -528,24 +530,29 @@ async fn sessions_for_files(
 }
 
 /// The transcript of `session_id`, as found at most [`TRANSCRIPT_PATH_TTL`] ago (while it is
-/// still there), or `None` when this machine has none.
+/// still there), or `None` when this machine has none (remembered for [`NO_TRANSCRIPT_TTL`], so
+/// an unknown id doesn't list the sessions on every request).
 async fn transcript_for_files(cli: &ClaudeCli, session_id: &str) -> Option<PathBuf> {
     let key = (cli.resolved_config_dir(), session_id.to_owned());
+    let fresh = |at: &Instant, path: &Option<PathBuf>| match path {
+        Some(p) => at.elapsed() < TRANSCRIPT_PATH_TTL && p.is_file(),
+        None => at.elapsed() < NO_TRANSCRIPT_TTL,
+    };
     {
         let c = TRANSCRIPT_PATHS.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((at, path)) = c.get(&key) {
-            if at.elapsed() < TRANSCRIPT_PATH_TTL && path.is_file() {
-                return Some(path.clone());
+            if fresh(at, path) {
+                return path.clone();
             }
         }
     }
-    let path = cli.transcript_file(session_id, None).await.ok()?;
+    let path = cli.transcript_file(session_id, None).await.ok();
     let mut c = TRANSCRIPT_PATHS.lock().unwrap_or_else(|p| p.into_inner());
-    c.retain(|_, (at, _)| at.elapsed() < TRANSCRIPT_PATH_TTL);
+    c.retain(|_, (at, path)| fresh(at, path));
     if c.len() < 256 {
         c.insert(key, (Instant::now(), path.clone()));
     }
-    Some(path)
+    path
 }
 
 async fn execute(

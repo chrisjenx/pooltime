@@ -5,6 +5,7 @@
 //! never its home, hidden folders or Claude config dir at large, and never a credentials file
 //! (keys, `.env`, `.ssh/`, …) wherever it is.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use super::config::{expand_home, AgentConfig};
@@ -193,13 +194,26 @@ const SENSITIVE_EXT: [&str; 11] = [
 /// Password-manager bundles (folders), never sent from.
 const SENSITIVE_BUNDLES: [&str; 2] = [".agilekeychain", ".opvault"];
 
+/// Whether the (lowercase) file name `name` looks like a password manager's export:
+/// `*bitwarden*export*`, `*passwords*.csv`, `*lastpass*.csv`, `*1password*.csv`, `*keepass*.csv`
+/// or `*keepass*.xml`.
+fn password_export(name: &str) -> bool {
+    let csv = name.ends_with(".csv");
+    (name.contains("bitwarden") && name.contains("export"))
+        || (csv
+            && (name.contains("passwords")
+                || name.contains("lastpass")
+                || name.contains("1password")))
+        || (name.contains("keepass") && (csv || name.ends_with(".xml")))
+}
+
 /// Whether `p` names (or lies in) a credentials file or folder: a component in
 /// [`SENSITIVE_DIRS`] or ending in one of [`SENSITIVE_BUNDLES`], a file name in
 /// [`SENSITIVE_NAMES`] or `.env.*`, a key, certificate or vault ([`SENSITIVE_EXT`], `id_rsa*`,
 /// `id_ed25519*`, `id_ecdsa*`, `*.keychain*`), an environment or Terraform state file (`*.env`,
 /// `*.tfstate*`, `*.tfvars`), a cloud credentials file (`credentials*.json`,
-/// `*service-account*.json`, `*firebase-adminsdk*.json`), a shell history (`*_history`), or a
-/// git repo's `config`. Case is ignored, as on macOS's file system.
+/// `*service-account*.json`, `*firebase-adminsdk*.json`), a shell history (`*_history`), a
+/// password manager's export ([`password_export`]), or a git repo's `config`. Case is ignored, as on macOS's file system.
 pub fn sensitive(p: &Path) -> bool {
     let names: Vec<String> = p
         .components()
@@ -235,7 +249,8 @@ pub fn sensitive(p: &Path) -> bool {
         || (json
             && (name.starts_with("credentials")
                 || name.contains("service-account")
-                || name.contains("firebase-adminsdk")));
+                || name.contains("firebase-adminsdk")))
+        || password_export(name);
     secret_name || key || (in_git && name == "config")
 }
 
@@ -314,9 +329,16 @@ const ASSET_EXT: [&str; 26] = [
 ];
 /// The largest page (and stylesheet) read for the assets it refers to.
 const MAX_PAGE: u64 = 2 << 20;
-/// Most references taken from one page or stylesheet, and most stylesheets of a page looked into.
-const MAX_PAGE_REFS: usize = 500;
-const MAX_STYLESHEETS: usize = 20;
+/// Most references taken from one page or stylesheet.
+const MAX_PAGE_REFS: usize = 2_000;
+/// The longest URL taken from a page or stylesheet (a longer one is skipped, and no search for
+/// where a value ends goes further).
+const MAX_URL: usize = 2 << 10;
+/// Most named pages, and most stylesheets, looked into for one request (nearest pages first).
+const MAX_PAGES: usize = 32;
+const MAX_STYLESHEETS: usize = 64;
+/// Pages and stylesheets whose parsed references are kept.
+const PARSED_FILES: usize = 256;
 
 /// The content of the regular file at `path` (`~/…` meaning this machine's home) when it lies
 /// under one of `roots` (symlinks resolved on both sides), is not [`sensitive`], and is at most
@@ -430,17 +452,37 @@ fn asset_of_named_page(
     if !place(real) {
         return false;
     }
-    let matches = |cand: &Path| cand == real || cand.canonicalize().is_ok_and(|c| c == real);
-    // Pages named in the folders above the file as asked for, and above where it really is.
-    let mut dirs: Vec<&Path> = lex.ancestors().skip(1).take(MAX_ASSET_DEPTH).collect();
-    dirs.extend(real.ancestors().skip(1).take(MAX_ASSET_DEPTH));
-    let mut seen: Vec<PathBuf> = Vec::new();
-    for dir in dirs {
+    // A reference matches as written, or (only when it has the same name) where it leads.
+    let names = [lex.file_name(), real.file_name()];
+    let matches = |cand: &Path| {
+        cand == real
+            || cand == lex
+            || (names.contains(&cand.file_name()) && cand.canonicalize().is_ok_and(|c| c == real))
+    };
+    // Pages named in the folders above the file as asked for, and above where it really is,
+    // nearest first.
+    let mut dirs: Vec<&Path> = Vec::new();
+    for (a, b) in lex
+        .ancestors()
+        .skip(1)
+        .zip(real.ancestors().skip(1))
+        .take(MAX_ASSET_DEPTH)
+    {
+        dirs.push(a);
+        dirs.push(b);
+    }
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut pages = 0usize;
+    let mut sheets = 0usize;
+    'dirs: for dir in dirs {
         for page in s.refs.pages_in(dir) {
-            if seen.contains(&page) {
+            if !seen.insert(page.clone()) {
                 continue;
             }
-            seen.push(page.clone());
+            if pages >= MAX_PAGES {
+                break 'dirs;
+            }
+            pages += 1;
             let Some((rp, folder)) = sendable_page(&page, place) else {
                 continue;
             };
@@ -451,19 +493,18 @@ fn asset_of_named_page(
             if below.components().count() > MAX_ASSET_DEPTH || !plain(below) {
                 continue;
             }
-            let Some(html) = read_small(&rp) else {
+            let Some(refs) = parsed_urls(&rp, false) else {
                 continue;
             };
-            let refs = urls_in(&html, &folder);
             if refs.iter().any(|r| matches(r)) {
                 return true;
             }
             // A stylesheet the page names brings what it refers to (relative to itself).
-            for css in refs
-                .iter()
-                .filter(|r| ext_of(r) == "css")
-                .take(MAX_STYLESHEETS)
-            {
+            for css in refs.iter().filter(|r| ext_of(r) == "css") {
+                if sheets >= MAX_STYLESHEETS {
+                    break 'dirs;
+                }
+                sheets += 1;
                 let Ok(css_real) = css.canonicalize() else {
                     continue;
                 };
@@ -473,17 +514,68 @@ fn asset_of_named_page(
                 if !inside || !place(&css_real) || guard(&css_real, "").is_err() {
                     continue;
                 }
-                let Some(sheet) = read_small(&css_real) else {
-                    continue;
-                };
-                let base = css_real.parent().unwrap_or(&folder);
-                if css_urls(&sheet, base).iter().any(|r| matches(r)) {
+                if parsed_urls(&css_real, true).is_some_and(|u| u.iter().any(|r| matches(r))) {
                     return true;
                 }
             }
         }
     }
     false
+}
+
+/// Which version of a file parsed references belong to: (dev, inode, mtime s, mtime ns, length).
+type Version = (u64, u64, i64, i64, u64);
+
+fn version(meta: &std::fs::Metadata) -> Version {
+    use std::os::unix::fs::MetadataExt;
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.len(),
+    )
+}
+
+/// Parsed references by resolved path and whether it was read as a stylesheet: the version, the
+/// references, and when last used.
+type Parsed = HashMap<(PathBuf, bool), (Version, std::sync::Arc<Vec<PathBuf>>, u64)>;
+static PARSED: std::sync::LazyLock<std::sync::Mutex<(Parsed, u64)>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The local files the page (or, for `css`, the stylesheet) at `real` (resolved) refers to
+/// ([`urls_in`], [`css_urls`]), parsed once per version of the file.
+fn parsed_urls(real: &Path, css: bool) -> Option<std::sync::Arc<Vec<PathBuf>>> {
+    let key = (real.to_path_buf(), css);
+    let now = version(&std::fs::metadata(real).ok()?);
+    {
+        let mut g = PARSED.lock().unwrap_or_else(|p| p.into_inner());
+        g.1 += 1;
+        let tick = g.1;
+        if let Some((v, urls, used)) = g.0.get_mut(&key) {
+            if *v == now {
+                *used = tick;
+                return Some(urls.clone());
+            }
+        }
+    }
+    let (text, meta) = read_small(real)?;
+    let base = real.parent()?;
+    let urls = std::sync::Arc::new(if css {
+        css_urls(&text, base)
+    } else {
+        urls_in(&text, base)
+    });
+    let mut g = PARSED.lock().unwrap_or_else(|p| p.into_inner());
+    g.1 += 1;
+    let tick = g.1;
+    if g.0.len() >= PARSED_FILES && !g.0.contains_key(&key) {
+        if let Some(oldest) = g.0.iter().min_by_key(|(_, e)| e.2).map(|(k, _)| k.clone()) {
+            g.0.remove(&oldest);
+        }
+    }
+    g.0.insert(key, (version(&meta), urls.clone(), tick));
+    Some(urls)
 }
 
 /// The named page `page`, resolved, with its folder, when it may be sent itself: not sensitive,
@@ -500,7 +592,7 @@ fn sendable_page(page: &Path, place: &dyn Fn(&Path) -> bool) -> Option<(PathBuf,
 /// The text of the regular file at `real` (resolved) when it is at most [`MAX_PAGE`], opened as
 /// [`read`] opens files: no final symlink followed, no pipe waited on, and only when the open
 /// file really is `real`.
-fn read_small(real: &Path) -> Option<String> {
+fn read_small(real: &Path) -> Option<(String, std::fs::Metadata)> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
@@ -514,116 +606,174 @@ fn read_small(real: &Path) -> Option<String> {
     }
     let mut bytes = Vec::new();
     file.take(MAX_PAGE).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Some((String::from_utf8_lossy(&bytes).into_owned(), meta))
 }
 
 /// The local files a page's markup refers to (`src`, `href`, `poster`, `srcset` and CSS `url(…)`
 /// in inline styles), as paths: relative ones joined to `base` (the page's folder), absolute and
 /// `file://` ones as they are, `.` and `..` folded. Web links, `data:`, anchors and the like are
-/// left out.
+/// left out, as are values longer than [`MAX_URL`]; at most [`MAX_PAGE_REFS`] are kept. Linear in
+/// the page's length: no search for where a value ends goes past [`MAX_URL`] or the start of the
+/// next attribute.
 fn urls_in(html: &str, base: &Path) -> Vec<PathBuf> {
     let lower = html.to_ascii_lowercase();
-    let mut out: Vec<PathBuf> = Vec::new();
+    let mut out = Urls::default();
     for attr in ["src", "href", "poster", "srcset"] {
         let mut from = 0;
         while let Some(i) = lower[from..].find(attr).map(|i| i + from) {
             from = i + attr.len();
-            let before = lower[..i].chars().next_back();
-            if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            let before = lower[..i].bytes().next_back();
+            if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_') {
                 continue;
             }
-            let rest = &html[from..];
-            let trimmed = rest.trim_start();
-            let Some(value) = trimmed.strip_prefix('=') else {
+            let mut at = skip_space(html, from);
+            if html.as_bytes().get(at) != Some(&b'=') {
                 continue;
-            };
-            let value = value.trim_start();
-            let v = match value.chars().next() {
-                Some(q @ ('"' | '\'')) => value[1..].split(q).next().unwrap_or(""),
-                _ => value
-                    .split(|c: char| c.is_whitespace() || c == '>')
-                    .next()
-                    .unwrap_or(""),
+            }
+            at = skip_space(html, at + 1);
+            let v = match html.as_bytes().get(at) {
+                Some(&q @ (b'"' | b'\'')) => {
+                    // Up to the closing quote, or another tag (a missing quote).
+                    match ends_within(html, at + 1, |c| c == q || c == b'<' || c == b'>') {
+                        Some(end) if html.as_bytes()[end] == q => &html[at + 1..end],
+                        _ => continue,
+                    }
+                }
+                Some(_) => {
+                    // Unquoted: up to a space, the tag's end, or anything that starts another
+                    // attribute or value.
+                    let end = ends_within(html, at, |c| {
+                        c.is_ascii_whitespace()
+                            || matches!(c, b'>' | b'<' | b'=' | b'"' | b'\'' | b'`')
+                    })
+                    .unwrap_or(html.len());
+                    if end - at > MAX_URL {
+                        continue;
+                    }
+                    &html[at..end]
+                }
+                None => break,
             };
             if attr == "srcset" {
                 for part in v.split(',') {
                     if let Some(u) = part.split_whitespace().next() {
-                        push_url(&mut out, u, base);
+                        out.push(u, base);
                     }
                 }
             } else {
-                push_url(&mut out, v, base);
+                out.push(v, base);
             }
-            if out.len() >= MAX_PAGE_REFS {
-                return out;
+            if out.full() {
+                return out.list;
             }
         }
     }
-    out.extend(css_urls(html, base));
-    out.truncate(MAX_PAGE_REFS);
-    out
+    css_urls_into(&mut out, html, &lower, base);
+    out.list
 }
 
-/// The local files CSS `url(…)`s in `css` refer to, relative to `base`.
+/// The local files CSS `url(…)`s in `css` refer to, relative to `base` ([`urls_in`]'s limits).
 fn css_urls(css: &str, base: &Path) -> Vec<PathBuf> {
-    let lower = css.to_ascii_lowercase();
-    let mut out = Vec::new();
+    let mut out = Urls::default();
+    css_urls_into(&mut out, css, &css.to_ascii_lowercase(), base);
+    out.list
+}
+
+fn css_urls_into(out: &mut Urls, css: &str, lower: &str, base: &Path) {
     let mut from = 0;
-    while let Some(i) = lower[from..].find("url(").map(|i| i + from) {
-        from = i + 4;
-        let Some(end) = css[from..].find(')') else {
+    while !out.full() {
+        let Some(i) = lower[from..].find("url(").map(|i| i + from) else {
             break;
         };
-        let v = css[from..from + end]
+        from = i + 4;
+        // Up to the closing parenthesis, not past the next `url(` or the rule's end.
+        let Some(end) = ends_within(css, from, |c| {
+            matches!(c, b')' | b'(' | b'\n' | b';' | b'{' | b'}')
+        }) else {
+            continue;
+        };
+        if css.as_bytes()[end] != b')' {
+            continue;
+        }
+        let v = css[from..end]
             .trim()
             .trim_matches(|c| c == '"' || c == '\'');
-        push_url(&mut out, v, base);
-        if out.len() >= MAX_PAGE_REFS {
-            break;
-        }
+        out.push(v, base);
     }
-    out
 }
 
-/// Keep the local reference `url` (relative to `base`) as a path.
-fn push_url(out: &mut Vec<PathBuf>, url: &str, base: &Path) {
-    let u = url.trim();
-    let lower = u.to_ascii_lowercase();
-    if u.is_empty()
-        || u.starts_with('#')
-        || u.starts_with("//")
-        || lower.starts_with("data:")
-        || lower.starts_with("blob:")
-    {
-        return;
+/// The index of the first byte from `from` on for which `stop` holds, looking at most
+/// [`MAX_URL`] bytes ahead. `stop` only ever holds for ASCII bytes, so the index is a character
+/// boundary.
+fn ends_within(s: &str, from: usize, stop: impl Fn(u8) -> bool) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let to = bytes.len().min(from.saturating_add(MAX_URL + 1));
+    bytes
+        .get(from..to)?
+        .iter()
+        .position(|&c| stop(c))
+        .map(|i| from + i)
+}
+
+/// `from` past any ASCII white space (at most [`MAX_URL`] bytes of it).
+fn skip_space(s: &str, from: usize) -> usize {
+    ends_within(s, from, |c| !c.is_ascii_whitespace()).unwrap_or(s.len())
+}
+
+/// The local references found so far, each once.
+#[derive(Default)]
+struct Urls {
+    list: Vec<PathBuf>,
+    seen: HashSet<PathBuf>,
+}
+
+impl Urls {
+    fn full(&self) -> bool {
+        self.list.len() >= MAX_PAGE_REFS
     }
-    let (u, absolute) = match u.strip_prefix("file://") {
-        Some(rest) => (rest, true),
-        None => {
-            let scheme = u.split_once(':').map(|(s, _)| s);
-            if scheme.is_some_and(|s| {
-                !s.is_empty()
-                    && !s.contains('/')
-                    && s.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-            }) {
-                return;
-            }
-            (u, u.starts_with('/'))
+
+    /// Keep the local reference `url` (relative to `base`) as a path.
+    fn push(&mut self, url: &str, base: &Path) {
+        let u = url.trim();
+        if u.is_empty() || u.len() > MAX_URL || self.full() {
+            return;
         }
-    };
-    let u = u.split(['#', '?']).next().unwrap_or("").replace("%20", " ");
-    if u.is_empty() {
-        return;
-    }
-    let p = if absolute {
-        PathBuf::from(&u)
-    } else {
-        base.join(&u)
-    };
-    let p = crate::fleet::claude::refs::fold(&p);
-    if !out.contains(&p) {
-        out.push(p);
+        let lower = u.to_ascii_lowercase();
+        if u.starts_with('#')
+            || u.starts_with("//")
+            || lower.starts_with("data:")
+            || lower.starts_with("blob:")
+        {
+            return;
+        }
+        let (u, absolute) = match u.strip_prefix("file://") {
+            Some(rest) => (rest, true),
+            None => {
+                let scheme = u.split_once(':').map(|(s, _)| s);
+                if scheme.is_some_and(|s| {
+                    !s.is_empty()
+                        && !s.contains('/')
+                        && s.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                }) {
+                    return;
+                }
+                (u, u.starts_with('/'))
+            }
+        };
+        let u = u.split(['#', '?']).next().unwrap_or("").replace("%20", " ");
+        if u.is_empty() {
+            return;
+        }
+        let p = if absolute {
+            PathBuf::from(&u)
+        } else {
+            base.join(&u)
+        };
+        let p = crate::fleet::claude::refs::fold(&p);
+        if self.seen.insert(p.clone()) {
+            self.list.push(p);
+        }
     }
 }
 
@@ -1328,7 +1478,14 @@ mod tests {
     }
 
     /// The credentials, vaults, histories and browser-profile files added for session grants.
-    const MORE_SENSITIVE: [&str; 33] = [
+    const MORE_SENSITIVE: [&str; 40] = [
+        "bitwarden_export_20261213.json",
+        "Bitwarden-Export.csv",
+        "my_passwords.csv",
+        "lastpass_vault.csv",
+        "1Password-export.csv",
+        "keepass-db.csv",
+        "KeePass-export.xml",
         "prod.env",
         "Staging.ENV",
         ".envrc",
@@ -1385,6 +1542,13 @@ mod tests {
             "logins.ts",
             "tfvars.md",
             "app.js",
+            "bitwarden.md",
+            "docs/export.csv",
+            "passwords.md",
+            "lastpass.txt",
+            "1password.md",
+            "keepass.md",
+            "sitemap.xml",
         ] {
             assert!(!sensitive(Path::new(f)), "{f}");
         }
@@ -1757,6 +1921,96 @@ mod tests {
         // A page that is gone opens nothing.
         std::fs::remove_file(x.join("x.html")).unwrap();
         assert!(t.read("mocks/proj-1/x/css/site.css").is_err());
+    }
+
+    /// A page of `MAX_PAGE` bytes made of `unit` repeated (`tail` at the end).
+    fn hostile(unit: &str, tail: &str) -> String {
+        let n = (MAX_PAGE as usize - tail.len()) / unit.len();
+        let mut page = unit.repeat(n);
+        page.push_str(tail);
+        page
+    }
+
+    #[test]
+    fn hostile_pages_are_parsed_in_linear_time() {
+        let base = Path::new("/w/site");
+        for (unit, tail) in [
+            ("src=/", ""),
+            ("src=/a", ""),
+            ("src='/a", ""),
+            ("src=\"/a src='/b ", ""),
+            ("src   ", ""),
+            ("url(/a", ")"),
+            ("url('/a", ")"),
+        ] {
+            let page = hostile(unit, tail);
+            let started = std::time::Instant::now();
+            let urls = urls_in(&page, base);
+            let css = css_urls(&page, base);
+            let took = started.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(3),
+                "{unit:?}: {took:?}"
+            );
+            assert!(urls.len() <= MAX_PAGE_REFS && css.len() <= MAX_PAGE_REFS);
+            assert!(
+                urls.iter()
+                    .chain(&css)
+                    .all(|u| u.as_os_str().len() <= MAX_URL + 16),
+                "{unit:?}"
+            );
+        }
+        // Many distinct values stop at the cap.
+        let many: String = (0..50_000).map(|i| format!("<img src=a{i}.png>")).collect();
+        assert_eq!(urls_in(&many, base).len(), MAX_PAGE_REFS);
+        // A value longer than the limit is skipped, quoted or not.
+        let long = "a".repeat(MAX_URL + 1);
+        let page = format!("<img src={long}.png><img src=\"{long}.png\"><style>x{{background:url({long}.png)}}</style>");
+        assert!(urls_in(&page, base).is_empty());
+    }
+
+    #[test]
+    fn a_hostile_named_page_answers_asset_requests_quickly() {
+        let t = Session::new(&["mocks/proj-1/x/x.html"], &[]);
+        let x = with_page(&t);
+        std::fs::write(x.join("x.html"), hostile("src=/a", "")).unwrap();
+        let started = std::time::Instant::now();
+        for _ in 0..3 {
+            assert!(t.read("mocks/proj-1/x/img/logo.png").is_err());
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn many_named_pages_cost_a_bounded_amount_per_request() {
+        let mut named: Vec<String> = vec!["mocks/proj-1/x/x.html".into()];
+        named.extend((0..300).map(|i| format!("mocks/proj-1/x/p{i}.html")));
+        let refs: Vec<&str> = named.iter().map(String::as_str).collect();
+        let t = Session::new(&refs, &[]);
+        let x = with_page(&t);
+        let filler: String = (0..400)
+            .map(|i| format!("<img src=img/f{i}.png>"))
+            .collect();
+        for i in 0..300 {
+            std::fs::write(x.join(format!("p{i}.html")), &filler).unwrap();
+        }
+        let started = std::time::Instant::now();
+        assert!(t.read("mocks/proj-1/x/img/logo.png").is_ok());
+        assert!(t.read("mocks/proj-1/x/img/unused.png").is_err());
+        assert!(t.read("mocks/proj-1/x/img/unused.png").is_err());
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn an_edited_page_is_parsed_again() {
+        let t = Session::new(&["mocks/proj-1/x/x.html"], &[]);
+        let x = with_page(&t);
+        assert!(t.read("mocks/proj-1/x/img/unused.png").is_err());
+        let page = std::fs::read_to_string(x.join("x.html")).unwrap();
+        std::fs::write(x.join("x.html"), page + "<img src=\"img/unused.png\">").unwrap();
+        assert!(t.read("mocks/proj-1/x/img/unused.png").is_ok());
     }
 
     #[test]

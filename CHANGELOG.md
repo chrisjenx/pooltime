@@ -23,7 +23,8 @@
   desktop view, which send no session, get today's behaviour. The agent and the app also refuse
   more credentials files everywhere: `*.env`, `.envrc`, `.dev.vars`, Terraform state and
   variables, cloud credentials JSON, `.pgpass`, shell histories, password vaults (`*.kdbx`,
-  `*.1pux`, 1Password bundles), `*.ovpn`, `*.ppk`, `*.asc`, `*.gpg`, `*.p8`, and browsers' saved
+  `*.1pux`, 1Password bundles) and password managers' exports (Bitwarden, LastPass, 1Password,
+  KeePass, `*passwords*.csv`), `*.ovpn`, `*.ppk`, `*.asc`, `*.gpg`, `*.p8`, and browsers' saved
   logins and cookies. See
   [docs/fleet.md](docs/fleet.md#files-from-remote-sessions).
 

@@ -493,7 +493,9 @@ credentials are never sent or listed: anything in `.ssh`, `.gnupg`, `.aws`, `.az
 `*service-account*.json`, `*firebase-adminsdk*.json`, shell histories (`*_history`), `*.pem`,
 `*.key`, `*.p12`, `*.pfx`, `*.p8`, `*.ppk`, `*.asc`, `*.gpg`, `*.kdbx`, `*.1pux`, `*.ovpn`,
 `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `*.keychain*`, browsers' `logins.json`, `key4.db`,
-`Login Data`, `Cookies` and `cookies.sqlite`, and a repo's `.git/config` (case ignored); they answer
+`Login Data`, `Cookies` and `cookies.sqlite`, password managers' exports (`*bitwarden*export*`,
+`*passwords*.csv`, `*lastpass*.csv`, `*1password*.csv`, `*keepass*.csv` and `.xml`), and a repo's
+`.git/config` (case ignored); they answer
 `refused: sensitive file PATH`. Any other refused file answers `PATH is not under this machine's
 repos, temp folders or session job folders`. Each
 view run uses a new random token in its links. Sessions on the view's own machine keep their
@@ -513,7 +515,10 @@ names, wherever the session put them:
 An HTML page the session names also opens the files it loads itself: the agent reads the page
 (up to 2 MiB) and allows only the local URLs its markup names (`src`, `href`, `poster`, `srcset`,
 and `url(…)` in inline styles), plus the `url(…)`s of a stylesheet the page names (one level; what
-those files name opens nothing more). Such an asset must be of a type a page loads (`css`, `js`,
+those files name opens nothing more). URLs longer than 2 KiB are skipped, at most 2,000 are taken
+from a page or stylesheet, at most the 32 nearest named pages and 64 stylesheets are looked into
+per request, and each page and stylesheet is parsed once per version (it is parsed again when its
+size, time or inode changes). Such an asset must be of a type a page loads (`css`, `js`,
 images, fonts, media, `html`), checked on the name asked for and on the file it really is (a
 `logo.png` that links to `notes.txt` is refused), and really inside the page's folder, at most six
 folders down; `../` out of that folder is refused, and so is a file the page doesn't name, even
