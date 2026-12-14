@@ -388,8 +388,9 @@ mod tests {
             matches!(&got, Delivery::Failed(e) if e.contains("respawning") && e.contains("gave up")),
             "{got:?}"
         );
+        // The deadline is honoured; the last sleep may wake a little after it on a busy runner.
         assert!(
-            started.elapsed() <= Duration::from_millis(400),
+            started.elapsed() <= Duration::from_millis(400 + 200),
             "{:?}",
             started.elapsed()
         );

@@ -10,8 +10,8 @@ use ratatui::Frame;
 
 use super::app::{App, Pointer};
 use super::model::{
-    age, badge_rgb, counts, glyph, pad, pr_cell, pr_tone, row_age, scroll_offset, state_group,
-    state_label, summary, truncate, Entry, Group, Head, PrTone, RowId, ViewMode,
+    age, badge_rgb, counts, done_but_working, glyph, pad, pr_cell, pr_tone, row_age, scroll_offset,
+    state_group, state_label, summary, truncate, Entry, Group, Head, PrTone, RowId, ViewMode,
 };
 use crate::fleet::proto::{FleetSession, PrInfo, SessionState};
 use crate::util::human_bytes;
@@ -50,6 +50,7 @@ fn glyph_style(info: &crate::fleet::proto::SessionInfo) -> Style {
         _ => match info.state {
             SessionState::Blocked => AMBER,
             SessionState::Failed => RED,
+            SessionState::Done if done_but_working(info) => GREY,
             SessionState::Done => GREEN,
             SessionState::Stopped | SessionState::Working | SessionState::Unknown => GREY,
         },

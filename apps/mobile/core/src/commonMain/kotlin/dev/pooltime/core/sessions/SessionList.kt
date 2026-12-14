@@ -35,13 +35,24 @@ fun activityOf(s: FleetSession): ActivityKind? = s.activity?.kind?.takeIf { it !
 fun needsInput(s: FleetSession): Boolean =
     s.state == SessionState.Blocked || (s.state == SessionState.Working && s.status == SessionStatus.Waiting)
 
+/**
+ * Its turn ended (Claude Code says `done`) but work it started (subagents, background shells, MCP
+ * tasks) is still running: that is working.
+ */
+fun doneButWorking(s: FleetSession): Boolean =
+    s.state == SessionState.Done && activityOf(s) == ActivityKind.Background
+
 /** The group a session's state and activity put it in, pins aside. */
 fun stateGroup(s: FleetSession): Group {
     if (needsInput(s)) return Group.NeedsInput
     val activity = activityOf(s)
     return when (s.state) {
         SessionState.Blocked -> Group.NeedsInput
-        SessionState.Done -> if (activity == ActivityKind.Scheduled) Group.Scheduled else Group.Completed
+        SessionState.Done -> when {
+            doneButWorking(s) -> Group.Working
+            activity == ActivityKind.Scheduled -> Group.Scheduled
+            else -> Group.Completed
+        }
         SessionState.Failed, SessionState.Stopped -> Group.Completed
         SessionState.Working, SessionState.Unknown -> when (activity) {
             ActivityKind.Idle -> Group.Idle
@@ -249,6 +260,7 @@ fun stateLabel(s: FleetSession): String = when {
     stateGroup(s) == Group.NeedsInput -> "Needs input"
     stateGroup(s) == Group.Idle -> "Idle"
     stateGroup(s) == Group.Scheduled -> "Scheduled"
+    doneButWorking(s) -> "Working"
     else -> stateWord(s.state)
 }
 
@@ -275,7 +287,12 @@ fun rowAge(s: FleetSession): Long? {
     return finishedOrCreated(s)
 }
 
-private fun finishedOrCreated(s: FleetSession): Long? = when (s.state) {
+private fun finishedOrCreated(s: FleetSession): Long? = when {
+    doneButWorking(s) -> created(s)
+    else -> finishedAt(s)
+}
+
+private fun finishedAt(s: FleetSession): Long? = when (s.state) {
     SessionState.Done, SessionState.Failed, SessionState.Stopped -> s.finishedAt ?: created(s)
     else -> created(s)
 }
@@ -307,19 +324,6 @@ fun prTone(pr: PrInfo): PrTone = when {
 fun prsOf(s: FleetSession): List<PrInfo> =
     s.prs.ifEmpty { listOfNotNull(s.pr?.let { PrInfo(number = it.number, url = it.url, state = it.state) }) }
 
-/** Agent colour names Claude Code uses, as RGB. */
-fun badgeRgb(name: String): Long? = when (name.lowercase()) {
-    "green" -> 0x16a34a
-    "yellow" -> 0xca8a04
-    "pink" -> 0xc46686
-    "blue" -> 0x6a9bcc
-    "red" -> 0xdc2626
-    "purple" -> 0x9333ea
-    "orange" -> 0xea580c
-    "cyan" -> 0x0891b2
-    else -> null
-}
-
 /**
  * Whether the list's dot for [s] moves: the session works now, running a turn (activity active) or
  * waiting on work it started (background). Still for idle, scheduled, waiting and finished sessions.
@@ -327,6 +331,7 @@ fun badgeRgb(name: String): Long? = when (name.lowercase()) {
  */
 fun pulses(s: FleetSession): Boolean {
     if (needsInput(s)) return false
+    if (doneButWorking(s)) return true
     if (s.state != SessionState.Working && s.state != SessionState.Unknown) return false
     return when (activityOf(s)) {
         ActivityKind.Active, ActivityKind.Background -> true

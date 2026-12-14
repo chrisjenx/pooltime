@@ -57,7 +57,6 @@ kotlin {
             implementation(libs.adaptive)
             implementation(libs.adaptive.layout)
             implementation(libs.adaptive.navigation3)
-            implementation(libs.material3.navigation.suite)
             implementation(libs.lifecycle.viewmodel.compose)
             implementation(libs.lifecycle.runtime.compose)
             implementation(project.dependencies.platform(libs.koin.bom))

@@ -96,6 +96,22 @@ pub fn derive(sig: Signals<'_>) -> Option<Activity> {
             ..Activity::default()
         })
     };
+    // Pending background work (subagents, shells, MCP tasks such as a CI watch, kinds this build
+    // does not know) is work however quiet the transcript is.
+    let has_work = !work.is_empty() || (kinds.is_empty() && tasks > 0) || monitors > 0;
+    let background = || {
+        let label = background_label(&work, tasks, !wake.is_empty(), monitors);
+        Some(Activity {
+            kind: ActivityKind::Background,
+            label: if wake.is_empty() {
+                label
+            } else {
+                format!("{label} · {PENDING_WAKE}")
+            },
+            wake_pending: !wake.is_empty(),
+            ..Activity::default()
+        })
+    };
     let scheduled = || {
         Some(Activity {
             kind: ActivityKind::Scheduled,
@@ -108,10 +124,16 @@ pub fn derive(sig: Signals<'_>) -> Option<Activity> {
 
     match state.unwrap_or(SessionState::Unknown) {
         SessionState::Blocked | SessionState::Failed | SessionState::Stopped => None,
-        // Finished for now, but it wakes itself up again (a session-scoped cron dies with the
-        // process, so only a live one counts).
+        // Finished its turn. Background work it started (subagents, shells, MCP tasks) still
+        // counts as work: Claude Code says `done` while they run. Otherwise it is scheduled when
+        // it wakes itself up again (a session-scoped cron dies with the process, so only a live
+        // one counts), or simply finished.
         SessionState::Done => {
-            if alive && !wake.is_empty() {
+            if !alive {
+                None
+            } else if has_work {
+                background()
+            } else if !wake.is_empty() {
                 scheduled()
             } else {
                 None
@@ -143,20 +165,8 @@ pub fn derive(sig: Signals<'_>) -> Option<Activity> {
             if status == Some(SessionStatus::Busy) || tempo == Some("active") {
                 return make(ActivityKind::Active, "working".into(), None);
             }
-            if !work.is_empty() || (kinds.is_empty() && tasks > 0) || monitors > 0 {
-                let label = background_label(&work, tasks, !wake.is_empty(), monitors);
-                // Pending background work (subagents, shells, MCP tasks such as a CI watch,
-                // kinds this build does not know) is work however quiet the transcript is.
-                return Some(Activity {
-                    kind: ActivityKind::Background,
-                    label: if wake.is_empty() {
-                        label
-                    } else {
-                        format!("{label} · {PENDING_WAKE}")
-                    },
-                    wake_pending: !wake.is_empty(),
-                    ..Activity::default()
-                });
+            if has_work {
+                return background();
             }
             if !wake.is_empty() {
                 return scheduled();
@@ -620,7 +630,8 @@ pub(crate) mod tests {
     fn blocked_and_finished_keep_their_state() {
         let j = job("blocked", "blocked", 1, 0, &["mcp_task"]);
         assert_eq!(of(Blocked, Some(Waiting), Some(&j), None), None);
-        let j = job("done", "idle", 1, 0, &["mcp_task"]);
+        // Finished with nothing pending: no activity, it is simply done.
+        let j = job("done", "idle", 0, 0, &[]);
         assert_eq!(of(Done, Some(StIdle), Some(&j), Some(760)), None);
         let j = job("done", "idle", 0, 1, &[]);
         assert_eq!(of(Done, None, Some(&j), Some(9999)), None);
@@ -632,14 +643,39 @@ pub(crate) mod tests {
         let j = job("done", "idle", 1, 0, &["session_cron"]);
         let a = of(Done, Some(StIdle), Some(&j), Some(2296)).unwrap();
         assert_eq!(a.kind, Scheduled);
-        // Other work pending too: still scheduled.
+        // Other work pending too: that is work, with the wake-up noted.
         let j = job("done", "idle", 2, 0, &["session_cron", "mcp_task"]);
-        assert_eq!(
-            of(Done, Some(StIdle), Some(&j), Some(60)).unwrap().kind,
-            Scheduled
-        );
+        let a = of(Done, Some(StIdle), Some(&j), Some(60)).unwrap();
+        assert_eq!(a.kind, Background);
+        assert!(a.wake_pending);
         // The process is gone: its session cron went with it.
         assert_eq!(of(Done, None, Some(&j), Some(2296)), None);
+    }
+
+    #[test]
+    fn done_with_background_work_is_still_working() {
+        // Claude Code says `done` when a turn ends, while the subagents, shells and MCP tasks
+        // that turn started keep running.
+        for kinds in [
+            &["local_bash"][..],
+            &["local_agent"],
+            &["mcp_task"],
+            &["local_bash", "local_agent"],
+        ] {
+            let j = job("done", "idle", 3, 0, kinds);
+            let a = of(Done, Some(StIdle), Some(&j), Some(4 * 3600)).unwrap();
+            assert_eq!(a.kind, Background, "{kinds:?}");
+            assert!(!a.wake_pending);
+        }
+        // A bare count from a build that names no kinds is work too.
+        let j = job("done", "idle", 2, 0, &[]);
+        assert_eq!(
+            of(Done, Some(StIdle), Some(&j), Some(60)).unwrap().kind,
+            Background
+        );
+        // The process is gone: nothing it started is running.
+        let j = job("done", "idle", 3, 0, &["local_agent"]);
+        assert_eq!(of(Done, None, Some(&j), Some(60)), None);
     }
 
     #[test]

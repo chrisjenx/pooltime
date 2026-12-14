@@ -11,6 +11,7 @@ import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.sessions.Counts
 import dev.pooltime.core.sessions.Filter
+import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.NewSessionRequest
 import dev.pooltime.core.sessions.PrTone
 import dev.pooltime.core.sessions.Section
@@ -20,9 +21,11 @@ import dev.pooltime.core.sessions.age
 import dev.pooltime.core.sessions.counts
 import dev.pooltime.core.sessions.pickRepo
 import dev.pooltime.core.sessions.prTone
+import dev.pooltime.core.sessions.pulses
 import dev.pooltime.core.sessions.repoChoices
 import dev.pooltime.core.sessions.rowAge
 import dev.pooltime.core.sessions.sections
+import dev.pooltime.core.sessions.stateGroup
 import dev.pooltime.core.sessions.stateLabel
 import dev.pooltime.core.sessions.summary
 import dev.pooltime.core.sessions.tilde
@@ -58,6 +61,24 @@ class SessionListTest {
 
     private fun doing(name: String, state: SessionState, kind: ActivityKind, label: String, started: Long) =
         sess(name, state, started).copy(status = SessionStatus.Idle, activity = Activity(kind, label, since = 7))
+
+    @Test
+    fun aFinishedTurnWithBackgroundWorkIsWorking() {
+        // Claude Code says `done` when a turn ends while the subagents and shells it started run on.
+        val fanned = doing("fan-out", SessionState.Done, ActivityKind.Background, "waiting on 3 background tasks", 8)
+            .copy(finishedAt = 99)
+        val fin = sess("fin", SessionState.Done, 3)
+        assertEquals(Group.Working, stateGroup(fanned))
+        assertEquals("Working", stateLabel(fanned))
+        assertTrue(pulses(fanned))
+        assertEquals(8L, rowAge(fanned))
+        assertEquals(listOf("# Working", "fan-out", "# Completed", "fin"), names(sections(snap(fanned, fin))))
+        // Nothing pending any more: done.
+        val done = fanned.copy(activity = null)
+        assertEquals(Group.Completed, stateGroup(done))
+        assertEquals("Done", stateLabel(done))
+        assertTrue(!pulses(done))
+    }
 
     @Test
     fun idleAndScheduledSessionsLeaveWorking() {

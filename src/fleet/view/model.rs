@@ -72,6 +72,12 @@ pub fn needs_input(info: &SessionInfo) -> bool {
         || (info.state == SessionState::Working && info.status == Some(SessionStatus::Waiting))
 }
 
+/// Its turn ended (Claude Code says `done`) but work it started, such as subagents, background
+/// shells or MCP tasks, is still running: that is working.
+pub fn done_but_working(info: &SessionInfo) -> bool {
+    info.state == SessionState::Done && activity_of(info) == Some(ActivityKind::Background)
+}
+
 /// The group a session's state and activity put it in, pins aside.
 pub fn state_group(info: &SessionInfo) -> Group {
     if needs_input(info) {
@@ -80,6 +86,7 @@ pub fn state_group(info: &SessionInfo) -> Group {
     let activity = activity_of(info);
     match info.state {
         SessionState::Blocked => Group::NeedsInput,
+        SessionState::Done if done_but_working(info) => Group::Working,
         SessionState::Done if activity == Some(ActivityKind::Scheduled) => Group::Scheduled,
         SessionState::Done | SessionState::Failed | SessionState::Stopped => Group::Completed,
         SessionState::Working | SessionState::Unknown => match activity {
@@ -488,6 +495,7 @@ pub fn state_label(info: &SessionInfo) -> &'static str {
         Group::NeedsInput => return "Needs input",
         Group::Idle => return "Idle",
         Group::Scheduled => return "Scheduled",
+        _ if done_but_working(info) => return "Working",
         _ => {}
     }
     match info.state {
@@ -525,6 +533,7 @@ pub fn glyph(info: &SessionInfo, tick: u64) -> char {
     }
     match info.state {
         SessionState::Working | SessionState::Unknown => spinner(tick),
+        SessionState::Done if done_but_working(info) => spinner(tick),
         _ => '✻',
     }
 }
@@ -538,6 +547,7 @@ pub fn row_age(info: &SessionInfo) -> Option<u64> {
         }
     }
     match info.state {
+        SessionState::Done if done_but_working(info) => created(info),
         SessionState::Done | SessionState::Failed | SessionState::Stopped => {
             info.finished_at.or_else(|| created(info))
         }
@@ -1206,6 +1216,25 @@ mod tests {
             ..Default::default()
         });
         s
+    }
+
+    #[test]
+    fn a_finished_turn_with_background_work_is_working() {
+        let s = doing(
+            "fan-out",
+            SessionState::Done,
+            ActivityKind::Background,
+            "waiting on 3 background tasks",
+            8,
+        );
+        assert_eq!(state_group(&s.info), Group::Working);
+        assert_eq!(state_label(&s.info), "Working");
+        assert_eq!(glyph(&s.info, 0), spinner(0));
+        // Nothing pending any more: done.
+        let mut s = s;
+        s.info.activity = None;
+        assert_eq!(state_group(&s.info), Group::Completed);
+        assert_eq!(state_label(&s.info), "Done");
     }
 
     #[test]
