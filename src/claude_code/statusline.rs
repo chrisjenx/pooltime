@@ -3,14 +3,19 @@
 //! - The daemon keeps `run/status-cache.json` current ([`spawn_status_cache`]): rewritten when the
 //!   pool's picture changes (at most once a second) and at least every [`HEARTBEAT`]. It holds
 //!   counts only, never tokens or emails:
-//!   `{written_at, port, pool: {available, total}, seven_day_used, seven_day_left, counts:
-//!   {needs_login, expiring_today, expiring, erroring}, runway}` (`seven_day_left` is kept for
-//!   older readers; the segment shows `seven_day_used`). `runway` is `{state, short_by_secs}`
-//!   only while the runway forecast is at risk with a full day of history
-//!   ([`crate::analytics::runway`]), else `null`.
-//! - [`segment`] renders it without any network: `pool 6/8 · 7d 59% used · ⚠ 2 need login`, or
-//!   `pool down` when the cache is missing, unreadable or older than [`STALE_AFTER`]. An at-risk
-//!   runway adds `⚠ 7d out ~14h early` (`⚠ 7d out for ~20h` when already out).
+//!   `{written_at, port, pool: {available, total}, week_used, left_now, seven_day_used,
+//!   seven_day_left, counts: {needs_login, expiring_today, expiring, erroring}, runway}`.
+//!   `week_used` is this week's consumption in subscriptions (the burn report's, `null` when it
+//!   can't be read) and `left_now` the rolling headroom in subscriptions, both to one decimal (see
+//!   [`crate::cli::status::PoolUse`]); `seven_day_used` is the rolling share (`seven_day_left` is
+//!   kept for older readers). `runway` is `{state, short_by_secs}` only while the runway forecast
+//!   is at risk with a full day of history ([`crate::analytics::runway`]), else `null`.
+//! - [`segment`] renders it without any network: `pool 6/8 · wk 3.7 used · 5.0 left · ⚠ 2 need
+//!   login` (this week's use, which never drops within a week, beside the headroom, which jumps
+//!   when an account's window resets), `pool 6/8 · 7d 59% used` (the rolling share) without the
+//!   week's figure, or `pool down` when the cache is missing, unreadable or older than
+//!   [`STALE_AFTER`]. An at-risk runway adds `⚠ 7d out ~14h early` (`⚠ 7d out for ~20h` when
+//!   already out).
 //! - `connect --statusline` ([`install`]) puts `pooltime statusline --wrap <profile-id>` into the
 //!   profile's `statusLine`, keeping the user's own value in the profile snapshot
 //!   (`statusline_prior`); [`restore`] (run by `disconnect`) puts it back, or removes the key when
@@ -50,9 +55,17 @@ pub fn cache_path(paths: &Paths) -> PathBuf {
     paths.run.join(CACHE_FILE)
 }
 
-/// The cache document (without `written_at`) for a `GET /api/v1/status` document and the runway
-/// forecast. The 7-day figure is `pooltime status`'s ([`crate::cli::status::pool_seven_day_used`]).
-pub fn cache_body(status: &Value, runway: Option<&Runway>, port: u16) -> Value {
+/// The cache document (without `written_at`) for a `GET /api/v1/status` document, this week's
+/// consumption (`week_used`, from the burn report; `None` when it can't be read) and the runway
+/// forecast. The figures are `pooltime status`'s ([`crate::cli::status::pool_use`] and
+/// [`crate::cli::status::pool_seven_day_used`]); the subscriptions are rounded to one decimal, so
+/// the document changes only when the segment would.
+pub fn cache_body(
+    status: &Value,
+    week_used: Option<f64>,
+    runway: Option<&Runway>,
+    port: u16,
+) -> Value {
     let pool = &status["pool"];
     let counts = &status["counts"];
     let n = |v: &Value| v.as_u64().unwrap_or(0);
@@ -60,9 +73,15 @@ pub fn cache_body(status: &Value, runway: Option<&Runway>, port: u16) -> Value {
         a.iter().filter(|a| a["status"] == "erroring").count()
     });
     let used = crate::cli::status::pool_seven_day_used(status);
+    // `+ 0.0` turns a `-0.0` into `0.0`.
+    let one = |x: f64| (x.max(0.0) * 10.0).round() / 10.0 + 0.0;
+    let left = crate::cli::status::pool_use(status, None).left_now;
     json!({
         "port": port,
         "pool": { "available": n(&pool["available"]), "total": n(&pool["accounts"]) },
+        // A pool without accounts has no week to show (as `pooltime status`).
+        "week_used": week_used.filter(|_| n(&pool["accounts"]) > 0).map(one),
+        "left_now": left.map(one),
         "seven_day_used": used,
         // Older readers (a status line from a previous version) still look for this.
         "seven_day_left": used.map(|u| 1.0 - u),
@@ -85,6 +104,11 @@ pub fn cache_body(status: &Value, runway: Option<&Runway>, port: u16) -> Value {
 struct Cache {
     written_at: i64,
     pool: PoolCounts,
+    /// Absent from a cache written before this week's figure was kept.
+    #[serde(default)]
+    week_used: Option<f64>,
+    #[serde(default)]
+    left_now: Option<f64>,
     seven_day_used: Option<f64>,
     /// Written by a daemon older than `seven_day_used`; read as `1 - left` when that is absent.
     seven_day_left: Option<f64>,
@@ -131,7 +155,12 @@ pub fn segment(cache: Option<&[u8]>, now: i64) -> String {
         return POOL_DOWN.into();
     };
     let mut out = format!("pool {}/{}", c.pool.available, c.pool.total);
-    if let Some(used) = c.seven_day_used.or(c.seven_day_left.map(|left| 1.0 - left)) {
+    if let Some(week) = c.week_used {
+        out.push_str(&format!(" · wk {week:.1} used"));
+        if let Some(left) = c.left_now {
+            out.push_str(&format!(" · {left:.1} left"));
+        }
+    } else if let Some(used) = c.seven_day_used.or(c.seven_day_left.map(|left| 1.0 - left)) {
         out.push_str(&format!(
             " · 7d {} used",
             crate::cli::status::pct(Some(used.clamp(0.0, 1.0)))
@@ -198,6 +227,48 @@ impl StatusCache {
     }
 }
 
+/// How long this week's consumption is reused before the usage history is read again.
+const WEEK_TTL: Duration = Duration::from_secs(30);
+
+/// This week's consumption for the cache (the burn report's `subs_used_so_far`), read at most
+/// once per [`WEEK_TTL`]; `None` when the usage history can't be read (the segment then shows the
+/// rolling share) and under a fixture state.
+#[derive(Default)]
+struct WeekUsed {
+    last: Option<(Instant, Option<f64>)>,
+}
+
+impl WeekUsed {
+    async fn read(&mut self, app: &Arc<AppState>, now: OffsetDateTime) -> Option<f64> {
+        if app.fixture_state.is_some() {
+            return None;
+        }
+        if let Some((_, v)) = self.last.filter(|(at, _)| at.elapsed() < WEEK_TTL) {
+            return v;
+        }
+        let a = app.clone();
+        let read = crate::background::blocking(move || {
+            let pool = crate::analytics::pool_of(&a.registry);
+            let offset = crate::analytics::local_offset(now);
+            crate::analytics::burn::report(&a.store, now, offset, 1, &pool)
+        })
+        .await;
+        let v = match read {
+            Ok(Ok(r)) => Some(r.forecast.subs_used_so_far),
+            Ok(Err(e)) => {
+                tracing::debug!(error = %format!("{e:#}"), "status cache: no weekly burn");
+                None
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "status cache: weekly burn task failed");
+                None
+            }
+        };
+        self.last = Some((Instant::now(), v));
+        v
+    }
+}
+
 /// Keep `run/status-cache.json` current: re-read the pool when [`StateBook::changes`]
 /// (crate::accounts::StateBook::changes) reports a change (at most once per [`MIN_WRITE_GAP`]) and
 /// on every [`HEARTBEAT`]. A change writes only when the document differs; a heartbeat always
@@ -213,6 +284,7 @@ pub fn spawn_status_cache(app: Arc<AppState>) -> StatusCache {
         let mut last_read: Option<Instant> = None;
         let mut last_body: Option<Value> = None;
         let mut failing = false;
+        let mut week = WeekUsed::default();
         loop {
             let heartbeat = tokio::select! {
                 biased;
@@ -246,8 +318,10 @@ pub fn spawn_status_cache(app: Arc<AppState>) -> StatusCache {
                     .await
                     .map_err(|e| e.to_string())?;
                 let runway = crate::analytics::runway::current(&app, now).await;
+                let week = week.read(&app, now).await;
                 Ok::<_, String>(cache_body(
                     &crate::server::mgmt::build_status(&inputs, now),
+                    week,
                     runway.as_ref(),
                     app.cfg.port,
                 ))
@@ -564,6 +638,31 @@ mod tests {
     }
 
     #[test]
+    fn segment_shows_this_weeks_use_beside_the_headroom() {
+        let now = 1_800_000_000;
+        let with = |week: Value, left: Value| {
+            let mut c: Value = serde_json::from_slice(&cache(now, json!(0.16), 2, 0)).unwrap();
+            c["week_used"] = week;
+            c["left_now"] = left;
+            segment(Some(&serde_json::to_vec(&c).unwrap()), now)
+        };
+        // Accounts just reset: the rolling share is low (16%), the week's use is not.
+        assert_eq!(
+            with(json!(3.7), json!(5.04)),
+            "pool 6/8 · wk 3.7 used · 5.0 left · ⚠ 2 need login"
+        );
+        assert_eq!(
+            with(json!(3.7), Value::Null),
+            "pool 6/8 · wk 3.7 used · ⚠ 2 need login"
+        );
+        // No burn report: the rolling share.
+        assert_eq!(
+            with(Value::Null, json!(5.04)),
+            "pool 6/8 · 7d 16% used · ⚠ 2 need login"
+        );
+    }
+
+    #[test]
     fn segment_reads_a_cache_from_before_the_used_field() {
         let now = 1_800_000_000;
         let old = serde_json::to_vec(&json!({
@@ -583,31 +682,44 @@ mod tests {
             "counts": {"needs_login": 1, "expiring_today": 0, "expiring": 1},
         });
         assert_eq!(
-            cache_body(&status, None, 3460),
+            cache_body(&status, None, None, 3460),
             json!({
                 "port": 3460,
                 "pool": {"available": 2, "total": 3},
+                "week_used": null,
+                "left_now": 1.5,
                 "seven_day_used": 0.5,
                 "seven_day_left": 0.5,
                 "counts": {"needs_login": 1, "expiring_today": 0, "expiring": 1, "erroring": 1},
                 "runway": null,
             })
         );
+        // This week's figure and the headroom, to one decimal.
+        let body = cache_body(&status, Some(3.6712), None, 3460);
+        assert_eq!(
+            (body["week_used"].clone(), body["left_now"].clone()),
+            (json!(3.7), json!(1.5))
+        );
         let empty = json!({"pool": {"seven_day_used_total": 0.0, "accounts": 0, "available": 0}});
-        assert!(cache_body(&empty, None, 1)["seven_day_used"].is_null());
-        assert!(cache_body(&empty, None, 1)["seven_day_left"].is_null());
+        assert!(cache_body(&empty, None, None, 1)["seven_day_used"].is_null());
+        assert!(cache_body(&empty, Some(-0.0), None, 1)["week_used"].is_null());
+        assert_eq!(
+            cache_body(&status, Some(-0.0), None, 1)["week_used"],
+            json!(0.0)
+        );
+        assert!(cache_body(&empty, None, None, 1)["seven_day_left"].is_null());
         // The runway badge only while at risk, its shortfall in whole hours.
         let mut r = crate::analytics::runway::forecast(&[], None, 0, 6);
-        assert!(cache_body(&status, Some(&r), 1)["runway"].is_null());
+        assert!(cache_body(&status, None, Some(&r), 1)["runway"].is_null());
         r.state = "short";
         r.at_risk = true;
         r.short_by_secs = Some(14 * 3600 + 1900);
         assert_eq!(
-            cache_body(&status, Some(&r), 1)["runway"],
+            cache_body(&status, None, Some(&r), 1)["runway"],
             json!({"state": "short", "short_by_secs": 15 * 3600})
         );
         r.low_confidence = true;
-        assert!(cache_body(&status, Some(&r), 1)["runway"].is_null());
+        assert!(cache_body(&status, None, Some(&r), 1)["runway"].is_null());
     }
 
     fn line(c: &str) -> Value {

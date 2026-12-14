@@ -46,10 +46,14 @@ pub(super) fn list() -> Value {
     json!({ "tools": [
         {
             "name": "pool_usage",
-            "description": "Subscription usage: each account's 7-day usage as the share used (0-1, \
-                seven_day_used; seven_day_left is its complement) and windows, the pool total \
-                used (seven_day_used_total, in subscriptions), this week's burn, the \
-                forecast for the week, and the runway: whether the 7-day quota lasts at the \
+            "description": "Subscription usage. Start with `summary`: this week's consumption \
+                (week_used, in subscriptions; it never drops within a week), where the week ends \
+                at the current rate (on_pace), and the rolling headroom (left_now). Also: each \
+                account's rolling 7-day window as the share used (0-1, seven_day_used; \
+                seven_day_left is its complement) and windows, the pool's rolling totals \
+                (seven_day_used_total / seven_day_left_total: these jump when an account's \
+                window resets, so a drop there is a reset, not less usage), this week's burn \
+                per account, the forecast for the week, and the runway: whether the 7-day quota lasts at the \
                 current burn rate or when it runs out (exhausts_at) against the next reset \
                 (next_reset, short_by_secs, at_risk).",
             "inputSchema": {"type": "object", "properties": {}},
@@ -292,8 +296,23 @@ async fn pool_usage(app: &Arc<AppState>) -> Result<Value, String> {
         .and_then(|w| w.last())
         .cloned()
         .unwrap_or_else(|| json!({}));
+    let u = crate::cli::status::pool_use(&doc, Some(&burn));
+    let text = [
+        crate::cli::status::week_text(&u),
+        crate::cli::status::left_text(&u),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
     Ok(json!({
         "now": doc["now"],
+        "summary": {
+            "week_used": u.week_used,
+            "on_pace": u.on_pace,
+            "left_now": u.left_now,
+            "text": text,
+        },
         "accounts": rows,
         "pool": doc["pool"],
         "this_week": this_week,

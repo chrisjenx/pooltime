@@ -96,11 +96,15 @@ with `POOLTIME_HOME=<dir>` when your data dir is not the default `~/.pooltime`),
 status line command (with Claude Code's stdin), then appends the pool segment:
 
 ```text
-pool 6/8 · 7d 59% used · ⚠ 2 need login
+pool 6/8 · wk 3.7 used · 5.0 left · ⚠ 2 need login
 ```
 
-`6/8` is accounts ready of all; `7d 59% used` is the pool's 7-day usage (the same figure as the
-first line of `pooltime status`: the accounts' 7-day usage added up, over the number of accounts).
+`6/8` is accounts ready of all. `wk 3.7 used` is what the pool consumed since the week began, in
+subscriptions (it never drops within a week), and `5.0 left` the rolling headroom: the accounts'
+7-day windows added up, which jumps up when an account's window resets. These are the figures of
+the pool line of `pooltime status`. When the usage history can't be read the segment shows the
+rolling share instead, `7d 59% used` (the accounts' 7-day usage added up, over the number of
+accounts).
 While the [runway forecast](relogin.md#runway-forecast) is at risk it adds `⚠ 7d out ~14h early`
 (`⚠ 7d out for ~20h` when the pool is already out); otherwise nothing.
 

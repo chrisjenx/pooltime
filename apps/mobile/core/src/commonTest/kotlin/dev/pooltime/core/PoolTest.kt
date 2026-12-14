@@ -34,7 +34,12 @@ class PoolTest {
     fun the_summary_reads_in_words() {
         val s = summarize(status, burn, now)
         assertEquals("2 of 7 accounts available", s.available)
-        assertEquals("4.8 of 7 subscriptions used this week", s.used)
+        // This week's use (4.87, on pace for 6.2), not the rolling windows' sum (4.79).
+        assertEquals("4.9 of 7 subscriptions used this week · on pace for 6.2", s.used)
+        assertEquals(4.87 / 7, s.usedFraction, 1e-9)
+        assertEquals("2.2 left now", s.left)
+        // Without the burn report: the rolling figure, said as such.
+        assertEquals("4.8 of 7 subscriptions used in the last 7 days", summarize(status, null, now).used)
         assertTrue(s.runway.startsWith("Runs out in 31 h"), s.runway)
         assertTrue(s.runway.contains("14 h before the reset"), s.runway)
         assertEquals(Health.Bad, s.runwayHealth)

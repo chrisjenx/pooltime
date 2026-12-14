@@ -1,5 +1,6 @@
-//! The pool line in the view's header: accounts by state, 5-hour and weekly usage, and the
-//! runway forecast, from the same `GET /api/v1/status` and `GET /api/v1/analytics/burn` that
+//! The pool line in the view's header: accounts by state, this week's usage beside the rolling
+//! headroom (as `pooltime status` shows them, see [`crate::cli::status::PoolUse`]), 5-hour usage
+//! and the runway forecast, from the same `GET /api/v1/status` and `GET /api/v1/analytics/burn` that
 //! `pooltime status` and the MCP `pool_health` / `pool_usage` tools read.
 //!
 //! The pool is the fleet server's (`/fleet/v1/pool/…`, which takes an admin view token and a
@@ -119,8 +120,11 @@ pub struct Pool {
     pub states: Vec<(&'static str, u64)>,
     /// Mean 5-hour usage of the accounts that report a 5-hour window.
     pub five_hour: Option<f64>,
-    /// The pool's 7-day usage (as `pooltime status` shows it).
+    /// The pool's rolling 7-day usage, 0..1 (the accounts' windows summed over their number):
+    /// what warns of low headroom, and the usage shown without a burn report.
     pub week: Option<f64>,
+    /// This week's consumption, its pace and the rolling headroom, in subscriptions.
+    pub usage: crate::cli::status::PoolUse,
     pub runway: Runway,
     /// An account needs signing in again.
     pub login: bool,
@@ -200,6 +204,7 @@ pub fn summarize(status: &Value, burn: Option<&Value>, now: OffsetDateTime) -> O
         states: states.into_iter().map(|(w, _, n)| (w, n)).collect(),
         five_hour: (!five.is_empty()).then(|| five.iter().sum::<f64>() / five.len() as f64),
         week: crate::cli::status::pool_seven_day_used(status),
+        usage: crate::cli::status::pool_use(status, burn),
         runway: burn.map_or(Runway::Unknown, |b| runway_of(&b["runway"], now, offset)),
     })
 }
@@ -225,12 +230,6 @@ fn runway_of(r: &Value, now: OffsetDateTime, offset: time::UtcOffset) -> Runway 
     }
 }
 
-/// `▰▰▱▱▱`: `used` of five cells.
-fn bar(used: f64) -> String {
-    let full = ((used.clamp(0.0, 1.0) * 5.0).round()) as usize;
-    format!("{}{}", "▰".repeat(full), "▱".repeat(5 - full))
-}
-
 fn pct(f: f64) -> String {
     format!("{:.0}%", (f * 100.0).clamp(0.0, 100.0))
 }
@@ -245,8 +244,11 @@ struct Part {
 
 /// The pool line as spans at most `room` characters wide, never wrapped: the least important
 /// parts shorten, then go, first (5-hour usage, then weekly, then the runway; the accounts
-/// last). Grey, with the accounts in rose when one needs signing in and a part in amber when
-/// capacity is low.
+/// last). Weekly usage is this week's consumption (it never drops within a week) beside the
+/// rolling headroom (which jumps up when an account's window resets): `week 3.7 subs used (on
+/// pace 3.7) · 5.0 left now`, short `wk 3.7 used · 5.0 left`; without a burn report the rolling
+/// share, `7d 16% used · 5.0 left now`. Grey, with the accounts in rose when one needs signing
+/// in and a part in amber when capacity is low.
 pub fn spans(p: &Pool, room: usize, grey: Color, amber: Color, rose: Color) -> Vec<Span<'static>> {
     let words: Vec<String> = p.states.iter().map(|(w, n)| format!("{n} {w}")).collect();
     let ok = p
@@ -291,11 +293,35 @@ pub fn spans(p: &Pool, room: usize, grey: Color, amber: Color, rose: Color) -> V
     if let Some((full, short, color)) = runway {
         parts.push(Part { full, short, color });
     }
-    if let Some(w) = p.week {
-        let color = if w >= LOW_CAPACITY { amber } else { grey };
+    let color = if p.week.is_some_and(|w| w >= LOW_CAPACITY) {
+        amber
+    } else {
+        grey
+    };
+    let u = &p.usage;
+    let left = u.left_now.map(|l| format!("{l:.1} left"));
+    let join = |a: String, b: Option<String>| match b {
+        Some(b) => format!("{a} · {b}"),
+        None => a,
+    };
+    let usage = match (crate::cli::status::week_text(u), u.week_used, p.week) {
+        (Some(full), Some(used), _) => Some((
+            join(full, crate::cli::status::left_text(u)),
+            join(format!("wk {used:.1} used"), left),
+        )),
+        (_, _, Some(w)) => Some((
+            join(
+                format!("7d {} used", pct(w)),
+                crate::cli::status::left_text(u),
+            ),
+            format!("7d {}", pct(w)),
+        )),
+        _ => None,
+    };
+    if let Some((full, short)) = usage {
         parts.push(Part {
-            full: format!("week {} {}", bar(w), pct(w)),
-            short: Some(format!("wk {}", pct(w))),
+            full,
+            short: Some(short),
             color,
         });
     }
@@ -314,22 +340,27 @@ pub fn spans(p: &Pool, room: usize, grey: Color, amber: Color, rose: Color) -> V
 const SEP: &str = " · ";
 const LEAD: &str = "pool ";
 
-/// The parts that fit `room`, from the last (least important): it shortens, then goes, until
-/// the rest fits.
+/// The parts that fit `room`: from the last (least important) to the first, each shortens (or
+/// goes, when it has no short form) until the rest fits; then they go from the last.
 fn fit(mut parts: Vec<Part>, room: usize, lead: Color) -> Vec<Span<'static>> {
     let width = |parts: &[Part]| {
         LEAD.chars().count()
             + parts.iter().map(|p| p.full.chars().count()).sum::<usize>()
             + SEP.chars().count() * parts.len().saturating_sub(1)
     };
-    while !parts.is_empty() && width(&parts) > room {
-        let last = parts.last_mut().expect("not empty");
-        match last.short.take() {
-            Some(short) => last.full = short,
+    for i in (0..parts.len()).rev() {
+        if width(&parts) <= room {
+            break;
+        }
+        match parts[i].short.take() {
+            Some(short) => parts[i].full = short,
             None => {
-                parts.pop();
+                parts.remove(i);
             }
         }
+    }
+    while !parts.is_empty() && width(&parts) > room {
+        parts.pop();
     }
     let mut out = Vec::new();
     if parts.is_empty() {
@@ -379,7 +410,8 @@ mod tests {
     }
 
     fn burn(runway: Value) -> Value {
-        json!({"forecast": {"accounts": 3}, "runway": runway})
+        json!({"forecast": {"accounts": 3, "subs_used_so_far": 2.44, "projected": 3.12},
+            "runway": runway})
     }
 
     fn text(spans: &[Span]) -> String {
@@ -408,7 +440,8 @@ mod tests {
         let s = spans(&p, 200, G, A, R);
         assert_eq!(
             text(&s),
-            "pool 3 subs: 1 limited · 2 ok · empty in ~14h · week ▰▰▰▱▱ 61% · 5h 30%"
+            "pool 3 subs: 1 limited · 2 ok · empty in ~14h · week 2.4 subs used (on pace 3.1) \
+             · 1.2 left now · 5h 30%"
         );
         // The runway at risk is amber, the rest grey.
         let empty = s.iter().find(|s| s.content.starts_with("empty")).unwrap();
@@ -423,6 +456,13 @@ mod tests {
             summarize(&status(), None, now()).unwrap().runway,
             Runway::Unknown
         );
+        // Without it, the rolling share beside the headroom (3 - 1.83 left).
+        let p = summarize(&status(), None, now()).unwrap();
+        assert_eq!(
+            text(&spans(&p, 200, G, A, R)),
+            "pool 3 subs: 1 limited · 2 ok · 7d 61% used · 1.2 left now · 5h 30%"
+        );
+        assert_eq!(text(&spans(&p, 30, G, A, R)), "pool 2/3 ok · 7d 61%");
         assert!(summarize(&json!({"accounts": []}), None, now()).is_none());
         assert!(summarize(&json!({}), None, now()).is_none());
     }
@@ -458,7 +498,7 @@ mod tests {
         let at = |room| text(&spans(&p, room, G, A, R));
         let full = at(200);
         assert_eq!(at(full.chars().count()), full);
-        let widths: Vec<String> = [60, 50, 42, 30, 20, 12, 8]
+        let widths: Vec<String> = [100, 80, 60, 50, 42, 30, 20, 12, 8]
             .into_iter()
             .map(|w| {
                 let t = at(w);
@@ -469,10 +509,13 @@ mod tests {
         assert_eq!(
             widths,
             [
-                "pool 3 subs: 1 limited · 2 ok · empty in ~14h · wk 61%",
-                "pool 3 subs: 1 limited · 2 ok · empty in ~14h",
-                "pool 3 subs: 1 limited · 2 ok · empty ~14h",
-                "pool 3 subs: 1 limited · 2 ok",
+                "pool 3 subs: 1 limited · 2 ok · empty in ~14h · week 2.4 subs used (on pace 3.1) \
+                 · 1.2 left now",
+                "pool 3 subs: 1 limited · 2 ok · empty in ~14h · wk 2.4 used · 1.2 left",
+                "pool 2/3 ok · empty ~14h · wk 2.4 used · 1.2 left",
+                "pool 2/3 ok · empty ~14h · wk 2.4 used · 1.2 left",
+                "pool 2/3 ok · empty ~14h",
+                "pool 2/3 ok · empty ~14h",
                 "pool 2/3 ok",
                 "pool 2/3 ok",
                 "",

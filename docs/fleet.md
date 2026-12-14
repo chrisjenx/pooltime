@@ -277,12 +277,17 @@ machine tag. The right of the hint line says where the next new session runs
 (`on any machine · ctrl+o`, or a machine and project).
 
 Beside "New sessions: …" the header shows the pool: accounts by state, the time to empty from
-the runway forecast, the week's usage and the mean 5-hour usage, for example
-`pool 6 subs: 1 billing · 5 ok · runway ok · week ▰▰▱▱▱ 30% · 5h 12%`. These are the same
-numbers as `pooltime status` and the MCP `pool_health` and `pool_usage` tools. The accounts turn
-rose when one needs signing in again. A part turns amber when capacity is low: the week 90% used,
-no account ready, or the pool running out before its reset. On a narrow terminal the 5-hour
-usage goes first, then the weekly usage shortens and goes, then the runway; the line never wraps.
+the runway forecast, this week's usage beside the rolling headroom, and the mean 5-hour usage, for
+example `pool 6 subs: 1 billing · 5 ok · runway ok · week 3.7 subs used (on pace 3.7) · 5.0 left
+now · 5h 12%`. "week" is what the pool consumed since the week began (it never drops within a
+week); "left now" is the accounts' rolling 7-day windows summed, which jumps up when an account's
+window resets. Without the burn report the line shows the rolling share instead (`7d 16% used ·
+5.0 left now`). These are the same numbers as `pooltime status` and the MCP `pool_health` and
+`pool_usage` tools. The accounts turn rose when one needs signing in again. A part turns amber
+when capacity is low: the rolling 7-day windows 90% used, no account ready, or the pool running
+out before its reset. On a narrow terminal the 5-hour usage goes first, then the usage, runway
+and accounts shorten in that order (`pool 5/6 ok · runway ok · wk 3.7 used · 5.0 left`), then
+the usage and the runway go; the line never wraps.
 The pool is the fleet server's when the view's token is an admin's and the server runs inside a
 pool (`/fleet/v1/pool/…`). Otherwise it is the daemon on this machine, read with the management
 key in its pooltime home. With neither, the line is left out. The view asks again every 30 s in

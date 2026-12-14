@@ -1405,13 +1405,26 @@ mod tests {
             accounts: 3,
             states: vec![("ok", 3)],
             week: Some(0.3),
+            usage: crate::cli::status::PoolUse {
+                week_used: Some(2.6),
+                on_pace: Some(2.7),
+                left_now: Some(2.1),
+            },
             runway: Runway::Lasts,
             ..Pool::default()
         });
         let wide = text(&header(&app, 120)[2]);
         assert!(
-            wide.ends_with("placed automatically   pool 3 subs: 3 ok · runway ok · week ▰▰▱▱▱ 30%"),
+            wide.ends_with("pool 3 subs: 3 ok · runway ok · wk 2.6 used · 2.1 left"),
             "{wide}"
+        );
+        let wider = text(&header(&app, 160)[2]);
+        assert!(
+            wider.ends_with(
+                "placed automatically   pool 3 subs: 3 ok · runway ok · week 2.6 subs used \
+                 (on pace 2.7) · 2.1 left now"
+            ),
+            "{wider}"
         );
         for width in [70, 60, 50] {
             let line = text(&header(&app, width)[2]);
