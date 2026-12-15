@@ -41,6 +41,9 @@ Usage (a throwaway server; never point this at a real fleet):
                queued (a working session that was compacted, with a message handed over mid-turn;
                with --scenario live, a reply sent while it works waits in the queue for at least
                10 s and arrives with the next tool result, marked queued)
+  --profiles   serve these Claude Code profiles (comma-separated ids, the first the default, e.g.
+               claude-personal,claude-work): reports the `profiles` capability and each profile,
+               spreads the sessions over them, and starts a dispatch in the profile it names
 """
 
 import argparse
@@ -969,6 +972,12 @@ def sid(machine, key):
     return str(uuid.uuid5(NS, f"{machine}/{key}"))
 
 
+def profile_label(pid):
+    """As the agent labels a profile: `claude-work` is "Work", `default` "Default"."""
+    base = pid[len("claude-"):] if pid.startswith("claude-") and len(pid) > len("claude-") else pid
+    return base[:1].upper() + base[1:]
+
+
 def catalogue(machine, which):
     """The sessions this fake machine reports."""
     now = now_ms()
@@ -1140,6 +1149,10 @@ class Machine:
         self.files = Files()
         self.repos = REPOS if args.set == "primary" else {k: REPOS[k] for k in ("app", "site")}
         self.sessions = {s["session_id"]: s for s in catalogue(self.name, args.set)}
+        self.profiles = [p for p in (args.profiles or "").split(",") if p]
+        for i, s in enumerate(self.sessions.values()):
+            if self.profiles:
+                s["profile"] = self.profiles[i % len(self.profiles)]
         self.pins = [s["session_id"] for s in self.sessions.values() if s["pinned"]]
         self.leases = {}  # session id -> [deadline, main cursor, {agent id: cursor}]
         self.step = {}  # session id -> live step index
@@ -1156,12 +1169,19 @@ class Machine:
                     "started_at", "pinned", "order", "finished_at", "color", "worktree_branch")}
                 info["pin_order"] = self.pins.index(s["session_id"]) if s["session_id"] in self.pins else None
                 info["degraded"] = False
+                if s.get("profile"):
+                    p = s["profile"]
+                    info.update(profile=p, profile_label=profile_label(p),
+                                attach_cmd=f"env CLAUDE_CONFIG_DIR={HOME}/.{p} claude --resume {s['session_id']}")
                 sessions.append(info)
             gb = 1 << 30
             return {
                 "protocol": PROTOCOL_VERSION, "machine": self.name, "host": f"{self.name}.local",
                 "user": "me", "cc_version": "2.1.40", "ssh": f"me@{self.name}.local",
-                "claude_cmd": "claude", "capabilities": CAPABILITIES,
+                "claude_cmd": "claude", "capabilities": CAPABILITIES + (["profiles"] if self.profiles else []),
+                "profiles": [{"id": p, "label": profile_label(p), "default": i == 0, "pooled": i == 0,
+                              "missing": False, "claude_version": "2.1.40", "commands": []}
+                             for i, p in enumerate(self.profiles)],
                 "repos": [{"name": n, "path": p, "project": pj} for n, (p, pj) in self.repos.items()],
                 "load": {"cores": 10, "load1": round(1.2 + random.random(), 2), "mem_free": 0.41,
                          "swap_used_mb": 0.0},
@@ -1358,6 +1378,9 @@ class Machine:
             t.add("assistant", [text("Got it, carrying on with that.")], at=now_ms() + 800)
 
     def dispatch(self, cmd):
+        profile = cmd.get("profile")
+        if profile and profile not in self.profiles:
+            return {"ok": False, "error": f"unknown profile {profile} on {self.name}"}
         repo = cmd.get("repo", "")
         if repo not in self.repos:
             return {"ok": False, "error": f"unknown repo {repo} on {self.name}"}
@@ -1379,6 +1402,9 @@ class Machine:
             "order": now, "finished_at": None, "color": random.choice(["blue", "green", "cyan", "orange"]),
             "worktree_branch": None, "live": self.args.scenario == "live", "transcript": t,
         }
+        if self.profiles:
+            self.sessions[id_]["profile"] = profile or self.profiles[0]
+        log(f"dispatch {name!r} in profile {self.sessions[id_].get('profile')}")
         return {"ok": True, "session_id": id_, "job_id": id_[:8]}
 
     def peek(self, s, tools):
@@ -1542,6 +1568,7 @@ def main():
                    help="answer each transcript page this much later (a real agent reading a big transcript, a slow link)")
     p.add_argument("--set", choices=["primary", "secondary", "choices", "big", "questions", "queued"], default=None,
                    help="session set (default: primary, or secondary for a name with 'studio')")
+    p.add_argument("--profiles", help="Claude Code profile ids to serve, comma-separated, the default first")
     p.add_argument("--rejoin", action="store_true", help="redeem --code even if the state file exists")
     args = p.parse_args()
     global BIG_ENTRIES
