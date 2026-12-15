@@ -191,14 +191,11 @@ async fn report_loop(
     let mut backoff = Backoff::new();
     let mut failing = false;
     let cli = &profiles.default().cli;
-    let jobs = cli.resolved_config_dir().join("jobs");
     let wake = Arc::new(Notify::new());
-    let mut watch = None;
+    let mut watches = Vec::new();
     loop {
         let pass = Instant::now();
-        if watch.is_none() {
-            watch = super::watch::start(&jobs, wake.clone());
-        }
+        start_watches(profiles, &wake, &mut watches);
         if version
             .as_ref()
             .is_none_or(|(_, at)| at.elapsed() >= VERSION_REFRESH)
@@ -258,6 +255,93 @@ async fn report_loop(
                 let gap = WAKE_GAP.saturating_sub(pass.elapsed());
                 tokio::time::sleep(WAKE_SETTLE.max(gap)).await;
             }
+        }
+    }
+}
+
+/// What a file read may open, for reads in one profile.
+struct FileScope {
+    roots: Vec<PathBuf>,
+    /// The folders of the profile's running sessions (their git work trees become roots).
+    folders: Vec<String>,
+    /// The read's session's own folders.
+    session_folders: Vec<String>,
+    /// Never opened through a session's reference: pooltime's home, the agent's folder, and
+    /// every profile's settings folder.
+    protected: Vec<PathBuf>,
+    /// The read's session's transcript, from its own profile only.
+    transcript: Option<PathBuf>,
+}
+
+/// The [`FileScope`] of a read in profile `p` (the session's, or the default one for a read
+/// naming no session): the configured roots plus the job folders and running sessions of `p`
+/// alone, never of another profile.
+async fn file_scope(
+    cfg: &AgentConfig,
+    profiles: &ProfileSet,
+    p: &super::profiles::ProfileCli,
+    session_id: Option<&str>,
+) -> FileScope {
+    let mut roots = super::files::roots(cfg);
+    let mut folders: Vec<String> = Vec::new();
+    let mut session_folders: Vec<String> = Vec::new();
+    let mut protected = vec![crate::config::Paths::resolve().home, state_dir(cfg)];
+    protected.extend(profiles.all().iter().map(|p| p.dir.clone()));
+    // Plus the job folders of the profile's sessions now, and the git work trees of those still
+    // running (`--all` also lists finished ones; a finished session's folder is still readable
+    // when it is in a configured repo).
+    match sessions_for_files(&p.cli).await {
+        Ok(sessions) => {
+            roots.extend(super::files::job_roots(
+                &p.dir,
+                sessions.iter().map(|s| s.job_id.as_str()),
+            ));
+            if let Some(sid) = session_id {
+                session_folders = sessions
+                    .iter()
+                    .filter(|s| s.session_id == sid)
+                    .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
+                    .collect();
+            }
+            folders = sessions
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.state,
+                        crate::fleet::proto::SessionState::Working
+                            | crate::fleet::proto::SessionState::Blocked
+                    )
+                })
+                .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
+                .collect();
+        }
+        Err(e) => tracing::warn!(profile = %p.id, "claude agents failed: {e:#}"),
+    }
+    // An unknown session (or one without a transcript here) names nothing.
+    let transcript = match session_id {
+        Some(sid) => transcript_for_files(&p.cli, sid).await,
+        None => None,
+    };
+    FileScope {
+        roots,
+        folders,
+        session_folders,
+        protected,
+        transcript,
+    }
+}
+
+/// One watcher per profile's `jobs/` folder, each waking `wake`; started for the profiles that
+/// have none yet (their folder may appear later).
+fn start_watches(
+    profiles: &ProfileSet,
+    wake: &Arc<Notify>,
+    watches: &mut Vec<Option<notify::RecommendedWatcher>>,
+) {
+    watches.resize_with(profiles.all().len(), || None);
+    for (p, w) in profiles.all().iter().zip(watches.iter_mut()) {
+        if w.is_none() {
+            *w = super::watch::start(&p.dir.join("jobs"), wake.clone());
         }
     }
 }
@@ -862,54 +946,15 @@ async fn handle(
             Ok(done(session_id))
         }
         Command::ReadFile { path, session_id } => {
-            let mut roots = super::files::roots(cfg);
-            let mut folders: Vec<String> = Vec::new();
             // The session the view reads: its folders (for relative references) and transcript.
             let session_id = session_id.as_deref().filter(|s| !s.is_empty());
-            let mut session_folders: Vec<String> = Vec::new();
-            let config_dir = cli.resolved_config_dir();
-            let protected = vec![
-                crate::config::Paths::resolve().home,
-                state_dir(cfg),
-                config_dir.clone(),
-            ];
-            // Plus the job folders of the sessions this machine reports now, and the git work
-            // trees of those still running (`--all` also lists finished ones; a finished
-            // session's folder is still readable when it is in a configured repo). An agent runs
-            // sessions in one Claude config dir; `job_roots` takes the dir, so more would each
-            // add their own.
-            match sessions_for_files(cli).await {
-                Ok(sessions) => {
-                    roots.extend(super::files::job_roots(
-                        &config_dir,
-                        sessions.iter().map(|s| s.job_id.as_str()),
-                    ));
-                    if let Some(sid) = session_id {
-                        session_folders = sessions
-                            .iter()
-                            .filter(|s| s.session_id == sid)
-                            .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
-                            .collect();
-                    }
-                    folders = sessions
-                        .iter()
-                        .filter(|s| {
-                            matches!(
-                                s.state,
-                                crate::fleet::proto::SessionState::Working
-                                    | crate::fleet::proto::SessionState::Blocked
-                            )
-                        })
-                        .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
-                        .collect();
-                }
-                Err(e) => tracing::warn!("claude agents failed: {e:#}"),
-            }
-            // An unknown session (or one without a transcript here) names nothing.
-            let transcript = match session_id {
-                Some(sid) => transcript_for_files(cli, sid).await,
-                None => None,
-            };
+            let FileScope {
+                mut roots,
+                folders,
+                session_folders,
+                protected,
+                transcript,
+            } = file_scope(cfg, profiles, routed.unwrap_or(default), session_id).await;
             let with_session = session_id.is_some();
             let repos = super::files::repo_roots(cfg);
             let path = path.clone();
@@ -1435,6 +1480,112 @@ mod tests {
                 .unwrap();
             assert_eq!(err.to_string(), "profile claude-x isn't served on m");
             assert!(t.f.calls().is_empty(), "nothing ran");
+        }
+
+        fn transcript(t: &Two, i: usize, sid: &str, text: &str) -> PathBuf {
+            let dir =
+                t.f.dir(i)
+                    .join("projects")
+                    .join(crate::fleet::agent::share::project_dir_name(&t.repo));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(format!("{sid}.jsonl"));
+            let line = serde_json::json!({
+                "type": "user", "uuid": format!("u-{i}"), "sessionId": sid,
+                "message": {"role": "user", "content": text},
+            });
+            std::fs::write(&file, format!("{line}\n")).unwrap();
+            file
+        }
+
+        fn page_text(r: &CommandResult) -> String {
+            serde_json::to_string(r.transcript.as_ref().unwrap()).unwrap()
+        }
+
+        #[tokio::test]
+        async fn same_cwd_in_two_profiles_reads_only_own_transcript() {
+            let t = two();
+            transcript(&t, 0, SA, "from-profile-a");
+            // B's session has a transcript only in A's projects (a stray copy): never read.
+            transcript(&t, 0, SB, "stray-in-a");
+            let cmd = |sid: &str| Command::Transcript {
+                session_id: sid.into(),
+                before: None,
+                after: None,
+                limit: None,
+                agent_id: None,
+            };
+            let a = handle(&t.cfg, &t.set, &cmd(SA)).await.unwrap();
+            assert!(page_text(&a).contains("from-profile-a"));
+            let err = handle(&t.cfg, &t.set, &cmd(SB)).await.err().unwrap();
+            assert!(err.to_string().contains("no transcript"), "{err}");
+            let b = t.set.get("claude-b").unwrap();
+            assert_eq!(transcript_for_files(&b.cli, SB).await, None);
+            // Its own transcript in B is found.
+            transcript(&t, 1, SB, "from-profile-b");
+            let b_page = handle(&t.cfg, &t.set, &cmd(SB)).await.unwrap();
+            let text = page_text(&b_page);
+            assert!(text.contains("from-profile-b") && !text.contains("stray-in-a"));
+        }
+
+        #[tokio::test]
+        async fn read_file_for_a_session_uses_only_its_profiles_folders() {
+            let t = two();
+            let job = |i: usize, id: &str| t.f.dir(i).join("jobs").join(id).canonicalize().unwrap();
+            let (a, b) = (
+                t.set.get("claude-a").unwrap(),
+                t.set.get("claude-b").unwrap(),
+            );
+            transcript(&t, 0, SA, "a");
+            transcript(&t, 0, SB, "stray-in-a");
+            let scope = file_scope(&t.cfg, &t.set, a, Some(SA)).await;
+            assert!(scope.roots.contains(&job(0, "aaaa1111")));
+            assert!(
+                !scope.roots.contains(&job(1, "bbbb2222")),
+                "not B's job folder"
+            );
+            assert!(scope.transcript.unwrap().starts_with(t.f.dir(0)));
+            let cwd = t.repo.to_string_lossy().into_owned();
+            assert_eq!(scope.session_folders, [cwd.clone(), cwd.clone()]);
+            for i in 0..2 {
+                assert!(
+                    scope.protected.contains(&t.f.dir(i)),
+                    "every profile protected"
+                );
+            }
+            let scope = file_scope(&t.cfg, &t.set, b, Some(SB)).await;
+            assert!(scope.roots.contains(&job(1, "bbbb2222")));
+            assert!(
+                !scope.roots.contains(&job(0, "aaaa1111")),
+                "not A's job folder"
+            );
+            assert_eq!(scope.transcript, None, "never A's copy of B's transcript");
+            // A's session named under B finds no folders of its own there.
+            let scope = file_scope(&t.cfg, &t.set, b, Some(SA)).await;
+            assert!(scope.session_folders.is_empty());
+            // Through the command: the session's routed profile decides.
+            let mock = job(0, "aaaa1111").join("mock.html");
+            std::fs::write(&mock, "<p>a</p>").unwrap();
+            let read = Command::ReadFile {
+                path: mock.to_string_lossy().into_owned(),
+                session_id: Some(SA.into()),
+            };
+            assert!(handle(&t.cfg, &t.set, &read).await.unwrap().ok);
+        }
+
+        #[tokio::test]
+        async fn jobs_change_in_profile_b_triggers_a_report() {
+            let t = two();
+            let wake = Arc::new(tokio::sync::Notify::new());
+            let mut watches = Vec::new();
+            start_watches(&t.set, &wake, &mut watches);
+            assert_eq!(watches.len(), 2, "one watcher per profile");
+            assert!(watches.iter().all(Option::is_some));
+            // Let the watchers settle, then change a session's file in B only.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::fs::write(t.f.dir(1).join("jobs/bbbb2222/stateOrder"), "7").unwrap();
+            tokio::time::timeout(Duration::from_secs(10), wake.notified())
+                .await
+                .expect("a change in B wakes the report loop");
         }
 
         #[tokio::test]
