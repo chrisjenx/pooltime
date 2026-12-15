@@ -35,7 +35,8 @@
         "order",
         "reply",
         "files",
-        "images"
+        "images",
+        "profiles"
       ],
       "resources": {
         "disk_free_bytes": 214748364800,
@@ -78,7 +79,34 @@
           }
         ]
       },
-      "pooltime_version": "1.4.0"
+      "pooltime_version": "1.4.0",
+      "profiles": [
+        {
+          "id": "claude-personal",
+          "label": "Personal",
+          "default": true,
+          "pooled": true,
+          "missing": false,
+          "claude_version": "2.1.0",
+          "commands": [
+            {
+              "name": "standup",
+              "kind": "command",
+              "description": "Summarize yesterday",
+              "repo": null
+            }
+          ]
+        },
+        {
+          "id": "claude-work",
+          "label": "Work",
+          "default": false,
+          "pooled": false,
+          "missing": false,
+          "claude_version": "2.1.0",
+          "commands": []
+        }
+      ]
     },
     {
       "name": "mini-2",
@@ -147,7 +175,10 @@
       "activity": {
         "kind": "active",
         "label": "working"
-      }
+      },
+      "profile": "claude-personal",
+      "profile_label": "Personal",
+      "attach_cmd": "env CLAUDE_CONFIG_DIR=/Users/me/.claude-personal claude --resume"
     },
     {
       "machine": "mini-1",
@@ -173,7 +204,9 @@
       "finished_at": null,
       "color": null,
       "worktree_branch": null,
-      "degraded": false
+      "degraded": false,
+      "profile": "claude-work",
+      "profile_label": "Work"
     },
     {
       "machine": "mini-1",

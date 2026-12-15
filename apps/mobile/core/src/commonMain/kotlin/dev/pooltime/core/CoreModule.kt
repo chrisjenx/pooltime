@@ -39,6 +39,7 @@ val coreModule: Module = module {
     single { ConnectionRepository(get(), get()) }
     single { SessionsRepository(get(), get(), cache = get(), log = ::debugLog) }
     single { SettingsRepository(get()) }
+    single { dev.pooltime.core.repo.ProfileFilterStore(get(), get<ConnectionRepository>().credentials) }
     single { dev.pooltime.core.repo.PaneWidthStore(get()) }
     single { dev.pooltime.core.notify.WaitingNotifications(get<SessionsRepository>(), get<dev.pooltime.core.repo.SettingsRepository>(), get(), get()) }
     single { dev.pooltime.core.chat.ChatRepository(get(), get(), get(), get()) }
