@@ -18,6 +18,13 @@ import android.os.Build
 class AndroidNotifier(private val context: Context) : Notifier {
     private val manager = context.getSystemService(NotificationManager::class.java)
 
+    /** The app's status-bar icon: the one its manifest gives Firebase for pushes, so local
+     *  notifications and pushes look alike. The system chat bubble only if the app has none. */
+    private val smallIcon: Int = runCatching {
+        context.packageManager.getApplicationInfo(context.packageName, PackageManager.GET_META_DATA)
+            .metaData?.getInt(ICON_KEY, 0) ?: 0
+    }.getOrDefault(0).takeIf { it != 0 } ?: android.R.drawable.stat_notify_chat
+
     init {
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL, "Sessions waiting for you", NotificationManager.IMPORTANCE_HIGH).apply {
@@ -38,12 +45,12 @@ class AndroidNotifier(private val context: Context) : Notifier {
         val pending = PendingIntent.getActivity(context, alert.sessionId.hashCode(), open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         // On a locked screen only "A session needs you" shows; the name and question need unlocking.
         val public = android.app.Notification.Builder(context, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setSmallIcon(smallIcon)
             .setContentTitle("A session needs you")
             .setContentIntent(pending)
             .build()
         val n = android.app.Notification.Builder(context, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setSmallIcon(smallIcon)
             .setContentTitle(alert.title)
             .setContentText(alert.body)
             .setCategory(android.app.Notification.CATEGORY_MESSAGE)
@@ -72,6 +79,9 @@ class AndroidNotifier(private val context: Context) : Notifier {
 
     private companion object {
         const val CHANNEL = "waiting"
+
+        /** Manifest meta-data naming the status-bar icon (Firebase reads it for pushes). */
+        const val ICON_KEY = "com.google.firebase.messaging.default_notification_icon"
 
         /** The id beside the session-id tag (a push from FCM uses 0 too). */
         const val ID = 0

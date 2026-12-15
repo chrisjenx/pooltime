@@ -74,7 +74,8 @@
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
             android:value="waiting" />
-        <meta-data android:name="com.google.firebase.messaging.default_notification_icon" android:resource="@android:drawable/stat_notify_chat" />
+        <meta-data android:name="com.google.firebase.messaging.default_notification_icon" android:resource="@drawable/ic_stat_pooltime" />
+        <meta-data android:name="com.google.firebase.messaging.default_notification_color" android:resource="@color/icon_bg" />
         <!-- No Firebase Analytics or data collection: only messaging is used. No token is made at
              start-up: the app asks for one only while joined with notifications on (PushRegistrar). Delivery metrics are not exported. -->
         <meta-data android:name="firebase_analytics_collection_deactivated" android:value="true" />

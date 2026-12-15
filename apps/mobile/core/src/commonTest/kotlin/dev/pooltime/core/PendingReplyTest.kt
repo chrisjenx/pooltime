@@ -34,10 +34,10 @@ class PendingReplyTest {
     @AfterTest
     fun tearDown() = Dispatchers.resetMain()
 
-    private fun vm(scope: kotlinx.coroutines.CoroutineScope, engine: io.ktor.client.engine.HttpClientEngine): SessionDetailViewModel {
+    private fun vm(scope: kotlinx.coroutines.CoroutineScope, engine: io.ktor.client.engine.HttpClientEngine, compute: kotlinx.coroutines.CoroutineDispatcher): SessionDetailViewModel {
         val store = CredentialStore(MemoryStore()).apply { save(creds) }
         val conn = ConnectionRepository(store) { s, _, t -> FleetApi(engine, s, t) }
-        return SessionDetailViewModel("s1", SessionsRepository(conn, scope), conn, DraftStore(testDriver(), scope))
+        return SessionDetailViewModel("s1", SessionsRepository(conn, scope), conn, DraftStore(testDriver(), scope), compute = compute)
     }
 
     @Test
@@ -46,7 +46,7 @@ class PendingReplyTest {
         val engine = testEngine(testScheduler) {
             respond("""{"machine":"mini-1","result":{"ok":true}}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
         }
-        val vm = vm(backgroundScope, engine)
+        val vm = vm(backgroundScope, engine, StandardTestDispatcher(testScheduler))
         vm.onComposer("Also rename the tab", 19)
         vm.sendReply()
         advanceUntilIdle()
@@ -62,7 +62,7 @@ class PendingReplyTest {
         val engine = testEngine(testScheduler) {
             respond("""{"error":"machine offline"}""", HttpStatusCode.BadGateway, headersOf(HttpHeaders.ContentType, "application/json"))
         }
-        val vm = vm(backgroundScope, engine)
+        val vm = vm(backgroundScope, engine, StandardTestDispatcher(testScheduler))
         vm.onComposer("Also rename the tab", 19)
         vm.sendReply()
         advanceUntilIdle()

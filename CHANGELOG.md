@@ -6,6 +6,8 @@
   same size, on Linux (the temporary index lost the real one's modified time, so git trusted its
   stale cache). The copy keeps that time now, and git re-reads such files as it would for the
   checkout itself.
+- Phone app: notifications carry the pooltime mark (the ring and waves) in the status bar instead
+  of the system's chat bubble, so they no longer look like a message from a chat app.
 - Phone app: swiping a session to pin or unpin it no longer loops. The swipe's action ran again
   each time the row redrew while it sprang back, and the pin it had just applied redraws the row,
   so one swipe sent pin, unpin, pin… about once a frame (a swipe to stop sent repeated stops). One
