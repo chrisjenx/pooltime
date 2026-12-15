@@ -1650,11 +1650,23 @@ mod tests {
             cfg.share.dir = share.clone();
             cfg.share.seed = true;
             let tracker = Mutex::new(Tracker::default());
-            let _ = tokio::time::timeout(
-                Duration::from_millis(1500),
-                share_loop(&cfg, t.set.default(), &tracker),
-            )
-            .await;
+            // Until the default profile got its plugin (the end of the first pass), then a bit.
+            let installed = || {
+                t.calls_in(0)
+                    .iter()
+                    .any(|c| c == "plugin install tool@market")
+            };
+            let wait = async {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !installed() && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+            tokio::select! {
+                _ = share_loop(&cfg, t.set.default(), &tracker) => {}
+                _ = wait => {}
+            }
             // The default profile was shared and got its plugin...
             assert!(std::fs::symlink_metadata(t.f.dir(0).join("skills"))
                 .unwrap()

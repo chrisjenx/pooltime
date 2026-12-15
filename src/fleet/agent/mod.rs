@@ -49,34 +49,56 @@ pub async fn join(
     tls::create_private_dir(fleet_dir)?;
     let cert = fleet_dir.join(CERT_FILE);
     save_cert(&cert, joined.pem.as_deref())?;
-    // Everything an earlier agent.toml set is kept; only the server identity is new.
-    let cfg = match AgentConfig::load(fleet_dir) {
-        Ok(old) => AgentConfig {
-            server: joined.server,
-            token: joined.token,
-            machine: joined.name,
-            cert,
-            trust: joined.trust,
-            ..old
-        },
-        Err(_) => AgentConfig {
-            trust: joined.trust,
-            ..AgentConfig::new(joined.server, joined.token, joined.name, cert)
-        },
-    };
+    let cfg = joined_config(AgentConfig::load(fleet_dir).ok(), &joined, cert);
     cfg.save(fleet_dir)?;
     let gateway = match &joined.inference {
         Some((url, key)) => {
-            let dir =
-                crate::fleet::claude::resolve_config_dir(cfg.claude_config_dir.as_deref(), |k| {
-                    std::env::var(k).ok()
-                });
+            // Only ever the default profile (the first served); the others are never written.
+            let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from);
+            let dir = cfg
+                .profile_dirs(env_dir)
+                .into_iter()
+                .next()
+                .context("no Claude Code profile to point at the pool")?;
             setup_claude_env(&dir, url, key)?;
             Some(dir.join("settings.json"))
         }
         None => None,
     };
     Ok((cfg, gateway))
+}
+
+/// The `agent.toml` a join leaves: everything an earlier one (`old`) set is kept, the server
+/// identity is new, and the pool's inference URL, when the server hands one out, is recorded as
+/// `gateway_url` (so a profile using it counts as pooled).
+fn joined_config(
+    old: Option<AgentConfig>,
+    joined: &super::join::Joined,
+    cert: std::path::PathBuf,
+) -> AgentConfig {
+    let (server, token, machine) = (
+        joined.server.clone(),
+        joined.token.clone(),
+        joined.name.clone(),
+    );
+    let mut cfg = match old {
+        Some(old) => AgentConfig {
+            server,
+            token,
+            machine,
+            cert,
+            trust: joined.trust,
+            ..old
+        },
+        None => AgentConfig {
+            trust: joined.trust,
+            ..AgentConfig::new(server, token, machine, cert)
+        },
+    };
+    if let Some((url, _)) = &joined.inference {
+        cfg.gateway_url = Some(url.clone());
+    }
+    cfg
 }
 
 /// Save the pinned certificate, or, under system trust, remove one left by an earlier join so
@@ -152,5 +174,43 @@ mod join_tests {
         save_cert(&p, None).unwrap();
         assert!(!p.exists());
         save_cert(&p, None).unwrap();
+    }
+
+    fn joined(inference: Option<(&str, &str)>) -> super::super::join::Joined {
+        super::super::join::Joined {
+            server: "https://fleet.example.test".into(),
+            trust: Default::default(),
+            pem: None,
+            token: "tok".into(),
+            role: "machine".into(),
+            name: "mini".into(),
+            inference: inference.map(|(u, k)| (u.into(), k.into())),
+        }
+    }
+
+    #[test]
+    fn join_records_gateway_url() {
+        let cert = std::path::PathBuf::from("/f/agent-server.pem");
+        let url = "https://fleet.example.test/inference";
+        let c = joined_config(None, &joined(Some((url, "key"))), cert.clone());
+        assert_eq!(c.gateway_url.as_deref(), Some(url));
+        assert_eq!((c.machine.as_str(), c.token.as_str()), ("mini", "tok"));
+        assert!(!format!("{c:?}").contains("key"));
+        // A rejoin keeps the earlier settings (profiles too) and takes the new gateway.
+        let mut old = c.clone();
+        old.claude_profiles = vec!["~/.claude-a".into()];
+        let c = joined_config(
+            Some(old.clone()),
+            &joined(Some(("https://other.example.test/v1", "k"))),
+            cert.clone(),
+        );
+        assert_eq!(
+            c.gateway_url.as_deref(),
+            Some("https://other.example.test/v1")
+        );
+        assert_eq!(c.claude_profiles, old.claude_profiles);
+        // No pool handed out this time: the recorded one stays.
+        let c = joined_config(Some(old), &joined(None), cert);
+        assert_eq!(c.gateway_url.as_deref(), Some(url));
     }
 }

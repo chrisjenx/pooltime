@@ -61,6 +61,11 @@ pub enum AgentCmd {
         /// string split on whitespace.
         #[arg(long, value_name = "CMD")]
         probe: Option<String>,
+        /// A Claude Code profile (settings dir, e.g. `~/.claude-work`) the agent serves
+        /// (repeatable; replaces the list; the first is the default and the only one the agent
+        /// writes to). `""` clears it: the one `--claude-config-dir` names.
+        #[arg(long = "profile", value_name = "DIR")]
+        profiles: Vec<String>,
     },
     /// Remove merged, clean, pushed worktrees idle past `[cleanup] worktree_idle_hours` and trim
     /// configured caches over their cap, once, now.
@@ -139,6 +144,84 @@ fn ask_share() -> anyhow::Result<Option<(PathBuf, bool)>> {
     Ok(Some((share, matches!(seed.as_str(), "y" | "Y" | "yes"))))
 }
 
+/// At join, on a terminal with more than one Claude Code profile here: which to serve?
+fn ask_profiles(cfg: &AgentConfig) -> anyhow::Result<Option<Vec<String>>> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() || !cfg.claude_profiles.is_empty() {
+        return Ok(None);
+    }
+    let Some(home) = crate::config::home_dir() else {
+        return Ok(None);
+    };
+    let found = crate::claude_code::discover(&home);
+    if found.len() < 2 {
+        return Ok(None);
+    }
+    println!("Claude Code profiles here:");
+    let shown = |p: &crate::claude_code::Profile| match p.settings_dir.strip_prefix(&home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => p.settings_dir.display().to_string(),
+    };
+    for (i, p) in found.iter().enumerate() {
+        println!("  {}) {}", i + 1, shown(p));
+    }
+    print!("Serve which (e.g. 1,2; the first is the default and the only one written to), empty for one: ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    let mut picked = Vec::new();
+    for w in line.split([',', ' ']).filter(|w| !w.trim().is_empty()) {
+        let n: usize = w
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("not a number: {w}"))?;
+        let p = found
+            .get(n.wrapping_sub(1))
+            .ok_or_else(|| anyhow::anyhow!("no profile {n}"))?;
+        let s = shown(p);
+        if !picked.contains(&s) {
+            picked.push(s);
+        }
+    }
+    Ok((!picked.is_empty()).then_some(picked))
+}
+
+/// Serve the profiles `dirs` (replacing the list; a single `""` clears it). Refused, leaving
+/// `cfg` as it was, when the agent couldn't serve them: two with the same id, a dir with spaces,
+/// or a wrapper `claude` command with more than one. Returns notes (folders not there yet).
+fn set_profiles(
+    cfg: &mut AgentConfig,
+    dirs: Vec<String>,
+    home: &std::path::Path,
+) -> anyhow::Result<Vec<String>> {
+    if dirs.len() == 1 && dirs[0].is_empty() {
+        cfg.claude_profiles.clear();
+        return Ok(Vec::new());
+    }
+    if let Some(d) = dirs
+        .iter()
+        .find(|d| d.is_empty() || d.contains(char::is_whitespace))
+    {
+        bail!("--profile {d:?}: a profile folder must be named, without spaces");
+    }
+    let mut next = cfg.clone();
+    next.claude_profiles = dirs;
+    let set = agent::profiles::ProfileSet::new(&next, &next.claude_cli(), home)?;
+    let notes = set
+        .all()
+        .iter()
+        .filter(|p| !p.dir.is_dir())
+        .map(|p| {
+            format!(
+                "note: {} isn't there yet; the agent reports it missing until it is",
+                p.dir.display()
+            )
+        })
+        .collect();
+    *cfg = next;
+    Ok(notes)
+}
+
 fn split_command(s: &str) -> Vec<String> {
     s.split_whitespace().map(str::to_owned).collect()
 }
@@ -161,6 +244,14 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     "Claude Code here now uses the pool (its own key, in {})",
                     settings.display()
                 );
+            }
+            if let Some(profiles) = ask_profiles(&cfg)? {
+                let home = crate::config::home_dir().unwrap_or_default();
+                for note in set_profiles(&mut cfg, profiles, &home)? {
+                    println!("{note}");
+                }
+                cfg.save(&dir)?;
+                println!("serving profiles {}", cfg.claude_profiles.join(", "));
             }
             if let Some((share, seed)) = ask_share()? {
                 cfg.share.dir = share;
@@ -199,12 +290,15 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                             })
                         })
                         .collect();
-                    let Some(sharer) = agent::share::Sharer::new(
-                        before,
-                        cfg.claude_cli().resolved_config_dir(),
-                        cfg.machine.clone(),
-                        &dir,
-                    ) else {
+                    // Sharing only ever linked the default profile.
+                    let default_dir = cfg
+                        .profile_dirs(Some(cfg.claude_cli().resolved_config_dir()))
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                    let Some(sharer) =
+                        agent::share::Sharer::new(before, default_dir, cfg.machine.clone(), &dir)
+                    else {
                         bail!("HOME is not set; cannot restore shared Claude Code files");
                     };
                     for p in sharer.restore(&repos)? {
@@ -248,6 +342,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             repos,
             repo_roots,
             probe,
+            profiles,
         } => {
             let mut cfg = AgentConfig::load(&dir)?;
             if let Some(c) = claude {
@@ -278,6 +373,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             if let Some(p) = probe {
                 let argv = split_command(&p);
                 cfg.custom_probe = (!argv.is_empty()).then_some(argv);
+            }
+            if !profiles.is_empty() {
+                let home = crate::config::home_dir().unwrap_or_default();
+                for note in set_profiles(&mut cfg, profiles, &home)? {
+                    println!("{note}");
+                }
             }
             cfg.save(&dir)?;
             println!("saved {}", AgentConfig::path(&dir).display());
@@ -418,5 +519,49 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = term.recv() => {}
         _ = int.recv() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> AgentConfig {
+        AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into())
+    }
+
+    #[test]
+    fn setup_profile_flags_replace_the_list() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        for d in [".claude-a", ".claude-b"] {
+            std::fs::create_dir_all(h.join(d)).unwrap();
+        }
+        let dir = |n: &str| h.join(n).to_string_lossy().into_owned();
+        let mut c = cfg();
+        c.claude_profiles = vec![dir(".claude-old")];
+        let notes = set_profiles(&mut c, vec![dir(".claude-a"), dir(".claude-b")], h).unwrap();
+        assert_eq!(c.claude_profiles, [dir(".claude-a"), dir(".claude-b")]);
+        assert!(notes.is_empty(), "{notes:?}");
+        // A missing folder is kept, with a note.
+        let notes = set_profiles(&mut c, vec![dir(".claude-a"), dir(".claude-gone")], h).unwrap();
+        assert_eq!(c.claude_profiles.len(), 2);
+        assert!(notes[0].contains("claude-gone"), "{notes:?}");
+        // `""` clears it: back to the single configured profile.
+        set_profiles(&mut c, vec![String::new()], h).unwrap();
+        assert!(c.claude_profiles.is_empty());
+        // Refused, and nothing changed: two ids alike, spaces, a wrapper with two profiles.
+        let before = c.clone();
+        let other = h.join("x/.claude-a").to_string_lossy().into_owned();
+        assert!(set_profiles(&mut c, vec![dir(".claude-a"), other], h).is_err());
+        assert!(set_profiles(&mut c, vec![dir("my profile")], h).is_err());
+        c.claude = vec!["/opt/claude-wrapper".into()];
+        let err = set_profiles(&mut c, vec![dir(".claude-a"), dir(".claude-b")], h)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("wrapper"), "{err}");
+        assert_eq!(c.claude_profiles, before.claude_profiles);
+        // One profile with a wrapper is fine.
+        set_profiles(&mut c, vec![dir(".claude-a")], h).unwrap();
     }
 }
