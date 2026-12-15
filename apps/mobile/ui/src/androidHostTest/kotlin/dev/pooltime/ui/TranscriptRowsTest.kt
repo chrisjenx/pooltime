@@ -32,6 +32,9 @@ import androidx.compose.ui.unit.dp
 import com.github.takahirom.roborazzi.captureRoboImage
 import dev.pooltime.core.proto.Block
 import dev.pooltime.core.proto.TranscriptEntry
+import dev.pooltime.core.proto.Compaction
+import dev.pooltime.core.transcript.PendingReply
+import dev.pooltime.core.transcript.pendingItems
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.core.transcript.ToolCall
 import dev.pooltime.core.transcript.buildItems
@@ -174,6 +177,52 @@ class TranscriptRowsTest {
         rule.onAllNodesWithTag(CODE_TEXT, useUnmergedTree = true).filter(hasText("Wrote", substring = true)).onFirst()
             .clickOnText("docs/design/mock.html")
         assertEquals(listOf(FILE_LINK + "docs/design/mock.html"), opened)
+    }
+
+    @Test
+    fun aCompactionIsOneCollapsedRowThatOpensToItsSummary() {
+        val items = buildItems(
+            listOf(
+                entry("assistant", 0, text("Renamed the tab.")),
+                TranscriptEntry(offset = 900, uuid = "c1", role = "system", compact = Compaction("auto", 168_000, 12_400)),
+                TranscriptEntry(offset = 901, uuid = "c2", role = "user", compactSummary = true, blocks = listOf(text("This session is being continued from a previous conversation.\n\n## Summary\n\n1. **Request**: tidy the settings screen."))),
+                entry("assistant", 5, text("Carrying on with the tests.")),
+            ),
+        )
+        val ui = TranscriptUi(items = items, rows = groupTools(items), loaded = true)
+        show { Box(Modifier.fillMaxSize()) { TranscriptList(ui, LinkHandler { }, {}, {}, Modifier.fillMaxSize()) } }
+        rule.onNodeWithText("Conversation compacted").assertIsDisplayed()
+        rule.onNodeWithText("auto · 168k → 12.4k").assertIsDisplayed()
+        // Collapsed: the summary is not on screen, and never as the user's bubble.
+        rule.onAllNodesWithText("being continued", substring = true).assertCountEquals(0)
+        shot("compact-collapsed")
+        rule.onNodeWithText("Conversation compacted").performClick()
+        rule.onNodeWithText("Summary").assertIsDisplayed()
+        rule.onNodeWithText("168k tokens before, 12.4k after").assertIsDisplayed()
+        rule.onNodeWithText("being continued", substring = true).assertIsDisplayed()
+        shot("compact-open")
+    }
+
+    @Test
+    fun queuedMessagesAndPendingRepliesSayQueued() {
+        val items = buildItems(
+            listOf(
+                entry("user", 0, text("Tidy up the settings screen")),
+                entry("assistant", 1, Block(type = Block.TOOL_USE, id = "t1", name = "Bash", input = buildJsonObject { put("command", "npm test"); put("description", "Run the tests") })),
+                entry("user", 2, Block(type = Block.TOOL_RESULT, toolUseId = "t1", text = "12 passed")),
+                TranscriptEntry(offset = 50, uuid = "q1", at = at(3), role = "user", origin = "human", queued = true, blocks = listOf(text("Also rename the tab to Preferences"))),
+                entry("assistant", 4, text("Renaming it too.")),
+            ),
+        ) + pendingItems(listOf(PendingReply(1, "And bump the version", 0, 0, emptySet())))
+        val ui = TranscriptUi(items = items, rows = groupTools(items), loaded = true, working = true, live = true)
+        show { Box(Modifier.fillMaxSize()) { TranscriptList(ui, LinkHandler { }, {}, {}, Modifier.fillMaxSize()) } }
+        rule.onNodeWithText("Also rename the tab to Preferences").assertIsDisplayed()
+        rule.onNodeWithText("queued").assertIsDisplayed()
+        rule.onNodeWithText("And bump the version").assertIsDisplayed()
+        rule.onNodeWithText("queued · waiting for Claude").assertIsDisplayed()
+        // Only the prompt that started the turn is unmarked.
+        rule.onAllNodesWithText("queued", substring = true).assertCountEquals(2)
+        shot("queued")
     }
 
     /** Taps the middle of [sub] in this text node (a link span inside it). */

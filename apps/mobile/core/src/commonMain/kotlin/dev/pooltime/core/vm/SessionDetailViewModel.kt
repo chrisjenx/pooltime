@@ -35,6 +35,10 @@ import dev.pooltime.core.transcript.mentionSuggestions
 import dev.pooltime.core.transcript.openPlan
 import dev.pooltime.core.transcript.openQuestion
 import dev.pooltime.core.transcript.closingChoices
+import dev.pooltime.core.transcript.PendingReply
+import dev.pooltime.core.transcript.pendingItems
+import dev.pooltime.core.transcript.pendingReply
+import dev.pooltime.core.transcript.unseenReplies
 import dev.pooltime.core.sessions.needsInput
 import dev.pooltime.core.sessions.stateGroup
 import dev.pooltime.core.sessions.Group
@@ -146,6 +150,7 @@ class SessionDetailViewModel(
             is Item.AssistantText -> add(it.text)
             is Item.UserText -> add(it.text)
             is Item.Notice -> if (it.kind == NoticeKind.AgentMessage) add(it.text)
+            is Item.Compacted -> it.summary?.let(::add)
             else -> {}
         }
         // Forget texts no longer shown (a rewritten transcript).
@@ -155,6 +160,10 @@ class SessionDetailViewModel(
 
     /** Questions and plans answered from here: hidden at once, whatever the transcript says next. */
     private val answered = MutableStateFlow<Set<String>>(emptySet())
+
+    /** Replies sent from here the transcript does not show yet (see [unseenReplies]). */
+    private val pending = MutableStateFlow<List<PendingReply>>(emptyList())
+    private var pendingIds = 0L
 
     /** Rows, subagent rows and parsed markdown: rebuilt only when entries change (not on every snapshot). */
     private class Built(val items: List<Item>, val rows: List<Row>, val subagents: Map<String, List<Item>>, val markdown: Map<String, List<MdBlock>>)
@@ -174,9 +183,17 @@ class SessionDetailViewModel(
         }
         .flowOn(Dispatchers.Default)
 
-    val transcript: StateFlow<TranscriptUi> = combine(transcriptRepo.state, built, answered, repo.state) { t, b, done, sessions ->
+    val transcript: StateFlow<TranscriptUi> = combine(transcriptRepo.state, built, answered, repo.state, pending) { t, b, done, sessions, sent ->
         val session = sessions.snapshot?.sessions?.firstOrNull { it.sessionId == sessionId }
         val items = b.items
+        val working = session?.let(::runningTurn) == true && !t.cached
+        // Replies sent from here show at once, after the conversation, until the transcript has them.
+        val unseen = unseenReplies(sent, items, nowMs(), working = working || t.cached)
+        if (unseen.size < sent.size) {
+            val gone = sent.map { it.id }.toSet() - unseen.map { it.id }.toSet()
+            pending.update { cur -> cur.filterNot { it.id in gone } }
+        }
+        val waiting = pendingItems(unseen)
         // A pending question holds Claude Code's turn, but its job file often still says
         // "working" (not "blocked"), so a running session counts too; a finished one does not.
         val live = session?.let { needsInput(it) || it.state == SessionState.Working || it.state == SessionState.Unknown } ?: true
@@ -189,12 +206,12 @@ class SessionDetailViewModel(
             val subs = b.subagents
             val md = b.markdown
             TranscriptUi(
-                items = items,
-                rows = b.rows,
+                items = items + waiting,
+                rows = b.rows + waiting.map { Row.One(it) },
                 subagents = subs,
                 markdown = md,
                 cached = t.cached,
-                working = session?.let(::runningTurn) == true && !t.cached,
+                working = working,
                 live = session?.let(::pulses) == true,
                 loaded = t.loaded,
                 canLoadOlder = t.before != null,
@@ -355,7 +372,7 @@ class SessionDetailViewModel(
         saveDraft()
     }
 
-    private fun act(done: String?, after: (() -> Unit)? = null, block: suspend () -> Unit) {
+    private fun act(done: String?, after: (() -> Unit)? = null, failed: (() -> Unit)? = null, block: suspend () -> Unit) {
         if (local.value.busy) return
         local.update { it.copy(busy = true) }
         viewModelScope.launch {
@@ -366,6 +383,7 @@ class SessionDetailViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                failed?.invoke()
                 _messages.tryEmit(e.message ?: "failed")
             } finally {
                 local.update { it.copy(busy = false) }
@@ -375,13 +393,19 @@ class SessionDetailViewModel(
 
     fun sendReply() {
         val l = local.value
-        if (l.reply.isBlank()) return
+        if (l.reply.isBlank() || l.busy) return
         // The draft goes only once the server took the reply; a failed send keeps it. No "sent"
-        // note: the reply shows in the conversation at once. Errors still do.
+        // note: the reply shows in the conversation at once (pending until the transcript has it,
+        // queued while Claude works). Errors still do.
+        val t = transcript.value
+        // An answer to a question or plan becomes its tool result, not a message: nothing to wait for.
+        val awaited = if (t.question == null && t.plan == null) pendingReply(++pendingIds, l.reply.trim(), l.images.size, nowMs(), t.items.filterNot { it is Item.UserText && it.pending }) else null
+        // It shows at once; a failed send takes it back (the draft stays).
+        awaited?.let { p -> pending.update { it + p } }
         act(null, after = {
             local.update { it.copy(reply = "", selStart = -1, selEnd = -1, images = emptyList(), replyEdit = it.replyEdit + 1) }
             drafts.clear(draftKey)
-        }) {
+        }, failed = { awaited?.let { p -> pending.update { cur -> cur.filterNot { it.id == p.id } } } }) {
             repo.reply(sessionId, l.reply.trim(), l.images)
         }
     }

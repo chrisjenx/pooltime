@@ -167,7 +167,7 @@ fun TranscriptList(
     // The first frame with rows (debug log only): with the open-time lines from the repository,
     // where opening a session spends its time.
     LaunchedEffect(Unit) { debugLog("transcript first frame: ${ui.rows.size} rows" + if (ui.cached) " (cached copy)" else "") }
-    CompositionLocalProvider(LocalParsedMarkdown provides ui.markdown, LocalTranscriptLive provides ui.live) {
+    CompositionLocalProvider(LocalParsedMarkdown provides ui.markdown, LocalTranscriptLive provides ui.live, LocalTranscriptWorking provides ui.working) {
     Box(modifier) {
         LazyColumn(state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp), modifier = Modifier.fillMaxWidth()) {
             // Only once nothing older is left: a header at the top while pages can still come would

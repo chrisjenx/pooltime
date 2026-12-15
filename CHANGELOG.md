@@ -10,6 +10,15 @@
   small **Scripts off · Run** pill floats over the page and fades after about 4 seconds (tap it to
   run them); **Run scripts** / **Stop scripts** and **Always run scripts on** *machine* are in the ⋮
   menu. Scripts are still off by default and sandboxed as before.
+- Phone app: messages sent while Claude works show up. Claude Code queues them and hands them over
+  mid-turn, and the transcript now carries them (marked `queued`) where they were delivered, as
+  your message with a small "queued" under it. A reply sent from the phone shows at once as a
+  pending bubble ("queued · waiting for Claude" while the session works) and becomes the normal
+  bubble when Claude takes it; a failed send takes it back.
+- Phone app: a compaction is one collapsed row, "Conversation compacted · auto · 167.8k → 12.4k",
+  like the terminal's line, instead of the whole summary as a "you" bubble. Tap it for the summary
+  as markdown. Transcript entries gain `queued`, `compact_summary` and a `system` entry with
+  `compact` (trigger, tokens before and after); older apps ignore them.
 
 ## 1.13.1 - 2026-12-14
 

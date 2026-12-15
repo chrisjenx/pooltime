@@ -13,14 +13,40 @@ import kotlinx.serialization.json.contentOrNull
 sealed interface Item {
     val key: String
 
-    /** [uuid]: the prompt's transcript row (what a rewind names); empty when the row had none. */
-    data class UserText(override val key: String, val text: String, val images: Int, val at: String?, val uuid: String = "") : Item
+    /**
+     * [uuid]: the prompt's transcript row (what a rewind names); empty when the row had none.
+     * [queued]: sent while Claude was working and handed to it mid-turn. [pending]: sent from this
+     * device and not in the transcript yet (see [unseenReplies]).
+     */
+    data class UserText(
+        override val key: String,
+        val text: String,
+        val images: Int,
+        val at: String?,
+        val uuid: String = "",
+        val queued: Boolean = false,
+        val pending: Boolean = false,
+    ) : Item
     data class AssistantText(override val key: String, val text: String, val truncated: Boolean) : Item
     data class Thinking(override val key: String, val text: String) : Item
     data class Tool(override val key: String, val call: ToolCall) : Item
 
     /** Something the harness wrote in the user's turn (not the user's words): see [NoticeKind]. */
     data class Notice(override val key: String, val kind: NoticeKind, val text: String, val from: String? = null) : Item
+
+    /**
+     * The conversation was compacted (`/compact` or automatically), as the terminal's one line:
+     * [trigger] `auto` or `manual` and the tokens before and after when known, and the [summary]
+     * Claude Code wrote (null while it is not loaded).
+     */
+    data class Compacted(
+        override val key: String,
+        val trigger: String?,
+        val preTokens: Long?,
+        val postTokens: Long?,
+        val summary: String?,
+        val truncated: Boolean = false,
+    ) : Item
 }
 
 /** What a [Item.Notice] is. */
@@ -97,7 +123,7 @@ fun buildItems(entries: List<TranscriptEntry>): List<Item> {
         e.blocks.forEachIndexed { bi, b ->
             if (b.type == Block.TOOL_RESULT && b.toolUseId.isNotEmpty()) {
                 results[b.toolUseId] = ToolResult(stripReminders(b.text), b.isError, b.images, b.agentId, b.truncated) to e.at
-            } else if (b.type == Block.TEXT && e.role == "user" && b.text.isNotBlank()) {
+            } else if (b.type == Block.TEXT && e.role == "user" && !e.compactSummary && b.text.isNotBlank()) {
                 val parts = parseUserText(b.text, authorOf(e))
                 parsed[ei to bi] = parts
                 for (p in parts) if (p is UserPart.TaskNotice) notices += p to e.at
@@ -127,6 +153,21 @@ fun buildItems(entries: List<TranscriptEntry>): List<Item> {
     val out = ArrayList<Item>(entries.size)
     entries.forEachIndexed { ei, e ->
         val base = e.uuid.ifEmpty { "o${e.offset}" }
+        e.compact?.let { c ->
+            out += Item.Compacted("$base:compact", c.trigger, c.preTokens, c.postTokens, null)
+            return@forEachIndexed
+        }
+        if (e.compactSummary && e.role == "user") {
+            val text = e.blocks.filter { it.type == Block.TEXT }.joinToString("\n\n") { it.text }.trim()
+            val truncated = e.blocks.any { it.type == Block.TEXT && it.truncated }
+            // Its boundary is the row before (nothing else of the conversation sits between them);
+            // without one (on an older page, or an older agent), the summary alone is the row.
+            val at = out.indexOfLast { it is Item.Compacted }
+            val boundary = (out.getOrNull(at) as? Item.Compacted)?.takeIf { it.summary == null && at == out.lastIndex }
+            if (boundary != null) out[at] = boundary.copy(summary = text, truncated = truncated)
+            else out += Item.Compacted("$base:compact", null, null, null, text, truncated)
+            return@forEachIndexed
+        }
         val images = e.blocks.count { it.type == Block.IMAGE }
         var imagesShown = false
         e.blocks.forEachIndexed { i, b ->
@@ -140,7 +181,8 @@ fun buildItems(entries: List<TranscriptEntry>): List<Item> {
                             when (p) {
                                 is UserPart.Plain -> if (p.text.isNotBlank()) {
                                     imagesShown = true
-                                    out += Item.UserText(pk, p.text.trim(), images, e.at, e.uuid)
+                                    // A queued message is no rewind point (Claude Code's own list has only turns).
+                                    out += Item.UserText(pk, p.text.trim(), images, e.at, if (e.queued) "" else e.uuid, queued = e.queued)
                                 }
                                 is UserPart.TaskNotice -> if (p !in claimed) {
                                     // Its start is on an older page (or gone): the notification stands alone.
@@ -162,10 +204,40 @@ fun buildItems(entries: List<TranscriptEntry>): List<Item> {
                 Block.TOOL_USE -> out += Item.Tool(key, calls[b.id] ?: ToolCall(b.id, b.name, (b.input as? JsonObject) ?: JsonObject(emptyMap()), null, b.truncated, e.at))
             }
         }
-        if (images > 0 && !imagesShown && e.role == "user") out += Item.UserText("$base:img", "", images, e.at, e.uuid)
+        if (images > 0 && !imagesShown && e.role == "user") out += Item.UserText("$base:img", "", images, e.at, if (e.queued) "" else e.uuid, queued = e.queued)
     }
     return out
 }
+
+// --- Compaction ---
+
+/** "manual · 120.5k → 9.2k" (tokens before and after): what is known about a compaction, short enough for its row. */
+fun compactionDetail(item: Item.Compacted): String {
+    val pre = item.preTokens
+    val post = item.postTokens
+    val tokens = when {
+        pre != null && post != null -> "${shortTokens(pre)} → ${shortTokens(post)}"
+        pre != null -> "${shortTokens(pre)} tokens"
+        else -> null
+    }
+    return listOfNotNull(item.trigger?.takeIf { it.isNotBlank() }, tokens).joinToString(" · ")
+}
+
+/** "120.5k tokens before, 9.2k after", or null when the sizes are not known. */
+fun compactionTokens(item: Item.Compacted): String? {
+    val pre = item.preTokens ?: return null
+    val post = item.postTokens ?: return "${shortTokens(pre)} tokens before"
+    return "${shortTokens(pre)} tokens before, ${shortTokens(post)} after"
+}
+
+private fun shortTokens(n: Long): String = when {
+    n >= 1_000_000 -> oneDecimal(n / 100_000) + "M"
+    n >= 1_000 -> oneDecimal(n / 100) + "k"
+    else -> n.toString()
+}
+
+/** Tenths as "12.3" ("12" for a whole number). */
+private fun oneDecimal(tenths: Long): String = if (tenths % 10 == 0L) "${tenths / 10}" else "${tenths / 10}.${tenths % 10}"
 
 // --- AskUserQuestion ---
 
