@@ -196,8 +196,9 @@ impl AgentConfig {
     }
 
     /// The settings dirs of the profiles this agent serves, the default first: the expanded
-    /// `claude_profiles`, else the one of `claude_config_dir`, `env_dir` (the environment's
-    /// `CLAUDE_CONFIG_DIR`) or `~/.claude`.
+    /// `claude_profiles`, else the one of `claude_config_dir`, the `claude` command's
+    /// `env CLAUDE_CONFIG_DIR=…` prefix, `env_dir` (the environment's `CLAUDE_CONFIG_DIR`) or
+    /// `~/.claude`.
     pub fn profile_dirs(&self, env_dir: Option<PathBuf>) -> Vec<PathBuf> {
         if !self.claude_profiles.is_empty() {
             return self
@@ -209,6 +210,7 @@ impl AgentConfig {
         let dir = self
             .claude_config_dir
             .clone()
+            .or_else(|| prefix_config_dir(&self.claude))
             .or(env_dir.filter(|d| !d.as_os_str().is_empty()))
             .unwrap_or_else(|| {
                 crate::config::home_dir()
@@ -318,6 +320,25 @@ fn resolved_words(words: &[String], path: Option<std::ffi::OsString>) -> Vec<Str
         }
     }
     words
+}
+
+/// The dir a leading `env CLAUDE_CONFIG_DIR=…` in `argv` sets (the last one, as `env` does).
+pub(crate) fn prefix_config_dir(argv: &[String]) -> Option<PathBuf> {
+    let (first, rest) = argv.split_first()?;
+    if first.rsplit('/').next() != Some("env") {
+        return None;
+    }
+    let assignment = |w: &&String| {
+        w.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    rest.iter()
+        .take_while(assignment)
+        .filter_map(|w| w.strip_prefix("CLAUDE_CONFIG_DIR="))
+        .filter(|d| !d.is_empty())
+        .last()
+        .map(PathBuf::from)
 }
 
 /// `~/x` under the home directory.
@@ -461,6 +482,16 @@ mod tests {
             c.profile_dirs(Some("".into())),
             vec![home.join(".claude")],
             "an empty CLAUDE_CONFIG_DIR is unset"
+        );
+        // The command's own `env CLAUDE_CONFIG_DIR=` prefix comes before the environment.
+        c.claude = vec![
+            "env".into(),
+            "CLAUDE_CONFIG_DIR=/pinned".into(),
+            "claude".into(),
+        ];
+        assert_eq!(
+            c.profile_dirs(Some("/env/cc".into())),
+            vec![PathBuf::from("/pinned")]
         );
         c.claude_config_dir = Some("/u/cc-config".into());
         assert_eq!(

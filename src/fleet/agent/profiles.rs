@@ -70,7 +70,14 @@ impl ProfileSet {
     /// in a way that can't be rewritten (a wrapper script) serves one profile only; two dirs
     /// with the same id are refused. `home` decides which dir is `default`.
     pub fn new(cfg: &AgentConfig, base: &ClaudeCli, home: &Path) -> anyhow::Result<ProfileSet> {
-        let dirs = cfg.profile_dirs(Some(base.resolved_config_dir()));
+        // Serving the one profile of old: a dir the command's `env` prefix pins is that profile
+        // (it is stripped below and set explicitly), unless a dir is configured.
+        let single = base
+            .config_dir
+            .clone()
+            .or_else(|| super::config::prefix_config_dir(&base.argv))
+            .unwrap_or_else(|| base.resolved_config_dir());
+        let dirs = cfg.profile_dirs(Some(single));
         let argv = without_config_dir(&base.argv);
         if dirs.len() > 1 && is_wrapper(&argv) {
             bail!(
@@ -575,6 +582,36 @@ mod tests {
         base.argv = vec!["env".into(), "CLAUDE_CONFIG_DIR=/x".into(), bin.clone()];
         let set = ProfileSet::new(&cfg, &base, &f.home()).unwrap();
         assert_eq!(set.default().cli.argv, [bin.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn single_profile_env_prefix_dir_is_kept() {
+        let f = FakeProfiles::new(&[".claude-x"]);
+        let mut cfg = f.cfg();
+        cfg.claude_profiles.clear();
+        cfg.claude_config_dir = None;
+        let bin = f.argv()[0].clone();
+        let mut base = f.base();
+        let x = f.dir(0).to_string_lossy().into_owned();
+        base.argv = vec!["env".into(), format!("CLAUDE_CONFIG_DIR={x}"), bin.clone()];
+        // The agent's own environment says otherwise: the command's dir still wins.
+        base.env
+            .insert("CLAUDE_CONFIG_DIR".into(), "/elsewhere/.claude-y".into());
+        let set = ProfileSet::new(&cfg, &base, &f.home()).unwrap();
+        assert_eq!(set.all().len(), 1);
+        let p = set.default();
+        assert_eq!((p.dir.clone(), p.id.as_str()), (f.dir(0), "claude-x"));
+        assert_eq!(p.cli.argv, [bin.as_str()]);
+        p.cli.run(&["--version"], None).await.unwrap();
+        assert_eq!(
+            f.calls()[0].dir,
+            x,
+            "everything still runs in the prefix's dir"
+        );
+        // A configured dir wins over the prefix, as before.
+        cfg.claude_config_dir = Some("/cfg/.claude-z".into());
+        let set = ProfileSet::new(&cfg, &base, &f.home()).unwrap();
+        assert_eq!(set.default().dir, PathBuf::from("/cfg/.claude-z"));
     }
 
     #[test]
