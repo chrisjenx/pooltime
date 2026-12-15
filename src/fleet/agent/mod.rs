@@ -32,13 +32,14 @@ use crate::fsutil::atomic_write;
 const CERT_FILE: &str = "agent-server.pem";
 
 /// Redeem a join code (over a connection pinned to the code's certificate fingerprint, or with
-/// system trust for a `ptj2.` system-trust code) and store the result as `agent.toml` (keeping the settings of an earlier one, if any). When the server
-/// hands out this machine's pool key, Claude Code here is pointed at the pool; returns the
-/// settings file written then.
+/// system trust for a `ptj2.` system-trust code) and store the result as `agent.toml` (keeping
+/// the settings of an earlier one, if any). When the server hands out this machine's pool key,
+/// returns it (URL and key) to give to [`point_at_pool`] once the profiles are settled, so it
+/// lands in the default profile actually served.
 pub async fn join(
     fleet_dir: &Path,
     code: &str,
-) -> anyhow::Result<(AgentConfig, Option<std::path::PathBuf>)> {
+) -> anyhow::Result<(AgentConfig, Option<(String, String)>)> {
     let joined = redeem(code).await?;
     if joined.role != "machine" {
         bail!(
@@ -51,21 +52,25 @@ pub async fn join(
     save_cert(&cert, joined.pem.as_deref())?;
     let cfg = joined_config(AgentConfig::load(fleet_dir).ok(), &joined, cert);
     cfg.save(fleet_dir)?;
-    let gateway = match &joined.inference {
-        Some((url, key)) => {
-            // Only ever the default profile (the first served); the others are never written.
-            let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from);
-            let dir = cfg
-                .profile_dirs(env_dir)
-                .into_iter()
-                .next()
-                .context("no Claude Code profile to point at the pool")?;
-            setup_claude_env(&dir, url, key)?;
-            Some(dir.join("settings.json"))
-        }
-        None => None,
-    };
-    Ok((cfg, gateway))
+    Ok((cfg, joined.inference))
+}
+
+/// Point Claude Code at the pool (`url`, `key`) in the agent's default profile only (the first
+/// it serves; `env_dir` is the environment's `CLAUDE_CONFIG_DIR`, for an agent serving one);
+/// the others are never written. Returns the settings file.
+pub fn point_at_pool(
+    cfg: &AgentConfig,
+    env_dir: Option<std::path::PathBuf>,
+    url: &str,
+    key: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    let dir = cfg
+        .profile_dirs(env_dir)
+        .into_iter()
+        .next()
+        .context("no Claude Code profile to point at the pool")?;
+    setup_claude_env(&dir, url, key)?;
+    Ok(dir.join("settings.json"))
 }
 
 /// The `agent.toml` a join leaves: everything an earlier one (`old`) set is kept, the server
@@ -186,6 +191,44 @@ mod join_tests {
             name: "mini".into(),
             inference: inference.map(|(u, k)| (u.into(), k.into())),
         }
+    }
+
+    #[test]
+    fn join_from_work_env_picking_personal_writes_only_personal() {
+        let home = tempfile::tempdir().unwrap();
+        let (personal, work) = (home.path().join(".claude-p"), home.path().join(".claude-w"));
+        for d in [&personal, &work] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("settings.json"), "{}").unwrap();
+        }
+        let url = "https://fleet.example.test/inference";
+        let mut cfg = joined_config(
+            None,
+            &joined(Some((url, "k"))),
+            home.path().join("fleet/agent-server.pem"),
+        );
+        // Started where direnv picked the work profile; personal picked first.
+        cfg.claude_profiles = vec![
+            personal.to_string_lossy().into_owned(),
+            work.to_string_lossy().into_owned(),
+        ];
+        let written = point_at_pool(&cfg, Some(work.clone()), url, "k").unwrap();
+        assert_eq!(written, personal.join("settings.json"));
+        let p = std::fs::read_to_string(personal.join("settings.json")).unwrap();
+        assert!(p.contains(url));
+        assert_eq!(
+            std::fs::read_to_string(work.join("settings.json")).unwrap(),
+            "{}"
+        );
+        // Serving one profile (none picked): the environment's, as before.
+        cfg.claude_profiles.clear();
+        std::fs::write(personal.join("settings.json"), "{}").unwrap();
+        let written = point_at_pool(&cfg, Some(work.clone()), url, "k").unwrap();
+        assert_eq!(written, work.join("settings.json"));
+        assert_eq!(
+            std::fs::read_to_string(personal.join("settings.json")).unwrap(),
+            "{}"
+        );
     }
 
     #[test]

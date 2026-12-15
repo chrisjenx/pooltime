@@ -237,14 +237,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
     let dir = paths.fleet_dir();
     match cmd {
         AgentCmd::Join { code } => {
-            let (mut cfg, gateway) = agent::join(&dir, &code).await?;
+            let (mut cfg, inference) = agent::join(&dir, &code).await?;
             println!("joined {} as machine {}", cfg.server, cfg.machine);
-            if let Some(settings) = gateway {
-                println!(
-                    "Claude Code here now uses the pool (its own key, in {})",
-                    settings.display()
-                );
-            }
+            // Profiles first, so the pool lands in the default profile actually served.
             if let Some(profiles) = ask_profiles(&cfg)? {
                 let home = crate::config::home_dir().unwrap_or_default();
                 for note in set_profiles(&mut cfg, profiles, &home)? {
@@ -252,6 +247,14 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 }
                 cfg.save(&dir)?;
                 println!("serving profiles {}", cfg.claude_profiles.join(", "));
+            }
+            if let Some((url, key)) = inference {
+                let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+                let settings = agent::point_at_pool(&cfg, env_dir, &url, &key)?;
+                println!(
+                    "Claude Code here now uses the pool (its own key, in {})",
+                    settings.display()
+                );
             }
             if let Some((share, seed)) = ask_share()? {
                 cfg.share.dir = share;
