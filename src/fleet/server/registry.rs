@@ -785,6 +785,7 @@ mod tests {
             images: vec![],
             model: None,
             client_ref: None,
+            profile: None,
         }
     }
 

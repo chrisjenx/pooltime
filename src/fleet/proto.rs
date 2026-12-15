@@ -34,6 +34,9 @@ pub mod capability {
     pub const LIST_FILES: &str = "list_files";
     /// Answers [`super::Command::Rewind`] and [`super::Command::RewindPoints`].
     pub const REWIND: &str = "rewind";
+    /// Serves several Claude Code profiles: sessions carry [`super::SessionInfo::profile`] and
+    /// [`super::Command::Dispatch`] takes a `profile`.
+    pub const PROFILES: &str = "profiles";
 }
 
 /// An image pasted into a prompt or reply, sent with it. `[Image #id]` in the text refers to it;
@@ -291,6 +294,16 @@ pub struct SessionInfo {
     /// started, so the view that asked can swap its placeholder row for this one exactly.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_ref: Option<String>,
+    /// The Claude Code profile the session belongs to (its settings dir's id: `claude-work`,
+    /// `default`). `None` from older agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// The profile's display name ("Work").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_label: Option<String>,
+    /// The command a view runs to attach to this session, in its own profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attach_cmd: Option<String>,
     /// Fields from a newer agent this build doesn't know; kept so a server passes them through.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -324,6 +337,9 @@ impl Default for SessionInfo {
             degraded: false,
             activity: None,
             client_ref: None,
+            profile: None,
+            profile_label: None,
+            attach_cmd: None,
             extra: serde_json::Map::new(),
         }
     }
@@ -349,6 +365,27 @@ pub struct MachineReport {
     pub pooltime_version: Option<String>,
     /// Active sessions at which the machine counts as full (`max_sessions` in `agent.toml`).
     pub max_sessions: Option<u32>,
+    /// The Claude Code profiles the agent serves, the default first. Empty from older agents.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<ProfileInfo>,
+}
+
+/// One Claude Code profile (settings dir) an agent serves.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileInfo {
+    /// The settings dir's basename without leading dots; `default` for `~/.claude`.
+    pub id: String,
+    pub label: String,
+    /// New sessions start here when a dispatch names no profile.
+    pub default: bool,
+    /// Its `settings.json` points Claude Code at a pooltime endpoint.
+    pub pooled: bool,
+    /// The configured folder isn't there.
+    pub missing: bool,
+    pub claude_version: Option<String>,
+    /// Slash commands and skills a new session in this profile could start with.
+    pub commands: Vec<CommandInfo>,
 }
 
 /// Server view of a session: the machine currently holding it plus its info.
@@ -408,6 +445,10 @@ pub enum Command {
         /// [`SessionInfo::client_ref`]; older agents ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_ref: Option<String>,
+        /// The profile to start in ([`ProfileInfo::id`]); absent means the agent's default.
+        /// An agent that doesn't serve it refuses.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
     Stop {
         session_id: String,
@@ -507,6 +548,10 @@ impl Command {
     /// Capability an agent must list to receive this command; `None` for `Unsupported`.
     pub fn capability(&self) -> Option<&'static str> {
         match self {
+            // Before the others: an agent without profiles would start it in its default one.
+            Command::Dispatch {
+                profile: Some(_), ..
+            } => Some(capability::PROFILES),
             Command::Dispatch { model: Some(_), .. } => Some(capability::MODEL),
             Command::Dispatch { images, .. } | Command::Reply { images, .. }
                 if !images.is_empty() =>
@@ -691,6 +736,7 @@ mod tests {
             ssh: Some("x@mini-1.local".into()),
             claude_cmd: Some("claude".into()),
             capabilities: vec!["dispatch".into(), "stop".into()],
+            profiles: vec![],
             repos: vec![Repo {
                 name: "app".into(),
                 path: "/Users/x/app".into(),
@@ -781,6 +827,7 @@ mod tests {
                 images: vec![],
                 model: Some("opus".into()),
                 client_ref: Some("v1-7".into()),
+                profile: None,
             },
             Command::Stop {
                 session_id: "s".into(),
@@ -851,6 +898,7 @@ mod tests {
             images: vec![img],
             model: None,
             client_ref: None,
+            profile: None,
         };
         assert_eq!(dispatch.capability(), Some("images"));
     }
@@ -987,6 +1035,7 @@ mod tests {
             images: vec![],
             model: Some("haiku".into()),
             client_ref: None,
+            profile: None,
         };
         assert_eq!(with_model.capability(), Some("model"));
     }
@@ -1074,6 +1123,7 @@ mod tests {
             images: vec![],
             model: None,
             client_ref: Some("v1-1".into()),
+            profile: None,
         };
         let v = serde_json::to_value(&cmd).unwrap();
         assert_eq!(v["client_ref"], "v1-1");
@@ -1097,6 +1147,96 @@ mod tests {
             .unwrap()
             .get("client_ref")
             .is_none());
+    }
+
+    #[test]
+    fn session_profile_fields_round_trip_and_are_omitted_when_none() {
+        let plain = serde_json::to_value(sample_session()).unwrap();
+        for k in ["profile", "profile_label", "attach_cmd"] {
+            assert!(plain.get(k).is_none(), "{k} omitted when none");
+        }
+        let s = SessionInfo {
+            profile: Some("claude-work".into()),
+            profile_label: Some("Work".into()),
+            attach_cmd: Some("env CLAUDE_CONFIG_DIR=/p/.claude-work claude".into()),
+            ..sample_session()
+        };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["profile"], "claude-work");
+        assert_eq!(v["profile_label"], "Work");
+        assert!(v["attach_cmd"].as_str().unwrap().contains(".claude-work"));
+        let back: SessionInfo = serde_json::from_value(v).unwrap();
+        assert_eq!(back, s);
+        assert!(
+            back.extra.is_empty(),
+            "known fields, not pass-through extras"
+        );
+    }
+
+    #[test]
+    fn old_dispatch_json_without_profile_parses_as_none() {
+        let cmd: Command = serde_json::from_value(
+            json!({"kind": "dispatch", "repo": "r", "name": "n", "prompt": "p"}),
+        )
+        .unwrap();
+        assert!(matches!(cmd, Command::Dispatch { profile: None, .. }));
+        assert!(serde_json::to_value(&cmd).unwrap().get("profile").is_none());
+    }
+
+    #[test]
+    fn dispatch_with_profile_requires_profiles_capability() {
+        let cmd = |profile: Option<&str>, model: Option<&str>| Command::Dispatch {
+            repo: "r".into(),
+            name: "n".into(),
+            prompt: "p".into(),
+            attach: false,
+            subdir: None,
+            images: vec![],
+            model: model.map(Into::into),
+            client_ref: None,
+            profile: profile.map(Into::into),
+        };
+        assert_eq!(capability::PROFILES, "profiles");
+        assert_eq!(
+            cmd(Some("claude-work"), None).capability(),
+            Some("profiles")
+        );
+        // An agent serving profiles knows models too; one that doesn't would start it in the
+        // wrong profile, so the profile wins.
+        assert_eq!(
+            cmd(Some("claude-work"), Some("haiku")).capability(),
+            Some("profiles")
+        );
+        assert_eq!(cmd(None, None).capability(), Some("dispatch"));
+        let v = serde_json::to_value(cmd(Some("claude-work"), None)).unwrap();
+        assert_eq!(v["profile"], "claude-work");
+    }
+
+    #[test]
+    fn machine_report_without_profiles_parses() {
+        let r: MachineReport =
+            serde_json::from_value(json!({"protocol": 1, "machine": "m"})).unwrap();
+        assert!(r.profiles.is_empty());
+        assert!(serde_json::to_value(&r).unwrap().get("profiles").is_none());
+        let with = MachineReport {
+            profiles: vec![ProfileInfo {
+                id: "claude-work".into(),
+                label: "Work".into(),
+                default: false,
+                pooled: true,
+                missing: false,
+                claude_version: Some("2.1.99".into()),
+                commands: vec![CommandInfo {
+                    name: "review".into(),
+                    kind: "skill".into(),
+                    ..Default::default()
+                }],
+            }],
+            ..r
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["profiles"][0]["id"], "claude-work");
+        assert_eq!(serde_json::from_value::<MachineReport>(v).unwrap(), with);
     }
 
     #[test]

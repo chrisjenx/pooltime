@@ -64,6 +64,7 @@ pub fn build(
         resources,
         pooltime_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         max_sessions: Some(cfg.max_sessions),
+        profiles: Vec::new(),
     }
 }
 
@@ -86,6 +87,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         resources,
         pooltime_version,
         max_sessions,
+        profiles,
     } = a;
     *protocol == b.protocol
         && *machine == b.machine
@@ -99,6 +101,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *sessions == b.sessions
         && *pooltime_version == b.pooltime_version
         && *max_sessions == b.max_sessions
+        && *profiles == b.profiles
         && same_worktrees_and_cleanups(resources, &b.resources)
 }
 
