@@ -34,6 +34,9 @@ pub enum ViewCmd {
         #[command(flatten)]
         signin: crate::cli::accounts::SignInFlags,
     },
+    /// Spike: send a session the next message as if typed in the view (text from stdin).
+    #[command(hide = true)]
+    Reply { session_id: String },
 }
 
 pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
@@ -61,6 +64,16 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
                 crate::cli::accounts::login(paths, Some(&c), &name, email.as_deref(), &signin)
                     .await?;
             return Ok(if saved { 0 } else { 1 });
+        }
+        Some(ViewCmd::Reply { session_id }) => {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+            let (machine, result) = Client::new(&cfg)?.reply(&session_id, &text, &[]).await?;
+            println!(
+                "{}",
+                serde_json::json!({ "machine": machine, "result": result })
+            );
+            return Ok(0);
         }
         _ => {}
     }
