@@ -189,7 +189,9 @@ started with, else `~/.claude`. A profile's id is its folder's name without the 
 (`claude-work`), `default` for `~/.claude`; the same id on two machines is the same profile.
 
 - Starting a session takes a profile (the default when none is named; one the agent doesn't serve
-  is an error). Every other command (reply, stop, pin, rename, rewind, transcript, files) acts in
+  is an error). A view offers the choice only when the machine lists the `profiles` capability and
+  the server lists `profiles` in its snapshot's `server_capabilities` (an older server would drop
+  the profile and start the session in the default one). Every other command (reply, stop, pin, rename, rewind, transcript, files) acts in
   the profile of the session it names.
 - The report lists each profile with its label, whether it is missing, whether it is pooled (its
   `settings.json` `env.ANTHROPIC_BASE_URL` is this machine's pool or the fleet's inference gateway

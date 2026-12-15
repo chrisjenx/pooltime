@@ -118,6 +118,7 @@ fn fleet() -> Snapshot {
             machine("mini-04", "mini-04.local", false),
         ],
         sessions,
+        ..Default::default()
     }
 }
 

@@ -260,6 +260,7 @@ impl Registry {
         Snapshot {
             machines,
             sessions: self.sessions(now),
+            server_capabilities: vec![crate::fleet::proto::server_capability::PROFILES.into()],
         }
     }
 
@@ -578,6 +579,20 @@ mod tests {
             .find(|m| m["name"] == "b")
             .unwrap();
         assert!(b.get("profiles").is_none());
+    }
+
+    #[test]
+    fn the_snapshot_says_this_server_forwards_profiles() {
+        let t0 = Instant::now();
+        let r = Registry::new(Duration::from_secs(15));
+        let snap = r.snapshot(t0);
+        assert_eq!(snap.server_capabilities, ["profiles"]);
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(v["server_capabilities"], serde_json::json!(["profiles"]));
+        // An older server's snapshot has none: views offer no profile choice through it.
+        let old: Snapshot =
+            serde_json::from_value(serde_json::json!({"machines": [], "sessions": []})).unwrap();
+        assert!(old.server_capabilities.is_empty());
     }
 
     #[test]

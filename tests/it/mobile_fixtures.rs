@@ -321,6 +321,8 @@ fn snapshot() -> Snapshot {
             working, blocked, done, failed, stopped, pinned, ordered, remote, degraded, future,
             scheduled, background, idle,
         ],
+        // As an older server sends it: the fixture predates server capabilities.
+        server_capabilities: vec![],
     }
 }
 

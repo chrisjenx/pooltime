@@ -1810,6 +1810,7 @@ mod tests {
                 sess("2", "w1", SessionState::Working, 2),
                 sess("3", "w2", SessionState::Working, 1),
             ],
+            ..Default::default()
         });
         a
     }
@@ -3297,6 +3298,7 @@ mod tests {
                 v[1].info.pinned = false;
                 v
             },
+            ..Default::default()
         };
         a.set_snapshot(stale);
         assert!(a.snap.sessions[1].info.pinned);

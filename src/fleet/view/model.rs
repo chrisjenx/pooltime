@@ -978,6 +978,7 @@ mod tests {
         Snapshot {
             machines: vec![],
             sessions,
+            ..Default::default()
         }
     }
 

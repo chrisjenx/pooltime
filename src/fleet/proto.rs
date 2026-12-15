@@ -423,6 +423,18 @@ pub struct MachineInfo {
 pub struct Snapshot {
     pub machines: Vec<MachineInfo>,
     pub sessions: Vec<FleetSession>,
+    /// What this server itself can do ([`server_capability`]). A view offers a feature that
+    /// needs the server too (a dispatch's profile) only when both the server and the machine
+    /// list it. Empty from older servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_capabilities: Vec<String>,
+}
+
+/// Capability names a server lists in [`Snapshot::server_capabilities`].
+pub mod server_capability {
+    /// Forwards a dispatch's `profile` to the agent (an older server drops it, and the
+    /// session would start in the machine's default profile).
+    pub const PROFILES: &str = "profiles";
 }
 
 /// A command for one agent. Unknown kinds decode to `Unsupported` so an older agent can answer

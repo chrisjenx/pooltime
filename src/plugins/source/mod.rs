@@ -192,6 +192,7 @@ mod tests {
                 machine: "mini-1".into(),
                 info,
             }],
+            ..Default::default()
         };
         let s = Snap::from_fleet(&snap);
         let sess = s.session("s1").unwrap();
