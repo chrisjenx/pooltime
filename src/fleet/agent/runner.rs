@@ -641,13 +641,15 @@ async fn run_command(
     refs: &ClientRefs,
 ) -> CommandResult {
     let started = Instant::now();
-    let cli = &profiles.default().cli;
     let result = match &queued.command {
         Command::TranscriptWatch {
             session_id,
             after,
             lease_secs,
-        } => watch_transcript(cli, link, session_id, *after, *lease_secs).await,
+        } => match profiles.route(session_id).await {
+            Ok(p) => watch_transcript(&p.cli, link, session_id, *after, *lease_secs).await,
+            Err(e) => Err(e),
+        },
         // File reads (transcript pages scan up to 16 MiB, file lists walk a tree) are limited to
         // a few at a time, however many views ask.
         command @ (Command::Transcript { .. }
@@ -659,9 +661,9 @@ async fn run_command(
         | Command::RewindPoints { .. }
         | Command::Rewind { dry_run: true, .. }) => {
             let _permit = HEAVY_READS.acquire().await;
-            handle(cfg, cli, command).await
+            handle(cfg, profiles, command).await
         }
-        command => handle(cfg, cli, command).await,
+        command => handle(cfg, profiles, command).await,
     };
     let mut result = match result {
         Ok(r) => r,
@@ -752,11 +754,20 @@ async fn watch_transcript(
     Ok(done(session_id))
 }
 
+/// Run `command`. Every command naming a session acts in that session's profile, found by
+/// [`ProfileSet::route`] (an unknown session is an error, never the default profile); a
+/// dispatch starts in the profile it names, else the default.
 async fn handle(
     cfg: &AgentConfig,
-    cli: &ClaudeCli,
+    profiles: &ProfileSet,
     command: &Command,
 ) -> anyhow::Result<CommandResult> {
+    let routed = match session_of(command) {
+        Some(sid) => Some(profiles.route(sid).await?),
+        None => None,
+    };
+    let default = profiles.default();
+    let cli = &routed.unwrap_or(default).cli;
     match command {
         Command::Dispatch {
             repo,
@@ -765,8 +776,23 @@ async fn handle(
             subdir,
             images,
             model,
+            profile,
             ..
         } => {
+            let p = match profile.as_deref() {
+                Some(id) => profiles
+                    .get(id)
+                    .ok_or_else(|| anyhow!("profile {id} isn't served on {}", cfg.machine))?,
+                None => default,
+            };
+            if !p.dir.is_dir() {
+                bail!(
+                    "profile {} is missing on {} (no folder {})",
+                    p.id,
+                    cfg.machine,
+                    p.dir.display()
+                );
+            }
             let repos = cfg.all_repos();
             let dir = repos
                 .get(repo)
@@ -782,14 +808,23 @@ async fn handle(
                 )
             })?;
             let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
-            let d = cli
+            let d = p
+                .cli
                 .dispatch_with_model(&dir, name, &prompt, model.as_deref())
                 .await?;
+            // Commands for it route here before a listing shows it.
+            profiles.record(&d.session_id, &p.id);
+            let session = d.session.map(|mut s| {
+                s.profile = Some(p.id.clone());
+                s.profile_label = Some(p.label.clone());
+                s.attach_cmd = Some(p.attach_cmd.clone());
+                s
+            });
             Ok(CommandResult {
                 ok: true,
                 job_id: Some(d.job_id),
                 session_id: Some(d.session_id),
-                session: d.session,
+                session,
                 ..Default::default()
             })
         }
@@ -994,6 +1029,26 @@ async fn handle(
     }
 }
 
+/// The session a command acts on, if it names one.
+fn session_of(command: &Command) -> Option<&str> {
+    match command {
+        Command::Stop { session_id }
+        | Command::Remove { session_id }
+        | Command::Pin { session_id, .. }
+        | Command::Rename { session_id, .. }
+        | Command::SetOrder { session_id, .. }
+        | Command::Reply { session_id, .. }
+        | Command::MovePin { session_id, .. }
+        | Command::Peek { session_id, .. }
+        | Command::Transcript { session_id, .. }
+        | Command::TranscriptWatch { session_id, .. }
+        | Command::Rewind { session_id, .. }
+        | Command::RewindPoints { session_id } => Some(session_id),
+        Command::ReadFile { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
+        Command::Dispatch { .. } | Command::ListFiles { .. } | Command::Unsupported => None,
+    }
+}
+
 /// Whether the command changes what the next report says about sessions.
 fn changes_sessions(command: &Command) -> bool {
     !matches!(
@@ -1102,6 +1157,309 @@ async fn hostname(fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{parse_version, start_dir};
+
+    mod profiles {
+        use super::super::*;
+        use crate::fleet::agent::profiles::fake::FakeProfiles;
+        use crate::fleet::proto::Command;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        pub(super) const SA: &str = "aaaa1111-0000-0000-0000-00000000000a";
+        pub(super) const SB: &str = "bbbb2222-0000-0000-0000-00000000000b";
+
+        /// A fake Claude Code service on `sock` answering every request `ok`; records them.
+        pub(super) fn daemon(sock: &Path) -> Arc<Mutex<Vec<serde_json::Value>>> {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let listener = tokio::net::UnixListener::bind(sock).unwrap();
+            let log = seen.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let (read, mut write) = stream.into_split();
+                    let mut line = String::new();
+                    if BufReader::new(read).read_line(&mut line).await.is_ok() {
+                        if let Ok(v) = serde_json::from_str(&line) {
+                            log.lock().unwrap().push(v);
+                        }
+                        let _ = write.write_all(b"{\"ok\":true}\n").await;
+                    }
+                }
+            });
+            seen
+        }
+
+        /// Two fake profiles, A (default) and B, each with one session in the same folder,
+        /// its job files, and its own fake service.
+        pub(super) struct Two {
+            pub f: FakeProfiles,
+            pub set: ProfileSet,
+            pub cfg: AgentConfig,
+            pub repo: PathBuf,
+            pub seen: [Arc<Mutex<Vec<serde_json::Value>>>; 2],
+        }
+
+        pub(super) fn two() -> Two {
+            let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+            let repo = f.root().join("repo/app");
+            std::fs::create_dir_all(&repo).unwrap();
+            let cwd = repo.to_string_lossy().into_owned();
+            for (i, (job, sid)) in [("aaaa1111", SA), ("bbbb2222", SB)].into_iter().enumerate() {
+                f.sessions(i, &[(job, sid, &cwd)]);
+                let jd = f.dir(i).join("jobs").join(job);
+                std::fs::create_dir_all(&jd).unwrap();
+                std::fs::write(
+                    jd.join("state.json"),
+                    serde_json::json!({"sessionId": sid, "name": "n", "state": "working", "cwd": cwd})
+                        .to_string(),
+                )
+                .unwrap();
+            }
+            let mut cfg = f.cfg();
+            cfg.repos.insert("app".into(), cwd.clone());
+            let mut set = ProfileSet::new(&cfg, &f.base(), &f.home()).unwrap();
+            let socks = [f.root().join("a.sock"), f.root().join("b.sock")];
+            let seen = [daemon(&socks[0]), daemon(&socks[1])];
+            for (p, sock) in set.all_mut().iter_mut().zip(&socks) {
+                p.cli.set_control_socket(sock.clone());
+            }
+            Two {
+                f,
+                set,
+                cfg,
+                repo,
+                seen,
+            }
+        }
+
+        impl Two {
+            pub fn requests(&self, i: usize) -> Vec<serde_json::Value> {
+                self.seen[i].lock().unwrap().clone()
+            }
+
+            pub fn calls_in(&self, i: usize) -> Vec<String> {
+                let dir = self.f.dir(i).to_string_lossy().into_owned();
+                self.f
+                    .calls()
+                    .into_iter()
+                    .filter(|c| c.dir == dir)
+                    .map(|c| c.args)
+                    .collect()
+            }
+        }
+
+        fn reply(sid: &str) -> Command {
+            Command::Reply {
+                session_id: sid.into(),
+                text: "carry on".into(),
+                images: vec![],
+            }
+        }
+
+        fn dispatch(profile: Option<&str>) -> Command {
+            Command::Dispatch {
+                repo: "app".into(),
+                name: "new".into(),
+                prompt: "go".into(),
+                attach: false,
+                subdir: None,
+                images: vec![],
+                model: None,
+                client_ref: None,
+                profile: profile.map(Into::into),
+            }
+        }
+
+        #[tokio::test]
+        async fn reply_reaches_only_the_sessions_profile_daemon() {
+            let t = two();
+            let r = handle(&t.cfg, &t.set, &reply(SA)).await.unwrap();
+            assert!(r.ok);
+            let a = t.requests(0);
+            assert!(
+                a.iter()
+                    .any(|v| v["op"] == "reply" && v["short"] == "aaaa1111"),
+                "{a:?}"
+            );
+            assert!(t.requests(1).is_empty(), "B's service heard nothing");
+            handle(&t.cfg, &t.set, &reply(SB)).await.unwrap();
+            assert!(t
+                .requests(1)
+                .iter()
+                .any(|v| v["op"] == "reply" && v["short"] == "bbbb2222"));
+            assert!(t.requests(0).iter().all(|v| v["short"] == "aaaa1111"));
+        }
+
+        #[tokio::test]
+        async fn stop_pin_rename_order_route_by_profile() {
+            let t = two();
+            let b_before = t.f.snapshot(1);
+            handle(
+                &t.cfg,
+                &t.set,
+                &Command::Stop {
+                    session_id: SA.into(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(t.calls_in(0).iter().any(|c| c == "stop aaaa1111"));
+            assert!(!t.calls_in(1).iter().any(|c| c.starts_with("stop")));
+            for cmd in [
+                Command::Pin {
+                    session_id: SA.into(),
+                    pinned: true,
+                },
+                Command::Rename {
+                    session_id: SA.into(),
+                    name: "renamed".into(),
+                },
+                Command::SetOrder {
+                    session_id: SA.into(),
+                    order: 42,
+                },
+            ] {
+                assert!(handle(&t.cfg, &t.set, &cmd).await.unwrap().ok);
+            }
+            let a = t.f.dir(0).join("jobs");
+            assert!(std::fs::read_to_string(a.join("pins.json"))
+                .unwrap()
+                .contains("aaaa1111"));
+            assert!(std::fs::read_to_string(a.join("aaaa1111/state.json"))
+                .unwrap()
+                .contains("renamed"));
+            assert_eq!(
+                std::fs::read_to_string(a.join("aaaa1111/stateOrder")).unwrap(),
+                "42"
+            );
+            assert_eq!(t.f.snapshot(1), b_before, "B untouched byte for byte");
+            // And the other way round.
+            let a_before = t.f.snapshot(0);
+            handle(
+                &t.cfg,
+                &t.set,
+                &Command::Rename {
+                    session_id: SB.into(),
+                    name: "b-renamed".into(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                std::fs::read_to_string(t.f.dir(1).join("jobs/bbbb2222/state.json"))
+                    .unwrap()
+                    .contains("b-renamed")
+            );
+            assert_eq!(t.f.snapshot(0), a_before);
+        }
+
+        #[tokio::test]
+        async fn unknown_session_command_fails_and_touches_no_daemon() {
+            let t = two();
+            let before = [t.f.snapshot(0), t.f.snapshot(1)];
+            let unknown = "cccc3333-0000-0000-0000-00000000000c";
+            for cmd in [
+                reply(unknown),
+                Command::Stop {
+                    session_id: unknown.into(),
+                },
+                Command::Rename {
+                    session_id: unknown.into(),
+                    name: "x".into(),
+                },
+                Command::Peek {
+                    session_id: unknown.into(),
+                    tools: None,
+                },
+            ] {
+                let err = handle(&t.cfg, &t.set, &cmd).await.err().unwrap();
+                assert_eq!(err.to_string(), format!("unknown session {unknown}"));
+            }
+            assert!(t.requests(0).is_empty() && t.requests(1).is_empty());
+            for i in 0..2 {
+                assert!(
+                    t.calls_in(i).iter().all(|c| c.starts_with("agents")),
+                    "only listings: {:?}",
+                    t.calls_in(i)
+                );
+            }
+            assert_eq!([t.f.snapshot(0), t.f.snapshot(1)], before);
+        }
+
+        #[tokio::test]
+        async fn dispatch_with_profile_starts_in_that_profile() {
+            let t = two();
+            std::fs::write(t.f.dir(1).join("bg-job"), "dddd4444").unwrap();
+            std::fs::write(
+                t.f.dir(1).join("bg-session"),
+                "dddd4444-0000-0000-0000-00000000000d",
+            )
+            .unwrap();
+            let r = handle(&t.cfg, &t.set, &dispatch(Some("claude-b")))
+                .await
+                .unwrap();
+            assert_eq!(
+                r.session_id.as_deref(),
+                Some("dddd4444-0000-0000-0000-00000000000d")
+            );
+            let s = r.session.unwrap();
+            assert_eq!(
+                (s.profile.as_deref(), s.profile_label.as_deref()),
+                (Some("claude-b"), Some("B"))
+            );
+            assert!(s.attach_cmd.unwrap().contains(".claude-b"));
+            assert!(t.calls_in(1).iter().any(|c| c.starts_with("--bg")));
+            assert!(!t.calls_in(0).iter().any(|c| c.starts_with("--bg")));
+            assert!(t
+                .f
+                .calls()
+                .iter()
+                .any(|c| c.args.starts_with("--bg") && Path::new(&c.cwd) == t.repo));
+            // No profile: the default.
+            std::fs::write(t.f.dir(0).join("bg-job"), "eeee5555").unwrap();
+            std::fs::write(
+                t.f.dir(0).join("bg-session"),
+                "eeee5555-0000-0000-0000-00000000000e",
+            )
+            .unwrap();
+            let r = handle(&t.cfg, &t.set, &dispatch(None)).await.unwrap();
+            assert_eq!(r.session.unwrap().profile.as_deref(), Some("claude-a"));
+            assert!(t.calls_in(0).iter().any(|c| c.starts_with("--bg")));
+        }
+
+        #[tokio::test]
+        async fn dispatch_unknown_profile_errors() {
+            let t = two();
+            let err = handle(&t.cfg, &t.set, &dispatch(Some("claude-x")))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.to_string(), "profile claude-x isn't served on m");
+            assert!(t.f.calls().is_empty(), "nothing ran");
+        }
+
+        #[tokio::test]
+        async fn command_right_after_dispatch_routes_without_relisting() {
+            let t = two();
+            let new = "dddd4444-0000-0000-0000-00000000000d";
+            std::fs::write(t.f.dir(1).join("bg-job"), "dddd4444").unwrap();
+            std::fs::write(t.f.dir(1).join("bg-session"), new).unwrap();
+            handle(&t.cfg, &t.set, &dispatch(Some("claude-b")))
+                .await
+                .unwrap();
+            // Before any listing shows it, a reply goes to B's service.
+            assert!(handle(&t.cfg, &t.set, &reply(new)).await.unwrap().ok);
+            assert!(t
+                .requests(1)
+                .iter()
+                .any(|v| v["op"] == "reply" && v["short"] == "dddd4444"));
+            assert!(t.requests(0).is_empty());
+            assert!(
+                !t.f.calls().iter().any(|c| c.args.starts_with("agents")),
+                "routed by the dispatch's record, no listing: {:?}",
+                t.f.calls()
+            );
+        }
+    }
 
     #[test]
     fn a_dispatch_starts_in_a_subfolder_only_inside_the_repo() {

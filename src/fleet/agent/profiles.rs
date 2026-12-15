@@ -229,6 +229,11 @@ impl ProfileSet {
         &self.profiles
     }
 
+    #[cfg(test)]
+    pub(crate) fn all_mut(&mut self) -> &mut [ProfileCli] {
+        &mut self.profiles
+    }
+
     /// The configured name, else `Default` for `default`, else the id without a leading
     /// `claude-`, capitalised (`claude-work` → `Work`).
     pub fn label_for(id: &str, overrides: &BTreeMap<String, String>) -> String {
@@ -437,7 +442,6 @@ esac
         }
 
         /// Every file under profile `i`, for byte-for-byte comparisons.
-        #[allow(dead_code)]
         pub fn snapshot(&self, i: usize) -> BTreeMap<PathBuf, Vec<u8>> {
             fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
                 let Ok(rd) = std::fs::read_dir(dir) else {
