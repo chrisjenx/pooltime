@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -50,14 +51,25 @@ pub struct Listing {
 #[derive(Debug)]
 pub struct ProfileSet {
     profiles: Vec<ProfileCli>,
-    /// Session id → profile id, from the latest listing.
-    routes: Mutex<HashMap<String, String>>,
-    /// Session ids the latest listing found in more than one profile: never routed.
-    dups: Mutex<HashSet<String>>,
+    /// Which profile each session is in, from the newest listing to finish.
+    table: Mutex<RouteTable>,
+    /// The generation of the next listing to start.
+    next_gen: AtomicU64,
     /// Sessions dispatches started (session id → profile id), until listings show them.
     recorded: Mutex<HashMap<String, (String, Instant)>>,
-    /// Each profile's last good listing, for when one fails.
-    last_good: Mutex<HashMap<String, Vec<SessionInfo>>>,
+    /// Each profile's last good listing (and its generation), for when one fails.
+    last_good: Mutex<HashMap<String, (u64, Vec<SessionInfo>)>>,
+}
+
+/// The route table of one listing, kept whole: a listing that started earlier but finishes
+/// later never replaces a newer one.
+#[derive(Debug, Default)]
+struct RouteTable {
+    generation: u64,
+    /// Session id → profile id.
+    routes: HashMap<String, String>,
+    /// Session ids found in more than one profile: never routed.
+    dups: HashSet<String>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -113,8 +125,8 @@ impl ProfileSet {
         }
         Ok(ProfileSet {
             profiles,
-            routes: Mutex::default(),
-            dups: Mutex::default(),
+            table: Mutex::default(),
+            next_gen: AtomicU64::new(1),
             recorded: Mutex::default(),
             last_good: Mutex::default(),
         })
@@ -125,6 +137,7 @@ impl ProfileSet {
     /// keeps its last good listing. Replaces the route table; a session id seen in two
     /// profiles is logged, left out and refused until a listing shows it in one.
     pub async fn list(&self) -> Listing {
+        let generation = self.next_gen.fetch_add(1, Ordering::SeqCst);
         let runs = self.profiles.iter().map(|p| async move {
             if !p.dir.is_dir() {
                 return (p, None);
@@ -148,13 +161,15 @@ impl ProfileSet {
                             s.profile_label = Some(p.label.clone());
                             s.attach_cmd = Some(p.attach_cmd.clone());
                         }
-                        last.insert(p.id.clone(), list.clone());
+                        if last.get(&p.id).is_none_or(|(g, _)| *g < generation) {
+                            last.insert(p.id.clone(), (generation, list.clone()));
+                        }
                         rows.extend(list);
                     }
                     Some(Err(e)) => {
                         tracing::warn!(profile = %p.id, "claude agents failed: {e:#}");
                         out.failed.push(p.id.clone());
-                        rows.extend(last.get(&p.id).cloned().unwrap_or_default());
+                        rows.extend(last.get(&p.id).map(|(_, l)| l.clone()).unwrap_or_default());
                     }
                 }
             }
@@ -177,12 +192,11 @@ impl ProfileSet {
             .iter()
             .filter_map(|s| Some((s.session_id.clone(), s.profile.clone()?)))
             .collect();
-        {
+        let listed: HashSet<String> = routes.keys().cloned().collect();
+        if self.install(generation, routes, dups) {
             let mut rec = locked(&self.recorded);
-            rec.retain(|sid, (_, at)| at.elapsed() < RECORD_TTL && !routes.contains_key(sid));
+            rec.retain(|sid, (_, at)| at.elapsed() < RECORD_TTL && !listed.contains(sid));
         }
-        *locked(&self.routes) = routes;
-        *locked(&self.dups) = dups;
         out.sessions = rows;
         out
     }
@@ -198,11 +212,37 @@ impl ProfileSet {
             .ok_or_else(|| anyhow!("unknown session {session_id}"))
     }
 
-    fn lookup(&self, session_id: &str) -> anyhow::Result<Option<&ProfileCli>> {
-        if locked(&self.dups).contains(session_id) {
-            bail!("session {session_id} is listed by more than one profile; refusing to act on it");
+    /// Make the routes of listing `generation` the table, unless a newer listing's already
+    /// is. Whether it did.
+    fn install(
+        &self,
+        generation: u64,
+        routes: HashMap<String, String>,
+        dups: HashSet<String>,
+    ) -> bool {
+        let mut t = locked(&self.table);
+        if generation <= t.generation {
+            return false;
         }
-        let id = locked(&self.routes).get(session_id).cloned().or_else(|| {
+        *t = RouteTable {
+            generation,
+            routes,
+            dups,
+        };
+        true
+    }
+
+    fn lookup(&self, session_id: &str) -> anyhow::Result<Option<&ProfileCli>> {
+        let listed = {
+            let t = locked(&self.table);
+            if t.dups.contains(session_id) {
+                bail!(
+                    "session {session_id} is listed by more than one profile; refusing to act on it"
+                );
+            }
+            t.routes.get(session_id).cloned()
+        };
+        let id = listed.or_else(|| {
             locked(&self.recorded)
                 .get(session_id)
                 .filter(|(_, at)| at.elapsed() < RECORD_TTL)
@@ -857,6 +897,28 @@ mod tests {
         f.sessions(1, &[]);
         set.list().await;
         assert!(set.route(SB).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_older_listing_never_overwrites_a_newer_route_table() {
+        let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        let set = f.set();
+        let routes = |sid: &str, id: &str| HashMap::from([(sid.to_owned(), id.to_owned())]);
+        // Listings 1 and 2 start; 2 finishes first, then the slower 1.
+        let g1 = set.next_gen.fetch_add(1, Ordering::SeqCst);
+        let g2 = set.next_gen.fetch_add(1, Ordering::SeqCst);
+        assert!(set.install(g2, routes(SA, "claude-b"), HashSet::new()));
+        assert!(!set.install(g1, routes(SA, "claude-a"), HashSet::new()));
+        assert_eq!(set.route(SA).await.unwrap().id, "claude-b");
+        assert!(!set.install(g1, HashMap::new(), HashSet::from([SA.to_owned()])));
+        assert!(
+            set.route(SA).await.is_ok(),
+            "the old listing's dups don't apply either"
+        );
+        // A real listing starts after both, so it wins.
+        f.sessions(0, &[("aaaa1111", SA, "/r")]);
+        set.list().await;
+        assert_eq!(set.route(SA).await.unwrap().id, "claude-a");
     }
 
     #[tokio::test]
