@@ -134,6 +134,9 @@ pub struct NewSession<'a> {
     pub images: &'a [PastedImage],
     /// The caller's id for this start, which the new session's row carries back.
     pub client_ref: Option<&'a str>,
+    /// The Claude Code profile to start it in (only for servers and machines that take one);
+    /// `None` is the machine's default.
+    pub profile: Option<&'a str>,
 }
 
 /// What `GET /fleet/v1/push` tells a view (the parts a client uses).
@@ -275,6 +278,9 @@ impl Client {
         }
         if let Some(r) = new.client_ref {
             body["client_ref"] = json!(r);
+        }
+        if let Some(p) = new.profile {
+            body["profile"] = json!(p);
         }
         let o = self.command("/dispatch", Some(body)).await?;
         Ok((o.machine, o.result))

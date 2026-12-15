@@ -313,7 +313,15 @@ cd ~/git/app
 pooltime view
 ```
 
-`pooltime view --json` prints the fleet snapshot (machines and sessions) as JSON and exits.
+`pooltime view --json` prints the fleet snapshot (machines and sessions) as JSON and exits. It
+shows the same profile's sessions as the view would (below).
+
+The view follows the Claude Code profile it is started in, like `claude` does: with
+`CLAUDE_CONFIG_DIR=~/.claude-work` (set by direnv, say) it shows the work profile's sessions and
+starts new ones there. With `CLAUDE_CONFIG_DIR` unset it shows every profile. `--profile ID`
+(`claude-work`, `default`) picks one, and `--all-profiles` shows all whatever the environment
+says. The folder is matched as the agent names it: `~`, a relative path, a trailing `/` or a
+symlink all give the same profile. See [Profiles in the view](#profiles-in-the-view).
 
 Start the view from inside a project folder: new sessions go to that project unless you say
 otherwise (see [Targeting](#targeting-and-grouping)).
@@ -342,6 +350,26 @@ pool (`/fleet/v1/pool/…`). Otherwise it is the daemon on this machine, read wi
 key in its pooltime home. With neither, the line is left out. The view asks again every 30 s in
 the background and keeps the last value when a read fails. `pool_status = false` in the view's
 `view.toml` (in the fleet folder) turns the line off.
+
+### Profiles in the view
+
+When agents serve several Claude Code profiles ([Profiles](#profiles)), the header names the one
+shown beside "Claude Code fleet" ("Work ▾", or "All profiles"). `p` on an empty prompt switches:
+all profiles, then each profile the fleet knows, then all again.
+
+- Sessions from agents that report no profile (older ones) show under every profile. In "All
+  profiles", with more than one profile in the fleet, each row names its profile beside its
+  machine, `?` for those.
+- The counts follow the profile shown.
+- A new session starts in the profile shown, on machines whose agent serves profiles and only
+  through a fleet server that forwards it (an older server would start it in the default
+  profile, so the view sends no profile there). In "All profiles", or on other machines, it
+  starts in the machine's default profile.
+- Opening a session runs the attach command the session carries, pinned to its own profile;
+  sessions from older agents use their machine's command.
+- The pool line shows in "All profiles", and for a profile some machine reports as pooled. When no
+  machine reports the profile at all (an older agent or server), it shows as before.
+- The Claude Code version in the header is the profile's, when this machine's agent reports it.
 
 ### List modes
 
@@ -400,6 +428,7 @@ the Working group. The phone app groups and counts sessions the same way.
 | `/` | slash command or skill (completions appear); in a quick reply, the session's machine and repo's own |
 | `Tab` (or `Enter`), `↑`/`↓`, `Esc` with completions open | take the highlighted one, move between them, hide them |
 | `Ctrl+O` | choose the machine for new sessions: automatic, then each machine, then automatic again; remembered for the next run |
+| `p` on an empty prompt | switch profile: all, then each profile, then all again ([Profiles in the view](#profiles-in-the-view)) |
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group |
 | `Ctrl+R` | rename |
 | `Ctrl+T` | pin or unpin |
