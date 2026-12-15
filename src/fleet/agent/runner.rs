@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 use super::cleanup::{self, Tracker};
 use super::config::AgentConfig;
 use super::ledger::{Claim, Ledger};
+use super::profiles::ProfileSet;
 use super::report::{self, Identity, Sent};
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
@@ -45,22 +46,27 @@ pub const SHARE_EVERY: Duration = Duration::from_secs(3);
 /// How long a session this agent started carries its dispatch's `client_ref` in reports.
 const CLIENT_REF_FOR: Duration = Duration::from_secs(600);
 
-/// The `client_ref` of each session this agent started lately, by job id.
+/// The `client_ref` of each session this agent started lately, by profile and job id (job ids
+/// are only unique within a profile).
 #[derive(Default)]
-struct ClientRefs(Mutex<HashMap<String, (String, Instant)>>);
+struct ClientRefs(Mutex<HashMap<(String, String), (String, Instant)>>);
 
 impl ClientRefs {
-    fn add(&self, job_id: &str, client_ref: &str) {
+    fn add(&self, profile: &str, job_id: &str, client_ref: &str) {
         let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
         m.retain(|_, (_, at)| at.elapsed() < CLIENT_REF_FOR);
-        m.insert(job_id.to_owned(), (client_ref.to_owned(), Instant::now()));
+        m.insert(
+            (profile.to_owned(), job_id.to_owned()),
+            (client_ref.to_owned(), Instant::now()),
+        );
     }
 
     /// Mark each listed session with its dispatch's ref while that is recent.
     fn apply(&self, sessions: &mut [crate::fleet::proto::SessionInfo]) {
         let m = self.0.lock().unwrap_or_else(|p| p.into_inner());
         for s in sessions {
-            if let Some((r, at)) = m.get(&s.job_id) {
+            let key = (s.profile.clone().unwrap_or_default(), s.job_id.clone());
+            if let Some((r, at)) = m.get(&key) {
                 if at.elapsed() < CLIENT_REF_FOR {
                     s.client_ref = Some(r.clone());
                 }
@@ -144,6 +150,9 @@ pub async fn run(
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
     let link = Arc::new(Link::new(&cfg)?);
+    let home = crate::config::home_dir().unwrap_or_default();
+    let profiles = Arc::new(ProfileSet::new(&cfg, &cli, &home)?);
+    let cli = profiles.default().cli.clone();
     let resend = Arc::new(Notify::new());
     let tracker = Mutex::new(Tracker::default());
     let refs = Arc::new(ClientRefs::default());
@@ -152,8 +161,8 @@ pub async fn run(
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
-        _ = report_loop(&cfg, &cli, &link, &resend, &tracker, &refs) => {}
-        _ = command_loop(&cfg, &cli, &link, &resend, &refs, &ledger) => {}
+        _ = report_loop(&cfg, &profiles, &link, &resend, &tracker, &refs) => {}
+        _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger) => {}
         _ = resource_loop(&cfg, &cli, &tracker) => {}
         _ = share_loop(&cfg, &cli, &tracker) => {}
         _ = super::update::update_loop(cfg.auto_update) => {}
@@ -164,7 +173,7 @@ pub async fn run(
 
 async fn report_loop(
     cfg: &AgentConfig,
-    cli: &ClaudeCli,
+    profiles: &ProfileSet,
     link: &Link,
     resend: &Notify,
     tracker: &Mutex<Tracker>,
@@ -181,6 +190,7 @@ async fn report_loop(
     let mut last: Option<Sent> = None;
     let mut backoff = Backoff::new();
     let mut failing = false;
+    let cli = &profiles.default().cli;
     let jobs = cli.resolved_config_dir().join("jobs");
     let wake = Arc::new(Notify::new());
     let mut watch = None;
@@ -196,8 +206,13 @@ async fn report_loop(
             version = Some((claude_version(cli).await, Instant::now()));
         }
         let cc_version = version.as_ref().and_then(|(v, _)| v.clone());
-        match cli.list().await {
-            Ok(mut sessions) => {
+        let listing = profiles.list().await;
+        let listed = profiles.all().len() - listing.missing.len();
+        // Nothing listed at all (every profile failed with nothing to fall back on): like a
+        // failed listing before profiles, nothing is reported.
+        let none = listed > 0 && listing.failed.len() == listed && listing.sessions.is_empty();
+        match (!none).then_some(listing.sessions) {
+            Some(mut sessions) => {
                 refs.apply(&mut sessions);
                 let resources = lock(tracker).resources(&sessions, &cfg.cleanup, SystemTime::now());
                 let mut report = report::build(
@@ -232,7 +247,7 @@ async fn report_loop(
                     }
                 }
             }
-            Err(e) => tracing::warn!("claude agents failed: {e:#}"),
+            None => tracing::warn!("claude agents failed in every profile"),
         }
         tokio::select! {
             _ = tokio::time::sleep(cfg.report_every) => {}
@@ -434,7 +449,7 @@ async fn post_report(link: &Link, report: &MachineReport) -> anyhow::Result<()> 
 
 async fn command_loop(
     cfg: &AgentConfig,
-    cli: &ClaudeCli,
+    profiles: &Arc<ProfileSet>,
     link: &Link,
     resend: &Arc<Notify>,
     refs: &Arc<ClientRefs>,
@@ -461,7 +476,7 @@ async fn command_loop(
             Ok((cmds, server_acks)) => {
                 backoff.reset();
                 for queued in inbox.accept(cmds, server_acks) {
-                    let (cli, cfg) = (cli.clone(), cfg.clone());
+                    let (profiles, cfg) = (profiles.clone(), cfg.clone());
                     let link = Link {
                         http: link.http.clone(),
                         server: link.server.clone(),
@@ -470,7 +485,7 @@ async fn command_loop(
                     let (resend, refs, ledger) = (resend.clone(), refs.clone(), ledger.clone());
                     running.spawn(async move {
                         let changes = changes_sessions(&queued.command);
-                        execute(&cfg, &cli, &link, queued, &refs, &ledger).await;
+                        execute(&cfg, &profiles, &link, queued, &refs, &ledger).await;
                         // Report the change now instead of on the next tick (a new session's
                         // answer already lists it, but its state comes from the reports).
                         if changes {
@@ -557,7 +572,7 @@ async fn transcript_for_files(cli: &ClaudeCli, session_id: &str) -> Option<PathB
 
 async fn execute(
     cfg: &AgentConfig,
-    cli: &ClaudeCli,
+    profiles: &ProfileSet,
     link: &Link,
     queued: QueuedCommand,
     refs: &ClientRefs,
@@ -576,7 +591,7 @@ async fn execute(
         Claim::Run
     };
     let result = match claim {
-        Claim::Run => run_command(cfg, cli, link, &queued, refs).await,
+        Claim::Run => run_command(cfg, profiles, link, &queued, refs).await,
         Claim::Done(result) => {
             tracing::info!(command = %queued.id, "command already ran: sending its answer again");
             // After a restart the refs are gone: put this start's back on its session.
@@ -589,7 +604,7 @@ async fn execute(
                 Some(job),
             ) = (&queued.command, result.ok, result.job_id.as_deref())
             {
-                refs.add(job, r);
+                refs.add(dispatch_profile(profiles, &queued.command), job, r);
             }
             *result
         }
@@ -620,12 +635,13 @@ async fn execute(
 
 async fn run_command(
     cfg: &AgentConfig,
-    cli: &ClaudeCli,
+    profiles: &ProfileSet,
     link: &Link,
     queued: &QueuedCommand,
     refs: &ClientRefs,
 ) -> CommandResult {
     let started = Instant::now();
+    let cli = &profiles.default().cli;
     let result = match &queued.command {
         Command::TranscriptWatch {
             session_id,
@@ -657,7 +673,7 @@ async fn run_command(
     } = &queued.command
     {
         if let (true, Some(job)) = (result.ok, result.job_id.as_deref()) {
-            refs.add(job, r);
+            refs.add(dispatch_profile(profiles, &queued.command), job, r);
             if let Some(s) = &mut result.session {
                 s.client_ref = Some(r.clone());
             }
@@ -673,6 +689,16 @@ async fn run_command(
         "command done"
     );
     result
+}
+
+/// The profile a dispatch starts in: the one it names, else the default.
+fn dispatch_profile<'a>(profiles: &'a ProfileSet, command: &'a Command) -> &'a str {
+    match command {
+        Command::Dispatch {
+            profile: Some(p), ..
+        } => p,
+        _ => &profiles.default().id,
+    }
 }
 
 /// Start (or extend) the live tail of a session's transcript; entries go to

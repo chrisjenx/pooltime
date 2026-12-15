@@ -2,17 +2,22 @@
 //! [`ClaudeCli`] with an explicit `CLAUDE_CONFIG_DIR`, so nothing one profile does reaches
 //! another.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use anyhow::bail;
+use anyhow::{anyhow, bail};
 
 use super::config::AgentConfig;
 use crate::claude_code::Profile;
 use crate::fleet::claude::ClaudeCli;
+use crate::fleet::proto::SessionInfo;
 
 const CONFIG_DIR_VAR: &str = "CLAUDE_CONFIG_DIR";
+/// How long a session a dispatch just started routes by its record while listings don't show
+/// it yet.
+const RECORD_TTL: Duration = Duration::from_secs(120);
 
 /// One profile and the only way the agent runs Claude Code in it.
 #[derive(Clone, Debug)]
@@ -26,12 +31,37 @@ pub struct ProfileCli {
     pub default: bool,
     /// Runs with `CLAUDE_CONFIG_DIR` set to `dir`, whatever the agent's own environment says.
     pub cli: ClaudeCli,
+    /// What a view runs to attach to one of its sessions.
+    pub attach_cmd: String,
 }
 
-/// Every profile this agent serves, the default first.
+/// Every profile's sessions, as one listing.
+#[derive(Debug, Default)]
+pub struct Listing {
+    /// Each tagged with its profile; ids listed by two profiles are left out.
+    pub sessions: Vec<SessionInfo>,
+    /// Profiles whose folder isn't there (not listed).
+    pub missing: Vec<String>,
+    /// Profiles whose listing failed this time (their last good one is used, if any).
+    pub failed: Vec<String>,
+}
+
+/// Every profile this agent serves, the default first, and which profile each session is in.
 #[derive(Debug)]
 pub struct ProfileSet {
     profiles: Vec<ProfileCli>,
+    /// Session id → profile id, from the latest listing.
+    routes: Mutex<HashMap<String, String>>,
+    /// Session ids the latest listing found in more than one profile: never routed.
+    dups: Mutex<HashSet<String>>,
+    /// Sessions dispatches started (session id → profile id), until listings show them.
+    recorded: Mutex<HashMap<String, (String, Instant)>>,
+    /// Each profile's last good listing, for when one fails.
+    last_good: Mutex<HashMap<String, Vec<SessionInfo>>>,
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl ProfileSet {
@@ -67,13 +97,124 @@ impl ProfileSet {
             cli.prs = Arc::default();
             profiles.push(ProfileCli {
                 label: Self::label_for(&id, &cfg.profile_labels),
+                attach_cmd: super::config::attach_cmd_for(&argv, &dir),
                 id,
                 dir,
                 default: i == 0,
                 cli,
             });
         }
-        Ok(ProfileSet { profiles })
+        Ok(ProfileSet {
+            profiles,
+            routes: Mutex::default(),
+            dups: Mutex::default(),
+            recorded: Mutex::default(),
+            last_good: Mutex::default(),
+        })
+    }
+
+    /// Every profile's sessions, each tagged with its profile (id, label and attach command).
+    /// A profile whose folder is gone is reported missing and not run; one whose listing fails
+    /// keeps its last good listing. Replaces the route table; a session id seen in two
+    /// profiles is logged, left out and refused until a listing shows it in one.
+    pub async fn list(&self) -> Listing {
+        let runs = self.profiles.iter().map(|p| async move {
+            if !p.dir.is_dir() {
+                return (p, None);
+            }
+            (p, Some(p.cli.list().await))
+        });
+        let results = futures_util::future::join_all(runs).await;
+        let mut out = Listing::default();
+        let mut rows: Vec<SessionInfo> = Vec::new();
+        {
+            let mut last = locked(&self.last_good);
+            for (p, res) in results {
+                match res {
+                    None => {
+                        last.remove(&p.id);
+                        out.missing.push(p.id.clone());
+                    }
+                    Some(Ok(mut list)) => {
+                        for s in &mut list {
+                            s.profile = Some(p.id.clone());
+                            s.profile_label = Some(p.label.clone());
+                            s.attach_cmd = Some(p.attach_cmd.clone());
+                        }
+                        last.insert(p.id.clone(), list.clone());
+                        rows.extend(list);
+                    }
+                    Some(Err(e)) => {
+                        tracing::warn!(profile = %p.id, "claude agents failed: {e:#}");
+                        out.failed.push(p.id.clone());
+                        rows.extend(last.get(&p.id).cloned().unwrap_or_default());
+                    }
+                }
+            }
+        }
+        let mut seen: HashMap<String, String> = HashMap::new();
+        let mut dups: HashSet<String> = HashSet::new();
+        for s in &rows {
+            let profile = s.profile.clone().unwrap_or_default();
+            if let Some(other) = seen.insert(s.session_id.clone(), profile.clone()) {
+                if other != profile && dups.insert(s.session_id.clone()) {
+                    tracing::error!(
+                        session = %s.session_id,
+                        "a session is listed by more than one profile; refusing it"
+                    );
+                }
+            }
+        }
+        rows.retain(|s| !dups.contains(&s.session_id));
+        let routes: HashMap<String, String> = rows
+            .iter()
+            .filter_map(|s| Some((s.session_id.clone(), s.profile.clone()?)))
+            .collect();
+        {
+            let mut rec = locked(&self.recorded);
+            rec.retain(|sid, (_, at)| at.elapsed() < RECORD_TTL && !routes.contains_key(sid));
+        }
+        *locked(&self.routes) = routes;
+        *locked(&self.dups) = dups;
+        out.sessions = rows;
+        out
+    }
+
+    /// The profile `session_id` is in: per the latest listing (or a dispatch's record), else
+    /// per one fresh listing, else an error. Never the default profile by default.
+    pub async fn route(&self, session_id: &str) -> anyhow::Result<&ProfileCli> {
+        if let Some(p) = self.lookup(session_id)? {
+            return Ok(p);
+        }
+        self.list().await;
+        self.lookup(session_id)?
+            .ok_or_else(|| anyhow!("unknown session {session_id}"))
+    }
+
+    fn lookup(&self, session_id: &str) -> anyhow::Result<Option<&ProfileCli>> {
+        if locked(&self.dups).contains(session_id) {
+            bail!("session {session_id} is listed by more than one profile; refusing to act on it");
+        }
+        let id = locked(&self.routes).get(session_id).cloned().or_else(|| {
+            locked(&self.recorded)
+                .get(session_id)
+                .filter(|(_, at)| at.elapsed() < RECORD_TTL)
+                .map(|(id, _)| id.clone())
+        });
+        Ok(id.and_then(|id| self.get(&id)))
+    }
+
+    /// `session_id` (a session a dispatch just started) is in profile `profile_id`.
+    pub fn record(&self, session_id: &str, profile_id: &str) {
+        if self.get(profile_id).is_none() {
+            return;
+        }
+        let mut rec = locked(&self.recorded);
+        rec.retain(|_, (_, at)| at.elapsed() < RECORD_TTL);
+        rec.insert(
+            session_id.to_owned(),
+            (profile_id.to_owned(), Instant::now()),
+        );
     }
 
     pub fn default(&self) -> &ProfileCli {
@@ -278,7 +419,6 @@ esac
         }
 
         /// Profile `i` lists these `(job id, session id, cwd)` sessions.
-        #[allow(dead_code)]
         pub fn sessions(&self, i: usize, rows: &[(&str, &str, &str)]) {
             let rows: Vec<_> = rows
                 .iter()
@@ -416,6 +556,128 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("claude-a"), "{err}");
+    }
+
+    const SA: &str = "aaaa1111-0000-0000-0000-00000000000a";
+    const SB: &str = "bbbb2222-0000-0000-0000-00000000000b";
+
+    fn agents_calls(f: &FakeProfiles) -> Vec<String> {
+        f.calls()
+            .into_iter()
+            .filter(|c| c.args.starts_with("agents"))
+            .map(|c| c.dir)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn list_tags_each_session_with_its_profile() {
+        let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        // Same folder in both profiles.
+        f.sessions(0, &[("aaaa1111", SA, "/r/app")]);
+        f.sessions(1, &[("bbbb2222", SB, "/r/app")]);
+        let set = f.set();
+        let l = set.list().await;
+        assert!(l.missing.is_empty() && l.failed.is_empty());
+        let by = |sid: &str| l.sessions.iter().find(|s| s.session_id == sid).unwrap();
+        let (a, b) = (by(SA), by(SB));
+        assert_eq!(
+            (a.profile.as_deref(), a.profile_label.as_deref()),
+            (Some("claude-a"), Some("A"))
+        );
+        assert_eq!(
+            (b.profile.as_deref(), b.profile_label.as_deref()),
+            (Some("claude-b"), Some("B"))
+        );
+        let attach_a = a.attach_cmd.as_deref().unwrap();
+        assert!(
+            attach_a.starts_with(&format!("env CLAUDE_CONFIG_DIR={} ", f.dir(0).display())),
+            "{attach_a}"
+        );
+        assert!(b
+            .attach_cmd
+            .as_deref()
+            .unwrap()
+            .contains(&format!("CLAUDE_CONFIG_DIR={} ", f.dir(1).display())));
+        // Each profile was listed through its own dir, once.
+        let mut dirs = agents_calls(&f);
+        dirs.sort();
+        assert_eq!(
+            dirs,
+            [f.dir(0).to_str().unwrap(), f.dir(1).to_str().unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn route_relists_once_then_fails_closed() {
+        let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        f.sessions(0, &[("aaaa1111", SA, "/r")]);
+        f.sessions(1, &[("bbbb2222", SB, "/r")]);
+        let set = f.set();
+        // Nothing listed yet: one listing finds it.
+        assert_eq!(set.route(SB).await.unwrap().id, "claude-b");
+        assert_eq!(agents_calls(&f).len(), 2);
+        assert_eq!(set.route(SA).await.unwrap().id, "claude-a");
+        assert_eq!(agents_calls(&f).len(), 2, "known now: no listing");
+        // Unknown: one more listing, then an error, never the default profile.
+        let err = set.route("cccc3333-0000-0000-0000-00000000000c").await;
+        assert_eq!(
+            err.err().unwrap().to_string(),
+            "unknown session cccc3333-0000-0000-0000-00000000000c"
+        );
+        assert_eq!(agents_calls(&f).len(), 4);
+        // Recorded (a dispatch's new session) routes without a listing.
+        set.record("dddd4444-0000-0000-0000-00000000000d", "claude-b");
+        assert_eq!(
+            set.route("dddd4444-0000-0000-0000-00000000000d")
+                .await
+                .unwrap()
+                .id,
+            "claude-b"
+        );
+        assert_eq!(agents_calls(&f).len(), 4);
+        // A session gone from its profile is unknown after the next listing.
+        f.sessions(1, &[]);
+        set.list().await;
+        assert!(set.route(SB).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn duplicate_session_id_across_profiles_is_dropped_and_unroutable() {
+        let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        f.sessions(0, &[("aaaa1111", SA, "/r"), ("bbbb2222", SB, "/r")]);
+        f.sessions(1, &[("bbbb2222", SB, "/r")]);
+        let set = f.set();
+        let l = set.list().await;
+        let ids: Vec<&str> = l.sessions.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(ids, [SA]);
+        let err = set.route(SB).await.err().unwrap().to_string();
+        assert!(err.contains("more than one profile"), "{err}");
+        // A dispatch's record doesn't make it routable either.
+        set.record(SB, "claude-a");
+        assert!(set.route(SB).await.is_err());
+        assert_eq!(set.route(SA).await.unwrap().id, "claude-a");
+    }
+
+    #[tokio::test]
+    async fn missing_profile_dir_is_reported_and_others_still_list() {
+        let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        f.sessions(0, &[("aaaa1111", SA, "/r")]);
+        f.sessions(1, &[("bbbb2222", SB, "/r")]);
+        let set = f.set();
+        assert_eq!(set.list().await.sessions.len(), 2);
+        std::fs::remove_dir_all(f.dir(1)).unwrap();
+        let l = set.list().await;
+        assert_eq!(l.missing, ["claude-b"]);
+        let ids: Vec<&str> = l.sessions.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(ids, [SA], "its sessions vanish, the others stay");
+        assert!(set.route(SB).await.is_err());
+        assert_eq!(set.route(SA).await.unwrap().id, "claude-a");
+        // Never run in a dir that isn't there.
+        let before = f.calls().len();
+        set.list().await;
+        assert!(f.calls()[before..]
+            .iter()
+            .all(|c| c.dir == f.dir(0).to_str().unwrap()));
     }
 
     #[test]

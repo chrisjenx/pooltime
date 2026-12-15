@@ -230,18 +230,7 @@ impl AgentConfig {
     }
 
     fn attach_cmd_in(&self, env_dir: Option<PathBuf>, path: Option<std::ffi::OsString>) -> String {
-        let mut words = self.claude.clone();
-        if let Some(first) = words.first_mut().filter(|w| !w.contains('/')) {
-            let found = path.as_ref().and_then(|p| {
-                std::env::split_paths(p)
-                    .map(|d| d.join(&*first))
-                    .find(|f| f.is_file())
-            });
-            if let Some(abs) = found {
-                *first = abs.to_string_lossy().into_owned();
-            }
-        }
-        let cmd = words.join(" ");
+        let cmd = resolved_words(&self.claude, path).join(" ");
         match self
             .claude_config_dir
             .clone()
@@ -299,6 +288,36 @@ impl AgentConfig {
         let text = toml::to_string_pretty(self).context("serialize agent.toml")?;
         atomic_write(&Self::path(fleet_dir), text.as_bytes(), 0o600).context("write agent.toml")
     }
+}
+
+/// The command a view runs to attach to a session of the profile in `dir`, run as `argv`:
+/// the program as an absolute path (per `PATH`) and the profile's dir always given.
+pub fn attach_cmd_for(argv: &[String], dir: &Path) -> String {
+    attach_cmd_with(argv, dir, std::env::var_os("PATH"))
+}
+
+fn attach_cmd_with(argv: &[String], dir: &Path, path: Option<std::ffi::OsString>) -> String {
+    format!(
+        "env CLAUDE_CONFIG_DIR={} {}",
+        dir.display(),
+        resolved_words(argv, path).join(" ")
+    )
+}
+
+/// `words` with a bare program name swapped for where `path` finds it.
+fn resolved_words(words: &[String], path: Option<std::ffi::OsString>) -> Vec<String> {
+    let mut words = words.to_vec();
+    if let Some(first) = words.first_mut().filter(|w| !w.contains('/')) {
+        let found = path.as_ref().and_then(|p| {
+            std::env::split_paths(p)
+                .map(|d| d.join(&*first))
+                .find(|f| f.is_file())
+        });
+        if let Some(abs) = found {
+            *first = abs.to_string_lossy().into_owned();
+        }
+    }
+    words
 }
 
 /// `~/x` under the home directory.
@@ -523,8 +542,13 @@ mod tests {
         );
         assert_eq!(c.attach_cmd_in(None, None), "claude", "nothing to pin");
         assert_eq!(
-            c.attach_cmd_in(Some("".into()), path),
+            c.attach_cmd_in(Some("".into()), path.clone()),
             abs.display().to_string()
+        );
+        // Per profile: its own dir, always.
+        assert_eq!(
+            attach_cmd_with(&["claude".into()], Path::new("/p/.claude-b"), path),
+            format!("env CLAUDE_CONFIG_DIR=/p/.claude-b {}", abs.display())
         );
     }
 }
