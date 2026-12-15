@@ -507,8 +507,19 @@ esac
     impl FakeProfiles {
         /// Profile dirs `names` (e.g. `.claude-a`) under a temp home, each listing no sessions.
         pub fn new(names: &[&str]) -> FakeProfiles {
+            Self::in_dir(tempfile::tempdir().unwrap(), names)
+        }
+
+        /// [`Self::new`] outside the system temp folder (under the crate's `target/`), where
+        /// the agent's file reads don't reach by default.
+        pub fn outside_tmp(names: &[&str]) -> FakeProfiles {
+            let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+            std::fs::create_dir_all(&base).unwrap();
+            Self::in_dir(tempfile::tempdir_in(base).unwrap(), names)
+        }
+
+        fn in_dir(tmp: tempfile::TempDir, names: &[&str]) -> FakeProfiles {
             use std::os::unix::fs::PermissionsExt;
-            let tmp = tempfile::tempdir().unwrap();
             let f = FakeProfiles {
                 tmp,
                 names: names.iter().map(|n| (*n).to_owned()).collect(),
@@ -661,7 +672,12 @@ mod tests {
     #[tokio::test]
     async fn each_profile_cli_sets_its_own_config_dir() {
         let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
-        let set = f.set();
+        // What the agent was started with says otherwise; it must never reach a profile's run.
+        let mut base = f.base();
+        base.env
+            .insert("CLAUDE_CONFIG_DIR".into(), "/conflicting/.claude-z".into());
+        base.config_dir = Some("/conflicting/.claude-z".into());
+        let set = ProfileSet::new(&f.cfg(), &base, &f.home()).unwrap();
         for p in set.all() {
             p.cli.run(&["--version"], None).await.unwrap();
         }

@@ -1281,6 +1281,7 @@ mod tests {
         /// Two fake profiles, A (default) and B, each with one session in the same folder,
         /// its job files, and its own fake service.
         pub(super) struct Two {
+            _sock_dir: tempfile::TempDir,
             pub f: FakeProfiles,
             pub set: ProfileSet,
             pub cfg: AgentConfig,
@@ -1289,7 +1290,10 @@ mod tests {
         }
 
         pub(super) fn two() -> Two {
-            let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+            two_in(FakeProfiles::new(&[".claude-a", ".claude-b"]))
+        }
+
+        pub(super) fn two_in(f: FakeProfiles) -> Two {
             let repo = f.root().join("repo/app");
             std::fs::create_dir_all(&repo).unwrap();
             let cwd = repo.to_string_lossy().into_owned();
@@ -1307,12 +1311,18 @@ mod tests {
             let mut cfg = f.cfg();
             cfg.repos.insert("app".into(), cwd.clone());
             let mut set = ProfileSet::new(&cfg, &f.base(), &f.home()).unwrap();
-            let socks = [f.root().join("a.sock"), f.root().join("b.sock")];
+            // Short paths, whatever the profiles' folder (a socket path has a length limit).
+            let sock_dir = tempfile::tempdir().unwrap();
+            let socks = [
+                sock_dir.path().join("a.sock"),
+                sock_dir.path().join("b.sock"),
+            ];
             let seen = [daemon(&socks[0]), daemon(&socks[1])];
             for (p, sock) in set.all_mut().iter_mut().zip(&socks) {
                 p.cli.set_control_socket(sock.clone());
             }
             Two {
+                _sock_dir: sock_dir,
                 f,
                 set,
                 cfg,
@@ -1447,18 +1457,54 @@ mod tests {
             let t = two();
             let before = [t.f.snapshot(0), t.f.snapshot(1)];
             let unknown = "cccc3333-0000-0000-0000-00000000000c";
+            let sid = || unknown.to_string();
             for cmd in [
                 reply(unknown),
-                Command::Stop {
-                    session_id: unknown.into(),
+                Command::Stop { session_id: sid() },
+                Command::Remove { session_id: sid() },
+                Command::Pin {
+                    session_id: sid(),
+                    pinned: true,
+                },
+                Command::MovePin {
+                    session_id: sid(),
+                    to: 0,
                 },
                 Command::Rename {
-                    session_id: unknown.into(),
+                    session_id: sid(),
                     name: "x".into(),
                 },
+                Command::SetOrder {
+                    session_id: sid(),
+                    order: 1,
+                },
                 Command::Peek {
-                    session_id: unknown.into(),
+                    session_id: sid(),
                     tools: None,
+                },
+                Command::Transcript {
+                    session_id: sid(),
+                    before: None,
+                    after: None,
+                    limit: None,
+                    agent_id: None,
+                },
+                Command::TranscriptWatch {
+                    session_id: sid(),
+                    after: 0,
+                    lease_secs: 30,
+                },
+                Command::Rewind {
+                    session_id: sid(),
+                    message_uuid: "u-1".into(),
+                    mode: "conversation".into(),
+                    force: false,
+                    dry_run: false,
+                },
+                Command::RewindPoints { session_id: sid() },
+                Command::ReadFile {
+                    path: t.repo.join("x.md").to_string_lossy().into_owned(),
+                    session_id: Some(sid()),
                 },
             ] {
                 let err = handle(&t.cfg, &t.set, &cmd).await.err().unwrap();
@@ -1643,6 +1689,33 @@ mod tests {
                 session_id: Some(SA.into()),
             };
             assert!(handle(&t.cfg, &t.set, &read).await.unwrap().ok);
+        }
+
+        #[tokio::test]
+        async fn a_sessions_read_never_opens_another_profiles_job_file() {
+            // Outside the system temp folder, which is readable on its own.
+            let t = two_in(FakeProfiles::outside_tmp(&[".claude-a", ".claude-b"]));
+            let mock = |i: usize, job: &str| {
+                let p = t.f.dir(i).join("jobs").join(job).join("mock.html");
+                std::fs::write(&p, format!("<p>{job}</p>")).unwrap();
+                p.to_string_lossy().into_owned()
+            };
+            let (in_a, in_b) = (mock(0, "aaaa1111"), mock(1, "bbbb2222"));
+            let read = |path: &str, sid: &str| Command::ReadFile {
+                path: path.into(),
+                session_id: Some(sid.into()),
+            };
+            assert!(handle(&t.cfg, &t.set, &read(&in_a, SA)).await.unwrap().ok);
+            assert!(handle(&t.cfg, &t.set, &read(&in_b, SB)).await.unwrap().ok);
+            // B's job file through A's session, and the other way round: refused.
+            assert!(handle(&t.cfg, &t.set, &read(&in_b, SA)).await.is_err());
+            assert!(handle(&t.cfg, &t.set, &read(&in_a, SB)).await.is_err());
+            // A profile's settings, through either session: refused.
+            let settings = t.f.dir(1).join("settings.json");
+            std::fs::write(&settings, "{}").unwrap();
+            let settings = settings.to_string_lossy().into_owned();
+            assert!(handle(&t.cfg, &t.set, &read(&settings, SA)).await.is_err());
+            assert!(handle(&t.cfg, &t.set, &read(&settings, SB)).await.is_err());
         }
 
         #[tokio::test]
