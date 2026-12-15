@@ -259,7 +259,7 @@ private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: 
                 items(sec.sessions, key = { "s:${sec.key}:${it.sessionId}" }) { s ->
                     // Reorders (when the list thaws) animate, so a row is seen moving rather than swapped.
                     Box(Modifier.animateItem()) {
-                        SwipeActions(s, vm) {
+                        SwipeActions(s, onPin = vm::togglePin, onStop = vm::stop) {
                             SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, onOpen, vm)
                         }
                     }
@@ -359,11 +359,30 @@ private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected
  * applied (optimistically) and confirmed by a snackbar, never by removing the row from under the finger.
  */
 @Composable
-private fun SwipeActions(s: FleetSession, vm: SessionsViewModel, content: @Composable () -> Unit) {
-    val haptics = rememberHaptics()
+internal fun SwipeActions(s: FleetSession, onPin: (FleetSession) -> Unit, onStop: (FleetSession) -> Unit, content: @Composable () -> Unit) {
+    val haptics by androidx.compose.runtime.rememberUpdatedState(rememberHaptics())
     val state = androidx.compose.material3.rememberSwipeToDismissBoxState()
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val c = LocalStatusColors.current
+    // SwipeToDismissBox runs onDismiss from a LaunchedEffect keyed on the lambda itself, while the
+    // row is still swiped out. A lambda capturing `s` changes when the action's own optimistic
+    // update comes back (the row stays in place: the list is frozen under the finger), so the
+    // effect restarted and ran the action again: pin, unpin, pin… once a frame, each new reset
+    // animation cancelling the last. One lambda for the row's life, reading the latest session.
+    val current by androidx.compose.runtime.rememberUpdatedState(s)
+    val pin by androidx.compose.runtime.rememberUpdatedState(onPin)
+    val stop by androidx.compose.runtime.rememberUpdatedState(onStop)
+    val onDismiss: (androidx.compose.material3.SwipeToDismissBoxValue) -> Unit = remember(state) {
+        { value ->
+            haptics.confirm()
+            when (value) {
+                androidx.compose.material3.SwipeToDismissBoxValue.StartToEnd -> pin(current)
+                androidx.compose.material3.SwipeToDismissBoxValue.EndToStart -> stop(current)
+                else -> {}
+            }
+            scope.launch { state.reset() }
+        }
+    }
     androidx.compose.material3.SwipeToDismissBox(
         state = state,
         backgroundContent = {
@@ -377,14 +396,6 @@ private fun SwipeActions(s: FleetSession, vm: SessionsViewModel, content: @Compo
                 Text(label, color = color, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
             }
         },
-        onDismiss = { value ->
-            haptics.confirm()
-            when (value) {
-                androidx.compose.material3.SwipeToDismissBoxValue.StartToEnd -> vm.togglePin(s)
-                androidx.compose.material3.SwipeToDismissBoxValue.EndToStart -> vm.stop(s)
-                else -> {}
-            }
-            scope.launch { state.reset() }
-        },
+        onDismiss = onDismiss,
     ) { Box(Modifier.background(MaterialTheme.colorScheme.background)) { content() } }
 }

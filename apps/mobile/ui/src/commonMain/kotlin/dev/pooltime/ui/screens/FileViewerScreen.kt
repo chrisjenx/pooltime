@@ -1,6 +1,12 @@
 package dev.pooltime.ui.screens
 
 import androidx.compose.material3.AlertDialog
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.platform.testTag
@@ -11,7 +17,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
@@ -20,17 +25,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -149,13 +150,22 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
                             })
                             if (kind == FileKind.Html) {
                                 DropdownMenuItem(
-                                    text = { Text("Run the page's scripts") },
-                                    trailingIcon = { Checkbox(scripts, null) },
+                                    text = { Text(if (scripts) "Stop scripts" else "Run scripts") },
                                     onClick = {
                                         menu = false
                                         vm.setScripts(!scripts)
                                     },
+                                    modifier = Modifier.testTag(SCRIPTS_MENU),
                                 )
+                                if (!scripts) {
+                                    DropdownMenuItem(
+                                        text = { Text("Always run scripts on $machine", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        onClick = {
+                                            menu = false
+                                            vm.alwaysRunScripts()
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -183,29 +193,31 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
                         path,
                     )
                     u.kind == FileKind.Pdf -> PdfView(u.bytes, Modifier.fillMaxSize().padding(bottom = bottom))
-                    u.kind == FileKind.Html -> Column(Modifier.fillMaxSize().padding(bottom = bottom)) {
-                        if (u.usesScripts && !scripts) {
-                            ScriptsBanner(machine, onRun = { vm.setScripts(true) }, onAlways = vm::alwaysRunScripts)
-                        } else if (u.usesScripts) {
-                            ScriptsOn(onOff = { vm.setScripts(false) })
-                        }
-                        if (u.missing > 0) {
-                            Text(
-                                "${u.missing} file(s) the page uses could not be fetched from $machine",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = Spacing.m, vertical = Spacing.xs),
-                            )
-                        }
-                        HtmlView(u.html ?: u.text, Modifier.fillMaxSize(), path, scripts) { l ->
-                            // Another of the machine's files opens here; a web link in the browser,
-                            // after a look at the whole address when the page's scripts run (a
-                            // script can write what it read into a link).
-                            when {
-                                l.startsWith("/") || l.startsWith("~/") -> onOpenFile(l)
-                                scripts -> webLink(l)?.let { leaving = it }
-                                else -> webLink(l)?.let { runCatching { uri.openUri(it) } }
+                    u.kind == FileKind.Html -> Box(Modifier.fillMaxSize().padding(bottom = bottom)) {
+                        Column(Modifier.fillMaxSize()) {
+                            if (u.missing > 0) {
+                                Text(
+                                    "${u.missing} file(s) the page uses could not be fetched from $machine",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = Spacing.m, vertical = Spacing.xs),
+                                )
                             }
+                            HtmlView(u.html ?: u.text, Modifier.fillMaxSize(), path, scripts) { l ->
+                                // Another of the machine's files opens here; a web link in the browser,
+                                // after a look at the whole address when the page's scripts run (a
+                                // script can write what it read into a link).
+                                when {
+                                    l.startsWith("/") || l.startsWith("~/") -> onOpenFile(l)
+                                    scripts -> webLink(l)?.let { leaving = it }
+                                    else -> webLink(l)?.let { runCatching { uri.openUri(it) } }
+                                }
+                            }
+                        }
+                        // Scripts off: a pill over the page for a few seconds, no row of its own (the
+                        // menu switches them either way). Shown again each time they go off.
+                        if (u.usesScripts && !scripts) {
+                            ScriptsOffPill(onRun = { vm.setScripts(true) }, Modifier.align(Alignment.TopCenter).padding(top = Spacing.s))
                         }
                     }
                     u.kind == FileKind.Markdown -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Spacing.l).padding(bottom = bottom)) {
@@ -292,49 +304,41 @@ internal fun TooBigFile(u: FileUi.TooBig, machine: String) {
 }
 
 /**
- * Above a page that has scripts while they are off (it may show little until they run): run them
- * for this page, or always for [machine]'s pages (Settings can turn that off again).
+ * Over a page that has scripts while they are off (it may show little until they run): a small
+ * pill that fades after [showForMs]; a tap runs them for this page. Takes no space of its own.
  */
 @Composable
-internal fun ScriptsBanner(machine: String, onRun: () -> Unit, onAlways: () -> Unit) {
-    Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth().testTag(SCRIPTS_BANNER)) {
-        Column(Modifier.padding(horizontal = Spacing.m, vertical = Spacing.s)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(MediaIcons.Code, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSecondaryContainer)
-                Text(
-                    "This page uses scripts — they're off.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.padding(start = Spacing.s),
-                )
-            }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
-                Button(onClick = onRun) { Text("Run scripts") }
-                TextButton(onClick = onAlways) { Text("Always for $machine", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+internal fun ScriptsOffPill(onRun: () -> Unit, modifier: Modifier = Modifier, showForMs: Long = SCRIPTS_PILL_MS) {
+    var visible by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) {
+        delay(showForMs)
+        visible = false
+    }
+    AnimatedVisibility(visible, modifier, enter = fadeIn(), exit = fadeOut()) {
+        Surface(
+            onClick = onRun,
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.inverseSurface,
+            contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+            shadowElevation = 4.dp,
+            modifier = Modifier.testTag(SCRIPTS_PILL),
+        ) {
+            Row(Modifier.padding(horizontal = Spacing.m, vertical = Spacing.s), verticalAlignment = Alignment.CenterVertically) {
+                Icon(MediaIcons.Code, null, Modifier.size(16.dp))
+                Text("Scripts off · Run", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(start = Spacing.s))
             }
         }
     }
 }
 
-/** A page running its scripts: a chip that switches them off for this page. */
-@Composable
-internal fun ScriptsOn(onOff: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = Spacing.m, vertical = Spacing.xs), horizontalArrangement = Arrangement.End) {
-        InputChip(
-            selected = true,
-            onClick = onOff,
-            label = { Text("Scripts on") },
-            trailingIcon = { Icon(Icons.Default.Close, "Switch the page's scripts off", Modifier.size(16.dp)) },
-            modifier = Modifier.testTag(SCRIPTS_ON),
-        )
-    }
-}
+/** How long the scripts-off pill shows before it fades. */
+const val SCRIPTS_PILL_MS = 4_000L
 
-/** The banner above a page whose scripts are off. */
-const val SCRIPTS_BANNER = "scripts-banner"
+/** The pill over a page whose scripts are off. */
+const val SCRIPTS_PILL = "scripts-pill"
 
-/** The chip above a page whose scripts run. */
-const val SCRIPTS_ON = "scripts-on"
+/** The menu item that runs or stops the page's scripts. */
+const val SCRIPTS_MENU = "scripts-menu"
 
 /** A design file (or another file the app can't show): what it is, and other apps to open it with. */
 @Composable

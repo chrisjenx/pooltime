@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Phone app: swiping a session to pin or unpin it no longer loops. The swipe's action ran again
+  each time the row redrew while it sprang back, and the pin it had just applied redraws the row,
+  so one swipe sent pin, unpin, pin… about once a frame (a swipe to stop sent repeated stops). One
+  swipe is now one action.
+- Phone app: an HTML page's scripts no longer take a row above the page. While they are off, a
+  small **Scripts off · Run** pill floats over the page and fades after about 4 seconds (tap it to
+  run them); **Run scripts** / **Stop scripts** and **Always run scripts on** *machine* are in the ⋮
+  menu. Scripts are still off by default and sandboxed as before.
+
 ## 1.13.1 - 2026-12-14
 
 - A new project folder under an agent's `--repo-root` can get its first session before it is a git
