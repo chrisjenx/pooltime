@@ -912,7 +912,9 @@ async fn handle(
                     .ok_or_else(|| anyhow!("profile {id} isn't served on {}", cfg.machine))?,
                 None => default,
             };
-            if !p.dir.is_dir() {
+            // Serving one profile, Claude Code makes its folder, as before profiles; with
+            // several, a profile whose folder is gone is not started in.
+            if profiles.all().len() > 1 && !p.dir.is_dir() {
                 bail!(
                     "profile {} is missing on {} (no folder {})",
                     p.id,
@@ -1512,6 +1514,34 @@ mod tests {
             let r = handle(&t.cfg, &t.set, &dispatch(None)).await.unwrap();
             assert_eq!(r.session.unwrap().profile.as_deref(), Some("claude-a"));
             assert!(t.calls_in(0).iter().any(|c| c.starts_with("--bg")));
+        }
+
+        #[tokio::test]
+        async fn a_missing_profile_folder_is_made_only_when_serving_one_profile() {
+            // Several profiles: one whose folder is gone is refused, default or not.
+            let t = two();
+            std::fs::remove_dir_all(t.f.dir(1)).unwrap();
+            let err = handle(&t.cfg, &t.set, &dispatch(Some("claude-b")))
+                .await
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("missing"), "{err}");
+            assert!(!t.f.dir(1).exists(), "never made");
+            std::fs::remove_dir_all(t.f.dir(0)).unwrap();
+            assert!(handle(&t.cfg, &t.set, &dispatch(None)).await.is_err());
+            assert!(!t.f.dir(0).exists());
+            // One profile, as before profiles: Claude Code makes its folder.
+            let f = FakeProfiles::new(&[".claude-a"]);
+            let repo = f.root().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let mut cfg = f.cfg();
+            cfg.repos
+                .insert("app".into(), repo.to_string_lossy().into_owned());
+            let set = ProfileSet::new(&cfg, &f.base(), &f.home()).unwrap();
+            std::fs::remove_dir_all(f.dir(0)).unwrap();
+            let r = handle(&cfg, &set, &dispatch(None)).await.unwrap();
+            assert!(r.ok);
+            assert!(f.dir(0).is_dir());
         }
 
         #[tokio::test]

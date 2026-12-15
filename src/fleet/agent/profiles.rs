@@ -484,9 +484,9 @@ case "$1" in
   --version) echo "2.1.99 (Claude Code)" ;;
   agents) cat "$CLAUDE_CONFIG_DIR/agents.json" 2>/dev/null || echo '[]' ;;
   --bg)
-    job=$(cat "$CLAUDE_CONFIG_DIR/bg-job")
+    job=$(cat "$CLAUDE_CONFIG_DIR/bg-job" 2>/dev/null || echo ffff6666)
     mkdir -p "$CLAUDE_CONFIG_DIR/jobs/$job"
-    printf '{"sessionId":"%s","name":"new","state":"working","cwd":"%s"}' "$(cat "$CLAUDE_CONFIG_DIR/bg-session")" "$PWD" > "$CLAUDE_CONFIG_DIR/jobs/$job/state.json"
+    printf '{"sessionId":"%s","name":"new","state":"working","cwd":"%s"}' "$(cat "$CLAUDE_CONFIG_DIR/bg-session" 2>/dev/null || echo ffff6666-0000-0000-0000-00000000000f)" "$PWD" > "$CLAUDE_CONFIG_DIR/jobs/$job/state.json"
     printf 'backgrounded · %s · placed\n  claude agents ...\n' "$job" ;;
   *) true ;;
 esac
