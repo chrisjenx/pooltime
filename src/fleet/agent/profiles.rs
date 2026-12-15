@@ -211,6 +211,65 @@ impl ProfileSet {
         Ok(id.and_then(|id| self.get(&id)))
     }
 
+    /// With several profiles, check that each one's `claude` really lists from its own
+    /// folder: a command that pins its own config dir (a wrapper named `claude`) passes the
+    /// name check but would run every profile in one. Refused when two profiles list the same
+    /// sessions, or a profile lists a session whose job folder is in another served profile and
+    /// not its own. A listing that fails proves nothing and is only logged.
+    pub async fn verify(&self) -> anyhow::Result<()> {
+        if self.profiles.len() < 2 {
+            return Ok(());
+        }
+        let runs = self
+            .profiles
+            .iter()
+            .filter(|p| p.dir.is_dir())
+            .map(|p| async move { (p, p.cli.list_without_prs().await) });
+        let mut listed: Vec<(&ProfileCli, Vec<SessionInfo>)> = Vec::new();
+        for (p, res) in futures_util::future::join_all(runs).await {
+            match res {
+                Ok(rows) => listed.push((p, rows)),
+                Err(e) => tracing::warn!(profile = %p.id, "claude agents failed: {e:#}"),
+            }
+        }
+        let refuse = |p: &ProfileCli, q: &ProfileCli| {
+            anyhow!(
+                "profile {} lists the sessions of profile {}: the claude command picks its own \
+                 config dir (a wrapper?), so it can serve one profile; list the claude binary \
+                 itself to serve several",
+                p.id,
+                q.id
+            )
+        };
+        let ids = |rows: &[SessionInfo]| {
+            let mut v: Vec<String> = rows.iter().map(|s| s.session_id.clone()).collect();
+            v.sort();
+            v
+        };
+        for (i, (p, rows)) in listed.iter().enumerate() {
+            for (q, other) in &listed[i + 1..] {
+                if !rows.is_empty() && ids(rows) == ids(other) {
+                    return Err(refuse(q, p));
+                }
+            }
+            for s in rows {
+                if !crate::fleet::claude::jobfiles::valid_job_id(&s.job_id)
+                    || p.dir.join("jobs").join(&s.job_id).is_dir()
+                {
+                    continue;
+                }
+                if let Some(q) = self
+                    .profiles
+                    .iter()
+                    .find(|q| q.id != p.id && q.dir.join("jobs").join(&s.job_id).is_dir())
+                {
+                    return Err(refuse(p, q));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Each profile for a report, the default first: `versions` and `commands` by profile id,
     /// and whether its settings point at one of the pooltime `endpoints`.
     pub fn infos(
@@ -473,6 +532,26 @@ esac
             ProfileSet::new(&self.cfg(), &self.base(), &self.home()).unwrap()
         }
 
+        /// A script named `claude` that always runs the fake in profile `i`'s dir, whatever
+        /// it is given (an opaque wrapper).
+        pub fn pinning_wrapper(&self, i: usize) -> String {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = self.root().join(format!("pin-{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("claude");
+            std::fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\nCLAUDE_CONFIG_DIR='{}' exec '{}' \"$@\"\n",
+                    self.dir(i).display(),
+                    self.argv()[0]
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin.to_string_lossy().into_owned()
+        }
+
         pub fn calls(&self) -> Vec<Call> {
             std::fs::read_to_string(self.root().join("calls.log"))
                 .unwrap_or_default()
@@ -612,6 +691,45 @@ mod tests {
         cfg.claude_config_dir = Some("/cfg/.claude-z".into());
         let set = ProfileSet::new(&cfg, &base, &f.home()).unwrap();
         assert_eq!(set.default().dir, PathBuf::from("/cfg/.claude-z"));
+    }
+
+    #[tokio::test]
+    async fn wrapper_pinning_one_dir_is_refused_at_start() {
+        let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        f.sessions(0, &[("aaaa1111", SA, "/r")]);
+        std::fs::create_dir_all(f.dir(0).join("jobs/aaaa1111")).unwrap();
+        // A script named `claude` that sets its own dir: the name check can't see it.
+        let mut base = f.base();
+        base.argv = vec![f.pinning_wrapper(0)];
+        let set = ProfileSet::new(&f.cfg(), &base, &f.home()).unwrap();
+        let err = set.verify().await.err().unwrap().to_string();
+        assert!(
+            err.contains("claude-b") && err.contains("claude-a"),
+            "{err}"
+        );
+        assert!(err.contains("claude binary itself"), "{err}");
+        // With one profile there is nothing to mix up.
+        let one = FakeProfiles::new(&[".claude-a"]);
+        let mut base = one.base();
+        base.argv = vec![one.pinning_wrapper(0)];
+        let set = ProfileSet::new(&one.cfg(), &base, &one.home()).unwrap();
+        set.verify().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn distinct_profiles_pass_the_check() {
+        let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        f.sessions(0, &[("aaaa1111", SA, "/r")]);
+        f.sessions(1, &[("bbbb2222", SB, "/r")]);
+        std::fs::create_dir_all(f.dir(0).join("jobs/aaaa1111")).unwrap();
+        std::fs::create_dir_all(f.dir(1).join("jobs/bbbb2222")).unwrap();
+        f.set().verify().await.unwrap();
+        // Nothing listed anywhere: nothing to tell them apart by, and nothing wrong either.
+        FakeProfiles::new(&[".claude-a", ".claude-b"])
+            .set()
+            .verify()
+            .await
+            .unwrap();
     }
 
     #[test]

@@ -152,6 +152,8 @@ pub async fn run(
     let link = Arc::new(Link::new(&cfg)?);
     let home = crate::config::home_dir().unwrap_or_default();
     let profiles = Arc::new(ProfileSet::new(&cfg, &cli, &home)?);
+    // Refuse to mix profiles up: each must list from its own folder.
+    profiles.verify().await?;
     // The agent's fleet dir is `<pooltime home>/fleet`.
     let pooltime_home = state_dir(&cfg)
         .parent()

@@ -222,6 +222,15 @@ fn set_profiles(
     Ok(notes)
 }
 
+/// Run each profile's `claude` once to check it lists from its own folder
+/// ([`agent::profiles::ProfileSet::verify`]); the agent makes the same check when it starts.
+async fn verify_profiles(cfg: &AgentConfig) -> anyhow::Result<()> {
+    let home = crate::config::home_dir().unwrap_or_default();
+    agent::profiles::ProfileSet::new(cfg, &cfg.claude_cli(), &home)?
+        .verify()
+        .await
+}
+
 fn split_command(s: &str) -> Vec<String> {
     s.split_whitespace().map(str::to_owned).collect()
 }
@@ -245,6 +254,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 for note in set_profiles(&mut cfg, profiles, &home)? {
                     println!("{note}");
                 }
+                verify_profiles(&cfg).await?;
                 cfg.save(&dir)?;
                 println!("serving profiles {}", cfg.claude_profiles.join(", "));
             }
@@ -382,6 +392,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 for note in set_profiles(&mut cfg, profiles, &home)? {
                     println!("{note}");
                 }
+                verify_profiles(&cfg).await?;
             }
             cfg.save(&dir)?;
             println!("saved {}", AgentConfig::path(&dir).display());
