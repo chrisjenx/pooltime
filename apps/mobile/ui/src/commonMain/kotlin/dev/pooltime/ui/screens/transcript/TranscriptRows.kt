@@ -39,6 +39,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.pooltime.core.transcript.DiffOp
+import dev.pooltime.core.transcript.compactionDetail
+import dev.pooltime.core.transcript.compactionTokens
 import dev.pooltime.core.transcript.Item
 import dev.pooltime.core.transcript.Row
 import dev.pooltime.core.transcript.groupSummary
@@ -117,11 +119,66 @@ fun ItemRow(item: Item, onLink: LinkHandler, subagents: Subagents, depth: Int = 
         is Item.Thinking -> ThinkingRow(item.text)
         is Item.Tool -> ToolCard(item.call, onLink, subagents, depth)
         is Item.Notice -> NoticeRow(item, onLink)
+        is Item.Compacted -> CompactedRow(item, onLink)
+    }
+}
+
+/**
+ * A compaction as one activity row, like the terminal's "Conversation compacted" line: auto or
+ * manual and the tokens before and after; tapping shows the summary Claude Code wrote.
+ */
+@Composable
+fun CompactedRow(item: Item.Compacted, onLink: LinkHandler) {
+    var open by rememberSaveable(item.key) { mutableStateOf(false) }
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    val canOpen = !item.summary.isNullOrBlank()
+    Surface(
+        onClick = { if (canOpen) open = !open },
+        enabled = canOpen,
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).animateContentSize(),
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Refresh, null, Modifier.size(14.dp), tint = dim)
+                Spacer(Modifier.width(8.dp))
+                Text("Conversation compacted", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Spacer(Modifier.width(Spacing.s))
+                Text(
+                    compactionDetail(item),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = dim,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (canOpen) Text(if (open) "▾" else "▸", style = MaterialTheme.typography.labelLarge, color = dim)
+            }
+            if (open && canOpen) {
+                compactionTokens(item)?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = dim) }
+                MarkdownText(item.summary.orEmpty() + if (item.truncated) "\n\n…" else "", onLink, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
     }
 }
 
 /** Whether the session (or work it started) runs now: open calls spin only then. */
 val LocalTranscriptLive = compositionLocalOf { false }
+
+/** Whether the session runs a turn now: a reply sent from here waits in Claude Code's queue. */
+val LocalTranscriptWorking = compositionLocalOf { false }
+
+/**
+ * The small note under a prompt that did not start a turn of its own: "queued" for one Claude
+ * Code handed over mid-turn; for one sent from here and not in the transcript yet, "queued" while
+ * Claude works (it waits for the next step) and "sending…" otherwise.
+ */
+fun queuedLabel(item: Item.UserText, working: Boolean): String? = when {
+    item.pending -> if (working) "queued · waiting for Claude" else "sending…"
+    item.queued -> "queued"
+    else -> null
+}
 
 /**
  * What the harness wrote in the user's turn, never as the user's words: a reminder is a dim chip
@@ -226,8 +283,11 @@ private fun UserBubble(item: Item.UserText, onLink: LinkHandler, mainThread: Boo
     Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.CenterEnd) {
         Surface(
             shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.primaryContainer,
+            // Not in the transcript yet: a lighter bubble with a dashed feel, until Claude takes it.
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = if (item.pending) 0.55f else 1f),
             modifier = Modifier.widthIn(max = 340.dp).then(
+                if (item.pending) Modifier.border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), MaterialTheme.shapes.large) else Modifier,
+            ).then(
                 if (actions == null) {
                     Modifier
                 } else {
@@ -263,6 +323,14 @@ private fun UserBubble(item: Item.UserText, onLink: LinkHandler, mainThread: Boo
                         if (item.images == 1) "1 image" else "${item.images} images",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
+                    )
+                }
+                queuedLabel(item, LocalTranscriptWorking.current)?.let { label ->
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.65f),
+                        modifier = Modifier.align(Alignment.End).padding(top = 2.dp),
                     )
                 }
             }

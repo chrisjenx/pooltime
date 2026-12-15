@@ -292,6 +292,18 @@ and ends by asking which, they show as chips over the composer; a tap puts the o
 to send as it is or with more words. Code blocks, diffs and command output keep their lines whole
 and scroll sideways.
 
+A message sent while Claude works is queued by Claude Code and handed over mid-turn, usually with
+the next tool result, not as a turn of its own. The phone shows it as your message where Claude
+got it, with a small "queued" under it (the same for a message typed in the terminal). A reply sent
+from the phone shows at once at the end of the conversation, lighter and outlined, "queued ·
+waiting for Claude" while the session works ("sending…" otherwise), and becomes the normal bubble
+once the transcript has it. A failed send takes it back and keeps the draft. A queued message is
+not a rewind point.
+
+A compaction (`/compact` or automatic) is one row like a tool call, as in the terminal: "Conversation
+compacted", auto or manual and the tokens before and after (`auto · 167.8k → 12.4k`). Tap it for
+the summary Claude Code wrote, as markdown; it never shows as your message.
+
 A session (Android): a waiting question, back-to-back tool calls folded into one row (tap to
 expand), a linked file, a new session, and in dark; and on iOS, streaming in:
 

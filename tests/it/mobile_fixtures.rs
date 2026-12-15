@@ -431,6 +431,19 @@ fn transcript_fixtures() {
     check("transcript_push.json", &pretty(&push));
 }
 
+/// A page with messages queued while Claude worked and a compaction (its boundary and summary).
+#[test]
+fn transcript_queued_compact_fixture() {
+    use pooltime::fleet::claude::transcript::{page_after, sample};
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir
+        .path()
+        .join("00000000-0000-4000-8000-000000000002.jsonl");
+    std::fs::write(&main, sample::jsonl(&sample::queued_and_compacted())).unwrap();
+    let page = page_after(&main, 0, None, None).unwrap();
+    check("transcript_queued_compact.json", &pretty(&page));
+}
+
 /// `GET /fleet/v1/push` with the Android Firebase identifiers set.
 #[test]
 fn push_config_fixture() {

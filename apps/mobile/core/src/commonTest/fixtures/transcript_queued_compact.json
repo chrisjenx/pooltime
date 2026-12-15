@@ -1,0 +1,128 @@
+{
+  "entries": [
+    {
+      "offset": 0,
+      "uuid": "q-u1",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "text",
+          "text": "Tidy up the settings screen"
+        }
+      ]
+    },
+    {
+      "offset": 250,
+      "uuid": "q-a1",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "tool_use",
+          "id": "toolu_q1",
+          "name": "Bash",
+          "input": {
+            "command": "npm test settings",
+            "description": "Run the settings tests"
+          }
+        }
+      ]
+    },
+    {
+      "offset": 613,
+      "uuid": "q-r1",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_q1",
+          "text": "12 passed"
+        }
+      ]
+    },
+    {
+      "offset": 907,
+      "uuid": "q-queued",
+      "at": "2026-12-11T10:01:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "text",
+          "text": "Also rename the tab to Preferences"
+        }
+      ],
+      "origin": "human",
+      "queued": true
+    },
+    {
+      "offset": 1573,
+      "uuid": "q-a2",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "text",
+          "text": "Renamed the tab to Preferences too."
+        }
+      ]
+    },
+    {
+      "offset": 1870,
+      "uuid": "q-compact",
+      "at": "2026-12-11T10:05:00.000Z",
+      "role": "system",
+      "blocks": [],
+      "compact": {
+        "trigger": "manual",
+        "pre_tokens": 120500,
+        "post_tokens": 9200
+      }
+    },
+    {
+      "offset": 2185,
+      "uuid": "q-summary",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "text",
+          "text": "This session is being continued from a previous conversation that ran out of context.\n\n## Summary\n\n1. **Primary request**: tidy up the settings screen.\n2. **Done**: the tests pass; the tab is now *Preferences*.\n3. **Next**: none."
+        }
+      ],
+      "compact_summary": true
+    },
+    {
+      "offset": 2712,
+      "uuid": "q-queued-image",
+      "at": "2026-12-11T10:06:00.000Z",
+      "role": "user",
+      "blocks": [
+        {
+          "type": "text",
+          "text": "Here is how it looks now"
+        },
+        {
+          "type": "image",
+          "media_type": "image/png"
+        }
+      ],
+      "origin": "human",
+      "queued": true
+    },
+    {
+      "offset": 3102,
+      "uuid": "q-a3",
+      "at": "2026-12-11T10:00:00.000Z",
+      "role": "assistant",
+      "blocks": [
+        {
+          "type": "text",
+          "text": "Thanks, the spacing looks right."
+        }
+      ]
+    }
+  ],
+  "after": 3404
+}

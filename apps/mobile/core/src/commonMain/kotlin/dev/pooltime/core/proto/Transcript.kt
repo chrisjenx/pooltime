@@ -13,7 +13,7 @@ data class TranscriptEntry(
     val offset: Long = 0,
     val uuid: String = "",
     val at: String? = null,
-    /** `user` or `assistant`. */
+    /** `user`, `assistant`, or `system` (only a [compact] entry). */
     val role: String = "",
     /** Set for a subagent's own entries. */
     @SerialName("agent_id") val agentId: String? = null,
@@ -24,6 +24,21 @@ data class TranscriptEntry(
     @SerialName("prompt_source") val promptSource: String? = null,
     /** A row Claude Code marks as meta (only a background task's notification is sent). */
     val meta: Boolean = false,
+    /** A message the user sent while Claude was working, handed to Claude mid-turn (queued). */
+    val queued: Boolean = false,
+    /** The summary Claude Code wrote at a compaction (a user row, not the user's words). */
+    @SerialName("compact_summary") val compactSummary: Boolean = false,
+    /** A compaction (`/compact` or automatic): a `system` entry with no blocks. */
+    val compact: Compaction? = null,
+)
+
+/** What Claude Code recorded about a compaction. */
+@Serializable
+data class Compaction(
+    /** `auto` or `manual`, when it says. */
+    val trigger: String? = null,
+    @SerialName("pre_tokens") val preTokens: Long? = null,
+    @SerialName("post_tokens") val postTokens: Long? = null,
 )
 
 /** One piece of a message; [type] says which fields apply. Unknown types are kept and skipped. */
