@@ -286,11 +286,19 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
         AgentCmd::Cleanup { dry_run } => {
             init_logging();
             let cfg = AgentConfig::load(&dir)?;
-            let cli = cfg.claude_cli();
+            let home = crate::config::home_dir().unwrap_or_default();
+            let profiles = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
+            // Every profile's sessions keep their worktrees.
+            let clis: Vec<_> = profiles
+                .all()
+                .iter()
+                .filter(|p| p.dir.is_dir())
+                .map(|p| p.cli.clone())
+                .collect();
             let pass = agent::cleanup::run_once(
                 cfg.repos.clone(),
                 cfg.cleanup.clone(),
-                &cli,
+                &clis,
                 Default::default(),
                 dry_run,
             )

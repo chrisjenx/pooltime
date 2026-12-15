@@ -30,6 +30,7 @@ pub struct Tracker {
     sizes: HashMap<PathBuf, u64>,
     scanned: bool,
     cleaned: VecDeque<Cleanup>,
+    profile_commands: HashMap<String, Vec<crate::fleet::proto::CommandInfo>>,
 }
 
 impl Tracker {
@@ -39,6 +40,18 @@ impl Tracker {
 
     pub fn set_commands(&mut self, c: Vec<crate::fleet::proto::CommandInfo>) {
         self.commands = c;
+    }
+
+    /// The commands and skills of each profile, by profile id.
+    pub fn set_profile_commands(
+        &mut self,
+        c: HashMap<String, Vec<crate::fleet::proto::CommandInfo>>,
+    ) {
+        self.profile_commands = c;
+    }
+
+    pub fn profile_commands(&self) -> &HashMap<String, Vec<crate::fleet::proto::CommandInfo>> {
+        &self.profile_commands
     }
 
     pub fn set_worktrees(&mut self, wts: Vec<Worktree>) {
@@ -321,15 +334,23 @@ fn remove_worktree(wt: &Worktree, cwds: &[PathBuf], min_idle: Duration) -> anyho
     worktrees::remove(&now)
 }
 
-/// Run a pass now: lists sessions and processes, then scans and removes off the async threads.
+/// Run a pass now: lists sessions (of every profile in `clis`; any listing failing keeps every
+/// worktree) and processes, then scans and removes off the async threads.
 pub async fn run_once(
     repos: BTreeMap<String, String>,
     policy: CleanupConfig,
-    cli: &ClaudeCli,
+    clis: &[ClaudeCli],
     known_sizes: HashMap<PathBuf, u64>,
     dry_run: bool,
 ) -> PassReport {
-    let sessions = cli.list().await;
+    let mut sessions: anyhow::Result<Vec<SessionInfo>> = Ok(Vec::new());
+    for cli in clis {
+        match (cli.list().await, &mut sessions) {
+            (Ok(more), Ok(all)) => all.extend(more),
+            (Err(e), Ok(_)) => sessions = Err(e),
+            (_, Err(_)) => {}
+        }
+    }
     let procs = tokio::task::spawn_blocking(process_cwds).await;
     let cwds = match (sessions, procs) {
         (Ok(s), Ok(Ok(mut p))) => {

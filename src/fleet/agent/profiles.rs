@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail};
 use super::config::AgentConfig;
 use crate::claude_code::Profile;
 use crate::fleet::claude::ClaudeCli;
-use crate::fleet::proto::SessionInfo;
+use crate::fleet::proto::{CommandInfo, ProfileInfo, SessionInfo};
 
 const CONFIG_DIR_VAR: &str = "CLAUDE_CONFIG_DIR";
 /// How long a session a dispatch just started routes by its record while listings don't show
@@ -204,6 +204,31 @@ impl ProfileSet {
         Ok(id.and_then(|id| self.get(&id)))
     }
 
+    /// Each profile for a report, the default first: `versions` and `commands` by profile id,
+    /// and whether its settings point at one of the pooltime `endpoints`.
+    pub fn infos(
+        &self,
+        versions: &HashMap<String, Option<String>>,
+        commands: &HashMap<String, Vec<CommandInfo>>,
+        endpoints: &[String],
+    ) -> Vec<ProfileInfo> {
+        self.profiles
+            .iter()
+            .map(|p| {
+                let missing = !p.dir.is_dir();
+                ProfileInfo {
+                    id: p.id.clone(),
+                    label: p.label.clone(),
+                    default: p.default,
+                    pooled: !missing && pooled(&p.dir.join("settings.json"), endpoints),
+                    missing,
+                    claude_version: versions.get(&p.id).cloned().flatten(),
+                    commands: commands.get(&p.id).cloned().unwrap_or_default(),
+                }
+            })
+            .collect()
+    }
+
     /// `session_id` (a session a dispatch just started) is in profile `profile_id`.
     pub fn record(&self, session_id: &str, profile_id: &str) {
         if self.get(profile_id).is_none() {
@@ -250,6 +275,40 @@ impl ProfileSet {
             None => id.to_owned(),
         }
     }
+}
+
+/// Whether the settings file points Claude Code at one of `endpoints` (this machine's pool,
+/// the fleet's inference gateway): `env.ANTHROPIC_BASE_URL` alone is read, and nothing of the
+/// file is ever logged.
+pub fn pooled(settings_json: &Path, endpoints: &[String]) -> bool {
+    let Ok(text) = std::fs::read_to_string(settings_json) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let Some(url) = v
+        .get("env")
+        .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
+    let norm = |u: &str| u.trim().trim_end_matches('/').to_owned();
+    let url = norm(url);
+    !url.is_empty() && endpoints.iter().any(|e| norm(e) == url)
+}
+
+/// The pooltime endpoints a profile may use: this machine's pool (per the config of the
+/// pooltime home `pooltime_home`, the agent's own) and the fleet's inference gateway recorded
+/// at join.
+pub fn pool_endpoints(cfg: &AgentConfig, pooltime_home: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(c) = crate::config::Config::load(&crate::config::Paths::under(pooltime_home)) {
+        out.push(crate::claude_code::pool_base_url(&c));
+    }
+    out.extend(cfg.gateway_url.clone().filter(|u| !u.trim().is_empty()));
+    out
 }
 
 /// `argv` without a leading `env`'s `CLAUDE_CONFIG_DIR=` assignment (each profile sets its
@@ -682,6 +741,105 @@ mod tests {
         assert!(f.calls()[before..]
             .iter()
             .all(|c| c.dir == f.dir(0).to_str().unwrap()));
+    }
+
+    #[test]
+    fn pooled_true_for_local_pool_or_gateway_url_only() {
+        let d = tempfile::tempdir().unwrap();
+        let settings = d.path().join("settings.json");
+        let endpoints = [
+            "http://127.0.0.1:3456".to_string(),
+            "https://fleet.example.test/inference".to_string(),
+        ];
+        let with = |url: &str| {
+            std::fs::write(
+                &settings,
+                serde_json::json!({"env": {"ANTHROPIC_BASE_URL": url}}).to_string(),
+            )
+            .unwrap();
+            pooled(&settings, &endpoints)
+        };
+        assert!(with("http://127.0.0.1:3456"));
+        assert!(
+            with("http://127.0.0.1:3456/"),
+            "a trailing slash is the same"
+        );
+        assert!(with("https://fleet.example.test/inference"));
+        assert!(!with("https://api.example.test"));
+        assert!(!with("http://127.0.0.1:9999"));
+        assert!(!pooled(&d.path().join("missing.json"), &endpoints));
+        // An unknown gateway (older install): only the local pool counts.
+        std::fs::write(
+            &settings,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://fleet.example.test/inference"}}"#,
+        )
+        .unwrap();
+        assert!(!pooled(&settings, &endpoints[..1]));
+    }
+
+    #[test]
+    fn pooled_check_ignores_other_settings_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let settings = d.path().join("settings.json");
+        let endpoints = ["http://127.0.0.1:3456".to_string()];
+        for body in [
+            r#"{"env":{"OTHER_URL":"http://127.0.0.1:3456"}}"#,
+            r#"{"ANTHROPIC_BASE_URL":"http://127.0.0.1:3456"}"#,
+            r#"{"apiKeyHelper":"http://127.0.0.1:3456","env":{}}"#,
+            r#"{"env":{"ANTHROPIC_BASE_URL":null}}"#,
+            r#"{"env":"http://127.0.0.1:3456"}"#,
+            "not json http://127.0.0.1:3456",
+        ] {
+            std::fs::write(&settings, body).unwrap();
+            assert!(!pooled(&settings, &endpoints), "{body}");
+        }
+        assert!(!pooled(&settings, &[]));
+    }
+
+    #[tokio::test]
+    async fn report_lists_every_profile_with_default_first() {
+        let f = FakeProfiles::new(&[".claude-work", ".claude-b"]);
+        std::fs::write(
+            f.dir(1).join("settings.json"),
+            r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:3456"}}"#,
+        )
+        .unwrap();
+        let set = f.set();
+        let mut versions = HashMap::new();
+        versions.insert("claude-work".to_string(), Some("2.1.99".to_string()));
+        let mut commands = HashMap::new();
+        commands.insert(
+            "claude-b".to_string(),
+            vec![crate::fleet::proto::CommandInfo {
+                name: "only-b".into(),
+                kind: "skill".into(),
+                ..Default::default()
+            }],
+        );
+        let endpoints = ["http://127.0.0.1:3456".to_string()];
+        let infos = set.infos(&versions, &commands, &endpoints);
+        let ids: Vec<&str> = infos.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["claude-work", "claude-b"]);
+        let (w, b) = (&infos[0], &infos[1]);
+        assert!(w.default && !b.default);
+        assert_eq!((w.label.as_str(), b.label.as_str()), ("Work", "B"));
+        assert!(!w.pooled && b.pooled);
+        assert_eq!(w.claude_version.as_deref(), Some("2.1.99"));
+        assert!(w.commands.is_empty());
+        assert_eq!(b.commands[0].name, "only-b");
+        assert!(!w.missing && !b.missing);
+        std::fs::remove_dir_all(f.dir(1)).unwrap();
+        let infos = set.infos(&versions, &commands, &endpoints);
+        assert!(infos[1].missing && !infos[1].pooled);
+        // In the report: the machine's command is the default profile's.
+        let mut r = crate::fleet::proto::MachineReport::default();
+        super::super::report::add_profiles(&mut r, &set, infos);
+        assert_eq!(r.profiles.len(), 2);
+        assert_eq!(
+            r.claude_cmd.as_deref(),
+            Some(set.default().attach_cmd.as_str())
+        );
+        assert!(r.claude_cmd.unwrap().contains(".claude-work"));
     }
 
     #[test]

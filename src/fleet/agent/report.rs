@@ -46,6 +46,7 @@ pub fn build(
             capability::TRANSCRIPT,
             capability::LIST_FILES,
             capability::REWIND,
+            capability::PROFILES,
         ]
         .map(String::from)
         .to_vec(),
@@ -66,6 +67,17 @@ pub fn build(
         max_sessions: Some(cfg.max_sessions),
         profiles: Vec::new(),
     }
+}
+
+/// The profiles part of a report: each profile (the default first), and the machine-level
+/// attach command older views use, which is the default profile's.
+pub fn add_profiles(
+    report: &mut MachineReport,
+    set: &super::profiles::ProfileSet,
+    infos: Vec<crate::fleet::proto::ProfileInfo>,
+) {
+    report.claude_cmd = Some(set.default().attach_cmd.clone());
+    report.profiles = infos;
 }
 
 /// Whether `a` and `b` differ only in the parts of a report that do not on their own make it
@@ -186,7 +198,8 @@ mod tests {
                 "model",
                 "transcript",
                 "list_files",
-                "rewind"
+                "rewind",
+                "profiles"
             ]
         );
         assert_eq!(r.protocol, PROTOCOL_VERSION);

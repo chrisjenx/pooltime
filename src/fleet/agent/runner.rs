@@ -152,7 +152,11 @@ pub async fn run(
     let link = Arc::new(Link::new(&cfg)?);
     let home = crate::config::home_dir().unwrap_or_default();
     let profiles = Arc::new(ProfileSet::new(&cfg, &cli, &home)?);
-    let cli = profiles.default().cli.clone();
+    // The agent's fleet dir is `<pooltime home>/fleet`.
+    let pooltime_home = state_dir(&cfg)
+        .parent()
+        .map_or_else(|| crate::config::Paths::resolve().home, Path::to_path_buf);
+    let endpoints = super::profiles::pool_endpoints(&cfg, &pooltime_home);
     let resend = Arc::new(Notify::new());
     let tracker = Mutex::new(Tracker::default());
     let refs = Arc::new(ClientRefs::default());
@@ -161,10 +165,11 @@ pub async fn run(
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
-        _ = report_loop(&cfg, &profiles, &link, &resend, &tracker, &refs) => {}
+        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs) => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger) => {}
-        _ = resource_loop(&cfg, &cli, &tracker) => {}
-        _ = share_loop(&cfg, &cli, &tracker) => {}
+        _ = resource_loop(&cfg, &profiles, &tracker) => {}
+        // Writes only ever go to the default profile.
+        _ = share_loop(&cfg, profiles.default(), &tracker) => {}
         _ = super::update::update_loop(cfg.auto_update) => {}
     }
     tracing::info!("agent stopped");
@@ -174,6 +179,7 @@ pub async fn run(
 async fn report_loop(
     cfg: &AgentConfig,
     profiles: &ProfileSet,
+    endpoints: &[String],
     link: &Link,
     resend: &Notify,
     tracker: &Mutex<Tracker>,
@@ -186,23 +192,30 @@ async fn report_loop(
     let sampler = LoadSampler {
         custom_probe: cfg.custom_probe.clone(),
     };
-    let mut version: Option<(Option<String>, Instant)> = None;
+    let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
     let mut last: Option<Sent> = None;
     let mut backoff = Backoff::new();
     let mut failing = false;
-    let cli = &profiles.default().cli;
     let wake = Arc::new(Notify::new());
     let mut watches = Vec::new();
     loop {
         let pass = Instant::now();
         start_watches(profiles, &wake, &mut watches);
-        if version
-            .as_ref()
-            .is_none_or(|(_, at)| at.elapsed() >= VERSION_REFRESH)
-        {
-            version = Some((claude_version(cli).await, Instant::now()));
+        // Each profile's own Claude Code (never run in a profile folder that isn't there: it
+        // would make one).
+        for p in profiles.all() {
+            let stale = versions
+                .get(&p.id)
+                .is_none_or(|(_, at)| at.elapsed() >= VERSION_REFRESH);
+            if stale && p.dir.is_dir() {
+                versions.insert(p.id.clone(), (claude_version(&p.cli).await, Instant::now()));
+            }
         }
-        let cc_version = version.as_ref().and_then(|(v, _)| v.clone());
+        let by_id: HashMap<String, Option<String>> = versions
+            .iter()
+            .map(|(id, (v, _))| (id.clone(), v.clone()))
+            .collect();
+        let cc_version = by_id.get(&profiles.default().id).cloned().flatten();
         let listing = profiles.list().await;
         let listed = profiles.all().len() - listing.missing.len();
         // Nothing listed at all (every profile failed with nothing to fall back on): like a
@@ -211,15 +224,21 @@ async fn report_loop(
         match (!none).then_some(listing.sessions) {
             Some(mut sessions) => {
                 refs.apply(&mut sessions);
-                let resources = lock(tracker).resources(&sessions, &cfg.cleanup, SystemTime::now());
+                let (resources, commands) = {
+                    let t = lock(tracker);
+                    let r = t.resources(&sessions, &cfg.cleanup, SystemTime::now());
+                    (r, t.profile_commands().clone())
+                };
                 let mut report = report::build(
                     cfg,
                     &identity,
-                    cc_version,
+                    cc_version.clone(),
                     Load::default(),
                     sessions,
                     resources,
                 );
+                let infos = profiles.infos(&by_id, &commands, endpoints);
+                report::add_profiles(&mut report, profiles, infos);
                 // The load never makes a report due on its own, so it is only sampled to send.
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
@@ -346,18 +365,19 @@ fn start_watches(
     }
 }
 
-/// Keep the shared Claude Code files linked and in step. Never returns.
-async fn share_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Tracker>) {
+/// Keep the shared Claude Code files linked and in step. Never returns. Only the default
+/// profile is ever linked, synced or given plugins; the others are only read.
+async fn share_loop(
+    cfg: &AgentConfig,
+    default: &super::profiles::ProfileCli,
+    tracker: &Mutex<Tracker>,
+) {
+    let cli = &default.cli;
     // The fleet dir, where the pinned certificate lives (or would, under system trust).
     let state_dir = state_dir(cfg);
     let make = |share: super::share::ShareConfig| {
-        super::share::Sharer::new(
-            share,
-            cli.resolved_config_dir(),
-            cfg.machine.clone(),
-            &state_dir,
-        )
-        .map(|s| Arc::new(Mutex::new(s)))
+        super::share::Sharer::new(share, default.dir.clone(), cfg.machine.clone(), &state_dir)
+            .map(|s| Arc::new(Mutex::new(s)))
     };
     let mut current = cfg.share.clone();
     let Some(mut sharer) = make(current.clone()) else {
@@ -450,7 +470,7 @@ fn lock(tracker: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {
 
 /// Keep the tracker's worktree list and sizes current and run the automatic cleanup. Scans run
 /// on blocking threads so a slow disk never delays a report.
-async fn resource_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Tracker>) {
+async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex<Tracker>) {
     let start = Instant::now();
     let mut next_scan = start;
     let mut next_size = start + SIZE_EVERY;
@@ -458,16 +478,29 @@ async fn resource_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Track
     let clean_every = Duration::from_secs(cfg.cleanup.interval_minutes.max(1) * 60);
     loop {
         if Instant::now() >= next_scan {
-            let (config_dir, all) = (cli.resolved_config_dir(), cfg.all_repos());
+            // Each profile's commands and skills, from its own folder.
+            let (dirs, all) = (
+                profiles
+                    .all()
+                    .iter()
+                    .filter(|p| p.dir.is_dir())
+                    .map(|p| (p.id.clone(), p.dir.clone()))
+                    .collect::<Vec<_>>(),
+                cfg.all_repos(),
+            );
             let repos = cfg.repos.clone();
             let (commands, wts) = tokio::join!(
                 tokio::task::spawn_blocking(move || {
-                    crate::fleet::claude::commands::scan(&config_dir, &all)
+                    dirs.into_iter()
+                        .map(|(id, dir)| (id, crate::fleet::claude::commands::scan(&dir, &all)))
+                        .collect::<HashMap<_, _>>()
                 }),
                 tokio::task::spawn_blocking(move || cleanup::scan(&repos)),
             );
             if let Ok(c) = commands {
-                lock(tracker).set_commands(c);
+                let mut t = lock(tracker);
+                t.set_commands(c.get(&profiles.default().id).cloned().unwrap_or_default());
+                t.set_profile_commands(c);
             }
             if let Ok(wts) = wts {
                 lock(tracker).set_worktrees(wts);
@@ -500,8 +533,16 @@ async fn resource_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Track
         }
         if cfg.cleanup.enabled && Instant::now() >= next_clean {
             let sizes = lock(tracker).sizes();
+            // Every profile's sessions keep their worktrees.
+            let clis: Vec<ClaudeCli> = profiles
+                .all()
+                .iter()
+                .filter(|p| p.dir.is_dir())
+                .map(|p| p.cli.clone())
+                .collect();
             let pass =
-                cleanup::run_once(cfg.repos.clone(), cfg.cleanup.clone(), cli, sizes, false).await;
+                cleanup::run_once(cfg.repos.clone(), cfg.cleanup.clone(), &clis, sizes, false)
+                    .await;
             for e in &pass.errors {
                 tracing::warn!("cleanup: {e}");
             }
@@ -1586,6 +1627,50 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), wake.notified())
                 .await
                 .expect("a change in B wakes the report loop");
+        }
+
+        #[tokio::test]
+        async fn share_and_plugin_installs_never_touch_a_non_default_profile() {
+            let t = two();
+            let share = t.f.root().join("share");
+            std::fs::create_dir_all(&share).unwrap();
+            for i in 0..2 {
+                let d = t.f.dir(i);
+                std::fs::create_dir_all(d.join("skills/mine")).unwrap();
+                std::fs::write(d.join("skills/mine/SKILL.md"), format!("skill {i}")).unwrap();
+                std::fs::write(
+                    d.join("settings.json"),
+                    r#"{"enabledPlugins":{"tool@market":true}}"#,
+                )
+                .unwrap();
+                std::fs::write(d.join("CLAUDE.md"), format!("profile {i}")).unwrap();
+            }
+            let b_before = t.f.snapshot(1);
+            let mut cfg = t.cfg.clone();
+            cfg.share.dir = share.clone();
+            cfg.share.seed = true;
+            let tracker = Mutex::new(Tracker::default());
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1500),
+                share_loop(&cfg, t.set.default(), &tracker),
+            )
+            .await;
+            // The default profile was shared and got its plugin...
+            assert!(std::fs::symlink_metadata(t.f.dir(0).join("skills"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(share.join("config/CLAUDE.md").is_file());
+            assert!(
+                t.calls_in(0)
+                    .iter()
+                    .any(|c| c == "plugin install tool@market"),
+                "{:?}",
+                t.f.calls()
+            );
+            // ...and the other was neither run nor written.
+            assert!(t.calls_in(1).is_empty(), "{:?}", t.calls_in(1));
+            assert_eq!(t.f.snapshot(1), b_before, "B untouched byte for byte");
         }
 
         #[tokio::test]
