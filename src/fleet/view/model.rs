@@ -1569,6 +1569,7 @@ mod tests {
             capabilities: vec![],
             resources: Default::default(),
             pooltime_version: None,
+            profiles: vec![],
         };
         let mut s = snap(vec![]);
         s.machines = vec![

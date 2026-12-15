@@ -1780,6 +1780,7 @@ mod tests {
             capabilities: vec!["dispatch".into()],
             resources: Default::default(),
             pooltime_version: None,
+            profiles: vec![],
         }
     }
 

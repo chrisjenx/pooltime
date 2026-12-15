@@ -34,6 +34,7 @@ fn machine(name: &str, host: &str, online: bool) -> MachineInfo {
         capabilities: vec![],
         resources: Default::default(),
         pooltime_version: None,
+        profiles: vec![],
     }
 }
 

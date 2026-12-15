@@ -413,6 +413,9 @@ pub struct MachineInfo {
     pub resources: Resources,
     #[serde(default)]
     pub pooltime_version: Option<String>,
+    /// The Claude Code profiles the machine's agent serves ([`MachineReport::profiles`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<ProfileInfo>,
 }
 
 /// Everything a view shows: machines (offline ones included) and the sessions of online ones.

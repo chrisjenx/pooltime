@@ -254,6 +254,7 @@ impl Registry {
                 capabilities: e.report.capabilities.clone(),
                 resources: e.report.resources.clone(),
                 pooltime_version: e.report.pooltime_version.clone(),
+                profiles: e.report.profiles.clone(),
             })
             .collect();
         Snapshot {
@@ -543,6 +544,40 @@ mod tests {
         assert_eq!(r.holder("s1", late), None);
         r.touch("a", late);
         assert_eq!(r.holder("s1", late), Some("a".into()));
+    }
+
+    #[test]
+    fn a_machines_profiles_and_session_profiles_reach_views() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut rep = report(&["s1"]);
+        rep.sessions[0].profile = Some("claude-work".into());
+        rep.sessions[0].profile_label = Some("Work".into());
+        rep.profiles = vec![crate::fleet::proto::ProfileInfo {
+            id: "claude-work".into(),
+            label: "Work".into(),
+            default: true,
+            ..Default::default()
+        }];
+        r.report("a", rep, t0);
+        let snap = r.snapshot(t0);
+        assert_eq!(snap.machines[0].profiles[0].id, "claude-work");
+        assert_eq!(
+            snap.sessions[0].info.profile.as_deref(),
+            Some("claude-work")
+        );
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(v["sessions"][0]["profile_label"], "Work");
+        // A machine without profiles looks as before.
+        r.report("b", report(&[]), t0);
+        let v = serde_json::to_value(r.snapshot(t0)).unwrap();
+        let b = v["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "b")
+            .unwrap();
+        assert!(b.get("profiles").is_none());
     }
 
     #[test]
