@@ -1,6 +1,6 @@
 # Claude profiles in the fleet
 
-Status: design, approved approach (profiles as a fleet concept). First of five follow-ups:
+Status: approved 2026-12-14 (profiles as a fleet concept), with the isolation section below. First of five follow-ups:
 profiles → Herdr-hosted sessions → app UX round → state explain/resync → SSH machine onboarding.
 
 ## Intent
@@ -181,7 +181,32 @@ labels for profiles with no sessions yet, `pooled` and `missing`.
 Cards name the profile when the fleet has more than one (same rule as notifications). No other
 change.
 
-## Decisions made without the owner (please check)
+## Isolation (owner requirement: nothing bleeds between profiles)
+
+Approved with one emphasis: profiles must not bleed into each other's configs or sessions. Concretely:
+
+- **Every `claude` invocation sets `CLAUDE_CONFIG_DIR` explicitly** to its profile's directory and
+  never inherits it from the agent's environment. A per-profile `ClaudeCli` owns that value; no
+  code path builds a `claude` command without going through one.
+- **Commands route by session, fail closed.** A session id resolves to exactly one profile from
+  the latest listing (one re-list on a miss); otherwise the command errors. No command falls back
+  to the default profile, and a session id appearing in two profiles' listings is an error that
+  is logged and refused (it should never happen with UUIDs).
+- **No shared caches or watchers.** Transcript, session, PR, command and file caches are keyed by
+  (profile, session id) or held per profile; each profile has its own jobs watcher, daemon socket
+  and Claude version.
+- **File access follows the session's profile.** `read_file` / `list_files` for a session only use
+  that session's folders and its profile's transcript; one profile's transcript is never searched
+  for another's session.
+- **Writes stay in the default profile** (share loop, plugin installs, join), as above.
+- **Dispatch names its profile** (or the default); the agent rejects ids it doesn't serve.
+- **Tests prove it:** with two fake profiles in temp dirs (overlapping repo names, same cwd),
+  every session command is exercised against each profile and asserted to touch only that
+  profile's fake daemon/socket/files; a reply to profile A's session never reaches B's daemon;
+  an unknown or duplicated session id is refused; a fake `claude` that records its
+  `CLAUDE_CONFIG_DIR` proves the env is always set explicitly.
+
+## Decisions made without the owner (approved with the design)
 
 - **Unset `CLAUDE_CONFIG_DIR` → All, not `default`.** Claude itself would use `~/.claude`, but a
   view started outside any direnv folder showing only that profile would look empty and broken.
