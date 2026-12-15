@@ -169,6 +169,30 @@ pub struct CardView<'a> {
     pub links: &'a Links,
     /// Seconds the session has been waiting on the owner.
     pub waited_secs: u64,
+    /// How many profiles the fleet's sessions span ([`profile_count`]): with 2 or more the card
+    /// names the session's profile.
+    pub profiles: usize,
+}
+
+/// How many distinct Claude Code profiles `sessions` span (sessions without one don't count).
+pub fn profile_count<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> usize {
+    sessions
+        .into_iter()
+        .filter_map(|s| s.profile.as_deref())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+/// The profile a card names: the session's label (else its id), only when the fleet spans
+/// `profiles` ≥ 2.
+fn profile_tag(s: &Session, profiles: usize) -> Option<&str> {
+    if profiles < 2 {
+        return None;
+    }
+    s.profile_label
+        .as_deref()
+        .filter(|l| !l.trim().is_empty())
+        .or(s.profile.as_deref())
 }
 
 fn state_label(state: &str) -> (&'static str, &'static str) {
@@ -192,8 +216,10 @@ pub fn card(s: &Session, peek: Option<&Peek>, v: &CardView) -> (Vec<Value>, Stri
     } else {
         String::new()
     };
+    let tag = profile_tag(s, v.profiles);
+    let profile = tag.map(|p| format!("{} · ", esc(p))).unwrap_or_default();
     let mut blocks = vec![section(&format!(
-        "{emoji} *{}* · {} · `{}` · _{state}{age}_",
+        "{emoji} *{}* · {} · `{}` · {profile}_{state}{age}_",
         esc(&name(s)),
         esc(&repo(s)),
         esc(&s.machine)
@@ -285,7 +311,11 @@ pub fn card(s: &Session, peek: Option<&Peek>, v: &CardView) -> (Vec<Value>, Stri
         esc(&s.machine),
         esc(attach_id(s))
     )));
-    (blocks, format!("{} {state} on {}", name(s), s.machine))
+    let prefix = tag.map(|p| format!("{p} · ")).unwrap_or_default();
+    (
+        blocks,
+        format!("{prefix}{} {state} on {}", name(s), s.machine),
+    )
 }
 
 /// A modal that opens at once (Slack trigger ids expire after 3 s) and is filled in later with
@@ -700,7 +730,52 @@ mod tests {
         CardView {
             links,
             waited_secs: 0,
+            profiles: 1,
         }
+    }
+
+    #[test]
+    fn card_names_the_profile_only_with_several() {
+        let work = |id: &str, label: Option<&str>| Session {
+            profile: Some(id.into()),
+            profile_label: label.map(str::to_owned),
+            ..session("blocked")
+        };
+        let fleet = [
+            work("claude-work", Some("Work")),
+            work("claude-work", Some("Work")),
+            session("blocked"),
+        ];
+        assert_eq!(profile_count(&fleet), 1);
+        let links = Links::default();
+        let one = CardView {
+            profiles: profile_count(&fleet),
+            ..view(&links)
+        };
+        let (blocks, text) = card(&fleet[0], None, &one);
+        assert_eq!(text, "Fix login needs you on mini-1");
+        assert!(!serde_json::to_string(&blocks).unwrap().contains("Work"));
+
+        let fleet = [
+            work("claude-work", Some("Work")),
+            work("claude-personal", None),
+            session("blocked"),
+        ];
+        assert_eq!(profile_count(&fleet), 2);
+        let two = CardView {
+            profiles: profile_count(&fleet),
+            ..view(&links)
+        };
+        let (blocks, text) = card(&fleet[0], None, &two);
+        assert_eq!(text, "Work · Fix login needs you on mini-1");
+        let header = blocks[0]["text"]["text"].as_str().unwrap();
+        assert!(header.contains("`mini-1` · Work ·"), "{header}");
+        // No label: the id. No profile at all (an old agent): nothing.
+        let (_, text) = card(&fleet[1], None, &two);
+        assert_eq!(text, "claude-personal · Fix login needs you on mini-1");
+        let (blocks, text) = card(&fleet[2], None, &two);
+        assert_eq!(text, "Fix login needs you on mini-1");
+        assert!(!serde_json::to_string(&blocks).unwrap().contains("claude-"));
     }
 
     #[test]
@@ -726,6 +801,7 @@ mod tests {
             &CardView {
                 links: &links,
                 waited_secs: 4 * 3600,
+                profiles: 1,
             },
         );
         assert_eq!(text, "Fix login needs you on mini-1");

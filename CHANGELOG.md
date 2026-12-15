@@ -53,6 +53,15 @@
   (sharing, plugin installs, join). See [docs/fleet.md](docs/fleet.md#profiles).
 - `agent join` records the fleet's inference gateway (`gateway_url`) so a profile using it counts
   as pooled.
+- Push notifications (with `include_names`) and Slack cards name the session's profile ("Work ·
+  fix-login needs your input") when the fleet's sessions span more than one profile. Generic push
+  wording never names it.
+
+### Changed
+
+- Slack (Claude Jobs): `escalate_after` is now off by default. When the pooltime app gets the
+  push, Slack leaves the waiting session to it; set `escalate_after = "15m"` to get the card
+  anyway after that long.
 
 ## 1.13.1 - 2026-12-14
 
