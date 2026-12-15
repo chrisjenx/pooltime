@@ -102,7 +102,21 @@ impl ClaudeCli {
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
-        let out = tokio::time::timeout(timeout, cmd.output())
+        let output = async {
+            // A program file just written (an update, a test's fake) can still be open for
+            // writing in a child another thread is forking (`ETXTBSY`): try again shortly.
+            let mut tries = 1u64;
+            loop {
+                match cmd.output().await {
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 5 => {
+                        tries += 1;
+                        tokio::time::sleep(Duration::from_millis(20 * tries)).await;
+                    }
+                    r => return r,
+                }
+            }
+        };
+        let out = tokio::time::timeout(timeout, output)
             .await
             .map_err(|_| anyhow!("claude {} timed out", args.first().copied().unwrap_or("")))?
             .with_context(|| format!("running {program}"))?;
