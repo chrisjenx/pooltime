@@ -1,10 +1,15 @@
 {
-  "claude_code": "2.1.345",
+  "claude_code": "2.1.347",
   "commands": [
     {
       "name": "add-dir",
       "kind": "command",
       "description": "Add a working directory"
+    },
+    {
+      "name": "auto-mode-setup",
+      "kind": "command",
+      "description": "Set up auto mode's rules for this project"
     },
     {
       "name": "autocompact",
