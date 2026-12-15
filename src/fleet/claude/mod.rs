@@ -115,6 +115,16 @@ impl ClaudeCli {
     }
 }
 
+/// POC: the label a session's profile goes by in the fleet: its config dir, `~/`-relative when
+/// under the home directory, so the agent and a view on the same user agree.
+pub fn profile_label(config_dir: &Path) -> String {
+    let home = crate::config::home_dir().unwrap_or_default();
+    match config_dir.strip_prefix(&home) {
+        Ok(rest) if !home.as_os_str().is_empty() => format!("~/{}", rest.display()),
+        _ => config_dir.display().to_string(),
+    }
+}
+
 pub fn resolve_config_dir(
     explicit: Option<&Path>,
     get: impl Fn(&str) -> Option<String>,

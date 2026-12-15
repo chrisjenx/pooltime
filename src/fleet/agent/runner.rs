@@ -184,6 +184,7 @@ async fn report_loop(
     let jobs = cli.resolved_config_dir().join("jobs");
     let wake = Arc::new(Notify::new());
     let mut watch = None;
+    let profiles = cfg.profile_clis(cli);
     loop {
         let pass = Instant::now();
         if watch.is_none() {
@@ -196,7 +197,7 @@ async fn report_loop(
             version = Some((claude_version(cli).await, Instant::now()));
         }
         let cc_version = version.as_ref().and_then(|(v, _)| v.clone());
-        match cli.list().await {
+        match list_profiles(&profiles).await {
             Ok(mut sessions) => {
                 refs.apply(&mut sessions);
                 let resources = lock(tracker).resources(&sessions, &cfg.cleanup, SystemTime::now());
@@ -244,6 +245,31 @@ async fn report_loop(
                 tokio::time::sleep(WAKE_SETTLE.max(gap)).await;
             }
         }
+    }
+}
+
+/// POC: every profile's sessions, each tagged with its profile. One failing profile fails the
+/// pass only when all do.
+async fn list_profiles(
+    profiles: &[(String, ClaudeCli)],
+) -> anyhow::Result<Vec<crate::fleet::proto::SessionInfo>> {
+    let mut all = Vec::new();
+    let mut last_err = None;
+    for (label, cli) in profiles {
+        match cli.list().await {
+            Ok(rows) => all.extend(rows.into_iter().map(|mut s| {
+                s.profile = Some(label.clone());
+                s
+            })),
+            Err(e) => {
+                tracing::warn!(profile = %label, "claude agents failed: {e:#}");
+                last_err = Some(e);
+            }
+        }
+    }
+    match last_err {
+        Some(e) if all.is_empty() => Err(e),
+        _ => Ok(all),
     }
 }
 

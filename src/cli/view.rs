@@ -13,6 +13,9 @@ pub struct ViewArgs {
     /// Print the fleet snapshot as JSON and exit.
     #[arg(long)]
     pub json: bool,
+    /// POC: show every profile's sessions, not just `CLAUDE_CONFIG_DIR`'s.
+    #[arg(long)]
+    pub all_profiles: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -65,7 +68,17 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         _ => {}
     }
     if args.json {
-        let snap = Client::new(&cfg)?.snapshot().await?;
+        let mut snap = Client::new(&cfg)?.snapshot().await?;
+        if !args.all_profiles {
+            // POC: the profile this shell is in (direnv sets CLAUDE_CONFIG_DIR per folder).
+            let want = crate::fleet::claude::profile_label(
+                &crate::fleet::claude::resolve_config_dir(None, |k| std::env::var(k).ok()),
+            );
+            // Sessions from older agents carry no profile: kept, as their profile is unknown.
+            snap.sessions
+                .retain(|s| s.info.profile.as_deref().is_none_or(|p| p == want));
+            eprintln!("profile: {want} ({} sessions)", snap.sessions.len());
+        }
         println!("{}", serde_json::to_string_pretty(&snap)?);
         return Ok(0);
     }

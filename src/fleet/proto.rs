@@ -291,6 +291,10 @@ pub struct SessionInfo {
     /// started, so the view that asked can swap its placeholder row for this one exactly.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_ref: Option<String>,
+    /// POC: the Claude Code profile (config dir label, e.g. `~/.claude-personal`) the session
+    /// belongs to. `None` from older agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// Fields from a newer agent this build doesn't know; kept so a server passes them through.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -324,6 +328,7 @@ impl Default for SessionInfo {
             degraded: false,
             activity: None,
             client_ref: None,
+            profile: None,
             extra: serde_json::Map::new(),
         }
     }

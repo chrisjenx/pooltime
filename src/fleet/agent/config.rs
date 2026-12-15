@@ -24,6 +24,9 @@ pub struct AgentConfig {
     /// Claude Code config dir when it isn't `~/.claude`; passed as `CLAUDE_CONFIG_DIR`.
     #[serde(default)]
     pub claude_config_dir: Option<PathBuf>,
+    /// POC: every Claude Code profile (config dir) this agent reports. Empty: just the one above.
+    #[serde(default)]
+    pub claude_profiles: Vec<PathBuf>,
     /// `[user@]host` a view uses to attach to this machine.
     #[serde(default)]
     pub ssh: Option<String>,
@@ -153,6 +156,7 @@ impl AgentConfig {
             trust: Default::default(),
             claude: default_claude(),
             claude_config_dir: None,
+            claude_profiles: Vec::new(),
             ssh: None,
             repos: BTreeMap::new(),
             repo_roots: Vec::new(),
@@ -178,6 +182,32 @@ impl AgentConfig {
             );
         }
         cli
+    }
+
+    /// POC: one CLI per served profile, with its label. Without `claude_profiles`, just the
+    /// primary one.
+    pub fn profile_clis(
+        &self,
+        primary: &crate::fleet::claude::ClaudeCli,
+    ) -> Vec<(String, crate::fleet::claude::ClaudeCli)> {
+        if self.claude_profiles.is_empty() {
+            let dir = primary.resolved_config_dir();
+            return vec![(crate::fleet::claude::profile_label(&dir), primary.clone())];
+        }
+        self.claude_profiles
+            .iter()
+            .map(|dir| {
+                let mut cli = primary.clone();
+                // Each profile keeps its own transcript-scan cache.
+                cli.prs = Default::default();
+                cli.config_dir = Some(dir.clone());
+                cli.env.insert(
+                    "CLAUDE_CONFIG_DIR".into(),
+                    dir.to_string_lossy().into_owned(),
+                );
+                (crate::fleet::claude::profile_label(dir), cli)
+            })
+            .collect()
     }
 
     /// The command a view runs (locally or over ssh) to attach here; split on whitespace. It
