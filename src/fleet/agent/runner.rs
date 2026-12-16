@@ -1167,7 +1167,7 @@ async fn handle(
                 ..Default::default()
             })
         }
-        Command::Unsupported => Ok(CommandResult::err(
+        Command::OpenTunnel { .. } | Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
         )),
     }
@@ -1189,7 +1189,10 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Rewind { session_id, .. }
         | Command::RewindPoints { session_id } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
-        Command::Dispatch { .. } | Command::ListFiles { .. } | Command::Unsupported => None,
+        Command::Dispatch { .. }
+        | Command::ListFiles { .. }
+        | Command::OpenTunnel { .. }
+        | Command::Unsupported => None,
     }
 }
 
@@ -1204,6 +1207,7 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::ListFiles { .. }
             | Command::RewindPoints { .. }
             | Command::Rewind { dry_run: true, .. }
+            | Command::OpenTunnel { .. }
             | Command::Unsupported
     )
 }
@@ -1225,6 +1229,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::ListFiles { .. } => "list_files",
         Command::Rewind { .. } => "rewind",
         Command::RewindPoints { .. } => "rewind_points",
+        Command::OpenTunnel { .. } => "open_tunnel",
         Command::Unsupported => "unsupported",
     }
 }
@@ -1260,6 +1265,7 @@ fn target_of(command: &Command) -> &str {
         | Command::TranscriptWatch { session_id, .. }
         | Command::Rewind { session_id, .. }
         | Command::RewindPoints { session_id } => session_id,
+        Command::OpenTunnel { id, .. } => id,
         Command::Unsupported => "",
     }
 }
