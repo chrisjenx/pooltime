@@ -46,6 +46,7 @@ import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.transcript.slashSuggestions
 import dev.pooltime.core.transcript.triggerAt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -134,6 +135,9 @@ class SessionDetailViewModel(
     private val drafts: DraftStore,
     cache: TranscriptCache? = null,
     rewinds: Rewinds? = null,
+    /** Where the transcript is built and its markdown parsed: off the main thread. Tests pass
+     *  their own dispatcher so `advanceUntilIdle` waits for it. */
+    private val compute: CoroutineDispatcher = Dispatchers.Default,
 ) : ViewModel() {
     private val draftKey = DraftKeys.session(sessionId)
     private val transcriptRepo = TranscriptRepository(connection, sessionId, viewModelScope, log = ::debugLog, cache = cache)
@@ -181,7 +185,7 @@ class SessionDetailViewModel(
             if (entries.isNotEmpty()) debugLog("transcript rows: ${items.size} items built in ${t1 - t0} ms, markdown in ${nowMs() - t1} ms (off the main thread)")
             Built(items, rows, subs, md)
         }
-        .flowOn(Dispatchers.Default)
+        .flowOn(compute)
 
     val transcript: StateFlow<TranscriptUi> = combine(transcriptRepo.state, built, answered, repo.state, pending) { t, b, done, sessions, sent ->
         val session = sessions.snapshot?.sessions?.firstOrNull { it.sessionId == sessionId }
@@ -230,7 +234,7 @@ class SessionDetailViewModel(
         }
     }
         .distinctUntilChanged()
-        .flowOn(Dispatchers.Default)
+        .flowOn(compute)
         .conflate()
         .stateIn(viewModelScope, SharingStarted.Eagerly, TranscriptUi())
 

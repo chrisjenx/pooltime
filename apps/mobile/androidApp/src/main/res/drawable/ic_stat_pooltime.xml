@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Status-bar icon: the pooltime mark (a ring with two waves) in one colour. Android draws only
+     its shape, so notifications from pooltime no longer borrow the system's chat bubble. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="2.1"
+        android:pathData="M12,2 a10,10 0 1,0 0.01,0 z" />
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="1.75" android:strokeLineCap="round"
+        android:pathData="M6.4,10.3 q1.4,-1.8 2.8,0 q1.4,1.8 2.8,0 q1.4,-1.8 2.8,0 q1.4,1.8 2.8,0" />
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="1.75" android:strokeLineCap="round"
+        android:pathData="M6.4,14.5 q1.4,-1.8 2.8,0 q1.4,1.8 2.8,0 q1.4,-1.8 2.8,0 q1.4,1.8 2.8,0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M15.75,6.6 m-1.1,0 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0" />
+</vector>
