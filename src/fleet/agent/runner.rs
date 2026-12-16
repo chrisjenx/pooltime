@@ -22,6 +22,7 @@ use crate::fleet::proto::{
     Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER, PROTOCOL_VERSION,
     VERSION_HEADER,
 };
+use crate::fleet::tunnel::client::Dialer;
 use crate::fleet::tunnel::discover::PortWatch;
 use crate::fleet::{retry, tls};
 
@@ -124,6 +125,8 @@ struct Link {
     http: reqwest::Client,
     server: String,
     token: String,
+    /// Tunnels' websockets, with the same trust and token.
+    dialer: Option<Dialer>,
 }
 
 impl Link {
@@ -132,6 +135,7 @@ impl Link {
             http: tls::client_for(cfg.trust, &cfg.cert)?,
             server: cfg.server.trim_end_matches('/').to_owned(),
             token: cfg.token.clone(),
+            dialer: Some(Dialer::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token)?),
         })
     }
 
@@ -190,7 +194,7 @@ pub async fn run(
     tokio::select! {
         _ = shutdown => {}
         _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports) => {}
-        _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger) => {}
+        _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports) => {}
         _ = resource_loop(&cfg, &profiles, &tracker) => {}
         // Writes only ever go to the default profile.
         _ = share_loop(&cfg, profiles.default(), &tracker) => {}
@@ -609,6 +613,7 @@ async fn command_loop(
     resend: &Arc<Notify>,
     refs: &Arc<ClientRefs>,
     ledger: &Arc<Ledger>,
+    ports: &Arc<PortWatch>,
 ) {
     let mut backoff = Backoff::new();
     let mut running = JoinSet::new();
@@ -632,15 +637,12 @@ async fn command_loop(
                 backoff.reset();
                 for queued in inbox.accept(cmds, server_acks) {
                     let (profiles, cfg) = (profiles.clone(), cfg.clone());
-                    let link = Link {
-                        http: link.http.clone(),
-                        server: link.server.clone(),
-                        token: link.token.clone(),
-                    };
+                    let link = link.clone();
                     let (resend, refs, ledger) = (resend.clone(), refs.clone(), ledger.clone());
+                    let ports = ports.clone();
                     running.spawn(async move {
                         let changes = changes_sessions(&queued.command);
-                        execute(&cfg, &profiles, &link, queued, &refs, &ledger).await;
+                        execute(&cfg, &profiles, &link, queued, &refs, &ledger, &ports).await;
                         // Report the change now instead of on the next tick (a new session's
                         // answer already lists it, but its state comes from the reports).
                         if changes {
@@ -732,6 +734,7 @@ async fn execute(
     queued: QueuedCommand,
     refs: &ClientRefs,
     ledger: &Ledger,
+    ports: &PortWatch,
 ) {
     // A dispatch or reply runs once even when handed out again after a restart, or to a second
     // agent process on this home; a finished one is answered again as before.
@@ -746,7 +749,7 @@ async fn execute(
         Claim::Run
     };
     let result = match claim {
-        Claim::Run => run_command(cfg, profiles, link, &queued, refs).await,
+        Claim::Run => run_command(cfg, profiles, link, &queued, refs, ports).await,
         Claim::Done(result) => {
             tracing::info!(command = %queued.id, "command already ran: sending its answer again");
             // After a restart the refs are gone: put this start's back on its session.
@@ -828,9 +831,13 @@ async fn run_command(
     link: &Link,
     queued: &QueuedCommand,
     refs: &ClientRefs,
+    ports: &PortWatch,
 ) -> CommandResult {
     let started = Instant::now();
     let result = match &queued.command {
+        Command::OpenTunnel { id, port, any_port } => {
+            open_tunnel(cfg, link, ports, id, *port, *any_port).await
+        }
         Command::TranscriptWatch {
             session_id,
             after,
@@ -880,6 +887,33 @@ async fn run_command(
         "command done"
     );
     result
+}
+
+/// Open a tunnel to `port`, re-checking now that a session here owns it (the server's view
+/// may be stale) unless any port is asked for and allowed.
+async fn open_tunnel(
+    cfg: &AgentConfig,
+    link: &Link,
+    ports: &PortWatch,
+    id: &str,
+    port: u16,
+    any_port: bool,
+) -> anyhow::Result<CommandResult> {
+    let owned = if cfg.tunnel.enabled && !(any_port && cfg.tunnel.any_port) {
+        let home = crate::config::home_dir().unwrap_or_default();
+        ports.owned_now(&home).await
+    } else {
+        Vec::new()
+    };
+    let dialer = link
+        .dialer
+        .as_ref()
+        .context("this agent can't dial its server's websockets")?;
+    crate::fleet::tunnel::agent::open(cfg, dialer, id, port, any_port, &owned).await?;
+    Ok(CommandResult {
+        ok: true,
+        ..Default::default()
+    })
 }
 
 /// The profile a dispatch starts in: the one it names, else the default.
@@ -1175,7 +1209,9 @@ async fn handle(
                 ..Default::default()
             })
         }
-        Command::OpenTunnel { .. } | Command::Unsupported => Ok(CommandResult::err(
+        // Opened by `run_command` before it gets here.
+        Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
+        Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
         )),
     }
@@ -1273,7 +1309,7 @@ fn target_of(command: &Command) -> &str {
         | Command::TranscriptWatch { session_id, .. }
         | Command::Rewind { session_id, .. }
         | Command::RewindPoints { session_id } => session_id,
-        Command::OpenTunnel { id, .. } => id,
+        Command::OpenTunnel { .. } => "tunnel",
         Command::Unsupported => "",
     }
 }
@@ -1436,6 +1472,7 @@ esac
             http: reqwest::Client::new(),
             server: cfg.server.clone(),
             token: cfg.token.clone(),
+            dialer: None,
         };
         let queued = QueuedCommand {
             id: "cmd-1".into(),
@@ -1452,6 +1489,7 @@ esac
             queued,
             &ClientRefs::default(),
             &ledger,
+            &PortWatch::default(),
         )
         .await;
         assert_eq!(posts.load(Ordering::SeqCst), 3, "sent until taken");
