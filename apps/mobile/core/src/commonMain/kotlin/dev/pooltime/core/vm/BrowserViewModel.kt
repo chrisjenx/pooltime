@@ -2,6 +2,7 @@ package dev.pooltime.core.vm
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.pooltime.core.proto.PortInfo
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.tunnel.PortState
 import dev.pooltime.core.tunnel.TunnelSession
@@ -9,7 +10,7 @@ import dev.pooltime.core.tunnel.TunnelSessionFactory
 import dev.pooltime.core.tunnel.anyPortAllowed
 import dev.pooltime.core.tunnel.browserUrl
 import dev.pooltime.core.tunnel.loopbackSupported
-import dev.pooltime.core.tunnel.machinePorts
+import dev.pooltime.core.tunnel.machinePortInfos
 import dev.pooltime.core.tunnel.tunnelsAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -41,6 +42,8 @@ data class BrowserUi(
     val error: String? = null,
     /** The machine opens ports no session owns: "Open another port…" is offered. */
     val anyPort: Boolean = false,
+    /** Ports the machine's sessions list that aren't forwarded here yet (offered to open). */
+    val otherPorts: List<PortInfo> = emptyList(),
     /** Bumped to reload the page. */
     val reload: Int = 0,
     /** Stopped after a while in the background; opened again in the foreground. */
@@ -52,9 +55,10 @@ data class BrowserUi(
 }
 
 /**
- * Owns the tunnels of one browser screen: listeners on the phone's loopback for every port the
- * machine's sessions own (pages call other local ports), started when the screen opens and
- * stopped when it closes or has been in the background for [backgroundLimit].
+ * Owns the tunnels of one browser screen: listeners on the phone's loopback for the port opened
+ * and any other the user opens from the screen (nothing else), started when the screen opens and
+ * stopped when it closes or has been in the background for [backgroundLimit]; opened again, the
+ * same ports are forwarded the same way.
  */
 class BrowserViewModel(
     machine: String,
@@ -75,8 +79,14 @@ class BrowserViewModel(
         private set
     private val primary = port
 
-    /** Ports opened from the screen ("Open another port…"), forwarded again after a restart. */
-    private val extra = mutableListOf<Int>()
+    /**
+     * Ports opened from the screen, each with whether it was asked for with `any_port`;
+     * forwarded again, the same way, after a restart.
+     */
+    private val extra = linkedMapOf<Int, Boolean>()
+
+    /** The ports the machine's sessions list, by the snapshot the screen started with. */
+    private var listed: List<PortInfo> = emptyList()
     private var idle: Job? = null
     private var starting: Job? = null
 
@@ -96,8 +106,11 @@ class BrowserViewModel(
                 _ui.update { it.copy(error = "Update pooltime on the fleet server and on $machine to open its ports here.") }
                 return@launch
             }
-            val owned = machinePorts(snap, machine)
-            val s = tunnels.create(machine, sessionId, owned + extra, primary)
+            listed = machinePortInfos(snap, machine)
+            val owned = listed.map { it.port }.toSet()
+            val ports = linkedMapOf(primary to (primary !in owned))
+            ports.putAll(extra)
+            val s = tunnels.create(machine, sessionId, ports)
             session = s
             val states = try {
                 withContext(io) { s.start() }
@@ -113,6 +126,7 @@ class BrowserViewModel(
                 it.copy(
                     states = states,
                     anyPort = anyPortAllowed(snap, machine),
+                    otherPorts = listed.filter { p -> p.port !in states },
                     ready = st == PortState.Listening,
                     error = (st as? PortState.Unavailable)?.reason,
                 )
@@ -131,13 +145,18 @@ class BrowserViewModel(
         viewModelScope.launch {
             starting?.join()
             val s = session ?: return@launch
-            val st = withContext(io) { s.add(port) }
-            if (st == PortState.Listening && port !in extra) extra += port
+            // A port the machine's sessions list needs no `any_port`; any other does, now and
+            // after a restart.
+            val anyPort = extra[port] ?: (port != primary && listed.none { it.port == port })
+            val st = withContext(io) { s.add(port, anyPort) }
+            if (st == PortState.Listening && port != primary) extra[port] = anyPort
             _ui.update {
+                val states = it.states + (port to st)
+                val others = listed.filter { p -> p.port !in states }
                 if (st is PortState.Unavailable) {
-                    it.copy(states = it.states + (port to st), notice = st.reason)
+                    it.copy(states = states, otherPorts = others, notice = st.reason)
                 } else {
-                    it.copy(states = it.states + (port to st), port = port, url = browserUrl(port), ready = true, error = null)
+                    it.copy(states = states, otherPorts = others, port = port, url = browserUrl(port), ready = true, error = null)
                 }
             }
         }

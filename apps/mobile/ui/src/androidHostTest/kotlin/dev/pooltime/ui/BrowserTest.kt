@@ -9,6 +9,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -74,8 +75,8 @@ class BrowserTest {
 
     private val listeners = FakeListeners()
     private val sessions = mutableListOf<TunnelSession>()
-    private val tunnels = TunnelSessionFactory { machine, _, ports, primary ->
-        TunnelSession(machine, ports, primary, TunnelConnector { error("no network in tests") }, listeners, Dispatchers.Unconfined)
+    private val tunnels = TunnelSessionFactory { machine, _, ports ->
+        TunnelSession(machine, ports, TunnelConnector { _, _ -> error("no network in tests") }, listeners, Dispatchers.Unconfined)
             .also { sessions += it }
     }
 
@@ -129,8 +130,8 @@ class BrowserTest {
         rule.onNodeWithTag(BROWSER_PAGE).assertIsDisplayed()
         rule.onNodeWithText("http://127.0.0.1:5173/").assertIsDisplayed()
         rule.onNodeWithText("laptop · localhost:5173 via pooltime").assertIsDisplayed()
-        // Every port the machine's sessions own is forwarded, on the same numbers.
-        assertEquals(listOf(3000, 5173, 8080), listeners.opened.sorted())
+        // Only the port tapped is forwarded, on the same number.
+        assertEquals(listOf(5173), listeners.opened)
         sessions.forEach { it.stop() }
     }
 
@@ -150,6 +151,26 @@ class BrowserTest {
     }
 
     @Test
+    fun the_browser_offers_the_machines_other_ports() {
+        val opened = mutableListOf<Int>()
+        rule.setContent {
+            PooltimeTheme(ThemeMode.Light) {
+                val vm = remember { browser() }
+                val ui by vm.ui.collectAsState()
+                BrowserContent(ui, onBack = {}, onReload = {}, onOpenPort = { opened += it }, page = { url, _, m -> Text(url, m) })
+            }
+        }
+        rule.waitUntil(5_000) { sessions.isNotEmpty() }
+        rule.onNodeWithContentDescription("More").performClick()
+        rule.onNodeWithText("Open 3000 · node").assertIsDisplayed()
+        rule.onNodeWithText("Open 8080 · java").performClick()
+        assertEquals(listOf(8080), opened)
+        // Not "another port": this machine doesn't allow any port.
+        rule.onNodeWithTag(ANOTHER_PORT).assertDoesNotExist()
+        sessions.forEach { it.stop() }
+    }
+
+    @Test
     fun closing_the_browser_stops_the_tunnels() {
         val store = ViewModelStore()
         val factory = object : ViewModelProvider.Factory {
@@ -159,10 +180,11 @@ class BrowserTest {
         val vm = ViewModelProvider.create(store, factory)[BrowserViewModel::class]
         eventually { vm.ui.value.ready }
         val session = vm.session!!
-        assertEquals(listOf(3000, 5173, 8080), listeners.opened.sorted())
+        vm.openPort(3000)
+        eventually { listeners.opened.size == 2 }
         store.clear()
         assertTrue(session.isStopped)
-        eventually { listeners.closed.size == 3 }
+        eventually { listeners.closed.size == 2 }
         assertEquals(listeners.opened.sorted(), listeners.closed.sorted())
     }
 }

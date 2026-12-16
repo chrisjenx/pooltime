@@ -56,7 +56,11 @@ class TunnelSessionTest {
     private class FakeFleet : TunnelConnector {
         val links = CopyOnWriteArrayList<EchoLink>()
         val count = AtomicInteger()
-        override suspend fun connect(port: Int): TunnelLink = EchoLink(count.incrementAndGet()).also { links.add(it) }
+        val asked = CopyOnWriteArrayList<Pair<Int, Boolean>>()
+        override suspend fun connect(port: Int, anyPort: Boolean): TunnelLink {
+            asked.add(port to anyPort)
+            return EchoLink(count.incrementAndGet()).also { links.add(it) }
+        }
     }
 
     private val sessions = mutableListOf<TunnelSession>()
@@ -71,7 +75,7 @@ class TunnelSessionTest {
     private fun freePort(): Int = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { it.localPort }
 
     private fun session(ports: List<Int>, primary: Int, fleet: TunnelConnector = FakeFleet()) =
-        TunnelSession("laptop", ports, primary, fleet, loopbackListeners()).also { sessions.add(it) }
+        TunnelSession("laptop", (ports + primary).associateWith { false }, fleet, loopbackListeners()).also { sessions.add(it) }
 
     private fun roundTrip(port: Int, text: String): String = Socket("127.0.0.1", port).use { s ->
         s.soTimeout = 10_000
@@ -95,7 +99,7 @@ class TunnelSessionTest {
         val made = CopyOnWriteArrayList<AndroidLoopbackListener>()
         val real = loopbackListeners()
         val factory = LocalListenerFactory { port -> (real.listen(port) as AndroidLoopbackListener).also { made.add(it) } }
-        val s = TunnelSession("laptop", listOf(a), b, FakeFleet(), factory).also { sessions.add(it) }
+        val s = TunnelSession("laptop", mapOf(a to false, b to false), FakeFleet(), factory).also { sessions.add(it) }
         val states = s.start()
         assertEquals(mapOf(a to PortState.Listening, b to PortState.Listening), states)
         assertEquals(setOf(a, b), s.listening())
@@ -158,7 +162,7 @@ class TunnelSessionTest {
     @Test
     fun a_refused_tunnel_shows_its_reason_as_a_page() = runBlocking {
         val port = freePort()
-        val refusing = TunnelConnector { object : TunnelLink {
+        val refusing = TunnelConnector { _, _ -> object : TunnelLink {
             override suspend fun receive(): ByteArray? = null
             override suspend fun send(bytes: ByteArray) {}
             override val closeReason = "nothing is listening on $port on laptop"
@@ -179,7 +183,7 @@ class TunnelSessionTest {
     fun more_connections_than_the_cap_wait_their_turn() = runBlocking {
         val fleet = FakeFleet()
         val port = freePort()
-        val s = TunnelSession("laptop", emptyList(), port, fleet, loopbackListeners(), maxConcurrent = 2).also { sessions.add(it) }
+        val s = TunnelSession("laptop", mapOf(port to false), fleet, loopbackListeners(), maxConcurrent = 2).also { sessions.add(it) }
         s.start()
         val socks = (1..4).map { Socket("127.0.0.1", port).apply { soTimeout = 10_000 } }
         socks.forEach { it.getOutputStream().write("x".encodeToByteArray()) }
@@ -191,6 +195,19 @@ class TunnelSessionTest {
         eventually("a third tunnel") { fleet.count.get() == 3 }
         socks.forEach { it.close() }
         eventually("the fourth") { fleet.count.get() == 4 }
+    }
+
+    @Test
+    fun each_port_asks_for_its_tunnel_the_way_it_was_opened() = runBlocking {
+        val fleet = FakeFleet()
+        val (listed, other, added) = Triple(freePort(), freePort(), freePort())
+        val s = TunnelSession("laptop", mapOf(listed to false, other to true), fleet, loopbackListeners()).also { sessions.add(it) }
+        s.start()
+        assertEquals(PortState.Listening, s.add(added, anyPort = true))
+        roundTrip(listed, "a")
+        roundTrip(other, "b")
+        roundTrip(added, "c")
+        assertEquals(setOf(listed to false, other to true, added to true), fleet.asked.toSet())
     }
 
     @Test

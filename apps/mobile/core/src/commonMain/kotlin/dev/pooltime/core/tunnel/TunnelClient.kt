@@ -3,6 +3,7 @@ package dev.pooltime.core.tunnel
 import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.proto.Capability
+import dev.pooltime.core.proto.PortInfo
 import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.proto.Snapshot
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
@@ -51,14 +52,17 @@ interface TunnelLink {
     suspend fun close()
 }
 
-/** The listeners for one browser screen: [ports] the machine's sessions own, plus [primary]. */
+/** The listeners for one browser screen: each of [ports] with whether it needs `any_port`. */
 fun interface TunnelSessionFactory {
-    fun create(machine: String, sessionId: String, ports: List<Int>, primary: Int): TunnelSession
+    fun create(machine: String, sessionId: String, ports: Map<Int, Boolean>): TunnelSession
 }
 
-/** Opens a tunnel to a port of one machine; throws with a readable message when refused. */
+/**
+ * Opens a tunnel to a port of one machine, asking with `any_port` when [anyPort] (no session there
+ * lists the port); throws with a readable message when refused.
+ */
 fun interface TunnelConnector {
-    suspend fun connect(port: Int): TunnelLink
+    suspend fun connect(port: Int, anyPort: Boolean): TunnelLink
 }
 
 /** A connection the browser opened to a listener. */
@@ -79,12 +83,12 @@ interface LocalListener {
     fun close()
 }
 
-/** Listens on `127.0.0.1:<port>`; throws when the port is taken. */
+/** Listens on `<port>` on this phone's loopback; throws when the port is taken. */
 fun interface LocalListenerFactory {
     fun listen(port: Int): LocalListener
 }
 
-/** Listeners on this platform's loopback (Android: `ServerSocket`s on 127.0.0.1). */
+/** Listeners on this platform's loopback (Android: `ServerSocket`s on 127.0.0.1 and ::1). */
 expect fun loopbackListeners(): LocalListenerFactory
 
 /** This platform can open port tunnels (Android now; iOS is a later phase). */
@@ -102,28 +106,35 @@ fun anyPortAllowed(snapshot: Snapshot?, machine: String): Boolean =
     tunnelsAvailable(snapshot, machine) &&
         snapshot!!.machines.first { it.name == machine }.capabilities.contains(Capability.TUNNEL_ANY_PORT)
 
-/** Every port [machine]'s sessions listen on: pages often call another local port (an API, HMR). */
-fun machinePorts(snapshot: Snapshot?, machine: String): List<Int> =
-    snapshot?.sessions.orEmpty().filter { it.machine == machine }.flatMap { s -> s.ports.map { it.port } }.distinct().sorted()
+/** Every port [machine]'s sessions listen on: these need no `any_port`. */
+fun machinePorts(snapshot: Snapshot?, machine: String): List<Int> = machinePortInfos(snapshot, machine).map { it.port }
+
+/** [machinePorts] with their processes (`3000 · node`), one per port, by number. */
+fun machinePortInfos(snapshot: Snapshot?, machine: String): List<PortInfo> =
+    snapshot?.sessions.orEmpty().filter { it.machine == machine }.flatMap { it.ports }.distinctBy { it.port }.sortedBy { it.port }
 
 /** Where the in-app browser opens [port]: the phone's own loopback, at the root. */
 fun browserUrl(port: Int): String = "http://127.0.0.1:$port/"
 
 /**
- * The listeners for one browser screen: [ports] (all of the machine's session ports, plus
- * [primary], the one opened) on the same numbers on this phone. Each accepted connection gets its
- * own tunnel; at most [maxConcurrent] are open at once, the others wait their turn.
+ * The listeners for one browser screen: [ports] (the one opened, and any others opened from the
+ * screen), each with whether it is asked for with `any_port`, on the same numbers on this phone.
+ * Each accepted connection gets its own tunnel; at most [maxConcurrent] are open at once, the
+ * others wait their turn.
  */
 class TunnelSession(
     val machine: String,
-    ports: List<Int>,
-    val primary: Int,
+    ports: Map<Int, Boolean>,
     private val connector: TunnelConnector,
     private val listeners: LocalListenerFactory = loopbackListeners(),
     context: CoroutineContext = Dispatchers.Default,
     maxConcurrent: Int = MAX_CONCURRENT,
 ) {
-    val ports: List<Int> = (ports + primary).distinct().sorted()
+    private val initial: Map<Int, Boolean> = ports.toMap()
+    val ports: List<Int> = initial.keys.sorted()
+
+    /** Whether each listening port is asked for with `any_port`. */
+    private val anyPort = mutableMapOf<Int, Boolean>()
     private val scope = CoroutineScope(SupervisorJob() + context)
     private val permits = Semaphore(maxConcurrent)
     private val lock = Mutex()
@@ -135,10 +146,10 @@ class TunnelSession(
     private var stopped = false
 
     /** Listen on every port; each is listening or unavailable. */
-    suspend fun start(): Map<Int, PortState> = ports.associateWith { add(it) }
+    suspend fun start(): Map<Int, PortState> = ports.associateWith { add(it, initial[it] == true) }
 
-    /** Listen on one more port. */
-    suspend fun add(port: Int): PortState {
+    /** Listen on one more port; [anyPort]: no session lists it. */
+    suspend fun add(port: Int, anyPort: Boolean = false): PortState {
         lock.withLock {
             if (stopped) return PortState.Unavailable("closed")
             if (port in open) return PortState.Listening
@@ -156,6 +167,7 @@ class TunnelSession(
                 return PortState.Unavailable("closed")
             }
             open[port] = l
+            this.anyPort[port] = anyPort
         }
         scope.launch { acceptLoop(port, l) }
         return PortState.Listening
@@ -181,8 +193,9 @@ class TunnelSession(
     }
 
     private suspend fun serve(port: Int, sock: LocalSocket) {
+        val any = lock.withLock { anyPort[port] == true }
         val link = try {
-            connector.connect(port)
+            connector.connect(port, any)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -279,11 +292,10 @@ class TunnelSession(
 }
 
 /** Tunnels through the fleet the app is connected to now. */
-fun fleetTunnels(api: () -> FleetApi?): TunnelSessionFactory = TunnelSessionFactory { machine, sessionId, ports, primary ->
-    val owned = ports.toSet()
-    TunnelSession(machine, ports, primary, TunnelConnector { port ->
+fun fleetTunnels(api: () -> FleetApi?): TunnelSessionFactory = TunnelSessionFactory { machine, sessionId, ports ->
+    TunnelSession(machine, ports, TunnelConnector { port, anyPort ->
         val fleet = api() ?: error("not connected to a fleet")
-        FleetTunnelConnector(fleet, machine, sessionId, owned).connect(port)
+        FleetTunnelConnector(fleet, machine, sessionId).connect(port, anyPort)
     })
 }
 
@@ -292,14 +304,12 @@ class FleetTunnelConnector(
     private val api: FleetApi,
     private val machine: String,
     private val sessionId: String?,
-    /** Ports a session lists; any other is asked for with `any_port`. */
-    private val sessionPorts: Set<Int>,
 ) : TunnelConnector {
-    override suspend fun connect(port: Int): TunnelLink {
+    override suspend fun connect(port: Int, anyPort: Boolean): TunnelLink {
         var tries = 0
         while (true) {
             try {
-                val grant = api.tunnelGrant(machine, port, sessionId, anyPort = port !in sessionPorts)
+                val grant = api.tunnelGrant(machine, port, sessionId, anyPort)
                 return KtorTunnelLink(api.tunnelSocket(grant.id))
             } catch (e: ApiError.Server) {
                 // The server's limit: wait for a place.
