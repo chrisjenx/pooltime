@@ -20,6 +20,11 @@ import dev.pooltime.core.proto.UploadCreate
 import dev.pooltime.core.proto.UploadStatus
 import io.ktor.client.plugins.onUpload
 import io.ktor.http.content.ByteArrayContent
+import dev.pooltime.core.proto.TunnelGrant
+import dev.pooltime.core.proto.TunnelRequest
+import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
+import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.client.plugins.websocket.webSocketSession
 import io.ktor.client.statement.readRawBytes
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.HttpClientEngine
@@ -65,6 +70,9 @@ class FleetApi(
         // Only the connect timeout is client-wide; each call sets its own request timeout, so a
         // default can never cut the endless live stream.
         install(HttpTimeout) { connectTimeoutMillis = CONNECT_TIMEOUT }
+        // Port tunnels: one websocket per TCP connection the phone accepts. The server pings every
+        // 20 s; these pings keep a quiet tunnel alive through proxies from this side too.
+        install(WebSockets) { pingIntervalMillis = TUNNEL_PING }
     }
 
     fun close() = http.close()
@@ -351,6 +359,27 @@ class FleetApi(
         Unit
     }
 
+    /** A grant for one tunnel to [port] on [machine] (`POST /fleet/v1/tunnels`). */
+    suspend fun tunnelGrant(machine: String, port: Int, sessionId: String?, anyPort: Boolean): TunnelGrant = call {
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/tunnels")
+            timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
+            contentType(ContentType.Application.Json)
+            setBody(FleetJson.encodeToString(TunnelRequest.serializer(), TunnelRequest(machine, port, sessionId, anyPort)))
+        }
+        decode(checked(resp).bodyAsText(), TunnelGrant.serializer())
+    }
+
+    /** The view's websocket of tunnel [id]: binary frames are the TCP bytes, both ways. */
+    suspend fun tunnelSocket(id: String): DefaultClientWebSocketSession = call {
+        http.webSocketSession {
+            method = HttpMethod.Get
+            url(wsUrl("$baseUrl/fleet/v1/tunnels/${seg(id)}/view"))
+            header(VERSION_HEADER, PROTOCOL_VERSION.toString())
+            token?.let { header(HttpHeaders.Authorization, "Bearer $it") }
+        }
+    }
+
     /** `GET /fleet/v1/push`: whether the server sends pushes, and Android's Firebase identifiers. */
     suspend fun pushConfig(): dev.pooltime.core.push.PushConfig = call {
         val resp = http.request {
@@ -436,6 +465,14 @@ class FleetApi(
         const val EVENTS_IDLE_TIMEOUT = 45_000L
         const val STREAM_IDLE_TIMEOUT = 120_000L
         const val FILE_RETRIES = 3
+        const val TUNNEL_PING = 20_000L
+
+        /** The websocket URL of an `https://` (or `http://`) one. */
+        internal fun wsUrl(url: String): String = when {
+            url.startsWith("https://") -> "wss://" + url.removePrefix("https://")
+            url.startsWith("http://") -> "ws://" + url.removePrefix("http://")
+            else -> url
+        }
 
         /** Upload calls other than chunks and finish: well under a proxy's one-minute cut. */
         const val UPLOAD_CALL_TIMEOUT = 30_000L
