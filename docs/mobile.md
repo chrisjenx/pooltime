@@ -208,6 +208,22 @@ modes are, and no app can start those from outside the keyboard. **Built-in** ad
 (while the field is empty) that opens the system speech recogniser instead. On iOS use the
 keyboard's mic key.
 
+### Files and videos
+
+When the session's machine and the fleet server both take uploads, **+** offers **Photo** (sent
+inline with your message, as before) and **File**: any file up to 100 MiB, a video say, which goes
+to the session's folder on its machine as `.pooltime-uploads/<name>` for Claude to use with its
+tools ([fleet.md](fleet.md#uploads-from-the-phone-app)). Otherwise **+** picks a photo straight
+away, as before. A chip over the field shows the file, `Reading…` (it is hashed first, read as a
+stream), `Uploading N%`, `Waiting for the network` or `Saving on the machine…`, with **X** to
+cancel. When the network drops or the app goes to the background the upload waits and then picks
+up with the chunks the server lacks; leaving the session's screen doesn't stop it. When it is done
+the composer gets a line such as `Uploaded .pooltime-uploads/clip.mp4 (video/mp4, 42.1 MB)` (or the
+session's saved draft does, if its screen is closed); send it with your message. A file over
+100 MiB is refused before anything is sent; a machine that can't take uploads, a full server or a
+file that arrived damaged each say so on the chip. Uploads don't survive the app being killed:
+pick the file again.
+
 | Slash commands | Mentions | Typing | Full-screen editor |
 |---|---|---|---|
 | ![](img/mobile/android-composer-slash.png) | ![](img/mobile/android-composer-mention.png) | ![](img/mobile/android-composer-typing.png) | ![](img/mobile/android-composer-expanded.png) |
@@ -252,7 +268,9 @@ changed by Bash or subagents are not restored): [fleet.md](fleet.md#rewinding-a-
 Long press the app icon for **New session** and **New chat** (Android shortcuts, iOS quick actions);
 they are the links `pooltime://new/session` and `pooltime://new/chat`. On Android, share text, a link
 or up to four images to pooltime and pick a new chat or a new session: what you shared waits in that
-composer, nothing is sent until you send it.
+composer, nothing is sent until you send it. Share a video or another file and pooltime lists the
+sessions whose machine takes uploads: pick one and it opens with the upload under way (see
+[Files and videos](#files-and-videos)).
 
 ## Chat
 
@@ -340,5 +358,7 @@ Options listed in text, as chips (Android):
   sessions that start waiting only while it is open, and then with an in-app banner, not a
   notification.
 - No live terminal attach (the terminal view's `Enter`): reply covers answering a waiting session.
+- Uploading files (**File** in the composer) is Android only for now; on iOS **+** offers photos.
+  An upload in progress is lost if the app is killed (pick the file again).
 - Video and audio are fetched whole (up to the agent's 25 MiB cap) before they play; there is no
   streaming with range requests yet.

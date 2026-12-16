@@ -301,6 +301,9 @@ interval_minutes = 30             # how often the cleanup runs
 enabled = true                    # false: refuse rewinds on this machine
 any_claude_version = false        # true: try on Claude Code versions outside the tested range
 
+[uploads]                         # see "Uploads from the phone app"
+enabled = true                    # false: take no uploads (the app offers no File for this machine)
+
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
 max_gb = 20
@@ -644,6 +647,54 @@ every other rule holds: credentials are still refused, and a named file in a hid
 it (`~/.mytool/.cache/…`, `~/.mytool/.git/config`) still is. A named file refused because it is in
 a hidden folder that could be shared says how, ending ``…; to open files in ~/.mytool, run
 `pooltime agent set --share-hidden ~/.mytool` on MACHINE``. A running agent picks the list up when it restarts.
+
+## Uploads from the phone app
+
+The phone app can send a file (a screen recording, a log, any file up to 100 MiB) to the folder
+of the session you have open, for Claude to use with its tools (`ffmpeg`, a script): Claude models
+take images but not video, so a video has to land on the machine as a file. Images pasted into a
+prompt still travel inline with it.
+
+The file lands in `<session folder>/.pooltime-uploads/<name>`, where the session folder is where
+the session runs now (its worktree, say), in whatever profile it belongs to. The app puts a plain
+line in the composer, `Uploaded .pooltime-uploads/clip.mp4 (video/mp4, 42.1 MB)`, which you send
+with your message (it is not an `@` mention: Claude Code would try to attach the file itself).
+
+How it travels, so a reverse proxy that cuts requests at 60 s and a slow phone uplink both work:
+
+1. The app hashes the file (SHA-256, read as a stream) and asks the server for an upload:
+   `POST /fleet/v1/sessions/{id}/uploads` with `{name, size, sha256, mime}`. The server answers
+   the upload's id and chunk size (4 MiB), or refuses: `413` over 100 MiB, `409` when the
+   session's machine can't take uploads, `507` when the server's upload space is full, `404` for
+   a session no online machine has.
+2. It sends each chunk, `PUT /fleet/v1/uploads/{id}/chunks/{index}`, raw. Sending one again is
+   fine. After a dropped connection or a while in the background it asks
+   `GET /fleet/v1/uploads/{id}` which chunks the server has and sends the rest.
+3. `POST /fleet/v1/uploads/{id}/finish`: once every chunk is in and the whole file's SHA-256
+   matches (`422` and the upload is deleted when it doesn't), the server asks the session's
+   machine to fetch it and waits up to 20 s for the answer: `200` with the path, or `202` while
+   the machine is still at it (the app asks again). A machine that could not save it answers
+   `502` with its reason, once; finishing again tries again. `DELETE /fleet/v1/uploads/{id}`
+   cancels.
+4. The agent fetches `GET /fleet/v1/uploads/{id}/content` with its own token, picking a cut
+   fetch up with `Range: bytes=N-`, into a hidden temporary file in `.pooltime-uploads/`, checks
+   the size and SHA-256, then gives it its name. A file that fails the check is not kept.
+
+The name is the file's own, made safe: only its last path component, control characters and
+leading dots removed (`../x` is `x`, `.env` is `env`), at most 200 bytes, `upload` if nothing is
+left; when the name is taken the new file is `clip (2).mp4`, `clip (3).mp4`, …, never replacing
+one. In a git checkout the agent adds `.pooltime-uploads/` to the repo's own `.git/info/exclude`
+(once, local to that clone, never committed), so uploads don't show as untracked files. Files in
+`.pooltime-uploads/` older than 7 days are deleted when the next upload arrives there.
+
+The server keeps uploads under its data dir (`fleet/uploads/`), at most 1 GiB of them at once
+(their announced sizes); one untouched for an hour is deleted, and each is deleted as soon as its
+machine has fetched it. They are not kept across a server restart. The server and the agent each
+refuse more than 100 MiB too.
+
+Machines list the capability `uploads` and the server lists `uploads` in the snapshot's
+`server_capabilities`; the app offers File only when both do. `[uploads] enabled = false` in a
+machine's `agent.toml` turns uploads off there (it then refuses any it is sent).
 
 ## Session transcripts
 
@@ -989,7 +1040,7 @@ on disk (`commands/` in the agent's fleet folder, kept for a day), so one handed
 the agent restarted, or to a second agent running on the same pooltime home, is not run again: a
 finished one is answered with its first result. One left unfinished by an agent that stopped
 midway is answered with an error saying so (it may have started a session), not run again. A
-rewind is noted the same way.
+rewind, and an upload's fetch, are noted the same way.
 
 ### Starting a session
 
@@ -1032,7 +1083,10 @@ machine's report as before.
   - `view`: list sessions and machines, follow live updates, start, stop, remove, pin, rename,
     reorder, reply to and rewind sessions, and fetch files from under a machine's repos, repo
     roots, temp folders, its sessions' job folders and its running sessions' git work trees, never
-    credentials files (see [Files from remote sessions](#files-from-remote-sessions)).
+    credentials files (see [Files from remote sessions](#files-from-remote-sessions)). It can
+    also upload a file into a session's `.pooltime-uploads/` folder (see
+    [Uploads from the phone app](#uploads-from-the-phone-app)); only the view that started an
+    upload can add to, finish or cancel it, and only the machine it is for can fetch it.
   - `admin`: everything a view can do, plus the pool the server runs in (`pooltime serve` with
     `[fleet]`): `pooltime view status` shows its accounts, and `pooltime view login NAME` signs an
     account in from here (open the URL in any browser, paste the code it shows; a new name creates
@@ -1072,7 +1126,9 @@ names of files a restore would change). A file goes
 to a view only when that view asks for it (a clicked link), through the server, which keeps it in
 memory only while passing it on. An image pasted into a prompt or reply goes the other way, from
 the view to the session's machine with that prompt; the agent saves it in a private folder in its
-temp dir.
+temp dir. A file uploaded from the phone app goes the same way, through the server's disk: it waits
+there (at most an hour) until the machine fetches it into the session's `.pooltime-uploads/`
+folder, then the server deletes it.
 
 Text you type in a view does travel: a new session's prompt and a peek reply go view → server →
 agent, because that is how they reach the session. The server keeps them in memory only until the

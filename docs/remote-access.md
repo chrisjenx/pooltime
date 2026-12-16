@@ -250,7 +250,9 @@ The certificate always names `localhost` and `127.0.0.1`, so the proxy verifies 
   (keepalive every 15 s), and agents long-poll `/fleet/v1/commands` for 25 s. Turn response
   buffering off and allow reads of at least a few minutes. Don't compress `text/event-stream`.
 - **Uploads:** pasted images and command results are up to 64 MiB; allow that request body size
-  and enough time to read it.
+  and enough time to read it. Files uploaded from the phone app (up to 100 MiB) travel in 4 MiB
+  chunks, one request each, and the agent fetches them with resumable range requests, so a proxy
+  that cuts requests after 60 s is fine as long as a 4 MiB body gets through in that time.
 - **Chat:** an admin's chat goes through `/fleet/v1/pool/v1/messages`, a stream that can last up to
   the pool's `request_timeout` (15 minutes by default).
 - **Rate limit:** limit per client IP, but leave room for bursts. A view and the agent on the same
