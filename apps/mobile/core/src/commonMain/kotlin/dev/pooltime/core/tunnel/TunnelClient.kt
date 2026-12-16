@@ -6,6 +6,7 @@ import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.PortInfo
 import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.store.Preferences
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
@@ -351,5 +352,22 @@ class KtorTunnelLink(private val ws: DefaultClientWebSocketSession) : TunnelLink
     override suspend fun close() {
         runCatching { ws.close() }
         ws.cancel()
+    }
+}
+
+/**
+ * Whose web data (cookies, storage, cache) the in-app browser holds. Every machine's pages are on
+ * `127.0.0.1:<port>`, the same origins, so opening another machine's page must start from clean
+ * data, or one machine's cookies would be sent to another's dev server.
+ */
+class BrowserWebData(private val prefs: Preferences) {
+    /** The browser's data must be cleared before it shows [machine]'s pages. */
+    fun needsClear(machine: String): Boolean = prefs.get(KEY) != machine
+
+    /** The data was cleared; from now on it is [machine]'s. */
+    fun cleared(machine: String) = prefs.set(KEY, machine)
+
+    private companion object {
+        const val KEY = "browser.web_data_machine"
     }
 }

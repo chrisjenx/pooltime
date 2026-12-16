@@ -4,6 +4,9 @@ import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.PortInfo
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.store.MemoryStore
+import dev.pooltime.core.store.Preferences
+import dev.pooltime.core.tunnel.BrowserWebData
 import dev.pooltime.core.tunnel.LocalListener
 import dev.pooltime.core.tunnel.LocalListenerFactory
 import dev.pooltime.core.tunnel.LocalSocket
@@ -28,6 +31,7 @@ import kotlinx.coroutines.test.setMain
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /** The browser screen's tunnels: which ports it forwards, and how it asks for each. */
@@ -99,6 +103,26 @@ class BrowserViewModelTest {
         val d = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(d)
         return BrowserViewModel("laptop", "s1", 5173, flowOf(snapshot), tunnels(d), io = d, supported = true)
+    }
+
+    @Test
+    fun opening_another_machines_page_clears_the_browser_first() = runTest {
+        val d = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(d)
+        val web = BrowserWebData(Preferences(MemoryStore())).apply { cleared("mini") }
+        fun open() = BrowserViewModel("laptop", "s1", 5173, flowOf(snapshot), tunnels(d), io = d, supported = true, webData = web)
+        val first = open()
+        advanceUntilIdle()
+        assertTrue(first.ui.value.clearWebData, "mini's cookies must not reach laptop's pages")
+        first.webDataCleared()
+        assertFalse(first.ui.value.clearWebData)
+        first.session?.stop()
+        // laptop again: its own cookies stay.
+        val again = open()
+        advanceUntilIdle()
+        assertFalse(again.ui.value.clearWebData)
+        again.session?.stop()
+        advanceUntilIdle()
     }
 
     @Test
