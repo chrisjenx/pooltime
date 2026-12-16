@@ -352,11 +352,26 @@ Options listed in text, as chips (Android):
 
 ![](img/mobile/android-session-choices.png)
 
+## A session's ports
+
+When a session runs a dev server, its ports show under the session's title bar (`5173 · node`).
+A tap opens the page in an in-app browser headed "laptop · localhost:5173 via pooltime", with a
+reload button; the page is at `http://127.0.0.1:5173/` on the phone and reaches the machine through
+the fleet server (see [Port tunnels](fleet.md#port-tunnels)). Cookies, forms and hot reload work as
+on the machine. While the screen is open the phone listens on `127.0.0.1` on every port that
+machine's sessions report, so a page that calls its API on another port works too; a port already
+taken on the phone is shown as unavailable rather than moved. Closing the screen closes them, as do
+10 minutes in the background. **Open another port…** appears only for machines whose agent allows
+any port (`[tunnel] any_port = true`). The app allows plain `http://` only to `127.0.0.1` and
+`localhost`. Android only for now; the ports need the server and the agent on a release with
+tunnels, and show nowhere otherwise.
+
 ## Known gaps
 
 - **Remote push needs your own Firebase project** ([push.md](push.md)); without it the app notices
   sessions that start waiting only while it is open, and then with an in-app banner, not a
   notification.
+- iOS doesn't open a session's ports yet (a loopback listener and in-app browser there are to come).
 - No live terminal attach (the terminal view's `Enter`): reply covers answering a waiting session.
 - Uploading files (**File** in the composer) is Android only for now; on iOS **+** offers photos.
   An upload in progress is lost if the app is killed (pick the file again).

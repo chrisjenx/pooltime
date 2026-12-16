@@ -24,6 +24,16 @@
   and command `fetch_upload`. The server keeps at most 1 GiB of uploads, an hour each, and deletes
   each once fetched; git checkouts get `.pooltime-uploads/` in their local `.git/info/exclude`, and
   uploads older than a week are cleared. See `docs/fleet.md`, "Uploads from the phone app".
+- Port tunnels: open a session's dev server in the phone app's in-app browser from anywhere, through
+  the fleet server, with no port exposed. Agents report the ports each session's processes listen
+  on (`5173 · node` under the session's title in the app); a tap opens `http://127.0.0.1:5173/` in
+  the app, where every port of that machine's sessions is forwarded on the same number, so pages,
+  cookies, forms and websockets (hot reload) work as on the machine. Each connection is its own
+  single-use tunnel over two websockets the server joins; an agent connects only to its own
+  loopback and only to a port a session owns unless `[tunnel] any_port = true`. On by default
+  (`[tunnel] enabled = false` turns it off); the app shows ports only when both the server and the
+  machine list `tunnel`. Android only for now. Behind nginx, the tunnel paths need the websocket
+  upgrade headers (see the remote-access guide). See `docs/fleet.md`, "Port tunnels".
 - Rewind: the safety ref could miss a file edited in the same second it was last staged, at the
   same size, on Linux (the temporary index lost the real one's modified time, so git trusted its
   stale cache). The copy keeps that time now, and git re-reads such files as it would for the
