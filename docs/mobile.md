@@ -324,13 +324,15 @@ When a session runs a dev server, its ports show under the session's title bar (
 A tap opens the page in an in-app browser headed "laptop · localhost:5173 via pooltime", with a
 reload button; the page is at `http://127.0.0.1:5173/` on the phone and reaches the machine through
 the fleet server (see [Port tunnels](fleet.md#port-tunnels)). Cookies, forms and hot reload work as
-on the machine. While the screen is open the phone listens on `127.0.0.1` on every port that
-machine's sessions report, so a page that calls its API on another port works too; a port already
-taken on the phone is shown as unavailable rather than moved. Closing the screen closes them, as do
-10 minutes in the background. **Open another port…** appears only for machines whose agent allows
-any port (`[tunnel] any_port = true`). The app allows plain `http://` only to `127.0.0.1` and
-`localhost`. Android only for now; the ports need the server and the agent on a release with
-tunnels, and show nowhere otherwise.
+on the machine. While the screen is open the phone listens on loopback (`127.0.0.1` and `::1`) on
+that port alone; a page that calls its API on another port needs it opened from the browser's menu
+(**Open 3000 · node** for the machine's other session ports, **Open another port…** for any other,
+only for machines whose agent allows any port, `[tunnel] any_port = true`). A port already taken on
+the phone is shown as unavailable rather than moved. Closing the screen closes the listeners, as do
+10 minutes in the background. Opening a different machine than last time clears the browser's
+cookies, storage and cache first, so one machine's cookies never reach another's pages. The app
+allows plain `http://` only to `127.0.0.1` and `localhost`. Android only for now; the ports need the
+server and the agent on a release with tunnels, and show nowhere otherwise.
 
 ## Known gaps
 
