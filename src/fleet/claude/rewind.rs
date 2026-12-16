@@ -599,7 +599,18 @@ pub fn safety_ref(
         &top,
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
     ) {
-        let _ = std::fs::copy(real.trim(), &index);
+        let real = Path::new(real.trim());
+        if std::fs::copy(real, &index).is_ok() {
+            // Keep the original's modified time: git trusts a cached entry only when the index is
+            // newer than the file, so a fresh time on the copy would let an edit made in the same
+            // second as the last `git add`, at the same size, slip out of the safety ref.
+            if let Ok(mtime) = std::fs::metadata(real).and_then(|m| m.modified()) {
+                let _ = std::fs::File::options()
+                    .write(true)
+                    .open(&index)
+                    .and_then(|f| f.set_modified(mtime));
+            }
+        }
     }
     let head = git_out(&top, &["rev-parse", "--verify", "--quiet", "HEAD"])
         .map(|h| h.trim().to_owned())
