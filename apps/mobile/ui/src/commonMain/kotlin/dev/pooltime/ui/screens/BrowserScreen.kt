@@ -98,14 +98,23 @@ fun BrowserContent(
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } },
                 actions = {
                     IconButton(onClick = onReload, enabled = ui.ready) { Icon(Icons.Default.Refresh, "Reload") }
-                    if (ui.anyPort) {
+                    // A page that calls a second local port (its API) needs that port open too.
+                    if (ui.anyPort || ui.otherPorts.isNotEmpty()) {
                         IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
                         DropdownMenu(menu, { menu = false }) {
-                            DropdownMenuItem(
-                                text = { Text("Open another port…") },
-                                onClick = { menu = false; asking = true },
-                                modifier = Modifier.testTag(ANOTHER_PORT),
-                            )
+                            for (p in ui.otherPorts) {
+                                DropdownMenuItem(
+                                    text = { Text("Open ${portLabel(p)}") },
+                                    onClick = { menu = false; onOpenPort(p.port) },
+                                )
+                            }
+                            if (ui.anyPort) {
+                                DropdownMenuItem(
+                                    text = { Text("Open another port…") },
+                                    onClick = { menu = false; asking = true },
+                                    modifier = Modifier.testTag(ANOTHER_PORT),
+                                )
+                            }
                         }
                     }
                 },
