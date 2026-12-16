@@ -4,3 +4,5 @@ package dev.pooltime.core.tunnel
 actual fun loopbackListeners(): LocalListenerFactory = LocalListenerFactory {
     throw UnsupportedOperationException("port tunnels are not available on iOS yet")
 }
+
+actual val loopbackSupported: Boolean = false

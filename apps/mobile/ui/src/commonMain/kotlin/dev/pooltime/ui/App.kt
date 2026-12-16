@@ -66,6 +66,7 @@ import dev.pooltime.ui.screens.FileViewerScreen
 import dev.pooltime.ui.screens.NewSessionScreen
 import dev.pooltime.ui.screens.OnboardingScreen
 import dev.pooltime.ui.screens.PoolScreen
+import dev.pooltime.ui.screens.BrowserScreen
 import dev.pooltime.ui.screens.SessionDetailScreen
 import dev.pooltime.ui.screens.SessionsScreen
 import dev.pooltime.ui.screens.SettingsScreen
@@ -224,8 +225,15 @@ private fun Main() {
             }
         }
         entry<Route.Session>(metadata = Panes.session) { r ->
-            SessionDetailScreen(r.id, onBack = ::back, onOpenFile = { machine, path -> go(Route.File(machine, path, r.id)) })
+            SessionDetailScreen(
+                r.id,
+                onBack = ::back,
+                onOpenFile = { machine, path -> go(Route.File(machine, path, r.id)) },
+                onOpenPort = { machine, port -> go(Route.Browser(machine, r.id, port)) },
+            )
         }
+        // Full screen: a page wants the whole width.
+        entry<Route.Browser> { r -> BrowserScreen(r.machine, r.session, r.port, onBack = ::back) }
         entry<Route.File>(metadata = Panes.file) { r ->
             FileViewerScreen(r.machine, r.path, r.session, onBack = ::back, onOpenFile = { go(Route.File(r.machine, it, r.session)) })
         }

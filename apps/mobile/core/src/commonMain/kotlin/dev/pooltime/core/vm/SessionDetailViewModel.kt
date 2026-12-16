@@ -45,6 +45,9 @@ import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.transcript.slashSuggestions
 import dev.pooltime.core.transcript.triggerAt
+import dev.pooltime.core.tunnel.anyPortAllowed
+import dev.pooltime.core.tunnel.loopbackSupported
+import dev.pooltime.core.tunnel.tunnelsAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -99,6 +102,10 @@ data class SessionDetailUi(
     val busy: Boolean = false,
     /** Completions for the `/` or `@` word at the cursor. */
     val suggestions: List<Suggestion> = emptyList(),
+    /** The server and the session's machine open port tunnels (and this device can show them). */
+    val tunnels: Boolean = false,
+    /** The machine also opens ports no session owns. */
+    val anyPort: Boolean = false,
 )
 
 /** The transcript as rows, rebuilt off the main thread and conflated while batches stream in. */
@@ -293,6 +300,8 @@ class SessionDetailViewModel(
             gone = s.snapshot != null && session == null,
             link = s.link,
             canUpload = canUpload(session?.let { ss -> s.snapshot.machines.firstOrNull { it.name == ss.machine } }, s.snapshot),
+            tunnels = session != null && loopbackSupported && tunnelsAvailable(s.snapshot, session.machine),
+            anyPort = session != null && loopbackSupported && anyPortAllowed(s.snapshot, session.machine),
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionDetailUi())
 

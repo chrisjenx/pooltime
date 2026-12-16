@@ -25,6 +25,8 @@ actual fun loopbackListeners(): LocalListenerFactory = LocalListenerFactory { po
     AndroidLoopbackListener(server)
 }
 
+actual val loopbackSupported: Boolean = true
+
 private const val BACKLOG = 64
 
 internal class AndroidLoopbackListener(val server: ServerSocket) : LocalListener {
