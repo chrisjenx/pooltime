@@ -13,6 +13,15 @@
   repo's, then Claude Code's), and `@` lists files in the session's folder, asked of its machine as
   you type (machines whose agent cannot list files offer none). The list shows in the box under the
   reply; `Tab` or `Enter` takes one, `Esc` hides it and a second `Esc` closes the box.
+- Reordering sessions quickly in `pooltime view` no longer ends in "machine … did not answer" when
+  a reverse proxy rate limits the fleet server. The list still moves at once, but the view sends
+  the new order 400 ms after the last Shift+↑/↓, one request per session whose place really
+  changed (moving back sends nothing). An agent sends a command's result again when the proxy
+  answers 429, a 5xx or nothing (after its `Retry-After`, for up to a minute; the command never
+  runs twice), and a rate-limited poll or report waits the `Retry-After`. The view tries order,
+  pin, rename and peek changes up to three times on a 429 and otherwise says the fleet server is
+  busy (rate limited); a reply or a new session is never sent twice. The remote-access guide now
+  suggests a per-IP limit of at least 30 requests a second with a burst of 100.
 - Phone app: swiping a session to pin or unpin it no longer loops. The swipe's action ran again
   each time the row redrew while it sprang back, and the pin it had just applied redraws the row,
   so one swipe sent pin, unpin, pin… about once a frame (a swipe to stop sent repeated stops). One
