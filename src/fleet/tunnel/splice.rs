@@ -5,7 +5,7 @@
 //! followed by the next read once the other side has taken it, so a slow reader slows the
 //! writer (backpressure) and memory stays bounded by the frame size limit.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -52,12 +52,23 @@ fn ms_since(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// What the splice knows about one side's liveness.
+#[derive(Default)]
+struct Liveness {
+    /// When it last sent anything (ms since the start).
+    heard: AtomicU64,
+    /// Its frame waits for the other side to take it, so it isn't being read: its silence is
+    /// the other side's backpressure, not its own.
+    held: AtomicBool,
+}
+
 /// Copy data frames from `rx` to `tx` until `rx` ends or closes (its close frame's reason) or
-/// `tx` fails. Every frame from `rx` counts as hearing from it.
+/// `tx` fails. Every frame from `rx` counts as hearing from it, and so does the end of a wait
+/// for `tx` (it was not read meanwhile).
 async fn copy<R, T, E>(
     mut rx: R,
     tx: &Mutex<T>,
-    heard: &AtomicU64,
+    live: &Liveness,
     count: &AtomicU64,
     start: Instant,
 ) -> Option<String>
@@ -66,7 +77,7 @@ where
     T: Sink<Message> + Unpin,
 {
     while let Some(Ok(msg)) = rx.next().await {
-        heard.store(ms_since(start), Ordering::Relaxed);
+        live.heard.store(ms_since(start), Ordering::Relaxed);
         let len = match &msg {
             Message::Binary(b) => b.len(),
             Message::Text(t) => t.as_str().len(),
@@ -74,7 +85,11 @@ where
             // Pings are answered by the websocket itself; pongs only say the side is alive.
             Message::Ping(_) | Message::Pong(_) => continue,
         };
-        if tx.lock().await.send(msg).await.is_err() {
+        live.held.store(true, Ordering::Relaxed);
+        let sent = tx.lock().await.send(msg).await;
+        live.held.store(false, Ordering::Relaxed);
+        live.heard.store(ms_since(start), Ordering::Relaxed);
+        if sent.is_err() {
             return None;
         }
         count.fetch_add(len as u64, Ordering::Relaxed);
@@ -82,11 +97,23 @@ where
     None
 }
 
+/// Whether `side` has been silent for `dead_ms` on its own account. Time it is held up by
+/// `other` (its frame waits for `other`, which we still read) doesn't count; when both are held
+/// up by each other, neither reads and both count.
+fn silent(side: &Liveness, other: &Liveness, now: u64, dead_ms: u64, start: Instant) -> bool {
+    if side.held.load(Ordering::Relaxed) && !other.held.load(Ordering::Relaxed) {
+        side.heard
+            .store(ms_since(start).max(now), Ordering::Relaxed);
+        return false;
+    }
+    now.saturating_sub(side.heard.load(Ordering::Relaxed)) >= dead_ms
+}
+
 /// Ping both sides every `ping`; returns once one of them has been silent for `dead_after`.
 async fn keepalive<A, B>(
     a_tx: &Mutex<A>,
     b_tx: &Mutex<B>,
-    heard: [&AtomicU64; 2],
+    [a, b]: [&Liveness; 2],
     start: Instant,
     ping: Duration,
     dead_after: Duration,
@@ -100,10 +127,10 @@ where
     loop {
         tick.tick().await;
         let now = ms_since(start);
-        if now.saturating_sub(heard[0].load(Ordering::Relaxed)) >= dead_ms {
+        if silent(a, b, now, dead_ms, start) {
             return End::ADead;
         }
-        if now.saturating_sub(heard[1].load(Ordering::Relaxed)) >= dead_ms {
+        if silent(b, a, now, dead_ms, start) {
             return End::BDead;
         }
         // A side busy taking a large frame gets its ping after it (the lock is fair); never wait
@@ -147,7 +174,8 @@ async fn finish<T: Sink<Message> + Unpin>(mut tx: T, frame: Message) {
 
 /// Copy frames between `a` and `b` (each given as its read and write halves) both ways,
 /// unmodified, until one side closes (the other gets a close frame with its reason) or one side
-/// is silent for `dead_after` (it is pinged every `ping`). Both sides get a close frame, and
+/// is silent for `dead_after` (it is pinged every `ping`). A side isn't read while its frame
+/// waits for the other to take it (backpressure); that time doesn't count as its silence. Both sides get a close frame, and
 /// every half is dropped, when this returns.
 pub async fn splice_halves<AR, AT, BR, BT, E1, E2>(
     a_rx: AR,
@@ -164,13 +192,13 @@ where
     BT: Sink<Message> + Unpin,
 {
     let start = Instant::now();
-    let (heard_a, heard_b) = (AtomicU64::new(0), AtomicU64::new(0));
+    let (live_a, live_b) = (Liveness::default(), Liveness::default());
     let (a_to_b, b_to_a) = (AtomicU64::new(0), AtomicU64::new(0));
     let (a_tx, b_tx) = (Mutex::new(a_tx), Mutex::new(b_tx));
     let end = tokio::select! {
-        r = copy(a_rx, &b_tx, &heard_a, &a_to_b, start) => End::AClosed(r),
-        r = copy(b_rx, &a_tx, &heard_b, &b_to_a, start) => End::BClosed(r),
-        d = keepalive(&a_tx, &b_tx, [&heard_a, &heard_b], start, ping, dead_after) => d,
+        r = copy(a_rx, &b_tx, &live_a, &a_to_b, start) => End::AClosed(r),
+        r = copy(b_rx, &a_tx, &live_b, &b_to_a, start) => End::BClosed(r),
+        d = keepalive(&a_tx, &b_tx, [&live_a, &live_b], start, ping, dead_after) => d,
     };
     let (to_a, to_b) = match &end {
         End::AClosed(r) => (close_frame(None), close_frame(r.as_deref())),
@@ -380,6 +408,52 @@ mod tests {
             }
         }
         assert!(pings >= 2, "b was pinged {pings} times");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_side_held_up_by_a_slow_reader_is_not_dead() {
+        // a sends without end; b takes one frame and then stops reading, but keeps answering
+        // (it pongs every 10 s). a's pongs queue behind its data, which b holds up: a is not
+        // read, and that is the splice's doing, not a's silence.
+        let (a_rx, a_tx, a) = side(1, 64);
+        let (b_rx, b_tx, b) = side(8, 1);
+        let task = tokio::spawn(splice_halves(a_rx, a_tx, b_rx, b_tx, PING, DEAD));
+        let frame = Message::Binary(Bytes::from(vec![7u8; 1024]));
+        let feed = tokio::spawn({
+            let input = a.input.clone();
+            async move { while input.send(frame.clone()).await.is_ok() {} }
+        });
+        let stop_ponging = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ponger = tokio::spawn({
+            let (input, stop) = (b.input.clone(), stop_ponging.clone());
+            async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = input.send(Message::Pong(Bytes::new())).await;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            }
+        });
+        tokio::time::sleep(DEAD * 3).await;
+        assert!(
+            !task.is_finished(),
+            "a held up by b's backpressure was called dead"
+        );
+        // b stops answering too: now it is dead, and the splice ends.
+        stop_ponging.store(true, Ordering::Relaxed);
+        let t0 = Instant::now();
+        let stats = tokio::time::timeout(DEAD * 2, task)
+            .await
+            .expect("a silent side still closes the splice")
+            .unwrap();
+        assert_eq!(stats.end, End::BDead);
+        assert!(
+            t0.elapsed() >= DEAD - Duration::from_secs(10),
+            "{:?}",
+            t0.elapsed()
+        );
+        feed.abort();
+        ponger.abort();
+        drop((a, b));
     }
 
     #[test]
