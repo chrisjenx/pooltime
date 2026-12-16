@@ -144,6 +144,7 @@ fn snapshot() -> Snapshot {
             share: None,
         },
         pooltime_version: Some("1.4.0".into()),
+        profiles: vec![],
     };
     let mini2 = MachineInfo {
         name: "mini-2".into(),
@@ -157,6 +158,7 @@ fn snapshot() -> Snapshot {
         },
         capabilities: vec![capability::DISPATCH.into(), capability::STOP.into()],
         pooltime_version: Some("1.3.2".into()),
+        profiles: vec![],
         ..MachineInfo::default()
     };
 
@@ -319,6 +321,8 @@ fn snapshot() -> Snapshot {
             working, blocked, done, failed, stopped, pinned, ordered, remote, degraded, future,
             scheduled, background, idle,
         ],
+        // As an older server sends it: the fixture predates server capabilities.
+        server_capabilities: vec![],
     }
 }
 

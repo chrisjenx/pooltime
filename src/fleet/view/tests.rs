@@ -34,6 +34,7 @@ fn machine(name: &str, host: &str, online: bool) -> MachineInfo {
         capabilities: vec![],
         resources: Default::default(),
         pooltime_version: None,
+        profiles: vec![],
     }
 }
 
@@ -117,6 +118,7 @@ fn fleet() -> Snapshot {
             machine("mini-04", "mini-04.local", false),
         ],
         sessions,
+        ..Default::default()
     }
 }
 

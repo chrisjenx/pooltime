@@ -144,6 +144,7 @@ files (see [Shared Claude files](#shared-claude-files)).
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
 | `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
+| `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
 
 `pooltime agent run` runs in the foreground. It reports every 2 seconds when something changed,
 takes commands from the server, and never exits on server errors (it retries with backoff). To run it
@@ -167,6 +168,54 @@ you run `pooltime agent service install` again.
 `--name NAME` gives the service its own name (`dev.pooltime.fleet-agent.NAME` on macOS,
 `pooltime-fleet-agent-NAME.service` on Linux), so a second agent with its own `POOLTIME_HOME`, e.g.
 a sandbox, can run beside the default one. Pass the same `--name` to `uninstall`.
+
+#### Profiles
+
+Many people run more than one Claude Code profile on a machine: a personal one and a work one,
+each a settings folder (`~/.claude-personal`, `~/.claude-work`) that `CLAUDE_CONFIG_DIR` picks. One
+agent can serve several, and every session it reports carries its profile:
+
+```toml
+# agent.toml
+claude_profiles = ["~/.claude-personal", "~/.claude-work"]   # the first is the default
+[profile_labels]          # optional; otherwise "claude-work" shows as "Work"
+claude-work = "Office"
+```
+
+Set the list with `pooltime agent set --profile ~/.claude-personal --profile ~/.claude-work`, or
+pick from the profiles found when `agent join` asks on a terminal. Without `claude_profiles` the
+agent serves one profile, as before: `--claude-config-dir`, else the `CLAUDE_CONFIG_DIR` it was
+started with, else `~/.claude`. A profile's id is its folder's name without the leading dot
+(`claude-work`), `default` for `~/.claude`; the same id on two machines is the same profile.
+
+- Starting a session takes a profile (the default when none is named; one the agent doesn't serve
+  is an error). A view offers the choice only when the machine lists the `profiles` capability and
+  the server lists `profiles` in its snapshot's `server_capabilities` (an older server would drop
+  the profile and start the session in the default one). Every other command (reply, stop, pin, rename, rewind, transcript, files) acts in
+  the profile of the session it names.
+- The report lists each profile with its label, whether it is missing, whether it is pooled (its
+  `settings.json` `env.ANTHROPIC_BASE_URL` is this machine's pool or the fleet's inference gateway
+  recorded at join; only that key is read), its Claude Code version and its commands and skills.
+- A configured folder that isn't there is reported missing; its sessions leave the list and the
+  other profiles carry on.
+- `--claude "CMD"`: an `env CLAUDE_CONFIG_DIR=… claude` prefix is rewritten per profile. A wrapper
+  script that picks its own folder can serve only one profile; with more the agent refuses to start
+  (and `agent set` says why). Point `--claude` at the `claude` binary itself instead.
+
+**Isolation.** Profiles don't bleed into each other:
+
+- Every `claude` the agent runs gets `CLAUDE_CONFIG_DIR` set explicitly to its profile's folder,
+  never inherited from the agent's environment.
+- Commands route by session and fail closed: a session id is looked up in the latest listing (one
+  fresh listing on a miss); an unknown one is an error, never "try the default", and a session id
+  listed by two profiles is logged and refused.
+- Nothing is shared between profiles: each has its own Claude Code service socket, jobs watcher,
+  transcript scan and caches. A file read for a session uses only that session's folders, its
+  profile's job folders and its profile's transcript; every profile's settings folder is
+  protected.
+- Writes go to the default profile only: shared Claude files (`[share]`), plugin installs and the
+  pool settings `agent join` writes. The others are only read and driven through their own Claude
+  Code.
 
 #### Headless machines
 

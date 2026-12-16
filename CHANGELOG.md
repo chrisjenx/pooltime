@@ -23,6 +23,20 @@
   like the terminal's line, instead of the whole summary as a "you" bubble. Tap it for the summary
   as markdown. Transcript entries gain `queued`, `compact_summary` and a `system` entry with
   `compact` (trigger, tokens before and after); older apps ignore them.
+### Added
+
+- One fleet agent can serve several Claude Code profiles on its machine (say `~/.claude-personal`
+  and `~/.claude-work`): `claude_profiles` in `agent.toml`, set with `pooltime agent set --profile
+  DIR` (repeatable) or picked at `agent join`. Every session carries its profile (`profile`,
+  `profile_label` and its own `attach_cmd`), the report lists the profiles (label, default,
+  missing, pooled, Claude Code version, commands), a new session can name its profile, and every
+  other command acts in its session's profile. Without `claude_profiles` nothing changes. The
+  protocol additions are optional on both sides, and the agent advertises a `profiles` capability.
+  Profiles are kept apart: every `claude` run gets its profile's `CLAUDE_CONFIG_DIR`, an unknown
+  session is an error rather than the default profile, and only the default profile is written to
+  (sharing, plugin installs, join). See [docs/fleet.md](docs/fleet.md#profiles).
+- `agent join` records the fleet's inference gateway (`gateway_url`) so a profile using it counts
+  as pooled.
 
 ## 1.13.1 - 2026-12-14
 

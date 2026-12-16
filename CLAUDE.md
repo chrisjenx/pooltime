@@ -13,7 +13,8 @@ Claude Max and ChatGPT/Codex accounts behind one local Anthropic-compatible endp
 - Repo `github.com/chrisjenx/pooltime` (public). Never open PRs against `JustSuperHuman/bro-cli`. bro has been
   retired on this machine (its data dirs and the `chrisjenx/bro-cli` fork were deleted on 2026-11-14).
 - Never print, log, or commit tokens/credentials, account names, emails or token fingerprints (use placeholders such
-  as `acct-a`, `user@example.com`). Never modify the `~/.claude-work` profile. Ask before changing the live `~/.claude` / `~/.claude-personal` profiles.
+  as `acct-a`, `user@example.com`). Never modify the `~/.claude-work` profile while developing or testing (the fleet agent may serve it at
+  runtime when its owner configures it). Ask before changing the live `~/.claude` / `~/.claude-personal` profiles.
 - Tests: `cargo test`; no network in tests. Gates before every commit: `cargo fmt --check`,
   `cargo clippy --all-targets -- -D warnings`, `cargo test`.
 - The plan's Global Constraints apply to every task.
