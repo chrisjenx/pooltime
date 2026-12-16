@@ -396,8 +396,9 @@ the Working group. The phone app groups and counts sessions the same way.
 | type, then `Opt+Enter` | start it and open it |
 | `Shift+Enter`, `Ctrl+J`, or `\` then `Enter` | new line in the prompt or a quick reply (Shift+Enter needs a terminal that reports it, as in Claude Code) |
 | `Ctrl+V` | paste the clipboard's image into the prompt or a quick reply as `[Image #1]`, as in Claude Code (pasting or dropping an image file does the same); it goes to the machine the session runs on |
-| `@` | mention a repo, folder or machine (completions appear) |
-| `/` | slash command or skill (completions appear) |
+| `@` | mention a repo, folder or machine (completions appear); in a quick reply, a file in the session's folder |
+| `/` | slash command or skill (completions appear); in a quick reply, the session's machine and repo's own |
+| `Tab` (or `Enter`), `↑`/`↓`, `Esc` with completions open | take the highlighted one, move between them, hide them |
 | `Ctrl+O` | choose the machine for new sessions: automatic, then each machine, then automatic again; remembered for the next run |
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group |
 | `Ctrl+R` | rename |
@@ -508,6 +509,10 @@ over it. The session is selected in the list once its machine reports it.
 
 - **Reply:** `Space` opens the peek box. Type and press `Enter` to send the text to the session,
   the way Claude Code's peek box does. With nothing typed, `Enter` or `→` opens the session.
+  The reply completes as that session's own prompt would: `/` as its first word lists the slash
+  commands and skills of the session's machine and repo, and `@` lists files in the session's
+  folder (only from machines whose agent lists files; a path with a space goes in as `@"a b.md"`).
+  The list shows in the box under the reply. `Esc` hides it; a second `Esc` closes the box.
 - **Pin:** `Ctrl+T` pins in Claude Code's own pin list on the session's machine, so `claude agents`
   there shows the pin too. Pinned sessions list first.
 - **Reorder:** `Shift+↑`/`↓` swaps a session with its neighbour. Order is stored in Claude Code's own
