@@ -316,10 +316,18 @@ esac
 "#;
 
     /// A dev server: pages, a form that sets a cookie, a large body that counts what it has
-    /// produced, and `/ws` echoing websocket messages (like an HMR socket).
+    /// produced (`/produced`), and `/ws` echoing websocket messages (like an HMR socket).
     async fn dev_server(produced: Arc<AtomicU64>) -> u16 {
+        let count = produced.clone();
         let app = axum::Router::new()
             .route("/", get(|| async { "hello from the dev server" }))
+            .route(
+                "/produced",
+                get(move || {
+                    let n = count.load(Ordering::Relaxed);
+                    async move { n.to_string() }
+                }),
+            )
             .route(
                 "/form",
                 post(|headers: axum::http::HeaderMap, body: String| async move {
@@ -381,12 +389,64 @@ esac
     const CHUNK: usize = 64 << 10;
     const BIG_CHUNKS: usize = 1024; // 64 MiB
 
+    /// Set for [`dev_server_child`] to run.
+    const CHILD_ENV: &str = "POOLTIME_IT_TUNNEL_DEV_SERVER";
+
+    /// The dev server in a process of its own (the agent never owns its own process's ports):
+    /// this test binary again, running only this. It prints its port and serves until its stdin
+    /// closes (the test that started it ended).
+    #[test]
+    #[ignore = "started by the end-to-end tunnel tests"]
+    fn dev_server_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let port = dev_server(Arc::new(AtomicU64::new(0))).await;
+            println!("DEV_PORT {port}");
+            let _ = tokio::task::spawn_blocking(|| {
+                std::io::copy(&mut std::io::stdin(), &mut std::io::sink())
+            })
+            .await;
+        });
+    }
+
+    /// Start [`dev_server_child`]: the child and its port.
+    async fn spawn_dev_server() -> (std::process::Child, u16) {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tunnel::e2e::dev_server_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let out = child.stdout.take().unwrap();
+        let port = tokio::task::spawn_blocking(move || {
+            std::io::BufReader::new(out)
+                .lines()
+                .map_while(Result::ok)
+                .find_map(|l| l.strip_prefix("DEV_PORT ").and_then(|p| p.parse().ok()))
+        })
+        .await
+        .unwrap()
+        .expect("the dev server process prints its port");
+        (child, port)
+    }
+
     struct Rig {
         f: Fleet,
         view: String,
         cert: PathBuf,
         dev_port: u16,
-        produced: Arc<AtomicU64>,
+        dev: std::process::Child,
         stop: Option<tokio::sync::oneshot::Sender<()>>,
         _dirs: Vec<tempfile::TempDir>,
     }
@@ -396,15 +456,35 @@ esac
             if let Some(s) = self.stop.take() {
                 let _ = s.send(());
             }
+            let _ = self.dev.kill();
+            let _ = self.dev.wait();
         }
     }
 
-    /// A scratch server, a dev server, and an agent whose one session is this test process
-    /// (so the dev server's port is the session's).
+    impl Rig {
+        /// Bytes of `/big` the dev server has produced so far.
+        async fn produced(&self) -> usize {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(format!("http://127.0.0.1:{}/produced", self.dev_port))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+                .parse()
+                .unwrap()
+        }
+    }
+
+    /// A scratch server, a dev server (a child of this process), and an agent whose one session
+    /// is this test process (so the dev server's port is the session's).
     async fn rig() -> Rig {
         let f = start(Settings::default()).await;
-        let produced = Arc::new(AtomicU64::new(0));
-        let dev_port = dev_server(produced.clone()).await;
+        let (dev, dev_port) = spawn_dev_server().await;
         let (fake, fleet_dir, certs) = (
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
@@ -471,7 +551,7 @@ esac
             view,
             cert,
             dev_port,
-            produced,
+            dev,
             stop: Some(stop),
             _dirs: vec![fake, fleet_dir, certs],
         }
@@ -633,7 +713,7 @@ esac
             read += resp.chunk().await.unwrap().unwrap().len();
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let ahead = r.produced.load(Ordering::Relaxed) as usize - read;
+        let ahead = r.produced().await - read;
         // Socket buffers on four hops and a frame or two per side, not the 64 MiB body.
         assert!(ahead < 24 << 20, "the dev server ran {ahead} bytes ahead");
         // Then the rest arrives intact.

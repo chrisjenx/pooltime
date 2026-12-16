@@ -218,9 +218,13 @@ impl ProcTree {
     }
 }
 
+/// Executables whose ports are never a session's: Claude Code's and pooltime's own.
+const NEVER_OWNED: [&str; 2] = ["claude", "pooltime"];
+
 /// Whether a session (its Claude Code process `session_pid`, its folder `session_cwd`) owns
 /// listener `l`: it runs in the session's process tree, or in a folder (`cwd_of`) inside the
-/// session's.
+/// session's. Never Claude Code itself (the session's process, or any `claude`), nor pooltime
+/// (this agent, or any `pooltime`).
 fn owns(
     l: &Listener,
     tree: &ProcTree,
@@ -228,6 +232,12 @@ fn owns(
     session_cwd: &Path,
     cwd_of: &impl Fn(u32) -> Option<PathBuf>,
 ) -> bool {
+    if session_pid == Some(l.pid)
+        || l.pid == std::process::id()
+        || NEVER_OWNED.contains(&l.process.as_str())
+    {
+        return false;
+    }
     // A session in `/` (or nowhere) would own every process's port by folder.
     let by_folder = session_cwd.is_absolute() && session_cwd.parent().is_some();
     l.loopback_reachable()
@@ -377,8 +387,8 @@ pub async fn cwds(pids: &[u32]) -> HashMap<u32, PathBuf> {
     out
 }
 
-/// Where a session runs, for ownership by folder: its folder, unless that is `home` (every
-/// process the user runs would match).
+/// Where a session runs, for ownership by folder: its folder, unless that is `home` or above
+/// it (every process the user runs would match).
 fn session_folder<'a>(s: &'a SessionInfo, home: &Path) -> Option<&'a Path> {
     let dir = if s.cwd.is_empty() {
         &s.project_dir
@@ -386,7 +396,7 @@ fn session_folder<'a>(s: &'a SessionInfo, home: &Path) -> Option<&'a Path> {
         &s.cwd
     };
     let p = Path::new(dir.as_str());
-    (!dir.is_empty() && p != home).then_some(p)
+    (!dir.is_empty() && !home.starts_with(p)).then_some(p)
 }
 
 /// What a discovery pass found, enough to assign ports to sessions.
@@ -785,6 +795,53 @@ mod tests {
         }
         watch.owned_now(home).await;
         assert_eq!(scans(), 2);
+    }
+
+    #[test]
+    fn claude_code_and_pooltime_never_own_a_port() {
+        // claude (100) runs node (101), a pooltime (102) and another claude (103); the agent
+        // itself (this process) also runs under it here.
+        let me = std::process::id();
+        let tree = ProcTree::parse(&format!("100 1\n101 100\n102 100\n103 100\n{me} 100\n"));
+        let listeners = [
+            l(9000, 100, "2.1.99"),
+            l(5173, 101, "node"),
+            l(3470, 102, "pooltime"),
+            l(7000, 103, "claude"),
+            l(4000, me, "it"),
+        ];
+        let owned = owned_ports(&listeners, &tree, Some(100), Path::new("/w/app"), |_| {
+            Some(PathBuf::from("/w/app"))
+        });
+        assert_eq!(owned.iter().map(|p| p.port).collect::<Vec<_>>(), [5173]);
+    }
+
+    #[test]
+    fn a_session_in_home_or_above_owns_nothing_by_folder() {
+        let home = Path::new("/home/u");
+        let scan = Scan {
+            listeners: vec![l(5432, 501, "postgres"), l(5173, 502, "node")],
+            tree: ProcTree::parse("501 1\n502 1\n"),
+            cwds: [
+                (501, PathBuf::from("/home/u/db")),
+                (502, PathBuf::from("/home/u/app/web")),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let at = |cwd: &str| {
+            let s = SessionInfo {
+                cwd: cwd.into(),
+                ..Default::default()
+            };
+            scan.ports_of(&s, home)
+                .iter()
+                .map(|p| p.port)
+                .collect::<Vec<_>>()
+        };
+        assert!(at("/home/u").is_empty(), "home itself");
+        assert!(at("/home").is_empty(), "above home");
+        assert_eq!(at("/home/u/app"), [5173]);
     }
 
     #[test]
