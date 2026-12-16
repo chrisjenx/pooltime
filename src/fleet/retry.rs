@@ -1,0 +1,127 @@
+//! A busy fleet server: its answers as typed errors (so a 429 and its `Retry-After` can be seen),
+//! and which failed calls are worth making again.
+//!
+//! pooltime itself never rate limits; a 429 comes from a reverse proxy in front of the server.
+
+use std::time::Duration;
+
+use reqwest::StatusCode;
+
+/// The longest `Retry-After` taken from a server.
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(3600);
+
+/// A non-success answer from the fleet server.
+#[derive(Debug)]
+pub struct Refused {
+    pub status: StatusCode,
+    /// The server's `Retry-After`, in seconds, when it gave one.
+    pub retry_after: Option<Duration>,
+    /// What to say about it.
+    pub message: String,
+}
+
+impl Refused {
+    /// The answer `resp` gave, with `message` to say about it.
+    pub fn of(resp: &reqwest::Response, message: String) -> Refused {
+        Refused {
+            status: resp.status(),
+            retry_after: retry_after(resp.headers()),
+            message,
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// A `Retry-After` given in seconds (the HTTP-date form is not used by the proxies in front of a
+/// fleet server, and is ignored).
+pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s).min(RETRY_AFTER_MAX))
+}
+
+/// The server's answer in `e`, when it is one.
+pub fn refused(e: &anyhow::Error) -> Option<&Refused> {
+    e.chain().find_map(|c| c.downcast_ref::<Refused>())
+}
+
+/// `Some` when `e` is a 429 (rate limited), with the server's `Retry-After` when it gave one.
+pub fn rate_limited(e: &anyhow::Error) -> Option<Option<Duration>> {
+    refused(e)
+        .filter(|r| r.status == StatusCode::TOO_MANY_REQUESTS)
+        .map(|r| r.retry_after)
+}
+
+/// Whether a failed call is worth making again: rate limited, trouble at the server (5xx) or no
+/// connection. `Some(wait)` carries the server's `Retry-After` when it gave one. Any other answer
+/// (404, 410, 400, ...) is final.
+pub fn retryable(e: &anyhow::Error) -> Option<Option<Duration>> {
+    if let Some(r) = refused(e) {
+        return (r.status == StatusCode::TOO_MANY_REQUESTS || r.status.is_server_error())
+            .then_some(r.retry_after);
+    }
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<reqwest::Error>())
+        .any(|e| e.is_connect() || e.is_timeout() || e.is_request())
+        .then_some(None)
+}
+
+/// Said when the server (its proxy) rate limits the view.
+pub const BUSY: &str = "the fleet server is busy (rate limited); try again in a moment";
+
+#[cfg(test)]
+pub(crate) fn refusal(status: u16, retry_after: Option<u64>) -> anyhow::Error {
+    Refused {
+        status: StatusCode::from_u16(status).unwrap(),
+        retry_after: retry_after.map(Duration::from_secs),
+        message: format!("server answered {status}"),
+    }
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_429_or_5xx_is_retried_other_answers_are_final() {
+        assert_eq!(retryable(&refusal(429, None)), Some(None));
+        assert_eq!(
+            retryable(&refusal(429, Some(3))),
+            Some(Some(Duration::from_secs(3)))
+        );
+        assert_eq!(retryable(&refusal(503, None)), Some(None));
+        for final_ in [400, 401, 404, 409, 410] {
+            assert_eq!(retryable(&refusal(final_, None)), None, "{final_}");
+        }
+        assert_eq!(retryable(&anyhow::anyhow!("decode commands")), None);
+        // Seen through added context too.
+        let e = refusal(429, Some(1)).context("send the result");
+        assert_eq!(rate_limited(&e), Some(Some(Duration::from_secs(1))));
+        assert_eq!(rate_limited(&refusal(503, None)), None);
+    }
+
+    #[test]
+    fn retry_after_takes_seconds_only() {
+        let mut h = reqwest::header::HeaderMap::new();
+        assert_eq!(retry_after(&h), None);
+        h.insert("retry-after", " 2 ".parse().unwrap());
+        assert_eq!(retry_after(&h), Some(Duration::from_secs(2)));
+        h.insert(
+            "retry-after",
+            "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(retry_after(&h), None);
+        h.insert("retry-after", "999999".parse().unwrap());
+        assert_eq!(retry_after(&h), Some(RETRY_AFTER_MAX));
+    }
+}

@@ -22,7 +22,7 @@ use crate::fleet::proto::{
     Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER, PROTOCOL_VERSION,
     VERSION_HEADER,
 };
-use crate::fleet::tls;
+use crate::fleet::{retry, tls};
 
 const POLL_WAIT_SECS: u64 = 25;
 /// How long a changed session file waits for the rest of its save before the agent reports.
@@ -34,6 +34,16 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const VERSION_REFRESH: Duration = Duration::from_secs(600);
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// The longest a poll or report waits on a server's `Retry-After`.
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(300);
+/// A command's result that the server did not take (rate limited, 5xx, no connection) is sent
+/// again after this, doubling up to [`RESULT_WAIT_MAX`] (or after the server's `Retry-After`),
+/// until [`RESULT_GIVE_UP`] has passed.
+const RESULT_WAIT_START: Duration = Duration::from_millis(250);
+const RESULT_WAIT_MAX: Duration = Duration::from_secs(5);
+const RESULT_GIVE_UP: Duration = Duration::from_secs(60);
+/// Results being delivered at once (each waits its turn beyond this).
+static RESULT_SENDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 /// Worktree state (git status per worktree) refresh; new worktrees are sized on discovery.
 const WORKTREE_SCAN_EVERY: Duration = Duration::from_secs(120);
 /// Full re-measure of every worktree's size (a disk walk).
@@ -97,6 +107,15 @@ impl Backoff {
         tokio::time::sleep(self.0).await;
         self.0 = (self.0 * 2).min(BACKOFF_MAX);
     }
+
+    /// [`Self::wait`] after the failed call `e`, at least as long as the server's `Retry-After`
+    /// (a rate-limiting proxy says how long it wants the agent gone).
+    async fn wait_after(&mut self, e: &anyhow::Error) {
+        if let Some(asked) = retry::retryable(e).flatten() {
+            tokio::time::sleep(asked.saturating_sub(self.0).min(RETRY_AFTER_MAX)).await;
+        }
+        self.wait().await;
+    }
 }
 
 #[derive(Clone)]
@@ -139,7 +158,8 @@ impl Link {
         if resp.status().is_success() {
             return Ok(resp);
         }
-        bail!("server answered {}", resp.status())
+        let message = format!("server answered {}", resp.status());
+        Err(retry::Refused::of(&resp, message).into())
     }
 }
 
@@ -259,7 +279,7 @@ async fn report_loop(
                             }
                             failing = true;
                             last = None;
-                            backoff.wait().await;
+                            backoff.wait_after(&e).await;
                             continue;
                         }
                     }
@@ -628,7 +648,7 @@ async fn command_loop(
                 } else {
                     tracing::warn!("command poll failed: {e:#}");
                 }
-                backoff.wait().await;
+                backoff.wait_after(&e).await;
             }
         }
     }
@@ -751,12 +771,46 @@ async fn execute(
     if once {
         ledger.record(&queued.id, &result);
     }
+    // Only the answer is sent again from here on: the command has run (and a dispatch or reply
+    // is in the ledger).
     let path = format!("/fleet/v1/commands/{}/result", queued.id);
-    if let Err(e) = link
-        .send(reqwest::Method::POST, &path, Some(&result), CALL_TIMEOUT)
-        .await
-    {
+    let _turn = RESULT_SENDS.acquire().await;
+    let sent = deliver(|| async {
+        link.send(reqwest::Method::POST, &path, Some(&result), CALL_TIMEOUT)
+            .await
+            .map(drop)
+    })
+    .await;
+    if let Err(e) = sent {
         tracing::warn!("could not return result of {}: {e:#}", queued.id);
+    }
+}
+
+/// Make `post` until it succeeds: again after a rate limit (429), a 5xx or no connection, after
+/// the server's `Retry-After` or else a doubling wait, for at most [`RESULT_GIVE_UP`]. Any other
+/// answer is final (a 404 or 410: the view stopped waiting or the command expired).
+async fn deliver<F, Fut>(mut post: F) -> anyhow::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let start = tokio::time::Instant::now();
+    let mut wait = RESULT_WAIT_START;
+    loop {
+        let e = match post().await {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        let Some(asked) = retry::retryable(&e) else {
+            return Err(e);
+        };
+        let pause = asked.unwrap_or(wait);
+        if start.elapsed() + pause > RESULT_GIVE_UP {
+            return Err(e.context("gave up sending it again"));
+        }
+        tracing::debug!("result not taken ({e:#}); sending it again in {pause:?}");
+        tokio::time::sleep(pause).await;
+        wait = (wait * 2).min(RESULT_WAIT_MAX);
     }
 }
 
@@ -1246,7 +1300,141 @@ async fn hostname(fallback: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use super::{parse_version, start_dir};
+    use crate::fleet::retry::refusal;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `deliver` over a server that answers each post with the next of `answers` (then 200);
+    /// returns the outcome and when (since the start) each post was made.
+    async fn deliver_through(answers: Vec<anyhow::Error>) -> (anyhow::Result<()>, Vec<Duration>) {
+        let start = tokio::time::Instant::now();
+        let answers = Mutex::new(answers.into_iter());
+        let posts = Mutex::new(Vec::new());
+        let r = deliver(|| {
+            posts.lock().unwrap().push(start.elapsed());
+            let next = answers.lock().unwrap().next();
+            async move { next.map_or(Ok(()), Err) }
+        })
+        .await;
+        (r, posts.into_inner().unwrap())
+    }
+
+    fn ms(v: &[u64]) -> Vec<Duration> {
+        v.iter().map(|&m| Duration::from_millis(m)).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_result_is_sent_again_after_a_growing_wait() {
+        let (r, posts) = deliver_through(vec![refusal(429, None), refusal(429, None)]).await;
+        r.unwrap();
+        assert_eq!(posts, ms(&[0, 250, 750]));
+        // A 5xx is trouble at the server, also worth another try.
+        let (r, posts) = deliver_through(vec![refusal(502, None)]).await;
+        r.unwrap();
+        assert_eq!(posts.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_result_waits_the_servers_retry_after() {
+        let (r, posts) = deliver_through(vec![refusal(429, Some(3)), refusal(429, None)]).await;
+        r.unwrap();
+        assert_eq!(posts, ms(&[0, 3000, 3500]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_result_the_server_no_longer_wants_is_not_sent_again() {
+        for status in [404, 410, 400] {
+            let (r, posts) = deliver_through(vec![refusal(status, None)]).await;
+            assert!(r.is_err());
+            assert_eq!(posts.len(), 1, "{status}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_result_is_given_up_after_a_minute() {
+        let busy = (0..100).map(|_| refusal(429, None)).collect();
+        let (r, posts) = deliver_through(busy).await;
+        assert!(r.is_err());
+        let last = *posts.last().unwrap();
+        assert!(last <= RESULT_GIVE_UP, "{last:?}");
+        assert!(last > RESULT_GIVE_UP - RESULT_WAIT_MAX, "{last:?}");
+        // The wait between posts stops growing at the cap.
+        let gaps: Vec<Duration> = posts.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(gaps.iter().max(), Some(&RESULT_WAIT_MAX));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_poll_waits_the_servers_retry_after() {
+        let mut b = Backoff::new();
+        let t = tokio::time::Instant::now();
+        b.wait_after(&refusal(429, Some(3))).await;
+        assert_eq!(t.elapsed(), Duration::from_secs(3));
+        // Without one it backs off as before: 2 s after the first 1 s.
+        let t = tokio::time::Instant::now();
+        b.wait_after(&refusal(429, None)).await;
+        assert_eq!(t.elapsed(), Duration::from_secs(2));
+    }
+
+    /// A fake `claude` that logs each call and lists one session.
+    const FAKE_CLAUDE: &str = r#"echo "$*" >> "$FAKE_DIR/calls.log"
+case "$1" in
+  agents) printf '[{"id":"aaaa1111","sessionId":"sess-1","name":"first","cwd":"/r","kind":"background","state":"working"}]' ;;
+esac
+"#;
+
+    #[tokio::test]
+    async fn a_command_whose_result_was_rate_limited_runs_once_and_its_result_arrives() {
+        use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::post};
+        let posts = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new()
+            .route(
+                "/fleet/v1/commands/{id}/result",
+                post(|State(n): State<Arc<AtomicUsize>>| async move {
+                    if n.fetch_add(1, Ordering::SeqCst) < 2 {
+                        (StatusCode::TOO_MANY_REQUESTS, "slow down").into_response()
+                    } else {
+                        StatusCode::OK.into_response()
+                    }
+                }),
+            )
+            .with_state(posts.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("claude.sh"), FAKE_CLAUDE).unwrap();
+        std::fs::create_dir(dir.path().join("config")).unwrap();
+        let mut cli = ClaudeCli::new(vec![
+            "sh".into(),
+            dir.path().join("claude.sh").to_string_lossy().into(),
+        ]);
+        cli.config_dir = Some(dir.path().join("config"));
+        cli.env
+            .insert("FAKE_DIR".into(), dir.path().to_string_lossy().into());
+        let cfg: AgentConfig = toml::from_str(&format!(
+            "server = \"http://127.0.0.1:{port}\"\ntoken = \"t\"\nmachine = \"m\"\ncert = {:?}\n",
+            dir.path().join("cert.pem")
+        ))
+        .unwrap();
+        let link = Link {
+            http: reqwest::Client::new(),
+            server: cfg.server.clone(),
+            token: cfg.token.clone(),
+        };
+        let queued = QueuedCommand {
+            id: "cmd-1".into(),
+            command: Command::Stop {
+                session_id: "sess-1".into(),
+            },
+        };
+        let ledger = Ledger::new(dir.path());
+        execute(&cfg, &cli, &link, queued, &ClientRefs::default(), &ledger).await;
+        assert_eq!(posts.load(Ordering::SeqCst), 3, "sent until taken");
+        let calls = std::fs::read_to_string(dir.path().join("calls.log")).unwrap();
+        assert_eq!(calls.matches("stop").count(), 1, "{calls}");
+    }
 
     mod profiles {
         use super::super::*;
