@@ -1430,7 +1430,16 @@ esac
             },
         };
         let ledger = Ledger::new(dir.path());
-        execute(&cfg, &cli, &link, queued, &ClientRefs::default(), &ledger).await;
+        let profiles = ProfileSet::new(&cfg, &cli, dir.path()).unwrap();
+        execute(
+            &cfg,
+            &profiles,
+            &link,
+            queued,
+            &ClientRefs::default(),
+            &ledger,
+        )
+        .await;
         assert_eq!(posts.load(Ordering::SeqCst), 3, "sent until taken");
         let calls = std::fs::read_to_string(dir.path().join("calls.log")).unwrap();
         assert_eq!(calls.matches("stop").count(), 1, "{calls}");

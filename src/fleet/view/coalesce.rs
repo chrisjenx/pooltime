@@ -187,6 +187,7 @@ mod tests {
         a.set_snapshot(Snapshot {
             machines: vec![],
             sessions: (1..=5).map(|i| sess(&i.to_string(), 100 - i)).collect(),
+            ..Default::default()
         });
         a
     }
