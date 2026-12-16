@@ -1033,6 +1033,7 @@ mod tests {
                 ..Default::default()
             }],
             sessions: vec![],
+            ..Default::default()
         };
         let mut s = sess("s", SessionState::Working, 1);
         s.info.project_dir = "/r/app/web/src".into();
