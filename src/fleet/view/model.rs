@@ -862,6 +862,63 @@ pub fn mention_suggestions(snap: &Snapshot, prefix: &str) -> Vec<Suggestion> {
     out
 }
 
+/// How a file path is mentioned in a prompt: `@path`, or `@"path"` when it holds a space, as
+/// Claude Code reads quoted mentions.
+pub fn file_mention(path: &str) -> String {
+    if path.chars().any(char::is_whitespace) {
+        format!("@\"{path}\"")
+    } else {
+        format!("@{path}")
+    }
+}
+
+/// `@` completions for files of a session's folder: those of `files` (relative paths, as its
+/// machine listed them) containing `query`, in their order.
+pub fn file_suggestions(files: &[String], query: &str) -> Vec<Suggestion> {
+    let q = query.to_lowercase();
+    files
+        .iter()
+        .filter(|f| f.to_lowercase().contains(&q))
+        .map(|f| Suggestion {
+            text: file_mention(f),
+            detail: "file".into(),
+        })
+        .collect()
+}
+
+/// The repo (as its machine names it) a session runs in: the machine's repo holding its folder,
+/// else the GitHub project it belongs to (`owner/repo`), which [`command_suggestions`] also
+/// takes.
+pub fn session_repo(snap: &Snapshot, s: &FleetSession) -> Option<String> {
+    let m = snap.machines.iter().find(|m| m.name == s.machine)?;
+    let under = |dir: &str, root: &str| {
+        !root.is_empty()
+            && (dir == root
+                || dir
+                    .strip_prefix(root.trim_end_matches('/'))
+                    .is_some_and(|rest| rest.starts_with('/')))
+    };
+    let found = [&s.info.project_dir, &s.info.cwd]
+        .into_iter()
+        .find_map(|dir| {
+            m.repos
+                .iter()
+                .filter(|r| under(dir, &r.path))
+                .max_by_key(|r| r.path.len())
+        });
+    if let Some(r) = found {
+        return Some(r.name.clone());
+    }
+    let p = &s.info.project;
+    let mut parts = p.split('/');
+    match (parts.next(), parts.next()) {
+        (Some(owner), Some(repo)) if !owner.is_empty() && owner != "~" && !repo.is_empty() => {
+            Some(format!("{owner}/{repo}"))
+        }
+        _ => None,
+    }
+}
+
 /// Claude Code's own slash commands, regenerated with each supported Claude Code release.
 fn builtin_commands() -> &'static [CommandInfo] {
     #[derive(serde::Deserialize)]
@@ -960,6 +1017,35 @@ fn subsequence(needle: &str, hay: &str) -> Option<(usize, usize)> {
 mod tests {
     use super::*;
     use crate::fleet::proto::{SessionInfo, SessionStatus};
+
+    #[test]
+    fn a_sessions_repo_is_the_one_holding_its_folder_else_its_project() {
+        use crate::fleet::proto::{MachineInfo, Repo};
+        let repo = |name: &str, path: &str| Repo {
+            name: name.into(),
+            path: path.into(),
+            project: None,
+        };
+        let snap = Snapshot {
+            machines: vec![MachineInfo {
+                name: "m".into(),
+                repos: vec![repo("app", "/r/app"), repo("app-web", "/r/app/web")],
+                ..Default::default()
+            }],
+            sessions: vec![],
+            ..Default::default()
+        };
+        let mut s = sess("s", SessionState::Working, 1);
+        s.info.project_dir = "/r/app/web/src".into();
+        assert_eq!(session_repo(&snap, &s).as_deref(), Some("app-web"));
+        s.info.project_dir = "/r/application".into();
+        s.info.project = "acct-a/app/sub".into();
+        assert_eq!(session_repo(&snap, &s).as_deref(), Some("acct-a/app"));
+        s.info.project = "~/notes".into();
+        assert_eq!(session_repo(&snap, &s), None);
+        assert_eq!(file_mention("src/a.rs"), "@src/a.rs");
+        assert_eq!(file_mention("my notes.md"), "@\"my notes.md\"");
+    }
 
     fn sess(name: &str, state: SessionState, started: u64) -> FleetSession {
         FleetSession {

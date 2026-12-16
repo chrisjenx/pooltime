@@ -259,6 +259,30 @@ impl Client {
         Ok((o.machine, peek))
     }
 
+    /// Files in a session's folder whose path contains `query`, relative to that folder (for
+    /// `@` mentions in a reply). Only machines with the `list_files` capability answer.
+    pub async fn files(&self, session_id: &str, query: &str) -> anyhow::Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Files {
+            #[serde(default)]
+            files: Vec<String>,
+        }
+        let resp = self
+            .request(
+                reqwest::Method::GET,
+                &format!(
+                    "/sessions/{}/files?q={}",
+                    crate::cli::client::seg(session_id),
+                    crate::cli::client::seg(query)
+                ),
+            )
+            .timeout(COMMAND_TIMEOUT)
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Ok(Self::decode::<Files>(resp).await?.files)
+    }
+
     /// `action` is `stop` or `remove`.
     pub async fn session_action(
         &self,

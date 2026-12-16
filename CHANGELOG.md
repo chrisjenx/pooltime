@@ -8,6 +8,11 @@
   checkout itself.
 - Phone app: notifications carry the pooltime mark (the ring and waves) in the status bar instead
   of the system's chat bubble, so they no longer look like a message from a chat app.
+- `pooltime view`: the quick reply in the peek box completes as the session's own prompt does.
+  `/` as its first word lists that session's slash commands and skills (its machine's and its
+  repo's, then Claude Code's), and `@` lists files in the session's folder, asked of its machine as
+  you type (machines whose agent cannot list files offer none). The list shows in the box under the
+  reply; `Tab` or `Enter` takes one, `Esc` hides it and a second `Esc` closes the box.
 - Phone app: swiping a session to pin or unpin it no longer loops. The swipe's action ran again
   each time the row redrew while it sprang back, and the pin it had just applied redraws the row,
   so one swipe sent pin, unpin, pin… about once a frame (a swipe to stop sent repeated stops). One

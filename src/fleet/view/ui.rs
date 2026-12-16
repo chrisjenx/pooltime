@@ -721,11 +721,13 @@ pub fn peek_inner(width: u16) -> u16 {
 fn suggestion_lines(
     list: &[super::model::Suggestion],
     picked: usize,
-    more: usize,
+    window: usize,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let start = picked.saturating_sub(SUGGESTIONS_SHOWN - 1);
-    let shown = &list[start.min(list.len())..(start + SUGGESTIONS_SHOWN).min(list.len())];
+    let window = window.max(1);
+    let more = list.len() - list.len().min(window);
+    let start = picked.saturating_sub(window - 1);
+    let shown = &list[start.min(list.len())..(start + window).min(list.len())];
     let longest = shown
         .iter()
         .map(|s| s.text.chars().count())
@@ -736,7 +738,7 @@ fn suggestion_lines(
         .iter()
         .enumerate()
         .skip(start)
-        .take(SUGGESTIONS_SHOWN)
+        .take(window)
         .map(|(i, s)| {
             let on = i == picked;
             let label = pad(&truncate(&s.text, label_width), label_width);
@@ -999,16 +1001,38 @@ struct Areas {
     foot: Rect,
 }
 
+/// Rows a list of `n` completions takes: those shown and its `↓ N more`.
+fn suggestion_rows(n: usize) -> u16 {
+    let shown = n.min(SUGGESTIONS_SHOWN);
+    (shown + usize::from(n > shown)) as u16
+}
+
+/// How many of `n` completions show in at most `room` rows, and the rows they take with their
+/// `↓ N more`.
+fn fit_suggestions(n: usize, room: u16) -> (usize, u16) {
+    let rows = suggestion_rows(n);
+    if rows <= room {
+        (n.min(SUGGESTIONS_SHOWN), rows)
+    } else if room >= 2 {
+        (room as usize - 1, room)
+    } else {
+        (room as usize, room)
+    }
+}
+
+/// The peek box's tallest height in `area` (see [`layout`]).
+fn peek_room(area: Rect, help: bool) -> u16 {
+    let foot = if help { HELP_ROWS } else { 1 };
+    area.height.saturating_sub(HEAD_HEIGHT + foot + 3).max(5)
+}
+
 /// `peek` is the peek box's wanted height (when it shows), `input` the bottom input's line count,
 /// `suggestions` how many completions there are.
 fn layout(area: Rect, help: bool, peek: Option<u16>, input: usize, suggestions: usize) -> Areas {
     let foot = if help { HELP_ROWS } else { 1 };
     // The peek box takes the input's place, as in Claude Code.
     let (peek, input, rules) = match peek {
-        Some(wanted) => {
-            let room = area.height.saturating_sub(HEAD_HEIGHT + foot + 3);
-            (wanted.min(room.max(5)), 0, 0)
-        }
+        Some(wanted) => (wanted.min(peek_room(area, help)), 0, 0),
         None => (0, input.min(INPUT_MAX_LINES) as u16, 1),
     };
     let [head, list, peek, rule1, input, rule2, foot] = Layout::vertical([
@@ -1021,8 +1045,7 @@ fn layout(area: Rect, help: bool, peek: Option<u16>, input: usize, suggestions: 
         Constraint::Length(foot),
     ])
     .areas(area);
-    let shown = suggestions.min(SUGGESTIONS_SHOWN);
-    let rows = ((shown + usize::from(suggestions > shown)) as u16).min(list.height);
+    let rows = suggestion_rows(suggestions).min(list.height);
     let [list, suggestions] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(rows)]).areas(list);
     Areas {
@@ -1043,6 +1066,11 @@ struct Peek {
     text: Rect,
     reply: (Vec<Line<'static>>, (usize, usize)),
     reply_area: Rect,
+    /// The reply's completions, under it.
+    suggestions: Vec<super::model::Suggestion>,
+    /// How many of them show at once.
+    window: usize,
+    suggestions_area: Rect,
 }
 
 /// The list as drawn: its lines from `offset` on.
@@ -1101,14 +1129,21 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let inner_w = peek_inner(area.width);
     let peek_parts = peeking.map(|s| (peek_body(s, inner_w as usize), reply_lines(app, inner_w)));
     let input = input_lines(app, area.width);
-    let suggestions = if app.peek {
-        Vec::new()
+    let suggestions = app.suggestions();
+    // The reply's completions go in the peek box, under the reply line.
+    let (reply_suggestions, suggestions) = if peek_parts.is_some() {
+        (suggestions, Vec::new())
     } else {
-        app.suggestions()
+        (Vec::new(), suggestions)
     };
+    // They take what the box has left after its borders, a line of text, the gap and the reply.
+    let reply_room = peek_parts.as_ref().map_or(0, |(_, reply)| {
+        peek_room(area, app.help).saturating_sub(reply.0.len() as u16 + 4)
+    });
+    let (reply_window, reply_rows) = fit_suggestions(reply_suggestions.len(), reply_room);
     let wanted = peek_parts
         .as_ref()
-        .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + 3);
+        .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3);
     let areas = layout(area, app.help, wanted, input.0.len(), suggestions.len());
     let mut hit = Hit {
         list: areas.list,
@@ -1147,10 +1182,11 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     });
     let peek = peeking.zip(peek_parts).map(|(s, (body, reply))| {
         let inner = peek_block().inner(areas.peek);
-        let [text, _gap, reply_area] = Layout::vertical([
+        let [text, _gap, reply_area, suggestions] = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(1),
             Constraint::Length(reply.0.len() as u16),
+            Constraint::Length(reply_rows),
         ])
         .areas(inner);
         if list.is_some() {
@@ -1173,6 +1209,9 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
             text,
             reply,
             reply_area,
+            suggestions: reply_suggestions,
+            window: reply_window,
+            suggestions_area: suggestions,
         }
     });
     let model = Model {
@@ -1201,12 +1240,11 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     frame.render_widget(Paragraph::new(header(app, a.head.width)), a.head);
 
     if !m.suggestions.is_empty() {
-        let more = m.suggestions.len() - m.suggestions.len().min(SUGGESTIONS_SHOWN);
         frame.render_widget(
             Paragraph::new(suggestion_lines(
                 &m.suggestions,
                 app.sugg_index,
-                more,
+                SUGGESTIONS_SHOWN,
                 width,
             )),
             a.suggestions,
@@ -1242,6 +1280,17 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
             frame.render_widget(Paragraph::new(p.body), p.text);
             let (lines, (line, col)) = p.reply;
             frame.render_widget(Paragraph::new(lines), p.reply_area);
+            if !p.suggestions.is_empty() && p.window > 0 {
+                frame.render_widget(
+                    Paragraph::new(suggestion_lines(
+                        &p.suggestions,
+                        app.sugg_index,
+                        p.window,
+                        p.suggestions_area.width as usize,
+                    )),
+                    p.suggestions_area,
+                );
+            }
             let x = p.reply_area.x + col as u16;
             frame.set_cursor_position((
                 x.min(p.reply_area.right().saturating_sub(1)),
