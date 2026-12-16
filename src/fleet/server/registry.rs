@@ -141,6 +141,8 @@ pub struct Registry {
     /// Bumped by every change a snapshot can show (a report or a heartbeat).
     version: u64,
     cached: Option<CachedSnapshot>,
+    /// What this server can do, for [`Snapshot::server_capabilities`].
+    server_capabilities: Vec<String>,
 }
 
 /// The last snapshot as JSON, valid while `version` and each machine's online state hold.
@@ -161,7 +163,25 @@ impl Registry {
             stale_after,
             version: 0,
             cached: None,
+            server_capabilities: [server_capability::PROFILES, server_capability::TUNNEL]
+                .map(String::from)
+                .to_vec(),
         }
+    }
+
+    /// List `cap` in [`Snapshot::server_capabilities`] (a feature turned on at start-up).
+    pub fn advertise(&mut self, cap: &str) {
+        if !self.server_capabilities.iter().any(|c| c == cap) {
+            self.server_capabilities.push(cap.to_owned());
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// Whether `machine` has reported and lists `cap`.
+    pub fn has_capability(&self, machine: &str, cap: &str) -> bool {
+        self.machines
+            .get(machine)
+            .is_some_and(|e| e.report.capabilities.iter().any(|c| c == cap))
     }
 
     /// Bumped by every change a snapshot can show.
@@ -290,9 +310,7 @@ impl Registry {
         Snapshot {
             machines,
             sessions: self.sessions(now),
-            server_capabilities: [server_capability::PROFILES, server_capability::TUNNEL]
-                .map(String::from)
-                .to_vec(),
+            server_capabilities: self.server_capabilities.clone(),
         }
     }
 

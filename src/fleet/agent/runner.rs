@@ -1227,6 +1227,7 @@ async fn handle(
         }
         // Opened by `run_command` before it gets here.
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
+        Command::FetchUpload { .. } => bail!("uploads are fetched in run_command"),
         Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
         )),
@@ -1247,7 +1248,8 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Transcript { session_id, .. }
         | Command::TranscriptWatch { session_id, .. }
         | Command::Rewind { session_id, .. }
-        | Command::RewindPoints { session_id } => Some(session_id),
+        | Command::RewindPoints { session_id }
+        | Command::FetchUpload { session_id, .. } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
         Command::Dispatch { .. }
         | Command::ListFiles { .. }
@@ -1268,6 +1270,7 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::RewindPoints { .. }
             | Command::Rewind { dry_run: true, .. }
             | Command::OpenTunnel { .. }
+            | Command::FetchUpload { .. }
             | Command::Unsupported
     )
 }
@@ -1290,6 +1293,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Rewind { .. } => "rewind",
         Command::RewindPoints { .. } => "rewind_points",
         Command::OpenTunnel { .. } => "open_tunnel",
+        Command::FetchUpload { .. } => "fetch_upload",
         Command::Unsupported => "unsupported",
     }
 }
@@ -1313,6 +1317,7 @@ fn target_of(command: &Command) -> &str {
         Command::Dispatch { repo, .. } => repo,
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
+        Command::FetchUpload { upload_id, .. } => upload_id,
         Command::Stop { session_id }
         | Command::Remove { session_id }
         | Command::Pin { session_id, .. }
