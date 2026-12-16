@@ -903,7 +903,7 @@ async fn open_tunnel(
         let home = crate::config::home_dir().unwrap_or_default();
         ports.owned_now(&home).await
     } else {
-        Vec::new()
+        Default::default()
     };
     let dialer = link
         .dialer

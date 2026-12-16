@@ -1,9 +1,10 @@
 //! Which loopback TCP ports this machine's sessions listen on.
 //!
 //! Listeners come from `lsof` (macOS) or `/proc/net/tcp{,6}` (Linux); only binds reachable on
-//! loopback count (`127.0.0.1`, `::1`, `0.0.0.0`, `::`). A listener belongs to a session when
-//! its process descends from the session's Claude Code process, or runs in a folder inside the
-//! session's.
+//! loopback count (`127.0.0.1`, `::1`, `0.0.0.0`, `::`), each with the loopback address of its
+//! own family (a wildcard covers only its family). A listener belongs to a session when its
+//! process descends from the session's Claude Code process, or runs in a folder inside the
+//! session's. A tunnel connects only to an address the owning process itself listens on.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -19,26 +20,55 @@ pub struct Listener {
     pub pid: u32,
     /// The executable's base name (empty when unknown).
     pub process: String,
-    /// Bound to `127.0.0.1`, `::1`, `0.0.0.0` or `::`, so `127.0.0.1:<port>` reaches it.
-    pub loopback_reachable: bool,
+    /// The loopback addresses that reach this listener: `127.0.0.1` for a bind to it or to
+    /// `0.0.0.0`, `::1` for `::1` or `::`. Empty when only other addresses reach it.
+    pub addrs: Vec<IpAddr>,
 }
 
-/// Whether a socket bound to `ip` accepts connections to loopback.
-fn reachable(ip: IpAddr) -> bool {
+impl Listener {
+    /// A loopback address reaches it.
+    pub fn loopback_reachable(&self) -> bool {
+        !self.addrs.is_empty()
+    }
+}
+
+const V4: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+/// The loopback address that reaches a socket bound to `ip`, if any: a wildcard covers only
+/// its own family (an IPv6 wildcard may be dual-stack, but `127.0.0.1` might be another
+/// process's).
+fn reachable(ip: IpAddr) -> Option<IpAddr> {
     match ip {
-        IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST || v4.is_unspecified(),
+        IpAddr::V4(v4) => (v4 == Ipv4Addr::LOCALHOST || v4.is_unspecified()).then_some(V4),
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4 == Ipv4Addr::LOCALHOST || v4.is_unspecified(),
-            None => v6 == Ipv6Addr::LOCALHOST || v6.is_unspecified(),
+            Some(v4) => (v4 == Ipv4Addr::LOCALHOST || v4.is_unspecified()).then_some(V4),
+            None => (v6 == Ipv6Addr::LOCALHOST || v6.is_unspecified()).then_some(V6),
         },
     }
 }
 
-/// `lsof -nP -iTCP -sTCP:LISTEN -Fpcn` output: `p<pid>`, `c<command>` and `n<address>` lines
-/// (`127.0.0.1:5173`, `[::1]:5173`, `*:8000`).
+/// Add `l` to `out`, merging the addresses of one process's listeners on one port.
+fn merge(out: &mut Vec<Listener>, l: Listener) {
+    match out.iter_mut().find(|o| o.pid == l.pid && o.port == l.port) {
+        Some(o) => {
+            for a in l.addrs {
+                if !o.addrs.contains(&a) {
+                    o.addrs.push(a);
+                }
+            }
+        }
+        None => out.push(l),
+    }
+}
+
+/// `lsof -nP -iTCP -sTCP:LISTEN -Fpcnt` output: `p<pid>`, `c<command>`, then per socket
+/// `f<fd>`, `t<IPv4|IPv6>` and `n<address>` lines (`127.0.0.1:5173`, `[::1]:5173`, `*:8000`;
+/// a wildcard's family comes from its `t` line).
 pub fn parse_lsof(text: &str) -> Vec<Listener> {
     let mut out: Vec<Listener> = Vec::new();
     let (mut pid, mut process) = (None::<u32>, String::new());
+    let mut family = "";
     for line in text.lines() {
         let Some((tag, value)) = line.split_at_checked(1) else {
             continue;
@@ -49,6 +79,8 @@ pub fn parse_lsof(text: &str) -> Vec<Listener> {
                 process.clear();
             }
             "c" => process = value.to_owned(),
+            "f" => family = "",
+            "t" => family = if value == "IPv6" { "IPv6" } else { "IPv4" },
             "n" => {
                 let Some(pid) = pid else { continue };
                 // A connection would read `a->b`; listeners never do, but skip them anyway.
@@ -62,21 +94,23 @@ pub fn parse_lsof(text: &str) -> Vec<Listener> {
                     continue;
                 };
                 let host = host.trim_start_matches('[').trim_end_matches(']');
-                let loopback_reachable = host == "*"
-                    || host
-                        .split('%')
+                let addr = if host == "*" {
+                    Some(if family == "IPv6" { V6 } else { V4 })
+                } else {
+                    host.split('%')
                         .next()
                         .and_then(|h| h.parse::<IpAddr>().ok())
-                        .is_some_and(reachable);
-                let l = Listener {
-                    port,
-                    pid,
-                    process: base_name(&process),
-                    loopback_reachable,
+                        .and_then(reachable)
                 };
-                if !out.contains(&l) {
-                    out.push(l);
-                }
+                merge(
+                    &mut out,
+                    Listener {
+                        port,
+                        pid,
+                        process: base_name(&process),
+                        addrs: addr.into_iter().collect(),
+                    },
+                );
             }
             _ => {}
         }
@@ -111,12 +145,15 @@ pub fn parse_proc_net_tcp(text: &str, inode_to_pid: &HashMap<u64, u32>) -> Vec<L
         else {
             continue;
         };
-        out.push(Listener {
-            port,
-            pid,
-            process: String::new(),
-            loopback_reachable: reachable(ip),
-        });
+        merge(
+            &mut out,
+            Listener {
+                port,
+                pid,
+                process: String::new(),
+                addrs: reachable(ip).into_iter().collect(),
+            },
+        );
     }
     out
 }
@@ -181,8 +218,24 @@ impl ProcTree {
     }
 }
 
-/// The ports among `listeners` a session owns: its process tree's, or those of processes whose
-/// folder (`cwd_of`) is inside `session_cwd`. Sorted, one entry per port.
+/// Whether a session (its Claude Code process `session_pid`, its folder `session_cwd`) owns
+/// listener `l`: it runs in the session's process tree, or in a folder (`cwd_of`) inside the
+/// session's.
+fn owns(
+    l: &Listener,
+    tree: &ProcTree,
+    session_pid: Option<u32>,
+    session_cwd: &Path,
+    cwd_of: &impl Fn(u32) -> Option<PathBuf>,
+) -> bool {
+    // A session in `/` (or nowhere) would own every process's port by folder.
+    let by_folder = session_cwd.is_absolute() && session_cwd.parent().is_some();
+    l.loopback_reachable()
+        && (session_pid.is_some_and(|sp| sp != 0 && tree.descends_from(l.pid, sp))
+            || (by_folder && cwd_of(l.pid).is_some_and(|c| c.starts_with(session_cwd))))
+}
+
+/// The ports among `listeners` a session owns ([`owns`]). Sorted, one entry per port.
 pub fn owned_ports(
     listeners: &[Listener],
     tree: &ProcTree,
@@ -190,16 +243,9 @@ pub fn owned_ports(
     session_cwd: &Path,
     cwd_of: impl Fn(u32) -> Option<PathBuf>,
 ) -> Vec<PortInfo> {
-    // A session in `/` (or nowhere) would own every process's port by folder.
-    let by_folder = session_cwd.is_absolute() && session_cwd.parent().is_some();
     let mut ports: BTreeMap<u16, String> = BTreeMap::new();
-    for l in listeners.iter().filter(|l| l.loopback_reachable) {
-        if ports.contains_key(&l.port) {
-            continue;
-        }
-        let owned = session_pid.is_some_and(|sp| sp != 0 && tree.descends_from(l.pid, sp))
-            || (by_folder && cwd_of(l.pid).is_some_and(|c| c.starts_with(session_cwd)));
-        if owned {
+    for l in listeners {
+        if !ports.contains_key(&l.port) && owns(l, tree, session_pid, session_cwd, &cwd_of) {
             ports.insert(l.port, l.process.clone());
         }
     }
@@ -208,6 +254,10 @@ pub fn owned_ports(
         .map(|(port, process)| PortInfo { port, process })
         .collect()
 }
+
+/// The ports the sessions own, each with the loopback addresses a tunnel may connect to: those
+/// an owned listener is reached on, less any another (unowned) process also listens on.
+pub type Owned = BTreeMap<u16, Vec<IpAddr>>;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -237,7 +287,7 @@ pub async fn listeners() -> Vec<Listener> {
     } else {
         run(
             "lsof",
-            &["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn", "+c", "0"],
+            &["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcnt", "+c", "0"],
         )
         .await
         .map(|t| parse_lsof(&t))
@@ -353,7 +403,7 @@ impl Scan {
         let listeners: Vec<Listener> = listeners()
             .await
             .into_iter()
-            .filter(|l| l.loopback_reachable)
+            .filter(Listener::loopback_reachable)
             .collect();
         if listeners.is_empty() {
             return Scan::default();
@@ -375,6 +425,37 @@ impl Scan {
         owned_ports(&self.listeners, &self.tree, session.pid, folder, |p| {
             self.cwds.get(&p).cloned()
         })
+    }
+
+    /// Where tunnels to the ports `sessions` own may connect ([`Owned`]).
+    pub fn owned(&self, sessions: &[SessionInfo], home: &Path) -> Owned {
+        let cwd_of = |p: u32| self.cwds.get(&p).cloned();
+        let mut owned = Owned::new();
+        let mut others: Vec<&Listener> = Vec::new();
+        for l in &self.listeners {
+            let mine = sessions.iter().any(|s| {
+                let folder = session_folder(s, home).unwrap_or(Path::new(""));
+                owns(l, &self.tree, s.pid, folder, &cwd_of)
+            });
+            if mine {
+                let addrs = owned.entry(l.port).or_default();
+                for a in &l.addrs {
+                    if !addrs.contains(a) {
+                        addrs.push(*a);
+                    }
+                }
+            } else {
+                others.push(l);
+            }
+        }
+        // An address another process also listens on could reach that process instead.
+        for l in others {
+            if let Some(addrs) = owned.get_mut(&l.port) {
+                addrs.retain(|a| !l.addrs.contains(a));
+            }
+        }
+        owned.retain(|_, addrs| !addrs.is_empty());
+        owned
     }
 
     /// Fill in every session's ports.
@@ -440,22 +521,16 @@ impl PortWatch {
         scan.assign(sessions, home);
     }
 
-    /// The ports the last listed sessions own, by a scan made now.
-    pub async fn owned_now(&self, home: &Path) -> Vec<u16> {
+    /// The ports the last listed sessions own and where to reach them, by a scan made now.
+    pub async fn owned_now(&self, home: &Path) -> Owned {
         let sessions = self.state().sessions.clone();
         if sessions.is_empty() {
-            return Vec::new();
+            return Owned::new();
         }
         let scan = Scan::now().await;
-        let mut ports: Vec<u16> = sessions
-            .iter()
-            .flat_map(|s| scan.ports_of(s, home))
-            .map(|p| p.port)
-            .collect();
-        ports.sort_unstable();
-        ports.dedup();
+        let owned = scan.owned(&sessions, home);
         self.state().scan = Some((std::time::Instant::now(), scan));
-        ports
+        owned
     }
 }
 
@@ -472,7 +547,7 @@ mod tests {
             port,
             pid,
             process: process.into(),
-            loopback_reachable: true,
+            addrs: vec![V4],
         }
     }
 
@@ -481,7 +556,7 @@ mod tests {
         let got = parse_lsof(LSOF);
         let reachable: Vec<(u16, u32, &str)> = got
             .iter()
-            .filter(|l| l.loopback_reachable)
+            .filter(|l| l.loopback_reachable())
             .map(|l| (l.port, l.pid, l.process.as_str()))
             .collect();
         assert_eq!(
@@ -491,10 +566,65 @@ mod tests {
                 (8000, 4102, "python3"),
                 (5432, 4104, "postgres"),
                 (24678, 4105, "vite dev"),
+                (3000, 4106, "ruby"),
             ]
         );
         // `127.0.0.1:5173` and `[::1]:5173` of one process are one listener.
         assert_eq!(got.iter().filter(|l| l.port == 5173).count(), 1);
+    }
+
+    #[test]
+    fn wildcards_and_loopbacks_keep_their_family() {
+        let got = parse_lsof(LSOF);
+        let addrs = |port: u16| {
+            got.iter()
+                .find(|l| l.port == port)
+                .map(|l| l.addrs.clone())
+                .unwrap()
+        };
+        // One process on both loopbacks: both, merged into one listener.
+        assert_eq!(addrs(5173), [V4, V6]);
+        // `*` as IPv6, and `[::]`: only `::1` (`127.0.0.1` may be another process's).
+        assert_eq!(addrs(8000), [V6]);
+        assert_eq!(addrs(5432), [V6]);
+        // `0.0.0.0`, and `*` as IPv4: only `127.0.0.1`.
+        assert_eq!(addrs(24678), [V4]);
+        assert_eq!(addrs(3000), [V4]);
+    }
+
+    #[test]
+    fn a_tunnel_goes_only_where_the_owned_process_listens() {
+        // claude (100) runs node (101); 200 is someone else's.
+        let tree = ProcTree::parse("100 1\n101 100\n200 1\n");
+        let on = |port: u16, pid: u32, addrs: Vec<IpAddr>| Listener {
+            port,
+            pid,
+            process: "node".into(),
+            addrs,
+        };
+        let session = SessionInfo {
+            cwd: "/w/app".into(),
+            pid: Some(100),
+            ..Default::default()
+        };
+        let owned = |listeners: Vec<Listener>| {
+            Scan {
+                listeners,
+                tree: tree.clone(),
+                cwds: HashMap::new(),
+            }
+            .owned(std::slice::from_ref(&session), Path::new("/home/u"))
+        };
+        // The session's server on [::1]:5173, another process on 127.0.0.1:5173: only ::1.
+        let got = owned(vec![on(5173, 101, vec![V6]), on(5173, 200, vec![V4])]);
+        assert_eq!(got, Owned::from([(5173, vec![V6])]));
+        // The session's server on 0.0.0.0:3000 and another process on 127.0.0.1:3000 (the
+        // more specific bind wins there): nowhere is the session's for sure.
+        let got = owned(vec![on(3000, 101, vec![V4]), on(3000, 200, vec![V4])]);
+        assert!(got.is_empty(), "{got:?}");
+        // Both families its own: both.
+        let got = owned(vec![on(8080, 101, vec![V4, V6])]);
+        assert_eq!(got, Owned::from([(8080, vec![V4, V6])]));
     }
 
     #[test]
@@ -516,14 +646,14 @@ mod tests {
         // out.
         assert_eq!(
             v4.iter()
-                .map(|l| (l.port, l.pid, l.loopback_reachable))
+                .map(|l| (l.port, l.pid, l.loopback_reachable()))
                 .collect::<Vec<_>>(),
             [(5173, 10, true), (8000, 11, true), (48000, 12, false)]
         );
         let v6 = parse_proc_net_tcp(TCP6, &inodes);
         assert_eq!(
             v6.iter()
-                .map(|l| (l.port, l.pid, l.loopback_reachable))
+                .map(|l| (l.port, l.pid, l.loopback_reachable()))
                 .collect::<Vec<_>>(),
             [
                 (5173, 20, true),
@@ -539,7 +669,7 @@ mod tests {
         let got = parse_lsof(LSOF);
         let remote: Vec<u16> = got
             .iter()
-            .filter(|l| !l.loopback_reachable)
+            .filter(|l| !l.loopback_reachable())
             .map(|l| l.port)
             .collect();
         assert_eq!(remote, [49152, 49153]);
@@ -628,7 +758,7 @@ mod tests {
         assert!(
             found
                 .iter()
-                .any(|l| l.port == port && l.pid == me && l.loopback_reachable),
+                .any(|l| l.port == port && l.pid == me && l.addrs.contains(&V4)),
             "port {port} not among {} listeners",
             found.len()
         );

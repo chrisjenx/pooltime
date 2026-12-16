@@ -2,7 +2,7 @@
 //! dial the server's websocket and pipe bytes both ways. Each tunnel runs in its own task; a
 //! failure never touches the command or report loops.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use super::client::Dialer;
+use super::discover::Owned;
 use crate::fleet::agent::config::AgentConfig;
 
 /// How long connecting to the local port may take.
@@ -24,14 +25,23 @@ const SERVER_SILENT: Duration = Duration::from_secs(60);
 /// Bytes read from the local port per frame.
 const CHUNK: usize = 16 << 10;
 
-/// Whether this agent may open `port`: tunnels are on, and a session here owns the port
-/// (`owned`, from a discovery made now) or `any_port` is asked for and allowed here.
-pub fn check(cfg: &AgentConfig, port: u16, any_port: bool, owned: &[u16]) -> anyhow::Result<()> {
+/// Where this agent may connect for `port`: tunnels are on, and a session here owns the port
+/// (`owned`, from a recent discovery: only the addresses its own listener is on), or
+/// `any_port` is asked for and allowed here (either loopback).
+pub fn check(
+    cfg: &AgentConfig,
+    port: u16,
+    any_port: bool,
+    owned: &Owned,
+) -> anyhow::Result<Vec<IpAddr>> {
     if !cfg.tunnel.enabled {
         bail!("port tunnels are off on {}", cfg.machine);
     }
-    if owned.contains(&port) || (any_port && cfg.tunnel.any_port) {
-        return Ok(());
+    if let Some(addrs) = owned.get(&port) {
+        return Ok(addrs.clone());
+    }
+    if any_port && cfg.tunnel.any_port {
+        return Ok(vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]);
     }
     if any_port {
         bail!(
@@ -42,10 +52,14 @@ pub fn check(cfg: &AgentConfig, port: u16, any_port: bool, owned: &[u16]) -> any
     bail!("no session on {} listens on port {port} now", cfg.machine)
 }
 
-/// Connect to `port` on loopback: `127.0.0.1`, then `[::1]`.
-pub async fn connect_local(port: u16, machine: &str) -> anyhow::Result<TcpStream> {
-    for ip in [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()] {
-        let addr = SocketAddr::new(ip, port);
+/// Connect to `port` on the first of `addrs` (loopback addresses) that answers.
+pub async fn connect_local(
+    port: u16,
+    addrs: &[IpAddr],
+    machine: &str,
+) -> anyhow::Result<TcpStream> {
+    for ip in addrs {
+        let addr = SocketAddr::new(*ip, port);
         if let Ok(Ok(s)) = tokio::time::timeout(LOCAL_CONNECT, TcpStream::connect(addr)).await {
             let _ = s.set_nodelay(true);
             return Ok(s);
@@ -125,10 +139,10 @@ pub async fn open(
     id: &str,
     port: u16,
     any_port: bool,
-    owned: &[u16],
+    owned: &Owned,
 ) -> anyhow::Result<()> {
-    check(cfg, port, any_port, owned)?;
-    let tcp = connect_local(port, &cfg.machine).await?;
+    let addrs = check(cfg, port, any_port, owned)?;
+    let tcp = connect_local(port, &addrs, &cfg.machine).await?;
     let ws = dialer
         .dial(&format!("/fleet/v1/tunnels/{id}/agent"))
         .await?;
@@ -172,6 +186,14 @@ mod tests {
         .unwrap()
     }
 
+    fn v4() -> Vec<IpAddr> {
+        vec![Ipv4Addr::LOCALHOST.into()]
+    }
+
+    fn owning(port: u16) -> Owned {
+        Owned::from([(port, v4())])
+    }
+
     async fn no_accept(l: &TcpListener) {
         let got = tokio::time::timeout(Duration::from_millis(300), l.accept()).await;
         assert!(got.is_err(), "the port was connected to");
@@ -182,18 +204,32 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
         // The server still lists the port, but no session here owns it now.
-        let e = open(&cfg(true, false), &dialer(), "t1", port, false, &[port + 1])
-            .await
-            .unwrap_err();
+        let e = open(
+            &cfg(true, false),
+            &dialer(),
+            "t1",
+            port,
+            false,
+            &owning(port + 1),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             e.to_string(),
             format!("no session on laptop listens on port {port} now")
         );
         no_accept(&l).await;
         // Tunnels off: refused whatever is owned.
-        let e = open(&cfg(false, true), &dialer(), "t1", port, true, &[port])
-            .await
-            .unwrap_err();
+        let e = open(
+            &cfg(false, true),
+            &dialer(),
+            "t1",
+            port,
+            true,
+            &owning(port),
+        )
+        .await
+        .unwrap_err();
         assert!(e.to_string().contains("off"), "{e}");
         no_accept(&l).await;
     }
@@ -202,14 +238,21 @@ mod tests {
     async fn refuses_any_port_when_config_disallows() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
-        let e = open(&cfg(true, false), &dialer(), "t1", port, true, &[])
-            .await
-            .unwrap_err();
+        let e = open(
+            &cfg(true, false),
+            &dialer(),
+            "t1",
+            port,
+            true,
+            &Owned::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(e.to_string().contains("any_port is off"), "{e}");
         no_accept(&l).await;
-        assert!(check(&cfg(true, true), port, true, &[]).is_ok());
+        assert!(check(&cfg(true, true), port, true, &Owned::new()).is_ok());
         // A config allowing any port still needs the view to ask for it.
-        assert!(check(&cfg(true, true), port, false, &[]).is_err());
+        assert!(check(&cfg(true, true), port, false, &Owned::new()).is_err());
     }
 
     #[tokio::test]
@@ -218,9 +261,16 @@ mod tests {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        let e = open(&cfg(true, false), &dialer(), "t1", port, false, &[port])
-            .await
-            .unwrap_err();
+        let e = open(
+            &cfg(true, false),
+            &dialer(),
+            "t1",
+            port,
+            false,
+            &owning(port),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             e.to_string(),
             format!("nothing is listening on {port} on laptop")
@@ -228,16 +278,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ipv6_only_server_is_reached() {
-        let Ok(l) = TcpListener::bind("[::1]:0").await else {
+    async fn the_owned_listener_is_reached_not_another_on_the_other_family() {
+        // The session's dev server on [::1]:p; another process holds 127.0.0.1:p.
+        let Ok(owned) = TcpListener::bind("[::1]:0").await else {
             return; // No IPv6 loopback here.
         };
-        let port = l.local_addr().unwrap().port();
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+        let port = owned.local_addr().unwrap().port();
+        let Ok(other) = TcpListener::bind(("127.0.0.1", port)).await else {
             return; // Something else holds the IPv4 side.
-        }
-        let s = connect_local(port, "laptop").await.unwrap();
-        assert!(s.peer_addr().unwrap().is_ipv6());
+        };
+        let at = Owned::from([(port, vec![IpAddr::from(Ipv6Addr::LOCALHOST)])]);
+        // The dial to the server fails (nothing there); the local connection came first.
+        let e = open(&cfg(true, false), &dialer(), "t1", port, false, &at).await;
+        assert!(e.is_err());
+        let got = tokio::time::timeout(Duration::from_secs(5), owned.accept()).await;
+        assert!(got.is_ok(), "the owned listener was not reached");
+        no_accept(&other).await;
+        // Asked for any port (allowed here), either loopback will do.
+        let s = connect_local(
+            port,
+            &check(&cfg(true, true), port, true, &Owned::new()).unwrap(),
+            "laptop",
+        )
+        .await
+        .unwrap();
+        assert!(s.peer_addr().unwrap().is_ipv4());
     }
 
     /// A websocket pair over loopback: (the agent's client side, the server's side).
@@ -259,7 +324,7 @@ mod tests {
     async fn local_pair() -> (TcpStream, TcpStream) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
-        let ours = connect_local(port, "laptop").await.unwrap();
+        let ours = connect_local(port, &v4(), "laptop").await.unwrap();
         let (theirs, _) = l.accept().await.unwrap();
         (ours, theirs)
     }
