@@ -8,10 +8,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventK
 
 use super::input::Input;
 use super::model::{
-    command_suggestions, entries, mention_suggestions, pick_repo, word_at, Entry, Filter, GroupKey,
-    Head, NewSession, RowId, Suggestion, Targets, ViewMode,
+    command_suggestions, entries, file_suggestions, mention_suggestions, pick_repo, session_repo,
+    word_at, Entry, Filter, GroupKey, Head, NewSession, RowId, Suggestion, Targets, ViewMode,
 };
-use crate::fleet::proto::{FleetSession, SessionInfo, Snapshot};
+use crate::fleet::proto::{capability, FleetSession, SessionInfo, Snapshot};
 use crate::util::now_ms;
 
 const STATUS_SHOWN: Duration = Duration::from_secs(6);
@@ -43,6 +43,13 @@ const STARTING_MAX: Duration = Duration::from_secs(90);
 /// How far another machine's clock may be behind this one's, for a new session's `created_at`.
 const CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
 const EXIT_COMMANDS: [&str; 2] = ["/exit", "/quit"];
+/// How long an `@` word in the reply stays unchanged before its files are asked for, so a
+/// typing burst asks once.
+const FILES_WAIT: Duration = Duration::from_millis(120);
+/// File answers kept (by session and query) before they are all dropped.
+const FILES_KEPT: usize = 64;
+/// File completions offered at most.
+const FILES_SHOWN: usize = 50;
 
 /// A string reply from the terminal that crossterm surfaced as keys: `ESC P` (DCS) and `ESC ]`
 /// (OSC) arrive as Alt+`P` / Alt+`]`, the body as plain characters, and the `ESC \` terminator
@@ -230,6 +237,15 @@ fn keep_pending<T: Clone, V: PartialEq + From<T>>(
     });
 }
 
+/// `@` file completions for the reply: the machines' answers by (session, query), what was asked,
+/// and the `@` word typed last with when it was typed.
+#[derive(Default)]
+struct FileLookups {
+    answers: HashMap<(String, String), Vec<String>>,
+    asked: HashSet<(String, String)>,
+    typed: Option<((String, String), Instant)>,
+}
+
 /// Changes shown before the fleet reports them, each until a snapshot agrees or `GRACE` ends.
 #[derive(Default)]
 struct Pending {
@@ -315,6 +331,7 @@ pub struct App {
     /// A new session (machine, job) to select once a snapshot lists it.
     pending_select: Option<Awaited>,
     swallow: Option<Swallow>,
+    files: FileLookups,
 }
 
 impl App {
@@ -363,6 +380,7 @@ impl App {
             next_ref: 1,
             pending_select: None,
             swallow: None,
+            files: FileLookups::default(),
         }
     }
 
@@ -972,7 +990,21 @@ impl App {
         if self.renaming.is_some() {
             return self.rename_key(key, now);
         }
+        let peeking = self.peek;
+        let action = self.key_in_view(key, now, second_esc);
+        if self.peek != peeking {
+            // The prompt and the reply each start with their own completions.
+            self.sugg_dismissed = None;
+            self.sugg_index = 0;
+        }
+        action
+    }
+
+    fn key_in_view(&mut self, key: KeyEvent, now: Instant, second_esc: bool) -> Action {
         if self.peek {
+            if let Some(a) = self.suggestion_key(key) {
+                return a;
+            }
             if let Some(a) = self.peek_key(key, now) {
                 return a;
             }
@@ -1126,11 +1158,15 @@ impl App {
         Action::None
     }
 
-    /// Completions for the word being typed into the prompt: `@repo`, `@machine`, and a leading
-    /// `/command` for where the session will run.
+    /// Completions for the word being typed: in the prompt `@repo`, `@machine`, and a leading
+    /// `/command` for where the session will run; in the peek box's reply, as in that session's
+    /// own prompt, `@file` of its folder and a leading `/command` of its machine and repo.
     pub fn suggestions(&self) -> Vec<Suggestion> {
-        if self.finding || self.peek || self.renaming.is_some() {
+        if self.finding || self.renaming.is_some() {
             return Vec::new();
+        }
+        if self.peek {
+            return self.reply_suggestions();
         }
         let (start, word) = word_at(&self.input.text, self.input.cursor);
         if self.sugg_dismissed.as_deref() == Some(word.as_str()) {
@@ -1149,6 +1185,109 @@ impl App {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// The reply's completions ([`Self::suggestions`]).
+    fn reply_suggestions(&self) -> Vec<Suggestion> {
+        let Some(s) = self.selected_session() else {
+            return Vec::new();
+        };
+        let (start, word) = word_at(&self.reply.text, self.reply.cursor);
+        if self.sugg_dismissed.as_deref() == Some(word.as_str()) {
+            return Vec::new();
+        }
+        if word.starts_with('@') {
+            return match self.reply_file_query() {
+                Some((id, query)) => self.file_list(&id, &query),
+                None => Vec::new(),
+            };
+        }
+        match word.strip_prefix('/') {
+            // Claude Code runs a command only as the message's first word.
+            Some(prefix) if self.reply.text.chars().take(start).all(char::is_whitespace) => {
+                let repo = session_repo(&self.snap, s);
+                command_suggestions(&self.snap, Some(&s.machine), repo.as_deref(), prefix)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The session the reply goes to and the `@` word being typed in it (without the `@` or an
+    /// opening quote), when that session's machine lists files.
+    fn reply_file_query(&self) -> Option<(String, String)> {
+        if !self.peek || self.finding || self.renaming.is_some() {
+            return None;
+        }
+        let s = self.selected_session()?;
+        if is_starting(&s.info.session_id) {
+            return None;
+        }
+        let (_, word) = word_at(&self.reply.text, self.reply.cursor);
+        if self.sugg_dismissed.as_deref() == Some(word.as_str()) {
+            return None;
+        }
+        let query = word.strip_prefix('@')?.trim_start_matches('"');
+        let lists = self.snap.machines.iter().any(|m| {
+            m.name == s.machine && m.capabilities.iter().any(|c| c == capability::LIST_FILES)
+        });
+        lists.then(|| (s.info.session_id.clone(), query.to_owned()))
+    }
+
+    /// The files answered for `query` in session `id`; until that answer is in, those of the
+    /// longest query it extends that has one, narrowed to `query`. Answers to other queries
+    /// never show.
+    fn file_list(&self, id: &str, query: &str) -> Vec<Suggestion> {
+        let answers = &self.files.answers;
+        let files = answers.get(&(id.to_owned(), query.to_owned())).or_else(|| {
+            answers
+                .iter()
+                .filter(|((sid, q), _)| sid == id && query.starts_with(q.as_str()))
+                .max_by_key(|((_, q), _)| q.len())
+                .map(|(_, files)| files)
+        });
+        let mut list = files
+            .map(|f| file_suggestions(f, query))
+            .unwrap_or_default();
+        list.truncate(FILES_SHOWN);
+        list
+    }
+
+    /// A file lookup for the reply's `@` word to send now, as (session id, query): once the word
+    /// has stayed the same for [`FILES_WAIT`], and only once per session and query. The event
+    /// loop asks each turn and hands the answer to [`Self::files_answered`].
+    pub fn files_wanted(&mut self, now: Instant) -> Option<(String, String)> {
+        let Some(want) = self.reply_file_query() else {
+            self.files.typed = None;
+            return None;
+        };
+        if self.files.asked.contains(&want) {
+            return None;
+        }
+        match &self.files.typed {
+            Some((typed, at)) if *typed == want => {
+                if now.duration_since(*at) < FILES_WAIT {
+                    return None;
+                }
+            }
+            _ => {
+                self.files.typed = Some((want, now));
+                return None;
+            }
+        }
+        self.files.typed = None;
+        self.files.asked.insert(want.clone());
+        Some(want)
+    }
+
+    /// The files session `session_id`'s machine listed for `query` (none when it could not).
+    pub fn files_answered(&mut self, session_id: String, query: String, files: Vec<String>) {
+        if self.files.answers.len() >= FILES_KEPT {
+            self.files.answers.clear();
+            self.files.asked.clear();
+        }
+        let key = (session_id, query);
+        self.files.asked.insert(key.clone());
+        self.files.answers.insert(key, files);
     }
 
     /// Whether the text before byte `start` of the input is empty or only `@machine`/`@repo`
@@ -1172,25 +1311,30 @@ impl App {
             return None;
         }
         let n = list.len();
+        let input = if self.peek {
+            &mut self.reply
+        } else {
+            &mut self.input
+        };
         match key.code {
             KeyCode::Up => self.sugg_index = (self.sugg_index + n - 1) % n,
             KeyCode::Down => self.sugg_index = (self.sugg_index + 1) % n,
             KeyCode::Tab | KeyCode::Enter => {
                 let pick = &list[self.sugg_index.min(n - 1)];
-                let (start, word) = word_at(&self.input.text, self.input.cursor);
+                let (start, word) = word_at(&input.text, input.cursor);
                 if key.code == KeyCode::Enter && word == pick.text {
                     return None;
                 }
-                let chars: Vec<char> = self.input.text.chars().collect();
+                let chars: Vec<char> = input.text.chars().collect();
                 let before: String = chars[..start].iter().collect();
-                let after: String = chars[self.input.cursor.min(chars.len())..].iter().collect();
+                let after: String = chars[input.cursor.min(chars.len())..].iter().collect();
                 let after = after.trim_start();
-                self.input.set(&format!("{before}{} {after}", pick.text));
-                self.input.cursor = before.chars().count() + pick.text.chars().count() + 1;
+                input.set(&format!("{before}{} {after}", pick.text));
+                input.cursor = before.chars().count() + pick.text.chars().count() + 1;
                 self.sugg_index = 0;
             }
             KeyCode::Esc => {
-                self.sugg_dismissed = Some(word_at(&self.input.text, self.input.cursor).1);
+                self.sugg_dismissed = Some(word_at(&input.text, input.cursor).1);
                 self.sugg_index = 0;
             }
             _ => {
@@ -2604,6 +2748,159 @@ mod tests {
         assert_eq!(a.suggestions()[0].text, "/compact");
         a.input.set("@nobody /c");
         assert!(a.suggestions().is_empty());
+    }
+
+    /// The app with the peek box open on session 1 (machine a, folder `/r/app`), machine a
+    /// listing files and both machines holding commands and skills.
+    fn peeking() -> App {
+        use crate::fleet::proto::CommandInfo;
+        let cmd = |name: &str, kind: &str, repo: Option<&str>| CommandInfo {
+            name: name.into(),
+            kind: kind.into(),
+            description: format!("{name} it"),
+            repo: repo.map(Into::into),
+        };
+        let mut a = app();
+        let mut snap = a.snap.clone();
+        snap.machines[0].repos[0].path = "/r/app".into();
+        snap.machines[0].capabilities.push("list_files".into());
+        snap.machines[0].resources.commands = vec![
+            cmd("deploy", "command", Some("app")),
+            cmd("tidy", "skill", None),
+            cmd("other-repo", "command", Some("web")),
+        ];
+        snap.machines[1].resources.commands = vec![cmd("tidy-b", "skill", None)];
+        snap.sessions[0].info.project_dir = "/r/app".into();
+        a.set_snapshot(snap);
+        a.select(&RowId::session("1"));
+        a.handle_key(key(KeyCode::Char(' ')), Instant::now());
+        assert!(a.peek);
+        a
+    }
+
+    fn texts(a: &App) -> Vec<String> {
+        a.suggestions().into_iter().map(|s| s.text).collect()
+    }
+
+    #[test]
+    fn slash_in_the_reply_offers_the_sessions_commands_and_skills() {
+        let (mut a, now) = (peeking(), Instant::now());
+        type_text(&mut a, "/", now);
+        let s = texts(&a);
+        assert!(s.contains(&"/deploy".to_owned()), "its repo's: {s:?}");
+        assert!(
+            s.contains(&"/tidy".to_owned()),
+            "its machine's skill: {s:?}"
+        );
+        assert!(!s.contains(&"/tidy-b".to_owned()), "not another machine's");
+        assert!(!s.contains(&"/other-repo".to_owned()), "not another repo's");
+        type_text(&mut a, "tid", now);
+        assert_eq!(texts(&a), ["/tidy"]);
+        assert_eq!(a.suggestions()[0].detail, "skill · tidy it");
+        a.handle_key(key(KeyCode::Tab), now);
+        assert_eq!(a.reply.text, "/tidy ");
+        assert!(a.peek && a.input.is_empty(), "the reply, not the prompt");
+        assert!(a.suggestions().is_empty());
+        // Not the first word: no list.
+        type_text(&mut a, "now /c", now);
+        assert!(a.suggestions().is_empty());
+        assert_eq!(a.files_wanted(now), None);
+    }
+
+    #[test]
+    fn at_in_the_reply_asks_for_the_sessions_files_and_offers_them() {
+        let (mut a, now) = (peeking(), Instant::now());
+        type_text(&mut a, "look at @sr", now);
+        assert!(a.suggestions().is_empty(), "no repos or machines");
+        assert_eq!(a.files_wanted(now), None, "waits for the typing to settle");
+        let later = now + FILES_WAIT;
+        assert_eq!(a.files_wanted(later), Some(("1".into(), "sr".into())));
+        assert_eq!(a.files_wanted(later), None, "asked once");
+        type_text(&mut a, "c", later);
+        assert_eq!(a.files_wanted(later), None);
+        let later = later + FILES_WAIT;
+        assert_eq!(a.files_wanted(later), Some(("1".into(), "src".into())));
+        // The newer query's answer shows; the older one's, arriving after, changes nothing.
+        a.files_answered("1".into(), "src".into(), vec!["src/main.rs".into()]);
+        a.files_answered(
+            "1".into(),
+            "sr".into(),
+            vec!["src/main.rs".into(), "src/old.rs".into()],
+        );
+        assert_eq!(texts(&a), ["@src/main.rs"]);
+        assert_eq!(a.suggestions()[0].detail, "file");
+        a.handle_key(key(KeyCode::Tab), later);
+        assert_eq!(a.reply.text, "look at @src/main.rs ");
+        assert!(a.suggestions().is_empty());
+        // A path with a space is quoted, as Claude Code reads it.
+        type_text(&mut a, "@my", later);
+        a.files_answered("1".into(), "my".into(), vec!["my notes.md".into()]);
+        a.handle_key(key(KeyCode::Enter), later);
+        assert_eq!(a.reply.text, "look at @src/main.rs @\"my notes.md\" ");
+    }
+
+    #[test]
+    fn an_older_answer_narrows_until_the_newer_one_is_in() {
+        let (mut a, now) = (peeking(), Instant::now());
+        type_text(&mut a, "@ma", now);
+        a.files_answered(
+            "1".into(),
+            "ma".into(),
+            vec!["main.rs".into(), "map.rs".into()],
+        );
+        type_text(&mut a, "i", now);
+        assert_eq!(texts(&a), ["@main.rs"], "map.rs does not hold `mai`");
+    }
+
+    #[test]
+    fn a_machine_without_file_listing_gets_no_at_list_and_no_request() {
+        let (mut a, now) = (peeking(), Instant::now());
+        let mut snap = a.snap.clone();
+        snap.machines[0].capabilities.retain(|c| c != "list_files");
+        a.set_snapshot(snap);
+        type_text(&mut a, "@sr", now);
+        assert_eq!(a.files_wanted(now), None);
+        assert_eq!(a.files_wanted(now + FILES_WAIT * 2), None);
+        assert!(a.suggestions().is_empty());
+    }
+
+    #[test]
+    fn esc_dismisses_the_reply_list_then_closes_the_peek() {
+        let (mut a, now) = (peeking(), Instant::now());
+        type_text(&mut a, "/tid", now);
+        assert!(!a.suggestions().is_empty());
+        a.handle_key(key(KeyCode::Esc), now);
+        assert!(a.peek, "the list goes, the peek stays");
+        assert!(a.suggestions().is_empty());
+        assert_eq!(a.reply.text, "/tid");
+        a.handle_key(key(KeyCode::Esc), now);
+        assert!(!a.peek);
+        // Back in the prompt, `@` still offers repos and machines.
+        type_text(&mut a, "@", now);
+        assert_eq!(texts(&a), ["@app", "@a", "@b"]);
+        assert_eq!(a.files_wanted(now + FILES_WAIT * 2), None);
+    }
+
+    #[test]
+    fn enter_without_a_list_sends_the_reply_and_space_still_closes() {
+        let (mut a, now) = (peeking(), Instant::now());
+        type_text(&mut a, "go on", now);
+        assert!(a.suggestions().is_empty());
+        match a.handle_key(key(KeyCode::Enter), now) {
+            Action::Reply(s, text, _) => {
+                assert_eq!(s.info.session_id, "1");
+                assert_eq!(text, "go on");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Enter on a command typed out in full sends it.
+        type_text(&mut a, "/tidy", now);
+        assert!(matches!(
+            a.handle_key(key(KeyCode::Enter), now),
+            Action::Reply(..)
+        ));
+        a.handle_key(key(KeyCode::Char(' ')), now);
+        assert!(!a.peek, "space on an empty reply closes the peek");
     }
 
     #[test]

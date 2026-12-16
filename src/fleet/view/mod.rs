@@ -63,6 +63,13 @@ enum Msg {
         /// Machine and job of a new session to select once it is listed, and whether to open it.
         open: Option<(String, String, bool)>,
     },
+    /// Files of a session's folder for the reply's `@` word `query` (none when they could not
+    /// be listed).
+    Files {
+        session_id: String,
+        query: String,
+        files: Vec<String>,
+    },
     /// The answer to the start `client_ref`: the new session, none when it did not start.
     Started {
         client_ref: String,
@@ -263,6 +270,20 @@ fn ui_loop(
         }
         let now = Instant::now();
         drain(&mut app, &rx, now);
+        if let Some((session_id, query)) = app.files_wanted(now) {
+            let (c, tx) = (client.clone(), tx.clone());
+            rt.spawn(async move {
+                let files = c.files(&session_id, &query).await.unwrap_or_else(|e| {
+                    relay::debug_log(&format!("files for an @ mention: {e:#}"));
+                    Vec::new()
+                });
+                let _ = tx.send(Msg::Files {
+                    session_id,
+                    query,
+                    files,
+                });
+            });
+        }
 
         let mut attach = app.take_pending_attach(now);
         match action {
@@ -537,6 +558,11 @@ fn drain(app: &mut App, rx: &Receiver<Msg>, now: Instant) {
                     None => {}
                 }
             }
+            Msg::Files {
+                session_id,
+                query,
+                files,
+            } => app.files_answered(session_id, query, files),
             Msg::Started {
                 client_ref,
                 text,
