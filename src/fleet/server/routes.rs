@@ -460,6 +460,9 @@ struct DispatchRequest {
     /// The view's id for this start, echoed in the new session's row (`SessionInfo::client_ref`).
     #[serde(default)]
     client_ref: Option<String>,
+    /// The Claude Code profile to start in; absent means the machine's default.
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 async fn dispatch(
@@ -483,7 +486,11 @@ async fn dispatch(
     }
     let (machine, repo) = {
         let mut reg = state.registry();
-        let needs = if req.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+        let profile = req.profile.as_deref().is_some_and(|p| !p.trim().is_empty());
+        let needs = if profile {
+            // An older agent would quietly start it in its default profile.
+            capability::PROFILES
+        } else if req.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
             // An older agent would quietly start it on its default model.
             capability::MODEL
         } else if req.images.is_empty() {
@@ -504,6 +511,7 @@ async fn dispatch(
         images: req.images,
         model: req.model.filter(|m| !m.trim().is_empty()),
         client_ref: req.client_ref,
+        profile: req.profile.filter(|p| !p.trim().is_empty()),
     };
     run_command(&state, machine, command).await
 }

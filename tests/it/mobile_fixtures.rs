@@ -144,6 +144,7 @@ fn snapshot() -> Snapshot {
             share: None,
         },
         pooltime_version: Some("1.4.0".into()),
+        profiles: vec![],
     };
     let mini2 = MachineInfo {
         name: "mini-2".into(),
@@ -157,6 +158,7 @@ fn snapshot() -> Snapshot {
         },
         capabilities: vec![capability::DISPATCH.into(), capability::STOP.into()],
         pooltime_version: Some("1.3.2".into()),
+        profiles: vec![],
         ..MachineInfo::default()
     };
 
@@ -319,6 +321,8 @@ fn snapshot() -> Snapshot {
             working, blocked, done, failed, stopped, pinned, ordered, remote, degraded, future,
             scheduled, background, idle,
         ],
+        // As an older server sends it: the fixture predates server capabilities.
+        server_capabilities: vec![],
     }
 }
 
@@ -429,6 +433,19 @@ fn transcript_fixtures() {
     };
     check("transcript_page.json", &pretty(&page));
     check("transcript_push.json", &pretty(&push));
+}
+
+/// A page with messages queued while Claude worked and a compaction (its boundary and summary).
+#[test]
+fn transcript_queued_compact_fixture() {
+    use pooltime::fleet::claude::transcript::{page_after, sample};
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir
+        .path()
+        .join("00000000-0000-4000-8000-000000000002.jsonl");
+    std::fs::write(&main, sample::jsonl(&sample::queued_and_compacted())).unwrap();
+    let page = page_after(&main, 0, None, None).unwrap();
+    check("transcript_queued_compact.json", &pretty(&page));
 }
 
 /// `GET /fleet/v1/push` with the Android Firebase identifiers set.

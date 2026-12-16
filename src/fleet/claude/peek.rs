@@ -65,7 +65,7 @@ impl ClaudeCli {
         })
         .await?;
         peek.session_id = session_id.to_owned();
-        peek.attached = attached(&job_id, session_id).await;
+        peek.attached = attached(&self.resolved_config_dir(), &job_id, session_id).await;
         Ok(peek)
     }
 }
@@ -360,21 +360,57 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     }
 }
 
-/// Whether a `claude attach` for this job (or session) runs on this machine: a terminal, or a
-/// fleet view over ssh, has the session open.
-async fn attached(job_id: &str, session_id: &str) -> bool {
+/// Whether a `claude attach` for this job (or session) of the profile in `config_dir` runs on
+/// this machine: a terminal, or a fleet view over ssh, has the session open. Job ids are only
+/// unique within a profile, so a job id matches only an attach running in this profile (per
+/// its `CLAUDE_CONFIG_DIR`, `~/.claude` without one); a session id matches anywhere.
+async fn attached(config_dir: &Path, job_id: &str, session_id: &str) -> bool {
+    // `e`: each command line followed by its environment (only this user's processes).
     let out = tokio::process::Command::new("ps")
-        .args(["-axo", "command"])
+        .args(["axeww", "-o", "command"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
+    let default = crate::config::home_dir()
+        .unwrap_or_default()
+        .join(".claude");
     match tokio::time::timeout(std::time::Duration::from_secs(5), out).await {
-        Ok(Ok(o)) => attach_targets(&String::from_utf8_lossy(&o.stdout))
-            .iter()
-            .any(|t| t == job_id || t == session_id),
+        Ok(Ok(o)) => attached_in(
+            &String::from_utf8_lossy(&o.stdout),
+            config_dir,
+            &default,
+            job_id,
+            session_id,
+        ),
         _ => false,
     }
+}
+
+/// [`attached`] on `ps axeww -o command` output.
+fn attached_in(
+    ps: &str,
+    config_dir: &Path,
+    default_dir: &Path,
+    job_id: &str,
+    session_id: &str,
+) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('/').to_owned();
+    let ours = norm(config_dir);
+    ps.lines().any(|line| {
+        let Some(target) = attach_targets(line).into_iter().next() else {
+            return false;
+        };
+        if target == session_id {
+            return true;
+        }
+        let dir = line
+            .split_whitespace()
+            .filter_map(|w| w.strip_prefix("CLAUDE_CONFIG_DIR="))
+            .rfind(|d| !d.is_empty())
+            .map_or_else(|| norm(default_dir), |d| norm(Path::new(d)));
+        target == job_id && dir == ours
+    })
 }
 
 /// The targets of every `… claude … attach <target>` command line in `ps` output.
@@ -535,6 +571,27 @@ mod tests {
     fn garbage_lines_are_ignored() {
         let p = parse("not json\n{\"type\":7}\n", 12);
         assert_eq!(p, Peek::default());
+    }
+
+    #[test]
+    fn attached_matches_a_job_only_in_its_own_profile() {
+        let (a, b) = (Path::new("/h/.claude-a"), Path::new("/h/.claude-b"));
+        let default = Path::new("/h/.claude");
+        // `ps axeww` lines: the command, then its environment.
+        let ps = "node /opt/bin/claude attach ab12 PATH=/bin CLAUDE_CONFIG_DIR=/h/.claude-a/\n\
+                  node /opt/bin/claude attach cd34 PATH=/bin\n\
+                  node /opt/bin/claude attach 5e55-full-session-id HOME=/h CLAUDE_CONFIG_DIR=/h/.claude-b\n";
+        assert!(attached_in(ps, a, default, "ab12", "s-1"));
+        assert!(
+            !attached_in(ps, b, default, "ab12", "s-1"),
+            "same job id, other profile"
+        );
+        // No CLAUDE_CONFIG_DIR: the default profile.
+        assert!(attached_in(ps, default, default, "cd34", "s-2"));
+        assert!(!attached_in(ps, a, default, "cd34", "s-2"));
+        // A session id is unique: it matches whatever the dir.
+        assert!(attached_in(ps, a, default, "zz99", "5e55-full-session-id"));
+        assert!(!attached_in(ps, a, default, "zz99", "s-3"));
     }
 
     #[test]

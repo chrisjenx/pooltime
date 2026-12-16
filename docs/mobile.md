@@ -106,11 +106,12 @@ are refused ("refused: sensitive file"), by the agent and by the app before it a
 a page with its stylesheets, images and fonts inlined, but only files inside the page's own folder
 (not dotfiles, not secrets, not absolute paths elsewhere), and nothing loaded from the network.
 Scripts stay off by default. A page that has scripts (a `<script>`, an `on…=` handler or a
-`javascript:` link) shows a banner above it, "This page uses scripts — they're off.", with **Run
-scripts** (this page) and **Always for** *machine* (that machine's pages open with their scripts
-running from then on). A page running its scripts shows a **Scripts on** chip that switches them
-off for that page; Settings lists the machines whose pages always run them, each with a switch to
-stop, and leaving the fleet forgets them. The menu's "Run the page's scripts" still works. Running
+`javascript:` link) shows a small **Scripts off · Run** pill over the top of the page; it fades
+after about 4 seconds and takes no room, and tapping it runs that page's scripts. The ⋮ menu has
+**Run scripts** / **Stop scripts** for the page and, while they are off, **Always run scripts on**
+*machine* (that machine's pages open with their scripts running from then on). Nothing stays on
+screen while scripts run. Settings lists the machines whose pages always run them, each with a
+switch to stop, and leaving the fleet forgets them. Running
 scripts changes nothing else: nothing is loaded from the network, only inline scripts run, and
 while they run, a web link the page opens is shown in full and opens only after you confirm (a
 script could write what it read into it). WebRTC is switched off for the page's scripts as far as
@@ -290,6 +291,18 @@ each), the only input path the phone has. When Claude instead lists a few option
 and ends by asking which, they show as chips over the composer; a tap puts the option in the reply
 to send as it is or with more words. Code blocks, diffs and command output keep their lines whole
 and scroll sideways.
+
+A message sent while Claude works is queued by Claude Code and handed over mid-turn, usually with
+the next tool result, not as a turn of its own. The phone shows it as your message where Claude
+got it, with a small "queued" under it (the same for a message typed in the terminal). A reply sent
+from the phone shows at once at the end of the conversation, lighter and outlined, "queued ·
+waiting for Claude" while the session works ("sending…" otherwise), and becomes the normal bubble
+once the transcript has it. A failed send takes it back and keeps the draft. A queued message is
+not a rewind point.
+
+A compaction (`/compact` or automatic) is one row like a tool call, as in the terminal: "Conversation
+compacted", auto or manual and the tokens before and after (`auto · 167.8k → 12.4k`). Tap it for
+the summary Claude Code wrote, as markdown; it never shows as your message.
 
 A session (Android): a waiting question, back-to-back tool calls folded into one row (tap to
 expand), a linked file, a new session, and in dark; and on iOS, streaming in:

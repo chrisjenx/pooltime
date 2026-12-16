@@ -12,7 +12,7 @@ use serde_json::Value;
 pub const DEFAULT_PAGE: u32 = 60;
 pub const MAX_PAGE: u32 = 200;
 
-/// One user or assistant message.
+/// One user or assistant message, or a compaction (role `system`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TranscriptEntry {
@@ -22,7 +22,7 @@ pub struct TranscriptEntry {
     /// ISO 8601, as Claude Code wrote it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
-    /// `user` or `assistant`.
+    /// `user`, `assistant`, or `system` (only for a [`Self::compact`] entry).
     pub role: String,
     /// The subagent whose transcript this entry is from; `None` for the session itself.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,6 +38,32 @@ pub struct TranscriptEntry {
     /// notifications, which tell a view a background task has finished.
     #[serde(skip_serializing_if = "is_false")]
     pub meta: bool,
+    /// A message the user sent while Claude was working: Claude Code queued it and handed it to
+    /// Claude in the middle of the turn (with a tool result), not as a turn of its own.
+    #[serde(skip_serializing_if = "is_false")]
+    pub queued: bool,
+    /// The summary Claude Code wrote of the conversation before a compaction (a user row, but
+    /// not the user's words).
+    #[serde(skip_serializing_if = "is_false")]
+    pub compact_summary: bool,
+    /// A compaction (`/compact` or automatic): an entry with role `system` and no blocks, where
+    /// the conversation was compacted. Its summary follows as a [`Self::compact_summary`] entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact: Option<Compaction>,
+}
+
+/// What Claude Code recorded about a compaction.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Compaction {
+    /// `auto` or `manual`, when it says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    /// The conversation's size in tokens before and after.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_tokens: Option<u64>,
 }
 
 /// A piece of a message. Strings are redacted and capped by the agent (`truncated` says so).

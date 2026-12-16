@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 use super::cleanup::{self, Tracker};
 use super::config::AgentConfig;
 use super::ledger::{Claim, Ledger};
+use super::profiles::ProfileSet;
 use super::report::{self, Identity, Sent};
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
@@ -45,22 +46,27 @@ pub const SHARE_EVERY: Duration = Duration::from_secs(3);
 /// How long a session this agent started carries its dispatch's `client_ref` in reports.
 const CLIENT_REF_FOR: Duration = Duration::from_secs(600);
 
-/// The `client_ref` of each session this agent started lately, by job id.
+/// The `client_ref` of each session this agent started lately, by profile and job id (job ids
+/// are only unique within a profile).
 #[derive(Default)]
-struct ClientRefs(Mutex<HashMap<String, (String, Instant)>>);
+struct ClientRefs(Mutex<HashMap<(String, String), (String, Instant)>>);
 
 impl ClientRefs {
-    fn add(&self, job_id: &str, client_ref: &str) {
+    fn add(&self, profile: &str, job_id: &str, client_ref: &str) {
         let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
         m.retain(|_, (_, at)| at.elapsed() < CLIENT_REF_FOR);
-        m.insert(job_id.to_owned(), (client_ref.to_owned(), Instant::now()));
+        m.insert(
+            (profile.to_owned(), job_id.to_owned()),
+            (client_ref.to_owned(), Instant::now()),
+        );
     }
 
     /// Mark each listed session with its dispatch's ref while that is recent.
     fn apply(&self, sessions: &mut [crate::fleet::proto::SessionInfo]) {
         let m = self.0.lock().unwrap_or_else(|p| p.into_inner());
         for s in sessions {
-            if let Some((r, at)) = m.get(&s.job_id) {
+            let key = (s.profile.clone().unwrap_or_default(), s.job_id.clone());
+            if let Some((r, at)) = m.get(&key) {
                 if at.elapsed() < CLIENT_REF_FOR {
                     s.client_ref = Some(r.clone());
                 }
@@ -144,6 +150,15 @@ pub async fn run(
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
     let link = Arc::new(Link::new(&cfg)?);
+    let home = crate::config::home_dir().unwrap_or_default();
+    let profiles = Arc::new(ProfileSet::new(&cfg, &cli, &home)?);
+    // Refuse to mix profiles up: each must list from its own folder.
+    profiles.verify().await?;
+    // The agent's fleet dir is `<pooltime home>/fleet`.
+    let pooltime_home = state_dir(&cfg)
+        .parent()
+        .map_or_else(|| crate::config::Paths::resolve().home, Path::to_path_buf);
+    let endpoints = super::profiles::pool_endpoints(&cfg, &pooltime_home);
     let resend = Arc::new(Notify::new());
     let tracker = Mutex::new(Tracker::default());
     let refs = Arc::new(ClientRefs::default());
@@ -152,10 +167,11 @@ pub async fn run(
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
-        _ = report_loop(&cfg, &cli, &link, &resend, &tracker, &refs) => {}
-        _ = command_loop(&cfg, &cli, &link, &resend, &refs, &ledger) => {}
-        _ = resource_loop(&cfg, &cli, &tracker) => {}
-        _ = share_loop(&cfg, &cli, &tracker) => {}
+        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs) => {}
+        _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger) => {}
+        _ = resource_loop(&cfg, &profiles, &tracker) => {}
+        // Writes only ever go to the default profile.
+        _ = share_loop(&cfg, profiles.default(), &tracker) => {}
         _ = super::update::update_loop(cfg.auto_update) => {}
     }
     tracing::info!("agent stopped");
@@ -164,7 +180,8 @@ pub async fn run(
 
 async fn report_loop(
     cfg: &AgentConfig,
-    cli: &ClaudeCli,
+    profiles: &ProfileSet,
+    endpoints: &[String],
     link: &Link,
     resend: &Notify,
     tracker: &Mutex<Tracker>,
@@ -177,37 +194,53 @@ async fn report_loop(
     let sampler = LoadSampler {
         custom_probe: cfg.custom_probe.clone(),
     };
-    let mut version: Option<(Option<String>, Instant)> = None;
+    let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
     let mut last: Option<Sent> = None;
     let mut backoff = Backoff::new();
     let mut failing = false;
-    let jobs = cli.resolved_config_dir().join("jobs");
     let wake = Arc::new(Notify::new());
-    let mut watch = None;
+    let mut watches = Vec::new();
     loop {
         let pass = Instant::now();
-        if watch.is_none() {
-            watch = super::watch::start(&jobs, wake.clone());
+        start_watches(profiles, &wake, &mut watches);
+        // Each profile's own Claude Code (never run in a profile folder that isn't there: it
+        // would make one).
+        for p in profiles.all() {
+            let stale = versions
+                .get(&p.id)
+                .is_none_or(|(_, at)| at.elapsed() >= VERSION_REFRESH);
+            if stale && p.dir.is_dir() {
+                versions.insert(p.id.clone(), (claude_version(&p.cli).await, Instant::now()));
+            }
         }
-        if version
-            .as_ref()
-            .is_none_or(|(_, at)| at.elapsed() >= VERSION_REFRESH)
-        {
-            version = Some((claude_version(cli).await, Instant::now()));
-        }
-        let cc_version = version.as_ref().and_then(|(v, _)| v.clone());
-        match cli.list().await {
-            Ok(mut sessions) => {
+        let by_id: HashMap<String, Option<String>> = versions
+            .iter()
+            .map(|(id, (v, _))| (id.clone(), v.clone()))
+            .collect();
+        let cc_version = by_id.get(&profiles.default().id).cloned().flatten();
+        let listing = profiles.list().await;
+        let listed = profiles.all().len() - listing.missing.len();
+        // Nothing listed at all (every profile failed with nothing to fall back on): like a
+        // failed listing before profiles, nothing is reported.
+        let none = listed > 0 && listing.failed.len() == listed && listing.sessions.is_empty();
+        match (!none).then_some(listing.sessions) {
+            Some(mut sessions) => {
                 refs.apply(&mut sessions);
-                let resources = lock(tracker).resources(&sessions, &cfg.cleanup, SystemTime::now());
+                let (resources, commands) = {
+                    let t = lock(tracker);
+                    let r = t.resources(&sessions, &cfg.cleanup, SystemTime::now());
+                    (r, t.profile_commands().clone())
+                };
                 let mut report = report::build(
                     cfg,
                     &identity,
-                    cc_version,
+                    cc_version.clone(),
                     Load::default(),
                     sessions,
                     resources,
                 );
+                let infos = profiles.infos(&by_id, &commands, endpoints);
+                report::add_profiles(&mut report, profiles, infos);
                 // The load never makes a report due on its own, so it is only sampled to send.
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
@@ -232,7 +265,7 @@ async fn report_loop(
                     }
                 }
             }
-            Err(e) => tracing::warn!("claude agents failed: {e:#}"),
+            None => tracing::warn!("claude agents failed in every profile"),
         }
         tokio::select! {
             _ = tokio::time::sleep(cfg.report_every) => {}
@@ -247,18 +280,106 @@ async fn report_loop(
     }
 }
 
-/// Keep the shared Claude Code files linked and in step. Never returns.
-async fn share_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Tracker>) {
+/// What a file read may open, for reads in one profile.
+struct FileScope {
+    roots: Vec<PathBuf>,
+    /// The folders of the profile's running sessions (their git work trees become roots).
+    folders: Vec<String>,
+    /// The read's session's own folders.
+    session_folders: Vec<String>,
+    /// Never opened through a session's reference: pooltime's home, the agent's folder, and
+    /// every profile's settings folder.
+    protected: Vec<PathBuf>,
+    /// The read's session's transcript, from its own profile only.
+    transcript: Option<PathBuf>,
+}
+
+/// The [`FileScope`] of a read in profile `p` (the session's, or the default one for a read
+/// naming no session): the configured roots plus the job folders and running sessions of `p`
+/// alone, never of another profile.
+async fn file_scope(
+    cfg: &AgentConfig,
+    profiles: &ProfileSet,
+    p: &super::profiles::ProfileCli,
+    session_id: Option<&str>,
+) -> FileScope {
+    let mut roots = super::files::roots(cfg);
+    let mut folders: Vec<String> = Vec::new();
+    let mut session_folders: Vec<String> = Vec::new();
+    let mut protected = vec![crate::config::Paths::resolve().home, state_dir(cfg)];
+    protected.extend(profiles.all().iter().map(|p| p.dir.clone()));
+    // Plus the job folders of the profile's sessions now, and the git work trees of those still
+    // running (`--all` also lists finished ones; a finished session's folder is still readable
+    // when it is in a configured repo).
+    match sessions_for_files(&p.cli).await {
+        Ok(sessions) => {
+            roots.extend(super::files::job_roots(
+                &p.dir,
+                sessions.iter().map(|s| s.job_id.as_str()),
+            ));
+            if let Some(sid) = session_id {
+                session_folders = sessions
+                    .iter()
+                    .filter(|s| s.session_id == sid)
+                    .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
+                    .collect();
+            }
+            folders = sessions
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.state,
+                        crate::fleet::proto::SessionState::Working
+                            | crate::fleet::proto::SessionState::Blocked
+                    )
+                })
+                .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
+                .collect();
+        }
+        Err(e) => tracing::warn!(profile = %p.id, "claude agents failed: {e:#}"),
+    }
+    // An unknown session (or one without a transcript here) names nothing.
+    let transcript = match session_id {
+        Some(sid) => transcript_for_files(&p.cli, sid).await,
+        None => None,
+    };
+    FileScope {
+        roots,
+        folders,
+        session_folders,
+        protected,
+        transcript,
+    }
+}
+
+/// One watcher per profile's `jobs/` folder, each waking `wake`; started for the profiles that
+/// have none yet (their folder may appear later).
+fn start_watches(
+    profiles: &ProfileSet,
+    wake: &Arc<Notify>,
+    watches: &mut Vec<Option<notify::RecommendedWatcher>>,
+) {
+    watches.resize_with(profiles.all().len(), || None);
+    for (p, w) in profiles.all().iter().zip(watches.iter_mut()) {
+        if w.is_none() {
+            *w = super::watch::start(&p.dir.join("jobs"), wake.clone());
+        }
+    }
+}
+
+/// Keep the shared Claude Code files linked and in step. Never returns. Only the default
+/// profile is ever linked, synced or given plugins; the others are only read.
+async fn share_loop(
+    cfg: &AgentConfig,
+    default: &super::profiles::ProfileCli,
+    tracker: &Mutex<Tracker>,
+) {
+    let cli = &default.cli;
     // The fleet dir, where the pinned certificate lives (or would, under system trust).
     let state_dir = state_dir(cfg);
     let make = |share: super::share::ShareConfig| {
-        super::share::Sharer::new(
-            share,
-            cli.resolved_config_dir(),
-            cfg.machine.clone(),
-            &state_dir,
-        )
-        .map(|s| Arc::new(Mutex::new(s)))
+        super::share::Sharer::new(share, default.dir.clone(), cfg.machine.clone(), &state_dir)
+            .map(|s| Arc::new(Mutex::new(s)))
     };
     let mut current = cfg.share.clone();
     let Some(mut sharer) = make(current.clone()) else {
@@ -351,7 +472,7 @@ fn lock(tracker: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {
 
 /// Keep the tracker's worktree list and sizes current and run the automatic cleanup. Scans run
 /// on blocking threads so a slow disk never delays a report.
-async fn resource_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Tracker>) {
+async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex<Tracker>) {
     let start = Instant::now();
     let mut next_scan = start;
     let mut next_size = start + SIZE_EVERY;
@@ -359,16 +480,29 @@ async fn resource_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Track
     let clean_every = Duration::from_secs(cfg.cleanup.interval_minutes.max(1) * 60);
     loop {
         if Instant::now() >= next_scan {
-            let (config_dir, all) = (cli.resolved_config_dir(), cfg.all_repos());
+            // Each profile's commands and skills, from its own folder.
+            let (dirs, all) = (
+                profiles
+                    .all()
+                    .iter()
+                    .filter(|p| p.dir.is_dir())
+                    .map(|p| (p.id.clone(), p.dir.clone()))
+                    .collect::<Vec<_>>(),
+                cfg.all_repos(),
+            );
             let repos = cfg.repos.clone();
             let (commands, wts) = tokio::join!(
                 tokio::task::spawn_blocking(move || {
-                    crate::fleet::claude::commands::scan(&config_dir, &all)
+                    dirs.into_iter()
+                        .map(|(id, dir)| (id, crate::fleet::claude::commands::scan(&dir, &all)))
+                        .collect::<HashMap<_, _>>()
                 }),
                 tokio::task::spawn_blocking(move || cleanup::scan(&repos)),
             );
             if let Ok(c) = commands {
-                lock(tracker).set_commands(c);
+                let mut t = lock(tracker);
+                t.set_commands(c.get(&profiles.default().id).cloned().unwrap_or_default());
+                t.set_profile_commands(c);
             }
             if let Ok(wts) = wts {
                 lock(tracker).set_worktrees(wts);
@@ -401,8 +535,16 @@ async fn resource_loop(cfg: &AgentConfig, cli: &ClaudeCli, tracker: &Mutex<Track
         }
         if cfg.cleanup.enabled && Instant::now() >= next_clean {
             let sizes = lock(tracker).sizes();
+            // Every profile's sessions keep their worktrees.
+            let clis: Vec<ClaudeCli> = profiles
+                .all()
+                .iter()
+                .filter(|p| p.dir.is_dir())
+                .map(|p| p.cli.clone())
+                .collect();
             let pass =
-                cleanup::run_once(cfg.repos.clone(), cfg.cleanup.clone(), cli, sizes, false).await;
+                cleanup::run_once(cfg.repos.clone(), cfg.cleanup.clone(), &clis, sizes, false)
+                    .await;
             for e in &pass.errors {
                 tracing::warn!("cleanup: {e}");
             }
@@ -434,7 +576,7 @@ async fn post_report(link: &Link, report: &MachineReport) -> anyhow::Result<()> 
 
 async fn command_loop(
     cfg: &AgentConfig,
-    cli: &ClaudeCli,
+    profiles: &Arc<ProfileSet>,
     link: &Link,
     resend: &Arc<Notify>,
     refs: &Arc<ClientRefs>,
@@ -461,7 +603,7 @@ async fn command_loop(
             Ok((cmds, server_acks)) => {
                 backoff.reset();
                 for queued in inbox.accept(cmds, server_acks) {
-                    let (cli, cfg) = (cli.clone(), cfg.clone());
+                    let (profiles, cfg) = (profiles.clone(), cfg.clone());
                     let link = Link {
                         http: link.http.clone(),
                         server: link.server.clone(),
@@ -470,7 +612,7 @@ async fn command_loop(
                     let (resend, refs, ledger) = (resend.clone(), refs.clone(), ledger.clone());
                     running.spawn(async move {
                         let changes = changes_sessions(&queued.command);
-                        execute(&cfg, &cli, &link, queued, &refs, &ledger).await;
+                        execute(&cfg, &profiles, &link, queued, &refs, &ledger).await;
                         // Report the change now instead of on the next tick (a new session's
                         // answer already lists it, but its state comes from the reports).
                         if changes {
@@ -557,7 +699,7 @@ async fn transcript_for_files(cli: &ClaudeCli, session_id: &str) -> Option<PathB
 
 async fn execute(
     cfg: &AgentConfig,
-    cli: &ClaudeCli,
+    profiles: &ProfileSet,
     link: &Link,
     queued: QueuedCommand,
     refs: &ClientRefs,
@@ -576,7 +718,7 @@ async fn execute(
         Claim::Run
     };
     let result = match claim {
-        Claim::Run => run_command(cfg, cli, link, &queued, refs).await,
+        Claim::Run => run_command(cfg, profiles, link, &queued, refs).await,
         Claim::Done(result) => {
             tracing::info!(command = %queued.id, "command already ran: sending its answer again");
             // After a restart the refs are gone: put this start's back on its session.
@@ -589,7 +731,7 @@ async fn execute(
                 Some(job),
             ) = (&queued.command, result.ok, result.job_id.as_deref())
             {
-                refs.add(job, r);
+                refs.add(dispatch_profile(profiles, &queued.command), job, r);
             }
             *result
         }
@@ -620,7 +762,7 @@ async fn execute(
 
 async fn run_command(
     cfg: &AgentConfig,
-    cli: &ClaudeCli,
+    profiles: &ProfileSet,
     link: &Link,
     queued: &QueuedCommand,
     refs: &ClientRefs,
@@ -631,7 +773,10 @@ async fn run_command(
             session_id,
             after,
             lease_secs,
-        } => watch_transcript(cli, link, session_id, *after, *lease_secs).await,
+        } => match profiles.route(session_id).await {
+            Ok(p) => watch_transcript(&p.cli, link, session_id, *after, *lease_secs).await,
+            Err(e) => Err(e),
+        },
         // File reads (transcript pages scan up to 16 MiB, file lists walk a tree) are limited to
         // a few at a time, however many views ask.
         command @ (Command::Transcript { .. }
@@ -643,9 +788,9 @@ async fn run_command(
         | Command::RewindPoints { .. }
         | Command::Rewind { dry_run: true, .. }) => {
             let _permit = HEAVY_READS.acquire().await;
-            handle(cfg, cli, command).await
+            handle(cfg, profiles, command).await
         }
-        command => handle(cfg, cli, command).await,
+        command => handle(cfg, profiles, command).await,
     };
     let mut result = match result {
         Ok(r) => r,
@@ -657,7 +802,7 @@ async fn run_command(
     } = &queued.command
     {
         if let (true, Some(job)) = (result.ok, result.job_id.as_deref()) {
-            refs.add(job, r);
+            refs.add(dispatch_profile(profiles, &queued.command), job, r);
             if let Some(s) = &mut result.session {
                 s.client_ref = Some(r.clone());
             }
@@ -673,6 +818,16 @@ async fn run_command(
         "command done"
     );
     result
+}
+
+/// The profile a dispatch starts in: the one it names, else the default.
+fn dispatch_profile<'a>(profiles: &'a ProfileSet, command: &'a Command) -> &'a str {
+    match command {
+        Command::Dispatch {
+            profile: Some(p), ..
+        } => p,
+        _ => &profiles.default().id,
+    }
 }
 
 /// Start (or extend) the live tail of a session's transcript; entries go to
@@ -726,11 +881,20 @@ async fn watch_transcript(
     Ok(done(session_id))
 }
 
+/// Run `command`. Every command naming a session acts in that session's profile, found by
+/// [`ProfileSet::route`] (an unknown session is an error, never the default profile); a
+/// dispatch starts in the profile it names, else the default.
 async fn handle(
     cfg: &AgentConfig,
-    cli: &ClaudeCli,
+    profiles: &ProfileSet,
     command: &Command,
 ) -> anyhow::Result<CommandResult> {
+    let routed = match session_of(command) {
+        Some(sid) => Some(profiles.route(sid).await?),
+        None => None,
+    };
+    let default = profiles.default();
+    let cli = &routed.unwrap_or(default).cli;
     match command {
         Command::Dispatch {
             repo,
@@ -739,8 +903,25 @@ async fn handle(
             subdir,
             images,
             model,
+            profile,
             ..
         } => {
+            let p = match profile.as_deref() {
+                Some(id) => profiles
+                    .get(id)
+                    .ok_or_else(|| anyhow!("profile {id} isn't served on {}", cfg.machine))?,
+                None => default,
+            };
+            // Serving one profile, Claude Code makes its folder, as before profiles; with
+            // several, a profile whose folder is gone is not started in.
+            if profiles.all().len() > 1 && !p.dir.is_dir() {
+                bail!(
+                    "profile {} is missing on {} (no folder {})",
+                    p.id,
+                    cfg.machine,
+                    p.dir.display()
+                );
+            }
             let repos = cfg.all_repos();
             let dir = repos
                 .get(repo)
@@ -756,14 +937,23 @@ async fn handle(
                 )
             })?;
             let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
-            let d = cli
+            let d = p
+                .cli
                 .dispatch_with_model(&dir, name, &prompt, model.as_deref())
                 .await?;
+            // Commands for it route here before a listing shows it.
+            profiles.record(&d.session_id, &p.id);
+            let session = d.session.map(|mut s| {
+                s.profile = Some(p.id.clone());
+                s.profile_label = Some(p.label.clone());
+                s.attach_cmd = Some(p.attach_cmd.clone());
+                s
+            });
             Ok(CommandResult {
                 ok: true,
                 job_id: Some(d.job_id),
                 session_id: Some(d.session_id),
-                session: d.session,
+                session,
                 ..Default::default()
             })
         }
@@ -801,54 +991,15 @@ async fn handle(
             Ok(done(session_id))
         }
         Command::ReadFile { path, session_id } => {
-            let mut roots = super::files::roots(cfg);
-            let mut folders: Vec<String> = Vec::new();
             // The session the view reads: its folders (for relative references) and transcript.
             let session_id = session_id.as_deref().filter(|s| !s.is_empty());
-            let mut session_folders: Vec<String> = Vec::new();
-            let config_dir = cli.resolved_config_dir();
-            let protected = vec![
-                crate::config::Paths::resolve().home,
-                state_dir(cfg),
-                config_dir.clone(),
-            ];
-            // Plus the job folders of the sessions this machine reports now, and the git work
-            // trees of those still running (`--all` also lists finished ones; a finished
-            // session's folder is still readable when it is in a configured repo). An agent runs
-            // sessions in one Claude config dir; `job_roots` takes the dir, so more would each
-            // add their own.
-            match sessions_for_files(cli).await {
-                Ok(sessions) => {
-                    roots.extend(super::files::job_roots(
-                        &config_dir,
-                        sessions.iter().map(|s| s.job_id.as_str()),
-                    ));
-                    if let Some(sid) = session_id {
-                        session_folders = sessions
-                            .iter()
-                            .filter(|s| s.session_id == sid)
-                            .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
-                            .collect();
-                    }
-                    folders = sessions
-                        .iter()
-                        .filter(|s| {
-                            matches!(
-                                s.state,
-                                crate::fleet::proto::SessionState::Working
-                                    | crate::fleet::proto::SessionState::Blocked
-                            )
-                        })
-                        .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
-                        .collect();
-                }
-                Err(e) => tracing::warn!("claude agents failed: {e:#}"),
-            }
-            // An unknown session (or one without a transcript here) names nothing.
-            let transcript = match session_id {
-                Some(sid) => transcript_for_files(cli, sid).await,
-                None => None,
-            };
+            let FileScope {
+                mut roots,
+                folders,
+                session_folders,
+                protected,
+                transcript,
+            } = file_scope(cfg, profiles, routed.unwrap_or(default), session_id).await;
             let with_session = session_id.is_some();
             let repos = super::files::repo_roots(cfg);
             let path = path.clone();
@@ -968,6 +1119,26 @@ async fn handle(
     }
 }
 
+/// The session a command acts on, if it names one.
+fn session_of(command: &Command) -> Option<&str> {
+    match command {
+        Command::Stop { session_id }
+        | Command::Remove { session_id }
+        | Command::Pin { session_id, .. }
+        | Command::Rename { session_id, .. }
+        | Command::SetOrder { session_id, .. }
+        | Command::Reply { session_id, .. }
+        | Command::MovePin { session_id, .. }
+        | Command::Peek { session_id, .. }
+        | Command::Transcript { session_id, .. }
+        | Command::TranscriptWatch { session_id, .. }
+        | Command::Rewind { session_id, .. }
+        | Command::RewindPoints { session_id } => Some(session_id),
+        Command::ReadFile { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
+        Command::Dispatch { .. } | Command::ListFiles { .. } | Command::Unsupported => None,
+    }
+}
+
 /// Whether the command changes what the next report says about sessions.
 fn changes_sessions(command: &Command) -> bool {
     !matches!(
@@ -1076,6 +1247,572 @@ async fn hostname(fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{parse_version, start_dir};
+
+    mod profiles {
+        use super::super::*;
+        use crate::fleet::agent::profiles::fake::FakeProfiles;
+        use crate::fleet::proto::Command;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        pub(super) const SA: &str = "aaaa1111-0000-0000-0000-00000000000a";
+        pub(super) const SB: &str = "bbbb2222-0000-0000-0000-00000000000b";
+
+        /// A fake Claude Code service on `sock` answering every request `ok`; records them.
+        pub(super) fn daemon(sock: &Path) -> Arc<Mutex<Vec<serde_json::Value>>> {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let listener = tokio::net::UnixListener::bind(sock).unwrap();
+            let log = seen.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let (read, mut write) = stream.into_split();
+                    let mut line = String::new();
+                    if BufReader::new(read).read_line(&mut line).await.is_ok() {
+                        if let Ok(v) = serde_json::from_str(&line) {
+                            log.lock().unwrap().push(v);
+                        }
+                        let _ = write.write_all(b"{\"ok\":true}\n").await;
+                    }
+                }
+            });
+            seen
+        }
+
+        /// Two fake profiles, A (default) and B, each with one session in the same folder,
+        /// its job files, and its own fake service.
+        pub(super) struct Two {
+            _sock_dir: tempfile::TempDir,
+            pub f: FakeProfiles,
+            pub set: ProfileSet,
+            pub cfg: AgentConfig,
+            pub repo: PathBuf,
+            pub seen: [Arc<Mutex<Vec<serde_json::Value>>>; 2],
+        }
+
+        pub(super) fn two() -> Two {
+            two_in(FakeProfiles::new(&[".claude-a", ".claude-b"]))
+        }
+
+        pub(super) fn two_in(f: FakeProfiles) -> Two {
+            let repo = f.root().join("repo/app");
+            std::fs::create_dir_all(&repo).unwrap();
+            let cwd = repo.to_string_lossy().into_owned();
+            for (i, (job, sid)) in [("aaaa1111", SA), ("bbbb2222", SB)].into_iter().enumerate() {
+                f.sessions(i, &[(job, sid, &cwd)]);
+                let jd = f.dir(i).join("jobs").join(job);
+                std::fs::create_dir_all(&jd).unwrap();
+                std::fs::write(
+                    jd.join("state.json"),
+                    serde_json::json!({"sessionId": sid, "name": "n", "state": "working", "cwd": cwd})
+                        .to_string(),
+                )
+                .unwrap();
+            }
+            let mut cfg = f.cfg();
+            cfg.repos.insert("app".into(), cwd.clone());
+            let mut set = ProfileSet::new(&cfg, &f.base(), &f.home()).unwrap();
+            // Short paths, whatever the profiles' folder (a socket path has a length limit).
+            let sock_dir = tempfile::tempdir().unwrap();
+            let socks = [
+                sock_dir.path().join("a.sock"),
+                sock_dir.path().join("b.sock"),
+            ];
+            let seen = [daemon(&socks[0]), daemon(&socks[1])];
+            for (p, sock) in set.all_mut().iter_mut().zip(&socks) {
+                p.cli.set_control_socket(sock.clone());
+            }
+            Two {
+                _sock_dir: sock_dir,
+                f,
+                set,
+                cfg,
+                repo,
+                seen,
+            }
+        }
+
+        impl Two {
+            pub fn requests(&self, i: usize) -> Vec<serde_json::Value> {
+                self.seen[i].lock().unwrap().clone()
+            }
+
+            pub fn calls_in(&self, i: usize) -> Vec<String> {
+                let dir = self.f.dir(i).to_string_lossy().into_owned();
+                self.f
+                    .calls()
+                    .into_iter()
+                    .filter(|c| c.dir == dir)
+                    .map(|c| c.args)
+                    .collect()
+            }
+        }
+
+        fn reply(sid: &str) -> Command {
+            Command::Reply {
+                session_id: sid.into(),
+                text: "carry on".into(),
+                images: vec![],
+            }
+        }
+
+        fn dispatch(profile: Option<&str>) -> Command {
+            Command::Dispatch {
+                repo: "app".into(),
+                name: "new".into(),
+                prompt: "go".into(),
+                attach: false,
+                subdir: None,
+                images: vec![],
+                model: None,
+                client_ref: None,
+                profile: profile.map(Into::into),
+            }
+        }
+
+        #[tokio::test]
+        async fn reply_reaches_only_the_sessions_profile_daemon() {
+            let t = two();
+            let r = handle(&t.cfg, &t.set, &reply(SA)).await.unwrap();
+            assert!(r.ok);
+            let a = t.requests(0);
+            assert!(
+                a.iter()
+                    .any(|v| v["op"] == "reply" && v["short"] == "aaaa1111"),
+                "{a:?}"
+            );
+            assert!(t.requests(1).is_empty(), "B's service heard nothing");
+            handle(&t.cfg, &t.set, &reply(SB)).await.unwrap();
+            assert!(t
+                .requests(1)
+                .iter()
+                .any(|v| v["op"] == "reply" && v["short"] == "bbbb2222"));
+            assert!(t.requests(0).iter().all(|v| v["short"] == "aaaa1111"));
+        }
+
+        #[tokio::test]
+        async fn stop_pin_rename_order_route_by_profile() {
+            let t = two();
+            let b_before = t.f.snapshot(1);
+            handle(
+                &t.cfg,
+                &t.set,
+                &Command::Stop {
+                    session_id: SA.into(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(t.calls_in(0).iter().any(|c| c == "stop aaaa1111"));
+            assert!(!t.calls_in(1).iter().any(|c| c.starts_with("stop")));
+            for cmd in [
+                Command::Pin {
+                    session_id: SA.into(),
+                    pinned: true,
+                },
+                Command::Rename {
+                    session_id: SA.into(),
+                    name: "renamed".into(),
+                },
+                Command::SetOrder {
+                    session_id: SA.into(),
+                    order: 42,
+                },
+            ] {
+                assert!(handle(&t.cfg, &t.set, &cmd).await.unwrap().ok);
+            }
+            let a = t.f.dir(0).join("jobs");
+            assert!(std::fs::read_to_string(a.join("pins.json"))
+                .unwrap()
+                .contains("aaaa1111"));
+            assert!(std::fs::read_to_string(a.join("aaaa1111/state.json"))
+                .unwrap()
+                .contains("renamed"));
+            assert_eq!(
+                std::fs::read_to_string(a.join("aaaa1111/stateOrder")).unwrap(),
+                "42"
+            );
+            assert_eq!(t.f.snapshot(1), b_before, "B untouched byte for byte");
+            // And the other way round.
+            let a_before = t.f.snapshot(0);
+            handle(
+                &t.cfg,
+                &t.set,
+                &Command::Rename {
+                    session_id: SB.into(),
+                    name: "b-renamed".into(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                std::fs::read_to_string(t.f.dir(1).join("jobs/bbbb2222/state.json"))
+                    .unwrap()
+                    .contains("b-renamed")
+            );
+            assert_eq!(t.f.snapshot(0), a_before);
+        }
+
+        #[tokio::test]
+        async fn unknown_session_command_fails_and_touches_no_daemon() {
+            let t = two();
+            let before = [t.f.snapshot(0), t.f.snapshot(1)];
+            let unknown = "cccc3333-0000-0000-0000-00000000000c";
+            let sid = || unknown.to_string();
+            for cmd in [
+                reply(unknown),
+                Command::Stop { session_id: sid() },
+                Command::Remove { session_id: sid() },
+                Command::Pin {
+                    session_id: sid(),
+                    pinned: true,
+                },
+                Command::MovePin {
+                    session_id: sid(),
+                    to: 0,
+                },
+                Command::Rename {
+                    session_id: sid(),
+                    name: "x".into(),
+                },
+                Command::SetOrder {
+                    session_id: sid(),
+                    order: 1,
+                },
+                Command::Peek {
+                    session_id: sid(),
+                    tools: None,
+                },
+                Command::Transcript {
+                    session_id: sid(),
+                    before: None,
+                    after: None,
+                    limit: None,
+                    agent_id: None,
+                },
+                Command::TranscriptWatch {
+                    session_id: sid(),
+                    after: 0,
+                    lease_secs: 30,
+                },
+                Command::Rewind {
+                    session_id: sid(),
+                    message_uuid: "u-1".into(),
+                    mode: "conversation".into(),
+                    force: false,
+                    dry_run: false,
+                },
+                Command::RewindPoints { session_id: sid() },
+                Command::ReadFile {
+                    path: t.repo.join("x.md").to_string_lossy().into_owned(),
+                    session_id: Some(sid()),
+                },
+            ] {
+                let err = handle(&t.cfg, &t.set, &cmd).await.err().unwrap();
+                assert_eq!(err.to_string(), format!("unknown session {unknown}"));
+            }
+            assert!(t.requests(0).is_empty() && t.requests(1).is_empty());
+            for i in 0..2 {
+                assert!(
+                    t.calls_in(i).iter().all(|c| c.starts_with("agents")),
+                    "only listings: {:?}",
+                    t.calls_in(i)
+                );
+            }
+            assert_eq!([t.f.snapshot(0), t.f.snapshot(1)], before);
+        }
+
+        #[tokio::test]
+        async fn dispatch_with_profile_starts_in_that_profile() {
+            let t = two();
+            std::fs::write(t.f.dir(1).join("bg-job"), "dddd4444").unwrap();
+            std::fs::write(
+                t.f.dir(1).join("bg-session"),
+                "dddd4444-0000-0000-0000-00000000000d",
+            )
+            .unwrap();
+            let r = handle(&t.cfg, &t.set, &dispatch(Some("claude-b")))
+                .await
+                .unwrap();
+            assert_eq!(
+                r.session_id.as_deref(),
+                Some("dddd4444-0000-0000-0000-00000000000d")
+            );
+            let s = r.session.unwrap();
+            assert_eq!(
+                (s.profile.as_deref(), s.profile_label.as_deref()),
+                (Some("claude-b"), Some("B"))
+            );
+            assert!(s.attach_cmd.unwrap().contains(".claude-b"));
+            assert!(t.calls_in(1).iter().any(|c| c.starts_with("--bg")));
+            assert!(!t.calls_in(0).iter().any(|c| c.starts_with("--bg")));
+            assert!(t
+                .f
+                .calls()
+                .iter()
+                .any(|c| c.args.starts_with("--bg") && Path::new(&c.cwd) == t.repo));
+            // No profile: the default.
+            std::fs::write(t.f.dir(0).join("bg-job"), "eeee5555").unwrap();
+            std::fs::write(
+                t.f.dir(0).join("bg-session"),
+                "eeee5555-0000-0000-0000-00000000000e",
+            )
+            .unwrap();
+            let r = handle(&t.cfg, &t.set, &dispatch(None)).await.unwrap();
+            assert_eq!(r.session.unwrap().profile.as_deref(), Some("claude-a"));
+            assert!(t.calls_in(0).iter().any(|c| c.starts_with("--bg")));
+        }
+
+        #[tokio::test]
+        async fn a_missing_profile_folder_is_made_only_when_serving_one_profile() {
+            // Several profiles: one whose folder is gone is refused, default or not.
+            let t = two();
+            std::fs::remove_dir_all(t.f.dir(1)).unwrap();
+            let err = handle(&t.cfg, &t.set, &dispatch(Some("claude-b")))
+                .await
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("missing"), "{err}");
+            assert!(!t.f.dir(1).exists(), "never made");
+            std::fs::remove_dir_all(t.f.dir(0)).unwrap();
+            assert!(handle(&t.cfg, &t.set, &dispatch(None)).await.is_err());
+            assert!(!t.f.dir(0).exists());
+            // One profile, as before profiles: Claude Code makes its folder.
+            let f = FakeProfiles::new(&[".claude-a"]);
+            let repo = f.root().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let mut cfg = f.cfg();
+            cfg.repos
+                .insert("app".into(), repo.to_string_lossy().into_owned());
+            let set = ProfileSet::new(&cfg, &f.base(), &f.home()).unwrap();
+            std::fs::remove_dir_all(f.dir(0)).unwrap();
+            let r = handle(&cfg, &set, &dispatch(None)).await.unwrap();
+            assert!(r.ok);
+            assert!(f.dir(0).is_dir());
+        }
+
+        #[tokio::test]
+        async fn dispatch_unknown_profile_errors() {
+            let t = two();
+            let err = handle(&t.cfg, &t.set, &dispatch(Some("claude-x")))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.to_string(), "profile claude-x isn't served on m");
+            assert!(t.f.calls().is_empty(), "nothing ran");
+        }
+
+        fn transcript(t: &Two, i: usize, sid: &str, text: &str) -> PathBuf {
+            let dir =
+                t.f.dir(i)
+                    .join("projects")
+                    .join(crate::fleet::agent::share::project_dir_name(&t.repo));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(format!("{sid}.jsonl"));
+            let line = serde_json::json!({
+                "type": "user", "uuid": format!("u-{i}"), "sessionId": sid,
+                "message": {"role": "user", "content": text},
+            });
+            std::fs::write(&file, format!("{line}\n")).unwrap();
+            file
+        }
+
+        fn page_text(r: &CommandResult) -> String {
+            serde_json::to_string(r.transcript.as_ref().unwrap()).unwrap()
+        }
+
+        #[tokio::test]
+        async fn same_cwd_in_two_profiles_reads_only_own_transcript() {
+            let t = two();
+            transcript(&t, 0, SA, "from-profile-a");
+            // B's session has a transcript only in A's projects (a stray copy): never read.
+            transcript(&t, 0, SB, "stray-in-a");
+            let cmd = |sid: &str| Command::Transcript {
+                session_id: sid.into(),
+                before: None,
+                after: None,
+                limit: None,
+                agent_id: None,
+            };
+            let a = handle(&t.cfg, &t.set, &cmd(SA)).await.unwrap();
+            assert!(page_text(&a).contains("from-profile-a"));
+            let err = handle(&t.cfg, &t.set, &cmd(SB)).await.err().unwrap();
+            assert!(err.to_string().contains("no transcript"), "{err}");
+            let b = t.set.get("claude-b").unwrap();
+            assert_eq!(transcript_for_files(&b.cli, SB).await, None);
+            // Its own transcript in B is found.
+            transcript(&t, 1, SB, "from-profile-b");
+            let b_page = handle(&t.cfg, &t.set, &cmd(SB)).await.unwrap();
+            let text = page_text(&b_page);
+            assert!(text.contains("from-profile-b") && !text.contains("stray-in-a"));
+        }
+
+        #[tokio::test]
+        async fn read_file_for_a_session_uses_only_its_profiles_folders() {
+            let t = two();
+            let job = |i: usize, id: &str| t.f.dir(i).join("jobs").join(id).canonicalize().unwrap();
+            let (a, b) = (
+                t.set.get("claude-a").unwrap(),
+                t.set.get("claude-b").unwrap(),
+            );
+            transcript(&t, 0, SA, "a");
+            transcript(&t, 0, SB, "stray-in-a");
+            let scope = file_scope(&t.cfg, &t.set, a, Some(SA)).await;
+            assert!(scope.roots.contains(&job(0, "aaaa1111")));
+            assert!(
+                !scope.roots.contains(&job(1, "bbbb2222")),
+                "not B's job folder"
+            );
+            assert!(scope.transcript.unwrap().starts_with(t.f.dir(0)));
+            let cwd = t.repo.to_string_lossy().into_owned();
+            assert_eq!(scope.session_folders, [cwd.clone(), cwd.clone()]);
+            for i in 0..2 {
+                assert!(
+                    scope.protected.contains(&t.f.dir(i)),
+                    "every profile protected"
+                );
+            }
+            let scope = file_scope(&t.cfg, &t.set, b, Some(SB)).await;
+            assert!(scope.roots.contains(&job(1, "bbbb2222")));
+            assert!(
+                !scope.roots.contains(&job(0, "aaaa1111")),
+                "not A's job folder"
+            );
+            assert_eq!(scope.transcript, None, "never A's copy of B's transcript");
+            // A's session named under B finds no folders of its own there.
+            let scope = file_scope(&t.cfg, &t.set, b, Some(SA)).await;
+            assert!(scope.session_folders.is_empty());
+            // Through the command: the session's routed profile decides.
+            let mock = job(0, "aaaa1111").join("mock.html");
+            std::fs::write(&mock, "<p>a</p>").unwrap();
+            let read = Command::ReadFile {
+                path: mock.to_string_lossy().into_owned(),
+                session_id: Some(SA.into()),
+            };
+            assert!(handle(&t.cfg, &t.set, &read).await.unwrap().ok);
+        }
+
+        #[tokio::test]
+        async fn a_sessions_read_never_opens_another_profiles_job_file() {
+            // Outside the system temp folder, which is readable on its own.
+            let t = two_in(FakeProfiles::outside_tmp(&[".claude-a", ".claude-b"]));
+            let mock = |i: usize, job: &str| {
+                let p = t.f.dir(i).join("jobs").join(job).join("mock.html");
+                std::fs::write(&p, format!("<p>{job}</p>")).unwrap();
+                p.to_string_lossy().into_owned()
+            };
+            let (in_a, in_b) = (mock(0, "aaaa1111"), mock(1, "bbbb2222"));
+            let read = |path: &str, sid: &str| Command::ReadFile {
+                path: path.into(),
+                session_id: Some(sid.into()),
+            };
+            assert!(handle(&t.cfg, &t.set, &read(&in_a, SA)).await.unwrap().ok);
+            assert!(handle(&t.cfg, &t.set, &read(&in_b, SB)).await.unwrap().ok);
+            // B's job file through A's session, and the other way round: refused.
+            assert!(handle(&t.cfg, &t.set, &read(&in_b, SA)).await.is_err());
+            assert!(handle(&t.cfg, &t.set, &read(&in_a, SB)).await.is_err());
+            // A profile's settings, through either session: refused.
+            let settings = t.f.dir(1).join("settings.json");
+            std::fs::write(&settings, "{}").unwrap();
+            let settings = settings.to_string_lossy().into_owned();
+            assert!(handle(&t.cfg, &t.set, &read(&settings, SA)).await.is_err());
+            assert!(handle(&t.cfg, &t.set, &read(&settings, SB)).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn jobs_change_in_profile_b_triggers_a_report() {
+            let t = two();
+            let wake = Arc::new(tokio::sync::Notify::new());
+            let mut watches = Vec::new();
+            start_watches(&t.set, &wake, &mut watches);
+            assert_eq!(watches.len(), 2, "one watcher per profile");
+            assert!(watches.iter().all(Option::is_some));
+            // Let the watchers settle, then change a session's file in B only.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::fs::write(t.f.dir(1).join("jobs/bbbb2222/stateOrder"), "7").unwrap();
+            tokio::time::timeout(Duration::from_secs(10), wake.notified())
+                .await
+                .expect("a change in B wakes the report loop");
+        }
+
+        #[tokio::test]
+        async fn share_and_plugin_installs_never_touch_a_non_default_profile() {
+            let t = two();
+            let share = t.f.root().join("share");
+            std::fs::create_dir_all(&share).unwrap();
+            for i in 0..2 {
+                let d = t.f.dir(i);
+                std::fs::create_dir_all(d.join("skills/mine")).unwrap();
+                std::fs::write(d.join("skills/mine/SKILL.md"), format!("skill {i}")).unwrap();
+                std::fs::write(
+                    d.join("settings.json"),
+                    r#"{"enabledPlugins":{"tool@market":true}}"#,
+                )
+                .unwrap();
+                std::fs::write(d.join("CLAUDE.md"), format!("profile {i}")).unwrap();
+            }
+            let b_before = t.f.snapshot(1);
+            let mut cfg = t.cfg.clone();
+            cfg.share.dir = share.clone();
+            cfg.share.seed = true;
+            let tracker = Mutex::new(Tracker::default());
+            // Until the default profile got its plugin (the end of the first pass), then a bit.
+            let installed = || {
+                t.calls_in(0)
+                    .iter()
+                    .any(|c| c == "plugin install tool@market")
+            };
+            let wait = async {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !installed() && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+            tokio::select! {
+                _ = share_loop(&cfg, t.set.default(), &tracker) => {}
+                _ = wait => {}
+            }
+            // The default profile was shared and got its plugin...
+            assert!(std::fs::symlink_metadata(t.f.dir(0).join("skills"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(share.join("config/CLAUDE.md").is_file());
+            assert!(
+                t.calls_in(0)
+                    .iter()
+                    .any(|c| c == "plugin install tool@market"),
+                "{:?}",
+                t.f.calls()
+            );
+            // ...and the other was neither run nor written.
+            assert!(t.calls_in(1).is_empty(), "{:?}", t.calls_in(1));
+            assert_eq!(t.f.snapshot(1), b_before, "B untouched byte for byte");
+        }
+
+        #[tokio::test]
+        async fn command_right_after_dispatch_routes_without_relisting() {
+            let t = two();
+            let new = "dddd4444-0000-0000-0000-00000000000d";
+            std::fs::write(t.f.dir(1).join("bg-job"), "dddd4444").unwrap();
+            std::fs::write(t.f.dir(1).join("bg-session"), new).unwrap();
+            handle(&t.cfg, &t.set, &dispatch(Some("claude-b")))
+                .await
+                .unwrap();
+            // Before any listing shows it, a reply goes to B's service.
+            assert!(handle(&t.cfg, &t.set, &reply(new)).await.unwrap().ok);
+            assert!(t
+                .requests(1)
+                .iter()
+                .any(|v| v["op"] == "reply" && v["short"] == "dddd4444"));
+            assert!(t.requests(0).is_empty());
+            assert!(
+                !t.f.calls().iter().any(|c| c.args.starts_with("agents")),
+                "routed by the dispatch's record, no listing: {:?}",
+                t.f.calls()
+            );
+        }
+    }
 
     #[test]
     fn a_dispatch_starts_in_a_subfolder_only_inside_the_repo() {

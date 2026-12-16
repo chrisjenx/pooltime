@@ -43,9 +43,9 @@ import dev.pooltime.ui.components.fillFactor
 import dev.pooltime.ui.platform.MEDIA_PLAYER
 import dev.pooltime.ui.platform.PlayerChrome
 import dev.pooltime.ui.platform.decodePainter
-import dev.pooltime.ui.screens.SCRIPTS_BANNER
-import dev.pooltime.ui.screens.ScriptsBanner
-import dev.pooltime.ui.screens.ScriptsOn
+import dev.pooltime.ui.screens.SCRIPTS_PILL
+import dev.pooltime.ui.screens.SCRIPTS_PILL_MS
+import dev.pooltime.ui.screens.ScriptsOffPill
 import dev.pooltime.ui.screens.TooBigFile
 import dev.pooltime.ui.theme.PooltimeTheme
 import me.saket.telephoto.zoomable.ZoomableState
@@ -61,7 +61,7 @@ import org.robolectric.annotation.GraphicsMode
 
 /**
  * The file viewer's media: the player's controls (over a stand-in player: no decoding on the JVM),
- * zooming an image, the too-large message and the banner over a page whose scripts are off.
+ * zooming an image, the too-large message and the pill over a page whose scripts are off.
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -209,25 +209,18 @@ class FileViewerMediaTest {
     }
 
     @Test
-    fun aPageWithScriptsOffOffersToRunThem() {
+    fun aPageWithScriptsOffShowsAPillThatRunsThemThenFades() {
         var run = 0
-        var always = 0
-        show { ScriptsBanner("build-box", onRun = { run++ }, onAlways = { always++ }) }
-        rule.onNodeWithTag(SCRIPTS_BANNER).assertIsDisplayed()
-        rule.onNodeWithText("This page uses scripts — they're off.").assertIsDisplayed()
-        shot("scripts-banner")
-        rule.onNodeWithText("Run scripts").performClick()
-        rule.onNodeWithText("Always for build-box").performClick()
+        rule.mainClock.autoAdvance = false
+        show { ScriptsOffPill(onRun = { run++ }) }
+        rule.mainClock.advanceTimeByFrame()
+        rule.onNodeWithTag(SCRIPTS_PILL).assertIsDisplayed()
+        rule.onNodeWithText("Scripts off · Run").assertIsDisplayed()
+        shot("scripts-pill")
+        rule.onNodeWithTag(SCRIPTS_PILL).performClick()
         assertEquals(1, run)
-        assertEquals(1, always)
-    }
-
-    @Test
-    fun aPageRunningScriptsCanSwitchThemOff() {
-        var off = 0
-        show { ScriptsOn(onOff = { off++ }) }
-        rule.onNodeWithText("Scripts on").performClick()
-        assertEquals(1, off)
-        shot("scripts-on")
+        // Gone after a few seconds, taking no space.
+        rule.mainClock.advanceTimeBy(SCRIPTS_PILL_MS + 1_000)
+        rule.onNodeWithTag(SCRIPTS_PILL).assertDoesNotExist()
     }
 }

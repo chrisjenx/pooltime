@@ -12,7 +12,9 @@ use serde_json::Value;
 
 use super::peek::{job_for_session, read_state, redact_prefix, transcript_path};
 use super::ClaudeCli;
-use crate::fleet::transcript::{Block, TranscriptEntry, TranscriptPage, DEFAULT_PAGE, MAX_PAGE};
+use crate::fleet::transcript::{
+    Block, Compaction, TranscriptEntry, TranscriptPage, DEFAULT_PAGE, MAX_PAGE,
+};
 
 /// Longest text, thinking or tool result string sent (bytes).
 const MAX_TEXT: usize = 16 * 1024;
@@ -369,10 +371,17 @@ fn result_text(content: Option<&Value>) -> (String, u32) {
 
 /// [`entry`] of a raw line, skipping lines that certainly aren't messages without parsing them.
 fn entry_at(line: &[u8], offset: u64, agent_id: Option<&str>) -> Option<TranscriptEntry> {
-    if !may_be_message(line) {
+    if !may_be_message(line) && !may_be_queued_or_compact(line) {
         return None;
     }
     entry(&String::from_utf8_lossy(line), offset, agent_id)
+}
+
+/// Whether `line` may be a queued message or a compaction ([`entry`] keeps those too): it names
+/// the attachment or system row type.
+fn may_be_queued_or_compact(line: &[u8]) -> bool {
+    let has = |n: &[u8]| line.windows(n.len()).any(|w| w == n);
+    has(b"\"queued_command\"") || has(b"\"compact_boundary\"")
 }
 
 /// Whether `line` may be a user or assistant row, read cheaply: `false` only when it is certainly
@@ -472,29 +481,132 @@ fn skip_value(line: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
-/// One JSONL line as an entry, when it is a user or assistant message with something to show.
+/// One JSONL line as an entry, when it is a user or assistant message with something to show, a
+/// message the user sent while Claude was working (delivered mid-turn), or a compaction.
 pub fn entry(line: &str, offset: u64, agent_id: Option<&str>) -> Option<TranscriptEntry> {
     let row: Value = serde_json::from_str(line.trim_end()).ok()?;
-    let role = row.get("type").and_then(Value::as_str)?;
-    if role != "user" && role != "assistant" {
+    let flag = |k: &str| row.get(k).and_then(Value::as_bool) == Some(true);
+    if agent_id.is_none() && flag("isSidechain") {
         return None;
     }
+    match row.get("type").and_then(Value::as_str)? {
+        "user" | "assistant" => message_entry(&row, offset, agent_id),
+        "attachment" => queued_entry(&row, offset, agent_id),
+        "system" => compact_entry(&row, offset, agent_id),
+        _ => None,
+    }
+}
+
+/// An entry of `row` with everything but its role and blocks taken from the row.
+fn base_entry(row: &Value, offset: u64, agent_id: Option<&str>, role: &str) -> TranscriptEntry {
+    let str_of = |k: &str| row.get(k).and_then(Value::as_str).map(str::to_owned);
+    TranscriptEntry {
+        offset,
+        uuid: str_of("uuid").unwrap_or_default(),
+        at: str_of("timestamp"),
+        role: role.to_owned(),
+        agent_id: agent_id.map(str::to_owned).or_else(|| str_of("agentId")),
+        ..TranscriptEntry::default()
+    }
+}
+
+/// `origin.kind` of `v` (or a plain-string `origin`).
+fn origin_of(v: &Value) -> Option<String> {
+    v.pointer("/origin/kind")
+        .or_else(|| v.get("origin"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn message_entry(row: &Value, offset: u64, agent_id: Option<&str>) -> Option<TranscriptEntry> {
+    let role = row.get("type").and_then(Value::as_str)?;
     let flag = |k: &str| row.get(k).and_then(Value::as_bool) == Some(true);
     let content = row.pointer("/message/content")?;
-    let origin = row
-        .pointer("/origin/kind")
-        .or_else(|| row.get("origin"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let origin = origin_of(row);
     // Meta rows are Claude Code's own, not the user's: all are skipped but a task notification
     // (subagent transcripts mark every one meta), which says a background task has finished.
     let meta = flag("isMeta");
     if meta && !is_task_notification(origin.as_deref(), content) {
         return None;
     }
-    if agent_id.is_none() && flag("isSidechain") {
+    let blocks = blocks_of(row, content);
+    if blocks.is_empty() {
         return None;
     }
+    let str_of = |k: &str| row.get(k).and_then(Value::as_str).map(str::to_owned);
+    Some(TranscriptEntry {
+        blocks,
+        origin,
+        prompt_source: str_of("promptSource"),
+        meta,
+        compact_summary: role == "user" && flag("isCompactSummary"),
+        ..base_entry(row, offset, agent_id, role)
+    })
+}
+
+/// A message the user sent while Claude was working, as Claude Code records it when it hands the
+/// message to Claude mid-turn: an `attachment` row of type `queued_command` (mode `prompt`, from
+/// a human), whose `prompt` is the text or content blocks. Queued task notifications and other
+/// agents' messages are Claude Code's own and are skipped. A message still waiting in the queue
+/// has no row yet (only a `queue-operation` line), and one taken when the turn ended is an
+/// ordinary user row.
+fn queued_entry(row: &Value, offset: u64, agent_id: Option<&str>) -> Option<TranscriptEntry> {
+    let att = row.get("attachment")?;
+    if att.get("type").and_then(Value::as_str) != Some("queued_command") {
+        return None;
+    }
+    let meta = |v: &Value| v.get("isMeta").and_then(Value::as_bool) == Some(true);
+    if meta(row) || meta(att) {
+        return None;
+    }
+    let mode = att.get("commandMode").and_then(Value::as_str);
+    let origin = origin_of(att);
+    let typed = match (mode, origin.as_deref()) {
+        (Some(m), o) => m == "prompt" && o.is_none_or(|o| o == "human"),
+        (None, o) => o == Some("human"),
+    };
+    if !typed {
+        return None;
+    }
+    let blocks = match att.get("prompt")? {
+        Value::String(s) if !s.trim().is_empty() => {
+            let (text, truncated) = clean_text(s, MAX_TEXT);
+            vec![Block::Text { text, truncated }]
+        }
+        parts @ Value::Array(_) => blocks_of(row, parts),
+        _ => Vec::new(),
+    };
+    if blocks.is_empty() {
+        return None;
+    }
+    Some(TranscriptEntry {
+        blocks,
+        origin: Some(origin.unwrap_or_else(|| "human".to_owned())),
+        queued: true,
+        ..base_entry(row, offset, agent_id, "user")
+    })
+}
+
+/// A compaction: Claude Code's `system` row of subtype `compact_boundary`, with what its
+/// `compactMetadata` says (trigger, tokens before and after).
+fn compact_entry(row: &Value, offset: u64, agent_id: Option<&str>) -> Option<TranscriptEntry> {
+    if row.get("subtype").and_then(Value::as_str) != Some("compact_boundary") {
+        return None;
+    }
+    let meta = row.get("compactMetadata");
+    let field = |k: &str| meta.and_then(|m| m.get(k));
+    Some(TranscriptEntry {
+        compact: Some(Compaction {
+            trigger: field("trigger").and_then(Value::as_str).map(str::to_owned),
+            pre_tokens: field("preTokens").and_then(Value::as_u64),
+            post_tokens: field("postTokens").and_then(Value::as_u64),
+        }),
+        ..base_entry(row, offset, agent_id, "system")
+    })
+}
+
+/// The blocks of a message's `content` (a string or content blocks) in row `row`.
+fn blocks_of(row: &Value, content: &Value) -> Vec<Block> {
     let mut blocks = Vec::new();
     match content {
         Value::String(s) if !s.trim().is_empty() => {
@@ -552,21 +664,7 @@ pub fn entry(line: &str, offset: u64, agent_id: Option<&str>) -> Option<Transcri
         }
         _ => {}
     }
-    if blocks.is_empty() {
-        return None;
-    }
-    let str_of = |k: &str| row.get(k).and_then(Value::as_str).map(str::to_owned);
-    Some(TranscriptEntry {
-        offset,
-        uuid: str_of("uuid").unwrap_or_default(),
-        at: str_of("timestamp"),
-        role: role.to_owned(),
-        agent_id: agent_id.map(str::to_owned).or_else(|| str_of("agentId")),
-        blocks,
-        origin,
-        prompt_source: str_of("promptSource"),
-        meta,
-    })
+    blocks
 }
 
 /// Whether a row is a `<task-notification>`: its origin says so, or its text (a string or the
@@ -723,6 +821,94 @@ pub mod sample {
         rows
     }
 
+    /// A session that gets a message while it works (Claude Code queues it and hands it over
+    /// with the next tool result) and is then compacted: the compaction's boundary and summary,
+    /// and the turn that goes on after it. Also a queued task notification, which is not shown.
+    pub fn queued_and_compacted() -> Vec<Value> {
+        let mut rows = vec![
+            row("user", "q-u1", json!("Tidy up the settings screen")),
+            row(
+                "assistant",
+                "q-a1",
+                json!([
+                    {"type": "tool_use", "id": "toolu_q1", "name": "Bash", "input": {"command": "npm test settings", "description": "Run the settings tests"}},
+                ]),
+            ),
+            row(
+                "user",
+                "q-r1",
+                json!([
+                    {"type": "tool_result", "tool_use_id": "toolu_q1", "content": "12 passed"},
+                ]),
+            ),
+            json!({
+                "parentUuid": "q-r1", "isSidechain": false, "type": "attachment", "uuid": "q-queued",
+                "timestamp": "2026-12-11T10:01:00.000Z",
+                "attachment": {
+                    "type": "queued_command", "prompt": "Also rename the tab to Preferences",
+                    "source_uuid": "00000000-0000-4000-8000-0000000000aa", "commandMode": "prompt",
+                    "origin": {"kind": "human"}, "humanTurn": true,
+                    "timestamp": "2026-12-11T10:01:00.000Z",
+                },
+            }),
+            json!({
+                "parentUuid": "q-queued", "isSidechain": false, "type": "attachment", "uuid": "q-note",
+                "timestamp": "2026-12-11T10:01:01.000Z",
+                "attachment": {
+                    "type": "queued_command", "prompt": "<task-notification><task-id>t9</task-id></task-notification>",
+                    "commandMode": "task-notification", "origin": {"kind": "task-notification"},
+                },
+            }),
+            row(
+                "assistant",
+                "q-a2",
+                json!([{"type": "text", "text": "Renamed the tab to Preferences too."}]),
+            ),
+            json!({
+                "parentUuid": null, "logicalParentUuid": "q-a2", "isSidechain": false,
+                "type": "system", "subtype": "compact_boundary", "content": "Conversation compacted",
+                "level": "info", "uuid": "q-compact", "timestamp": "2026-12-11T10:05:00.000Z",
+                "compactMetadata": {"trigger": "manual", "preTokens": 120_500, "postTokens": 9_200, "durationMs": 31_000},
+            }),
+        ];
+        let mut summary = row(
+            "user",
+            "q-summary",
+            json!("This session is being continued from a previous conversation that ran out of context.\n\n## Summary\n\n1. **Primary request**: tidy up the settings screen.\n2. **Done**: the tests pass; the tab is now *Preferences*.\n3. **Next**: none."),
+        );
+        summary["isCompactSummary"] = json!(true);
+        summary["isVisibleInTranscriptOnly"] = json!(true);
+        rows.push(summary);
+        let mut images = json!({
+            "parentUuid": "q-summary", "isSidechain": false, "type": "attachment", "uuid": "q-queued-image",
+            "timestamp": "2026-12-11T10:06:00.000Z",
+            "attachment": {
+                "type": "queued_command", "commandMode": "prompt", "origin": {"kind": "human"},
+                "prompt": [
+                    {"type": "text", "text": "Here is how it looks now"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+                ],
+            },
+        });
+        images["imagePasteIds"] = json!([1]);
+        rows.push(images);
+        rows.push(row(
+            "assistant",
+            "q-a3",
+            json!([{"type": "text", "text": "Thanks, the spacing looks right."}]),
+        ));
+        // One chain, as Claude Code writes it: each row's parent is the row before, but the
+        // compaction's, which names it only as its logical parent.
+        let mut prev = Value::Null;
+        for r in &mut rows {
+            if r["subtype"] != "compact_boundary" {
+                r["parentUuid"] = prev.clone();
+            }
+            prev = r["uuid"].clone();
+        }
+        rows
+    }
+
     /// The subagent's own transcript.
     pub fn subagent() -> Vec<Value> {
         let mut a = row("user", "s1", json!("Find every caller of redirect"));
@@ -748,6 +934,7 @@ pub mod sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::io::Write;
 
     fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
@@ -891,6 +1078,132 @@ mod tests {
         for l in [by_origin, by_text, as_string] {
             assert!(may_be_message(l.as_bytes()), "{l}");
         }
+    }
+
+    #[test]
+    fn queued_messages_come_through_marked() {
+        let rows = sample::queued_and_compacted();
+        let mut entries = Vec::new();
+        for r in &rows {
+            let line = r.to_string();
+            assert!(
+                may_be_message(line.as_bytes()) || may_be_queued_or_compact(line.as_bytes()),
+                "{line}"
+            );
+            entries.extend(entry_at(line.as_bytes(), 0, None));
+        }
+        let queued: Vec<_> = entries.iter().filter(|e| e.queued).collect();
+        assert_eq!(
+            queued.len(),
+            2,
+            "the task notification is not a queued message"
+        );
+        assert_eq!(queued[0].uuid, "q-queued");
+        assert_eq!(queued[0].role, "user");
+        assert_eq!(queued[0].origin.as_deref(), Some("human"));
+        assert_eq!(queued[0].at.as_deref(), Some("2026-12-11T10:01:00.000Z"));
+        assert!(
+            matches!(&queued[0].blocks[..], [Block::Text { text, .. }] if text == "Also rename the tab to Preferences")
+        );
+        // Content blocks: the text and the pasted image.
+        assert!(matches!(
+            &queued[1].blocks[..],
+            [Block::Text { .. }, Block::Image { media_type }] if media_type == "image/png"
+        ));
+        let v = serde_json::to_value(queued[0]).unwrap();
+        assert_eq!(v["queued"], true);
+        // Not a queued message: other agents' and the coordinator's, meta ones, an empty prompt.
+        for att in [
+            json!({"type": "queued_command", "prompt": "x", "origin": {"kind": "coordinator"}, "isMeta": true}),
+            json!({"type": "queued_command", "prompt": "x", "origin": {"kind": "peer"}}),
+            json!({"type": "queued_command", "prompt": "x"}),
+            json!({"type": "queued_command", "prompt": "  ", "commandMode": "prompt"}),
+            json!({"type": "queued_command", "prompt": "x", "commandMode": "prompt", "origin": {"kind": "task-notification"}}),
+            json!({"type": "file", "content": "x"}),
+        ] {
+            let line = json!({"type": "attachment", "uuid": "x", "attachment": att}).to_string();
+            assert!(entry(&line, 0, None).is_none(), "{line}");
+        }
+        // Older shapes: a human origin without a mode, a prompt mode without an origin.
+        for att in [
+            json!({"type": "queued_command", "prompt": "x", "origin": {"kind": "human"}}),
+            json!({"type": "queued_command", "prompt": "x", "commandMode": "prompt"}),
+        ] {
+            let line = json!({"type": "attachment", "uuid": "x", "attachment": att}).to_string();
+            assert!(entry(&line, 0, None).is_some_and(|e| e.queued), "{line}");
+        }
+        // An ordinary prompt is not marked.
+        let plain = entry(&rows[0].to_string(), 0, None).unwrap();
+        assert!(!serde_json::to_value(&plain)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("queued"));
+    }
+
+    #[test]
+    fn a_compaction_is_one_entry_and_its_summary_is_marked() {
+        let rows = sample::queued_and_compacted();
+        let line = |uuid: &str| rows.iter().find(|r| r["uuid"] == uuid).unwrap().to_string();
+        let boundary = entry_at(line("q-compact").as_bytes(), 7, None).unwrap();
+        assert_eq!(boundary.role, "system");
+        assert!(boundary.blocks.is_empty());
+        assert_eq!(
+            boundary.compact,
+            Some(Compaction {
+                trigger: Some("manual".into()),
+                pre_tokens: Some(120_500),
+                post_tokens: Some(9_200),
+            })
+        );
+        let summary = entry(&line("q-summary"), 0, None).unwrap();
+        assert!(summary.compact_summary);
+        assert_eq!(summary.role, "user");
+        // Other system rows still say nothing; a boundary without metadata still counts.
+        let other = r#"{"type":"system","subtype":"turn_duration","uuid":"s","durationMs":5}"#;
+        assert!(entry(other, 0, None).is_none());
+        let bare = r#"{"type":"system","subtype":"compact_boundary","uuid":"s"}"#;
+        assert_eq!(
+            entry(bare, 0, None).unwrap().compact,
+            Some(Compaction::default())
+        );
+    }
+
+    #[test]
+    fn a_page_holds_queued_messages_and_the_compaction_in_file_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(
+            dir.path(),
+            "s.jsonl",
+            &sample::jsonl(&sample::queued_and_compacted()),
+        );
+        let page = page_after(&p, 0, None, None).unwrap();
+        let kinds: Vec<String> = page
+            .entries
+            .iter()
+            .map(
+                |e| match (e.queued, e.compact_summary, e.compact.is_some()) {
+                    (true, _, _) => "queued".to_owned(),
+                    (_, true, _) => "summary".to_owned(),
+                    (_, _, true) => "compact".to_owned(),
+                    _ => e.role.clone(),
+                },
+            )
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "user",
+                "assistant",
+                "user",
+                "queued",
+                "assistant",
+                "compact",
+                "summary",
+                "queued",
+                "assistant"
+            ]
+        );
     }
 
     #[test]

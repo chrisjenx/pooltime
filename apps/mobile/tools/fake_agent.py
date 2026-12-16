@@ -37,7 +37,10 @@ Usage (a throwaway server; never point this at a real fleet):
                opens, and one linking files of every kind: an HTML mock with its own stylesheet and
                images, SVG, design files, paths with spaces, relative and ~/ paths, background tasks
                and the harness's own messages); questions (sessions waiting on three questions at
-               once, on one question, and on a plan, for the phone's question and plan cards)
+               once, on one question, and on a plan, for the phone's question and plan cards);
+               queued (a working session that was compacted, with a message handed over mid-turn;
+               with --scenario live, a reply sent while it works waits in the queue for at least
+               10 s and arrives with the next tool result, marked queued)
 """
 
 import argparse
@@ -64,6 +67,8 @@ VERSION_HEADER = "x-pooltime-fleet"
 ACKS_HEADER = "x-pooltime-fleet-acks"
 POLL_WAIT = 25
 REPORT_EVERY = 4.0
+# How long a reply sent to a working live session waits in the queue at least.
+QUEUE_HOLD = 10.0
 HOME = "/Users/me"
 REPOS = {
     "app": (HOME + "/src/app", "example/app"),
@@ -471,7 +476,7 @@ class Transcript:
         self.n = 0
         self.subs = {}
 
-    def add(self, role, blocks, gap=8, at=None, origin=None, meta=False):
+    def add(self, role, blocks, gap=8, at=None, origin=None, meta=False, **extra):
         if at is None:
             self.clock += gap * 1000
             at = self.clock
@@ -484,6 +489,8 @@ class Transcript:
             e["origin"] = origin
         if meta:
             e["meta"] = True
+        # queued (a message handed over mid-turn), compact_summary, compact (a compaction).
+        e.update({k: v for k, v in extra.items() if v})
         self.n += 1
         self.entries.append(e)
         # Roughly the size of Claude Code's line for it (they carry far more fields).
@@ -827,6 +834,43 @@ def transcript_router(seed, start):
     return t
 
 
+COMPACT_SUMMARY = """This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.
+
+## Summary
+
+1. **Primary request**: split the settings screen into tabs (General, Notifications, Billing) and keep every deep link working.
+2. **Key decisions**:
+   - Tabs are routes (`/settings/:tab`), so the back button and links work.
+   - The old `/settings#billing` anchors redirect to the new tab routes.
+3. **Files changed**:
+   - `src/settings/SettingsScreen.tsx`: the tab bar and the tab outlet.
+   - `src/router/routes.ts`: the `/settings/:tab` route and redirects.
+4. **Next**: move the billing form into its own tab and run the settings tests."""
+
+
+def transcript_compacted(seed, start):
+    """A long settings refactor that was compacted (auto) and goes on after it, with a message the
+    user sent while Claude worked, handed over mid-turn (queued)."""
+    t = Transcript(seed, start_ms=start)
+    t.user("Split the settings screen into tabs: General, Notifications, Billing. Keep deep links working.")
+    t.say(text("I'll look at how the settings screen and its routes are built first."))
+    t.tool("Read", {"file_path": f"{HOME}/src/app/src/settings/SettingsScreen.tsx"},
+           cat_n("export function SettingsScreen() {\n  return <Page>{sections}</Page>;\n}"))
+    t.tool("Grep", {"pattern": "/settings#", "path": "src"}, "src/nav/links.ts:4:  billing: \"/settings#billing\",")
+    t.say(text("Settings is one long page with anchors. Tabs as routes keep links and the back button working."))
+    t.add("system", [], gap=120, compact={"trigger": "auto", "pre_tokens": 167_800, "post_tokens": 12_400})
+    t.add("user", [text(COMPACT_SUMMARY)], gap=1, compact_summary=True)
+    t.say(text("Picking up where I left off: the billing form moves into its own tab."))
+    t.tool("Edit", {"file_path": f"{HOME}/src/app/src/settings/BillingTab.tsx",
+                    "old_string": "<BillingForm />", "new_string": "<Tab id=\"billing\"><BillingForm /></Tab>"},
+           f"The file {HOME}/src/app/src/settings/BillingTab.tsx has been updated.")
+    id_ = t.open_tool("Bash", {"command": "npm test -- settings", "description": "Run the settings tests"})
+    t.add("user", [tool_result(id_, " ✓ tests/settings/tabs.test.ts (9)\n\n Tests  9 passed (9)")], gap=5)
+    t.add("user", [text("Also rename the General tab to Preferences")], gap=0, origin="human", queued=True)
+    t.say(text("Will do: renaming the General tab to Preferences as well."))
+    return t
+
+
 def transcript_short(seed, start, prompt, steps, outcome, error=None):
     t = Transcript(seed, start_ms=start)
     t.user(prompt)
@@ -1002,6 +1046,12 @@ def catalogue(machine, which):
             waiting_for="input", needs=ASK_REDIRECT["questions"][0]["question"], detail="Asking which redirect should win")
         add("settings-tabs", "split settings into tabs", "app", "blocked", 20 * m, "green",
             transcript_plan_open, waiting_for="input", needs="Plan ready for review", detail="Waiting on the plan")
+    elif which == "queued":
+        # A compacted session still working: a reply sent now is queued and handed to Claude
+        # with the next tool result (live scenario).
+        add("settings-tabs-v2", "split settings into tabs", "app", "working", 2 * h, "green",
+            transcript_compacted, branch="feat/settings-tabs", detail="Moving billing into its own tab",
+            live=True)
     elif which == "choices":
         # Options written as text, ending in a question (the phone shows them as chips), and a
         # code block with a line too long for a phone (it scrolls sideways, never wraps).
@@ -1294,6 +1344,11 @@ class Machine:
             else:
                 answer = "User has approved your plan. You can now start coding."
             t.add("user", [tool_result(id_, answer)], gap=2, at=now_ms())
+        if not opened and self.args.scenario == "live" and s["state"] == "working" and s["live"]:
+            # Like Claude Code: a message sent while it works waits in the queue and is handed
+            # over with a later tool result (see advance), not as a turn of its own.
+            s.setdefault("_queue", []).append((reply_text, images, time.time()))
+            return
         if not opened:
             blocks = [{"type": "image", "media_type": "image/png"} for _ in range(images)] + [text(reply_text)]
             t.add("user", blocks, at=now_ms())
@@ -1431,6 +1486,12 @@ class Machine:
             s["detail"] = args.get("description") or f"{name} {args.get('file_path') or args.get('pattern', '')}"
         else:
             t.add("user", [tool_result(s.pop("_live_tool"), out(root))], at=now_ms())
+            # Queued replies at least QUEUE_HOLD old go to Claude with this result.
+            due = [q for q in s.get("_queue", []) if time.time() - q[2] >= QUEUE_HOLD]
+            for reply_text, images, _ in due:
+                blocks = [{"type": "image", "media_type": "image/png"} for _ in range(images)] + [text(reply_text)]
+                t.add("user", blocks, at=now_ms(), origin="human", queued=True)
+            s["_queue"] = [q for q in s.get("_queue", []) if q not in due]
         self.step[s["session_id"]] = i + 1
 
     def flip(self, s):
@@ -1479,7 +1540,7 @@ def main():
     p.add_argument("--big-entries", type=int, default=4000, help="entries in the big set's long transcript")
     p.add_argument("--page-delay-ms", type=int, default=0,
                    help="answer each transcript page this much later (a real agent reading a big transcript, a slow link)")
-    p.add_argument("--set", choices=["primary", "secondary", "choices", "big", "questions"], default=None,
+    p.add_argument("--set", choices=["primary", "secondary", "choices", "big", "questions", "queued"], default=None,
                    help="session set (default: primary, or secondary for a name with 'studio')")
     p.add_argument("--rejoin", action="store_true", help="redeem --code even if the state file exists")
     args = p.parse_args()

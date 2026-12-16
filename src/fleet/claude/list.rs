@@ -215,6 +215,9 @@ fn entry(
         degraded: job.is_none(),
         activity,
         client_ref: None,
+        profile: None,
+        profile_label: None,
+        attach_cmd: None,
         extra: serde_json::Map::new(),
     };
     Some((info, transcript))

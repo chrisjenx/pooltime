@@ -7,6 +7,7 @@ pub mod files;
 pub mod images;
 pub mod inbox;
 pub mod ledger;
+pub mod profiles;
 pub mod report;
 pub mod resources;
 pub mod runner;
@@ -31,13 +32,14 @@ use crate::fsutil::atomic_write;
 const CERT_FILE: &str = "agent-server.pem";
 
 /// Redeem a join code (over a connection pinned to the code's certificate fingerprint, or with
-/// system trust for a `ptj2.` system-trust code) and store the result as `agent.toml` (keeping the settings of an earlier one, if any). When the server
-/// hands out this machine's pool key, Claude Code here is pointed at the pool; returns the
-/// settings file written then.
+/// system trust for a `ptj2.` system-trust code) and store the result as `agent.toml` (keeping
+/// the settings of an earlier one, if any). When the server hands out this machine's pool key,
+/// returns it (URL and key) to give to [`point_at_pool`] once the profiles are settled, so it
+/// lands in the default profile actually served.
 pub async fn join(
     fleet_dir: &Path,
     code: &str,
-) -> anyhow::Result<(AgentConfig, Option<std::path::PathBuf>)> {
+) -> anyhow::Result<(AgentConfig, Option<(String, String)>)> {
     let joined = redeem(code).await?;
     if joined.role != "machine" {
         bail!(
@@ -48,34 +50,60 @@ pub async fn join(
     tls::create_private_dir(fleet_dir)?;
     let cert = fleet_dir.join(CERT_FILE);
     save_cert(&cert, joined.pem.as_deref())?;
-    // Everything an earlier agent.toml set is kept; only the server identity is new.
-    let cfg = match AgentConfig::load(fleet_dir) {
-        Ok(old) => AgentConfig {
-            server: joined.server,
-            token: joined.token,
-            machine: joined.name,
+    let cfg = joined_config(AgentConfig::load(fleet_dir).ok(), &joined, cert);
+    cfg.save(fleet_dir)?;
+    Ok((cfg, joined.inference))
+}
+
+/// Point Claude Code at the pool (`url`, `key`) in the agent's default profile only (the first
+/// it serves; `env_dir` is the environment's `CLAUDE_CONFIG_DIR`, for an agent serving one);
+/// the others are never written. Returns the settings file.
+pub fn point_at_pool(
+    cfg: &AgentConfig,
+    env_dir: Option<std::path::PathBuf>,
+    url: &str,
+    key: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    let dir = cfg
+        .profile_dirs(env_dir)
+        .into_iter()
+        .next()
+        .context("no Claude Code profile to point at the pool")?;
+    setup_claude_env(&dir, url, key)?;
+    Ok(dir.join("settings.json"))
+}
+
+/// The `agent.toml` a join leaves: everything an earlier one (`old`) set is kept, the server
+/// identity is new, and the pool's inference URL, when the server hands one out, is recorded as
+/// `gateway_url` (so a profile using it counts as pooled).
+fn joined_config(
+    old: Option<AgentConfig>,
+    joined: &super::join::Joined,
+    cert: std::path::PathBuf,
+) -> AgentConfig {
+    let (server, token, machine) = (
+        joined.server.clone(),
+        joined.token.clone(),
+        joined.name.clone(),
+    );
+    let mut cfg = match old {
+        Some(old) => AgentConfig {
+            server,
+            token,
+            machine,
             cert,
             trust: joined.trust,
             ..old
         },
-        Err(_) => AgentConfig {
+        None => AgentConfig {
             trust: joined.trust,
-            ..AgentConfig::new(joined.server, joined.token, joined.name, cert)
+            ..AgentConfig::new(server, token, machine, cert)
         },
     };
-    cfg.save(fleet_dir)?;
-    let gateway = match &joined.inference {
-        Some((url, key)) => {
-            let dir =
-                crate::fleet::claude::resolve_config_dir(cfg.claude_config_dir.as_deref(), |k| {
-                    std::env::var(k).ok()
-                });
-            setup_claude_env(&dir, url, key)?;
-            Some(dir.join("settings.json"))
-        }
-        None => None,
-    };
-    Ok((cfg, gateway))
+    if let Some((url, _)) = &joined.inference {
+        cfg.gateway_url = Some(url.clone());
+    }
+    cfg
 }
 
 /// Save the pinned certificate, or, under system trust, remove one left by an earlier join so
@@ -151,5 +179,81 @@ mod join_tests {
         save_cert(&p, None).unwrap();
         assert!(!p.exists());
         save_cert(&p, None).unwrap();
+    }
+
+    fn joined(inference: Option<(&str, &str)>) -> super::super::join::Joined {
+        super::super::join::Joined {
+            server: "https://fleet.example.test".into(),
+            trust: Default::default(),
+            pem: None,
+            token: "tok".into(),
+            role: "machine".into(),
+            name: "mini".into(),
+            inference: inference.map(|(u, k)| (u.into(), k.into())),
+        }
+    }
+
+    #[test]
+    fn join_from_work_env_picking_personal_writes_only_personal() {
+        let home = tempfile::tempdir().unwrap();
+        let (personal, work) = (home.path().join(".claude-p"), home.path().join(".claude-w"));
+        for d in [&personal, &work] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("settings.json"), "{}").unwrap();
+        }
+        let url = "https://fleet.example.test/inference";
+        let mut cfg = joined_config(
+            None,
+            &joined(Some((url, "k"))),
+            home.path().join("fleet/agent-server.pem"),
+        );
+        // Started where direnv picked the work profile; personal picked first.
+        cfg.claude_profiles = vec![
+            personal.to_string_lossy().into_owned(),
+            work.to_string_lossy().into_owned(),
+        ];
+        let written = point_at_pool(&cfg, Some(work.clone()), url, "k").unwrap();
+        assert_eq!(written, personal.join("settings.json"));
+        let p = std::fs::read_to_string(personal.join("settings.json")).unwrap();
+        assert!(p.contains(url));
+        assert_eq!(
+            std::fs::read_to_string(work.join("settings.json")).unwrap(),
+            "{}"
+        );
+        // Serving one profile (none picked): the environment's, as before.
+        cfg.claude_profiles.clear();
+        std::fs::write(personal.join("settings.json"), "{}").unwrap();
+        let written = point_at_pool(&cfg, Some(work.clone()), url, "k").unwrap();
+        assert_eq!(written, work.join("settings.json"));
+        assert_eq!(
+            std::fs::read_to_string(personal.join("settings.json")).unwrap(),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn join_records_gateway_url() {
+        let cert = std::path::PathBuf::from("/f/agent-server.pem");
+        let url = "https://fleet.example.test/inference";
+        let c = joined_config(None, &joined(Some((url, "key"))), cert.clone());
+        assert_eq!(c.gateway_url.as_deref(), Some(url));
+        assert_eq!((c.machine.as_str(), c.token.as_str()), ("mini", "tok"));
+        assert!(!format!("{c:?}").contains("key"));
+        // A rejoin keeps the earlier settings (profiles too) and takes the new gateway.
+        let mut old = c.clone();
+        old.claude_profiles = vec!["~/.claude-a".into()];
+        let c = joined_config(
+            Some(old.clone()),
+            &joined(Some(("https://other.example.test/v1", "k"))),
+            cert.clone(),
+        );
+        assert_eq!(
+            c.gateway_url.as_deref(),
+            Some("https://other.example.test/v1")
+        );
+        assert_eq!(c.claude_profiles, old.claude_profiles);
+        // No pool handed out this time: the recorded one stays.
+        let c = joined_config(Some(old), &joined(None), cert);
+        assert_eq!(c.gateway_url.as_deref(), Some(url));
     }
 }

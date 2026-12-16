@@ -85,7 +85,7 @@ fn profile_ref(p: &Profile) -> ProfileRef {
 
 /// `http://<addr>` the profiles should use: the configured bind address, a
 /// wildcard bind answering on loopback.
-fn base_url(cfg: &Config) -> String {
+pub fn base_url(cfg: &Config) -> String {
     format!("http://{}", probe_addr(cfg.host, cfg.port))
 }
 

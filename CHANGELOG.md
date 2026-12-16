@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+- Rewind: the safety ref could miss a file edited in the same second it was last staged, at the
+  same size, on Linux (the temporary index lost the real one's modified time, so git trusted its
+  stale cache). The copy keeps that time now, and git re-reads such files as it would for the
+  checkout itself.
+- Phone app: swiping a session to pin or unpin it no longer loops. The swipe's action ran again
+  each time the row redrew while it sprang back, and the pin it had just applied redraws the row,
+  so one swipe sent pin, unpin, pin… about once a frame (a swipe to stop sent repeated stops). One
+  swipe is now one action.
+- Phone app: an HTML page's scripts no longer take a row above the page. While they are off, a
+  small **Scripts off · Run** pill floats over the page and fades after about 4 seconds (tap it to
+  run them); **Run scripts** / **Stop scripts** and **Always run scripts on** *machine* are in the ⋮
+  menu. Scripts are still off by default and sandboxed as before.
+- Phone app: messages sent while Claude works show up. Claude Code queues them and hands them over
+  mid-turn, and the transcript now carries them (marked `queued`) where they were delivered, as
+  your message with a small "queued" under it. A reply sent from the phone shows at once as a
+  pending bubble ("queued · waiting for Claude" while the session works) and becomes the normal
+  bubble when Claude takes it; a failed send takes it back.
+- Phone app: a compaction is one collapsed row, "Conversation compacted · auto · 167.8k → 12.4k",
+  like the terminal's line, instead of the whole summary as a "you" bubble. Tap it for the summary
+  as markdown. Transcript entries gain `queued`, `compact_summary` and a `system` entry with
+  `compact` (trigger, tokens before and after); older apps ignore them.
+### Added
+
+- One fleet agent can serve several Claude Code profiles on its machine (say `~/.claude-personal`
+  and `~/.claude-work`): `claude_profiles` in `agent.toml`, set with `pooltime agent set --profile
+  DIR` (repeatable) or picked at `agent join`. Every session carries its profile (`profile`,
+  `profile_label` and its own `attach_cmd`), the report lists the profiles (label, default,
+  missing, pooled, Claude Code version, commands), a new session can name its profile, and every
+  other command acts in its session's profile. Without `claude_profiles` nothing changes. The
+  protocol additions are optional on both sides, and the agent advertises a `profiles` capability.
+  Profiles are kept apart: every `claude` run gets its profile's `CLAUDE_CONFIG_DIR`, an unknown
+  session is an error rather than the default profile, and only the default profile is written to
+  (sharing, plugin installs, join). See [docs/fleet.md](docs/fleet.md#profiles).
+- `agent join` records the fleet's inference gateway (`gateway_url`) so a profile using it counts
+  as pooled.
+
 ## 1.13.1 - 2026-12-14
 
 - A new project folder under an agent's `--repo-root` can get its first session before it is a git

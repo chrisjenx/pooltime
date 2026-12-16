@@ -24,6 +24,15 @@ pub struct AgentConfig {
     /// Claude Code config dir when it isn't `~/.claude`; passed as `CLAUDE_CONFIG_DIR`.
     #[serde(default)]
     pub claude_config_dir: Option<PathBuf>,
+    /// Claude Code profiles (settings dirs, `~` allowed) this agent serves; the first is the
+    /// default for new sessions and the only one the agent ever writes to. Empty: the one
+    /// profile `claude_config_dir` (else the environment's, else `~/.claude`) names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_profiles: Vec<String>,
+    /// The fleet server's inference gateway this machine was pointed at when it joined, so a
+    /// profile using it counts as pooled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_url: Option<String>,
     /// `[user@]host` a view uses to attach to this machine.
     #[serde(default)]
     pub ssh: Option<String>,
@@ -49,6 +58,9 @@ pub struct AgentConfig {
     /// Whether sessions may be rewound here.
     #[serde(default, skip_serializing_if = "RewindConfig::is_default")]
     pub rewind: RewindConfig,
+    /// Display names by profile id, over the derived ones ("claude-work" → "Work").
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_labels: BTreeMap<String, String>,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
@@ -153,6 +165,8 @@ impl AgentConfig {
             trust: Default::default(),
             claude: default_claude(),
             claude_config_dir: None,
+            claude_profiles: Vec::new(),
+            gateway_url: None,
             ssh: None,
             repos: BTreeMap::new(),
             repo_roots: Vec::new(),
@@ -162,6 +176,7 @@ impl AgentConfig {
             cleanup: CleanupConfig::default(),
             share: Default::default(),
             rewind: RewindConfig::default(),
+            profile_labels: BTreeMap::new(),
             report_every: default_report_every(),
         }
     }
@@ -180,6 +195,31 @@ impl AgentConfig {
         cli
     }
 
+    /// The settings dirs of the profiles this agent serves, the default first: the expanded
+    /// `claude_profiles`, else the one of `claude_config_dir`, the `claude` command's
+    /// `env CLAUDE_CONFIG_DIR=…` prefix, `env_dir` (the environment's `CLAUDE_CONFIG_DIR`) or
+    /// `~/.claude`.
+    pub fn profile_dirs(&self, env_dir: Option<PathBuf>) -> Vec<PathBuf> {
+        if !self.claude_profiles.is_empty() {
+            return self
+                .claude_profiles
+                .iter()
+                .map(|p| expand_home(p))
+                .collect();
+        }
+        let dir = self
+            .claude_config_dir
+            .clone()
+            .or_else(|| prefix_config_dir(&self.claude))
+            .or(env_dir.filter(|d| !d.as_os_str().is_empty()))
+            .unwrap_or_else(|| {
+                crate::config::home_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join(".claude")
+            });
+        vec![dir]
+    }
+
     /// The command a view runs (locally or over ssh) to attach here; split on whitespace. It
     /// pins what this agent itself uses, so the view's own shell cannot pick another Claude
     /// Code: the program as an absolute path, and the config dir (configured, else the one in
@@ -192,18 +232,7 @@ impl AgentConfig {
     }
 
     fn attach_cmd_in(&self, env_dir: Option<PathBuf>, path: Option<std::ffi::OsString>) -> String {
-        let mut words = self.claude.clone();
-        if let Some(first) = words.first_mut().filter(|w| !w.contains('/')) {
-            let found = path.as_ref().and_then(|p| {
-                std::env::split_paths(p)
-                    .map(|d| d.join(&*first))
-                    .find(|f| f.is_file())
-            });
-            if let Some(abs) = found {
-                *first = abs.to_string_lossy().into_owned();
-            }
-        }
-        let cmd = words.join(" ");
+        let cmd = resolved_words(&self.claude, path).join(" ");
         match self
             .claude_config_dir
             .clone()
@@ -263,8 +292,62 @@ impl AgentConfig {
     }
 }
 
+/// The command a view runs to attach to a session of the profile in `dir`, run as `argv`:
+/// the program as an absolute path (per `PATH`) and the profile's dir always given.
+pub fn attach_cmd_for(argv: &[String], dir: &Path) -> String {
+    attach_cmd_with(argv, dir, std::env::var_os("PATH"))
+}
+
+fn attach_cmd_with(argv: &[String], dir: &Path, path: Option<std::ffi::OsString>) -> String {
+    format!(
+        "env CLAUDE_CONFIG_DIR={} {}",
+        dir.display(),
+        resolved_words(argv, path).join(" ")
+    )
+}
+
+/// `words` with a bare program name swapped for where `path` finds it.
+fn resolved_words(words: &[String], path: Option<std::ffi::OsString>) -> Vec<String> {
+    let mut words = words.to_vec();
+    if let Some(first) = words.first_mut().filter(|w| !w.contains('/')) {
+        let found = path.as_ref().and_then(|p| {
+            std::env::split_paths(p)
+                .map(|d| d.join(&*first))
+                .find(|f| f.is_file())
+        });
+        if let Some(abs) = found {
+            *first = abs.to_string_lossy().into_owned();
+        }
+    }
+    words
+}
+
+/// The dir a leading `env CLAUDE_CONFIG_DIR=…` in `argv` sets (the last one, as `env` does).
+pub(crate) fn prefix_config_dir(argv: &[String]) -> Option<PathBuf> {
+    let (first, rest) = argv.split_first()?;
+    if first.rsplit('/').next() != Some("env") {
+        return None;
+    }
+    let assignment = |w: &&String| {
+        w.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    rest.iter()
+        .take_while(assignment)
+        .filter_map(|w| w.strip_prefix("CLAUDE_CONFIG_DIR="))
+        .filter(|d| !d.is_empty())
+        .last()
+        .map(PathBuf::from)
+}
+
 /// `~/x` under the home directory.
 pub(crate) fn expand_home(p: &str) -> PathBuf {
+    if p == "~" {
+        if let Some(home) = crate::config::home_dir() {
+            return home;
+        }
+    }
     match (p.strip_prefix("~/"), crate::config::home_dir()) {
         (Some(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(p),
@@ -387,6 +470,78 @@ mod tests {
     }
 
     #[test]
+    fn profile_dirs_falls_back_to_the_single_config_dir() {
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        let home = crate::config::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        assert_eq!(c.profile_dirs(None), vec![home.join(".claude")]);
+        assert_eq!(
+            c.profile_dirs(Some("/env/cc".into())),
+            vec![PathBuf::from("/env/cc")]
+        );
+        assert_eq!(
+            c.profile_dirs(Some("".into())),
+            vec![home.join(".claude")],
+            "an empty CLAUDE_CONFIG_DIR is unset"
+        );
+        // The command's own `env CLAUDE_CONFIG_DIR=` prefix comes before the environment.
+        c.claude = vec![
+            "env".into(),
+            "CLAUDE_CONFIG_DIR=/pinned".into(),
+            "claude".into(),
+        ];
+        assert_eq!(
+            c.profile_dirs(Some("/env/cc".into())),
+            vec![PathBuf::from("/pinned")]
+        );
+        c.claude_config_dir = Some("/u/cc-config".into());
+        assert_eq!(
+            c.profile_dirs(Some("/env/cc".into())),
+            vec![PathBuf::from("/u/cc-config")]
+        );
+    }
+
+    #[test]
+    fn profile_dirs_expands_tilde_and_keeps_order() {
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        c.claude_config_dir = Some("/ignored".into());
+        c.claude_profiles = vec!["~/.claude-b".into(), "/abs/.claude-a".into()];
+        let dirs = c.profile_dirs(Some("/env/cc".into()));
+        let home = crate::config::home_dir().unwrap();
+        assert_eq!(
+            dirs,
+            vec![home.join(".claude-b"), PathBuf::from("/abs/.claude-a")]
+        );
+    }
+
+    #[test]
+    fn old_agent_toml_without_profiles_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            AgentConfig::path(dir.path()),
+            "server = \"s\"\ntoken = \"t\"\nmachine = \"m\"\ncert = \"/c\"\n\
+             claude_config_dir = \"/u/cc\"\n",
+        )
+        .unwrap();
+        let c = AgentConfig::load(dir.path()).unwrap();
+        assert!(c.claude_profiles.is_empty() && c.profile_labels.is_empty());
+        assert_eq!(c.gateway_url, None);
+        assert_eq!(c.profile_dirs(None), vec![PathBuf::from("/u/cc")]);
+        // Saving it again adds none of the new keys.
+        c.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
+        for k in ["claude_profiles", "profile_labels", "gateway_url"] {
+            assert!(!text.contains(k), "{k} in {text}");
+        }
+        // And a new one round-trips.
+        let mut n = c.clone();
+        n.claude_profiles = vec!["~/.claude-a".into(), "~/.claude-b".into()];
+        n.profile_labels.insert("claude-b".into(), "Office".into());
+        n.gateway_url = Some("https://fleet.example.test/v1".into());
+        n.save(dir.path()).unwrap();
+        assert_eq!(AgentConfig::load(dir.path()).unwrap(), n);
+    }
+
+    #[test]
     fn repo_roots_add_their_folders() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("one/.git")).unwrap();
@@ -418,8 +573,13 @@ mod tests {
         );
         assert_eq!(c.attach_cmd_in(None, None), "claude", "nothing to pin");
         assert_eq!(
-            c.attach_cmd_in(Some("".into()), path),
+            c.attach_cmd_in(Some("".into()), path.clone()),
             abs.display().to_string()
+        );
+        // Per profile: its own dir, always.
+        assert_eq!(
+            attach_cmd_with(&["claude".into()], Path::new("/p/.claude-b"), path),
+            format!("env CLAUDE_CONFIG_DIR=/p/.claude-b {}", abs.display())
         );
     }
 }
