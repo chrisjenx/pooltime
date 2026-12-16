@@ -22,6 +22,35 @@ use crate::fleet::agent::config::AgentConfig;
 const LOCAL_CONNECT: Duration = Duration::from_secs(5);
 /// The server pings every 20 s; silence for this long means it is gone.
 const SERVER_SILENT: Duration = Duration::from_secs(60);
+/// A local port that takes none of what is written to it for this long is given up on.
+const WRITE_STALL: Duration = Duration::from_secs(60);
+/// Tunnels open at once on one agent: the server's per-machine limit.
+pub const MAX_TUNNELS: usize = 64;
+
+/// How many tunnels this agent has open; each holds a place until its pipe ends.
+#[derive(Clone)]
+pub struct TunnelLimit(std::sync::Arc<tokio::sync::Semaphore>);
+
+impl Default for TunnelLimit {
+    fn default() -> Self {
+        TunnelLimit::new(MAX_TUNNELS)
+    }
+}
+
+impl TunnelLimit {
+    pub fn new(max: usize) -> TunnelLimit {
+        TunnelLimit(std::sync::Arc::new(tokio::sync::Semaphore::new(max)))
+    }
+
+    /// A place for one more tunnel, or a clear error when all are taken.
+    pub fn take(&self, machine: &str) -> anyhow::Result<tokio::sync::OwnedSemaphorePermit> {
+        self.0.clone().try_acquire_owned().map_err(|_| {
+            anyhow::anyhow!(
+                "{machine} already has {MAX_TUNNELS} tunnels open; close some pages and try again"
+            )
+        })
+    }
+}
 /// Bytes read from the local port per frame.
 const CHUNK: usize = 16 << 10;
 
@@ -76,14 +105,16 @@ pub struct PipeStats {
     pub down: u64,
 }
 
-/// Pipe `tcp` and `ws` both ways until either ends: the local side closing sends a close
-/// frame; a close frame (or the server going silent) closes the local socket. Everything is
-/// dropped when this returns.
-pub async fn pipe<S>(tcp: TcpStream, ws: WebSocketStream<S>) -> PipeStats
+/// Pipe `tcp` (the local connection) and `ws` both ways until either ends: the local side
+/// closing sends a close frame; a close frame, the server going silent, or the local side
+/// taking nothing for [`WRITE_STALL`] closes the local socket. Everything is dropped when this
+/// returns.
+pub async fn pipe<T, S>(tcp: T, ws: WebSocketStream<S>) -> PipeStats
 where
+    T: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut tcp_rx, mut tcp_tx) = tcp.into_split();
+    let (mut tcp_rx, mut tcp_tx) = tokio::io::split(tcp);
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (n_up, n_down) = (AtomicU64::new(0), AtomicU64::new(0));
     let up = async {
@@ -113,8 +144,9 @@ where
                 Message::Close(_) => break,
                 _ => continue,
             };
-            if tcp_tx.write_all(&data).await.is_err() {
-                break;
+            match tokio::time::timeout(WRITE_STALL, tcp_tx.write_all(&data)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => break,
             }
             n_down.fetch_add(data.len() as u64, Ordering::Relaxed);
         }
@@ -132,7 +164,9 @@ where
 
 /// Open tunnel `id` to `port`: refuse without connecting unless [`check`] allows it, connect
 /// locally (a clear error when nothing listens), dial the server's agent half, then pipe in a
-/// task of its own. Returns once the tunnel is open.
+/// task of its own, which holds `place` (from [`TunnelLimit::take`]) until it ends. Returns
+/// once the tunnel is open.
+#[allow(clippy::too_many_arguments)]
 pub async fn open(
     cfg: &AgentConfig,
     dialer: &Dialer,
@@ -140,6 +174,7 @@ pub async fn open(
     port: u16,
     any_port: bool,
     owned: &Owned,
+    place: tokio::sync::OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
     let addrs = check(cfg, port, any_port, owned)?;
     let tcp = connect_local(port, &addrs, &cfg.machine).await?;
@@ -148,6 +183,7 @@ pub async fn open(
         .await?;
     tracing::info!(port, "tunnel open");
     tokio::spawn(async move {
+        let _place = place;
         let stats = pipe(tcp, ws).await;
         tracing::info!(port, up = stats.up, down = stats.down, "tunnel closed");
     });
@@ -186,6 +222,10 @@ mod tests {
         .unwrap()
     }
 
+    fn place() -> tokio::sync::OwnedSemaphorePermit {
+        TunnelLimit::default().take("laptop").unwrap()
+    }
+
     fn v4() -> Vec<IpAddr> {
         vec![Ipv4Addr::LOCALHOST.into()]
     }
@@ -211,6 +251,7 @@ mod tests {
             port,
             false,
             &owning(port + 1),
+            place(),
         )
         .await
         .unwrap_err();
@@ -227,6 +268,7 @@ mod tests {
             port,
             true,
             &owning(port),
+            place(),
         )
         .await
         .unwrap_err();
@@ -245,6 +287,7 @@ mod tests {
             port,
             true,
             &Owned::new(),
+            place(),
         )
         .await
         .unwrap_err();
@@ -268,6 +311,7 @@ mod tests {
             port,
             false,
             &owning(port),
+            place(),
         )
         .await
         .unwrap_err();
@@ -289,7 +333,16 @@ mod tests {
         };
         let at = Owned::from([(port, vec![IpAddr::from(Ipv6Addr::LOCALHOST)])]);
         // The dial to the server fails (nothing there); the local connection came first.
-        let e = open(&cfg(true, false), &dialer(), "t1", port, false, &at).await;
+        let e = open(
+            &cfg(true, false),
+            &dialer(),
+            "t1",
+            port,
+            false,
+            &at,
+            place(),
+        )
+        .await;
         assert!(e.is_err());
         let got = tokio::time::timeout(Duration::from_secs(5), owned.accept()).await;
         assert!(got.is_ok(), "the owned listener was not reached");
@@ -382,5 +435,67 @@ mod tests {
             .await
             .expect("the pipe ends")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tunnels_past_the_cap_are_refused_until_one_closes() {
+        let limit = TunnelLimit::new(2);
+        let (a, _b) = (limit.take("laptop").unwrap(), limit.take("laptop").unwrap());
+        let e = limit.take("laptop").unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "laptop already has 64 tunnels open; close some pages and try again"
+        );
+        drop(a);
+        let c = limit.take("laptop").unwrap();
+        // A tunnel refused on the way gives its place back.
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert!(open(
+            &cfg(true, false),
+            &dialer(),
+            "t1",
+            port,
+            false,
+            &Owned::new(),
+            c
+        )
+        .await
+        .is_err());
+        assert!(limit.take("laptop").is_ok());
+        // The agent allows as many as the server does per machine.
+        let all = TunnelLimit::default();
+        let held: Vec<_> = (0..MAX_TUNNELS).map(|_| all.take("m").unwrap()).collect();
+        assert!(all.take("m").is_err());
+        drop(held);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_local_port_that_stops_reading_ends_the_tunnel() {
+        // In memory, so the paused clock decides: a dev server that takes 1 KiB and no more.
+        let (agent_side, server_side) = tokio::io::duplex(64 << 10);
+        let (client, server) = tokio::join!(
+            async {
+                tokio_tungstenite::client_async("ws://tunnel/", agent_side)
+                    .await
+                    .unwrap()
+                    .0
+            },
+            async { tokio_tungstenite::accept_async(server_side).await.unwrap() }
+        );
+        let (local, _dev) = tokio::io::duplex(1024);
+        let task = tokio::spawn(pipe(local, client));
+        let mut server = server;
+        server
+            .send(Message::Binary(Bytes::from(vec![1u8; 64 << 10])))
+            .await
+            .unwrap();
+        let t0 = tokio::time::Instant::now();
+        let stats = tokio::time::timeout(WRITE_STALL * 2, task)
+            .await
+            .expect("a stalled local port ends the pipe")
+            .unwrap();
+        assert!(t0.elapsed() >= WRITE_STALL, "{:?}", t0.elapsed());
+        assert_eq!(stats.down, 0);
     }
 }

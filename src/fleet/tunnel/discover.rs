@@ -474,6 +474,10 @@ const SCAN_GAP: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub struct PortWatch {
     inner: std::sync::Mutex<WatchState>,
+    /// One scan for tunnels at a time; the others wait and use it.
+    scanning: tokio::sync::Mutex<()>,
+    /// Scans made for tunnels.
+    scans: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -521,16 +525,31 @@ impl PortWatch {
         scan.assign(sessions, home);
     }
 
-    /// The ports the last listed sessions own and where to reach them, by a scan made now.
+    /// The ports the last listed sessions own and where to reach them, by a scan at most
+    /// [`SCAN_GAP`] old (a page opens many connections at once; they share one scan).
     pub async fn owned_now(&self, home: &Path) -> Owned {
         let sessions = self.state().sessions.clone();
         if sessions.is_empty() {
             return Owned::new();
         }
-        let scan = Scan::now().await;
-        let owned = scan.owned(&sessions, home);
-        self.state().scan = Some((std::time::Instant::now(), scan));
-        owned
+        let _one = self.scanning.lock().await;
+        let recent = self
+            .state()
+            .scan
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < SCAN_GAP)
+            .map(|(_, s)| s.clone());
+        let scan = match recent {
+            Some(s) => s,
+            None => {
+                let s = Scan::now().await;
+                self.scans
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.state().scan = Some((std::time::Instant::now(), s.clone()));
+                s
+            }
+        };
+        scan.owned(&sessions, home)
     }
 }
 
@@ -740,6 +759,32 @@ mod tests {
             ..s
         };
         assert_eq!(scan.ports_of(&s, home)[0].port, 5432);
+    }
+
+    #[tokio::test]
+    async fn tunnels_opened_together_share_one_recent_scan() {
+        let watch = std::sync::Arc::new(PortWatch::default());
+        watch.state().sessions = vec![SessionInfo {
+            cwd: "/nonexistent/app".into(),
+            pid: Some(std::process::id()),
+            ..Default::default()
+        }];
+        let home = Path::new("/nonexistent/home");
+        let calls = (0..8).map(|_| {
+            let w = watch.clone();
+            async move { w.owned_now(home).await }
+        });
+        futures_util::future::join_all(calls).await;
+        let scans = || watch.scans.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(scans(), 1);
+        watch.owned_now(home).await;
+        assert_eq!(scans(), 1, "a scan under {SCAN_GAP:?} old is used again");
+        // Older than that: a new one.
+        if let Some((at, _)) = watch.state().scan.as_mut() {
+            *at = std::time::Instant::now() - SCAN_GAP - Duration::from_millis(1);
+        }
+        watch.owned_now(home).await;
+        assert_eq!(scans(), 2);
     }
 
     #[test]

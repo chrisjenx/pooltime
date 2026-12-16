@@ -22,6 +22,7 @@ use crate::fleet::proto::{
     Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER, PROTOCOL_VERSION,
     VERSION_HEADER,
 };
+use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
 use crate::fleet::tunnel::discover::PortWatch;
 use crate::fleet::{retry, tls};
@@ -127,6 +128,8 @@ struct Link {
     token: String,
     /// Tunnels' websockets, with the same trust and token.
     dialer: Option<Dialer>,
+    /// Places for open tunnels.
+    tunnels: TunnelLimit,
 }
 
 impl Link {
@@ -136,6 +139,7 @@ impl Link {
             server: cfg.server.trim_end_matches('/').to_owned(),
             token: cfg.token.clone(),
             dialer: Some(Dialer::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token)?),
+            tunnels: TunnelLimit::default(),
         })
     }
 
@@ -899,6 +903,8 @@ async fn open_tunnel(
     port: u16,
     any_port: bool,
 ) -> anyhow::Result<CommandResult> {
+    // A place first: past the limit, nothing is scanned or connected.
+    let place = link.tunnels.take(&cfg.machine)?;
     let owned = if cfg.tunnel.enabled && !(any_port && cfg.tunnel.any_port) {
         let home = crate::config::home_dir().unwrap_or_default();
         ports.owned_now(&home).await
@@ -909,7 +915,7 @@ async fn open_tunnel(
         .dialer
         .as_ref()
         .context("this agent can't dial its server's websockets")?;
-    crate::fleet::tunnel::agent::open(cfg, dialer, id, port, any_port, &owned).await?;
+    crate::fleet::tunnel::agent::open(cfg, dialer, id, port, any_port, &owned, place).await?;
     Ok(CommandResult {
         ok: true,
         ..Default::default()
@@ -1473,6 +1479,7 @@ esac
             server: cfg.server.clone(),
             token: cfg.token.clone(),
             dialer: None,
+            tunnels: TunnelLimit::default(),
         };
         let queued = QueuedCommand {
             id: "cmd-1".into(),
