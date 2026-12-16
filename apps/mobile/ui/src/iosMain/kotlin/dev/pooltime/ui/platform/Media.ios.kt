@@ -87,6 +87,10 @@ actual fun rememberImagePicker(onPicked: (PickedImage) -> Unit): () -> Unit {
     }
 }
 
+/** Not on iOS yet: no File in the composer. */
+@Composable
+actual fun rememberFilePicker(onPicked: (dev.pooltime.core.upload.UploadSource) -> Unit): (() -> Unit)? = null
+
 @OptIn(ExperimentalForeignApi::class)
 @Composable
 actual fun PdfView(bytes: ByteArray, modifier: Modifier) {

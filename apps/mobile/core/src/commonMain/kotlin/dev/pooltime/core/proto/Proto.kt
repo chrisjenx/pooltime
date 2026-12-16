@@ -270,4 +270,43 @@ object Capability {
 
     /** Serves several Claude Code profiles: sessions carry one, a dispatch can name one. */
     const val PROFILES = "profiles"
+
+    /**
+     * Takes files uploaded from a view into a session's folder. A machine lists it, and so does the
+     * server in [Snapshot.serverCapabilities]: a view offers uploads only when both do.
+     */
+    const val UPLOADS = "uploads"
 }
+
+/** Where an upload stands on the server (`/fleet/v1/uploads/{id}`). */
+@Serializable
+enum class UploadState {
+    @SerialName("receiving") Receiving,
+    @SerialName("fetching") Fetching,
+    @SerialName("done") Done,
+    @SerialName("failed") Failed,
+    Unknown,
+}
+
+/** An upload as the server has it: which chunks it holds, and, once the machine has the file, its path. */
+@Serializable
+data class UploadStatus(
+    @SerialName("upload_id") val uploadId: String = "",
+    val name: String = "",
+    val size: Long = 0,
+    val sha256: String = "",
+    val mime: String = "",
+    @SerialName("chunk_size") val chunkSize: Long = 0,
+    /** How many chunks the whole file is. */
+    val chunks: Int = 0,
+    /** The chunks the server has (indices). */
+    val received: List<Int> = emptyList(),
+    val state: UploadState = UploadState.Unknown,
+    /** Relative to the session's folder (`.pooltime-uploads/clip.mp4`); set once done. */
+    val path: String? = null,
+    /** Why the machine could not take it; set when failed. */
+    val error: String? = null,
+)
+
+@Serializable
+data class UploadCreate(val name: String, val size: Long, val sha256: String, val mime: String)

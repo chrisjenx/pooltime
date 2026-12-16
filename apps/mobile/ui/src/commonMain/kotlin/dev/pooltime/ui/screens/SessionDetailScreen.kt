@@ -66,6 +66,7 @@ import dev.pooltime.core.vm.SessionDetailViewModel
 import dev.pooltime.ui.components.FILE_LINK
 import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.platform.rememberImagePicker
+import dev.pooltime.ui.platform.rememberFilePicker
 import dev.pooltime.ui.screens.transcript.Composer
 import dev.pooltime.ui.screens.transcript.AskOrReply
 import dev.pooltime.ui.screens.transcript.ChoiceChips
@@ -128,6 +129,7 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
     var confirmRemove by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf(false) }
     val rewind by vm.rewind.ui.collectAsStateWithLifecycle()
+    val upload by vm.uploadUi.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
     LaunchedEffect(vm) { vm.closed.collect { onBack() } }
@@ -191,6 +193,15 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
         focus.leave()
         pickImage()
     }
+    // A file for the session's folder (a video, say): uploaded in chunks, its path put in the reply.
+    val pickFile = rememberFilePicker { vm.uploadFile(it) }
+    val attachFile = pickFile?.let { open ->
+        {
+            vm.saveNow()
+            focus.leave()
+            open()
+        }
+    }
     // A message sent while a question is open would answer it (Claude Code takes the session's next
     // message as the answer): ask first.
     var confirmSend by remember { mutableStateOf(false) }
@@ -225,6 +236,10 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                     images = ui.images,
                     onRemoveImage = vm::removeImage,
                     onAttach = if (canImages) attach else null,
+                    onAttachFile = if (ui.canUpload) attachFile else null,
+                    upload = upload,
+                    onCancelUpload = vm::cancelUpload,
+                    onDismissUpload = vm::dismissUpload,
                     busy = ui.busy,
                     enabled = canReply && !ui.gone,
                     hint = when {
