@@ -22,6 +22,7 @@ use crate::fleet::proto::{
     Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER, PROTOCOL_VERSION,
     VERSION_HEADER,
 };
+use crate::fleet::tunnel::discover::PortWatch;
 use crate::fleet::{retry, tls};
 
 const POLL_WAIT_SECS: u64 = 25;
@@ -182,12 +183,13 @@ pub async fn run(
     let resend = Arc::new(Notify::new());
     let tracker = Mutex::new(Tracker::default());
     let refs = Arc::new(ClientRefs::default());
+    let ports = Arc::new(PortWatch::default());
     let ledger = Arc::new(Ledger::new(&state_dir(&cfg)));
     ledger.prune(super::ledger::KEEP, SystemTime::now());
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
-        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs) => {}
+        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports) => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger) => {}
         _ = resource_loop(&cfg, &profiles, &tracker) => {}
         // Writes only ever go to the default profile.
@@ -198,6 +200,7 @@ pub async fn run(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn report_loop(
     cfg: &AgentConfig,
     profiles: &ProfileSet,
@@ -206,7 +209,9 @@ async fn report_loop(
     resend: &Notify,
     tracker: &Mutex<Tracker>,
     refs: &ClientRefs,
+    ports: &PortWatch,
 ) {
+    let home = crate::config::home_dir().unwrap_or_default();
     let identity = Identity {
         host: hostname(&cfg.machine).await,
         user: std::env::var("USER").unwrap_or_default(),
@@ -246,6 +251,9 @@ async fn report_loop(
         match (!none).then_some(listing.sessions) {
             Some(mut sessions) => {
                 refs.apply(&mut sessions);
+                if cfg.tunnel.enabled {
+                    ports.fill(&mut sessions, &home).await;
+                }
                 let (resources, commands) = {
                     let t = lock(tracker);
                     let r = t.resources(&sessions, &cfg.cleanup, SystemTime::now());
