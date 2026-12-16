@@ -18,8 +18,8 @@ use tokio::sync::{oneshot, Notify};
 
 use super::placement::{self, Candidate, PlacementError};
 use crate::fleet::proto::{
-    Command, CommandResult, FleetSession, MachineInfo, MachineReport, QueuedCommand, SessionInfo,
-    Snapshot,
+    capability, server_capability, Command, CommandResult, FleetSession, MachineInfo,
+    MachineReport, QueuedCommand, SessionInfo, Snapshot,
 };
 
 /// Times one command is handed out to an agent that never acks it before the server stops
@@ -80,6 +80,36 @@ struct Pending {
     starts: bool,
     /// The session a stop or remove ends: done, its row from a dispatch's answer goes.
     ends: Option<String>,
+}
+
+/// Why a tunnel to a machine's port is refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TunnelRefusal {
+    UnknownMachine(String),
+    Offline(String),
+    /// The machine's agent doesn't open tunnels (older, or `[tunnel] enabled = false`).
+    NoTunnels(String),
+    /// `any_port` asked of a machine that doesn't allow it.
+    NoAnyPort(String),
+    /// No session on the machine lists the port.
+    NotOwned(String, u16),
+}
+
+impl std::fmt::Display for TunnelRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TunnelRefusal::UnknownMachine(m) => write!(f, "no machine {m}"),
+            TunnelRefusal::Offline(m) => write!(f, "machine {m} is offline"),
+            TunnelRefusal::NoTunnels(m) => write!(f, "machine {m} does not open port tunnels"),
+            TunnelRefusal::NoAnyPort(m) => write!(
+                f,
+                "machine {m} only opens ports its sessions listen on ([tunnel] any_port is off)"
+            ),
+            TunnelRefusal::NotOwned(m, p) => {
+                write!(f, "no session on {m} listens on port {p}")
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -260,7 +290,9 @@ impl Registry {
         Snapshot {
             machines,
             sessions: self.sessions(now),
-            server_capabilities: vec![crate::fleet::proto::server_capability::PROFILES.into()],
+            server_capabilities: [server_capability::PROFILES, server_capability::TUNNEL]
+                .map(String::from)
+                .to_vec(),
         }
     }
 
@@ -340,6 +372,45 @@ impl Registry {
             .into_iter()
             .find(|s| s.info.session_id == session_id)
             .map(|s| s.machine)
+    }
+
+    /// Whether a view may open a tunnel to `port` on `machine`: the machine is online, opens
+    /// tunnels, and one of its sessions lists the port (or `any_port` is asked and allowed).
+    pub fn tunnel_allowed(
+        &self,
+        machine: &str,
+        port: u16,
+        any_port: bool,
+        now: Instant,
+    ) -> Result<(), TunnelRefusal> {
+        let e = self
+            .machines
+            .get(machine)
+            .ok_or_else(|| TunnelRefusal::UnknownMachine(machine.into()))?;
+        if !self.online(e, now) {
+            return Err(TunnelRefusal::Offline(machine.into()));
+        }
+        let has = |c: &str| e.report.capabilities.iter().any(|x| x == c);
+        if !has(capability::TUNNEL) {
+            return Err(TunnelRefusal::NoTunnels(machine.into()));
+        }
+        if any_port {
+            return if has(capability::TUNNEL_ANY_PORT) {
+                Ok(())
+            } else {
+                Err(TunnelRefusal::NoAnyPort(machine.into()))
+            };
+        }
+        let owned = e
+            .report
+            .sessions
+            .iter()
+            .any(|s| s.ports.iter().any(|p| p.port == port));
+        if owned {
+            Ok(())
+        } else {
+            Err(TunnelRefusal::NotOwned(machine.into(), port))
+        }
     }
 
     /// `machine`'s own name for `repo` (a name or a GitHub project).
@@ -582,13 +653,16 @@ mod tests {
     }
 
     #[test]
-    fn the_snapshot_says_this_server_forwards_profiles() {
+    fn the_snapshot_says_this_server_forwards_profiles_and_pairs_tunnels() {
         let t0 = Instant::now();
         let r = Registry::new(Duration::from_secs(15));
         let snap = r.snapshot(t0);
-        assert_eq!(snap.server_capabilities, ["profiles"]);
+        assert_eq!(snap.server_capabilities, ["profiles", "tunnel"]);
         let v = serde_json::to_value(&snap).unwrap();
-        assert_eq!(v["server_capabilities"], serde_json::json!(["profiles"]));
+        assert_eq!(
+            v["server_capabilities"],
+            serde_json::json!(["profiles", "tunnel"])
+        );
         // An older server's snapshot has none: views offer no profile choice through it.
         let old: Snapshot =
             serde_json::from_value(serde_json::json!({"machines": [], "sessions": []})).unwrap();

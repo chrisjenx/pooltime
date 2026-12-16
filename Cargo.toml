@@ -17,7 +17,7 @@ default-run = "pooltime"
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.23"
-axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json", "query"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json", "query", "ws"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3.34"
@@ -53,6 +53,9 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs
 hyper = { version = "1.12.0", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-auto", "service", "http1", "http2"] }
 rustls-pki-types = "1.16.0"
+rustls-platform-verifier = "0.7.1"
+# The same version axum's `ws` uses; port tunnels' agent side dials with it.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 # Already in the tree under rustls; used directly for the FCM service account's RS256 JWT.
 aws-lc-rs = "1.19.0"
 ratatui = "0.30.2"

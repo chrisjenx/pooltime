@@ -7,6 +7,7 @@ pub mod push;
 pub mod registry;
 pub mod routes;
 pub mod transcripts;
+pub mod tunnel;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -71,6 +72,8 @@ pub struct FleetState {
     pub transcripts: transcripts::Hubs,
     /// Push notifications ([`FleetState::start_push`]).
     pub push: push::Push,
+    /// Port tunnels being paired or open.
+    tunnels: Mutex<tunnel::Tunnels>,
 }
 
 impl FleetState {
@@ -91,6 +94,7 @@ impl FleetState {
             settings,
             changed: watch::channel(0).0,
             transcripts: Default::default(),
+            tunnels: Default::default(),
         })
     }
 
@@ -102,6 +106,15 @@ impl FleetState {
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
         self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn tunnels(&self) -> MutexGuard<'_, tunnel::Tunnels> {
+        self.tunnels.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Port tunnels being paired or open.
+    pub fn tunnel_count(&self) -> usize {
+        self.tunnels().len()
     }
 
     fn bump(&self) {
@@ -240,8 +253,9 @@ pub async fn serve(
             else {
                 return;
             };
+            // With upgrades: port tunnels are websockets.
             let _ = Builder::new(TokioExecutor::new())
-                .serve_connection(TokioIo::new(stream), service)
+                .serve_connection_with_upgrades(TokioIo::new(stream), service)
                 .await;
         });
     }
