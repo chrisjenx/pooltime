@@ -253,6 +253,12 @@ The certificate always names `localhost` and `127.0.0.1`, so the proxy verifies 
   and enough time to read it.
 - **Chat:** an admin's chat goes through `/fleet/v1/pool/v1/messages`, a stream that can last up to
   the pool's `request_timeout` (15 minutes by default).
+- **Rate limit:** limit per client IP, but leave room for bursts. A view and the agent on the same
+  machine (and every machine behind one NAT) share an IP, and each change made in a view costs the
+  agent a poll, a result and a report; opening a session or reading a transcript adds a burst of
+  requests. Allow an average of at least 30 requests a second with a burst of at least 100. A
+  limit that is too tight shows as "the fleet server is busy (rate limited)" in the view; agents
+  wait out the proxy's `Retry-After` and send a command's result again, so nothing runs twice.
 
 Join codes:
 
@@ -345,7 +351,7 @@ http:
   middlewares:
     pooltime-ratelimit:
       rateLimit:
-        average: 20     # requests per second per client IP; agents behind one NAT share it
+        average: 30     # requests per second per client IP; a view and agents behind one NAT share it
         burst: 100
   services:
     pooltime-fleet:
@@ -460,7 +466,7 @@ server {
 }
 ```
 
-and in the `http` block: `limit_req_zone $binary_remote_addr zone=pooltime:10m rate=20r/s;`.
+and in the `http` block: `limit_req_zone $binary_remote_addr zone=pooltime:10m rate=30r/s;`.
 nginx's default `client_max_body_size` (1 MiB) and `proxy_read_timeout` (60 s) are too small for
 the fleet.
 

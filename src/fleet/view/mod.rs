@@ -3,6 +3,7 @@
 pub mod app;
 pub mod client;
 pub mod clipboard;
+pub mod coalesce;
 pub mod escapes;
 pub mod input;
 pub mod links;
@@ -52,6 +53,13 @@ enum Msg {
     Release(String),
     /// The pool line's latest value.
     Pool(pool::Pool),
+    /// The fleet answered a reorder sent for this session ([`coalesce`]); `error` says why
+    /// it was refused.
+    Placed {
+        session_id: String,
+        pin: bool,
+        error: Option<String>,
+    },
     /// A change to this session was refused.
     Failed {
         session_id: String,
@@ -231,6 +239,7 @@ fn ui_loop(
 ) -> anyhow::Result<Option<String>> {
     let (_screen, mut term) = Screen::enter()?;
     let start = Instant::now();
+    let mut places = coalesce::Coalescer::default();
     loop {
         let now = Instant::now();
         app.tick = (now.duration_since(start).as_millis() / FRAME.as_millis()) as u64;
@@ -269,7 +278,7 @@ fn ui_loop(
             };
         }
         let now = Instant::now();
-        drain(&mut app, &rx, now);
+        drain(&mut app, &mut places, &rx, now);
         if let Some((session_id, query)) = app.files_wanted(now) {
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
@@ -288,7 +297,21 @@ fn ui_loop(
         let mut attach = app.take_pending_attach(now);
         match action {
             Action::None => {}
-            Action::Quit => return Ok(app.place),
+            Action::Quit => {
+                // Reorders still waiting for the keys to stop go now, and get a moment to land.
+                let sends: Vec<_> = places
+                    .flush()
+                    .into_iter()
+                    .map(|s| send_place(&rt, &client, &tx, s))
+                    .collect();
+                if !sends.is_empty() {
+                    let _ = rt.block_on(tokio::time::timeout(
+                        Duration::from_secs(3),
+                        futures_util::future::join_all(sends),
+                    ));
+                }
+                return Ok(app.place);
+            }
             Action::Attach(s) => attach = Some(s),
             Action::Dispatch {
                 repo,
@@ -345,22 +368,9 @@ fn ui_loop(
                     c.rename(&id, &name).await
                 });
             }
-            Action::Reorder(changes) => {
-                for (s, order) in changes {
-                    let c = client.clone();
-                    let id = s.info.session_id.clone();
-                    spawn_change(&rt, &tx, s, "reorder", None, async move {
-                        c.set_order(&id, order).await
-                    });
-                }
-            }
-            Action::MovePin(s, to) => {
-                let c = client.clone();
-                let id = s.info.session_id.clone();
-                spawn_change(&rt, &tx, s, "reorder", None, async move {
-                    c.move_pin(&id, to).await
-                });
-            }
+            // Shown at once; sent once the keys stop ([`coalesce`]).
+            Action::Reorder(changes) => places.reorder(changes, now),
+            Action::MovePin(s, to) => places.move_pin(s, to, now),
             Action::Reply(s, text, images) => {
                 let c = client.clone();
                 let id = s.info.session_id.clone();
@@ -395,10 +405,48 @@ fn ui_loop(
                 }
             }
         }
+        let now = Instant::now();
+        for send in places.due(now) {
+            app.hold_place(send.session_id(), now);
+            send_place(&rt, &client, &tx, send);
+        }
         if let Some(s) = attach {
             attach_session(&mut term, &mut app, &s)?;
         }
     }
+}
+
+/// Send one reorder; its answer comes back as [`Msg::Placed`].
+fn send_place(
+    rt: &tokio::runtime::Handle,
+    client: &Client,
+    tx: &Sender<Msg>,
+    send: coalesce::Send,
+) -> tokio::task::JoinHandle<()> {
+    let (c, tx) = (client.clone(), tx.clone());
+    rt.spawn(async move {
+        let (session_id, pin, r) = match send {
+            coalesce::Send::Order(s, order) => {
+                let r = c.set_order(&s.info.session_id, order).await;
+                (s.info.session_id, false, r)
+            }
+            coalesce::Send::Pin(s, to) => {
+                let r = c.move_pin(&s.info.session_id, to).await;
+                (s.info.session_id, true, r)
+            }
+        };
+        let error = match finished("reorder", r, |_, _| (String::new(), None)) {
+            Msg::Done {
+                text, error: true, ..
+            } => Some(text),
+            _ => None,
+        };
+        let _ = tx.send(Msg::Placed {
+            session_id,
+            pin,
+            error,
+        });
+    })
 }
 
 /// The message for the answer to the start `client_ref`.
@@ -530,7 +578,7 @@ fn paint_links(links: &[ui::Link]) -> io::Result<()> {
     out.flush()
 }
 
-fn drain(app: &mut App, rx: &Receiver<Msg>, now: Instant) {
+fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, now: Instant) {
     while let Ok(m) = rx.try_recv() {
         match m {
             Msg::Snapshot(Some(s)) => {
@@ -546,6 +594,25 @@ fn drain(app: &mut App, rx: &Receiver<Msg>, now: Instant) {
                 false,
                 Instant::now(),
             ),
+            Msg::Placed {
+                session_id,
+                pin,
+                error,
+            } => {
+                let ok = error.is_none();
+                let dropped = if pin {
+                    places.pin_done(ok)
+                } else {
+                    places.order_done(&session_id, ok);
+                    Vec::new()
+                };
+                if let Some(text) = error {
+                    for id in std::iter::once(&session_id).chain(&dropped) {
+                        app.change_failed(id);
+                    }
+                    app.set_status(text, true, now);
+                }
+            }
             Msg::Failed { session_id, text } => {
                 app.change_failed(&session_id);
                 app.set_status(text, true, now);

@@ -17,6 +17,36 @@ use crate::sse::SseParser;
 const CERT_FILE: &str = "view-server.pem";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(70);
 const BACKOFF_MAX: Duration = Duration::from_secs(15);
+/// Tries of a request the server's proxy rate limits (429). A 429 means the request never reached
+/// pooltime (which answers none itself), so any request, a reply or a new session too, may go
+/// again without running twice.
+const RATE_LIMIT_TRIES: u32 = 3;
+/// The wait before trying again when a 429 names none, and the longest wait taken.
+const RATE_LIMIT_WAIT: Duration = Duration::from_secs(1);
+const RATE_LIMIT_WAIT_MAX: Duration = Duration::from_secs(10);
+
+/// Make `call` until it is not rate limited (429), up to [`RATE_LIMIT_TRIES`] times, waiting the server's `Retry-After` (else [`RATE_LIMIT_WAIT`]) between tries.
+async fn retry_rate_limited<T, F, Fut>(mut call: F) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let mut tries = 1;
+    loop {
+        let e = match call().await {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        match crate::fleet::retry::rate_limited(&e) {
+            Some(asked) if tries < RATE_LIMIT_TRIES => {
+                tries += 1;
+                let wait = asked.unwrap_or(RATE_LIMIT_WAIT).min(RATE_LIMIT_WAIT_MAX);
+                tokio::time::sleep(wait).await;
+            }
+            _ => return Err(e),
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewConfig {
@@ -146,14 +176,20 @@ impl Client {
         if status.is_success() {
             return Ok(resp);
         }
-        let msg = resp
+        // A proxy in front of the server rate limits; the machine never saw the request.
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let busy = crate::fleet::retry::BUSY.to_owned();
+            return Err(crate::fleet::retry::Refused::of(&resp, busy).into());
+        }
+        let mut refused = crate::fleet::retry::Refused::of(&resp, String::new());
+        refused.message = resp
             .bytes()
             .await
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| v["error"].as_str().map(str::to_owned))
             .unwrap_or_else(|| status.to_string());
-        bail!("{msg}")
+        Err(refused.into())
     }
 
     async fn decode<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> anyhow::Result<T> {
@@ -184,34 +220,39 @@ impl Client {
     }
 
     async fn command(&self, path: &str, body: Option<Value>) -> anyhow::Result<Outcome> {
-        let mut req = self
-            .request(reqwest::Method::POST, path)
-            .timeout(COMMAND_TIMEOUT);
-        if let Some(b) = body {
-            req = req
-                .header("content-type", "application/json")
-                .body(serde_json::to_vec(&b)?);
-        }
-        let resp = req.send().await.context("reach the fleet server")?;
-        Self::decode(resp).await
+        let body = body.map(|b| serde_json::to_vec(&b)).transpose()?;
+        retry_rate_limited(|| async {
+            let mut req = self
+                .request(reqwest::Method::POST, path)
+                .timeout(COMMAND_TIMEOUT);
+            if let Some(b) = &body {
+                req = req
+                    .header("content-type", "application/json")
+                    .body(b.clone());
+            }
+            let resp = req.send().await.context("reach the fleet server")?;
+            Self::decode(resp).await
+        })
+        .await
     }
 
     /// The file at `path` on `machine` (only what its agent shares: repos and temp folders).
     pub async fn file(&self, machine: &str, path: &str) -> anyhow::Result<bytes::Bytes> {
-        let resp = self
-            .request(
-                reqwest::Method::GET,
-                &format!(
-                    "/files/{}?path={}",
-                    crate::cli::client::seg(machine),
-                    crate::cli::client::seg(path)
-                ),
-            )
-            .timeout(COMMAND_TIMEOUT)
-            .send()
-            .await
-            .context("reach the fleet server")?;
-        Ok(Self::check(resp).await?.bytes().await?)
+        let path = format!(
+            "/files/{}?path={}",
+            crate::cli::client::seg(machine),
+            crate::cli::client::seg(path)
+        );
+        retry_rate_limited(|| async {
+            let resp = self
+                .request(reqwest::Method::GET, &path)
+                .timeout(COMMAND_TIMEOUT)
+                .send()
+                .await
+                .context("reach the fleet server")?;
+            Ok(Self::check(resp).await?.bytes().await?)
+        })
+        .await
     }
 
     /// Start a session; returns the machine it was placed on and the agent's answer.
@@ -408,5 +449,89 @@ impl Client {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A fleet server on loopback that rate limits the first `busy` requests (saying
+    /// `Retry-After: 0`), then answers each command as done on `m`. Returns the client and the
+    /// count of requests.
+    async fn server(busy: usize) -> (Client, Arc<AtomicUsize>) {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        let seen = Arc::new(AtomicUsize::new(0));
+        let n = seen.clone();
+        let app = axum::Router::new().fallback(move || {
+            let n = n.clone();
+            async move {
+                if n.fetch_add(1, Ordering::SeqCst) < busy {
+                    (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "0")], "").into_response()
+                } else {
+                    axum::Json(json!({"machine": "m", "result": {"ok": true}})).into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = Client {
+            http: reqwest::Client::new(),
+            server: format!("http://127.0.0.1:{port}"),
+            token: "t".into(),
+        };
+        (client, seen)
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_order_change_is_sent_again() {
+        let (c, seen) = server(2).await;
+        let (m, r) = c.set_order("s1", 7).await.unwrap();
+        assert!(r.ok);
+        assert_eq!(m, "m");
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_change_still_rate_limited_after_three_tries_says_the_server_is_busy() {
+        let (c, seen) = server(usize::MAX).await;
+        let e = c.move_pin("s1", 1).await.unwrap_err();
+        assert_eq!(seen.load(Ordering::SeqCst), RATE_LIMIT_TRIES as usize);
+        assert_eq!(format!("{e:#}"), crate::fleet::retry::BUSY);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_reply_goes_through_once() {
+        // The proxy turned the first away, so pooltime saw the reply only once.
+        let (c, seen) = server(1).await;
+        let (_, r) = c.reply("s1", "hello", &[]).await.unwrap();
+        assert!(r.ok);
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_429_without_retry_after_waits_a_second() {
+        let start = tokio::time::Instant::now();
+        let tries = std::sync::Mutex::new(Vec::new());
+        let r: anyhow::Result<()> = retry_rate_limited(|| {
+            tries.lock().unwrap().push(start.elapsed());
+            async { Err(crate::fleet::retry::refusal(429, None)) }
+        })
+        .await;
+        assert!(r.is_err());
+        let secs = |s| Duration::from_secs(s);
+        assert_eq!(*tries.lock().unwrap(), [secs(0), secs(1), secs(2)]);
+        // Other refusals are final at once.
+        tries.lock().unwrap().clear();
+        let _ = retry_rate_limited(|| {
+            tries.lock().unwrap().push(start.elapsed());
+            async { Err::<(), _>(crate::fleet::retry::refusal(504, None)) }
+        })
+        .await;
+        assert_eq!(tries.lock().unwrap().len(), 1);
     }
 }
