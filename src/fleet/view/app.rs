@@ -436,7 +436,7 @@ impl App {
             .collect()
     }
 
-    fn session_ids(&self) -> Vec<String> {
+    pub(super) fn session_ids(&self) -> Vec<String> {
         self.items()
             .into_iter()
             .filter_map(|(id, _)| match id {
@@ -896,6 +896,21 @@ impl App {
         self.apply_pending(now);
         self.fix_selection();
         Action::Pin(s, want)
+    }
+
+    /// A change to the session's place is being sent only now (reorders wait for the keys to
+    /// stop): show it until the fleet reports it, for a full grace from here.
+    pub fn hold_place(&mut self, session_id: &str, now: Instant) {
+        let p = &mut self.pending;
+        if let Some((_, at)) = p.orders.get_mut(session_id) {
+            *at = now;
+        }
+        // A pin move shifts its neighbours, shown pending too.
+        if p.pin_orders.contains_key(session_id) {
+            for (_, at) in p.pin_orders.values_mut() {
+                *at = now;
+            }
+        }
     }
 
     /// The fleet refused a change: show the session as it is again.
