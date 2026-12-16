@@ -27,10 +27,12 @@
 - Port tunnels: open a session's dev server in the phone app's in-app browser from anywhere, through
   the fleet server, with no port exposed. Agents report the ports each session's processes listen
   on (`5173 · node` under the session's title in the app); a tap opens `http://127.0.0.1:5173/` in
-  the app, where every port of that machine's sessions is forwarded on the same number, so pages,
-  cookies, forms and websockets (hot reload) work as on the machine. Each connection is its own
-  single-use tunnel over two websockets the server joins; an agent connects only to its own
-  loopback and only to a port a session owns unless `[tunnel] any_port = true`. On by default
+  the app, forwarding that port on the same number (the machine's other session ports open from the
+  browser's menu), so pages, cookies, forms and websockets (hot reload) work as on the machine. Each
+  connection is its own single-use tunnel over two websockets the server joins; an agent connects
+  only to its own loopback, only to a port a session owns (never Claude Code's or pooltime's own)
+  and only on an address that session's process listens on, unless `[tunnel] any_port = true`.
+  Each machine's cookies stay apart in the app's browser. On by default
   (`[tunnel] enabled = false` turns it off); the app shows ports only when both the server and the
   machine list `tunnel`. Android only for now. Behind nginx, the tunnel paths need the websocket
   upgrade headers (see the remote-access guide). See `docs/fleet.md`, "Port tunnels".
