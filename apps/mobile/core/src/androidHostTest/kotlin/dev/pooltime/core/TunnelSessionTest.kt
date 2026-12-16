@@ -103,9 +103,9 @@ class TunnelSessionTest {
         val states = s.start()
         assertEquals(mapOf(a to PortState.Listening, b to PortState.Listening), states)
         assertEquals(setOf(a, b), s.listening())
-        // One listener per port, each on the same number and bound to 127.0.0.1 alone.
-        assertEquals(setOf(a, b), made.map { it.server.localPort }.toSet())
-        made.forEach { assertEquals("127.0.0.1", it.server.inetAddress.hostAddress) }
+        // One listener per port, each on the same number and bound to loopback alone.
+        assertEquals(setOf(a, b), made.flatMap { l -> l.servers.map { it.localPort } }.toSet())
+        made.forEach { l -> l.servers.forEach { assertTrue(it.inetAddress.isLoopbackAddress, "${it.inetAddress}") } }
         assertEquals("tunnel 1: hello", roundTrip(a, "hello"))
     }
 
@@ -121,6 +121,41 @@ class TunnelSessionTest {
         assertEquals(PortState.Listening, states[free])
         // Nothing else was opened in its place.
         assertEquals(setOf(free), s.listening())
+    }
+
+    /** This machine has an IPv6 loopback (the checks on `::1` need one). */
+    private val ipv6 = runCatching { ServerSocket(0, 1, InetAddress.getByName("::1")).close() }.isSuccess
+
+    private fun roundTripOn(host: String, port: Int, text: String): String = Socket(host, port).use { s ->
+        s.soTimeout = 10_000
+        s.getOutputStream().write(text.encodeToByteArray())
+        val buf = ByteArray(256)
+        String(buf, 0, s.getInputStream().read(buf))
+    }
+
+    @Test
+    fun both_loopbacks_reach_the_tunnel() = runBlocking {
+        if (!ipv6) return@runBlocking
+        val port = freePort()
+        val s = session(emptyList(), primary = port)
+        assertEquals(PortState.Listening, s.start()[port])
+        // A page's `localhost:<port>` may resolve to either; both are this tunnel.
+        assertTrue(roundTripOn("::1", port, "six").endsWith(": six"))
+        assertTrue(roundTripOn("127.0.0.1", port, "four").endsWith(": four"))
+    }
+
+    @Test
+    fun a_port_another_app_holds_on_ipv6_loopback_is_unavailable() = runBlocking {
+        if (!ipv6) return@runBlocking
+        val taken = ServerSocket(0, 1, InetAddress.getByName("::1")).also { held.add(it) }
+        val port = taken.localPort
+        // The IPv4 side is free, but `localhost` could still reach the other app on `::1`.
+        val s = session(emptyList(), primary = port)
+        val st = s.start()[port]
+        assertIs<PortState.Unavailable>(st)
+        assertTrue(st.reason.contains("in use on this phone"), st.reason)
+        // Nothing was left listening on the IPv4 side.
+        assertFailsWith<ConnectException> { Socket("127.0.0.1", port) }
     }
 
     @Test
