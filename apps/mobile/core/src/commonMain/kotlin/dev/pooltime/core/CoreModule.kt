@@ -20,6 +20,10 @@ import dev.pooltime.core.vm.PoolViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.map
+import dev.pooltime.core.tunnel.TunnelSessionFactory
+import dev.pooltime.core.tunnel.fleetTunnels
+import dev.pooltime.core.vm.BrowserViewModel
 import org.koin.core.module.Module
 import org.koin.core.module.dsl.viewModel
 import org.koin.core.module.dsl.viewModelOf
@@ -59,4 +63,8 @@ val coreModule: Module = module {
     single { dev.pooltime.core.rewind.Rewinds(get(), { get<ConnectionRepository>().api() }, get()) }
     viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get()) }
     viewModel { (machine: String, path: String, session: String) -> FileViewerViewModel(machine, path, get(), session, getOrNull(), getOrNull()) }
+    single<TunnelSessionFactory> { fleetTunnels { get<ConnectionRepository>().api() } }
+    viewModel { (machine: String, session: String, port: Int) ->
+        BrowserViewModel(machine, session, port, get<SessionsRepository>().state.map { it.snapshot }, get())
+    }
 }

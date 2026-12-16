@@ -51,6 +51,11 @@ interface TunnelLink {
     suspend fun close()
 }
 
+/** The listeners for one browser screen: [ports] the machine's sessions own, plus [primary]. */
+fun interface TunnelSessionFactory {
+    fun create(machine: String, sessionId: String, ports: List<Int>, primary: Int): TunnelSession
+}
+
 /** Opens a tunnel to a port of one machine; throws with a readable message when refused. */
 fun interface TunnelConnector {
     suspend fun connect(port: Int): TunnelLink
@@ -81,6 +86,9 @@ fun interface LocalListenerFactory {
 
 /** Listeners on this platform's loopback (Android: `ServerSocket`s on 127.0.0.1). */
 expect fun loopbackListeners(): LocalListenerFactory
+
+/** This platform can open port tunnels (Android now; iOS is a later phase). */
+expect val loopbackSupported: Boolean
 
 /** Both the server and [machine] open tunnels. */
 fun tunnelsAvailable(snapshot: Snapshot?, machine: String): Boolean {
@@ -268,6 +276,15 @@ class TunnelSession(
                 "Content-Length: $bytes\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n$body"
         }
     }
+}
+
+/** Tunnels through the fleet the app is connected to now. */
+fun fleetTunnels(api: () -> FleetApi?): TunnelSessionFactory = TunnelSessionFactory { machine, sessionId, ports, primary ->
+    val owned = ports.toSet()
+    TunnelSession(machine, ports, primary, TunnelConnector { port ->
+        val fleet = api() ?: error("not connected to a fleet")
+        FleetTunnelConnector(fleet, machine, sessionId, owned).connect(port)
+    })
 }
 
 /** Tunnels through the fleet server: a grant, then the view websocket. */
