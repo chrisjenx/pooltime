@@ -235,6 +235,13 @@ pub async fn create(
     Json(req): Json<TunnelRequest>,
 ) -> Result<Json<TunnelGrant>, ApiError> {
     let p = authorize(&state, &headers, Role::View)?;
+    // A tunnel reaches into a machine: only a view someone joined opens one.
+    if p.is_internal() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "port tunnels need a joined view's token",
+        ));
+    }
     let now = Instant::now();
     state
         .registry()

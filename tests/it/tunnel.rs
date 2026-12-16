@@ -99,6 +99,31 @@ async fn grant_refuses_unowned_port() {
 }
 
 #[tokio::test]
+async fn internal_tokens_cant_open_tunnels() {
+    let f = start(Settings::default()).await;
+    let m = f.join(Role::Machine, "laptop").await;
+    f.report(
+        &m,
+        &with_ports(machine("laptop", &["app"], 1), &["tunnel"], &[5173]),
+    )
+    .await;
+    // The daemon's plugin host has a view token of its own; it reads, it doesn't tunnel.
+    let plugins = f
+        .auth
+        .auth
+        .issue_internal("plugins:daemon", Role::View)
+        .unwrap();
+    let (status, body) = grant(&f, &plugins, json!({"machine": "laptop", "port": 5173})).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"], "port tunnels need a joined view's token");
+    assert_eq!(f.auth.tunnel_count(), 0);
+    // A joined view gets its grant.
+    let v = f.join(Role::View, "phone").await;
+    let (status, _) = grant(&f, &v, json!({"machine": "laptop", "port": 5173})).await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
 async fn grant_refuses_any_port_without_capability() {
     let f = start(Settings::default()).await;
     let m = f.join(Role::Machine, "laptop").await;
