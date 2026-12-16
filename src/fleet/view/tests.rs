@@ -435,6 +435,33 @@ fn a_long_quick_reply_wraps_inside_the_peek_box() {
 }
 
 #[test]
+fn the_quick_replys_completions_show_in_the_peek_box_under_it() {
+    let mut a = app();
+    a.peek = true;
+    a.reply.set("/compa");
+    let text = screen(&a, 80, 24);
+    let lines: Vec<&str> = text.lines().collect();
+    let reply = lines.iter().position(|l| l.contains("❯ /compa")).unwrap();
+    let pick = lines
+        .iter()
+        .position(|l| l.contains("❯ /compact"))
+        .unwrap_or_else(|| panic!("{text}"));
+    let bottom = lines.iter().position(|l| l.contains("╰")).unwrap();
+    assert!(
+        reply < pick && pick < bottom,
+        "inside the box, under the reply:\n{text}"
+    );
+    assert!(lines[pick].starts_with("│"), "{text}");
+
+    // A long list keeps the reply line on screen and says how many more there are.
+    a.reply.set("/");
+    let text = screen(&a, 80, 24);
+    assert!(text.contains("❯ /"), "{text}");
+    assert!(text.contains("more"), "{text}");
+    assert!(text.contains("╰"), "{text}");
+}
+
+#[test]
 fn the_mouse_hovers_selects_opens_and_scrolls() {
     use super::app::{Action, Pointer};
     use crossterm::event::{MouseButton, MouseEventKind};
