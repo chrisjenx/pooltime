@@ -17,23 +17,16 @@ use crate::sse::SseParser;
 const CERT_FILE: &str = "view-server.pem";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(70);
 const BACKOFF_MAX: Duration = Duration::from_secs(15);
-/// Tries of a change that is safe to send twice, when the server (its proxy) rate limits it.
+/// Tries of a request the server's proxy rate limits (429). A 429 means the request never reached
+/// pooltime (which answers none itself), so any request, a reply or a new session too, may go
+/// again without running twice.
 const RATE_LIMIT_TRIES: u32 = 3;
 /// The wait before trying again when a 429 names none, and the longest wait taken.
 const RATE_LIMIT_WAIT: Duration = Duration::from_secs(1);
 const RATE_LIMIT_WAIT_MAX: Duration = Duration::from_secs(10);
 
-/// Whether a command may be sent again: changes that end the same however often they arrive.
-/// A reply or a new session must never go twice.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Again {
-    Safe,
-    Never,
-}
-
-/// Make `call` until it is not rate limited (429), up to [`RATE_LIMIT_TRIES`] times when `again`
-/// allows, waiting the server's `Retry-After` (else [`RATE_LIMIT_WAIT`]) between tries.
-async fn retry_rate_limited<T, F, Fut>(again: Again, mut call: F) -> anyhow::Result<T>
+/// Make `call` until it is not rate limited (429), up to [`RATE_LIMIT_TRIES`] times, waiting the server's `Retry-After` (else [`RATE_LIMIT_WAIT`]) between tries.
+async fn retry_rate_limited<T, F, Fut>(mut call: F) -> anyhow::Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<T>>,
@@ -45,7 +38,7 @@ where
             Err(e) => e,
         };
         match crate::fleet::retry::rate_limited(&e) {
-            Some(asked) if again == Again::Safe && tries < RATE_LIMIT_TRIES => {
+            Some(asked) if tries < RATE_LIMIT_TRIES => {
                 tries += 1;
                 let wait = asked.unwrap_or(RATE_LIMIT_WAIT).min(RATE_LIMIT_WAIT_MAX);
                 tokio::time::sleep(wait).await;
@@ -226,14 +219,9 @@ impl Client {
         Self::decode(resp).await
     }
 
-    async fn command(
-        &self,
-        path: &str,
-        body: Option<Value>,
-        again: Again,
-    ) -> anyhow::Result<Outcome> {
+    async fn command(&self, path: &str, body: Option<Value>) -> anyhow::Result<Outcome> {
         let body = body.map(|b| serde_json::to_vec(&b)).transpose()?;
-        retry_rate_limited(again, || async {
+        retry_rate_limited(|| async {
             let mut req = self
                 .request(reqwest::Method::POST, path)
                 .timeout(COMMAND_TIMEOUT);
@@ -255,7 +243,7 @@ impl Client {
             crate::cli::client::seg(machine),
             crate::cli::client::seg(path)
         );
-        retry_rate_limited(Again::Safe, || async {
+        retry_rate_limited(|| async {
             let resp = self
                 .request(reqwest::Method::GET, &path)
                 .timeout(COMMAND_TIMEOUT)
@@ -288,7 +276,7 @@ impl Client {
         if let Some(r) = new.client_ref {
             body["client_ref"] = json!(r);
         }
-        let o = self.command("/dispatch", Some(body), Again::Never).await?;
+        let o = self.command("/dispatch", Some(body)).await?;
         Ok((o.machine, o.result))
     }
 
@@ -302,7 +290,6 @@ impl Client {
             .command(
                 &format!("/sessions/{}/peek", crate::cli::client::seg(session_id)),
                 Some(json!({ "tools": tools })),
-                Again::Safe,
             )
             .await?;
         if !o.result.ok {
@@ -344,11 +331,7 @@ impl Client {
         action: &str,
     ) -> anyhow::Result<(String, CommandResult)> {
         let o = self
-            .command(
-                &format!("/sessions/{session_id}/{action}"),
-                None,
-                Again::Never,
-            )
+            .command(&format!("/sessions/{session_id}/{action}"), None)
             .await?;
         Ok((o.machine, o.result))
     }
@@ -363,7 +346,6 @@ impl Client {
             .command(
                 &format!("/sessions/{session_id}/pin"),
                 Some(json!({ "pinned": pinned })),
-                Again::Safe,
             )
             .await?;
         Ok((o.machine, o.result))
@@ -382,7 +364,6 @@ impl Client {
             .command(
                 &format!("/sessions/{session_id}/rename"),
                 Some(json!({ "name": name })),
-                Again::Safe,
             )
             .await?;
         Ok((o.machine, o.result))
@@ -398,7 +379,6 @@ impl Client {
             .command(
                 &format!("/sessions/{session_id}/pin_order"),
                 Some(json!({ "to": to })),
-                Again::Safe,
             )
             .await?;
         Ok((o.machine, o.result))
@@ -414,7 +394,6 @@ impl Client {
             .command(
                 &format!("/sessions/{session_id}/order"),
                 Some(json!({ "order": order })),
-                Again::Safe,
             )
             .await?;
         Ok((o.machine, o.result))
@@ -434,7 +413,6 @@ impl Client {
             .command(
                 &format!("/sessions/{session_id}/reply"),
                 Some(json!({ "text": text, "images": images })),
-                Again::Never,
             )
             .await?;
         Ok((o.machine, o.result))
@@ -527,19 +505,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rate_limited_reply_is_never_sent_twice() {
+    async fn a_rate_limited_reply_goes_through_once() {
+        // The proxy turned the first away, so pooltime saw the reply only once.
         let (c, seen) = server(1).await;
-        let e = c.reply("s1", "hello", &[]).await.unwrap_err();
-        assert_eq!(seen.load(Ordering::SeqCst), 1);
-        assert!(format!("{e:#}").contains("rate limited"), "{e:#}");
-        assert!(!format!("{e:#}").contains("respond"), "{e:#}");
+        let (_, r) = c.reply("s1", "hello", &[]).await.unwrap();
+        assert!(r.ok);
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_429_without_retry_after_waits_a_second() {
         let start = tokio::time::Instant::now();
         let tries = std::sync::Mutex::new(Vec::new());
-        let r: anyhow::Result<()> = retry_rate_limited(Again::Safe, || {
+        let r: anyhow::Result<()> = retry_rate_limited(|| {
             tries.lock().unwrap().push(start.elapsed());
             async { Err(crate::fleet::retry::refusal(429, None)) }
         })
@@ -549,7 +527,7 @@ mod tests {
         assert_eq!(*tries.lock().unwrap(), [secs(0), secs(1), secs(2)]);
         // Other refusals are final at once.
         tries.lock().unwrap().clear();
-        let _ = retry_rate_limited(Again::Safe, || {
+        let _ = retry_rate_limited(|| {
             tries.lock().unwrap().push(start.elapsed());
             async { Err::<(), _>(crate::fleet::retry::refusal(504, None)) }
         })
