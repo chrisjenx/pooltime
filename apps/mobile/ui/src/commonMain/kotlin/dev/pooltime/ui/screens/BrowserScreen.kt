@@ -68,7 +68,14 @@ fun BrowserScreen(machine: String, session: String, port: Int, onBack: () -> Uni
         vm.foreground()
         onStopOrDispose { vm.background() }
     }
-    BrowserContent(ui, onBack = onBack, onReload = vm::reload, onOpenPort = vm::openPort, onNoticeShown = vm::noticeShown)
+    BrowserContent(
+        ui,
+        onBack = onBack,
+        onReload = vm::reload,
+        onOpenPort = vm::openPort,
+        onNoticeShown = vm::noticeShown,
+        page = { url, reload, m -> BrowserView(url, reload, ui.clearWebData, vm::webDataCleared, m) },
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -79,7 +86,7 @@ fun BrowserContent(
     onReload: () -> Unit,
     onOpenPort: (Int) -> Unit,
     onNoticeShown: () -> Unit = {},
-    page: @Composable (url: String, reload: Int, modifier: Modifier) -> Unit = { url, reload, m -> BrowserView(url, reload, m) },
+    page: @Composable (url: String, reload: Int, modifier: Modifier) -> Unit,
 ) {
     val snackbar = remember { SnackbarHostState() }
     var menu by remember { mutableStateOf(false) }

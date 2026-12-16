@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.pooltime.core.proto.PortInfo
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.tunnel.BrowserWebData
 import dev.pooltime.core.tunnel.PortState
 import dev.pooltime.core.tunnel.TunnelSession
 import dev.pooltime.core.tunnel.TunnelSessionFactory
@@ -50,6 +51,8 @@ data class BrowserUi(
     val paused: Boolean = false,
     /** A one-off message (another port that could not be opened). */
     val notice: String? = null,
+    /** The browser holds another machine's cookies and storage: clear them before loading. */
+    val clearWebData: Boolean = false,
 ) {
     val title: String get() = "$machine · localhost:$port via pooltime"
 }
@@ -70,8 +73,10 @@ class BrowserViewModel(
     private val io: CoroutineDispatcher = Dispatchers.Default,
     private val backgroundLimit: Long = BACKGROUND_LIMIT,
     private val supported: Boolean = loopbackSupported,
+    /** Whose web data the browser holds; null: never cleared (tests without a web view). */
+    private val webData: BrowserWebData? = null,
 ) : ViewModel() {
-    private val _ui = MutableStateFlow(BrowserUi(machine, port))
+    private val _ui = MutableStateFlow(BrowserUi(machine, port, clearWebData = webData?.needsClear(machine) == true))
     val ui: StateFlow<BrowserUi> = _ui.asStateFlow()
 
     /** The listeners now; null while stopped. */
@@ -135,6 +140,12 @@ class BrowserViewModel(
     }
 
     fun reload() = _ui.update { it.copy(reload = it.reload + 1) }
+
+    /** The web view cleared the last machine's data: it is this machine's now. */
+    fun webDataCleared() {
+        webData?.cleared(_ui.value.machine)
+        _ui.update { it.copy(clearWebData = false) }
+    }
 
     /** Show [port] instead: forwarded already, or opened now (with `any_port` when no session owns it). */
     fun openPort(port: Int) {

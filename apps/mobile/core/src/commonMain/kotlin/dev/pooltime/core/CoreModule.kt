@@ -64,7 +64,8 @@ val coreModule: Module = module {
     viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get()) }
     viewModel { (machine: String, path: String, session: String) -> FileViewerViewModel(machine, path, get(), session, getOrNull(), getOrNull()) }
     single<TunnelSessionFactory> { fleetTunnels { get<ConnectionRepository>().api() } }
+    single { dev.pooltime.core.tunnel.BrowserWebData(get()) }
     viewModel { (machine: String, session: String, port: Int) ->
-        BrowserViewModel(machine, session, port, get<SessionsRepository>().state.map { it.snapshot }, get())
+        BrowserViewModel(machine, session, port, get<SessionsRepository>().state.map { it.snapshot }, get(), webData = get())
     }
 }

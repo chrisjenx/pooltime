@@ -6,6 +6,6 @@ import androidx.compose.ui.Modifier
 
 /** Port tunnels are Android only for now; the screen is never opened on iOS (no Ports row). */
 @Composable
-actual fun BrowserView(url: String, reload: Int, modifier: Modifier) {
+actual fun BrowserView(url: String, reload: Int, clearData: Boolean, onCleared: () -> Unit, modifier: Modifier) {
     Text("Opening a machine's ports isn't available on this device yet.", modifier)
 }
