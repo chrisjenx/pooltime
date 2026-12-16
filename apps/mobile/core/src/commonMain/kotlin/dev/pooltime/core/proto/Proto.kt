@@ -185,7 +185,30 @@ data class FleetSession(
     @SerialName("worktree_branch") val worktreeBranch: String? = null,
     val degraded: Boolean = false,
     val activity: Activity? = null,
+    /** Loopback ports the session's processes listen on (agents with [Capability.TUNNEL]). */
+    val ports: List<PortInfo> = emptyList(),
 )
+
+/** A TCP port a session's processes listen on, reachable on its machine's loopback. */
+@Serializable
+data class PortInfo(
+    val port: Int = 0,
+    /** The listening executable's name (`node`). */
+    val process: String = "",
+)
+
+/** `POST /fleet/v1/tunnels`: one tunnel (one TCP connection) to [port] on [machine]. */
+@Serializable
+data class TunnelRequest(
+    val machine: String,
+    val port: Int,
+    @SerialName("session_id") val sessionId: String? = null,
+    @SerialName("any_port") val anyPort: Boolean = false,
+)
+
+/** Connect `/fleet/v1/tunnels/{id}/view` within [expiresIn] seconds; single use. */
+@Serializable
+data class TunnelGrant(val id: String = "", @SerialName("expires_in") val expiresIn: Long = 0)
 
 @Serializable
 data class MachineInfo(
@@ -207,7 +230,15 @@ data class MachineInfo(
 data class Snapshot(
     val machines: List<MachineInfo> = emptyList(),
     val sessions: List<FleetSession> = emptyList(),
+    /** What the server itself can do ([ServerCapability]); empty from older servers. */
+    @SerialName("server_capabilities") val serverCapabilities: List<String> = emptyList(),
 )
+
+/** Capability names a server lists in [Snapshot.serverCapabilities] (`proto::server_capability`). */
+object ServerCapability {
+    /** Pairs port tunnels (`/fleet/v1/tunnels`). */
+    const val TUNNEL = "tunnel"
+}
 
 /** An image sent with a new session's prompt or a reply; `[Image #id]` in the text refers to it. */
 @Serializable
@@ -242,4 +273,8 @@ object Capability {
     const val REPLY = "reply"
     const val IMAGES = "images"
     const val REWIND = "rewind"
+    /** Opens tunnels to the ports its sessions listen on. */
+    const val TUNNEL = "tunnel"
+    /** Also opens other ports, when asked for one by number. */
+    const val TUNNEL_ANY_PORT = "tunnel_any_port"
 }
