@@ -1183,3 +1183,51 @@ async fn a_reply_finds_its_job_without_starting_claude() {
     assert!(calls(&fake).is_empty(), "{:?}", calls(&fake));
     assert_eq!(*service.replies.lock().unwrap(), ["carry on"]);
 }
+
+#[test]
+fn an_edit_in_the_same_second_as_the_last_add_is_kept() {
+    // Git trusts a cached index entry whose stat matches only when the index is newer than the
+    // file. Pin the file and the index to one instant (and ignore ctime) so the entry is "racily
+    // clean": the safety ref must still see the new content, not the cached "one".
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        assert!(crate::fleet::git::git(dir.path(), args)
+            .unwrap()
+            .status
+            .success())
+    };
+    let pin = |path: &std::path::Path, at: std::time::SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    let t0 = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    let a = dir.path().join("a.txt");
+    git(&["init", "-q"]);
+    git(&["config", "core.trustctime", "false"]);
+    std::fs::write(&a, "one").unwrap();
+    pin(&a, t0);
+    git(&["add", "a.txt"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "commit",
+        "-qm",
+        "one",
+    ]);
+    std::fs::write(&a, "two").unwrap();
+    pin(&a, t0);
+    pin(&dir.path().join(".git/index"), t0);
+    let (r, _) = safety_ref(dir.path(), dir.path(), OTHER_SID, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        crate::fleet::git::git_out(dir.path(), &["show", &format!("{r}:a.txt")]).unwrap(),
+        "two"
+    );
+}
