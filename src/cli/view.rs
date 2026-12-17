@@ -50,6 +50,48 @@ pub enum ViewCmd {
     /// What the fleet server's assistant holds for you, its levels, and the pause. Prints Needs
     /// you, To check and Projects, then exits.
     Assistant(AssistantCmd),
+    /// Start a session in REPO with PROMPT and print its id (for scripts and smoke tests). The
+    /// server places it unless `--machine` says where; `--profile` starts it in that profile.
+    Start {
+        /// A repo name a machine reports, or a GitHub project (`owner/repo`).
+        repo: String,
+        /// The task.
+        prompt: String,
+        /// The machine to start it on.
+        #[arg(long, value_name = "M")]
+        machine: Option<String>,
+        /// Its name; by default the prompt's first words.
+        #[arg(long)]
+        name: Option<String>,
+        /// A folder inside the repo to start in.
+        #[arg(long, value_name = "DIR")]
+        subdir: Option<String>,
+        /// Print the server's answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send TEXT to a session as the user's next message.
+    Reply {
+        /// The session id (or a unique start of one).
+        id: String,
+        text: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// What a session shows now: its open question, latest text and recent tool calls.
+    Peek {
+        /// The session id (or a unique start of one).
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a session.
+    Stop {
+        /// The session id (or a unique start of one).
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -136,9 +178,19 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         args.all_profiles,
         &home,
     );
-    if let Some(ViewCmd::Assistant(cmd)) = args.cmd {
-        return run_assistant(&Client::new(&cfg)?, profile.filter.id(), cmd).await;
-    }
+    let cmd = match args.cmd {
+        Some(ViewCmd::Assistant(cmd)) => {
+            return run_assistant(&Client::new(&cfg)?, profile.filter.id(), cmd).await;
+        }
+        Some(
+            cmd @ (ViewCmd::Start { .. }
+            | ViewCmd::Reply { .. }
+            | ViewCmd::Peek { .. }
+            | ViewCmd::Stop { .. }),
+        ) => return run_session(&Client::new(&cfg)?, args.profile.as_deref(), cmd).await,
+        cmd => cmd,
+    };
+    debug_assert!(cmd.is_none());
     if args.json {
         let snap = Client::new(&cfg)?.snapshot().await?;
         let snap = view::model::filter_snapshot(snap, &profile.filter);
@@ -209,6 +261,178 @@ async fn run_assistant(
         }
     }
     Ok(0)
+}
+
+/// `pooltime view start|reply|peek|stop`, through the same fleet API the view uses. `profile`
+/// is `--profile` as given (never the one `CLAUDE_CONFIG_DIR` implies). Exits 1 when the
+/// machine refuses.
+async fn run_session(client: &Client, profile: Option<&str>, cmd: ViewCmd) -> anyhow::Result<i32> {
+    use serde_json::json;
+    let (json, answer) = match cmd {
+        ViewCmd::Start {
+            repo,
+            prompt,
+            machine,
+            name,
+            subdir,
+            json,
+        } => {
+            if prompt.trim().is_empty() {
+                anyhow::bail!("describe the task: the prompt is empty");
+            }
+            let name = name.unwrap_or_else(|| default_name(&prompt));
+            let (machine, r) = client
+                .dispatch(&view::client::NewSession {
+                    repo: &repo,
+                    subdir: subdir.as_deref(),
+                    name: &name,
+                    prompt: &prompt,
+                    machine: machine.as_deref(),
+                    attach: false,
+                    images: &[],
+                    client_ref: None,
+                    profile,
+                })
+                .await?;
+            let text = format!(
+                "started {} on {machine}",
+                r.session_id
+                    .as_deref()
+                    .or(r.job_id.as_deref())
+                    .unwrap_or("a session")
+            );
+            let v = json!({
+                "ok": r.ok, "machine": machine, "session_id": r.session_id,
+                "job_id": r.job_id, "name": name, "error": r.error,
+            });
+            (json, Answer::of(r.ok, r.error, text, v))
+        }
+        ViewCmd::Reply { id, text, json } => {
+            let id = resolve_session(client, &id).await?;
+            let (machine, r) = client.reply(&id, &text, &[]).await?;
+            let v = json!({ "ok": r.ok, "machine": machine, "session_id": id, "error": r.error });
+            let said = format!("sent to {id} on {machine}");
+            (json, Answer::of(r.ok, r.error, said, v))
+        }
+        ViewCmd::Peek { id, json } => {
+            let id = resolve_session(client, &id).await?;
+            let (machine, peek) = client.peek(&id, None).await?;
+            let text = peek_text(&peek);
+            let v = json!({ "ok": true, "machine": machine, "session_id": id, "peek": peek });
+            (json, Answer::of(true, None, text, v))
+        }
+        ViewCmd::Stop { id, json } => {
+            let id = resolve_session(client, &id).await?;
+            let (machine, r) = client.session_action(&id, "stop").await?;
+            let v = json!({ "ok": r.ok, "machine": machine, "session_id": id, "error": r.error });
+            let said = format!("stopped {id} on {machine}");
+            (json, Answer::of(r.ok, r.error, said, v))
+        }
+        _ => unreachable!("run_session takes start, reply, peek and stop"),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&answer.json)?);
+    } else if answer.ok {
+        println!("{}", answer.text);
+    }
+    if !answer.ok {
+        eprintln!(
+            "{}",
+            answer.error.as_deref().unwrap_or("the machine refused")
+        );
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+/// What one of `start|reply|peek|stop` answers.
+struct Answer {
+    ok: bool,
+    error: Option<String>,
+    text: String,
+    json: serde_json::Value,
+}
+
+impl Answer {
+    fn of(ok: bool, error: Option<String>, text: String, json: serde_json::Value) -> Answer {
+        Answer {
+            ok,
+            error,
+            text,
+            json,
+        }
+    }
+}
+
+/// The session name the view would give `prompt`: its first few words.
+fn default_name(prompt: &str) -> String {
+    view::model::NewSession {
+        machine: None,
+        repo: None,
+        subdir: None,
+        prompt: prompt.to_owned(),
+    }
+    .name()
+}
+
+/// `id`, or the one session in the fleet whose id starts with it.
+async fn resolve_session(client: &Client, id: &str) -> anyhow::Result<String> {
+    let id = id.trim();
+    if id.is_empty() {
+        anyhow::bail!("give a session id");
+    }
+    let snap = client.snapshot().await?;
+    match_session(&snap, id)
+}
+
+fn match_session(snap: &crate::fleet::proto::Snapshot, id: &str) -> anyhow::Result<String> {
+    let ids: Vec<&str> = snap
+        .sessions
+        .iter()
+        .map(|s| s.info.session_id.as_str())
+        .collect();
+    if ids.contains(&id) {
+        return Ok(id.to_owned());
+    }
+    let found: Vec<&str> = ids.into_iter().filter(|s| s.starts_with(id)).collect();
+    match found.as_slice() {
+        [one] => Ok((*one).to_owned()),
+        // Not listed (yet): the server decides.
+        [] => Ok(id.to_owned()),
+        many => anyhow::bail!("{id} matches {} sessions: {}", many.len(), many.join(", ")),
+    }
+}
+
+/// A peek for the terminal: the open question, then the latest text and tool calls.
+fn peek_text(p: &pooltime_plugin::Peek) -> String {
+    let mut out = Vec::new();
+    if let Some(q) = &p.question {
+        for q in &q.questions {
+            out.push(format!("? {}", q.question));
+            for o in &q.options {
+                out.push(format!("  - {}", o.label));
+            }
+        }
+    }
+    if let Some(t) = &p.last_text {
+        out.push(t.trim().to_owned());
+    }
+    for t in &p.tools {
+        let status = match t.status {
+            pooltime_plugin::ToolStatus::Running => "…",
+            pooltime_plugin::ToolStatus::Ok => "✓",
+            pooltime_plugin::ToolStatus::Error => "✗",
+        };
+        out.push(
+            format!("{status} {} {}", t.name, t.summary)
+                .trim_end()
+                .to_owned(),
+        );
+    }
+    if out.is_empty() {
+        out.push("(nothing to show yet)".into());
+    }
+    out.join("\n")
 }
 
 /// Why `pooltime view assistant` can do nothing on a server, if it can't: the server does not
@@ -369,6 +593,59 @@ mod tests {
         assert!(
             Cli::try_parse_from(["pooltime", "assistant", "--all-profiles", "--profile", "x"])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn session_commands_parse_and_ids_match_by_a_unique_start() {
+        let v = Cli::try_parse_from([
+            "pooltime",
+            "start",
+            "app",
+            "fix it",
+            "--machine",
+            "mini-1",
+            "--profile",
+            "claude-work",
+            "--json",
+        ])
+        .unwrap()
+        .view;
+        assert_eq!(v.profile.as_deref(), Some("claude-work"));
+        assert!(matches!(
+            v.cmd,
+            Some(ViewCmd::Start { ref repo, ref prompt, machine: Some(ref m), json: true, .. })
+                if repo == "app" && prompt == "fix it" && m == "mini-1"
+        ));
+        for sub in ["reply", "peek", "stop"] {
+            let mut argv = vec!["pooltime", sub, "abc"];
+            if sub == "reply" {
+                argv.push("ok");
+            }
+            assert!(Cli::try_parse_from(argv).is_ok(), "{sub}");
+        }
+        assert!(Cli::try_parse_from(["pooltime", "reply", "abc"]).is_err());
+
+        let mut snap = crate::fleet::proto::Snapshot::default();
+        for id in ["abc-1", "abc-2", "xyz-1"] {
+            let mut s = crate::fleet::proto::FleetSession {
+                machine: "m".into(),
+                info: Default::default(),
+            };
+            s.info.session_id = id.into();
+            snap.sessions.push(s);
+        }
+        assert_eq!(match_session(&snap, "xyz").unwrap(), "xyz-1");
+        assert_eq!(match_session(&snap, "abc-1").unwrap(), "abc-1");
+        assert!(match_session(&snap, "abc")
+            .unwrap_err()
+            .to_string()
+            .contains("matches 2 sessions"));
+        // Not listed yet: passed on as given.
+        assert_eq!(match_session(&snap, "new-1").unwrap(), "new-1");
+        assert_eq!(
+            default_name("fix the flaky login test now please"),
+            "fix the flaky login test"
         );
     }
 
