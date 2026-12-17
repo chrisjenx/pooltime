@@ -173,7 +173,7 @@ impl Source for FleetSource {
     }
 
     async fn read_file(&self, machine: &str, path: &str) -> anyhow::Result<Vec<u8>> {
-        Ok(self.client.file(machine, path).await?.to_vec())
+        Ok(self.client.file(machine, path, None).await?.0.to_vec())
     }
 
     async fn repos(&self) -> anyhow::Result<Vec<Repo>> {

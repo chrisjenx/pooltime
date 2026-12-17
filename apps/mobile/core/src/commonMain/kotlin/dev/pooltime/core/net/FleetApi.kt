@@ -44,6 +44,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.contentType
+import io.ktor.http.decodeURLPart
 import io.ktor.http.encodeURLParameter
 import io.ktor.http.encodeURLPathPart
 import io.ktor.http.isSuccess
@@ -56,6 +57,9 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+
+/** A file from a machine, and where it really is when the agent found it elsewhere than asked. */
+class FetchedFile(val bytes: ByteArray, val at: String?)
 
 /** The fleet server's HTTP API as a view uses it (`src/fleet/view/client.rs`). */
 class FleetApi(
@@ -198,7 +202,13 @@ class FleetApi(
      * limit requests per second (a page's assets come in a burst): a 429 is retried after its
      * `Retry-After` (at most [FILE_RETRIES] times).
      */
-    suspend fun file(machine: String, path: String, session: String = ""): ByteArray = call {
+    suspend fun file(machine: String, path: String, session: String = ""): ByteArray = fileAt(machine, path, session).bytes
+
+    /**
+     * [file], and where the file really is when the agent found it elsewhere than [path] (a name in
+     * the session's folder that the session wrote in another one); older servers never say.
+     */
+    suspend fun fileAt(machine: String, path: String, session: String = ""): FetchedFile = call {
         var tries = 0
         var resp: HttpResponse
         val query = "path=${path.encodeURLParameter()}" + if (session.isEmpty()) "" else "&session=${session.encodeURLParameter()}"
@@ -212,7 +222,9 @@ class FleetApi(
             val wait = retryAfterMs(resp.headers[HttpHeaders.RetryAfter], dev.pooltime.core.util.nowMs()) ?: (500L shl tries)
             kotlinx.coroutines.delay(wait)
         }
-        checked(resp).readRawBytes()
+        val ok = checked(resp)
+        val at = ok.headers[FILE_PATH_HEADER]?.let { runCatching { it.decodeURLPart() }.getOrNull() }?.takeIf { it.isNotBlank() }
+        FetchedFile(ok.readRawBytes(), at)
     }
 
     suspend fun dispatch(
@@ -489,6 +501,8 @@ class FleetApi(
         const val EVENTS_IDLE_TIMEOUT = 45_000L
         const val STREAM_IDLE_TIMEOUT = 120_000L
         const val FILE_RETRIES = 3
+        /** On a file, where the agent really found it when not where asked (percent-encoded). */
+        const val FILE_PATH_HEADER = "x-pooltime-path"
         const val TUNNEL_PING = 20_000L
 
         /** The websocket URL of an `https://` (or `http://`) one. */

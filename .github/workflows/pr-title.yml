@@ -1,0 +1,36 @@
+name: PR title
+
+# Squash-merge titles become the release notes (release-please reads them), so every PR title must
+# be a conventional commit: `type(optional scope): subject`, e.g. `feat(app): ...`, `fix: ...`.
+# feat and fix (and perf, revert) appear in the changelog; the other types are hidden.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  conventional-title:
+    name: conventional title
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6.1.4
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          types: |
+            feat
+            fix
+            perf
+            revert
+            docs
+            refactor
+            test
+            build
+            ci
+            chore
+          # Only the title is checked: PRs are squash-merged with the PR title as the commit
+          # subject (`gh pr merge --squash --subject "<title> (#N)"`), so a one-commit PR's own
+          # message never reaches main.

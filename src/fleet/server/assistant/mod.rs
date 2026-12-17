@@ -317,16 +317,26 @@ impl Assistant {
     /// when its claim is about an older stall, the levels of the last pass stand in: at `safe`
     /// or above, the claim is expected. Also true while the session is being judged, and within
     /// the grace after a reply.
-    pub fn defers_push(&self, session_id: &str) -> bool {
+    ///
+    /// `clear_ms`, for the push of a wait the push path just saw begin, is when it last saw the
+    /// session not waiting (stamped at or after that read). A claim that [`claims::View::covers`]
+    /// that wait decides the push even when it ended before the push path got to it: the pass
+    /// may find the stall and the assistant answer it before the push path looks again. `None`
+    /// asks about no wait in particular (reminders).
+    pub fn defers_push(&self, session_id: &str, clear_ms: Option<u64>) -> bool {
         let sh = self.shared();
-        self.defers(&sh, session_id, now_ms())
+        self.defers(&sh, session_id, now_ms(), clear_ms)
     }
 
-    fn defers(&self, sh: &Shared, session_id: &str, now: u64) -> bool {
+    fn defers(&self, sh: &Shared, session_id: &str, now: u64, clear_ms: Option<u64>) -> bool {
         let view = self.claim_view(sh, session_id, now);
+        let covers = |v: &claims::View| clear_ms.is_some_and(|c| v.covers(c));
         // Its claim is about this stall unless a pass saw the session not stalled since.
         let expected = match view {
             Some(v) if v.claim == Claim::Active => return true,
+            // Held, replied or pushed for this very wait already: the push is held back for
+            // `stash_fate` to drop (or, released, to send at once).
+            Some(v) if covers(&v) => return true,
             Some(v) if !v.gap && v.claim == Claim::Released => return false,
             Some(v) if !v.gap => false,
             _ => sh.levels.get(session_id).is_some_and(|l| l.sends()),
@@ -341,26 +351,36 @@ impl Assistant {
     }
 
     /// What to do with a generic push that [`Assistant::defers_push`] held back, taken at
-    /// `taken_ms` and waiting `age` (since it was taken, or since its session came back), for a
-    /// session that still needs input.
+    /// `taken_ms` for a wait the push path saw begin after it last saw the session not waiting
+    /// at `clear_ms`, and waiting `age` (since it was taken, or since its session came back), for
+    /// a session that still needs input.
     ///
     /// - Wait while its claim is active.
-    /// - Drop it when a claim that ended after it was taken held or replied (or already pushed).
+    /// - Drop it when its claim held or replied (or already pushed): one that ended after it was
+    ///   taken, or one that covers its wait (the assistant got there first).
     /// - Send it late when that claim was released; the claim becomes `Pushed`.
-    /// - A claim that ended before it was taken is about an older stall, and no claim at all
-    ///   means no pass has looked yet (or the session was gone): wait [`claims::SETTLE`], then
-    ///   send it, and mark `Pushed` too.
-    pub fn stash_fate(&self, session_id: &str, taken_ms: u64, age: Duration) -> Fate {
+    /// - Any other claim that ended before it was taken is about an older stall, and no claim at
+    ///   all means no pass has looked yet (or the session was gone): wait [`claims::SETTLE`],
+    ///   then send it, and mark `Pushed` too.
+    pub fn stash_fate(
+        &self,
+        session_id: &str,
+        taken_ms: u64,
+        clear_ms: u64,
+        age: Duration,
+    ) -> Fate {
         let mut sh = self.shared();
         let now = now_ms();
         let owned = self
             .claim_view(&sh, session_id, now)
-            .filter(|v| v.claim == Claim::Active || v.ended >= taken_ms);
+            .filter(|v| v.claim == Claim::Active || v.ended >= taken_ms || v.covers(clear_ms));
         match owned.map(|v| v.claim) {
             Some(Claim::Active) => return Fate::Wait,
             Some(Claim::Held | Claim::Replied | Claim::Pushed) => return Fate::Drop,
             Some(Claim::Released) => {}
-            None if age < claims::SETTLE && self.defers(&sh, session_id, now) => return Fate::Wait,
+            None if age < claims::SETTLE && self.defers(&sh, session_id, now, Some(clear_ms)) => {
+                return Fate::Wait
+            }
             None => {}
         }
         sh.push_claims.pushed(session_id, now);
@@ -368,18 +388,20 @@ impl Assistant {
     }
 
     /// One pass's claims (see [`Claims::sync`]): `claimable` sessions with their stall keys,
-    /// `stalled` the sessions with a suspected stall.
+    /// `stalled` the sessions with a suspected stall, as the pass found them in the fleet it read
+    /// at `seen` (Unix ms, taken before the read).
     pub(crate) fn sync_push_claims(
         &self,
         claimable: &HashMap<String, String>,
         stalled: &HashSet<String>,
+        seen: u64,
     ) {
         let mut sh = self.shared();
         let window = self.cfg.grace + Duration::from_millis(sh.claim_slack_ms);
         let sh = &mut *sh;
         let ext = |sid: &str| self.judge_extension(&sh.judging, sid);
         sh.push_claims
-            .sync(claimable, stalled, now_ms(), window, ext);
+            .sync(claimable, stalled, seen, now_ms(), window, ext);
     }
 
     /// A job for stall `key` came to nothing the owner needs to hear of: the claim lets go.

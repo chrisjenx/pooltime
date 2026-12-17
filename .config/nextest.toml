@@ -1,0 +1,35 @@
+# Test runner settings for `cargo nextest run` (CI uses `--profile ci`).
+#
+# Every test runs in its own process, so a test that hangs or leaks a child can't stall the
+# others, and a slow one is named while it runs. Most tests take well under a second and the
+# slowest about 10 s on a laptop (CI runners can be 2-3x slower): one over 30 s is reported
+# SLOW, and one still running at 2 minutes is killed and fails the run instead of holding a CI
+# job for hours. `scripts/check-slow-tests.sh` then flags any that crept past its budget.
+
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4, grace-period = "5s" }
+
+# Runs every command in the docs: slow by design.
+[[profile.default.overrides]]
+filter = 'test(docs_commands_run_and_name_real_subcommands)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "5s" }
+
+[profile.ci]
+slow-timeout = { period = "30s", terminate-after = 4, grace-period = "5s" }
+# Report every failure, not just the first.
+fail-fast = false
+# Name the slow tests again at the end of the run.
+final-status-level = "slow"
+
+[[profile.ci.overrides]]
+filter = 'test(docs_commands_run_and_name_real_subcommands)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "5s" }
+
+[profile.ci.junit]
+path = "junit.xml"
+
+# Compares timings (linear vs quadratic parsing), so a busy machine can skew one run; a pass on
+# retry is still reported as FLAKY.
+[[profile.ci.overrides]]
+filter = 'test(hostile_pages_are_parsed_in_linear_time)'
+retries = 2

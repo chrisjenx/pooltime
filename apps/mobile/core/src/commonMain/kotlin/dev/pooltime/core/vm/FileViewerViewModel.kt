@@ -76,6 +76,14 @@ class FileViewerViewModel(
     val ui: StateFlow<FileUi> = _ui.asStateFlow()
 
     /**
+     * Where the file really is: [path] until the agent says it found it elsewhere (a name in the
+     * session's folder that the session wrote in another one). The title, kind and relative links go
+     * by it.
+     */
+    private val _shownPath = MutableStateFlow(path)
+    val shownPath: StateFlow<String> = _shownPath.asStateFlow()
+
+    /**
      * An HTML page's scripts run: off by default, on from the start for a machine whose pages
      * always run them. Nothing is ever loaded from the network either way.
      */
@@ -92,7 +100,7 @@ class FileViewerViewModel(
     fun setScripts(on: Boolean) {
         if (_scripts.value == on) return
         _scripts.value = on
-        if (fileKind(path) == FileKind.Html) load()
+        if (fileKind(_shownPath.value) == FileKind.Html) load()
     }
 
     /** "Always for <machine>": this machine's pages run their scripts from now on, this one too. */
@@ -140,9 +148,12 @@ class FileViewerViewModel(
         viewModelScope.launch {
             _ui.value = try {
                 val api = connection.api() ?: error("not joined")
-                val bytes = api.file(machine, path, session)
-                var kind = fileKind(path)
-                var ext = mediaExt(path)
+                val fetched = api.fileAt(machine, path, session)
+                val bytes = fetched.bytes
+                val real = fetched.at ?: path
+                _shownPath.value = real
+                var kind = fileKind(real)
+                var ext = mediaExt(real)
                 if (kind == FileKind.Text && !withContext(Dispatchers.Default) { looksLikeText(bytes) }) {
                     // No extension to go by: the first bytes may still say what it is.
                     val sniffed = sniffKind(bytes)
@@ -152,7 +163,7 @@ class FileViewerViewModel(
                 when (kind) {
                     FileKind.Html -> {
                         val text = withContext(Dispatchers.Default) { bytes.decodeToString() }
-                        val r = HtmlAssets.inline(text, path, _scripts.value) { p ->
+                        val r = HtmlAssets.inline(text, real, _scripts.value) { p ->
                             runCatching { api.file(machine, p, session) }.getOrNull()
                         }
                         FileUi.Loaded(kind, bytes, r.html, r.missing.size, usesScripts = withContext(Dispatchers.Default) { pageUsesScripts(text) })
@@ -169,5 +180,5 @@ class FileViewerViewModel(
     }
 
     /** A link inside the page (`other.html`, `../docs/a.md`) as a path on the machine. */
-    fun linkTarget(link: String): String? = relativeFileLink(path, link)
+    fun linkTarget(link: String): String? = relativeFileLink(_shownPath.value, link)
 }

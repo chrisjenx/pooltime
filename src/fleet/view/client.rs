@@ -247,13 +247,23 @@ impl Client {
         .await
     }
 
-    /// The file at `path` on `machine` (only what its agent shares: repos and temp folders).
-    pub async fn file(&self, machine: &str, path: &str) -> anyhow::Result<bytes::Bytes> {
-        let path = format!(
+    /// The file at `path` on `machine` (only what its agent shares: repos and temp folders, plus
+    /// what the transcript of `session`, when given, names), and the file really read when the
+    /// agent found it elsewhere than asked (a name in the session's folder it wrote elsewhere).
+    pub async fn file(
+        &self,
+        machine: &str,
+        path: &str,
+        session: Option<&str>,
+    ) -> anyhow::Result<(bytes::Bytes, Option<String>)> {
+        let mut path = format!(
             "/files/{}?path={}",
             crate::cli::client::seg(machine),
             crate::cli::client::seg(path)
         );
+        if let Some(s) = session.filter(|s| !s.is_empty()) {
+            path += &format!("&session={}", crate::cli::client::seg(s));
+        }
         retry_rate_limited(|| async {
             let resp = self
                 .request(reqwest::Method::GET, &path)
@@ -261,7 +271,13 @@ impl Client {
                 .send()
                 .await
                 .context("reach the fleet server")?;
-            Ok(Self::check(resp).await?.bytes().await?)
+            let resp = Self::check(resp).await?;
+            let at = resp
+                .headers()
+                .get(crate::fleet::server::routes::FILE_PATH_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(percent_decoded);
+            Ok((resp.bytes().await?, at))
         })
         .await
     }
@@ -662,9 +678,38 @@ fn with_query(path: &str, query: &[String]) -> String {
     }
 }
 
+/// `s` with its `%XX` escapes decoded; `None` when one is broken or the result is not UTF-8.
+fn percent_decoded(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_percent_encoded_path_decodes_back() {
+        let p = "/Users/me/out/spec 2 é.md";
+        assert_eq!(
+            percent_decoded(&crate::cli::client::seg(p)).as_deref(),
+            Some(p)
+        );
+        assert_eq!(percent_decoded("%2"), None);
+        assert_eq!(percent_decoded("%zz"), None);
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 

@@ -123,16 +123,31 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
   dir for any manual run of `connect`, `setup` or `import`.
 - Tests that capture tracing output with `with_default` must first call
   `crate::test_support::ensure_callsites_stay_enabled()`.
-- MIT license. Conventional commits (`feat(scope): ...`, `fix(...)`, `docs: ...`), one commit per
-  change; never commit tokens, credentials or real account emails.
+- MIT license. Conventional commits and PR titles (`feat(scope): ...`, `fix(...)`, `docs: ...`; the
+  squash-merged PR title becomes the changelog line, see Releasing), one commit per change; never
+  commit tokens, credentials or real account emails.
 
 ## Releasing
 
-Merge a PR that bumps `version` in the root `Cargo.toml` (and `Cargo.lock`) and adds the
-`CHANGELOG.md` entry. Nothing else is manual: on the push to `main`, `.github/workflows/release.yml`
-sees a version whose `v<version>` tag does not exist, builds the four targets, creates the GitHub
-release (which creates the tag at that commit) and updates `Formula/pooltime.rb` in
-`chrisjenx/homebrew-tap`. Pushes to `main` that leave the version alone stop after a one-job check.
+Releases are cut by [release-please](https://github.com/googleapis/release-please)
+(`release-please-config.json`, `.release-please-manifest.json`); nobody edits versions or
+`CHANGELOG.md` by hand, and there is no `## Unreleased` section.
+
+1. Every PR is squash-merged with a conventional title (checked by `.github/workflows/pr-title.yml`):
+   `feat: ...`, `fix: ...`, `docs: ...`, `ci: ...`, `test: ...`, `refactor: ...`, `chore: ...`
+   (also `perf`, `revert`, `build`), with an optional scope such as `feat(app): ...` or
+   `fix(fleet): ...`; `feat!:` marks a breaking change. The title is the changelog line, so write it
+   for users. `feat` bumps the minor version and `fix`/`perf` the patch; `feat`, `fix`, `perf` and
+   `revert` are listed in the changelog, the other types are hidden. To give one PR several
+   changelog lines, or to fix a merged title, put the replacement messages in its description
+   between `BEGIN_COMMIT_OVERRIDE` and `END_COMMIT_OVERRIDE` (one conventional message per paragraph).
+2. On every push to `main`, `.github/workflows/release.yml` (job `release-please`) opens or updates the
+   release PR, `chore(main): release X.Y.Z`: the version in every workspace `Cargo.toml` and `Cargo.lock`
+   and a new `CHANGELOG.md` section at the top.
+3. Merging the release PR is the release: the next run creates the tag `vX.Y.Z` and a draft GitHub
+   release with that section as its notes, builds the four targets from the tag, uploads them with
+   `SHA256SUMS`, publishes the release and updates `Formula/pooltime.rb` in
+   `chrisjenx/homebrew-tap`. Pushes that create no release stop after the release-please job.
 
 - One-time setup: the repository secret `HOMEBREW_TAP_DEPLOY_KEY`, the private half of an SSH deploy
   key with write access to `chrisjenx/homebrew-tap`. Without it the tap job warns and skips; update
@@ -148,8 +163,13 @@ release (which creates the tag at that commit) and updates `Formula/pooltime.rb`
     && gh secret set HOMEBREW_TAP_DEPLOY_KEY --repo chrisjenx/pooltime < "$K"; rm -f "$K" "$K.pub"
   ```
 - `packaging/homebrew/pooltime.rb` is only the template; the tap is the source of truth.
-- A hand-pushed `vX.Y.Z` tag still works (it must match `Cargo.toml`). The "Release" workflow can
-  also be run manually: without `publish` it only builds the four targets as a check.
+- The "Release" workflow can be run manually: without a tag it only builds the four targets as a
+  check; with the tag of a release release-please created (`v1.15.0`) it builds, uploads and
+  publishes that release, to recover one whose build failed (re-running the failed jobs works too).
+  Don't push version tags by hand.
+- Repository settings it relies on: Actions may create pull requests (Settings → Actions → General).
+  Merge with the PR title as the squash subject (`gh pr merge N --squash --subject "<title> (#N)"`);
+  GitHub's own default may take a one-commit PR's commit message instead.
 
 ## Docs
 

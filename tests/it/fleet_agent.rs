@@ -977,9 +977,11 @@ async fn a_view_link_serves_a_remote_repo_file_and_refuses_others() {
             trust: Default::default(),
         })
         .unwrap();
-    let base = pooltime::fleet::view::links::serve(client).await.unwrap();
+    let served = pooltime::fleet::view::links::serve(client).await.unwrap();
+    // No session shown: only the repos and temp folders.
+    let base = pooltime::fleet::view::links::base(&served, "mini", "");
     let get = |path: std::path::PathBuf| {
-        let url = format!("{base}/mini{}", path.canonicalize().unwrap().display());
+        let url = format!("{base}{}", path.canonicalize().unwrap().display());
         async move { reqwest::get(url).await.unwrap() }
     };
     let r = get(repo.path().join("build/shot.png")).await;
