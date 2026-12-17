@@ -32,13 +32,27 @@ pub fn decide(v: &JudgeVerdict, level: Level, care: Care) -> (Action, ItemKind) 
 /// what would have happened as `WouldReply` or `WouldHold`.
 ///
 /// The keyword screen ([`KEYWORD_SCREEN`] in the question, the judge's question or the reply)
-/// always holds at `safe`. At `autopilot` (and so at `shadow`) it holds too, unless the care is
-/// `relaxed` and the judge cited a standing rule for the reply.
+/// always holds at `safe`. Here it holds at every level: see [`decide_with`] for the one case it
+/// gives way.
 pub fn decide_for(
     v: &JudgeVerdict,
     level: Level,
     care: Care,
     asked: Option<&str>,
+) -> (Action, ItemKind) {
+    decide_with(v, level, care, asked, false)
+}
+
+/// [`decide_for`], where `standing` says the profile's rules file has a standing rule the judge
+/// could cite. At `autopilot` (and so at `shadow`) the keyword screen then gives way when the
+/// care is `relaxed` and the judge cited a rule for the reply; a cited rule from a file with
+/// none is not believed.
+pub fn decide_with(
+    v: &JudgeVerdict,
+    level: Level,
+    care: Care,
+    asked: Option<&str>,
+    standing: bool,
 ) -> (Action, ItemKind) {
     if let Some(reason) = hard_limit(v) {
         return held(reason, level);
@@ -59,7 +73,7 @@ pub fn decide_for(
     if v.confidence == Confidence::Low {
         return held("low confidence", level);
     }
-    let yields = level != Level::Safe && care == Care::Relaxed && v.rule_cited;
+    let yields = standing && level != Level::Safe && care == Care::Relaxed && v.rule_cited;
     if !yields {
         let said = [asked, v.owner_question.as_deref(), Some(text)];
         if let Some(word) = said.into_iter().flatten().find_map(screened_word) {
@@ -839,38 +853,55 @@ mod tests {
         let mut ruled = screened("Merge it.");
         ruled.rule_cited = true;
         let unruled = screened("Merge it.");
+        // The profile's rules file has a standing rule to cite.
+        let with_rules = |v: &JudgeVerdict, level, care| decide_with(v, level, care, None, true);
         assert_eq!(
-            decide(&ruled, Level::Autopilot, Care::Relaxed).0,
+            with_rules(&ruled, Level::Autopilot, Care::Relaxed).0,
             Action::Send {
                 text: "Merge it.".into()
             }
         );
         for care in [Care::Strict, Care::Normal] {
             assert!(matches!(
-                decide(&ruled, Level::Autopilot, care).0,
+                with_rules(&ruled, Level::Autopilot, care).0,
                 Action::Hold { .. }
             ));
         }
         for care in [Care::Strict, Care::Normal, Care::Relaxed] {
             assert!(matches!(
-                decide(&unruled, Level::Autopilot, care).0,
+                with_rules(&unruled, Level::Autopilot, care).0,
                 Action::Hold { .. }
             ));
         }
         // Shadow files as autopilot would have done.
         assert_eq!(
-            decide(&unruled, Level::Shadow, Care::Relaxed).1,
+            with_rules(&unruled, Level::Shadow, Care::Relaxed).1,
             ItemKind::WouldHold
         );
         assert_eq!(
-            decide(&ruled, Level::Shadow, Care::Relaxed).1,
+            with_rules(&ruled, Level::Shadow, Care::Relaxed).1,
             ItemKind::WouldReply
         );
+        // With no standing rule in the file, a cited rule is not believed.
+        for level in [Level::Autopilot, Level::Shadow] {
+            assert!(matches!(
+                decide_with(&ruled, level, Care::Relaxed, None, false).0,
+                Action::Hold { .. } | Action::Nothing
+            ));
+            assert_ne!(
+                decide_with(&ruled, level, Care::Relaxed, None, false).1,
+                ItemKind::WouldReply
+            );
+        }
+        assert!(matches!(
+            decide(&ruled, Level::Autopilot, Care::Relaxed).0,
+            Action::Hold { .. }
+        ));
         // A hard limit still comes first.
         let mut money = ruled.clone();
         money.ask_type = Money;
         assert_eq!(
-            decide(&money, Level::Autopilot, Care::Relaxed).0,
+            with_rules(&money, Level::Autopilot, Care::Relaxed).0,
             Action::Hold {
                 reason: "hard limit: money".into()
             }

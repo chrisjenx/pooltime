@@ -783,6 +783,7 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         stall: StallKind::Question,
         fp: String::new(),
         own: None,
+        standing: false,
     };
     let Some(stall) = stall::confirm(&job.session, &peek) else {
         rec.sweep().await;
@@ -834,7 +835,7 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     }
     // `_judging` keeps the session marked (and its pushes deferred) until the job ends,
     // through the send.
-    let (mut verdict, _judging) = match judge(&state, &a, &job, stall).await {
+    let (mut verdict, standing, _judging) = match judge(&state, &a, &job, stall).await {
         Ok(v) => v,
         Err(Fail::Offline) => return End::Retry(RETRY),
         Err(Fail::Paused(why)) => {
@@ -859,6 +860,7 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         "assistant: judged"
     );
     verdict.stall = acting_stall(stall, verdict.stall);
+    let rec = Recorder { standing, ..rec };
     // The owner may have changed the level (or taken the session) while the judge ran.
     match rec.decide_now(&verdict).await {
         Decided::Send {
@@ -966,7 +968,7 @@ async fn judge<'a>(
     a: &'a Arc<Assistant>,
     job: &'a Job,
     stall: StallKind,
-) -> Result<(JudgeVerdict, Judging<'a>), Fail> {
+) -> Result<(JudgeVerdict, bool, Judging<'a>), Fail> {
     if !job.judges {
         return Err(Fail::Why("the agent cannot judge".into()));
     }
@@ -1008,7 +1010,7 @@ async fn judge<'a>(
         // Never queued, so never run: the run goes back to the budget.
         a.refund_run(&job.policy, now).await;
     }
-    let mut verdict = match result {
+    let verdict = match result {
         Err(CallError::Enqueue(EnqueueError::Offline(_))) => Err(Fail::Offline),
         Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => {
             Err(Fail::Why("the agent cannot judge".into()))
@@ -1019,9 +1021,7 @@ async fn judge<'a>(
             .judge
             .ok_or_else(|| Fail::Why("the judge gave no verdict".into())),
     }?;
-    // A rule cited from a file with none is not believed (the keyword screen yields to one).
-    verdict.rule_cited &= standing;
-    Ok((verdict, judging))
+    Ok((verdict, standing, judging))
 }
 
 /// The session's own question: its `needs`, else its open question prompt, else the last
@@ -1054,6 +1054,9 @@ struct Recorder<'a> {
     stall: StallKind,
     fp: String,
     own: Option<String>,
+    /// Whether the profile's rules file has a standing rule to cite: only then may a cited rule
+    /// let a reply past the keyword screen.
+    standing: bool,
 }
 
 /// An item's parts that differ by outcome.
@@ -1156,7 +1159,7 @@ impl Recorder<'_> {
             self.listed(level, care).await;
             return Decided::Done(End::Settled);
         }
-        let (action, kind) = act::decide_for(v, level, care, self.own.as_deref());
+        let (action, kind) = act::decide_with(v, level, care, self.own.as_deref(), self.standing);
         match action {
             Action::Send { text } => {
                 return Decided::Send {
