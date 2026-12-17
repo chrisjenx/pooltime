@@ -1,5 +1,7 @@
 package dev.pooltime.ui.screens
 
+import dev.pooltime.ui.screens.transcript.BackgroundBar
+import dev.pooltime.ui.screens.transcript.BackgroundSheetContent
 import dev.pooltime.core.util.webLink
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -133,6 +135,7 @@ fun SessionDetailScreen(
     var renaming by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf(false) }
+    var background by remember { mutableStateOf(false) }
     val rewind by vm.rewind.ui.collectAsStateWithLifecycle()
     val upload by vm.uploadUi.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
@@ -225,6 +228,7 @@ fun SessionDetailScreen(
                 startFolded = focus.focused,
                 onReplyInChat = { if (canReply && !ui.gone) focus.request() },
                 noCard = {
+                    BackgroundBar(transcript.background, transcript.live) { focus.leave(); background = true }
                     if (transcript.choices.isNotEmpty()) {
                         ChoiceChips(transcript.choices, enabled = canReply && !ui.gone) { haptics.tap(); vm.useChoice(it) }
                     }
@@ -385,6 +389,11 @@ fun SessionDetailScreen(
     if (info && s != null) {
         ModalBottomSheet(onDismissRequest = { info = false }) {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) { SessionInfo(s, ui) }
+        }
+    }
+    if (background) {
+        ModalBottomSheet(onDismissRequest = { background = false }) {
+            BackgroundSheetContent(transcript.background, transcript.live, links)
         }
     }
     if (rewind.sheet != null) {
