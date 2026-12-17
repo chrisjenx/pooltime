@@ -1,0 +1,270 @@
+//! Reminders: while a session still needs input, each device whose settings ask for them gets a
+//! reminder every `reminder_minutes`, at most [`MAX_REMINDERS`] per wait. What has been sent is
+//! kept in memory only; see [`Reminders::due`] for why a restart never causes a burst.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use super::{PushToken, MAX_REMINDERS};
+
+/// A session that needs input now, and since when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wait {
+    pub session_id: String,
+    /// When this wait started, as far as the server knows.
+    pub since: Instant,
+    /// The wait was already going when the server first saw the session (after a restart, or
+    /// its machine's first report): its real start is unknown, so it gets one reminder at most.
+    pub baseline: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sent {
+    since: Instant,
+    /// Reminder thresholds (`since + k × interval`) accounted for.
+    count: u32,
+}
+
+/// Per (device, session): which wait it was and how many reminders it is past.
+#[derive(Default)]
+pub struct Reminders {
+    sent: HashMap<(String, String), Sent>,
+}
+
+impl Reminders {
+    /// The (device token, session id) pairs to remind now. A wait's k-th reminder (k = 1..3) is
+    /// due at `since + k × interval`, with the device's current interval (so a settings change
+    /// applies on the next tick). When several thresholds have passed since the last tick (the
+    /// interval was shortened, reminders were switched back on, the session came back after its
+    /// machine was gone) only one reminder is sent and the ones missed count as sent: never a
+    /// burst. A wait with an unknown start ([`Wait::baseline`]) gets at most one. A session that
+    /// no longer waits, or waits anew, starts from zero; a device without reminders gets none.
+    pub fn due(
+        &mut self,
+        now: Instant,
+        waiting: &[Wait],
+        devices: &[PushToken],
+    ) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut live = HashSet::new();
+        for w in waiting {
+            for d in devices {
+                let key = (d.token.clone(), w.session_id.clone());
+                live.insert(key.clone());
+                let Some(every) = d.prefs.and_then(|p| p.reminder_every()) else {
+                    continue;
+                };
+                let s = self.sent.entry(key.clone()).or_insert(Sent {
+                    since: w.since,
+                    count: 0,
+                });
+                if s.since != w.since {
+                    *s = Sent {
+                        since: w.since,
+                        count: 0,
+                    };
+                }
+                let cap = if w.baseline { 1 } else { MAX_REMINDERS };
+                if s.count >= cap {
+                    continue;
+                }
+                let passed = (now.saturating_duration_since(w.since).as_secs()
+                    / every.as_secs().max(1))
+                .min(u64::from(MAX_REMINDERS)) as u32;
+                if passed > s.count {
+                    s.count = if w.baseline { cap } else { passed };
+                    out.push(key);
+                }
+            }
+        }
+        self.sent.retain(|k, _| live.contains(k));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::server::auth::Platform;
+    use crate::fleet::server::push::PushPrefs;
+    use std::time::Duration;
+
+    const MIN: Duration = Duration::from_secs(60);
+
+    fn device(token: &str, prefs: Option<PushPrefs>) -> PushToken {
+        PushToken {
+            token: token.into(),
+            name: "phone".into(),
+            platform: Platform::Android,
+            prefs,
+        }
+    }
+
+    fn every(minutes: u32) -> PushPrefs {
+        PushPrefs {
+            reminder_minutes: minutes,
+            ..PushPrefs::default()
+        }
+    }
+
+    fn wait(id: &str, since: Instant) -> Wait {
+        Wait {
+            session_id: id.into(),
+            since,
+            baseline: false,
+        }
+    }
+
+    /// Ticks every 10 s from `from` to `to` (inclusive); the minutes (from `t0`) reminders fired.
+    fn run(
+        r: &mut Reminders,
+        t0: Instant,
+        from: u64,
+        to: u64,
+        waiting: &[Wait],
+        devices: &[PushToken],
+    ) -> Vec<(u64, String)> {
+        let mut fired = Vec::new();
+        let mut s = from * 60;
+        while s <= to * 60 {
+            for (token, _) in r.due(t0 + Duration::from_secs(s), waiting, devices) {
+                fired.push((s / 60, token));
+            }
+            s += 10;
+        }
+        fired
+    }
+
+    fn at(fired: &[(u64, String)]) -> Vec<u64> {
+        fired.iter().map(|(m, _)| *m).collect()
+    }
+
+    #[test]
+    fn fires_at_each_interval_up_to_three() {
+        let t0 = Instant::now();
+        let mut r = Reminders::default();
+        let w = [wait("s1", t0)];
+        let d = [device("phone", Some(PushPrefs::default()))];
+        assert_eq!(at(&run(&mut r, t0, 0, 120, &w, &d)), [15, 30, 45]);
+        // Another device with its own interval.
+        let mut r = Reminders::default();
+        let d = [
+            device("phone", Some(every(5))),
+            device("tab", Some(every(30))),
+        ];
+        let fired = run(&mut r, t0, 0, 120, &w, &d);
+        assert_eq!(
+            fired,
+            [
+                (5, "phone".to_string()),
+                (10, "phone".into()),
+                (15, "phone".into()),
+                (30, "tab".into()),
+                (60, "tab".into()),
+                (90, "tab".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn stops_when_answered() {
+        let t0 = Instant::now();
+        let mut r = Reminders::default();
+        let w = [wait("s1", t0)];
+        let d = [device("phone", Some(PushPrefs::default()))];
+        assert_eq!(at(&run(&mut r, t0, 0, 20, &w, &d)), [15]);
+        // Answered at minute 20, between ticks: nothing after, even past the next threshold.
+        assert!(run(&mut r, t0, 20, 120, &[], &d).is_empty());
+    }
+
+    #[test]
+    fn restarts_count_on_a_new_wait() {
+        let t0 = Instant::now();
+        let mut r = Reminders::default();
+        let d = [device("phone", Some(PushPrefs::default()))];
+        assert_eq!(
+            at(&run(&mut r, t0, 0, 50, &[wait("s1", t0)], &d)),
+            [15, 30, 45]
+        );
+        // Answered, worked, then asked again at minute 60: three more, from the new wait.
+        let again = t0 + 60 * MIN;
+        assert!(run(&mut r, t0, 50, 59, &[], &d).is_empty());
+        assert_eq!(
+            at(&run(&mut r, t0, 60, 200, &[wait("s1", again)], &d)),
+            [75, 90, 105]
+        );
+        // The same, without a tick in between that saw it answered: the new start resets it.
+        let mut r = Reminders::default();
+        run(&mut r, t0, 0, 50, &[wait("s1", t0)], &d);
+        assert_eq!(
+            at(&run(&mut r, t0, 60, 200, &[wait("s1", again)], &d)),
+            [75, 90, 105]
+        );
+    }
+
+    #[test]
+    fn pref_change_applies_next_tick() {
+        let t0 = Instant::now();
+        let w = [wait("s1", t0)];
+        let mut r = Reminders::default();
+        let fired = run(&mut r, t0, 0, 20, &w, &[device("phone", Some(every(15)))]);
+        assert_eq!(at(&fired), [15]);
+        // Switched to 5 minutes at minute 20 (thresholds 5..20 passed): one catch-up now, not a
+        // burst, then the schedule goes on (the cap is 3: thresholds 1..3 are all past).
+        let fired = run(&mut r, t0, 20, 60, &w, &[device("phone", Some(every(5)))]);
+        assert_eq!(at(&fired), [20]);
+        // Off: none, also later.
+        let mut r = Reminders::default();
+        run(&mut r, t0, 0, 20, &w, &[device("phone", Some(every(15)))]);
+        let off = PushPrefs {
+            reminders: false,
+            ..every(15)
+        };
+        assert!(run(&mut r, t0, 20, 120, &w, &[device("phone", Some(off))]).is_empty());
+        // Longer after two were sent: the third comes at the new interval's third threshold.
+        let mut r = Reminders::default();
+        let fired = run(&mut r, t0, 0, 20, &w, &[device("phone", Some(every(10)))]);
+        assert_eq!(at(&fired), [10, 20]);
+        let fired = run(&mut r, t0, 21, 200, &w, &[device("phone", Some(every(30)))]);
+        assert_eq!(at(&fired), [90]);
+    }
+
+    #[test]
+    fn restart_sends_at_most_one_catch_up() {
+        let t0 = Instant::now();
+        let d = [device("phone", Some(PushPrefs::default()))];
+        // A fresh state (the server restarted) and a wait it knows began 35 minutes ago: one
+        // reminder now, then the third at 45.
+        let mut r = Reminders::default();
+        let fired = run(&mut r, t0, 35, 120, &[wait("s1", t0)], &d);
+        assert_eq!(at(&fired), [35, 45]);
+        // A wait whose start it cannot know (already waiting when first seen): one, then none.
+        let mut r = Reminders::default();
+        let w = [Wait {
+            baseline: true,
+            ..wait("s1", t0)
+        }];
+        assert_eq!(at(&run(&mut r, t0, 0, 120, &w, &d)), [15]);
+    }
+
+    #[test]
+    fn reminders_off_sends_none() {
+        let t0 = Instant::now();
+        let w = [wait("s1", t0), wait("s2", t0)];
+        let off = PushPrefs {
+            reminders: false,
+            ..PushPrefs::default()
+        };
+        let mut r = Reminders::default();
+        let d = [device("off", Some(off)), device("legacy", None)];
+        assert!(run(&mut r, t0, 0, 120, &w, &d).is_empty());
+        // Two devices, different settings: only the one that asked.
+        let d = [device("off", Some(off)), device("on", Some(every(60)))];
+        let fired = run(&mut r, t0, 0, 70, &w, &d);
+        assert_eq!(
+            fired,
+            [(60, "on".to_string()), (60, "on".to_string())],
+            "both sessions, only the device that wants them"
+        );
+    }
+}

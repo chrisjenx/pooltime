@@ -796,6 +796,35 @@ minutes); transitions that happen during the pause are dropped, not queued. The 
 the service account file is readable by group or others. Logs show only counts
 and outcomes, never device tokens.
 
+**Categories.** Each push has a category, which the app turns into its own notification channel
+(Android) or interruption level (iOS), so priority and sound can be changed per kind in the
+system settings:
+
+| Category | `data.event` | Android channel, FCM priority | iOS | Group / thread |
+|---|---|---|---|---|
+| Needs you | `needs_input` | `waiting`, high | `active`, sound | `needs_input` |
+| Reminders | `reminder` | `reminders`, high | `active`, sound | `reminder` |
+| Finished | `finished` | `finished` (low, silent), normal | `passive`, silent | `finished` |
+| System | `test` | `system`, normal | `active`, sound | `system` |
+
+Notifications stack per category (`data.group` for the app, APNs `thread-id`); a session still
+replaces its own (collapse key, tag and `apns-collapse-id` are the session id). A device whose
+app registered without notification settings (one from before categories) keeps the old
+behaviour: everything on the `waiting` channel at high priority, threaded by session, and no
+reminders.
+
+**Notification settings and reminders.** The app sends its settings with its registration and
+whenever they change (Settings > Notifications): Needs you, Finished and Reminders on or off, and
+the reminder interval (5, 10, 15, 30 or 60 minutes; other values move up to the next one, at most
+60). Each device gets only the categories it asked for. While a session still needs input, a
+device with reminders on gets a reminder ("fix-login still needs your input", or "A session still
+needs your input") at `interval`, `2 × interval` and `3 × interval` after the wait started, then
+no more; answering stops them, and a new wait starts over. A changed interval applies from the
+next check (about every second); when it makes several reminders due at once, one is sent.
+Reminders follow `needs_input` in `events`. What has been sent is kept in memory: a session
+already waiting when the server (re)starts gets at most one reminder, never a burst. The
+per-device limits above apply to reminders too.
+
 **Routes** (view or admin token; machine tokens get 403; errors are `{"error": "..."}`):
 
 - `GET /fleet/v1/push`: `{"enabled": true, "events": ["needs_input", "finished"], "android":
@@ -803,10 +832,15 @@ and outcomes, never device tokens.
   the service account loaded; `registered` counts this view's devices, `devices` those of every
   view together (how many devices a push reaches; the Slack plugin reads it to leave
   notifications to the app). Counts only, never tokens.
-- `POST /fleet/v1/push/register` `{"token": "<FCM registration token>", "platform": "android"}`
-  (or `"ios"`): stores the device token, also while pushes are off (turning them on later needs
-  nothing from the phone). Answers `{"enabled": bool}`. Tokens are 1 to 4096 printable ASCII
-  characters; a view keeps its 10 newest.
+- `POST /fleet/v1/push/register` `{"token": "<FCM registration token>", "platform": "android",
+  "prefs": {...}}` (or `"ios"`): stores the device token, also while pushes are off (turning them
+  on later needs nothing from the phone). `prefs` is optional: `{"needs_input": true, "finished":
+  true, "reminders": true, "reminder_minutes": 15}` (missing fields take these defaults); without
+  it the device is a legacy one (see Categories). Answers `{"enabled": bool}`. Tokens are 1 to
+  4096 printable ASCII characters; a view keeps its 10 newest.
+- `POST /fleet/v1/push/prefs` `{"token": "...", "prefs": {...}}`: replaces the notification
+  settings of one of this view's devices. Answers `{"prefs": {...}}` as stored (the interval
+  moved to an offered one); 404 when this view registered no such token.
 - `POST /fleet/v1/push/unregister` `{"token": "..."}`: forgets it. Answers `{"ok": true}`, also
   when it was not registered.
 

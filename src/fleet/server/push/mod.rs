@@ -4,6 +4,7 @@
 //! only: never device tokens, access tokens or the service account.
 
 pub mod fcm;
+pub mod remind;
 pub mod watch;
 
 use std::sync::{Arc, Weak};
@@ -13,8 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use self::fcm::{Fcm, Outcome};
+use self::remind::{Reminders, Wait};
 use self::watch::{Detector, Limiter, Transition};
-use super::auth::{FleetAuth, PushToken};
+use super::auth::FleetAuth;
+pub use super::auth::PushToken;
 use super::FleetState;
 use crate::config::{AndroidPushCfg, PushCfg, PushEvent};
 use crate::fleet::proto::Snapshot;
@@ -485,6 +488,7 @@ pub fn spawn(state: &Arc<FleetState>) {
     let cfg = state.push.cfg.clone();
     tokio::spawn(async move {
         let mut detector = Detector::default();
+        let mut reminders = Reminders::default();
         let mut limiter = Limiter::new(cfg.min_interval);
         let mut dispatcher = Dispatcher::new(fcm);
         loop {
@@ -515,6 +519,28 @@ pub fn spawn(state: &Arc<FleetState>) {
                         "fleet push"
                     );
                 }
+                // Reminders follow `needs_input`: without it there is nothing to remind of.
+                if cfg.events.contains(&PushEvent::NeedsInput) && !detector.waits().is_empty() {
+                    let tally = remind(
+                        &state.auth,
+                        &cfg,
+                        detector.waits(),
+                        &mut reminders,
+                        profile_count(&snap),
+                        &mut limiter,
+                        &mut dispatcher,
+                    )
+                    .await;
+                    if tally != Tally::default() {
+                        tracing::info!(
+                            sent = tally.sent,
+                            dropped = tally.dropped,
+                            failed = tally.failed,
+                            skipped = tally.skipped,
+                            "fleet push reminders"
+                        );
+                    }
+                }
             }
             // As `/events`: each change, and a tick for staleness.
             tokio::select! {
@@ -524,6 +550,48 @@ pub fn spawn(state: &Arc<FleetState>) {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     });
+}
+
+/// Send the reminders that are due for `waits` (each with its reminder transition).
+async fn remind(
+    auth: &FleetAuth,
+    cfg: &PushCfg,
+    waits: &[(Wait, Transition)],
+    reminders: &mut Reminders,
+    profiles: usize,
+    limiter: &mut Limiter,
+    dispatcher: &mut Dispatcher,
+) -> Tally {
+    let mut tally = Tally::default();
+    let devices = match auth.push_tokens(None) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read push tokens");
+            return tally;
+        }
+    };
+    let only: Vec<Wait> = waits.iter().map(|(w, _)| w.clone()).collect();
+    for (token, session) in reminders.due(Instant::now(), &only, &devices) {
+        let (Some(device), Some((_, t))) = (
+            devices.iter().find(|d| d.token == token),
+            waits.iter().find(|(w, _)| w.session_id == session),
+        ) else {
+            continue;
+        };
+        if dispatcher.backing_off()
+            || !limiter.allow(&token, &session, PushEvent::Reminder, Instant::now())
+        {
+            tally.skipped += 1;
+            continue;
+        }
+        let notice = Notice::of(t, cfg.include_names, profiles);
+        let o = dispatcher.send(auth, &notice, device).await;
+        if o == Outcome::Unregistered {
+            limiter.forget(&token);
+        }
+        count(&mut tally, &o);
+    }
+    tally
 }
 
 async fn deliver(
