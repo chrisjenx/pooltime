@@ -58,6 +58,8 @@ val coreModule: Module = module {
     single { dev.pooltime.core.repo.TranscriptCache(get()) { dev.pooltime.core.util.nowMs() } }
     // Rewinds outlive the session screen (one can take minutes): app-wide, like the repositories.
     single { dev.pooltime.core.rewind.Rewinds(get(), { get<ConnectionRepository>().api() }, get()) }
-    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get()) }
+    // Uploads outlive the session screen too (a video takes a while on a phone's uplink).
+    single { dev.pooltime.core.upload.Uploads(get(), { get<ConnectionRepository>().api() }, get()) }
+    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get(), uploads = getOrNull()) }
     viewModel { (machine: String, path: String, session: String) -> FileViewerViewModel(machine, path, get(), session, getOrNull(), getOrNull()) }
 }

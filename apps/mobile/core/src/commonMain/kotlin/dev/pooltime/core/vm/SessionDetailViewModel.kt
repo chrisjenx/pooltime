@@ -70,6 +70,12 @@ import dev.pooltime.core.rewind.RewindComposer
 import dev.pooltime.core.rewind.Rewinds
 import dev.pooltime.core.rewind.SessionRewind
 import dev.pooltime.core.rewind.promptForComposer
+import dev.pooltime.core.upload.SessionUploads
+import dev.pooltime.core.upload.UploadComposer
+import dev.pooltime.core.upload.UploadSource
+import dev.pooltime.core.upload.UploadUi
+import dev.pooltime.core.upload.Uploads
+import dev.pooltime.core.upload.canUpload
 
 data class SessionDetailUi(
     val session: FleetSession? = null,
@@ -88,6 +94,8 @@ data class SessionDetailUi(
     val selStart: Int = -1,
     val selEnd: Int = -1,
     val images: List<PastedImage> = emptyList(),
+    /** The session's machine and the server both take uploaded files ([canUpload]). */
+    val canUpload: Boolean = false,
     val busy: Boolean = false,
     /** Completions for the `/` or `@` word at the cursor. */
     val suggestions: List<Suggestion> = emptyList(),
@@ -138,6 +146,7 @@ class SessionDetailViewModel(
     /** Where the transcript is built and its markdown parsed: off the main thread. Tests pass
      *  their own dispatcher so `advanceUntilIdle` waits for it. */
     private val compute: CoroutineDispatcher = Dispatchers.Default,
+    uploads: Uploads? = null,
 ) : ViewModel() {
     private val draftKey = DraftKeys.session(sessionId)
     private val transcriptRepo = TranscriptRepository(connection, sessionId, viewModelScope, log = ::debugLog, cache = cache)
@@ -266,6 +275,7 @@ class SessionDetailViewModel(
 
     override fun onCleared() {
         if (rewind.composer === rewound) rewind.composer = null
+        if (upload?.composer === uploadComposer) upload.composer = null
         drafts.flush()
     }
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
@@ -282,6 +292,7 @@ class SessionDetailViewModel(
             machine = session?.let { ss -> s.snapshot.machines.firstOrNull { it.name == ss.machine } },
             gone = s.snapshot != null && session == null,
             link = s.link,
+            canUpload = canUpload(session?.let { ss -> s.snapshot.machines.firstOrNull { it.name == ss.machine } }, s.snapshot),
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionDetailUi())
 
@@ -448,7 +459,38 @@ class SessionDetailViewModel(
         }
     }
 
+    // --- Files uploaded to the session's folder: they outlive this screen, see [SessionUploads].
+
+    /** This session's uploads; null without the app-wide [Uploads] (tests). */
+    private val upload: SessionUploads? = uploads?.of(sessionId)
+
+    /** The composer's upload chip: the file going now, or why it failed. */
+    val uploadUi: StateFlow<UploadUi?> = upload?.ui ?: MutableStateFlow(null)
+
+    /** A finished upload's line goes in at the cursor, on a line of its own, like an image's tag. */
+    private val uploadComposer = UploadComposer { line ->
+        local.update {
+            val put = insertOnOwnLine(it.reply, it.selStart, it.selEnd, line)
+            it.copy(reply = put.text, selStart = put.cursor, selEnd = put.cursor, replyEdit = it.replyEdit + 1)
+        }
+        saveDraft()
+    }
+
+    /** Upload a picked or shared file to the session's folder. */
+    fun uploadFile(source: UploadSource) {
+        upload?.start(source)
+    }
+
+    fun cancelUpload() {
+        upload?.cancel()
+    }
+
+    fun dismissUpload() {
+        upload?.dismiss()
+    }
+
     init {
+        upload?.composer = uploadComposer
         rewind.composer = rewound
         viewModelScope.launch { ui.map { it.session?.machine }.distinctUntilChanged().collect { m -> if (m != null) rewind.machine = m } }
     }

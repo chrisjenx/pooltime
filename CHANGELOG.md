@@ -14,6 +14,16 @@
   `.pooltime`, `.codex` and `.claude*` never are (refused by `agent set`, ignored with a warning by
   the agent), and credentials and hidden folders inside a shared one stay refused. A file refused
   for being in such a folder now says which command would share it.
+- Phone app: send a video or any other file (up to 100 MiB) to the session you have open. **+**
+  offers Photo and File when the session's machine and the fleet server both take uploads, and
+  videos and files shared into the app go to a session you pick. The file is uploaded in 4 MiB
+  chunks (fine behind a proxy that cuts requests at 60 s), resumes after a dropped connection,
+  and lands in the session's folder as `.pooltime-uploads/<name>`; the composer gets a line naming
+  it for you to send. New fleet routes (`/fleet/v1/sessions/{id}/uploads`, `/fleet/v1/uploads/…`),
+  server capability `uploads`, agent capability `uploads` (`[uploads] enabled` in `agent.toml`)
+  and command `fetch_upload`. The server keeps at most 1 GiB of uploads, an hour each, and deletes
+  each once fetched; git checkouts get `.pooltime-uploads/` in their local `.git/info/exclude`, and
+  uploads older than a week are cleared. See `docs/fleet.md`, "Uploads from the phone app".
 - Rewind: the safety ref could miss a file edited in the same second it was last staged, at the
   same size, on Linux (the temporary index lost the real one's modified time, so git trusted its
   stale cache). The copy keeps that time now, and git re-reads such files as it would for the

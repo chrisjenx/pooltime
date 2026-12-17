@@ -16,6 +16,10 @@ import dev.pooltime.core.proto.VERSION_HEADER
 import dev.pooltime.core.proto.FileList
 import dev.pooltime.core.proto.TranscriptPage
 import dev.pooltime.core.proto.TranscriptPush
+import dev.pooltime.core.proto.UploadCreate
+import dev.pooltime.core.proto.UploadStatus
+import io.ktor.client.plugins.onUpload
+import io.ktor.http.content.ByteArrayContent
 import io.ktor.client.statement.readRawBytes
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.HttpClientEngine
@@ -283,6 +287,70 @@ class FleetApi(
         out
     }
 
+    /**
+     * Start uploading a file to the session's folder on its machine (`docs/fleet.md`, Uploads): the
+     * server answers with the upload's id, its chunk size, and which chunks it has (none yet).
+     */
+    suspend fun createUpload(sessionId: String, name: String, size: Long, sha256: String, mime: String): UploadStatus = call {
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/sessions/${seg(sessionId)}/uploads")
+            timeout { requestTimeoutMillis = UPLOAD_CALL_TIMEOUT }
+            contentType(ContentType.Application.Json)
+            setBody(FleetJson.encodeToString(UploadCreate.serializer(), UploadCreate(name, size, sha256, mime)))
+        }
+        decode(checked(resp).bodyAsText(), UploadStatus.serializer())
+    }
+
+    /**
+     * One chunk of an upload, as raw bytes (sending one again is fine). A proxy in front may cut any
+     * request after a minute, so only an idle connection is given up on here, not a slow one.
+     */
+    suspend fun putUploadChunk(uploadId: String, index: Int, bytes: ByteArray, onSent: ((Long) -> Unit)? = null): Unit = call {
+        val resp = http.request {
+            fleet(HttpMethod.Put, "/uploads/${seg(uploadId)}/chunks/$index")
+            timeout {
+                requestTimeoutMillis = CHUNK_TIMEOUT
+                socketTimeoutMillis = CHUNK_IDLE_TIMEOUT
+            }
+            if (onSent != null) onUpload { sent, _ -> onSent(sent) }
+            setBody(ByteArrayContent(bytes, ContentType.Application.OctetStream))
+        }
+        checked(resp)
+        Unit
+    }
+
+    /** Which chunks the server has (for a resume), and where the upload stands. */
+    suspend fun uploadStatus(uploadId: String): UploadStatus = call {
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/uploads/${seg(uploadId)}")
+            timeout { requestTimeoutMillis = UPLOAD_CALL_TIMEOUT }
+        }
+        decode(checked(resp).bodyAsText(), UploadStatus.serializer())
+    }
+
+    /**
+     * Every chunk is in: the server checks the whole file and has the machine fetch it. The answer is
+     * [UploadState.Done] with the file's path, or (202) [UploadState.Fetching] while the machine is
+     * still at it: call again.
+     */
+    suspend fun finishUpload(uploadId: String): UploadStatus = call {
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/uploads/${seg(uploadId)}/finish")
+            timeout { requestTimeoutMillis = UPLOAD_FINISH_TIMEOUT }
+        }
+        decode(checked(resp).bodyAsText(), UploadStatus.serializer())
+    }
+
+    /** Cancel an upload: the server drops what it has. */
+    suspend fun deleteUpload(uploadId: String): Unit = call {
+        val resp = http.request {
+            fleet(HttpMethod.Delete, "/uploads/${seg(uploadId)}")
+            timeout { requestTimeoutMillis = UPLOAD_CALL_TIMEOUT }
+        }
+        checked(resp)
+        Unit
+    }
+
     /** `GET /fleet/v1/push`: whether the server sends pushes, and Android's Firebase identifiers. */
     suspend fun pushConfig(): dev.pooltime.core.push.PushConfig = call {
         val resp = http.request {
@@ -368,6 +436,19 @@ class FleetApi(
         const val EVENTS_IDLE_TIMEOUT = 45_000L
         const val STREAM_IDLE_TIMEOUT = 120_000L
         const val FILE_RETRIES = 3
+
+        /** Upload calls other than chunks and finish: well under a proxy's one-minute cut. */
+        const val UPLOAD_CALL_TIMEOUT = 30_000L
+
+        /** The server waits about 20 s for the machine before it answers "still fetching". */
+        const val UPLOAD_FINISH_TIMEOUT = 50_000L
+
+        /**
+         * A 4 MiB chunk on a slow uplink: the whole request may take minutes (a proxy may cut it at one,
+         * and the chunk is simply sent again), but a connection silent this long is given up on.
+         */
+        const val CHUNK_TIMEOUT = 5 * 60_000L
+        const val CHUNK_IDLE_TIMEOUT = 30_000L
 
         /** The longest `Retry-After` honoured; a longer one is waited this long. */
         const val MAX_RETRY_AFTER_MS = 60_000L

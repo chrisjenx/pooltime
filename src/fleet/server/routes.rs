@@ -10,7 +10,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,7 @@ use crate::fleet::proto::{
 use crate::server::auth::{bearer_of, FleetClient};
 
 mod transcript;
+mod uploads;
 
 type Shared = Arc<FleetState>;
 
@@ -69,6 +70,13 @@ const RESULT_LIMIT: usize = 40 << 20;
 const PASTE_LIMIT: usize = 64 << 20;
 
 pub fn router(state: Shared) -> Router {
+    // A chunk is at most the uploads' chunk size; a bigger body is refused before it is read.
+    let chunk_limit = state
+        .uploads
+        .as_ref()
+        .map_or(crate::fleet::proto::UPLOAD_CHUNK_BYTES, |u| {
+            u.settings().chunk_size
+        }) as usize;
     Router::new()
         .route("/fleet/v1/join", post(join))
         .route("/fleet/v1/report", post(report))
@@ -89,6 +97,26 @@ pub fn router(state: Shared) -> Router {
             post(session_action)
                 .layer(axum::extract::DefaultBodyLimit::max(PASTE_LIMIT))
                 .get(transcript::session_get),
+        )
+        .route(
+            "/fleet/v1/sessions/{session_id}/uploads",
+            post(uploads::create),
+        )
+        .route(
+            "/fleet/v1/uploads/{upload_id}",
+            get(uploads::status).delete(uploads::delete),
+        )
+        .route(
+            "/fleet/v1/uploads/{upload_id}/chunks/{index}",
+            put(uploads::put_chunk).layer(axum::extract::DefaultBodyLimit::max(chunk_limit)),
+        )
+        .route(
+            "/fleet/v1/uploads/{upload_id}/finish",
+            post(uploads::finish),
+        )
+        .route(
+            "/fleet/v1/uploads/{upload_id}/content",
+            get(uploads::content),
         )
         .route(
             "/fleet/v1/transcript/{session_id}",

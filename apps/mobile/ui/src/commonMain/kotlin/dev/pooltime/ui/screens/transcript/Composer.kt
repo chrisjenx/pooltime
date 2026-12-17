@@ -89,6 +89,11 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.upload.UploadPhase
+import dev.pooltime.core.upload.UploadUi
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LinearProgressIndicator
 import dev.pooltime.core.transcript.Suggestion
 import dev.pooltime.core.transcript.SuggestionKind
 import dev.pooltime.core.transcript.ToolCall
@@ -522,6 +527,12 @@ fun Composer(
     hint: String,
     onSend: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Pick a file to upload to the session's folder; null when the machine or server can't take one. */
+    onAttachFile: (() -> Unit)? = null,
+    /** The file being uploaded (or why it failed), shown as a chip over the field. */
+    upload: UploadUi? = null,
+    onCancelUpload: () -> Unit = {},
+    onDismissUpload: () -> Unit = {},
     title: String = "Reply",
     extra: @Composable RowScope.() -> Unit = {},
     top: @Composable () -> Unit = {},
@@ -577,11 +588,12 @@ fun Composer(
                     }
                 }
             }
+            if (upload != null) UploadChip(upload, onCancelUpload, onDismissUpload)
             // The field takes the whole width; the buttons sit in a slim row under it (D52).
             ComposerField(value, onValue, hint, enabled, onExpand = { expanded = true }, focus = focus)
             ComposerActions(
                 start = {
-                    if (onAttach != null) IconButton(onClick = onAttach, enabled = enabled) { Icon(Icons.Default.Add, "Attach a photo") }
+                    AttachButton(onAttach, onAttachFile, enabled)
                     if (value.text.isBlank()) DictateButton(value, onValue, enabled)
                     extra()
                 },
@@ -595,5 +607,81 @@ fun Composer(
     }
     if (expanded) {
         FullScreenEditor(title, value, onValue, canSend, onSend = { expanded = false; onSend() }, onClose = { expanded = false })
+    }
+}
+
+/** The composer's "+": a photo straight away, or (when files can go too) a menu of Photo and File. */
+@Composable
+private fun AttachButton(onPhoto: (() -> Unit)?, onFile: (() -> Unit)?, enabled: Boolean) {
+    if (onFile == null) {
+        if (onPhoto != null) IconButton(onClick = onPhoto, enabled = enabled) { Icon(Icons.Default.Add, "Attach a photo") }
+        return
+    }
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }, enabled = enabled) { Icon(Icons.Default.Add, "Attach") }
+        DropdownMenu(open, { open = false }) {
+            if (onPhoto != null) {
+                DropdownMenuItem(text = { Text("Photo") }, onClick = {
+                    open = false
+                    onPhoto()
+                })
+            }
+            DropdownMenuItem(
+                text = {
+                    Column {
+                        Text("File")
+                        Text("Upload to the session's folder (up to 100 MiB)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                },
+                onClick = {
+                    open = false
+                    onFile()
+                },
+            )
+        }
+    }
+}
+
+/** Test tag of the composer's upload chip. */
+const val UPLOAD_CHIP = "upload-chip"
+
+/** The file going to the session's machine: its name, how far it is, and a cancel; or why it failed. */
+@Composable
+private fun UploadChip(u: UploadUi, onCancel: () -> Unit, onDismiss: () -> Unit) {
+    val failed = u.phase == UploadPhase.Failed
+    val pct = u.fraction?.let { (it * 100).toInt().coerceIn(0, 100) }
+    val what = when (u.phase) {
+        UploadPhase.Hashing -> "Reading…"
+        UploadPhase.Uploading -> "Uploading" + (pct?.let { " $it%" } ?: "…")
+        UploadPhase.Waiting -> "Waiting for the network" + (pct?.let { " · $it%" } ?: "…")
+        UploadPhase.Finishing -> "Saving on the machine…"
+        UploadPhase.Failed -> "Upload failed"
+    } + if (u.queued > 0) " · ${u.queued} more" else ""
+    Surface(
+        color = if (failed) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
+        shape = MaterialTheme.shapes.small,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.m).padding(top = Spacing.xs).testTag(UPLOAD_CHIP),
+    ) {
+        Column(Modifier.padding(start = Spacing.m, top = Spacing.xs, bottom = Spacing.xs)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(u.name, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(what, style = MaterialTheme.typography.bodySmall)
+                }
+                if (failed) {
+                    IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "Dismiss", Modifier.size(18.dp)) }
+                } else {
+                    IconButton(onClick = onCancel) { Icon(Icons.Default.Close, "Cancel upload", Modifier.size(18.dp)) }
+                }
+            }
+            if (failed) {
+                Text(u.error.orEmpty(), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(end = Spacing.m, bottom = Spacing.xs))
+            } else if (u.phase == UploadPhase.Uploading || u.phase == UploadPhase.Waiting) {
+                LinearProgressIndicator(progress = { u.fraction ?: 0f }, modifier = Modifier.fillMaxWidth().padding(end = Spacing.m, bottom = Spacing.xs))
+            } else {
+                LinearProgressIndicator(Modifier.fillMaxWidth().padding(end = Spacing.m, bottom = Spacing.xs))
+            }
+        }
     }
 }
