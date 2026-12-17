@@ -964,6 +964,44 @@ fn dispatch_carries_the_filters_profile() {
 }
 
 #[test]
+fn a_machine_that_does_not_serve_the_profile_is_flagged_before_enter() {
+    let now = Instant::now();
+    let mut a = profiled_app(only("claude-work"));
+    let mut snap = a.snap.clone();
+    snap.machines[1].capabilities = vec![capability::PROFILES.into()];
+    snap.machines[1].profiles = vec![ProfileInfo {
+        id: "default".into(),
+        label: "Default".into(),
+        default: true,
+        ..ProfileInfo::default()
+    }];
+    a.set_snapshot(snap);
+    let typed = |a: &mut App, text: &str| {
+        a.input.clear();
+        for c in text.chars() {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
+        }
+    };
+    typed(&mut a, "fix it @mini-1");
+    let w = a.placement_warning().unwrap();
+    assert!(w.contains("mini-1 doesn't serve profile Work"), "{w}");
+    let shown = screen(&a, 140, 30);
+    assert!(
+        shown.contains("mini-1 doesn't serve profile Work"),
+        "{shown}"
+    );
+    // A machine serving it, or All profiles (the machine's default): nothing to say.
+    typed(&mut a, "fix it @laptop");
+    assert_eq!(a.placement_warning(), None);
+    let shown = screen(&a, 140, 30);
+    assert!(shown.contains("enter to create"), "{shown}");
+    let mut all = profiled_app(ProfileFilter::All);
+    all.set_snapshot(a.snap.clone());
+    typed(&mut all, "fix it @mini-1");
+    assert_eq!(all.placement_warning(), None);
+}
+
+#[test]
 fn an_old_server_never_gets_a_dispatch_profile() {
     let now = Instant::now();
     let mut a = profiled_app(only("claude-work"));
