@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.14.0 - 2026-12-17
 
 - Notifications: the phone app has **Settings > Notifications**. Needs you and Finished can each be
   switched off, and a session that still waits after you were told gets reminders every 5, 10, 15
