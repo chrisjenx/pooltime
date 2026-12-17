@@ -83,6 +83,7 @@ pooltime server add-view me-admin --admin
 pooltime server tokens            # live tokens and pending join codes (--all: revoked too)
 pooltime server revoke mini-1     # takes its tokens away at once; --role machine|view|admin for one
 pooltime server push-test phone   # a test push to the view's phones (see Push notifications)
+pooltime server weights           # project weights, what projects cost, suggestions (see Placement)
 ```
 
 A join code is one string. It carries the server URL, the certificate fingerprint and a secret. It
@@ -144,6 +145,8 @@ files (see [Shared Claude files](#shared-claude-files)).
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
 | `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
+| `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (a laptop). Heavy projects stay off light machines while a heavy one has room; light projects prefer a light machine. See [Placement](#placement-and-resources) |
+| `--capacity N\|auto` | how much work the machine carries, in project weight units (heavy project 3, medium 2, light 1). `auto` (the default) derives it from the hardware: `min(cores / 1.5, memory GB / 5)`, halved for `--role light`; an 18-core 64 GB mini gets 12, a 16-core 128 GB laptop 10, or 5 as `light`. A number is used as is, never halved |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
 | `--share-hidden DIR` | a hidden folder directly in your home, e.g. `~/.mytool`, whose files a session's references open as if it weren't hidden (repeatable; replaces the list; `""` clears it). See [Files a session names](#files-from-remote-sessions). Credentials and settings folders are refused |
 | `--project-color DIR=COLOR` | the colour new sessions in a folder, or anywhere under it, get: red, blue, green, yellow, purple, orange, pink or cyan (repeatable; replaces the list; `""` clears it). See [Default colours by folder](#default-colours-by-folder) |
@@ -292,13 +295,18 @@ the agent reports a profile using it as pooled; restart a running agent to pick 
 Other `agent.toml` settings have no flag yet; edit the file:
 
 ```toml
-max_sessions = 8                  # active sessions at which this machine counts as full
 auto_update = true                # install new pooltime releases and restart onto them
+# role = "light"                  # agent set --role
+# capacity = 10                   # agent set --capacity; unset: from the hardware
+# max_sessions = 8                # older setting: 8 (the default) counts as unset, any other
+                                  # value is the capacity
 
 [cleanup]
 enabled = true                    # automatic cleanup on or off
 worktree_idle_hours = 24          # how long a finished worktree sits untouched before removal
 interval_minutes = 30             # how often the cleanup runs
+build_output = true               # delete merged worktrees' target/ and build/ at once
+builtin_caches = true             # trim Xcode, Gradle and cargo caches (see Safe worktree auto-clean)
 
 [rewind]                          # see "Rewinding a session"
 enabled = true                    # false: refuse rewinds on this machine
@@ -1394,19 +1402,78 @@ Without `@machine` or `Ctrl+O`, the server picks the machine. Candidates are mac
 - have the repo (by name or GitHub project);
 - run an agent that can start sessions.
 
-Each candidate gets a score; the lowest wins, and equal scores take turns:
+**Project weights.** Sessions differ in cost: a Kotlin Multiplatform app with Gradle daemons,
+emulators and Xcode is far heavier than a small cargo project. Each project has a weight in the
+server's `config.toml`, by repo name or GitHub project:
+
+```toml
+[fleet.weights]
+"haynet-app" = "heavy"            # 3
+"acme/rv-routing" = "medium"      # 2 (a project without a weight is medium)
+pooltime = "light"                # 1; a number (above 0, at most 10) works too
+```
+
+or with `pooltime server weights --set haynet-app=heavy` (`--clear NAME` removes one). A running
+server reads the file again when it changes; no restart.
+
+**Machines.** Each agent reports a role (`agent set --role`, `heavy` unless set) and a capacity in
+weight units (`agent set --capacity`, from the hardware unless set). An older agent counts as
+`heavy` with its `max_sessions` as its capacity.
+
+**Busy weight** of a machine: the weights of all its working sessions (working or waiting for input,
+not idle or scheduled), whoever started them, by the project whose folder holds each session (medium
+when none matches), plus sessions placed there in the last 20 seconds that its reports don't list
+yet (so a burst of starts spreads out), plus the new session.
 
 ```text
-score = active sessions / max_sessions   (working or waiting for input; 8 unless agent.toml says)
+score = busy weight / capacity
       + 1-minute load average / cores
       + (1 - free memory fraction) * 2
-      + 1 if any swap is in use
+      + 0.25 if any swap is in use          (macOS keeps swap long after memory pressure ends)
       + the custom probe's number           (agent set --probe)
       + a disk penalty: 0 at 20% free disk or more, rising to 1 when the disk is full
 ```
 
-**Low disk:** a machine with less free disk than 10 GiB or 5% of the volume, whichever is more, is
-skipped. It only takes a session when every candidate is that low.
+The lowest score wins, equal scores take turns, after these rules:
+
+- **Low disk:** a machine with less free disk than 10 GiB or 5% of the volume, whichever is more, is
+  skipped unless every candidate is that low.
+- **Memory pressure:** a machine under memory pressure (macOS' memory pressure level is warn or
+  critical; Linux PSI `/proc/pressure/memory` `some avg10` over 10) is skipped unless every
+  candidate is.
+- **Heavy projects** (weight 3 or more) skip `light` machines while a `heavy` machine has room
+  (busy weight within its capacity, no memory pressure). With none, light machines compete with
+  +0.5.
+- **Light projects** (weight 1 or less) take 0.5 off a `light` machine that has room, so the laptop
+  takes short, light work while it can; a mini still wins when the laptop is full or short of memory.
+- **Medium projects:** the least loaded machine.
+
+There is no queue: when every machine is over capacity, the session still starts on the least bad
+one, with a warning. A machine asked for (`@machine`, `Ctrl+O`, a machine picked in the app) is
+always used when it is online, has the repo and can start sessions, with the same warning when it
+is over capacity or short of memory.
+
+**Why it went there.** Every placement says why, with the numbers it decided on:
+`mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free` (the rule is one of least loaded,
+heavy project kept off the light machines, light project on a light machine, all busy: least bad,
+all short of memory: least bad, asked for, the only machine that can take it). The view's status
+line shows it after a start, the phone app after a start and in the session's details, and the
+dispatch answer carries it (`placement`), as do rows of sessions the server placed lately.
+
+**Suggested weights.** Once a minute the server takes each machine's load (the larger of load per
+core and memory used) times its capacity, splits it among the machine's working sessions by their
+current weights, and keeps a week of these samples per project in `fleet.db`. A project's observed
+cost is the median, in weight units. When it is clearly off the project's class (another of
+light/medium/heavy, at least 0.75 away, over 5 or more sessions), the server suggests that class.
+Suggestions are never applied on their own:
+
+```sh
+pooltime server weights                     # current, observed, sessions, suggested
+pooltime server weights --apply web         # take the suggestion for web
+```
+
+The phone app lists them under Settings → Project weights, with Apply for an admin view (it
+writes `[fleet.weights]` in the server's `config.toml`, the one in its `POOLTIME_HOME`).
 
 ### Safe worktree auto-clean
 
@@ -1426,12 +1493,26 @@ A worktree is removed only when all of these hold:
 
 If the agent can't list sessions or processes, it keeps everything. Each worktree is checked again
 from fresh git state just before removal. Removal is `git worktree remove` (which refuses a dirty
-tree), then `git branch -d` for its branch unless that is the default branch. Nothing else is
-deleted, except the oldest top-level entries of a configured `[[cleanup.caches]]` folder while it is
-over `max_gb` (never `/`, the home folder or a parent of it, never through a symlink).
+tree; its build output goes with it), then `git branch -d` for its branch unless that is the
+default branch.
 
-The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30).
-`[cleanup] enabled = false` turns it off. To see what it would do, or to run it once now:
+**Build output** (`[cleanup] build_output`, on by default): a merged worktree that isn't removed yet
+(still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`
+folders at the next pass, at any depth, but only folders that git lists as untracked and ignored,
+that hold no tracked file and no git checkout, and never while a session or process has its working
+directory inside the worktree. Its sources stay until the worktree's own rule removes it.
+
+**Caches:** the oldest top-level entries of a cache folder go while it is over its cap (never `/`,
+the home folder or a parent of it, never through a symlink). Built in (`[cleanup] builtin_caches`,
+on by default), each only when it exists: Xcode's `~/Library/Developer/Xcode/DerivedData` (40 GB),
+Gradle's `~/.gradle/caches/build-cache-1` and each transforms folder (`transforms-*`,
+`<version>/transforms`; 20 GB each), and cargo's `~/.cargo/registry/cache/<registry>` (10 GB). A
+`[[cleanup.caches]]` entry with the same path sets another cap. Nothing else is deleted.
+
+The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
+and at once (at most every 10 minutes) while free disk is under the low-disk floor (10 GiB or 5% of
+the volume). `[cleanup] enabled = false` turns it off. To see what it would do, or to run it once
+now:
 
 ```sh
 pooltime agent cleanup --dry-run   # print what would go and why each worktree stays
@@ -1625,7 +1706,7 @@ An agent sends the server, and the server passes to every view:
   command that runs Claude Code (with its config dir);
 - its repos (names, paths, GitHub projects) and the names and descriptions of the slash commands
   and skills a new session could use;
-- load, memory, swap and disk numbers; its worktrees (path, branch, size, state) and what cleanup
+- its role and capacity; load, memory, swap, memory pressure and disk numbers; its worktrees (path, branch, size, state) and what cleanup
   removed; the state of shared Claude files;
 - for each session: name, folder, project, state, the row summary and the question it asks, PR
   numbers, links and check status, colour, branch and times.

@@ -1,5 +1,6 @@
 ---
-# Agent settings: repos, repo roots, SSH target, Claude config dir (pooltime agent set), the
+# Agent settings: repos, repo roots, SSH target, Claude config dir, role and capacity
+# (pooltime agent set), the
 # agent.toml keys without a flag, and inference (pooltime agent setup).
 - name: Check that the agent has joined
   ansible.builtin.stat:
@@ -41,7 +42,8 @@
             | map('join', '=') | map('regex_replace', '^', '--repo=') | list)
          + (pooltime_repo_roots | map('regex_replace', '^', '--repo-root=') | list)
          + (['--claude', pooltime_claude_cmd] if pooltime_claude_cmd | length > 0 else [])
-         + (['--probe', pooltime_probe] if pooltime_probe | length > 0 else []) }}
+         + (['--probe', pooltime_probe] if pooltime_probe | length > 0 else [])
+         + ['--role', pooltime_role, '--capacity', pooltime_capacity | string] }}
   # agent set always rewrites agent.toml; report a change only when its content changed.
   ansible.builtin.shell: |
     f={{ pooltime_agent_toml | quote }}
