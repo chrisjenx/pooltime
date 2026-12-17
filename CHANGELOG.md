@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Phone app: a slash command or skill you ran (`/deploy ticket-1`) shows as its command chip, not as
+  the `<command-message>`/`<command-name>`/`<command-args>` tags Claude Code now records for it as
+  typed by you; anything else you type still shows verbatim. A local command's output loses its
+  terminal colour codes (`[2mCompacted …[22m`).
 - Rewind: the safety ref could miss a file edited in the same second it was last staged, at the
   same size, on Linux (the temporary index lost the real one's modified time, so git trusted its
   stale cache). The copy keeps that time now, and git re-reads such files as it would for the
