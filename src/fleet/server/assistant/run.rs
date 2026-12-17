@@ -1305,11 +1305,10 @@ impl Recorder<'_> {
                 );
                 self.a.changed();
                 self.state.bump();
-                if pushes {
-                    // Once: it is tied to the item just created. The claim on the session's
-                    // generic push ends here; the push is sent off the job's path, so a slow
-                    // FCM never holds the loop.
-                    self.a.note_held(self.job.sid());
+                // Once: tied to the item just created, and not when the generic push already
+                // went for this stall. The claim on the session's generic push ends here; the
+                // push is sent off the job's path, so a slow FCM never holds the loop.
+                if pushes && self.a.note_held(self.job.sid()) {
                     let state = self.state.clone();
                     let (sid, name) = (self.job.sid().to_string(), display_name(&self.job.session));
                     tokio::spawn(async move { push::held(&state, &sid, &name).await });
@@ -1344,7 +1343,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -3225,8 +3224,22 @@ mod tests {
         cfg: AssistantCfg,
         ids: &[(&str, &str)],
     ) -> (Arc<FleetState>, Supervisor) {
+        pushing_fleet_with(dir, fake, cfg, ids, |_| {}).await
+    }
+
+    /// [`pushing_fleet`] with its settings changed by `change`.
+    async fn pushing_fleet_with(
+        dir: &Path,
+        fake: &FakeFcm,
+        cfg: AssistantCfg,
+        ids: &[(&str, &str)],
+        change: impl FnOnce(&mut Settings),
+    ) -> (Arc<FleetState>, Supervisor) {
         let push = fake.cfg(dir);
-        let state = fleet_with(dir, cfg, |s| s.push = push);
+        let state = fleet_with(dir, cfg, |s| {
+            s.push = push;
+            change(s);
+        });
         register_phone(&state.auth);
         for (id, project) in ids {
             let l = match *id {
@@ -3415,12 +3428,7 @@ mod tests {
         let fcm = fake_fcm().await;
         let d = tempfile::tempdir().unwrap();
         let ids = [SAFE];
-        // The deadline is grace + judge_timeout + the slack.
-        let cfg = AssistantCfg {
-            judge_timeout: Duration::ZERO,
-            ..on()
-        };
-        let (state, mut sup) = pushing_fleet(d.path(), &fcm, cfg, &ids).await;
+        let (state, mut sup) = pushing_fleet(d.path(), &fcm, on(), &ids).await;
         a(&state).set_claim_slack(Duration::from_millis(1500));
         let f = fake(&state, "m1", holds());
         a(&state).owner_replied("s-safe", now_ms());
@@ -3441,7 +3449,7 @@ mod tests {
             fcm.messages()[0]["notification"]["body"],
             "A session needs your input"
         );
-        assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Released));
+        assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Pushed));
     }
 
     /// The same wait, ended by the owner instead of the deadline.
@@ -3466,7 +3474,10 @@ mod tests {
                 level(&state, "default", "o/shop", Level::Watch, Care::Normal);
             }
             run(&mut sup, &state).await;
-            assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Released));
+            assert!(matches!(
+                a(&state).push_claim("s-safe"),
+                Some(Claim::Released | Claim::Pushed)
+            ));
             fcm.wait_for(1).await;
             tokio::time::sleep(Duration::from_millis(1600)).await;
             assert_eq!(fcm.events(), [ev("needs_input", "s-safe")], "pause={pause}");
@@ -3489,9 +3500,235 @@ mod tests {
         );
         block(&state, &ids);
         run(&mut sup, &state).await;
-        assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Released));
+        assert!(matches!(
+            a(&state).push_claim("s-safe"),
+            Some(Claim::Released | Claim::Pushed)
+        ));
         fcm.wait_for(1).await;
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(fcm.events(), [ev("needs_input", "s-safe")], "late, once");
+    }
+
+    /// Like [`fake`], but a judge's answer waits until `gate` opens (a judge in flight).
+    fn gated_fake(
+        state: &Arc<FleetState>,
+        machine: &str,
+        answer: impl Fn(&Command) -> CommandResult + Send + Sync + 'static,
+        gate: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Fake {
+        let log: Arc<Mutex<Vec<Command>>> = Arc::default();
+        let (st, m, l) = (state.clone(), machine.to_string(), log.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let cmds = st.registry().take_commands(&m);
+                for q in cmds {
+                    l.lock().unwrap().push(q.command.clone());
+                    let r = answer(&q.command);
+                    if matches!(q.command, Command::Judge { .. }) {
+                        let (st, m, gate) = (st.clone(), m.clone(), gate.clone());
+                        tokio::spawn(async move {
+                            while !gate.load(Ordering::SeqCst) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            st.registry().complete(&m, &q.id, r, Instant::now());
+                        });
+                    } else {
+                        st.registry().complete(&m, &q.id, r, Instant::now());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        Fake { log, task }
+    }
+
+    /// The deadline passes while the judge is in flight: the claim holds on until it ends, and
+    /// when it holds the stall, the held push is the only one.
+    #[tokio::test]
+    async fn a_judge_in_flight_at_the_deadline_still_ends_in_one_held_push() {
+        let fcm = fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let ids = [SAFE];
+        let (state, mut sup) = pushing_fleet(d.path(), &fcm, on(), &ids).await;
+        a(&state).set_claim_slack(Duration::from_millis(500));
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f = gated_fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(Verdict::Hold, Confidence::High, None)),
+            ),
+            gate.clone(),
+        );
+        block(&state, &ids);
+        sup.tick(&state).await;
+        // Well past the 500 ms deadline, with the judge still out.
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        assert_eq!(f.judges().len(), 1);
+        assert_eq!(a(&state).brief().judging, ["s-safe"]);
+        assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Active));
+        assert!(fcm.events().is_empty(), "{:?}", fcm.events());
+        gate.store(true, Ordering::SeqCst);
+        sup.settle(&state).await;
+        fcm.wait_for(1).await;
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert_eq!(
+            fcm.events(),
+            [ev("held", "s-safe")],
+            "exactly one push, the held one"
+        );
+        assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Held));
+    }
+
+    /// The deadline passes with no judge running (the owner was just there): the generic push
+    /// goes, and the hold that comes later does not push again.
+    #[tokio::test]
+    async fn a_hold_after_the_generic_push_went_does_not_push_again() {
+        let fcm = fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let ids = [SAFE];
+        let cfg = AssistantCfg {
+            owner_quiet: Duration::from_millis(1500),
+            ..on()
+        };
+        let (state, mut sup) = pushing_fleet(d.path(), &fcm, cfg, &ids).await;
+        a(&state).set_claim_slack(Duration::from_millis(300));
+        let f = fake(&state, "m1", holds());
+        a(&state).owner_replied("s-safe", now_ms());
+        block(&state, &ids);
+        run(&mut sup, &state).await;
+        assert!(
+            f.judges().is_empty(),
+            "the owner is not quiet: no judge yet"
+        );
+        fcm.wait_for(1).await;
+        assert_eq!(fcm.events(), [ev("needs_input", "s-safe")]);
+        assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Pushed));
+        // The owner has been quiet for the period: the judge runs and holds the stall.
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        let items = open(&state);
+        assert_eq!((items.len(), items[0].kind), (1, ItemKind::Held));
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert_eq!(
+            fcm.events(),
+            [ev("needs_input", "s-safe")],
+            "no held push on top"
+        );
+        assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Pushed));
+    }
+
+    /// The assistant replies; the session stalls again with the same key; the assistant leaves
+    /// that one: its generic push goes, once. (The first stall's was dropped as replied to.)
+    #[tokio::test]
+    async fn a_session_that_stalls_again_after_a_reply_is_not_lost() {
+        let fcm = fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let ids = [("s-auto", "o/shop")];
+        let (state, mut sup) = pushing_fleet(d.path(), &fcm, on(), &ids).await;
+        let (leave, working) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (l2, w2) = (leave.clone(), working.clone());
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } if w2.load(Ordering::SeqCst) => peeked(&[]),
+            Command::Peek { .. } => peeked(REGION),
+            Command::Judge { .. } if l2.load(Ordering::SeqCst) => {
+                judged(verdict(Verdict::Leave, Confidence::High, None))
+            }
+            Command::Judge { .. } => judged(verdict(
+                Verdict::Reply,
+                Confidence::High,
+                Some("Use region B."),
+            )),
+            _ => ok(),
+        });
+        block(&state, &ids);
+        // The push watcher sees the stall first (the claim is expected from the levels).
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        run(&mut sup, &state).await;
+        assert_eq!(f.replies().len(), 1);
+        assert_eq!(a(&state).push_claim("s-auto"), Some(Claim::Replied));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(fcm.events().is_empty(), "replied to: no push");
+        // It goes on working (a pass sees that), then stalls on the same question again.
+        working.store(true, Ordering::SeqCst);
+        report_default(
+            &state,
+            vec![session(
+                "s-auto",
+                "default",
+                "o/shop",
+                SessionState::Working,
+                None,
+            )],
+        );
+        state.bump();
+        run(&mut sup, &state).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        working.store(false, Ordering::SeqCst);
+        leave.store(true, Ordering::SeqCst);
+        block(&state, &ids);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            fcm.events().is_empty(),
+            "held back for the assistant's look"
+        );
+        run(&mut sup, &state).await;
+        fcm.wait_for(1).await;
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert_eq!(fcm.events(), [ev("needs_input", "s-auto")], "once");
+    }
+
+    /// The machine goes offline while its session's push is held back, then returns with the
+    /// session still waiting; the assistant leaves the stall: the owner is told, once.
+    #[tokio::test]
+    async fn a_held_back_push_survives_the_machine_going_offline() {
+        let fcm = fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let ids = [SAFE];
+        let (state, mut sup) = pushing_fleet_with(
+            d.path(),
+            &fcm,
+            with_grace(Duration::from_millis(1500)),
+            &ids,
+            |s| s.stale_after = Duration::from_secs(1),
+        )
+        .await;
+        let _f = fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(Verdict::Leave, Confidence::High, None)),
+            ),
+        );
+        block(&state, &ids);
+        run(&mut sup, &state).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(fcm.events().is_empty());
+        // Silence: the session leaves the snapshot, and the claim with it.
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(state.snapshot().sessions.is_empty());
+        run(&mut sup, &state).await;
+        assert_eq!(a(&state).push_claim("s-safe"), None);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            fcm.events().is_empty(),
+            "nothing was lost or sent while it was gone"
+        );
+        // It comes back still waiting (the detector announces nothing for that); the assistant
+        // looks, waits out its grace, and leaves it.
+        block(&state, &ids);
+        run(&mut sup, &state).await;
+        tokio::time::sleep(Duration::from_millis(1700)).await;
+        block(&state, &ids);
+        run(&mut sup, &state).await;
+        fcm.wait_for(1).await;
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert_eq!(fcm.events(), [ev("needs_input", "s-safe")], "exactly one");
     }
 }

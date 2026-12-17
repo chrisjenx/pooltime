@@ -67,11 +67,12 @@ struct Shared {
     acting: HashSet<i64>,
     /// Sessions whose generic needs-input push is held back ([`claims`]).
     push_claims: Claims,
-    /// Past a claim's `grace + judge_timeout` this much longer, it counts as released.
+    /// A claim lasts `grace` plus this long from the first suspicion (60 s), unless a judge is
+    /// in flight for the session then.
     claim_slack_ms: u64,
 }
 
-/// How much longer than `grace + judge_timeout` a claim holds a push back.
+/// How much longer than `grace` a claim holds a push back.
 const CLAIM_SLACK_MS: u64 = 60_000;
 
 /// The supervising assistant's handle: its store, per-profile rules and budgets, and the summary
@@ -288,22 +289,43 @@ impl Assistant {
         self.shared().owner_replied.get(session_id).copied()
     }
 
+    /// How long a judge in flight for `session_id` may still run past a claim's deadline.
+    fn judge_extension(&self, judging: &BTreeMap<String, Level>, session_id: &str) -> Option<u64> {
+        judging.contains_key(session_id).then(|| {
+            let ext = self.cfg.judge_timeout + run::JUDGE_SLACK;
+            u64::try_from(ext.as_millis()).unwrap_or(u64::MAX)
+        })
+    }
+
+    fn claim_view(&self, sh: &Shared, session_id: &str, now: u64) -> Option<claims::View> {
+        sh.push_claims.state(
+            session_id,
+            now,
+            self.judge_extension(&sh.judging, session_id),
+        )
+    }
+
     /// The assistant may answer this session itself, so a generic "needs input" push would be
     /// early. True while its claim is active (from the first pass that suspects a stall at
-    /// `safe` or above, until it holds or replies, lets go, or its deadline passes). Before a
-    /// pass has looked at a session, the levels of the last pass stand in: at `safe` or above,
-    /// the claim is expected. Also true while the session is being judged, and within the grace
-    /// after a reply (unless its claim was released).
+    /// `safe` or above, until it holds or replies, lets go, or its deadline passes; a judge in
+    /// flight at the deadline keeps it until it ends). Before a pass has looked at a session, or
+    /// when its claim is about an older stall, the levels of the last pass stand in: at `safe`
+    /// or above, the claim is expected. Also true while the session is being judged, and within
+    /// the grace after a reply.
     pub fn defers_push(&self, session_id: &str) -> bool {
         let sh = self.shared();
-        let now = now_ms();
-        let claim = sh.push_claims.state(session_id, now);
-        match claim {
-            Some(Claim::Active) => return true,
-            Some(Claim::Released) => return false,
-            Some(Claim::Held | Claim::Replied) | None => {}
-        }
-        let expected = claim.is_none() && sh.levels.get(session_id).is_some_and(|l| l.sends());
+        self.defers(&sh, session_id, now_ms())
+    }
+
+    fn defers(&self, sh: &Shared, session_id: &str, now: u64) -> bool {
+        let view = self.claim_view(sh, session_id, now);
+        // Its claim is about this stall unless a pass saw the session not stalled since.
+        let expected = match view {
+            Some(v) if v.claim == Claim::Active => return true,
+            Some(v) if !v.gap && v.claim == Claim::Released => return false,
+            Some(v) if !v.gap => false,
+            _ => sh.levels.get(session_id).is_some_and(|l| l.sends()),
+        };
         let judging = sh.judging.get(session_id).is_some_and(|l| l.sends());
         let grace = u64::try_from(self.cfg.grace.as_millis()).unwrap_or(u64::MAX);
         let sent = sh
@@ -313,19 +335,31 @@ impl Assistant {
         expected || judging || sent
     }
 
-    /// What to do with a generic push [`Assistant::defers_push`] held back `age` ago, for a
-    /// session that still needs input: wait while the assistant may answer, drop it when the
-    /// assistant held or replied, send it (late) when the claim was released. A session no pass
-    /// has claimed yet waits for [`claims::SETTLE`], then is sent.
-    pub fn stash_fate(&self, session_id: &str, age: Duration) -> Fate {
-        let claim = self.shared().push_claims.state(session_id, now_ms());
-        match claim {
-            Some(Claim::Active) => Fate::Wait,
-            Some(Claim::Held | Claim::Replied) => Fate::Drop,
-            Some(Claim::Released) => Fate::Deliver,
-            None if age < claims::SETTLE && self.defers_push(session_id) => Fate::Wait,
-            None => Fate::Deliver,
+    /// What to do with a generic push that [`Assistant::defers_push`] held back, taken at
+    /// `taken_ms` and waiting `age` (since it was taken, or since its session came back), for a
+    /// session that still needs input.
+    ///
+    /// - Wait while its claim is active.
+    /// - Drop it when a claim that ended after it was taken held or replied (or already pushed).
+    /// - Send it late when that claim was released; the claim becomes `Pushed`.
+    /// - A claim that ended before it was taken is about an older stall, and no claim at all
+    ///   means no pass has looked yet (or the session was gone): wait [`claims::SETTLE`], then
+    ///   send it, and mark `Pushed` too.
+    pub fn stash_fate(&self, session_id: &str, taken_ms: u64, age: Duration) -> Fate {
+        let mut sh = self.shared();
+        let now = now_ms();
+        let owned = self
+            .claim_view(&sh, session_id, now)
+            .filter(|v| v.claim == Claim::Active || v.ended >= taken_ms);
+        match owned.map(|v| v.claim) {
+            Some(Claim::Active) => return Fate::Wait,
+            Some(Claim::Held | Claim::Replied | Claim::Pushed) => return Fate::Drop,
+            Some(Claim::Released) => {}
+            None if age < claims::SETTLE && self.defers(&sh, session_id, now) => return Fate::Wait,
+            None => {}
         }
+        sh.push_claims.pushed(session_id, now);
+        Fate::Deliver
     }
 
     /// One pass's claims (see [`Claims::sync`]): `claimable` sessions with their stall keys,
@@ -336,28 +370,36 @@ impl Assistant {
         stalled: &HashSet<String>,
     ) {
         let mut sh = self.shared();
-        let window =
-            self.cfg.grace + self.cfg.judge_timeout + Duration::from_millis(sh.claim_slack_ms);
-        sh.push_claims.sync(claimable, stalled, now_ms(), window);
+        let window = self.cfg.grace + Duration::from_millis(sh.claim_slack_ms);
+        let sh = &mut *sh;
+        let ext = |sid: &str| self.judge_extension(&sh.judging, sid);
+        sh.push_claims
+            .sync(claimable, stalled, now_ms(), window, ext);
     }
 
     /// A job for stall `key` came to nothing the owner needs to hear of: the claim lets go.
     pub(crate) fn release_push_claim(&self, session_id: &str, key: &str) {
         self.shared()
             .push_claims
-            .end(session_id, Claim::Released, Some(key), now_ms());
+            .released(session_id, key, now_ms());
+    }
+
+    /// The push path sent a generic push for the session without waiting for the claim (the
+    /// stash was full): a held item for this stall must not push again.
+    pub(crate) fn note_pushed(&self, session_id: &str) {
+        self.shared().push_claims.pushed(session_id, now_ms());
     }
 
     /// A held item was made at `safe` or above: its push is the one that needs the owner.
-    pub(crate) fn note_held(&self, session_id: &str) {
-        self.shared()
-            .push_claims
-            .end(session_id, Claim::Held, None, now_ms());
+    /// False when the generic push already went for this stall, so the held one must not.
+    pub(crate) fn note_held(&self, session_id: &str) -> bool {
+        self.shared().push_claims.held(session_id, now_ms())
     }
 
     #[cfg(test)]
     pub(crate) fn push_claim(&self, session_id: &str) -> Option<Claim> {
-        self.shared().push_claims.state(session_id, now_ms())
+        let sh = self.shared();
+        self.claim_view(&sh, session_id, now_ms()).map(|v| v.claim)
     }
 
     #[cfg(test)]
@@ -463,7 +505,7 @@ impl Assistant {
     pub(crate) fn note_sent(&self, session_id: &str, at_ms: u64) {
         let mut sh = self.shared();
         sh.sent.insert(session_id.to_string(), at_ms);
-        sh.push_claims.end(session_id, Claim::Replied, None, at_ms);
+        sh.push_claims.replied(session_id, at_ms);
     }
 
     /// Publish the loop's summary; true when it differs from the last one (the version bumps).

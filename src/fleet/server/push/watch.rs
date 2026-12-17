@@ -19,7 +19,7 @@ pub struct Transition {
 
 /// A session that has vanished (its machine went offline, say) is remembered this long, so it
 /// coming back unchanged is no news.
-const FORGET_AFTER: Duration = Duration::from_secs(3600);
+pub(crate) const FORGET_AFTER: Duration = Duration::from_secs(3600);
 
 /// Waiting for an answer: blocked, or working with Claude Code's status `waiting`. Mirrors the
 /// phone app's `WaitingWatcher` (which looks at `blocked`).
