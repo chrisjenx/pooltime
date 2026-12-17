@@ -851,6 +851,37 @@ impl AssistantStore {
             .optional()?)
     }
 
+    /// Every note whose key starts with `prefix`, keyed by the rest of the key.
+    pub fn notes_under(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let full = format!("note/{prefix}");
+        let conn = self.conn();
+        let mut st = conn
+            .prepare("SELECT key, value FROM assistant_kv WHERE substr(key, 1, length(?1)) = ?1")?;
+        let rows = st.query_map([&full], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, value) = row?;
+            out.push((key[full.len()..].to_string(), value));
+        }
+        Ok(out)
+    }
+
+    /// When the assistant last sent session `sid` a reply, by its handled and guessed items
+    /// (made just after the send).
+    pub fn last_sent_at(&self, sid: &str) -> anyhow::Result<Option<u64>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT MAX(created_at) FROM assistant_items \
+                 WHERE session_id = ?1 AND kind IN ('handled', 'guessed')",
+                [sid],
+                |r| r.get::<_, Option<i64>>(0),
+            )?
+            .map(|v| v as u64))
+    }
+
     pub fn set_note(&self, key: &str, value: &str) -> anyhow::Result<()> {
         self.conn().execute(
             "INSERT OR REPLACE INTO assistant_kv (key, value) VALUES (?1, ?2)",
@@ -1077,6 +1108,39 @@ mod tests {
         // Its own namespace: a key named like the pause flag leaves the pause alone.
         s.set_note("paused", "1").unwrap();
         assert!(!s.paused().unwrap());
+        s.set_note("runs/default", "1 2").unwrap();
+        s.set_note("runs/claude-work", "1 3").unwrap();
+        s.set_note("runsx", "no").unwrap();
+        let mut runs = s.notes_under("runs/").unwrap();
+        runs.sort();
+        assert_eq!(
+            runs,
+            [
+                ("claude-work".to_string(), "1 3".to_string()),
+                ("default".to_string(), "1 2".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn last_sent_at_is_the_newest_reply_sent() {
+        let (s, _d) = store();
+        assert_eq!(s.last_sent_at("s1").unwrap(), None);
+        for (fp, kind, at) in [
+            ("a", ItemKind::Handled, 10),
+            ("b", ItemKind::Guessed, 30),
+            ("c", ItemKind::Held, 50),
+            ("d", ItemKind::WouldReply, 60),
+        ] {
+            s.insert_item(&Item {
+                kind,
+                created_at: at,
+                ..held("s1", fp)
+            })
+            .unwrap();
+        }
+        assert_eq!(s.last_sent_at("s1").unwrap(), Some(30));
+        assert_eq!(s.last_sent_at("s2").unwrap(), None);
     }
 
     #[test]

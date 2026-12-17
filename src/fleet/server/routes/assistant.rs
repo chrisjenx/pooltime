@@ -28,7 +28,7 @@ use time::OffsetDateTime;
 use super::{authorize, json_body, not_blank, ApiError, Shared};
 use crate::config::{Care, Level, ProfilePolicy};
 use crate::fleet::proto::{Command, FleetSession, ReportAnswer, Snapshot};
-use crate::fleet::server::assistant::budget::{Allowance, BudgetView};
+use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
 use crate::fleet::server::assistant::run::{figures_since, own_question, JUDGE_SLACK};
 use crate::fleet::server::assistant::stall;
@@ -759,14 +759,9 @@ async fn compare(
         return;
     };
     let now = OffsetDateTime::now_utc();
-    {
-        let mut budgets = a.budgets().lock().await;
-        let budget = budgets.for_profile(&policy);
-        if let Allowance::Paused { why } = budget.check(now) {
-            tracing::info!(item = id, why = %why, "assistant: compare skipped");
-            return;
-        }
-        budget.ran(now);
+    if let Err(why) = a.take_run(&policy, now).await {
+        tracing::info!(item = id, why = %why, "assistant: compare skipped");
+        return;
     }
     let timeout = a.cfg().judge_timeout;
     let command = Command::Compare {
@@ -780,7 +775,7 @@ async fn compare(
     let result = state.call(&machine, command, timeout + JUDGE_SLACK).await;
     if let Err(CallError::Enqueue(_)) = &result {
         // Never queued, so never run: the run goes back to the budget.
-        a.budgets().lock().await.for_profile(&policy).refund(now);
+        a.refund_run(&policy, now).await;
     }
     let verdict = match result {
         Ok(r) if r.ok => r.compare.map(|c| {

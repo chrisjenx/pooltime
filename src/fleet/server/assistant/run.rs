@@ -18,7 +18,6 @@ use time::OffsetDateTime;
 use tokio::task::{Id, JoinError, JoinSet};
 
 use super::act::{self, Action};
-use super::budget::Allowance;
 use super::levels::{self, Suggestion};
 use super::stall::{self, Gate};
 use super::store::{ActivityEntry, AssistantStore, Item, ItemKind, Resolution};
@@ -49,6 +48,15 @@ pub(crate) const JUDGE_SLACK: Duration = Duration::from_secs(30);
 /// Short in tests, so a judge that never answers times out quickly.
 #[cfg(test)]
 pub(crate) const JUDGE_SLACK: Duration = Duration::from_millis(200);
+/// How long a stall held while the budget is paused waits before it is looked at again.
+#[cfg(not(test))]
+const BUDGET_RETRY: Duration = Duration::from_secs(10 * 60);
+/// At once in tests, so the next pass looks again.
+#[cfg(test)]
+const BUDGET_RETRY: Duration = Duration::ZERO;
+/// An owner message in the transcript this soon after the assistant's own reply (or before it)
+/// is that reply: the agent's clock and the server's may differ a little.
+const SENT_SLACK_MS: u64 = 10_000;
 /// The gate key of a working session (its buried-ask scans).
 const WORKING: &str = "working";
 
@@ -784,8 +792,9 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     rec.moved_on_from(&fp).await;
     let now = now_ms();
     let replied = a.owner_replied_at(job.sid());
-    if !a.owner_quiet(peek.last_user_at, replied, now) {
-        let latest = peek.last_user_at.max(replied).unwrap_or(now);
+    let typed = owner_typed_at(&a, job.sid(), peek.last_user_at).await;
+    if !a.owner_quiet(typed, replied, now) {
+        let latest = typed.max(replied).unwrap_or(now);
         let wait = latest
             .saturating_add(ms(a.cfg.owner_quiet))
             .saturating_sub(now);
@@ -827,6 +836,13 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     let (mut verdict, _judging) = match judge(&state, &a, &job, stall).await {
         Ok(v) => v,
         Err(Fail::Offline) => return End::Retry(RETRY),
+        Err(Fail::Paused(why)) => {
+            // Held for the owner meanwhile, but not settled: judged when the budget returns.
+            tracing::info!(session = job.sid(), why = %why, "assistant: budget paused");
+            rec.held_for_now(&format!("couldn't judge: {why}"), job.level, job.care)
+                .await;
+            return End::Retry(BUDGET_RETRY);
+        }
         Err(Fail::Why(why)) => {
             tracing::info!(session = job.sid(), why = %why, "assistant: couldn't judge");
             rec.couldnt(&format!("couldn't judge: {why}"), job.level, job.care)
@@ -848,6 +864,24 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
             level, care, text, ..
         } => rec.send(level, care, &verdict, text, started).await,
         Decided::Done(end) => end,
+    }
+}
+
+/// When the owner last typed in the session: the transcript's last message from a person,
+/// unless it is the assistant's own reply (sent at or shortly after it). Its sends are known
+/// from memory, or after a restart from its sent items.
+async fn owner_typed_at(a: &Arc<Assistant>, sid: &str, last_user_at: Option<u64>) -> Option<u64> {
+    let at = last_user_at?;
+    let sent = match a.sent_at(sid) {
+        Some(t) => Some(t),
+        None => {
+            let sid = sid.to_string();
+            db(a, move |st| st.last_sent_at(&sid)).await.ok().flatten()
+        }
+    };
+    match sent {
+        Some(sent) if at <= sent.saturating_add(SENT_SLACK_MS) => None,
+        _ => Some(at),
     }
 }
 
@@ -902,6 +936,8 @@ async fn current(state: &FleetState, a: &Arc<Assistant>, job: &Job) -> Option<(L
 enum Fail {
     /// The machine went offline: try again later.
     Offline,
+    /// The profile's budget is paused (fixed text): judged once it returns.
+    Paused(String),
     /// Fixed text, never the agent's error.
     Why(String),
 }
@@ -950,13 +986,8 @@ async fn judge<'a>(
     // Checked and counted in one step, so jobs running side by side cannot both take the last
     // run.
     let now = OffsetDateTime::now_utc();
-    {
-        let mut budgets = a.budgets.lock().await;
-        let budget = budgets.for_profile(&job.policy);
-        if let Allowance::Paused { why } = budget.check(now) {
-            return Err(Fail::Why(why));
-        }
-        budget.ran(now);
+    if let Err(why) = a.take_run(&job.policy, now).await {
+        return Err(Fail::Paused(why));
     }
     a.set_judging(job.sid(), Some(job.level));
     state.bump();
@@ -970,7 +1001,7 @@ async fn judge<'a>(
         .await;
     if let Err(CallError::Enqueue(_)) = &result {
         // Never queued, so never run: the run goes back to the budget.
-        a.budgets.lock().await.for_profile(&job.policy).refund(now);
+        a.refund_run(&job.policy, now).await;
     }
     let verdict = match result {
         Err(CallError::Enqueue(EnqueueError::Offline(_))) => Err(Fail::Offline),
@@ -1065,6 +1096,22 @@ impl Recorder<'_> {
         self.record(self.plain(level, care, reason)).await;
     }
 
+    /// Held without a verdict for now (`reason` is fixed text), once per stall, and not marked
+    /// seen: the stall is judged when it can be.
+    async fn held_for_now(&self, reason: &str, level: Level, care: Care) {
+        let (sid, fp) = (self.job.sid().to_string(), self.fp.clone());
+        let filed = db(self.a, move |st| {
+            Ok(st
+                .open_items_for_session(&sid)?
+                .iter()
+                .any(|i| i.fingerprint == fp))
+        })
+        .await;
+        if !matches!(filed, Ok(true)) {
+            self.file(self.plain(level, care, reason), false).await;
+        }
+    }
+
     async fn judged(
         &self,
         kind: ItemKind,
@@ -1085,7 +1132,8 @@ impl Recorder<'_> {
             confidence: Some(v.confidence),
             always_ask: v.ask_type.always_ask() || self.stall == StallKind::Permission,
             decision_key: Some(v.decision_key.clone()),
-            safe_would_send: (kind == ItemKind::WouldReply).then(|| act::safe_would_send(v, care)),
+            safe_would_send: (kind == ItemKind::WouldReply)
+                .then(|| act::safe_would_send(v, care, self.own.as_deref())),
             ..self.plain(level, care, "")
         })
         .await;
@@ -1106,7 +1154,7 @@ impl Recorder<'_> {
             self.listed(level, care).await;
             return Decided::Done(End::Settled);
         }
-        let (action, kind) = act::decide(v, level, care);
+        let (action, kind) = act::decide_for(v, level, care, self.own.as_deref());
         match action {
             Action::Send { text } => {
                 return Decided::Send {
@@ -1306,8 +1354,13 @@ impl Recorder<'_> {
     }
 
     /// Store the item (its text in memory only when the profile keeps none), replacing the
-    /// session's older open held items, and log it.
+    /// session's older open held items, and log it. The stall is marked seen: filed for good.
     async fn record(&self, d: Draft) {
+        self.file(d, true).await;
+    }
+
+    /// [`Recorder::record`]; `settles` marks the stall seen.
+    async fn file(&self, d: Draft, settles: bool) {
         let s = &self.job.session;
         let store_text = self.job.policy.store_text;
         let now = now_ms();
@@ -1372,7 +1425,9 @@ impl Recorder<'_> {
             }
             let id = st.insert_item(&item)?;
             // Filed: this stall is not looked at again (not after a restart either).
-            st.mark_seen(&item.fingerprint, now)?;
+            if settles {
+                st.mark_seen(&item.fingerprint, now)?;
+            }
             st.log(&ActivityEntry {
                 at: now,
                 profile: item.profile.clone(),
@@ -1716,7 +1771,7 @@ mod tests {
             verdict: v,
             ask_type: AskType::None,
             reply: reply.map(Into::into),
-            owner_question: Some("Which region should I deploy to?".into()),
+            owner_question: Some("Which region should I use?".into()),
             steps: vec![],
             suggested_answers: vec!["Region A".into(), "Region B".into()],
             reason: "the owner picked B last time".into(),
@@ -2074,7 +2129,7 @@ mod tests {
         assert_eq!(items[0].kind, ItemKind::Held);
         assert_eq!(
             items[0].question.as_deref(),
-            Some("Which region should I deploy to?")
+            Some("Which region should I use?")
         );
         assert_eq!(items[0].suggested_answers, ["Region A", "Region B"]);
         assert_eq!(a(&state).brief().needs_you, 1);
@@ -2263,6 +2318,218 @@ mod tests {
         assert_eq!(f.peeks(), 1);
         assert!(f.judges().is_empty());
         assert!(open(&state).is_empty());
+    }
+
+    /// Peeks show `REGION` with the owner's last message at `last_user_at`; judges reply.
+    fn typed_at(last_user_at: u64) -> impl Fn(&Command) -> CommandResult + Send + Sync + 'static {
+        move |c| match c {
+            Command::Peek { .. } => CommandResult {
+                ok: true,
+                peek: Some(Peek {
+                    last_user_at: Some(last_user_at),
+                    ..the_peek(REGION)
+                }),
+                ..CommandResult::default()
+            },
+            Command::Judge { .. } => judged(verdict(
+                Verdict::Reply,
+                Confidence::High,
+                Some("Use region B."),
+            )),
+            _ => ok(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_assistants_own_reply_is_not_the_owner_typing() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        // The assistant answered a moment ago; that reply is the session's last user row.
+        let sent = now_ms() - 2000;
+        a(&state).note_sent("s1", sent);
+        let f = fake(&state, "m1", typed_at(sent - 500));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1, "not held back by its own reply");
+    }
+
+    #[tokio::test]
+    async fn the_assistants_own_reply_is_known_after_a_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        // What it sent before the restart is in the store, not in memory.
+        let sent = now_ms() - 2000;
+        a(&state)
+            .store()
+            .insert_item(&Item {
+                session_id: "s1".into(),
+                project: "o/shop".into(),
+                kind: ItemKind::Handled,
+                level: Level::Autopilot,
+                created_at: sent,
+                resolved_at: None,
+                resolution: None,
+                outcome: None,
+                ..matched_item("default", "o/shop", Outcome::Matched)
+            })
+            .unwrap();
+        let f = fake(&state, "m1", typed_at(sent - 500));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_owner_typing_after_the_assistants_reply_still_waits() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        a(&state).note_sent("s1", now_ms() - 120_000);
+        let f = fake(&state, "m1", typed_at(now_ms() - 1000));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert!(f.judges().is_empty());
+        assert!(open(&state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stall_held_for_a_paused_budget_is_judged_when_it_returns() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(
+            d.path(),
+            AssistantCfg {
+                daily_judge_cap: 1,
+                ..on()
+            },
+        );
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(
+                    Verdict::Reply,
+                    Confidence::High,
+                    Some("Use region B."),
+                )),
+            ),
+        );
+        // Today's one run is spent.
+        let policy = a(&state).policy_for(&fleet_session(&state, "s1"), &state.snapshot());
+        let today = time::OffsetDateTime::now_utc();
+        a(&state)
+            .budgets()
+            .lock()
+            .await
+            .for_profile(&policy)
+            .ran(today);
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert!(f.judges().is_empty());
+        let held = open(&state);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].reason, "couldn't judge: daily run cap reached");
+        assert!(
+            !a(&state).store().seen(&held[0].fingerprint).unwrap(),
+            "not settled: it is judged once the budget returns"
+        );
+        // Looked at again while still paused: no second item, no judge run.
+        run(&mut sup, &state).await;
+        assert!(f.judges().is_empty());
+        assert_eq!(open(&state).len(), 1);
+        // The budget returns: judged and answered; the placeholder is replaced.
+        a(&state)
+            .budgets()
+            .lock()
+            .await
+            .for_profile(&policy)
+            .refund(today);
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        assert_eq!(f.replies().len(), 1);
+        let now_open = open(&state);
+        assert_eq!(now_open.len(), 1);
+        assert_eq!(now_open[0].kind, ItemKind::Handled);
+        assert_eq!(
+            a(&state)
+                .store()
+                .item(held[0].id)
+                .unwrap()
+                .unwrap()
+                .resolution,
+            Some(Resolution::ResolvedWithoutYou)
+        );
+    }
+
+    #[tokio::test]
+    async fn judge_runs_counted_today_survive_a_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = AssistantCfg {
+            daily_judge_cap: 1,
+            ..on()
+        };
+        {
+            let state = fleet_in(d.path(), cfg.clone());
+            level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+            report_default(
+                &state,
+                vec![blocked("s1", "default", "o/shop", "Which region?")],
+            );
+            let f = fake(
+                &state,
+                "m1",
+                answers(
+                    REGION,
+                    judged(verdict(Verdict::Hold, Confidence::High, None)),
+                ),
+            );
+            run(&mut Supervisor::new(a(&state).clone()), &state).await;
+            assert_eq!(f.judges().len(), 1);
+        }
+        // Restarted: the day's one run is still spent.
+        let state = fleet_in(d.path(), cfg);
+        report_default(
+            &state,
+            vec![blocked("s2", "default", "o/shop", "Which zone?")],
+        );
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                &["Which zone?"],
+                judged(verdict(Verdict::Hold, Confidence::High, None)),
+            ),
+        );
+        run(&mut Supervisor::new(a(&state).clone()), &state).await;
+        assert!(f.judges().is_empty());
+        let views = a(&state)
+            .budgets()
+            .lock()
+            .await
+            .views(time::OffsetDateTime::now_utc());
+        assert_eq!(
+            (views[0].runs_today, views[0].state.as_str()),
+            (1, "paused")
+        );
     }
 
     #[tokio::test]
@@ -2716,12 +2983,16 @@ mod tests {
                 None,
             )],
         );
-        const ASKED: &[&str] = &["Step one is done. Should I also migrate the old rows?"];
+        const ASKED: &[&str] = &["Step one is done. Should I also backfill the old rows?"];
         let f = fake(&state, "m1", |c| match c {
             Command::Peek { .. } => peeked(ASKED),
             Command::Judge { .. } => judged(JudgeVerdict {
                 stall: StallKind::BuriedAsk,
-                ..verdict(Verdict::Reply, Confidence::High, Some("Yes, migrate them."))
+                ..verdict(
+                    Verdict::Reply,
+                    Confidence::High,
+                    Some("Yes, backfill them."),
+                )
             }),
             _ => ok(),
         });
@@ -2740,7 +3011,7 @@ mod tests {
         );
         assert_eq!(
             f.replies(),
-            [("s1".to_string(), "Yes, migrate them.".to_string())]
+            [("s1".to_string(), "Yes, backfill them.".to_string())]
         );
         let items = open(&state);
         assert_eq!(items.len(), 1);
@@ -2957,7 +3228,7 @@ mod tests {
         // Working: a buried ask.
         let buried = listed_at_watch(
             session("s1", "default", "o/shop", SessionState::Working, None),
-            the_peek(&["Step one is done. Should I also migrate the old rows?"]),
+            the_peek(&["Step one is done. Should I also backfill the old rows?"]),
         )
         .await;
         assert_eq!(buried, (Some(StallKind::BuriedAsk), 1));
@@ -3043,7 +3314,7 @@ mod tests {
         }
     }
 
-    const ASK: &str = "Step one is done. Should I also migrate the old rows?";
+    const ASK: &str = "Step one is done. Should I also backfill the old rows?";
     const TALKING: &[&[&str]] = &[
         &[ASK],
         &[ASK, "Meanwhile I fixed the parser."],
@@ -3126,7 +3397,11 @@ mod tests {
                 TALKING,
                 judged(JudgeVerdict {
                     stall: StallKind::BuriedAsk,
-                    ..verdict(Verdict::Reply, Confidence::High, Some("Yes, migrate them."))
+                    ..verdict(
+                        Verdict::Reply,
+                        Confidence::High,
+                        Some("Yes, backfill them."),
+                    )
                 }),
             ),
         );
@@ -3135,7 +3410,7 @@ mod tests {
         assert_eq!(f.peeks(), 2);
         assert_eq!(
             f.replies(),
-            [("s1".to_string(), "Yes, migrate them.".to_string())],
+            [("s1".to_string(), "Yes, backfill them.".to_string())],
             "the question still stands, so the reply goes"
         );
     }
@@ -3163,7 +3438,11 @@ mod tests {
                 OVERTAKEN,
                 judged(JudgeVerdict {
                     stall: StallKind::BuriedAsk,
-                    ..verdict(Verdict::Reply, Confidence::High, Some("Yes, migrate them."))
+                    ..verdict(
+                        Verdict::Reply,
+                        Confidence::High,
+                        Some("Yes, backfill them."),
+                    )
                 }),
             ),
         );

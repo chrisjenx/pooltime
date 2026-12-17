@@ -147,20 +147,47 @@ impl Budget {
         self.tight = tight;
     }
 
-    /// A judge or compare run happened at `now`.
-    pub fn ran(&mut self, now: OffsetDateTime) {
+    /// A judge or compare run happened at `now`. Returns the day's count, as [`Budget::count`]
+    /// gives it for keeping.
+    pub fn ran(&mut self, now: OffsetDateTime) -> String {
         let today = utc_day(now);
         if self.day != Some(today) {
             self.day = Some(today);
             self.runs = 0;
         }
         self.runs += 1;
+        self.count()
     }
 
     /// Give back a run counted at `now` that never went out (its command could not be queued).
-    pub fn refund(&mut self, now: OffsetDateTime) {
+    /// Returns the day's count, as [`Budget::count`] gives it.
+    pub fn refund(&mut self, now: OffsetDateTime) -> String {
         if self.day == Some(utc_day(now)) {
             self.runs = self.runs.saturating_sub(1);
+        }
+        self.count()
+    }
+
+    /// The day's run count, as `"<julian day> <runs>"`: what is kept in the store so a restart
+    /// does not reset the cap ([`Budget::restore`]).
+    pub fn count(&self) -> String {
+        match self.day {
+            Some(day) => format!("{} {}", day.to_julian_day(), self.runs),
+            None => String::new(),
+        }
+    }
+
+    /// The count [`Budget::count`] gave, kept from before a restart. Anything else is ignored.
+    pub fn restore(&mut self, kept: &str) {
+        let mut parts = kept.split(' ');
+        let day = parts
+            .next()
+            .and_then(|d| d.parse::<i32>().ok())
+            .and_then(|d| Date::from_julian_day(d).ok());
+        let runs = parts.next().and_then(|r| r.parse::<u32>().ok());
+        if let (Some(day), Some(runs), None) = (day, runs, parts.next()) {
+            self.day = Some(day);
+            self.runs = runs;
         }
     }
 
@@ -239,6 +266,8 @@ pub struct Budgets {
     allowance: f64,
     slots: BTreeMap<String, Slot>,
     last_refresh: Option<Instant>,
+    /// Run counts kept from before a restart, by profile, for budgets not made yet.
+    kept: BTreeMap<String, String>,
 }
 
 impl Budgets {
@@ -247,20 +276,34 @@ impl Budgets {
             allowance: cfg.allowance,
             slots: BTreeMap::new(),
             last_refresh: None,
+            kept: BTreeMap::new(),
+        }
+    }
+
+    /// [`Budgets::new`] with the run counts kept before a restart ([`Budget::count`]), by
+    /// profile.
+    pub fn with_counts(cfg: &AssistantCfg, kept: BTreeMap<String, String>) -> Budgets {
+        Budgets {
+            kept,
+            ..Budgets::new(cfg)
         }
     }
 
     /// The budget of `policy`'s profile, made on first use from the config's allowance and the
-    /// policy's cap.
+    /// policy's cap (and the day's run count kept from before a restart).
     pub fn for_profile(&mut self, policy: &ProfilePolicy) -> &mut Budget {
         let allowance = self.allowance;
-        let slot = self
-            .slots
-            .entry(policy.profile.clone())
-            .or_insert_with(|| Slot {
+        let kept = &mut self.kept;
+        let slot = self.slots.entry(policy.profile.clone()).or_insert_with(|| {
+            let mut budget = Budget::new(allowance, policy.daily_judge_cap);
+            if let Some(count) = kept.remove(&policy.profile) {
+                budget.restore(&count);
+            }
+            Slot {
                 pooled: policy.pooled,
-                budget: Budget::new(allowance, policy.daily_judge_cap),
-            });
+                budget,
+            }
+        });
         slot.pooled = policy.pooled;
         slot.budget.cap = policy.daily_judge_cap;
         &mut slot.budget
@@ -323,6 +366,37 @@ mod tests {
 
     fn paused(a: &Allowance) -> bool {
         matches!(a, Allowance::Paused { .. })
+    }
+
+    #[test]
+    fn a_days_count_is_restored_only_on_that_day() {
+        let mut b = Budget::new(0.15, 2);
+        b.ran(now());
+        let kept = b.ran(now());
+        assert_eq!(b.runs_on(now()), 2);
+        let mut again = Budget::new(0.15, 2);
+        again.restore(&kept);
+        assert_eq!(again.runs_on(now()), 2);
+        assert!(paused(&again.check(now())));
+        // The next day starts from nothing.
+        assert_eq!(again.runs_on(now() + time::Duration::days(1)), 0);
+        // Garbage is ignored.
+        for bad in ["", "x 1", "1 x", "2461390 1 9"] {
+            let mut b = Budget::new(0.15, 2);
+            b.restore(bad);
+            assert_eq!(b.runs_on(now()), 0, "{bad:?}");
+        }
+        // Budgets made later pick up their profile's count.
+        let mut all = Budgets::with_counts(
+            &AssistantCfg::default(),
+            [("default".to_string(), kept)].into(),
+        );
+        assert_eq!(all.for_profile(&policy("default", true)).runs_on(now()), 2);
+        assert_eq!(
+            all.for_profile(&policy("claude-work", false))
+                .runs_on(now()),
+            0
+        );
     }
 
     #[test]

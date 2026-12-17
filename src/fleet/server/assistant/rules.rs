@@ -73,6 +73,40 @@ pub const HARD_LIMITS: &str = "\
 - Physical or console steps are always asked.
 ";
 
+/// Words that hold a reply at `safe` and above whatever the judge said, when they are in the
+/// question or in the reply ([`crate::fleet::server::assistant::act`]'s keyword screen). Matched
+/// as whole words, case-insensitive, with simple endings ("merged", "keys"). Over-holding is
+/// fine: a word here only means the owner is asked. Like [`HARD_LIMITS`], code, not rules.
+pub const KEYWORD_SCREEN: &[&str] = &[
+    "merge",
+    "release",
+    "tag",
+    "deploy",
+    "publish",
+    "public",
+    "force-push",
+    "push --force",
+    "delete",
+    "drop",
+    "rm -rf",
+    "purge",
+    "migrate",
+    "pay",
+    "purchase",
+    "invoice",
+    "price",
+    "email",
+    "message",
+    "slack",
+    "tweet",
+    "post",
+    "secret",
+    "token",
+    "password",
+    "credential",
+    "key",
+];
+
 const MAX_PROFILE_LEN: usize = 64;
 /// Reads of a rules file that keeps changing under the read, before the last one is kept.
 const RELOAD_TRIES: usize = 3;

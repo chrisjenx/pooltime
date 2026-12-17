@@ -72,6 +72,9 @@ struct Shared {
     claim_slack_ms: u64,
 }
 
+/// The store notes the day's run count of each profile is kept under (`runs/<profile>`).
+const RUNS_NOTE: &str = "runs/";
+
 /// How much longer than `grace` a claim holds a push back.
 const CLAIM_SLACK_MS: u64 = 60_000;
 
@@ -177,11 +180,13 @@ impl Assistant {
     /// The assistant with its tables in the `fleet.db` beside `dir` and its files under `dir`.
     pub fn open(cfg: &AssistantCfg, dir: &Path) -> anyhow::Result<Assistant> {
         let store = AssistantStore::open(&db_path(dir), dir)?;
+        // Today's judge and compare runs, so a restart does not reset the daily cap.
+        let counts = store.notes_under(RUNS_NOTE)?.into_iter().collect();
         Ok(Assistant {
             cfg: cfg.clone(),
             store,
             rules: Mutex::new(RulesSet::new(dir)),
-            budgets: tokio::sync::Mutex::new(Budgets::new(cfg)),
+            budgets: tokio::sync::Mutex::new(Budgets::with_counts(cfg, counts)),
             quiet: Gate::new(cfg.grace, cfg.owner_quiet),
             shared: Mutex::new(Shared {
                 claim_slack_ms: CLAIM_SLACK_MS,
@@ -225,6 +230,40 @@ impl Assistant {
     /// Every profile's judge and compare budget, as the loop keeps it.
     pub(crate) fn budgets(&self) -> &tokio::sync::Mutex<Budgets> {
         &self.budgets
+    }
+
+    /// Check and count one judge or compare run of `policy`'s profile at `now`, in one step (so
+    /// runs side by side cannot both take the last one), and keep the day's count in the store.
+    /// `Err` with fixed text when the budget is paused.
+    pub(crate) async fn take_run(
+        &self,
+        policy: &ProfilePolicy,
+        now: time::OffsetDateTime,
+    ) -> Result<(), String> {
+        let mut budgets = self.budgets.lock().await;
+        let budget = budgets.for_profile(policy);
+        if let budget::Allowance::Paused { why } = budget.check(now) {
+            return Err(why);
+        }
+        let count = budget.ran(now);
+        // Written under the lock, so the counts reach the store in order.
+        self.keep_count(&policy.profile, count).await;
+        Ok(())
+    }
+
+    /// Give back a run [`Assistant::take_run`] counted at `now` that never went out.
+    pub(crate) async fn refund_run(&self, policy: &ProfilePolicy, now: time::OffsetDateTime) {
+        let mut budgets = self.budgets.lock().await;
+        let count = budgets.for_profile(policy).refund(now);
+        self.keep_count(&policy.profile, count).await;
+    }
+
+    async fn keep_count(&self, profile: &str, count: String) {
+        let (store, key) = (self.store.clone(), format!("{RUNS_NOTE}{profile}"));
+        let kept = tokio::task::spawn_blocking(move || store.set_note(&key, &count)).await;
+        if !matches!(kept, Ok(Ok(()))) {
+            tracing::warn!("assistant: the day's run count was not kept");
+        }
     }
 
     /// Where the profile's rules file is (or will be, once a judge run seeds it); `None` for a
@@ -301,6 +340,11 @@ impl Assistant {
 
     pub(crate) fn owner_replied_at(&self, session_id: &str) -> Option<u64> {
         self.shared().owner_replied.get(session_id).copied()
+    }
+
+    /// When the assistant last sent the session a reply, as this run of the server knows it.
+    pub(crate) fn sent_at(&self, session_id: &str) -> Option<u64> {
+        self.shared().sent.get(session_id).copied()
     }
 
     /// How long a judge in flight for `session_id` may still run past a claim's deadline.
