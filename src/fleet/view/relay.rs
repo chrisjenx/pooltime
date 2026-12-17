@@ -229,7 +229,7 @@ pub fn warm_ssh(target: &str) {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Ok(mut c) = spawn_locked(&mut cmd) {
+        if let Ok(mut c) = spawn_locked(&mut cmd, &[]) {
             let _ = c.wait();
         }
     });
@@ -444,7 +444,7 @@ fn close_mux(mux: &[String], target: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     std::thread::spawn(move || {
-        if let Ok(mut c) = spawn_locked(&mut cmd) {
+        if let Ok(mut c) = spawn_locked(&mut cmd, &[]) {
             let _ = c.wait();
         }
     });
@@ -607,10 +607,49 @@ fn cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((r, w))
 }
 
-/// Spawn `cmd` while no descriptor is being made ([`FD_LOCK`]).
-fn spawn_locked(cmd: &mut Command) -> io::Result<Child> {
+/// Spawn `cmd` while no descriptor is being made ([`FD_LOCK`]). The child keeps only its
+/// stdio and `keep`: anything else it got from this process is closed as it execs. On macOS
+/// `Command::spawn` makes its own exec-status pipe in two steps too, outside any lock of ours,
+/// and reads it until the child execs; a child forked by another spawn in between would hold
+/// that pipe open, and the first spawn would wait for that child to end (a session: forever).
+/// So would anything another thread made meanwhile (a `Stdio::piped` waiting for its end).
+fn spawn_locked(cmd: &mut Command, keep: &'static [RawFd]) -> io::Result<Child> {
+    let max = fd_limit();
+    // SAFETY: only async-signal-safe calls (fcntl) between fork and exec; runs after any
+    // `pre_exec` the caller added, so descriptors it moved into `keep` are left alone.
+    unsafe {
+        cmd.pre_exec(move || {
+            close_on_exec_from(3, max, keep);
+            Ok(())
+        });
+    }
     let _g = FD_LOCK.read().unwrap_or_else(|e| e.into_inner());
     cmd.spawn()
+}
+
+/// One past the highest descriptor a child could have been handed (capped: descriptors are
+/// numbered from the lowest free, so this many are never all open).
+fn fd_limit() -> RawFd {
+    // SAFETY: plain query.
+    let n = unsafe { libc::getdtablesize() };
+    n.clamp(256, 1 << 16)
+}
+
+/// Mark every descriptor in `from..max` but `keep` close-on-exec. Between fork and exec: only
+/// fcntl, and only where the flag is missing (macOS forbids some changes to guarded ones).
+fn close_on_exec_from(from: RawFd, max: RawFd, keep: &[RawFd]) {
+    for fd in from..max {
+        if keep.contains(&fd) {
+            continue;
+        }
+        // SAFETY: fcntl on a number that may not be open just fails with EBADF.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
 }
 
 fn open_pty(size: Option<libc::winsize>) -> io::Result<(OwnedFd, OwnedFd)> {
@@ -658,7 +697,7 @@ fn spawn(argv: &[String], cwd: Option<&Path>, slave: OwnedFd) -> io::Result<Chil
             Ok(())
         });
     }
-    spawn_locked(&mut cmd)
+    spawn_locked(&mut cmd, &[])
 }
 
 fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
@@ -1097,7 +1136,7 @@ impl Keeper {
                 Ok(())
             });
         }
-        match spawn_locked(&mut cmd) {
+        match spawn_locked(&mut cmd, &[4, 5]) {
             Ok(proc) => Some(Keeper {
                 proc,
                 tell: Some(w),
@@ -1973,21 +2012,66 @@ fn opening_hold<'a, 'b>(interstitial: &'a mut Option<Interstitial<'b>>) -> Hold<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
 
     struct Pipe {
         r: OwnedFd,
         w: OwnedFd,
     }
 
+    /// Close-on-exec, like every descriptor the relay makes: a plain one would be inherited
+    /// by the children other tests start meanwhile, and its end never seen while they live.
     fn pipe() -> Pipe {
-        let mut fds = [0; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        unsafe {
-            Pipe {
-                r: OwnedFd::from_raw_fd(fds[0]),
-                w: OwnedFd::from_raw_fd(fds[1]),
+        let (r, w) = cloexec_pipe().unwrap();
+        Pipe { r, w }
+    }
+
+    /// How long any one step of a test may wait before it fails instead of hanging.
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    /// What `h` returned; fails the test when it has not finished within [`LIMIT`].
+    fn joined<T>(h: std::thread::JoinHandle<T>) -> T {
+        let end = Instant::now() + LIMIT;
+        while !h.is_finished() {
+            assert!(
+                Instant::now() < end,
+                "a test thread ({:?}) was still running after {LIMIT:?}",
+                h.thread().name()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        h.join().unwrap()
+    }
+
+    /// How `child` ended; fails the test (killing it) when it is still running after [`LIMIT`].
+    fn exited(child: &mut Child) -> std::process::ExitStatus {
+        let end = Instant::now() + LIMIT;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
             }
+            if Instant::now() >= end {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child {} was still running after {LIMIT:?}", child.id());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// One read of `fd` (0 at its end); fails the test when nothing comes within [`LIMIT`].
+    fn read_within(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+        let end = Instant::now() + LIMIT;
+        loop {
+            let mut p = [libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            wait_readable(&mut p, 100);
+            if p[0].revents != 0 {
+                return read_fd(fd, buf);
+            }
+            assert!(Instant::now() < end, "nothing to read after {LIMIT:?}");
         }
     }
 
@@ -2013,7 +2097,12 @@ mod tests {
                 }
             }
         }
-        String::from_utf8_lossy(&got).into_owned()
+        let got = String::from_utf8_lossy(&got).into_owned();
+        assert!(
+            got.contains(needle) || Instant::now() < end,
+            "{needle:?} did not come within 30 s; got {got:?}"
+        );
+        got
     }
 
     fn run_in_thread(
@@ -2159,14 +2248,14 @@ mod tests {
         let mut got = String::new();
         let mut buf = [0u8; 4096];
         while !got.contains("DONE") {
-            let n = read_fd(out_r.as_raw_fd(), &mut buf).unwrap();
+            let n = read_within(out_r.as_raw_fd(), &mut buf).unwrap();
             assert!(n > 0, "{got:?}");
             got.push_str(&String::from_utf8_lossy(&buf[..n]));
             if got.contains("\x1b[?2026l") {
                 let _ = std::fs::write(&shown, "");
             }
         }
-        h.join().unwrap().unwrap();
+        joined(h).unwrap();
         drop((in_r, in_w, out_w));
         let end = got.find("\x1b[?2026l").expect("hold ended");
         assert!(got.find("loading").unwrap() < end);
@@ -2180,18 +2269,25 @@ mod tests {
 
     #[test]
     fn a_sequence_cut_where_the_hold_ends_stays_whole() {
+        // The rest of the sequence comes only once the hold has ended (`shown`), never after
+        // a time: on a busy machine a sleep can outlast the hold or fall inside it.
+        let dir = tempfile::tempdir().unwrap();
+        let shown = dir.path().join("shown");
         let rule = "─".repeat(10).replace('─', "\\342\\224\\200");
         let script = format!(
-            "printf '{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n\\033['; sleep 0.3; printf '1mX'; sleep 0.3; echo DONE; sleep 2"
+            "printf '{rule}\\r\\n\\342\\235\\257 \\r\\n{rule}\\r\\n\\033['; {}; printf '1mX'; echo DONE; sleep 2",
+            wait_for(&shown)
         );
         let (input, output) = (pipe(), pipe());
         let h = std::thread::spawn({
             let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
             move || run_pty(&sh(&script), None, plain_io(i, o), true, None)
         });
-        let got = read_until(output.r.as_raw_fd(), "DONE");
+        let mut got = read_until(output.r.as_raw_fd(), "\x1b[?2026l");
+        std::fs::write(&shown, "").unwrap();
+        got += &read_until(output.r.as_raw_fd(), "DONE");
         write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
-        h.join().unwrap().unwrap();
+        joined(h).unwrap();
         let end = got.find("\x1b[?2026l").expect("hold ended");
         let bold = got.find("\x1b[1mX").expect("sequence kept whole");
         assert!(end < bold, "{got:?}");
@@ -2207,7 +2303,7 @@ mod tests {
         );
         assert!(read_until(output.r.as_raw_fd(), "UP").contains("UP"));
         write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
-        assert_eq!(h.join().unwrap().unwrap(), End::Detached);
+        assert_eq!(joined(h).unwrap(), End::Detached);
     }
 
     #[test]
@@ -2220,7 +2316,7 @@ mod tests {
         );
         write_all_fd(input.w.as_raw_fd(), b"hi\n").unwrap();
         assert!(read_until(output.r.as_raw_fd(), "got:hi").contains("got:hi"));
-        assert_eq!(h.join().unwrap().unwrap(), End::Exited("got:hi".into()));
+        assert_eq!(joined(h).unwrap(), End::Exited("got:hi".into()));
     }
 
     #[test]
@@ -2251,7 +2347,7 @@ mod tests {
         write_all_fd(w, b"ok").unwrap();
         wait_until(|| std::fs::read(&got).is_ok_and(|b| b.len() >= want.len()));
         assert_eq!(std::fs::read(&got).unwrap(), want);
-        h.join().unwrap().unwrap();
+        joined(h).unwrap();
     }
 
     #[test]
@@ -2268,12 +2364,9 @@ mod tests {
         let h = run_in_thread(sh(&script), input.r.as_raw_fd(), output.w.as_raw_fd());
         read_until(output.r.as_raw_fd(), "READY");
         write_all_fd(input.w.as_raw_fd(), b"\x1b[D").unwrap();
-        assert_eq!(h.join().unwrap().unwrap(), End::Returned);
+        assert_eq!(joined(h).unwrap(), End::Returned);
         drop(output.w);
-        let mut rest = String::new();
-        std::fs::File::from(output.r)
-            .read_to_string(&mut rest)
-            .unwrap();
+        let rest = String::from_utf8_lossy(&read_all(output.r)).into_owned();
         assert!(!rest.contains("return"), "frame leaked: {rest:?}");
         for _ in 0..50 {
             if std::fs::read_to_string(&got).is_ok_and(|s| s.contains("1b")) {
@@ -2296,7 +2389,7 @@ mod tests {
         read_until(output.r.as_raw_fd(), "READY");
         let t = Instant::now();
         write_all_fd(input.w.as_raw_fd(), b"\x1b[D").unwrap();
-        assert_eq!(h.join().unwrap().unwrap(), End::Returned);
+        assert_eq!(joined(h).unwrap(), End::Returned);
         assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     }
 
@@ -2390,7 +2483,7 @@ mod tests {
         read_until(output.r.as_raw_fd(), "READY");
         let t = Instant::now();
         write_all_fd(input.w.as_raw_fd(), b"\x1b[D").unwrap();
-        assert_eq!(h.join().unwrap().unwrap(), End::Returned);
+        assert_eq!(joined(h).unwrap(), End::Returned);
         assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
         // Afterwards it gets Ctrl+Z, and as it stayed, Ctrl+Z again: never `←` or an Esc
         // that could reach the session, and no hangup however long it stays.
@@ -2438,7 +2531,7 @@ mod tests {
         );
         read_until(output.r.as_raw_fd(), "READY");
         write_all_fd(input.w.as_raw_fd(), b"\x1b[D").unwrap();
-        assert_eq!(h.join().unwrap().unwrap(), End::Returned);
+        assert_eq!(joined(h).unwrap(), End::Returned);
         assert_eq!(wait_for_file(&got), "1a");
     }
 
@@ -2458,7 +2551,7 @@ mod tests {
         read_until(output.r.as_raw_fd(), "READY");
         let t = Instant::now();
         write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
-        assert_eq!(h.join().unwrap().unwrap(), End::Detached);
+        assert_eq!(joined(h).unwrap(), End::Detached);
         assert!(t.elapsed() < Duration::from_secs(3));
         assert_eq!(wait_for_file(&got), "1a");
     }
@@ -2506,7 +2599,7 @@ mod tests {
         });
         let got = read_until(output.r.as_raw_fd(), "DONE");
         write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
-        h.join().unwrap().unwrap();
+        joined(h).unwrap();
         got
     }
 
@@ -2578,7 +2671,7 @@ mod tests {
         });
         let got = read_until(output.r.as_raw_fd(), "DONE");
         write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
-        h.join().unwrap().unwrap();
+        joined(h).unwrap();
         let end = got.find("\x1b[?2026l").expect("hold ended");
         assert!(
             end < got.find("DONE").unwrap(),
@@ -2887,10 +2980,16 @@ mod tests {
         }
     }
 
+    /// All `r` holds, to its end; fails the test when a read waits over [`LIMIT`].
     fn read_all(r: OwnedFd) -> Vec<u8> {
         let mut got = Vec::new();
-        std::fs::File::from(r).read_to_end(&mut got).unwrap();
-        got
+        let mut buf = [0u8; 4096];
+        loop {
+            match read_within(r.as_raw_fd(), &mut buf).unwrap() {
+                0 => return got,
+                n => got.extend_from_slice(&buf[..n]),
+            }
+        }
     }
 
     #[test]
@@ -2949,7 +3048,7 @@ mod tests {
         out.pass(b"y").unwrap();
         drop(out);
         drop(p.w);
-        let got = r.join().unwrap();
+        let got = joined(r);
         assert!(got.starts_with(SYNC_BEGIN));
         assert_eq!(got.matches_bytes(SYNC_END), 1);
         assert!(got.ends_with(b"xxx\x1b[?2026ly"));
@@ -2983,7 +3082,7 @@ mod tests {
             let mut got = Vec::new();
             let mut buf = [0u8; 4096];
             let mut marked = false;
-            while let Ok(n) = read_fd(out_r.as_raw_fd(), &mut buf) {
+            while let Ok(n) = read_within(out_r.as_raw_fd(), &mut buf) {
                 if n == 0 {
                     break;
                 }
@@ -3015,9 +3114,9 @@ mod tests {
             step(&w, keys);
             seen.push(w);
         }
-        let end = h.join().unwrap();
+        let end = joined(h);
         drop((in_r, out_w));
-        let got = String::from_utf8_lossy(&reader.join().unwrap()).into_owned();
+        let got = String::from_utf8_lossy(&joined(reader)).into_owned();
         drop(in_w);
         (end, seen, got)
     }
@@ -3163,8 +3262,9 @@ mod tests {
         // The terminal sees the position-free queries before anything else, and answers.
         let mut got = Vec::new();
         let mut buf = [0u8; 4096];
-        while !got.ends_with(b"\x1b]11;?\x1b\\") {
-            let n = read_fd(out_r.as_raw_fd(), &mut buf).unwrap();
+        // Until the query came at all: more with it fails below, instead of waiting for more.
+        while got.matches_bytes(b"\x1b]11;?\x1b\\") == 0 {
+            let n = read_within(out_r.as_raw_fd(), &mut buf).unwrap();
             assert!(n > 0, "{got:?}");
             got.extend_from_slice(&buf[..n]);
         }
@@ -3174,12 +3274,12 @@ mod tests {
         // The session asked, so its replies reach it, though nothing typed would yet.
         assert_eq!(std::fs::read(dir.path().join("answer")).unwrap(), replies);
         while !got.windows(SYNC_END.len()).any(|w| w == SYNC_END) {
-            let n = read_fd(out_r.as_raw_fd(), &mut buf).unwrap();
+            let n = read_within(out_r.as_raw_fd(), &mut buf).unwrap();
             assert!(n > 0, "{got:?}");
             got.extend_from_slice(&buf[..n]);
         }
         std::fs::write(dir.path().join("shown"), "").unwrap();
-        h.join().unwrap().unwrap();
+        joined(h).unwrap();
         drop((in_r, out_w, in_w));
         let got = String::from_utf8_lossy(&got).into_owned();
         // The cursor position query waits for the frame, with the screen it asks about.
@@ -3226,10 +3326,10 @@ mod tests {
         // Closing the view's end is what the view dying does.
         drop(k.tell.take());
         assert_eq!(wait_for_file(&got), "1a");
-        assert!(run.child.wait().unwrap().success());
+        assert!(exited(&mut run.child).success());
         // With the child gone, the keeper ends by itself.
         drop(run.master);
-        assert!(k.proc.wait().is_ok());
+        exited(&mut k.proc);
     }
 
     #[test]
@@ -3242,7 +3342,7 @@ mod tests {
         k.hint(screen_of(&agent_view()).screen());
         drop(k.tell.take());
         assert_eq!(wait_for_file(&got), "1b");
-        assert!(run.child.wait().unwrap().success());
+        assert!(exited(&mut run.child).success());
     }
 
     #[test]
@@ -3256,7 +3356,7 @@ mod tests {
         assert!(!got.exists() || std::fs::read_to_string(&got).unwrap().trim().is_empty());
         write_all_fd(run.master.as_raw_fd(), b"x").unwrap();
         assert_eq!(wait_for_file(&got), "78");
-        assert!(run.child.wait().unwrap().success());
+        assert!(exited(&mut run.child).success());
         drop(k);
     }
 
@@ -3323,6 +3423,29 @@ mod tests {
         let mut spare = Spare::spawn("k".into(), &sh("exit 0"), None).unwrap();
         wait_until(|| !spare.alive());
         assert!(spare.start(None, "/a", "j").is_err());
+    }
+
+    #[test]
+    fn a_child_keeps_nothing_another_thread_made_without_close_on_exec() {
+        // Made the plain way, as std's own spawn does on macOS (and a racing thread might).
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let mut run = spawn_pty(&sh("echo UP; sleep 120"), None, None).unwrap();
+        read_until(run.master.as_raw_fd(), "UP");
+        drop(w);
+        // Its end comes at once: the long-lived child holds no copy.
+        let mut p = [libc::pollfd {
+            fd: r.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        wait_readable(&mut p, 10_000);
+        let mut buf = [0u8; 1];
+        let ended = p[0].revents != 0 && matches!(read_fd(r.as_raw_fd(), &mut buf), Ok(0));
+        let _ = run.child.kill();
+        let _ = run.child.wait();
+        assert!(ended, "the child kept the pipe open");
     }
 
     #[test]
