@@ -10,9 +10,17 @@ import kotlinx.coroutines.flow.asStateFlow
 /** Where a shortcut goes: a new session or a new chat. */
 enum class NewTarget { Session, Chat }
 
-/** Text and images shared into the app from another app (the share sheet), not yet placed. */
-data class Shared(val text: String, val images: List<DraftImage> = emptyList()) {
-    val isEmpty: Boolean get() = text.isBlank() && images.isEmpty()
+/**
+ * Text, images and other files shared into the app from another app (the share sheet), not yet
+ * placed. Images travel inline with a prompt; other [files] (a video, say) are uploaded to an
+ * existing session's folder.
+ */
+data class Shared(
+    val text: String,
+    val images: List<DraftImage> = emptyList(),
+    val files: List<dev.pooltime.core.upload.UploadSource> = emptyList(),
+) {
+    val isEmpty: Boolean get() = text.isBlank() && images.isEmpty() && files.isEmpty()
 }
 
 /**

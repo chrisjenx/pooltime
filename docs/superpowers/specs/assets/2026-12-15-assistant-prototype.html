@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pooltime: Assistant (prototype v8)</title>
+<style>
+:root{--bg:#121211;--raise:#1b1b19;--line:#2a2a27;--edge:#3b3b37;--text:#edece8;--dim:#a3a29b;--faint:#73726b;--accent:#e9a23b;--red:#ea6a5c}
+*{box-sizing:border-box}html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;-webkit-font-smoothing:antialiased}
+button{background:none;color:var(--text);border:1px solid var(--edge);border-radius:7px;padding:6px 11px;font:inherit;font-size:13px;cursor:pointer}
+button:hover{border-color:var(--faint)}
+button.pri{background:var(--text);border-color:var(--text);color:var(--bg);font-weight:600}
+button.txt{border:0;padding:6px 2px;color:var(--dim)}button.txt:hover{color:var(--text)}
+button.danger{color:var(--red)}
+input,textarea,select{background:var(--raise);border:1px solid var(--line);color:var(--text);border-radius:7px;padding:8px 10px;font:inherit;font-size:13.5px;outline:0}
+input:focus,textarea:focus,select:focus{border-color:var(--faint)}
+input::placeholder,textarea::placeholder{color:var(--faint)}
+textarea{width:100%;resize:vertical}
+code{font:12px ui-monospace,Menlo,monospace;color:var(--text)}
+a{color:inherit;cursor:pointer}
+a.lk{text-decoration:underline;text-decoration-color:var(--edge);text-underline-offset:3px}a.lk:hover{text-decoration-color:var(--text)}
+
+.app{display:grid;grid-template-columns:208px minmax(0,1fr) 0;height:100vh}
+.app.paned{grid-template-columns:208px minmax(0,1fr) 540px}
+.side{padding:22px 12px 16px;overflow:auto;display:flex;flex-direction:column;border-right:1px solid var(--line)}
+.brand{font-weight:600;padding:0 10px 18px}
+.nav a{display:flex;justify-content:space-between;padding:5px 10px;border-radius:6px;color:var(--dim)}
+.nav a:hover{color:var(--text)}.nav a.on{color:var(--text);background:var(--raise)}
+.nav .c{color:var(--accent);font-weight:600;font-variant-numeric:tabular-nums}
+.nav+.nav{margin-top:22px}
+.bottom{margin-top:auto;padding-top:24px}
+.asst{padding:0 10px;font-size:13px;color:var(--dim)}
+.asst label{display:flex;justify-content:space-between;align-items:center;cursor:pointer}
+.asst a{display:block;margin-top:4px;font-size:12.5px;color:var(--faint)}.asst a:hover{color:var(--text)}
+.sw{appearance:none;-webkit-appearance:none;width:28px;height:16px;border-radius:9px;background:var(--edge);border:0;padding:0;position:relative;cursor:pointer;margin:0;flex:none}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--faint);transition:.15s}
+.sw:checked{background:var(--dim)}.sw:checked::after{left:14px;background:var(--bg)}
+
+.main{overflow:auto;padding:46px 44px 120px;min-width:0}
+.col{max-width:604px}
+h1{font-size:26px;line-height:1.2;font-weight:600;letter-spacing:-.015em;margin:0}
+.head{display:flex;justify-content:space-between;align-items:baseline;gap:16px}
+.lede{color:var(--dim);margin-top:6px}
+.paused{color:var(--accent)}
+.lab{font-size:12.5px;color:var(--faint);margin:38px 0 4px}
+.split{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.risk{color:var(--red)}.you{color:var(--accent)}
+.mshow{display:none!important}
+.hit{cursor:pointer}
+.hit:hover,.hit.sel{background:var(--raise);box-shadow:-14px 0 0 var(--raise),14px 0 0 var(--raise)}
+
+.item{padding:14px 0 15px;border-top:1px solid var(--line)}
+.items{margin-top:26px}.items .item:last-child{border-bottom:1px solid var(--line)}
+.meta{font-size:12.5px;color:var(--faint);display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.urgent{color:var(--accent)}
+.q{font-size:16px;font-weight:600;line-height:1.35;margin-top:2px}
+.also{color:var(--dim);font-size:13px;margin-top:2px}
+.btns{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:12px}
+
+.row{display:flex;gap:14px;align-items:baseline;padding:7px 0}
+.row .k{width:104px;flex:none;color:var(--faint);font-size:12.5px}.row .k.risk{color:var(--red)}.row .k.you{color:var(--accent)}
+.row .x{flex:1;min-width:0}.row .x.one{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .x small{color:var(--faint);font-size:13px;margin-left:10px}.row .x small.urgent{color:var(--accent)}
+.row .r{color:var(--faint);font-size:12.5px;white-space:nowrap;flex:none}
+.row .r.you{color:var(--accent)}
+.row .r.act{color:var(--text);cursor:pointer;text-decoration:underline;text-decoration-color:var(--edge);text-underline-offset:3px}
+.row .tm{width:44px;flex:none;color:var(--faint);font-size:12.5px;font-variant-numeric:tabular-nums}
+.row .sub{display:block;color:var(--faint);font-size:12.5px}
+
+.disc{border-top:1px solid var(--line)}.discs{margin-top:38px;border-bottom:1px solid var(--line)}
+.dh{display:flex;gap:8px;padding:11px 0;color:var(--dim)}.dh:hover{color:var(--text)}
+.chev{display:inline-block;width:10px;color:var(--faint);transition:.15s}.disc.on .chev{transform:rotate(90deg)}
+.db{padding:0 0 10px 18px}
+.discs.tight{margin-top:6px}
+
+.tabs{display:flex;gap:18px;flex-wrap:wrap;margin:22px 0 6px;font-size:13px}
+.tabs a{color:var(--faint);padding-bottom:3px;border-bottom:1px solid transparent}.tabs a:hover{color:var(--text)}
+.tabs a.on{color:var(--text);border-color:var(--text)}
+.day{font-size:12.5px;color:var(--faint);margin:24px 0 4px}
+.bar{height:3px;background:var(--line);border-radius:2px;overflow:hidden}.bar i{display:block;height:100%;background:var(--dim)}
+.composer{display:flex;gap:6px;margin-top:10px}.composer input{flex:1;min-width:0}
+
+.detail{min-width:0;display:none;flex-direction:column;overflow:hidden;border-left:1px solid var(--line)}
+.detail.open{display:flex}
+.dscroll{flex:1;overflow:auto;padding:22px 30px 40px}
+.dbar{border-top:1px solid var(--line);padding:14px 30px 16px}.dbar .composer{margin:0}
+.ctl{display:flex;gap:18px;margin-top:10px;font-size:12.5px;color:var(--faint)}.ctl a:hover{color:var(--text)}
+.dtop{display:flex;justify-content:flex-end;height:24px}
+.dtop button{font-size:12.5px;padding:0}
+.detail h3{font-size:18px;line-height:1.3;font-weight:600;letter-spacing:-.01em;margin:4px 0 6px}
+.p{color:var(--dim)}
+.dl{font-size:12.5px;color:var(--faint);margin:26px 0 4px}.dl.you{color:var(--accent)}
+.ask+.ask{margin-top:22px;padding-top:20px;border-top:1px solid var(--line)}
+.ask ol{margin:10px 0 0;padding-left:18px}
+.why{display:grid;grid-template-columns:128px 1fr;gap:5px 12px;font-size:13px;margin:16px 0 0}
+.why dt{color:var(--faint)}.why dd{margin:0;color:var(--dim)}
+.small{font-size:12.5px;color:var(--faint)}
+.hl{padding:4px 0;font-size:13.5px;color:var(--dim)}
+.hl .w{font-size:12.5px;color:var(--faint);margin-right:8px}
+.hl.at{color:var(--text)}
+.quote{border-left:1px solid var(--edge);padding-left:10px;color:var(--dim);font-size:13px;margin:5px 0}
+.diff{font:12px/1.7 ui-monospace,Menlo,monospace;color:var(--dim);margin-top:12px}
+.stack{display:flex;flex-direction:column;align-items:flex-start;gap:6px;margin-top:14px}
+.foot{display:flex;gap:16px;flex-wrap:wrap;margin-top:24px;padding-top:12px;border-top:1px solid var(--line)}
+
+.artwrap{overflow-x:auto;margin-top:22px;border-radius:8px}
+.art{position:relative;background:#efece5;height:420px;color:#222;min-width:620px}
+.art .scr{position:absolute;background:#fff;border:1px solid #d9d6cf;border-radius:12px;width:28%;height:320px;top:50px;padding:12px;font-size:12px}
+.art .scr b{display:block;margin-bottom:6px}.art .el{border-radius:5px;padding:4px 6px;margin:5px 0}
+.art.live .el{cursor:crosshair}.art.live .el:hover{outline:1.5px solid #222}
+.art .btn{background:#222;color:#fff;text-align:center}
+.art .cb{display:inline-block;width:10px;height:10px;border-radius:2px;background:#222;margin-right:6px;vertical-align:-1px}
+.pin,.num{width:20px;height:20px;border-radius:50%;background:var(--accent);color:#111;font-weight:700;font-size:11.5px;display:flex;align-items:center;justify-content:center;flex:none}
+.pin{position:absolute;transform:translate(-30%,-50%);pointer-events:none}
+.pin.done,.num.done{background:#b9b6ad;color:#333}
+.cm{display:flex;gap:10px;padding:9px 0;border-top:1px solid var(--line)}
+
+.toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);background:var(--text);color:var(--bg);border-radius:8px;padding:9px 14px;font-size:13px;opacity:0;pointer-events:none;transition:.25s;z-index:20;display:flex;gap:14px;max-width:calc(100vw - 24px)}
+.toast.on{opacity:1;pointer-events:auto}.toast a{font-weight:600;text-decoration:underline;text-underline-offset:3px}
+.push{position:fixed;top:12px;right:12px;width:min(300px,calc(100vw - 24px));background:var(--raise);border:1px solid var(--edge);border-radius:10px;padding:10px 12px;font-size:13px;box-shadow:0 10px 30px #0009;z-index:15;transform:translateY(-160%);transition:.35s;cursor:pointer}.push.on{transform:none}
+.push small{color:var(--faint);display:block}.push div{color:var(--dim)}
+
+.tour{margin-bottom:18px;border:1px solid var(--line);border-radius:8px;font-size:12px;line-height:1.4;color:var(--dim)}
+.tour .th{display:flex;justify-content:space-between;padding:7px 10px;color:var(--text)}.tour .th span{color:var(--faint)}
+.tour .tb{padding:0 10px 10px}.tour.min .tb{display:none}
+.tour ol{padding-left:16px;margin:0 0 8px}.tour li{margin:3px 0}.tour li.done{color:var(--faint);text-decoration:line-through}
+.tour textarea{min-height:44px;font-size:12px;background:var(--bg);padding:6px 8px}
+
+.mtabs,.back{display:none}
+@media (min-width:821px) and (max-width:1180px){
+ .app.paned{grid-template-columns:208px minmax(0,1fr) 0}
+ .detail.open{position:fixed;top:0;right:0;bottom:0;width:min(540px,calc(100vw - 208px));background:var(--bg);box-shadow:-24px 0 48px #000a;z-index:12}
+}
+@media (max-width:820px){
+ .app,.app.paned{grid-template-columns:minmax(0,1fr);height:auto;min-height:100vh}
+ .side,.mhide,.close{display:none}
+ .detail{position:fixed;inset:0;z-index:12;display:none;background:var(--bg);border:0}.detail.open{display:flex}
+ .dscroll{padding:12px 18px 30px}.dbar{padding:12px 18px 18px}
+ .dtop{justify-content:flex-start;height:36px}.dtop button{font-size:14px}
+ .main{padding:26px 18px 96px}h1{font-size:22px}
+ .hit:hover,.hit.sel{background:none;box-shadow:none}
+ .row .k{width:92px}.mshow{display:block!important}
+ .row .x.one{white-space:normal}.row .x.one small{display:block;margin-left:0}
+ .tabs{flex-wrap:nowrap;overflow-x:auto;white-space:nowrap;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}
+ .composer.wrap{flex-wrap:wrap}.composer.wrap input{flex-basis:100%}
+ .toast{bottom:74px}.dl.split{flex-wrap:nowrap}
+.why{grid-template-columns:1fr;gap:0}.why dd{margin-bottom:8px}
+ .mtabs{display:flex;position:fixed;bottom:0;left:0;right:0;background:var(--bg);border-top:1px solid var(--line);z-index:10}
+ .mtabs a{flex:1;text-align:center;padding:12px 0 18px;font-size:12px;color:var(--faint)}.mtabs a.on{color:var(--text);font-weight:600}
+ .mtabs .c{color:var(--accent);font-weight:600;margin-left:4px}
+ .back{display:inline-block}
+}
+.k.lost,.lostc{color:var(--text);font-weight:600}
+</style></head><body>
+<div class="app" id="app">
+ <aside class="side">
+  <div class="brand">pooltime</div>
+  <div class="nav" id="nav"></div>
+  <div class="nav" id="projnav"></div>
+  <div class="bottom">
+   <div class="tour" id="tour"><a class="th" onclick="$('#tour').classList.toggle('min')"><b>Prototype v8</b><span id="tc"></span></a><div class="tb"><ol id="todo">
+    <li data-k="ans">Answer the ferry question from Today. The history sits right under it</li>
+    <li data-k="lost">Under “To check”, deal with the bug it lost track of</li>
+    <li data-k="snz">Snooze a question, then find it again on Today</li>
+    <li data-k="proj">Open rv-routing and click a thread to jump to its session</li>
+    <li data-k="act">In Activity, open an entry marked “to check”</li>
+    <li data-k="mock">Comment on the mock and see it become a thread</li>
+   </ol><textarea id="note" placeholder="Notes as you go. They’re sent to me."></textarea></div></div>
+   <div class="asst">
+    <label>Answering for you <input type="checkbox" class="sw" checked data-choice="assistant:onoff" onchange="setAsst(this.checked)"></label>
+    <a data-choice="assistant:details" onclick="pick('asst',0)">6% of the pool this week</a>
+   </div>
+  </div>
+ </aside>
+ <main class="main" id="main"></main>
+ <section class="detail" id="detail"></section>
+</div>
+<nav class="mtabs" id="mtabs"></nav>
+<div class="toast" id="toast"></div>
+<div class="push" id="push"></div>
+
+<script>
+const send=o=>{try{window.brainstorm&&window.brainstorm.send(o)}catch(e){}};
+const $=s=>document.querySelector(s);
+const esc=t=>String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let undoFn=null;
+function toast(t,undo){const e=$('#toast');e.innerHTML=`<span>${t}</span>${undo?'<a data-choice="undo" onclick="doUndo()">Undo</a>':''}`;undoFn=undo||null;e.classList.add('on');clearTimeout(e._t);e._t=setTimeout(()=>{e.classList.remove('on');undoFn=null},undo?6000:2600)}
+function doUndo(){if(undoFn){undoFn();undoFn=null;refresh();toast('Undone. Nothing was sent.')}}
+function tourCount(){$('#tc').textContent=document.querySelectorAll('#todo li.done').length+' of '+document.querySelectorAll('#todo li').length}
+function tick(k){const li=document.querySelector(`#todo li[data-k="${k}"]`);if(li&&!li.classList.contains('done')){li.classList.add('done');send({type:'tried',what:k});tourCount()}}
+let nt;$('#note').addEventListener('input',e=>{clearTimeout(nt);nt=setTimeout(()=>send({type:'note',text:e.target.value}),800)});
+function push(t,s,fn){const p=$('#push');p.innerHTML=`<small>pooltime · now</small><b>${t}</b><div>${s}</div>`;p.onclick=()=>{p.classList.remove('on');fn&&fn()};p.classList.add('on');setTimeout(()=>p.classList.remove('on'),4200)}
+
+const PROJ={'shop-app':{goal:'Billable extras + web framework rebuild',plan:62},'shop-site':{goal:'Marketing site: SEO + blog',plan:80},'homelab':{goal:'Remote site on the home DNS',plan:90},'pooltime':{goal:'Fleet cluster + assistant',plan:35},'rv-routing':{goal:'Trip planner with cheap APIs',plan:55}};
+let view='today',proj=null,pane=null,af='all',arule=null,asstOn=true,iq='',rq='',artV=3,artShow=3,artPrev=null,mid=0;
+const shown={sess:false,ideas:false,snz:false,pact:false,pdone:false,tdone:false};
+const ago=m=>m<60?`${m} min`:`${Math.round(m/60)} h`;
+
+// ---- data. It is 07:40. You last looked at 23:40. ----
+let needs=[
+ {id:'n1',th:'t2',mid:true,hot:true,p:'rv-routing',sess:'RV:Trip planner review',t:'Should ferries count as drivable legs in the cost estimate?',age:40,urg:'Needed in about 20 min',asked:'It asked 40 min ago and kept working. It needs the answer at step 6.',dflt:'It will leave ferries out of the cost and mark them “not priced”.',why:'No earlier decision on ferries, and it changes the cost shown to users.',sugg:['Yes, add the ferry fare','No, leave ferries out']},
+ {id:'n2',th:'t13',p:'homelab',sess:'Infra:router OS Server',t:'Add a DNS rule in the remote site’s console',age:180,urg:'No deadline',asked:'Blocked for 3 h.',dflt:'It stays paused. Nothing else depends on it.',why:'Only you can reach that console.',steps:['router (remote site) → Policies → DNS → Forward Domain','internal domain → 10.0.0.2 (and .121)','Run <code>dig</code> on a remote client'],sugg:['Done, it resolves','Done, but it doesn’t resolve']},
+ {id:'n3',th:'t15',p:'shop-app',sess:'Fix SSH Keys and Security Audit',t:'Re-pair the keyboard, then run one command',age:300,urg:'Before Sunday',asked:'Blocked for 5 h. Sunday’s maintain run needs it.',dflt:'Old CI keys stay in place another week.',why:'Touch ID and a GitHub scope change need you.',steps:['Re-pair the keyboard over USB-C','Reboot','<code>! gh auth refresh -s admin:public_key</code>'],sugg:['Done']},
+];
+let oks=[{id:'o1',th:'t17',draft1:true,p:'shop-site',sess:'Marketing: blog astro next layer',t:'Reply to a reviewer on #717',draft:'“Thanks, I moved the footer link and fixed the date format. The preview is updated.”',age:25,why:'Messages to people are always drafts first.'}];
+let drift=[{id:'d1',th:'t11',kind:'drift',p:'shop-app',sess:'Stack:wasm web framework rebuild admin',t:'Spent 35 min rewriting the date picker, which isn’t in the P6 plan',s:'The ask is P6.2 SDK sign-in. I told it to pause the date-picker work and go back to P6.2. Its date-picker changes are kept on a side branch, nothing is lost.',age:12}];
+// Checks. kind 'risk' is held for you, so it counts as needing you. The rest are things I already did, for you to look over.
+let checks=[
+ {id:'c4',th:'t4',kind:'lost',p:'rv-routing',sess:'RV:Trip planner review',t:'The Route B duration bug you mentioned Monday',s:'It lost track of this one. You mentioned it in passing while it was on costs, so I haven’t chased it for you. Nothing since, and it isn’t in its plan.',acts:[['Ask it to pick it up','ask'],['Move it to its own session','move'],['Drop it','drop']]},
+ {id:'c1',th:'t6',kind:'risk',p:'rv-routing',sess:'RV:Build Flow',t:'Deploy #267? It deletes trips older than 90 days',s:'Retention goes from 365 to 90 days, which purges old trips on deploy. Merging is your standing rule, so it’s merged. Deleting data isn’t, so the deploy waits for you.',dflt:'The deploy keeps waiting. Nothing is deleted.',acts:[['Keep 365 days','keep'],['Deploy and delete old trips','deploy',1]],diff:true,at:'00:41'},
+ {id:'c2',kind:'guess',p:'shop-site',sess:'Marketing: SEO ranking',t:'I guessed your “quick respoinse” was a typo',s:'I told it to finish the compare.json change and push to draft #715. It’s reversible and private, but it was a guess.',acts:[['Right guess','ok'],['Wrong, undo it','undo'],['Wrong, leave it','leave']],at:'00:47'},
+ {id:'c3',rid:'r5',kind:'rule',p:'shop-app',sess:'BS:Billable Tasks',t:'Older tickets follow decisions you just made',s:'I adopted this as a rule. You answered this way 3 times (SHOP-1408, SHOP-1390, SHOP-1322), so I’ll stop asking. You can undo this.',acts:[['Keep the rule','ok'],['Undo, keep asking','unrule']],at:'00:26'},
+];
+// Threads: every separate thing a session is doing or was asked to do, with its status and evidence.
+const ST={done:'Done',working:'Working',you:'Waiting on you',todo:'Not started',paused:'Paused',lost:'Lost track'};
+let threads=[
+ {id:'t1',sess:'RV:Trip planner review',p:'rv-routing',t:'Cost per leg: fuel and campsites',st:'done',ev:'step 4, committed 06:55'},
+ {id:'t2',sess:'RV:Trip planner review',p:'rv-routing',t:'How to price ferries',st:'you',ev:'needs your answer by step 6'},
+ {id:'t3',sess:'RV:Trip planner review',p:'rv-routing',t:'Elevation profile per leg',st:'working',ev:'step 5 of 9'},
+ {id:'t4',sess:'RV:Trip planner review',p:'rv-routing',t:'Bug: Route B shows the wrong duration',st:'lost',ev:'you mentioned it Mon 10:02; nothing since, and it isn’t in its plan'},
+ {id:'t5',sess:'RV:Trip planner review',p:'rv-routing',t:'Mock: show cost per day as well as total',st:'todo',ev:'from your comment on version 3'},
+ {id:'t6',sess:'RV:Build Flow',p:'rv-routing',t:'Retention purge (#267)',st:'you',ev:'merged 00:40; the deploy waits for you because it deletes data'},
+ {id:'t7',sess:'RV:Build Flow',p:'rv-routing',t:'Bug: GPX export uses UTC instead of local time',st:'working',lbl:'Picked up again',ev:'you asked Sat and it moved on to the purge. I asked at 06:10; it has picked it back up.'},
+ {id:'t8',sess:'RV:Build Flow',p:'rv-routing',t:'Speed up route build on CI',st:'done',ev:'#262, 8 min → 3 min'},
+ {id:'t9',sess:'Stack:wasm web framework rebuild admin',p:'shop-app',t:'P6.2 SDK sign-in',st:'working',ev:'back on it after the drift check'},
+ {id:'t10',sess:'Stack:wasm web framework rebuild admin',p:'shop-app',t:'P5 Sentry kiosk',st:'done',ev:'committed yesterday'},
+ {id:'t11',sess:'Stack:wasm web framework rebuild admin',p:'shop-app',t:'Date picker rewrite',st:'paused',ev:'off plan; kept on a side branch'},
+ {id:'t12',sess:'Infra:router OS Server',p:'homelab',t:'DNS forwarder on the home side',st:'done',ev:'answers on 10.0.0.2 and .121'},
+ {id:'t13',sess:'Infra:router OS Server',p:'homelab',t:'DNS rule on the remote site',st:'you',ev:'only you can reach that console'},
+ {id:'t14',sess:'Fix SSH Keys and Security Audit',p:'shop-app',t:'Security audit',st:'done',ev:'finished; the old CI keys are still registered'},
+ {id:'t15',sess:'Fix SSH Keys and Security Audit',p:'shop-app',t:'Rotate the old CI keys',st:'you',ev:'needs the keyboard re-paired and one command, before Sunday'},
+ {id:'t16',sess:'Marketing: blog astro next layer',p:'shop-site',t:'Footer link and date format (#717)',st:'done',ev:'both done, preview updated'},
+ {id:'t17',sess:'Marketing: blog astro next layer',p:'shop-site',t:'Reply to the reviewer on #717',st:'you',ev:'draft waiting for your OK'},
+ {id:'t18',sess:'Marketing: SEO ranking',p:'shop-site',t:'compare.json change',st:'working',ev:'pushing to draft #715'},
+ {id:'t19',sess:'BS:Billable Tasks',p:'shop-app',t:'Older tickets: SHOP-1408, SHOP-1390, SHOP-1322',st:'done',ev:'all three follow your latest decision'},
+ {id:'t20',sess:'BS:Billable Tasks',p:'shop-app',t:'T1',st:'working',ev:'building'},
+ {id:'t21',sess:'Stack:Dev:Request a training ride',p:'shop-app',t:'Round 3 review fixes',st:'working',ev:'CI running, 12 checks pending'},
+ {id:'t22',sess:'Releasing: routered editor',p:'shop-app',t:'Release 2.39.4',st:'done',ev:'live at 02:10'},
+ {id:'t23',sess:'Pooltime:Cluster',p:'pooltime',t:'Merge queue: #81 #83 #84 #88',st:'working',ev:'watch re-armed at 00:31'},
+ {id:'t24',sess:'Pooltime:Assistant brainstorm',p:'pooltime',t:'Assistant prototype',st:'working',ev:'on v8'},
+];
+const TORD={you:0,lost:1,working:2,paused:3,todo:4,done:5};
+let sessions=[
+ {p:'shop-app',n:'Stack:wasm web framework rebuild admin',s:'Back on P6.2 SDK sign-in',st:'working'},
+ {p:'shop-app',n:'Stack:Dev:Request a training ride',s:'Round 3 CI running. I answered “re-run QA?”',st:'working'},
+ {p:'shop-app',n:'BS:Billable Tasks',s:'T1 building',st:'working'},
+ {p:'shop-app',n:'Fix SSH Keys and Security Audit',s:'Waiting on you: keyboard + one command',st:'blocked'},
+ {p:'shop-app',n:'Releasing: routered editor',s:'2.39.4 live',st:'finished 02:10'},
+ {p:'rv-routing',n:'RV:Trip planner review',s:'Step 5 of 9. Needs your ferry answer at step 6',st:'working'},
+ {p:'rv-routing',n:'RV:Build Flow',s:'Back on the GPX timezone bug. The #267 deploy is held for you',st:'working'},
+ {p:'pooltime',n:'Pooltime:Cluster',s:'Merge queue: #81 #83 #84 #88',st:'working'},
+ {p:'pooltime',n:'Pooltime:Assistant brainstorm',s:'Prototype v8',st:'working'},
+ {p:'shop-site',n:'Marketing: SEO ranking',s:'Pushing compare.json to draft #715',st:'working'},
+ {p:'shop-site',n:'Marketing: blog astro next layer',s:'Draft reply waiting for your OK',st:'idle'},
+ {p:'homelab',n:'Infra:router OS Server',s:'Waiting on you: remote console',st:'blocked'},
+];
+// A few recent lines per session: s = the session, a = the assistant for you, y = you. Third value marks the ask.
+const HIST={
+ 'RV:Trip planner review':[['s','Step 4 done: fuel and campsite costs per leg.'],['s','Should ferries count as drivable legs in the cost estimate?',1],['s','Moving on to step 5 (elevation) while I wait.']],
+ 'Infra:router OS Server':[['s','The home side is done. The forwarder answers on 10.0.0.2 and .121.'],['s','I can’t reach the remote site’s console. Can you add the DNS rule there?',1],['s','Paused until that’s in.']],
+ 'Fix SSH Keys and Security Audit':[['s','Audit finished. The old CI keys are still registered.'],['s','Touch ID isn’t responding, and I need the admin:public_key scope to rotate them. Can you re-pair the keyboard and run the command?',1]],
+ 'Marketing: blog astro next layer':[['s','The reviewer on #717 asked for the footer link to move and the date format fixed. Both done, preview updated.'],['a','Drafted a reply for you to OK.',1]],
+ 'Stack:wasm web framework rebuild admin':[['s','Rewriting ui/datepicker/* for the new SDK types.'],['a','That’s outside P6. Park the date-picker work on a side branch and go back to P6.2 SDK sign-in.',1],['s','Parked. Back on P6.2 SDK sign-in.']],
+ 'RV:Build Flow':[['s','#267 is green. Ready to merge and deploy.'],['a','Merge it. Hold the deploy: it purges trips older than 90 days.',1],['s','Merged. The deploy is waiting.'],['a','Is the GPX timezone bug fixed?'],['s','No. I dropped it when I moved on to the purge. Picking it back up now.']],
+ 'Marketing: SEO ranking':[['y','quick respoinse'],['a','Finish the compare.json change and push it to draft #715.',1],['s','Pushing compare.json to draft #715.']],
+ 'BS:Billable Tasks':[['s','SHOP-1322 predates the decision you just made. Same default?'],['a','Yes, same default. Start T1.',1],['s','T1 building.']],
+ 'Stack:Dev:Request a training ride':[['s','CI is running on round 3. QA passed on staging last round. Should I re-run the full QA pass?'],['a','Yes, re-run it, then merge if green.'],['s','gh pr checks 4199: 12 pending']],
+};
+let said={};
+const MOCK={sess:'RV:Trip planner review',name:'Trip planning flow'};
+let mockSeen=false;
+let ideas=[
+ {id:'i1',p:'rv-routing',src:'RV:Trip planner review',quote:'Overlay fuel prices along the route',when:'today 06:52',st:'spotted'},
+ {id:'i2',p:'pooltime',src:'Pooltime:Cluster',quote:'A pool-almost-full banner in the app',when:'today 00:31',st:'spotted'},
+ {id:'i3',p:'shop-app',src:'BS:Billable Tasks',quote:'Auto-close Linear tickets when their PR merges',when:'yesterday 16:20',st:'filed',tr:'SHOP-2051',auto:true},
+ {id:'i4',p:'pooltime',src:'you',quote:'Assistant that runs everything',when:'yesterday',st:'building'},
+];
+// rule = a rule id. ck = the check that is still open on this entry, if any.
+let activity=[
+ {d:'Today',tm:'07:28',k:'drift',ck:'d1',p:'shop-app',sess:'Stack:wasm web framework rebuild admin',t:'Paused off-plan date-picker work and sent it back to P6.2',why:'Drift check: 35 min on files outside the plan',rule:'r7'},
+ {d:'Today',tm:'06:58',k:'auto',p:'shop-app',sess:'Stack:Dev:Request a training ride',t:'Answered “re-run QA?”: yes, then merge if green',why:'You said yes to this 4 times out of 4',rule:'r3'},
+ {d:'Today',tm:'06:10',k:'auto',p:'rv-routing',sess:'RV:Build Flow',t:'Followed up on the GPX timezone bug it had dropped',why:'You asked for it on Saturday. It moved on to the purge and never came back to it.',rule:'r10'},
+ {d:'Today',tm:'00:47',k:'auto',ck:'c2',p:'shop-site',sess:'Marketing: SEO ranking',t:'Guessed a typo and told it to finish and push the draft',why:'Medium confidence; reversible and private'},
+ {d:'Today',tm:'00:41',k:'held',ck:'c1',p:'rv-routing',sess:'RV:Build Flow',t:'Merged #267 but held the deploy because it deletes data',why:'Hard limit: deleting data always goes to you, merges don’t',rule:'r9'},
+ {d:'Today',tm:'00:31',k:'auto',p:'pooltime',sess:'Pooltime:Cluster',t:'Re-armed the merge-queue watch',why:'Never-ask rule',rule:'r4'},
+ {d:'Today',tm:'00:26',k:'rule',ck:'c3',p:'shop-app',sess:'BS:Billable Tasks',t:'Adopted a rule: older tickets follow your latest decision',why:'3 matching answers, no corrections',rule:'r5'},
+ {d:'Today',tm:'00:20',k:'rule',p:'All',sess:'—',t:'Merged 2 overlapping rules about CI watches into one',why:'They said the same thing for different repos',rule:'r4'},
+ {d:'Yesterday',tm:'18:05',k:'correction',p:'pooltime',sess:'Pooltime:Cluster',t:'You corrected me: “don’t merge pooltime PRs while a release PR is open”',why:'I had merged #79 right after release PR #78, which put its changelog in the wrong section. #79 was reverted in #80.',before:'Merge my own PRs once CI is green',after:'Merge my own PRs once CI is green, except while a release PR is open (pooltime)',rule:'r2'},
+ {d:'Yesterday',tm:'16:20',k:'auto',p:'shop-app',sess:'BS:Billable Tasks',t:'Filed a spotted idea to the backlog as SHOP-2051',why:'You filed the last 5 ideas from shop-app',rule:'r6'},
+ {d:'Yesterday',tm:'15:40',k:'you',me:true,p:'shop-app',sess:'BS:Billable Tasks',t:'You replied in your own words: “same default, and start T1”',why:'Counted toward the older-tickets rule (3rd matching answer)',rule:'r5'},
+];
+activity.forEach((a,i)=>a.id='a'+i);
+let rules=[
+ {id:'r1',sc:'All personal repos',t:'Merge my own PRs once CI is green',ev:'You said yes 14 times, never corrected · since 12 Nov',used:'used 3 times this week'},
+ {id:'r2',sc:'pooltime',t:'Don’t merge while a release PR is open',ev:'Your correction, yesterday',used:'new'},
+ {id:'r3',sc:'All',t:'Re-run checks without asking',ev:'You said yes 4 times out of 4',used:'used today'},
+ {id:'r4',sc:'All',t:'Re-arm CI and merge-queue watches',ev:'You said yes 9 times out of 9',used:'used today'},
+ {id:'r5',sc:'shop-app',t:'Older tickets follow decisions I just made',ev:'3 matching answers · adopted today',used:'new'},
+ {id:'r6',sc:'shop-app',t:'shop-app ideas → its Linear backlog',ev:'You filed 5 out of 5',used:'used yesterday'},
+ {id:'r7',sc:'All',t:'Nudge sessions back after 30+ min off plan',ev:'Default, keep or change it',used:'used today'},
+ {id:'r10',sc:'All',t:'Follow up when a session drops something I asked for',ev:'Default, keep or change it',used:'used today'},
+ {id:'r8',sc:'All',t:'Contacting people: draft, never send',ev:'',lock:true},
+ {id:'r9',sc:'All',t:'Money, going public, secrets, deleting data: always ask',ev:'',lock:true},
+];
+let pins=[{el:'avoid',t:'Make “Avoid ferries” a toggle right here, not in settings',st:'done',r:'Done in v3, moved into the route card',v:2},{el:'total',t:'Show cost per day as well as the total',st:'open',v:3}];
+
+// ---- everything hangs off its session ----
+const si=n=>sessions.findIndex(s=>s.n===n);
+const th=id=>threads.find(t=>t.id===id);
+const setT=(id,o)=>{const t=th(id);if(t)Object.assign(t,o)};
+const rl=id=>rules.find(r=>r.id===id);
+const of=n=>{const C=checks.filter(x=>x.sess===n);return {N:needs.filter(x=>x.sess===n&&!x.snz),Z:needs.filter(x=>x.sess===n&&x.snz),O:oks.filter(x=>x.sess===n),R:C.filter(c=>c.kind==='risk'),D:drift.filter(x=>x.sess===n),C:C.filter(c=>c.kind!=='risk')}};
+// What you have to act on, soonest first: the urgent thing, held risk, deadlines, drafts, no deadline.
+const pri=x=>x.hot?0:x.kind==='risk'?1:x.draft1?3:x.urg==='No deadline'?4:2;
+const yours=n=>{const o=of(n);return [...o.N,...o.R,...o.O].sort((a,b)=>pri(a)-pri(b))};
+const CORD={lost:0,drift:1,guess:2,rule:3};
+const toCheck=n=>{const o=of(n);return [...o.C,...o.D].sort((a,b)=>CORD[a.kind]-CORD[b.kind])};
+const state=n=>yours(n).length?'needs':toCheck(n).length?'check':'';
+const needing=p=>sessions.filter(s=>(!p||s.p===p)&&state(s.n)==='needs');
+const lostIn=p=>threads.filter(t=>t.st==='lost'&&(!p||t.p===p)).length;
+const isOpen=id=>id&&[...checks,...drift].some(c=>c.id===id);
+const WORDS=['No','One','Two','Three','Four','Five','Six','Seven','Eight','Nine'];
+const say=n=>n?`${WORDS[n]||n} session${n===1?' needs':'s need'} you`:'Nothing needs you';
+const plural=(n,w)=>`${n} ${w}${n===1?'':'s'}`;
+const list=a=>a.length>1?a.slice(0,-1).join(', ')+' and '+a[a.length-1]:a.join('');
+const short=s=>s.length>26?s.slice(0,25)+'…':s;
+const meta=(a,b,r='')=>`<div class="meta"><span>${[a,b].filter(v=>v&&v!=='—').join(' · ')}</span>${r}</div>`;
+const KIND={risk:'Deletes data',guess:'Guess',rule:'New rule',drift:'Off plan',lost:'Lost track'};
+const isSel=(k,id)=>pane&&pane.kind===k&&pane.id===id;
+
+function nav(){
+ const cur=view==='artview'?artPrev.view:view,n=needing().length;
+ const V=[['today','Today',n],['projects','Projects',0],['ideas','Ideas',0],['activity','Activity',0],['rules','Rules',0]];
+ $('#nav').innerHTML=V.map(([k,l,c])=>`<a class="${cur===k?'on':''}" data-choice="nav:${k}" onclick="go('${k}')">${l}${c?`<span class="c">${c}</span>`:''}</a>`).join('');
+ $('#projnav').innerHTML=Object.keys(PROJ).map(p=>{const c=needing(p).length;return `<a class="${cur==='project'&&proj===p?'on':''}" data-choice="proj:${p}" onclick="openProject('${p}')">${p}${c?`<span class="c">${c}</span>`:''}</a>`}).join('');
+ const T=[['today','Today',n],['projects','Projects',0],['ideas','Ideas',0],['activity','Activity',0],['more','More',0]];
+ const tab=cur==='project'?'projects':cur==='rules'?'more':cur;
+ $('#mtabs').innerHTML=T.map(([k,l,c])=>`<a class="${tab===k?'on':''}" data-choice="tab:${k}" onclick="go('${k}')">${l}${c?`<span class="c">${c}</span>`:''}</a>`).join('');
+}
+function go(k){view=k;proj=null;arule=null;send({type:'nav',view:k});closeD();render();$('#main').scrollTop=0;scrollTo(0,0)}
+function openProject(p){proj=p;view='project';tick('proj');send({type:'nav',view:'project',proj:p});closeD();render();$('#main').scrollTop=0;scrollTo(0,0)}
+function closeD(){pane=null;$('#detail').innerHTML='';$('#detail').classList.remove('open');$('#app').classList.remove('paned')}
+function shut(){closeD();render()}
+function refresh(){renderPane();render()}
+function setAsst(on){asstOn=on;document.querySelectorAll('.sw').forEach(s=>s.checked=on);toast(on?'Answering for you again':'Paused. I’ll watch and hold, and won’t reply.');if(view==='today')render()}
+const dtop=`<div class="dtop"><button class="txt back" onclick="shut()">‹ Back</button><button class="txt close" onclick="shut()">Close</button></div>`;
+
+// ---- lists ----
+// A thread row. In a project it opens its session. "Ask about it" shows only where no check block already offers it.
+function threadRow(x,inProject){const lost=x.st==='lost',i=si(x.sess);
+ return `<div class="row ${inProject?'hit':''}" ${inProject?`data-choice="thread:${x.id}" onclick="openSession(${i})"`:''}><span class="k ${lost?'lost':x.st==='you'?'you':''}">${x.lbl||ST[x.st]}</span><span class="x">${x.t}<span class="sub">${inProject?x.sess+' · ':''}${x.ev}</span></span>${lost&&(inProject||!checks.some(c=>c.th===x.id))?`<a class="r act" data-choice="followup:${x.id}" onclick="event.stopPropagation();followUp('${x.id}')">Ask about it</a>`:''}</div>`}
+function needRow(s){const Y=yours(s.n),x=Y[0],i=sessions.indexOf(s),c=toCheck(s.n).length;
+ const also=[Y.length>1?`${Y.length-1} more waiting on you`:'',c?`${plural(c,'thing')} to check`:'',s.n===MOCK.sess&&!mockSeen?'a new mock version':''].filter(Boolean);
+ const r=x.hot?`<span class="urgent">${x.urg}</span>`:x.kind==='risk'?`<span><span class="risk">Deletes data</span> · held since ${x.at}</span>`:`<span>${x.draft1?'Draft waiting for your OK':x.urg}</span>`;
+ return `<div class="item hit ${isSel('session',i)?'sel':''}" data-choice="session:${s.n}" onclick="openSession(${i})">${meta(s.p,s.n,r)}<div class="q">${x.t}</div>${also.length?`<div class="also">Also here: ${list(also)}.</div>`:''}</div>`}
+// One row per thing to check, even when its session also needs you, so none of them hides behind a bigger question.
+function checkRow(x){const i=si(x.sess);
+ return `<div class="row hit ${isSel('session',i)?'sel':''}" data-choice="check:${x.id}" onclick="openSession(${i})"><span class="k ${x.kind==='lost'?'lost':''}">${KIND[x.kind]}</span><span class="x">${x.t}<span class="sub mshow">${x.sess}</span></span><span class="r mhide">${short(x.sess)}</span></div>`}
+const rank=s=>({needs:0,check:1}[state(s.n)]??(s.st==='working'?2:s.st.startsWith('finished')?4:3));
+function sessRow(s,plain){const i=sessions.indexOf(s),st=state(s.n),x=yours(s.n)[0]||toCheck(s.n)[0];
+ return `<div class="row hit ${isSel('session',i)?'sel':''}" data-choice="session:${s.n}" onclick="openSession(${i})"><span class="x one">${s.n}<small>${x&&!plain?x.t:s.s}</small></span><span class="r ${st==='needs'?'you':''}">${st==='needs'?'needs you':st==='check'?'to check':s.st}</span></div>`}
+function ideaRow(x){return `<div class="row hit ${isSel('idea',x.id)?'sel':''}" data-choice="idea:${x.id}" onclick="pick('idea','${x.id}')"><span class="x">${x.quote}</span><span class="r">${x.tr?x.tr+' · ':''}${x.src==='you'?'from you':short(x.src)}</span></div>`}
+function actRow(a){const o=isOpen(a.ck);return `<div class="row hit ${isSel('act',a.id)?'sel':''}" data-choice="act:${a.id}" onclick="pick('act','${a.id}')"><span class="tm">${a.tm}</span><span class="x">${a.t}${o?`<small class="${a.k==='held'?'urgent':''}">${a.k==='held'?'needs you':'to check'}</small>`:''}</span>${proj?'':`<span class="r mhide">${a.p}</span>`}</div>`}
+const disc=(k,label,body)=>`<div class="disc ${shown[k]?'on':''}"><a class="dh" data-choice="toggle:${k}" onclick="shown['${k}']=!shown['${k}'];refresh()"><span class="chev">›</span>${label}</a>${shown[k]?`<div class="db">${body}</div>`:''}</div>`;
+
+function render(){nav();let h='';
+ if(view==='today'){
+  const N=needing().sort((a,b)=>pri(yours(a.n)[0])-pri(yours(b.n)[0])),C=[...checks.filter(c=>c.kind!=='risk'),...drift].sort((a,b)=>CORD[a.kind]-CORD[b.kind]),
+   Z=needs.filter(n=>n.snz),W=sessions.filter(s=>s.st==='working').length,F=sessions.filter(s=>s.st.startsWith('finished')).length,sp=ideas.filter(i=>i.st==='spotted'),done=activity.filter(a=>a.d==='Today'&&!a.me).length;
+  h+=`<h1>${say(N.length)}</h1><div class="lede">${asstOn?`I handled <a class="lk" data-choice="today:handled" onclick="go('activity')">${plural(done,'thing')}</a> since you last looked at 23:40.`:`<span class="paused">I’m paused: watching and holding, not replying.</span> <a class="lk" onclick="setAsst(true)">Turn me back on</a>`}</div>`;
+  if(N.length)h+=`<div class="items">${N.map(needRow).join('')}</div>`;
+  if(C.length)h+=`<div class="lab">To check when you have a minute. Nothing here is blocked.</div>${C.map(checkRow).join('')}`;
+  h+=`<div class="discs">${Z.length?disc('snz',`${plural(Z.length,'question')} snoozed`,Z.map(x=>`<div class="row hit" data-choice="snoozed:${x.id}" onclick="openSession(${si(x.sess)})"><span class="x">${x.t}<span class="sub">${x.sess}</span></span><span class="r">back ${x.snz}</span></div>`).join('')):''}${disc('sess',`All ${sessions.length} sessions: ${W} working${F?`, ${F} finished overnight`:''}`,[...sessions].sort((a,b)=>rank(a)-rank(b)).map(s=>sessRow(s,true)).join(''))}${sp.length?disc('ideas',`${plural(sp.length,'idea')} spotted in sessions`,sp.map(ideaRow).join('')):''}</div>`;
+ }
+ if(view==='projects'){
+  h+=`<h1>Projects</h1><div class="items">`+Object.entries(PROJ).map(([p,v])=>{const n=needing(p).length,l=lostIn(p),w=sessions.filter(x=>x.p===p&&x.st==='working').length,top=[n?`<span class="urgent">${n===1?'1 session needs you':n+' sessions need you'}</span>`:'',l?`<span class="risk">${l} lost track</span>`:''].filter(Boolean).join(' · ');return `<div class="item hit" data-choice="proj:${p}" onclick="openProject('${p}')"><div class="row" style="padding:0"><span class="x"><b style="font-weight:600">${p}</b><span class="sub">${v.goal}</span></span><span class="r" style="text-align:right">${top?top+'<br>':''}${v.plan}% of plan · ${w} working</span></div></div>`}).join('')+`</div>`;
+ }
+ if(view==='project'){const v=PROJ[proj],S=sessions.filter(s=>s.p===proj).sort((a,b)=>rank(a)-rank(b)),I=ideas.filter(i=>i.p===proj),A=activity.filter(a=>a.p===proj);
+  h+=`<div class="head"><h1>${proj}</h1><button data-choice="newsession" onclick="toast('New session in ${proj}')">New session</button></div><div class="lede">${v.goal}</div>
+  <div class="row" style="margin-top:10px"><div class="bar" style="width:180px;align-self:center"><i style="width:${v.plan}%"></i></div><span class="r">${v.plan}% of plan · tracked in ${proj==='shop-app'?'Linear (SHOP)':'GitHub issues'}</span></div>
+  <div class="lab">Sessions</div>`+S.map(s=>sessRow(s)).join('');
+  const PT=threads.filter(t=>t.p===proj).sort((a,b)=>TORD[a.st]-TORD[b.st]),PD=PT.filter(t=>t.st==='done'),PO=PT.filter(t=>t.st!=='done');
+  if(PT.length){const lost=lostIn(proj);h+=`<div class="lab split"><span>Everything asked or started in ${proj}</span><span>${lost?`<span class="lostc">${lost} lost track</span> · `:''}${PD.length} of ${PT.length} done</span></div>`+(PO.length?PO.map(t=>threadRow(t,true)).join(''):`<div class="p" style="padding:7px 0">Nothing open.</div>`)+(PD.length?`<div class="discs tight">${disc('pdone',`${PD.length} done`,PD.map(t=>threadRow(t,true)).join(''))}</div>`:'')}
+  if(I.length)h+=`<div class="lab">Ideas</div>`+I.map(ideaRow).join('');
+  if(A.length)h+=`<div class="discs">${disc('pact',`Activity in ${proj} · ${A.length}`,A.map(actRow).join(''))}</div>`;
+ }
+ if(view==='ideas'){
+  h+=`<div class="head"><h1>Ideas</h1><input style="width:190px" placeholder="Search" oninput="iq=this.value.toLowerCase();renderIdeas()" value="${iq}"></div>
+  <div class="composer wrap" style="margin-top:22px"><input id="ideaIn" placeholder="New idea. One line is enough."><select id="ideaP" title="Project">${Object.keys(PROJ).map(p=>`<option ${p==='pooltime'?'selected':''}>${p}</option>`).join('')}</select><button class="pri" data-choice="idea:build" onclick="newIdea('building')">Build it</button><button data-choice="idea:jot" onclick="newIdea('filed')">File it</button></div><div class="small" style="margin-top:6px">Build it starts a session now. File it puts it in that project’s backlog.</div><div id="il"></div>`;
+ }
+ if(view==='artview')h=artView();
+ if(view==='activity'){const R=arule&&rl(arule);
+  h+=`<h1>Activity</h1>`+(R?`<div class="lede">Where I used “${R.t}”. <a class="lk" data-choice="act:clear" onclick="arule=null;render()">Show everything</a></div>`:`<div class="tabs">${[['all','All'],['auto','Done for you'],['held','Held for you'],['drift','Drift checks'],['rule','Rule changes'],['correction','Your corrections'],['you','Your replies']].map(([k,l])=>`<a class="${af===k?'on':''}" data-choice="af:${k}" onclick="af='${k}';render()">${l}</a>`).join('')}</div>`);
+  let lastD='';const L=activity.filter(a=>R?a.rule===arule:af==='all'||a.k===af);L.forEach(a=>{if(a.d!==lastD){h+=`<div class="day">${a.d}${a.d==='Today'?' · since you last looked at 23:40':''}</div>`;lastD=a.d}h+=actRow(a)});if(!L.length)h+=`<div class="lede" style="margin-top:24px">Nothing ${R?'since yesterday morning':'of that kind yet'}.</div>`;
+  h+=`<div class="foot"><a class="small" data-choice="act:earlier" onclick="toast('Loads older activity')">Earlier</a></div>`;
+ }
+ if(view==='rules'){
+  h+=`<div class="head"><h1>Rules</h1><input style="width:190px" placeholder="Find a rule" oninput="rq=this.value.toLowerCase();renderRules()" value="${rq}"></div><div class="lede">What I do without asking, and what I never do. Open one to change it.</div><div id="rl"></div>`;
+ }
+ if(view==='more'){h+=`<h1>More</h1><div class="items">`+[['rules','Rules'],['chat','Chat'],['pool','Pool']].map(([k,l])=>`<div class="item hit" data-choice="more:${k}" onclick="${k==='rules'?`go('rules')`:`toast('Opens the existing ${l} screen')`}">${l}</div>`).join('')+`</div>${asstBody()}`}
+ $('#main').innerHTML=view==='artview'?h:`<div class="col">${h}</div>`;
+ if(view==='rules')renderRules();if(view==='ideas')renderIdeas();if(view==='artview')setTimeout(placePins,30);
+}
+function renderIdeas(){$('#il').innerHTML=[['spotted','Spotted in sessions'],['building','Building'],['filed','In a backlog']].map(([st,lbl])=>{const l=ideas.filter(i=>i.st===st&&(!iq||i.quote.toLowerCase().includes(iq)));return l.length?`<div class="lab">${lbl}</div>`+l.map(ideaRow).join(''):''}).join('')||`<div class="lede" style="margin-top:24px">No ideas match.</div>`}
+const grp=r=>r.lock?'Hard limits. I always ask, and can’t learn these away.':r.sc==='All'?'All projects':r.sc;
+function renderRules(){const l=rules.filter(r=>!rq||(r.t+r.sc).toLowerCase().includes(rq));const w=g=>g.startsWith('Hard')?3:g==='All projects'?0:g.startsWith('All')?1:2;
+ const sc=[...new Set(l.map(grp))].sort((a,b)=>w(a)-w(b)||a.localeCompare(b));
+ $('#rl').innerHTML=sc.map(s=>`<div class="lab">${s}</div>`+l.filter(r=>grp(r)===s).map(r=>`<div class="row hit ${isSel('rule',r.id)?'sel':''}" data-choice="rule:${r.id}" onclick="pick('rule','${r.id}')"><span class="x">${r.t}</span><span class="r">${r.lock?'always':checks.some(c=>c.rid===r.id)?'new · to check':r.used}</span></div>`).join('')).join('')||`<div class="lede" style="margin-top:24px">No rules match.</div>`}
+function asstBody(){return `<div class="dl">Assistant</div><label class="row" style="justify-content:space-between;cursor:pointer">Answering for you <input type="checkbox" class="sw" ${asstOn?'checked':''} data-choice="assistant:onoff" onchange="setAsst(this.checked)"></label>
+ <div class="p">When it’s off I still watch and hold things for you. I don’t reply to any session.</div>
+ <div class="dl">Spend this week</div><div>6% of the pool. Allowed up to 15%.</div><div class="bar" style="margin:8px 0;max-width:260px"><i style="width:40%"></i></div><div class="p">The pool is fine until Friday.</div>
+ <div class="dl">Pushes</div><div>On, for sessions that need you and for deadlines.</div>`}
+
+// ---- the right-hand pane: a session, or a log entry, rule or idea ----
+function pick(kind,id){pane={kind,id};refresh();const d=$('#detail .dscroll');if(d)d.scrollTop=0}
+function openSession(i){if(i<0)return;send({type:'session',name:sessions[i].n});pick('session',i)}
+function renderPane(){const D=$('#detail');if(!pane){D.innerHTML='';D.classList.remove('open');$('#app').classList.remove('paned');return}
+ const {kind,id}=pane,old=$('#detail .dscroll'),top=old?old.scrollTop:0;let h='',bar='';
+ if(kind==='session'){[h,bar]=sessionPane(id)}
+ if(kind==='idea'){const x=ideas.find(n=>n.id===id);if(!x)return closeD();const s=si(x.src);h+=`${meta(projLink(x.p),x.when)}<h3>${x.quote}</h3>
+  <div class="p">${s>=0?`Came up in <a class="lk" data-choice="idea:session" onclick="openSession(${s})">${x.src}</a>.`:'From you.'} ${x.st==='filed'?`In the backlog as <a class="lk" onclick="toast('Opens ${x.tr} in the tracker')">${x.tr}</a>.${x.auto?' Filed for you by the rule “shop-app ideas → its Linear backlog”.':''}`:x.st==='building'?'Being built.':''}</div>
+  ${x.st==='spotted'?`<div class="quote" style="margin-top:14px">…cost per leg is done. Later we could ${x.quote.toLowerCase()}, but that’s out of scope for now. Moving on…</div>${ideaBtns(x)}`:''}
+  <div class="composer" style="margin-top:18px"><input placeholder="Change, narrow or merge it"><button onclick="toast('Noted on the idea')">Send</button></div>`}
+ if(kind==='act'){const a=activity.find(v=>v.id===id);if(!a)return closeD();const r=rl(a.rule),s=si(a.sess),o=isOpen(a.ck);h+=`${meta(a.p==='All'?'All projects':projLink(a.p),a.sess,`<span>${a.d} ${a.tm}</span>`)}<h3>${a.t}</h3>
+  <dl class="why"><dt>Why</dt><dd>${a.why}</dd>${a.before?`<dt>Rule before</dt><dd>${a.before}</dd><dt>Rule after</dt><dd style="color:var(--text)">${a.after}</dd>`:''}${r?`<dt>Rule</dt><dd><a class="lk" data-choice="act:rule" onclick="openRule('${r.id}')">${r.t}</a></dd>`:''}</dl>
+  ${a.me||a.k==='correction'||(a.k==='rule'&&!a.ck)?'':o?`<div class="p" style="margin-top:20px">${a.k==='held'?'<span class="urgent">This is still waiting for your decision.</span>':'You haven’t looked this over yet.'} The choices are in the session, next to its history.</div><div class="btns"><button class="pri" data-choice="act:open" onclick="openSession(${s})">Open ${a.sess}</button></div>`:a.ck?`<div class="p" style="margin-top:20px">You’ve dealt with this one.</div>`:`<div class="btns" style="margin-top:20px"><button data-choice="act:fine" onclick="toast('Noted')">Fine</button><button data-choice="act:undo" onclick="toast('Undoing it in the session. I’ll ask next time.')">Wrong, undo it</button><button data-choice="act:leave" onclick="toast('Recorded. I’ll ask next time.')">Wrong, leave it</button></div><div class="composer"><input placeholder="What should it have done?"><button onclick="toast('Recorded')">Send</button></div>`}
+  ${s>=0&&!o?`<div class="foot"><a class="lk" onclick="openSession(${s})">Open ${a.sess}</a></div>`:''}`;if(o)tick('act')}
+ if(kind==='rule'){const r=rl(id);if(!r)return closeD();const c=checks.find(c=>c.rid===r.id),n=activity.filter(a=>a.rule===r.id).length;h+=`${meta(grp(r).split('.')[0])}<h3>${r.t}</h3>${r.lock?'<div class="p">A hard limit. I can’t learn this away, and it can’t be edited here.</div>':`<div class="p">${r.ev}${r.used==='new'?'':' · '+r.used}</div>
+  ${c?`<div class="p" style="margin-top:8px">I adopted this by myself today and you haven’t confirmed it. <a class="lk" data-choice="rule:check" onclick="openSession(${si(c.sess)})">Check it in ${c.sess}</a></div>`:''}
+  <div class="dl">Edit</div><textarea id="redit">${r.t}</textarea><div class="btns"><button class="pri" data-choice="rule:save" onclick="saveRule('${r.id}')">Save</button><button class="txt danger" data-choice="rule:remove" onclick="removeRule('${r.id}')">Remove</button></div>
+  <div class="composer" style="margin-top:18px"><input placeholder="Or tell me how to change it"><button data-choice="rule:feedback" onclick="toast('Got it. The new wording will show in Activity.')">Send</button></div>`}<div class="foot"><a class="lk" data-choice="rule:used" onclick="usedIn('${r.id}')">Where it was used${n?' · '+n+' since yesterday':''}</a></div>`}
+ if(kind==='asst'){h+=`<h3>Assistant</h3>${asstBody().replace('<div class="dl">Assistant</div>','')}`}
+ D.innerHTML=`<div class="dscroll">${dtop}${h}</div>${bar}`;D.classList.add('open');$('#app').classList.add('paned');$('#detail .dscroll').scrollTop=top;
+}
+const projLink=p=>PROJ[p]?`<a class="lk" data-choice="pane:proj:${p}" onclick="openProject('${p}')">${p}</a>`:p;
+function ideaBtns(x){return `<div class="btns"><button data-choice="idea:file:${x.id}" onclick="ideaTo('${x.id}','filed')">File to the ${x.p} backlog</button><button data-choice="idea:build:${x.id}" onclick="ideaTo('${x.id}','building')">Build it now</button><button class="txt" data-choice="idea:dismiss:${x.id}" onclick="ideaTo('${x.id}','x')">Dismiss</button></div>`}
+const DIFF=`<div class="diff">- const KEEP_DAYS = 365<br>+ const KEEP_DAYS = cfg.retentionDays ?? 90<br><span class="risk">+ await purgeOlderThan(db, KEEP_DAYS)</span></div>`;
+const checkBtns=x=>`<div class="btns">${x.acts.map(([a,k,d])=>`<button class="${d?'danger':''}" data-choice="check:${x.id}:${k}" onclick="checkAct('${x.id}','${k}')">${a}</button>`).join('')}</div>`;
+// Order in a session: what needs you, then the history you read to answer it, then what to check, then the quieter rest.
+function sessionPane(i){const s=sessions[i],n=s.n,o=of(n),Y=[],K=[];
+ o.N.forEach(x=>Y.push(`<div class="ask"><div class="q">${x.t}</div><div class="p"><span class="${x.hot?'urgent':''}">${x.urg}.</span> ${x.asked}</div>
+  ${x.steps?`<ol>${x.steps.map(t=>`<li>${t}</li>`).join('')}</ol>`:''}
+  <div class="btns">${x.sugg.map((c,j)=>`<button data-choice="chip:${x.id}:${c}" onclick="answer('${x.id}',${j})">${c}</button>`).join('')}<button class="txt" data-choice="snooze:${x.id}" onclick="snoozeMenu('${x.id}')">Snooze</button></div><div id="snz-${x.id}"></div>
+  <dl class="why"><dt>If you don’t answer</dt><dd>${x.dflt}</dd><dt>Why it came to you</dt><dd>${x.why}</dd></dl></div>`));
+ o.R.forEach(x=>Y.push(`<div class="ask"><div class="q">${x.t}</div><div class="p"><span class="risk">Deletes data.</span> ${x.s}</div>${x.diff?DIFF:''}${checkBtns(x)}
+  <dl class="why"><dt>If you don’t answer</dt><dd>${x.dflt}</dd></dl></div>`));
+ o.O.forEach(x=>Y.push(`<div class="ask"><div class="q">${x.t}</div><div class="p">Drafted ${ago(x.age)} ago. Nothing is sent until you say so.</div>
+  <textarea style="min-height:84px;margin-top:12px">${x.draft.replace(/[“”]/g,'')}</textarea><div class="btns" style="margin-top:8px"><button class="pri" data-choice="okSend:${x.id}" onclick="okSend('${x.id}')">Send it</button><button onclick="toast('Draft saved')">Save edits</button><button class="txt danger" onclick="discard('${x.id}')">Discard</button></div>
+  <dl class="why"><dt>Why it waits for you</dt><dd>${x.why}</dd></dl></div>`));
+ o.C.forEach(x=>K.push(`<div class="ask"><div class="q">${x.t}</div><div class="p">${x.s}</div>${checkBtns(x)}</div>`));
+ o.D.forEach(x=>K.push(`<div class="ask"><div class="q">${x.t}</div><div class="p">${x.s}</div>
+  <div class="btns">${[['It was intended, continue','intended'],['Keep it, file it as an idea','idea'],['Discard the date-picker work','discard']].map(([b,k])=>`<button data-choice="drift:${x.id}:${k}" onclick="driftAct('${x.id}','${k}')">${b}</button>`).join('')}</div>
+  <dl class="why"><dt>How I judged it</dt><dd>The ask and the plan say P6.2 SDK sign-in. Its last 14 tool calls only touched <code>ui/datepicker/*</code>, which the plan never mentions.</dd></dl></div>`));
+ let h=`${meta(projLink(s.p),s.st)}<h3>${n}</h3>${Y.length+K.length?'':`<div class="p">${s.s}</div>`}`;
+ const gY=Y.length?`<div class="dl you">Needs you</div>${Y.join('')}`:'',gK=K.length?`<div class="dl">To check when you have a minute</div>${K.join('')}`:'';
+ const H=[...(HIST[n]||[['s',s.s]]),...(said[n]||[])];
+ const gH=`<div class="dl split"><span>Recent history</span><a data-choice="history:earlier" onclick="toast('Opens the full transcript')">Earlier</a></div>`+H.map(([w,t,at])=>`<div class="hl ${at&&Y.length+K.length?'at':''}">${w==='s'?'':`<span class="w">${w==='a'?'For you':'You'}</span>`}${t}</div>`).join('');
+ h+=gY?gY+gH+gK:gK+gH;
+ if(o.Z.length)h+=`<div class="dl">Snoozed</div>`+o.Z.map(x=>`<div>${x.t}</div><div class="p">I’ll push once, ${x.snz}. If it gets there first: ${x.dflt.charAt(0).toLowerCase()+x.dflt.slice(1)} <a class="lk" data-choice="wake:${x.id}" onclick="wake('${x.id}')">Bring it back now</a></div>`).join('');
+ if(n===MOCK.sess){const op=pins.filter(p=>p.st==='open');h+=`<div class="dl">Mock</div><div class="row hit" style="padding-top:0" data-choice="art:a1" onclick="openMock()"><span class="x">${MOCK.name}, version ${artV}<span class="sub">${mockSeen?'':'New 12 min ago, after your comment on “Avoid ferries”. '}${op.length?plural(op.length,'comment')+' still open: '+op.map(p=>`${elName(p.el)}, “${p.t}”`).join('; ')+'.':'No open comments.'}</span></span><span class="r act">Open to comment</span></div>`}
+ const T=threads.filter(t=>t.sess===n).sort((a,b)=>TORD[a.st]-TORD[b.st]),TD=T.filter(t=>t.st==='done'),TO=T.filter(t=>t.st!=='done');
+ if(T.length){h+=`<div class="dl split"><span>Threads in this session</span><span>${TD.length} of ${T.length} done</span></div>`+(TO.length&&TD.length?TO.map(t=>threadRow(t)).join('')+`<div class="discs tight">${disc('tdone',`${TD.length} done`,TD.map(t=>threadRow(t)).join(''))}</div>`:T.map(t=>threadRow(t)).join(''))}
+ const sp=ideas.filter(x=>x.src===n&&x.st==='spotted');
+ if(sp.length)h+=`<div class="dl">${sp.length===1?'Idea':'Ideas'} it mentioned</div>`+sp.map(x=>`<div>${x.quote}</div>${ideaBtns(x).replace('class="btns"','class="btns" style="margin-top:8px"')}`).join('');
+ const bar=`<div class="dbar"><div class="composer"><input id="msg" placeholder="${o.N.length?'Answer in your own words':'Message the session'}" onkeydown="if(event.key==='Enter')say2(${i})"><button class="pri" data-choice="${o.N.length?'reply:'+o.N[0].id:'session:send'}" onclick="say2(${i})">Send</button></div>
+  <div class="ctl"><a data-choice="takeover" onclick="toast('You’re driving. I’ll stay out of this session until you hand it back.')">Take over</a><a onclick="toast('Stopped')">Stop</a><a onclick="toast('Opens rewind')">Rewind</a><a onclick="toast('Opens the session’s files')">Files</a></div></div>`;
+ return [h,bar]}
+function say2(i){const n=sessions[i].n,t=esc($('#msg').value.trim());if(!t)return $('#msg').focus();const x=of(n).N[0];if(x)return answer(x.id,t);send({type:'message',session:n,text:t});commit({p:sessions[i].p,sess:n},{lines:[['y',t]],msg:'Sent to the session'})}
+function note(n,line){(said[n]=said[n]||[]).push(line)}
+function openRule(id){go('rules');pick('rule',id)}
+function usedIn(id){go('activity');arule=id;af='all';render()}
+function saveRule(id){const r=rl(id),v=esc($('#redit').value.trim());if(!v||v===r.t)return toast('Nothing changed');commit({p:r.sc,sess:'—'},{log:`You reworded a rule: ${v}`,why:`It was “${r.t}”.`,msg:'Saved. I’ll follow the new wording from now on.'},()=>{r.t=v})}
+function removeRule(id){const r=rl(id);commit({p:r.sc,sess:'—'},{log:`You removed a rule: ${r.t}`,why:'I’ll ask again from now on.',msg:'Removed. I’ll ask again.'},()=>{rules=rules.filter(v=>v.id!==id);checks=checks.filter(c=>c.rid!==id)})}
+
+// ---- mock, reached from its session ----
+function openMock(){mockSeen=true;artPrev={view,proj};artShow=artV;view='artview';closeD();render();$('#main').scrollTop=0;scrollTo(0,0)}
+function closeMock(){view=artPrev.view;proj=artPrev.proj;render();pick('session',si(MOCK.sess))}
+function artView(){const live=artShow===artV;return `<div class="head"><h1>${MOCK.name}</h1><span class="tabs" style="margin:0;align-items:baseline">${[2,3].map(v=>`<a class="${artShow===v?'on':''}" data-choice="art:v${v}" onclick="artShow=${v};render()">v${v}</a>`).join('')}</span></div>
+ <div class="lede"><a class="lk" data-choice="art:back" onclick="closeMock()">‹ ${MOCK.sess}</a> · ${live?'Click any part to comment on it.':'Version 2, before “Avoid ferries” moved out of settings. Comments go on the latest version.'}</div>
+ <div class="artwrap"><div class="art ${live?'live':''}" id="art"><div class="scr" style="left:3%"><b>Plan a trip</b>${el('from','From: Town A')}${el('to','To: Town B')}${el('find','Find routes','btn')}</div>
+ <div class="scr" style="left:36%"><b>Route options</b>${live?el('avoid','<i class="cb"></i>Avoid ferries'):''}${el('r1','Route A · 4h 50m')}${el('r2','Route B · 5h 20m (scenic)')}</div>
+ <div class="scr" style="left:69%"><b>Cost</b>${el('fuel','Fuel $142')}${el('camp','Campsites $96')}${el('total','<b style="margin:0">Total $238</b>')}${el('book','Book','btn')}</div><div id="pinlayer"></div></div></div>
+ <div class="col"><div id="cbox"></div><div class="lab">Comments</div>${pins.map((p,i)=>`<div class="cm"><span class="num ${p.st==='done'?'done':''}">${i+1}</span><div><b style="font-weight:600">${elName(p.el)}</b> · ${p.t}<div class="p">${p.r||'On the session’s list as a thread. Not started yet.'}</div></div></div>`).join('')}</div>`}
+const el=(k,t,c='')=>`<div class="el ${c}" data-el="${k}" data-choice="el:${k}" onclick="pinEl(this)">${t}</div>`;
+function elName(e){return {from:'From',to:'To',find:'Find routes',avoid:'Avoid ferries',r1:'Route A',r2:'Route B',fuel:'Fuel',camp:'Campsites',total:'Total',book:'Book'}[e]||e}
+function placePins(){const art=$('#art');if(!art)return;const ar=art.getBoundingClientRect();$('#pinlayer').innerHTML=artShow!==artV?'':pins.map((p,i)=>{const e=art.querySelector(`[data-el="${p.el}"]`);if(!e)return'';const r=e.getBoundingClientRect();return `<div class="pin ${p.st==='done'?'done':''}" style="left:${r.right-ar.left}px;top:${r.top-ar.top}px">${i+1}</div>`}).join('')}
+function pinEl(e){if(artShow!==artV)return;const k=e.dataset.el;$('#cbox').innerHTML=`<div class="lab">Comment on “${elName(k)}”</div><div class="composer" style="margin-top:4px"><input id="cin" placeholder="What should change here?" onkeydown="if(event.key==='Enter')addPin('${k}')"><button class="pri" data-choice="pin:send" onclick="addPin('${k}')">Send to session</button></div>`;$('#cin').focus()}
+function addPin(e){const t=esc($('#cin').value.trim());if(!t)return;send({type:'pin',el:e,t});tick('mock');
+ commit({p:'rv-routing',sess:MOCK.sess},{log:`You commented on the mock: ${t}`,why:`On “${elName(e)}”, version ${artV}. It’s now a thread in the session.`,lines:[['y',`Mock comment on “${elName(e)}”: ${t}`]],msg:'Sent. It’s on the session’s list as a thread.'},()=>{pins.push({el:e,t,st:'open',v:artV});threads.push({id:'t'+Date.now(),sess:MOCK.sess,p:'rv-routing',t:'Mock: '+t,st:'todo',ev:`from your comment on “${elName(e)}”, version ${artV}`})})}
+
+// ---- actions: each one lands in its session's history, its thread and Activity, and can be undone ----
+function logMe(x,t,why){activity.unshift({id:'m'+(++mid),d:'Today',tm:'now',k:'you',me:true,p:x.p==='All'?'All':x.p,sess:x.sess||x.src,t,why})}
+const snap=()=>JSON.stringify({needs,oks,drift,checks,threads,ideas,rules,pins,activity,said,sessions});
+function restore(j){({needs,oks,drift,checks,threads,ideas,rules,pins,activity,said,sessions}=JSON.parse(j))}
+function commit(x,o,mutate){const before=snap();mutate&&mutate();if(o.log)logMe(x,o.log,o.why);(o.lines||[]).forEach(l=>note(x.sess,l));toast(o.msg,()=>restore(before));refresh()}
+function answer(id,v){const x=needs.find(n=>n.id===id);if(!x)return;const txt=typeof v==='number'?x.sugg[v]:(v||'').trim();if(!txt)return;send({type:'answer',id,text:txt});if(x.hot)tick('ans');
+ commit(x,{log:`You replied: “${txt}”`,why:'Sent straight to the session. Counts toward learning.',lines:[['y',txt]],msg:'Sent to the session'},()=>{needs=needs.filter(n=>n.id!==id);setT(x.th,{st:'working',ev:`you answered “${txt}”`});const S=sessions[si(x.sess)];S.s='Has your answer. Carrying on.';if(S.st==='blocked')S.st='working'});
+ if(x.mid)push('RV: thanks, picking ferries up at step 6','Your answer reached RV:Trip planner review')}
+function okSend(id){const x=oks.find(o=>o.id===id);commit(x,{log:`You approved: ${x.t}`,why:'Messages to people wait for your OK.',lines:[['y','Approved the reply on #717.']],msg:'Sending in 5 seconds'},()=>{oks=oks.filter(o=>o.id!==id);setT(x.th,{st:'done',ev:'sent on your OK'});sessions[si(x.sess)].s='Reply sent on #717'})}
+function discard(id){const x=oks.find(o=>o.id===id);commit(x,{log:`You discarded the draft: ${x.t}`,why:'Your call',lines:[['y','Discarded the draft reply.']],msg:'Draft discarded'},()=>{oks=oks.filter(o=>o.id!==id);setT(x.th,{st:'done',lbl:'Dropped',ev:'you discarded the draft'});sessions[si(x.sess)].s='Draft discarded. Nothing was sent'})}
+function followUp(id){const x=th(id);if(!x)return;tick('lost');commit(x,{log:'You followed up on: '+x.t,why:'A thread it had lost track of',lines:[['a','Is “'+x.t+'” still on your list?'],['s','No, I’d dropped it. Picking it up next.']],msg:'Asked the session. It’s picking it up.'},()=>{checks=checks.filter(c=>c.th!==id);Object.assign(x,{st:'working',lbl:'Picked up again',ev:'you asked just now; it had dropped it and is picking it up next'})})}
+function checkAct(id,key){const x=checks.find(c=>c.id===id);if(!x)return;if(key==='ask')return followUp(x.th);const a=x.acts.find(v=>v[1]===key)[0];if(x.kind==='lost')tick('lost');
+ commit(x,{log:`You chose “${a}” on: ${x.t}`,why:'Recorded. Counts toward learning.',lines:[['y',a+'.']],msg:`${a}. Logged in Activity.`},()=>{checks=checks.filter(c=>c.id!==id);const S=sessions[si(x.sess)];
+  if(key==='move'){const nn='RV:Route B duration bug';sessions.push({p:x.p,n:nn,s:'Just started on the Route B duration bug',st:'working'});setT(x.th,{sess:nn,st:'working',lbl:'',ev:'moved here from RV:Trip planner review; just started'})}
+  if(key==='drop')setT(x.th,{st:'done',lbl:'Dropped',ev:'you dropped it today'});
+  if(key==='deploy'){setT(x.th,{st:'done',ev:'merged 00:40, deployed on your say'});S.s='Back on the GPX timezone bug. #267 is deployed'}
+  if(key==='keep'){setT(x.th,{st:'working',ev:'putting retention back to 365 days before it deploys'});S.s='Putting retention back to 365 days, then the GPX bug'}
+  if(key==='unrule')rules=rules.filter(r=>r.id!==x.rid)})}
+function driftAct(id,key){const x=drift.find(d=>d.id===id);if(!x)return;const a={discard:'Discarded the date-picker work',idea:'Kept the date-picker work and filed it as an idea',intended:'It was intended, so the session continues'}[key];
+ commit(x,{log:a,why:'Your call on a drift check',lines:[['y',a+'.']],msg:a},()=>{drift=drift.filter(d=>d.id!==id);
+  if(key==='discard')setT(x.th,{st:'done',lbl:'Dropped',ev:'you discarded the side branch'});
+  if(key==='idea'){setT(x.th,{ev:'kept on a side branch and filed as SHOP-2059'});ideas.unshift({id:'i'+Date.now(),p:x.p,src:x.sess,quote:'Rewrite the date picker for the new SDK types',when:'today',st:'filed',tr:'SHOP-2059'})}
+  if(key==='intended')setT(x.th,{st:'working',ev:'you said it was intended'})})}
+function snoozeMenu(id){const z=$('#snz-'+id);if(z)z.innerHTML=`<div class="btns" style="margin-top:8px">${['In 1 hour','18:00','Tomorrow 09:00','When I’m at my desk'].map((w,i)=>`<button data-choice="snooze:${id}:${w}" onclick="snooze('${id}',${i})">${w}</button>`).join('')}</div>`}
+function snooze(id,i){const w=['in 1 hour','at 18:00','tomorrow at 09:00','when you’re at your desk'][i],x=needs.find(n=>n.id===id);tick('snz');
+ commit(x,{log:`You snoozed: ${x.t}`,why:`I’ll push once, ${w}.`,msg:`Snoozed. It stays on Today under “snoozed”.${x.hot?' It will use its default if it gets to step 6 first.':''}`},()=>{x.snz=w})}
+function wake(id){const x=needs.find(n=>n.id===id);if(x){delete x.snz;toast('Back on Today');refresh()}}
+function ideaTo(id,st){const x=ideas.find(i=>i.id===id);if(!x)return;const tr=x.p==='shop-app'?'SHOP-2058':'#'+(95+ideas.length);
+ commit(x,{log:`You ${st==='x'?'dismissed':st==='filed'?'filed':'started'}: ${x.quote}`,why:'Counts toward how you handle ideas',msg:st==='x'?'Dismissed':st==='filed'?`Filed to the ${x.p} backlog as ${tr}`:'Started. It will research first and ask once if it needs to.'},()=>{if(st==='x')ideas=ideas.filter(i=>i.id!==id);else{x.st=st;if(st==='filed')x.tr=tr}})}
+function newIdea(st){const v=esc($('#ideaIn').value.trim()),p=$('#ideaP').value;if(!v)return $('#ideaIn').focus();
+ commit({p,sess:'—'},{log:`You ${st==='filed'?'filed':'started'} an idea: ${v}`,why:'From the Ideas screen',msg:st==='filed'?`Filed to the ${p} backlog as #98`:`Started in ${p}. It will research first and ask once if it needs to.`},()=>{ideas.unshift({id:'n'+Date.now(),p,src:'you',quote:v,when:'now',st,tr:st==='filed'?'#98':null})})}
+window.addEventListener('resize',placePins);
+window.addEventListener('keydown',e=>{if(e.key!=='Escape'||/INPUT|TEXTAREA|SELECT/.test(e.target.tagName))return;if(view==='artview')closeMock();else if(pane)shut()});
+const phoneCheck=()=>{};
+render();tourCount();phoneCheck();
+setTimeout(()=>{if(needs.some(n=>n.id==='n1'&&!n.snz))push('RV:Trip planner review needs an answer','Should ferries count as drivable legs? It needs to know in about 20 min.',()=>openSession(si('RV:Trip planner review')))},1500);
+</script>
+</body></html>

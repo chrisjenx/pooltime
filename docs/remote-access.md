@@ -250,9 +250,17 @@ The certificate always names `localhost` and `127.0.0.1`, so the proxy verifies 
   (keepalive every 15 s), and agents long-poll `/fleet/v1/commands` for 25 s. Turn response
   buffering off and allow reads of at least a few minutes. Don't compress `text/event-stream`.
 - **Uploads:** pasted images and command results are up to 64 MiB; allow that request body size
-  and enough time to read it.
+  and enough time to read it. Files uploaded from the phone app (up to 100 MiB) travel in 4 MiB
+  chunks, one request each, and the agent fetches them with resumable range requests, so a proxy
+  that cuts requests after 60 s is fine as long as a 4 MiB body gets through in that time.
 - **Chat:** an admin's chat goes through `/fleet/v1/pool/v1/messages`, a stream that can last up to
   the pool's `request_timeout` (15 minutes by default).
+- **Port tunnels:** `/fleet/v1/tunnels/{id}/view` and `/fleet/v1/tunnels/{id}/agent` are
+  websockets (an HTTP/1.1 `Upgrade`) that stay open as long as the page's connection does; both
+  ends ping every 20 s. Traefik and Caddy pass websockets through as they are; nginx needs the
+  upgrade headers (below). Any idle timeout over 60 s works. Each connection a page opens costs a
+  grant request and two websockets, which the rate limit below leaves room for
+  ([Port tunnels](fleet.md#port-tunnels)).
 - **Rate limit:** limit per client IP, but leave room for bursts. A view and the agent on the same
   machine (and every machine behind one NAT) share an IP, and each change made in a view costs the
   agent a poll, a result and a report; opening a session or reading a transcript adds a burst of
@@ -422,6 +430,21 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/fleet.example.com/privkey.pem;
     client_max_body_size 64m;
 
+    # Port tunnels: websockets.
+    location /fleet/v1/tunnels/ {
+        limit_req zone=pooltime burst=100 nodelay;
+        proxy_pass https://127.0.0.1:3470;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate /etc/nginx/pooltime-fleet.pem;
+        proxy_ssl_name localhost;
+        proxy_ssl_server_name on;
+        proxy_buffering off;
+        proxy_read_timeout 20m;
+        proxy_send_timeout 20m;
+    }
     location /fleet/v1/ {
         limit_req zone=pooltime burst=100 nodelay;
         proxy_pass https://127.0.0.1:3470;
@@ -466,7 +489,16 @@ server {
 }
 ```
 
-and in the `http` block: `limit_req_zone $binary_remote_addr zone=pooltime:10m rate=30r/s;`.
+and in the `http` block:
+
+```nginx
+limit_req_zone $binary_remote_addr zone=pooltime:10m rate=30r/s;
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+```
+
 nginx's default `client_max_body_size` (1 MiB) and `proxy_read_timeout` (60 s) are too small for
 the fleet.
 

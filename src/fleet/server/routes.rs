@@ -10,7 +10,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -18,15 +18,17 @@ use serde_json::json;
 
 use super::auth::{Platform, Principal, Role};
 use super::placement::PlacementError;
-use super::push::PushConfigView;
-use super::FleetState;
+use super::push::{PushConfigView, PushPrefs};
+use super::{CallError, FleetState};
 use crate::fleet::proto::{
     capability, Command, CommandPoll, CommandResult, MachineReport, PastedImage, Snapshot,
     ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::server::auth::{bearer_of, FleetClient};
 
+mod assistant;
 mod transcript;
+mod uploads;
 
 type Shared = Arc<FleetState>;
 
@@ -69,6 +71,13 @@ const RESULT_LIMIT: usize = 40 << 20;
 const PASTE_LIMIT: usize = 64 << 20;
 
 pub fn router(state: Shared) -> Router {
+    // A chunk is at most the uploads' chunk size; a bigger body is refused before it is read.
+    let chunk_limit = state
+        .uploads
+        .as_ref()
+        .map_or(crate::fleet::proto::UPLOAD_CHUNK_BYTES, |u| {
+            u.settings().chunk_size
+        }) as usize;
     Router::new()
         .route("/fleet/v1/join", post(join))
         .route("/fleet/v1/report", post(report))
@@ -91,6 +100,26 @@ pub fn router(state: Shared) -> Router {
                 .get(transcript::session_get),
         )
         .route(
+            "/fleet/v1/sessions/{session_id}/uploads",
+            post(uploads::create),
+        )
+        .route(
+            "/fleet/v1/uploads/{upload_id}",
+            get(uploads::status).delete(uploads::delete),
+        )
+        .route(
+            "/fleet/v1/uploads/{upload_id}/chunks/{index}",
+            put(uploads::put_chunk).layer(axum::extract::DefaultBodyLimit::max(chunk_limit)),
+        )
+        .route(
+            "/fleet/v1/uploads/{upload_id}/finish",
+            post(uploads::finish),
+        )
+        .route(
+            "/fleet/v1/uploads/{upload_id}/content",
+            get(uploads::content),
+        )
+        .route(
             "/fleet/v1/transcript/{session_id}",
             post(transcript::push)
                 .layer(axum::extract::DefaultBodyLimit::max(transcript::PUSH_LIMIT)),
@@ -101,8 +130,10 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/push", get(push_get))
         .route("/fleet/v1/push/register", post(push_register))
         .route("/fleet/v1/push/unregister", post(push_unregister))
+        .route("/fleet/v1/push/prefs", post(push_prefs))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
+        .merge(assistant::routes())
         .layer(middleware::from_fn(version_gate))
         .with_state(state)
 }
@@ -194,11 +225,14 @@ async fn join(
     }))
 }
 
+/// Record a machine's report. With the assistant off the answer is `204` as ever; with it on,
+/// `200` with a [`ReportAnswer`](crate::fleet::proto::ReportAnswer): the level and care of this
+/// machine's own sessions only (an older agent ignores the body).
 async fn report(
     State(state): State<Shared>,
     headers: HeaderMap,
     Json(report): Json<MachineReport>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let p = authorize(&state, &headers, Role::Machine)?;
     if report.machine != p.name {
         return Err(ApiError::new(
@@ -211,7 +245,17 @@ async fn report(
     }
     state.registry().report(&p.name, report, Instant::now());
     state.bump();
-    Ok(StatusCode::NO_CONTENT)
+    // The report is recorded either way: an answer that can't be made is a plain 204.
+    match &state.assistant {
+        Some(a) => match assistant::report_answer(&state, a, p.name).await {
+            Ok(answer) => Ok(Json(answer).into_response()),
+            Err(_) => {
+                tracing::warn!("assistant: report answer could not be made; sent none");
+                Ok(StatusCode::NO_CONTENT.into_response())
+            }
+        },
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
 }
 
 /// An agent's long poll. One that sends `ack` gets acked delivery (see the registry); one that
@@ -378,26 +422,6 @@ struct CommandOutcome {
     result: CommandResult,
 }
 
-/// Drops a pending command (and its queued copy) unless disarmed by a delivered result.
-struct CancelOnDrop<'a> {
-    state: &'a FleetState,
-    id: Option<String>,
-}
-
-impl CancelOnDrop<'_> {
-    fn disarm(mut self) {
-        self.id = None;
-    }
-}
-
-impl Drop for CancelOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            self.state.registry().cancel(&id);
-        }
-    }
-}
-
 /// Queue `command` for `machine` and wait for the agent's answer.
 async fn run_command(
     state: &FleetState,
@@ -407,46 +431,20 @@ async fn run_command(
     run_command_for(state, machine, command, state.settings.command_wait).await
 }
 
-/// [`run_command`], waiting up to `wait` for the answer.
+/// [`run_command`], waiting up to `wait` for the answer ([`FleetState::call`]).
 async fn run_command_for(
     state: &FleetState,
     machine: String,
     command: Command,
     wait: Duration,
 ) -> Result<Json<CommandOutcome>, ApiError> {
-    // Reads (transcript pages, the 20 s transcript lease renewals, file lists) change nothing a
-    // view shows, so they do not wake every `/events` stream.
-    let reads = matches!(
-        command,
-        Command::Transcript { .. }
-            | Command::TranscriptWatch { .. }
-            | Command::ListFiles { .. }
-            | Command::RewindPoints { .. }
-            | Command::Rewind { dry_run: true, .. }
-    );
-    let (id, rx) = state
-        .registry()
-        .enqueue(&machine, command, Instant::now())?;
-    if !reads {
-        state.bump();
-    }
-    // Cancels on timeout and also when the caller disconnects and this future is dropped.
-    let guard = CancelOnDrop {
-        state,
-        id: Some(id),
-    };
-    match tokio::time::timeout(wait, rx).await {
-        Ok(Ok(result)) => {
-            guard.disarm();
-            Ok(Json(CommandOutcome { machine, result }))
-        }
-        _ => {
-            drop(guard);
-            Err(ApiError::new(
-                StatusCode::GATEWAY_TIMEOUT,
-                format!("machine {machine} did not answer in time"),
-            ))
-        }
+    match state.call(&machine, command, wait).await {
+        Ok(result) => Ok(Json(CommandOutcome { machine, result })),
+        Err(CallError::Enqueue(e)) => Err(e.into()),
+        Err(CallError::Timeout) => Err(ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            format!("machine {machine} did not answer in time"),
+        )),
     }
 }
 
@@ -677,6 +675,12 @@ async fn session_action(
             .max(crate::fleet::claude::rewind::ANSWER_WAIT),
         _ => state.settings.command_wait,
     };
+    if let (Command::Reply { .. }, Some(a)) = (&command, &state.assistant) {
+        // The owner answers from a view: the assistant keeps quiet in this session for a while.
+        // Marked before sending, so the assistant's own check before a send sees a reply still
+        // in flight; a failed send only holds it back for a while.
+        a.owner_replied(&session_id, crate::util::now_ms());
+    }
     run_command_for(&state, machine, command, wait).await
 }
 
@@ -790,6 +794,15 @@ async fn push_get(
 struct PushRegister {
     token: String,
     platform: String,
+    /// The device's notification settings; absent from apps that predate them.
+    #[serde(default)]
+    prefs: Option<PushPrefs>,
+}
+
+#[derive(Deserialize)]
+struct PushPrefsReq {
+    token: String,
+    prefs: PushPrefs,
 }
 
 #[derive(Deserialize)]
@@ -809,7 +822,7 @@ fn valid_push_token(token: &str) -> Result<(), ApiError> {
 }
 
 /// `POST /fleet/v1/push/register`: remember this view's device token (also while pushes are off,
-/// so turning them on later needs nothing from the phone).
+/// so turning them on later needs nothing from the phone) and its settings, echoed as stored.
 async fn push_register(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -824,11 +837,43 @@ async fn push_register(
             "platform must be \"android\" or \"ios\"",
         )
     })?;
+    let prefs = req.prefs.map(PushPrefs::clamped);
     state
         .auth
-        .push_register(&p, &req.token, platform)
+        .push_register(&p, &req.token, platform, prefs.as_ref())
         .map_err(internal)?;
-    Ok(Json(json!({ "enabled": state.push.active() })))
+    // `prefs` echoes the settings as stored (null for a device without): an app that sees them
+    // knows this server keeps them; one that does not (an older server) resends them later.
+    Ok(Json(
+        json!({ "enabled": state.push.active(), "prefs": prefs }),
+    ))
+}
+
+/// `POST /fleet/v1/push/prefs`: replace the notification settings of one of this view's devices
+/// (404 when it registered no such token). Answers the settings as stored.
+async fn push_prefs(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let p = authorize(&state, &headers, Role::View)?;
+    let req: PushPrefsReq = json_body(
+        &body,
+        r#"{"token": "...", "prefs": {"needs_input": true, "finished": true, "reminders": true, "reminder_minutes": 15}}"#,
+    )?;
+    valid_push_token(&req.token)?;
+    let prefs = req.prefs.clamped();
+    if !state
+        .auth
+        .push_set_prefs(&p, &req.token, &prefs)
+        .map_err(internal)?
+    {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "this view registered no such device: register it first",
+        ));
+    }
+    Ok(Json(json!({ "prefs": prefs })))
 }
 
 /// `POST /fleet/v1/push/unregister`: forget this view's device token (idempotent).

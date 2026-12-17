@@ -477,12 +477,14 @@ pub(crate) mod fake {
     use super::{AgentConfig, ClaudeCli, ProfileSet};
 
     /// Logs `dir|cwd|args` per run; `agents` lists `<dir>/agents.json`; `--bg` starts the job
-    /// named in `<dir>/bg-job` for the session in `<dir>/bg-session`, writing its state.json.
+    /// named in `<dir>/bg-job` for the session in `<dir>/bg-session`, writing its state.json; `-p`
+    /// prints `<dir>/judge-out.json`.
     const SCRIPT: &str = r#"#!/bin/sh
 printf '%s|%s|%s\n' "${CLAUDE_CONFIG_DIR-<unset>}" "$PWD" "$*" >> "$FAKE_LOG"
 case "$1" in
   --version) echo "2.1.99 (Claude Code)" ;;
   agents) cat "$CLAUDE_CONFIG_DIR/agents.json" 2>/dev/null || echo '[]' ;;
+  -p) cat "$CLAUDE_CONFIG_DIR/judge-out.json" 2>/dev/null ;;
   --bg)
     job=$(cat "$CLAUDE_CONFIG_DIR/bg-job" 2>/dev/null || echo ffff6666)
     mkdir -p "$CLAUDE_CONFIG_DIR/jobs/$job"

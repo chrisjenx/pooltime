@@ -49,8 +49,8 @@ sealed interface Item {
     ) : Item
 }
 
-/** What a [Item.Notice] is. */
-enum class NoticeKind { Reminder, Command, CommandOutput, CommandError, Interrupted, AgentMessage }
+/** What a [Item.Notice] is. A [TaskNote] is a notification about no one task; its [Item.Notice.from] is the summary. */
+enum class NoticeKind { Reminder, Command, CommandOutput, CommandError, Interrupted, AgentMessage, TaskNote }
 
 enum class ToolKind {
     Bash, Read, Edit, MultiEdit, Write, NotebookEdit, Grep, Glob, WebFetch, WebSearch, TodoWrite,
@@ -118,15 +118,21 @@ fun buildItems(entries: List<TranscriptEntry>): List<Item> {
     val results = HashMap<String, Pair<ToolResult, String?>>()
     // Each user text block, parsed once.
     val parsed = HashMap<Pair<Int, Int>, List<UserPart>>()
-    val notices = ArrayList<Pair<UserPart.TaskNotice, String?>>()
+    // What happened to background work, in transcript order: notifications, stops, resumes, output reads.
+    val events = ArrayList<TaskEvent>()
+    val uses = HashMap<String, Block>()
     entries.forEachIndexed { ei, e ->
         e.blocks.forEachIndexed { bi, b ->
-            if (b.type == Block.TOOL_RESULT && b.toolUseId.isNotEmpty()) {
-                results[b.toolUseId] = ToolResult(stripReminders(b.text), b.isError, b.images, b.agentId, b.truncated) to e.at
+            if (b.type == Block.TOOL_USE) {
+                uses[b.id] = b
+            } else if (b.type == Block.TOOL_RESULT && b.toolUseId.isNotEmpty()) {
+                val r = ToolResult(stripReminders(b.text), b.isError, b.images, b.agentId, b.truncated)
+                results[b.toolUseId] = r to e.at
+                uses[b.toolUseId]?.let { use -> taskEventOf(use, r, e.at)?.let(events::add) }
             } else if (b.type == Block.TEXT && e.role == "user" && !e.compactSummary && b.text.isNotBlank()) {
                 val parts = parseUserText(b.text, authorOf(e))
                 parsed[ei to bi] = parts
-                for (p in parts) if (p is UserPart.TaskNotice) notices += p to e.at
+                for (p in parts) if (p is UserPart.TaskNotice) events += TaskEvent.Notice(p, e.at)
             }
         }
     }
@@ -140,15 +146,39 @@ fun buildItems(entries: List<TranscriptEntry>): List<Item> {
         launchedTaskId(call)?.let { id ->
             call = call.copy(task = TaskInfo(id.ifEmpty { null }, TaskStatus.Running))
             if (id.isNotEmpty()) byTask[id] = b.id
+            // A named subagent can be messaged (and so resumed) by its name.
+            call.str("name").takeIf { it.isNotBlank() && call.kind == ToolKind.Agent }?.let { byTask.getOrPut(it) { b.id } }
         }
         calls[b.id] = call
     }
     val claimed = HashSet<UserPart.TaskNotice>()
-    for ((n, at) in notices) {
-        val id = n.toolUseId?.takeIf { it in calls } ?: n.taskId?.let { byTask[it] } ?: continue
+    for (ev in events) {
+        val id = ev.toolUseId?.takeIf { it in calls } ?: ev.taskId?.let { byTask[it] } ?: continue
         val c = calls[id] ?: continue
-        calls[id] = c.copy(task = TaskInfo(n.taskId ?: c.task?.id, taskStatus(n.status), n.summary, n.result, at))
-        claimed += n
+        val t = c.task ?: TaskInfo(ev.taskId, TaskStatus.Running)
+        calls[id] = c.copy(
+            task = when (ev) {
+                is TaskEvent.Notice -> {
+                    claimed += ev.n
+                    TaskInfo(
+                        ev.n.taskId ?: t.id,
+                        taskStatus(ev.n.status),
+                        ev.n.summary ?: ev.n.event,
+                        ev.n.result ?: ev.n.event?.takeIf { ev.n.summary != null } ?: t.result,
+                        // A monitor's event says it still runs: no end yet.
+                        ev.at.takeIf { taskStatus(ev.n.status) != TaskStatus.Running },
+                        output = t.output,
+                        outputFile = ev.n.outputFile ?: t.outputFile,
+                        truncated = ev.n.truncated,
+                    )
+                }
+                // Stopped by TaskStop; a later notification (if any) says the same.
+                is TaskEvent.Stopped -> if (t.status == TaskStatus.Running) t.copy(status = TaskStatus.Killed, endedAt = ev.at) else t
+                // A subagent resumed by a message runs again until its next notification.
+                is TaskEvent.Resumed -> t.copy(status = TaskStatus.Running, endedAt = null, resumedAt = ev.at)
+                is TaskEvent.Output -> t.copy(output = ev.text)
+            },
+        )
     }
     val out = ArrayList<Item>(entries.size)
     entries.forEachIndexed { ei, e ->
@@ -184,9 +214,16 @@ fun buildItems(entries: List<TranscriptEntry>): List<Item> {
                                     // A queued message is no rewind point (Claude Code's own list has only turns).
                                     out += Item.UserText(pk, p.text.trim(), images, e.at, if (e.queued) "" else e.uuid, queued = e.queued)
                                 }
-                                is UserPart.TaskNotice -> if (p !in claimed) {
+                                is UserPart.TaskNotice -> if (p.taskId == null && p.toolUseId == null) {
+                                    // Not about any one task (a goal check-in): a note, not work.
+                                    out += Item.Notice(pk, NoticeKind.TaskNote, p.result ?: p.event ?: p.summary.orEmpty(), from = p.summary)
+                                } else if (p !in claimed) {
                                     // Its start is on an older page (or gone): the notification stands alone.
-                                    val task = TaskInfo(p.taskId, taskStatus(p.status), p.summary, p.result, e.at)
+                                    val status = taskStatus(p.status)
+                                    val task = TaskInfo(
+                                        p.taskId, status, p.summary ?: p.event, p.result ?: p.event?.takeIf { p.summary != null },
+                                        e.at.takeIf { status != TaskStatus.Running }, outputFile = p.outputFile, truncated = p.truncated,
+                                    )
                                     out += Item.Tool(pk, ToolCall("task:" + (p.taskId ?: pk), NOTIFICATION_TOOL, JsonObject(emptyMap()), ToolResult(p.summary.orEmpty(), task.status == TaskStatus.Failed, 0, null, false), startedAt = null, endedAt = e.at, task = task))
                                 }
                                 is UserPart.Reminder -> out += Item.Notice(pk, NoticeKind.Reminder, p.text)

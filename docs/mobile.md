@@ -208,6 +208,22 @@ modes are, and no app can start those from outside the keyboard. **Built-in** ad
 (while the field is empty) that opens the system speech recogniser instead. On iOS use the
 keyboard's mic key.
 
+### Files and videos
+
+When the session's machine and the fleet server both take uploads, **+** offers **Photo** (sent
+inline with your message, as before) and **File**: any file up to 100 MiB, a video say, which goes
+to the session's folder on its machine as `.pooltime-uploads/<name>` for Claude to use with its
+tools ([fleet.md](fleet.md#uploads-from-the-phone-app)). Otherwise **+** picks a photo straight
+away, as before. A chip over the field shows the file, `Reading…` (it is hashed first, read as a
+stream), `Uploading N%`, `Waiting for the network` or `Saving on the machine…`, with **X** to
+cancel. When the network drops or the app goes to the background the upload waits and then picks
+up with the chunks the server lacks; leaving the session's screen doesn't stop it. When it is done
+the composer gets a line such as `Uploaded .pooltime-uploads/clip.mp4 (video/mp4, 42.1 MB)` (or the
+session's saved draft does, if its screen is closed); send it with your message. A file over
+100 MiB is refused before anything is sent; a machine that can't take uploads, a full server or a
+file that arrived damaged each say so on the chip. Uploads don't survive the app being killed:
+pick the file again.
+
 | Slash commands | Mentions | Typing | Full-screen editor |
 |---|---|---|---|
 | ![](img/mobile/android-composer-slash.png) | ![](img/mobile/android-composer-mention.png) | ![](img/mobile/android-composer-typing.png) | ![](img/mobile/android-composer-expanded.png) |
@@ -252,7 +268,9 @@ changed by Bash or subagents are not restored): [fleet.md](fleet.md#rewinding-a-
 Long press the app icon for **New session** and **New chat** (Android shortcuts, iOS quick actions);
 they are the links `pooltime://new/session` and `pooltime://new/chat`. On Android, share text, a link
 or up to four images to pooltime and pick a new chat or a new session: what you shared waits in that
-composer, nothing is sent until you send it.
+composer, nothing is sent until you send it. Share a video or another file and pooltime lists the
+sessions whose machine takes uploads: pick one and it opens with the upload under way (see
+[Files and videos](#files-and-videos)).
 
 ## Chat
 
@@ -282,7 +300,7 @@ stops following it and a button jumps back to the latest.
 ## Pool and notifications
 
 The Pool tab is fetched when you open it and on pull to refresh (the pool does not push its
-status). With **Notify when a session waits for you** on (Settings), a session that starts asking a
+status). With **Notifications** on (Settings), a session that starts asking a
 question is announced without getting in the way: while the app is in the foreground (any screen,
 split screen too) there is no system notification, only a haptic tick and a short "… needs you"
 banner with Open (nothing for the session on screen). The live list only runs while the app is
@@ -290,6 +308,24 @@ open, so notifications on a closed app or a locked phone come from remote push
 ([push.md](push.md)): the fleet server notifies the phone, a push that arrives while the app is
 open is not shown, and coming back to the app clears the notifications of sessions that no longer
 wait. Settings shows whether push is registered.
+
+**Settings > Notifications** (under the main Notifications switch) chooses what reaches the phone,
+and the fleet server keeps the choice with the phone's push registration, so it only sends that:
+
+- **Needs you** (a question or an approval) and **Finished** on or off. Finished is quiet: no
+  sound, no banner, in the notification shade only.
+- **Reminders**: while a session still waits, a reminder every Off / 5 / 10 / 15 (default) / 30 /
+  60 minutes, at most three per wait; answering stops them. The server sends them, so they come
+  with the app closed. They remind of what Needs you announces, so the row is off while Needs you
+  is.
+- **Sound & priority…** opens the system's notification settings for the app, where each category
+  (Needs you, Reminders, Finished, System) is its own channel (Android) with its own sound,
+  vibration and importance.
+
+Notifications stack per category: the app's own under a summary ("3 sessions need you") on
+Android, and in one thread per category on iOS. A session's newer notification still replaces its
+older one. A fleet server from before these settings ignores them and keeps sending everything to
+the Needs you channel.
 
 | Pool (iOS) | Accounts (iOS) | Pool (Android) | A session starts waiting (Android) | The notification |
 |---|---|---|---|---|
@@ -320,6 +356,26 @@ A compaction (`/compact` or automatic) is one row like a tool call, as in the te
 compacted", auto or manual and the tokens before and after (`auto · 167.8k → 12.4k`). Tap it for
 the summary Claude Code wrote, as markdown; it never shows as your message.
 
+Background work a session starts (a Bash command run in the background, a background subagent, a
+`Monitor`, a workflow, or an MCP call Claude Code moved to the background after it ran long) shows
+as the call's row with its state: a spinner while it runs, then done, failed or stopped with how
+long it took. Claude Code's `<task-notification>` for it never shows as your message: it updates
+the row that started the work, or, when that row is on an older page, is a compact row of its own
+with the kind's icon and the summary ("MCP task … (server/tool) completed."). Tap a row for what the
+work reported: an MCP task's JSON result pretty-printed, its `tail` of output lines as a monospace
+block, paths in either opening as files. A notification about no one task (a goal check-in) is a
+dim one-line note. `TaskStop` marks the work stopped, a subagent resumed with `SendMessage` runs
+again until its next report, and the last output read with `BashOutput`/`TaskOutput` is kept.
+
+While any of it runs, a **Background · N running** row sits over the composer; tap it for a sheet
+listing each piece of work in the loaded conversation: kind, what it is (description, command or
+MCP tool), running, done, failed or stopped, how long it ran (ticking while it runs) and, once
+finished, its summary; tap one for its result and output. All of it is read from the transcript
+(no extra reads on the machine): work started before the oldest loaded page shows only once it
+reports, and work that never reported shows as "no report" once the session stops (Claude Code's
+background work does not outlive its process). The session list already says "waiting on N
+background tasks" for a session whose turn ended while its work runs.
+
 A session (Android): a waiting question, back-to-back tool calls folded into one row (tap to
 expand), a linked file, a new session, and in dark; and on iOS, streaming in:
 
@@ -334,11 +390,30 @@ Options listed in text, as chips (Android):
 
 ![](img/mobile/android-session-choices.png)
 
+## A session's ports
+
+When a session runs a dev server, its ports show under the session's title bar (`5173 · node`).
+A tap opens the page in an in-app browser headed "laptop · localhost:5173 via pooltime", with a
+reload button; the page is at `http://127.0.0.1:5173/` on the phone and reaches the machine through
+the fleet server (see [Port tunnels](fleet.md#port-tunnels)). Cookies, forms and hot reload work as
+on the machine. While the screen is open the phone listens on loopback (`127.0.0.1` and `::1`) on
+that port alone; a page that calls its API on another port needs it opened from the browser's menu
+(**Open 3000 · node** for the machine's other session ports, **Open another port…** for any other,
+only for machines whose agent allows any port, `[tunnel] any_port = true`). A port already taken on
+the phone is shown as unavailable rather than moved. Closing the screen closes the listeners, as do
+10 minutes in the background. Opening a different machine than last time clears the browser's
+cookies, storage and cache first, so one machine's cookies never reach another's pages. The app
+allows plain `http://` only to `127.0.0.1` and `localhost`. Android only for now; the ports need the
+server and the agent on a release with tunnels, and show nowhere otherwise.
+
 ## Known gaps
 
 - **Remote push needs your own Firebase project** ([push.md](push.md)); without it the app notices
   sessions that start waiting only while it is open, and then with an in-app banner, not a
   notification.
+- iOS doesn't open a session's ports yet (a loopback listener and in-app browser there are to come).
 - No live terminal attach (the terminal view's `Enter`): reply covers answering a waiting session.
+- Uploading files (**File** in the composer) is Android only for now; on iOS **+** offers photos.
+  An upload in progress is lost if the app is killed (pick the file again).
 - Video and audio are fetched whole (up to the agent's 25 MiB cap) before they play; there is no
   streaming with range requests yet.

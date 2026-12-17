@@ -276,6 +276,7 @@ mod tests {
                 &phone,
                 "device-token",
                 crate::fleet::server::auth::Platform::Android,
+                None,
             )
             .unwrap();
         assert_eq!(src.push().await.unwrap().devices, 1);

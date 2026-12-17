@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use super::remind::Wait;
 use crate::config::PushEvent;
 use crate::fleet::proto::{ActivityKind, FleetSession, SessionState, SessionStatus, Snapshot};
 
@@ -19,7 +20,7 @@ pub struct Transition {
 
 /// A session that has vanished (its machine went offline, say) is remembered this long, so it
 /// coming back unchanged is no news.
-const FORGET_AFTER: Duration = Duration::from_secs(3600);
+pub(crate) const FORGET_AFTER: Duration = Duration::from_secs(3600);
 
 /// Waiting for an answer: blocked, or working with Claude Code's status `waiting`. Mirrors the
 /// phone app's `WaitingWatcher` (which looks at `blocked`).
@@ -50,6 +51,9 @@ fn wakes_again(s: &FleetSession) -> bool {
 #[derive(Clone, Copy)]
 struct Seen {
     waiting: bool,
+    /// While `waiting`: since when, and whether it was already waiting when first seen.
+    since: Instant,
+    baseline: bool,
     busy: bool,
     state: SessionState,
     at: Instant,
@@ -64,6 +68,8 @@ pub struct Detector {
     known: HashMap<String, Seen>,
     /// Machines whose reports have been seen, and when last.
     machines: HashMap<String, Instant>,
+    /// The sessions of the last snapshot that need input.
+    waits: Vec<(Wait, Transition)>,
 }
 
 impl Detector {
@@ -76,15 +82,37 @@ impl Detector {
             .chain(snap.sessions.iter().map(|s| s.machine.as_str()))
             .collect();
         let mut out = Vec::new();
+        self.waits.clear();
         for s in &snap.sessions {
+            let known_machine = self.machines.contains_key(&s.machine);
+            let waiting = needs_input(s);
+            let before = self.known.get(&s.info.session_id).copied();
+            // A wait goes on from where it started; one already going in a machine's first
+            // report started when, nobody knows.
+            let (since, baseline) = match before {
+                Some(b) if b.waiting && waiting => (b.since, b.baseline),
+                _ => (now, waiting && !known_machine),
+            };
             let seen = Seen {
-                waiting: needs_input(s),
+                waiting,
+                since,
+                baseline,
                 busy: busy(s),
                 state: s.info.state,
                 at: now,
             };
-            let before = self.known.insert(s.info.session_id.clone(), seen);
-            if !self.machines.contains_key(&s.machine) {
+            self.known.insert(s.info.session_id.clone(), seen);
+            if waiting {
+                self.waits.push((
+                    Wait {
+                        session_id: s.info.session_id.clone(),
+                        since,
+                        baseline,
+                    },
+                    transition(s, PushEvent::Reminder),
+                ));
+            }
+            if !known_machine {
                 continue;
             }
             let event = if seen.waiting && !before.is_some_and(|b| b.waiting) {
@@ -99,17 +127,7 @@ impl Detector {
                 None
             };
             if let Some(event) = event {
-                out.push(Transition {
-                    session_id: s.info.session_id.clone(),
-                    name: display_name(s),
-                    event,
-                    profile_label: s
-                        .info
-                        .profile_label
-                        .clone()
-                        .filter(|l| !l.trim().is_empty())
-                        .or_else(|| s.info.profile.clone()),
-                });
+                out.push(transition(s, event));
             }
         }
         for m in present {
@@ -123,7 +141,33 @@ impl Detector {
     }
 }
 
-fn display_name(s: &FleetSession) -> String {
+impl Detector {
+    /// The sessions of the last snapshot that need input, each with its reminder transition.
+    pub fn waits(&self) -> &[(Wait, Transition)] {
+        &self.waits
+    }
+}
+
+fn transition(s: &FleetSession, event: PushEvent) -> Transition {
+    Transition {
+        session_id: s.info.session_id.clone(),
+        name: display_name(s),
+        event,
+        profile_label: profile_label_of(s),
+    }
+}
+
+/// The session's profile label ("Work"), else its profile id; `None` from an old agent.
+pub(crate) fn profile_label_of(s: &FleetSession) -> Option<String> {
+    s.info
+        .profile_label
+        .clone()
+        .filter(|l| !l.trim().is_empty())
+        .or_else(|| s.info.profile.clone())
+}
+
+/// What a push calls the session: its name, else project, else the start of its id.
+pub(crate) fn display_name(s: &FleetSession) -> String {
     [&s.info.name, &s.info.project]
         .into_iter()
         .map(|n| n.trim())
@@ -188,6 +232,17 @@ impl Limiter {
             q.back()
                 .is_some_and(|t| now.duration_since(*t) < GLOBAL_WINDOW)
         });
+    }
+
+    /// Whether `device` has had [`GLOBAL_CAP`] pushes in the last [`GLOBAL_WINDOW`]; counts
+    /// nothing (reminders look, so they never use up the budget of new pushes).
+    pub fn full(&self, device: &str, now: Instant) -> bool {
+        self.recent.get(device).is_some_and(|q| {
+            q.iter()
+                .filter(|t| now.duration_since(**t) < GLOBAL_WINDOW)
+                .count()
+                >= GLOBAL_CAP
+        })
     }
 
     /// Forget a device (its token was dropped).
@@ -399,6 +454,52 @@ mod tests {
     }
 
     #[test]
+    fn waits_carry_their_start_and_whether_it_is_known() {
+        let mut d = Detector::default();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(60);
+        let t2 = t0 + Duration::from_secs(120);
+        let w = |d: &Detector| -> Vec<(String, Duration, bool)> {
+            d.waits()
+                .iter()
+                .map(|(w, t)| {
+                    assert_eq!(t.event, PushEvent::Reminder);
+                    (w.session_id.clone(), w.since - t0, w.baseline)
+                })
+                .collect()
+        };
+        // Already waiting in the machine's first report: its start is unknown.
+        d.next(
+            &snap(vec![
+                sess("a", SessionState::Blocked),
+                sess("b", SessionState::Working),
+            ]),
+            t0,
+        );
+        assert_eq!(w(&d), [("a".into(), Duration::ZERO, true)]);
+        // "b" starts waiting at t1: known. "a" keeps its start.
+        d.next(
+            &snap(vec![
+                sess("a", SessionState::Blocked),
+                sess("b", SessionState::Blocked),
+            ]),
+            t1,
+        );
+        assert_eq!(
+            w(&d),
+            [
+                ("a".into(), Duration::ZERO, true),
+                ("b".into(), Duration::from_secs(60), false)
+            ]
+        );
+        // "a" answered and waiting again at t2: a new, known wait. "b" answered: gone.
+        d.next(&snap(vec![sess("a", SessionState::Working)]), t2);
+        assert!(w(&d).is_empty());
+        d.next(&snap(vec![sess("a", SessionState::Blocked)]), t2);
+        assert_eq!(w(&d), [("a".into(), Duration::from_secs(120), false)]);
+    }
+
+    #[test]
     fn the_name_falls_back_to_project_then_id() {
         let mut s = sess("0123456789ab", SessionState::Blocked);
         s.info.name = " ".into();
@@ -406,6 +507,22 @@ mod tests {
         assert_eq!(display_name(&s), "example/app");
         s.info.project.clear();
         assert_eq!(display_name(&s), "01234567");
+    }
+
+    #[test]
+    fn checking_the_cap_spends_none_of_it() {
+        let mut l = Limiter::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        // Reminders only look: however often, the budget for new pushes stays whole.
+        for _ in 0..100 {
+            assert!(!l.full("dev", t0));
+        }
+        for i in 0..GLOBAL_CAP {
+            assert!(l.allow("dev", &format!("s{i}"), PushEvent::NeedsInput, t0));
+        }
+        assert!(l.full("dev", t0), "at the cap");
+        assert!(!l.full("other", t0), "per device");
+        assert!(!l.full("dev", t0 + GLOBAL_WINDOW), "the window moved on");
     }
 
     #[test]

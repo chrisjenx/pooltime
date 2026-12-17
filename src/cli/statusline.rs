@@ -17,6 +17,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use time::OffsetDateTime;
 
 use crate::claude_code::snapshot::{self, SnapshotState};
 use crate::claude_code::statusline::read_segment;
@@ -32,7 +33,7 @@ const SEP: &str = " · ";
 pub fn run(paths: &Paths, wrap: Option<String>) -> i32 {
     let out = match wrap {
         None => {
-            let mut s = read_segment(paths);
+            let mut s = segment_for(paths, DEFAULT_PROFILE, None);
             s.push('\n');
             s.into_bytes()
         }
@@ -40,11 +41,12 @@ pub fn run(paths: &Paths, wrap: Option<String>) -> i32 {
             let mut stdin = Vec::new();
             let _ = std::io::stdin().read_to_end(&mut stdin);
             let prior = prior_statusline(paths, &id);
+            let session = session_id(&stdin);
             let paths = paths.clone();
             wrap_with(
                 &stdin,
                 &prior,
-                move || read_segment(&paths),
+                move || segment_for(&paths, &id, session.as_deref()),
                 BUDGET,
                 ORIGINAL_TIMEOUT,
             )
@@ -54,6 +56,35 @@ pub fn run(paths: &Paths, wrap: Option<String>) -> i32 {
     let _ = so.write_all(&out);
     let _ = so.flush();
     0
+}
+
+/// The profile a bare `pooltime statusline` speaks for.
+const DEFAULT_PROFILE: &str = "default";
+/// Between the pool segment and the assistant's clause.
+const CLAUSE_SEP: &str = " │ ";
+
+/// Claude Code's `session_id` from its stdin JSON; `None` when there is none or it is not JSON.
+fn session_id(stdin: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(stdin).ok()?;
+    v.get("session_id")?.as_str().map(str::to_string)
+}
+
+/// What this status line adds: the pool segment, then (` │ `) the assistant's clause for `profile`
+/// and `session_id` when there is one. The clause reads one small file; a missing, stale or
+/// unreadable one is no clause, never an error.
+fn segment_for(paths: &Paths, profile: &str, session_id: Option<&str>) -> String {
+    let mut out = read_segment(paths);
+    let clause = crate::fleet::agent::status_cache::clause(
+        &paths.fleet_dir(),
+        profile,
+        session_id,
+        OffsetDateTime::now_utc(),
+    );
+    if let Some(c) = clause {
+        out.push_str(CLAUSE_SEP);
+        out.push_str(&c);
+    }
+    out
 }
 
 /// The profile's original `statusLine` from its snapshot; `null` when there is none (no
@@ -282,6 +313,114 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(gone(), "grandchild still running");
+    }
+
+    /// Paths under a temp home with a fresh pool cache and, optionally, an assistant cache.
+    fn home_with(assistant: Option<&crate::fleet::proto::MachineAssistant>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let now = OffsetDateTime::now_utc();
+        std::fs::create_dir_all(&paths.run).unwrap();
+        std::fs::write(
+            crate::claude_code::statusline::cache_path(&paths),
+            json!({
+                "written_at": now.unix_timestamp(),
+                "pool": {"available": 6, "total": 8},
+                "seven_day_used": 0.59,
+                "seven_day_left": 0.41,
+                "counts": {"needs_login": 0, "expiring_today": 0},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        if assistant.is_some() {
+            std::fs::create_dir_all(paths.fleet_dir()).unwrap();
+            crate::fleet::agent::status_cache::write(&paths.fleet_dir(), assistant, now).unwrap();
+        }
+        dir
+    }
+
+    fn one_needs_you() -> crate::fleet::proto::MachineAssistant {
+        use crate::config::{Care, Level};
+        use crate::fleet::proto::{MachineAssistant, SessionSetting};
+        MachineAssistant {
+            needs_you: [("default".to_string(), 1)].into(),
+            paused: false,
+            sessions: [(
+                "s1".to_string(),
+                SessionSetting {
+                    level: Level::Shadow,
+                    care: Care::Strict,
+                },
+            )]
+            .into(),
+        }
+    }
+
+    #[test]
+    fn wrapped_status_line_gets_the_clause_after_the_pool_segment() {
+        let dir = home_with(Some(&one_needs_you()));
+        let paths = Paths::under(dir.path());
+        let stdin = br#"{"session_id":"s1","model":"x"}"#;
+        let session = session_id(stdin);
+        assert_eq!(session.as_deref(), Some("s1"));
+        let out = wrap_with(
+            stdin,
+            &cmd("cat"),
+            move || segment_for(&paths, "default", session.as_deref()),
+            SEGMENT_READY,
+            ORIGINAL_TIMEOUT,
+        );
+        let out = String::from_utf8(out).unwrap();
+        let plain = out.replace("\u{1b}[33m", "").replace("\u{1b}[0m", "");
+        assert_eq!(
+            plain,
+            "{\"session_id\":\"s1\",\"model\":\"x\"} · pool 6/8 · 7d 59% used │ ✻ 1 need you · shadow · strict"
+        );
+    }
+
+    #[test]
+    fn no_cache_or_a_corrupt_one_leaves_the_line_as_it_was() {
+        let dir = home_with(None);
+        let paths = Paths::under(dir.path());
+        let before = segment_for(&paths, "default", Some("s1"));
+        assert_eq!(before, "pool 6/8 · 7d 59% used");
+        // A file full of garbage adds nothing, prints nothing about itself.
+        std::fs::create_dir_all(paths.fleet_dir()).unwrap();
+        let file = crate::fleet::agent::status_cache::path(&paths.fleet_dir());
+        for bytes in [&b"{"[..], b"\xff\xfe", b"{\"written_at\":1}"] {
+            std::fs::write(&file, bytes).unwrap();
+            assert_eq!(segment_for(&paths, "default", Some("s1")), before);
+        }
+    }
+
+    #[test]
+    fn bare_statusline_speaks_for_the_default_profile_and_work_for_its_own() {
+        let mut a = one_needs_you();
+        a.needs_you.insert("claude-work".into(), 4);
+        let dir = home_with(Some(&a));
+        let paths = Paths::under(dir.path());
+        let strip = |s: String| s.replace("\u{1b}[33m", "").replace("\u{1b}[0m", "");
+        assert_eq!(
+            strip(segment_for(&paths, DEFAULT_PROFILE, None)),
+            "pool 6/8 · 7d 59% used │ ✻ 1 need you"
+        );
+        assert_eq!(
+            strip(segment_for(&paths, "claude-work", Some("s1"))),
+            "pool 6/8 · 7d 59% used │ ✻ 4 need you · shadow · strict"
+        );
+    }
+
+    #[test]
+    fn session_id_comes_from_the_stdin_json() {
+        assert_eq!(
+            session_id(br#"{"session_id":"abc"}"#).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(session_id(br#"{"session_id":3}"#), None);
+        assert_eq!(session_id(br#"{}"#), None);
+        assert_eq!(session_id(b"not json"), None);
+        assert_eq!(session_id(b""), None);
     }
 
     #[test]

@@ -60,6 +60,7 @@ import dev.pooltime.core.transcript.active
 import dev.pooltime.core.transcript.durationOf
 import dev.pooltime.core.transcript.failed
 import dev.pooltime.core.transcript.workKind
+import dev.pooltime.core.transcript.resultView
 import dev.pooltime.core.util.nowMs
 import dev.pooltime.ui.components.LinkedText
 import androidx.compose.foundation.border
@@ -220,6 +221,29 @@ fun NoticeRow(n: Item.Notice, onLink: LinkHandler) {
             fontStyle = FontStyle.Italic,
             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
         )
+        // A notification about no one task (a goal check-in): one dim line, tap for the rest.
+        NoticeKind.TaskNote -> {
+            var open by rememberSaveable(n.key) { mutableStateOf(false) }
+            val head = n.from ?: n.text
+            val more = n.text.takeIf { it.isNotBlank() && it != head }
+            Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                Row(
+                    Modifier.clip(MaterialTheme.shapes.small).clickable(enabled = more != null) { open = !open }.padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Default.Refresh, null, Modifier.size(12.dp), tint = dim.copy(alpha = 0.7f))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        head + if (more == null) "" else if (open) " ▾" else " ▸",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = dim.copy(alpha = 0.8f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (open && more != null) LinkedText(more, onLink, Modifier.padding(start = 6.dp), style = MaterialTheme.typography.bodySmall, color = dim)
+            }
+        }
         NoticeKind.AgentMessage -> Surface(
             shape = MaterialTheme.shapes.small,
             color = MaterialTheme.colorScheme.surfaceContainer,
@@ -238,7 +262,7 @@ fun NoticeRow(n: Item.Notice, onLink: LinkHandler) {
 }
 
 /** The icon for a kind of work. */
-private fun iconOf(kind: WorkKind): ImageVector = when (kind) {
+internal fun iconOf(kind: WorkKind): ImageVector = when (kind) {
     WorkKind.Tool -> Icons.Default.Build
     WorkKind.Subagent -> Icons.Default.Person
     WorkKind.Shell -> Icons.Default.PlayArrow
@@ -248,7 +272,7 @@ private fun iconOf(kind: WorkKind): ImageVector = when (kind) {
     WorkKind.Task -> Icons.Default.Refresh
 }
 
-private fun kindWord(kind: WorkKind): String = when (kind) {
+internal fun kindWord(kind: WorkKind): String = when (kind) {
     WorkKind.Tool -> "Tool"
     WorkKind.Subagent -> "Subagent"
     WorkKind.Shell -> "Background shell"
@@ -456,7 +480,7 @@ private fun ResultText(call: ToolCall, onLink: LinkHandler, maxLines: Int = 40, 
 
 /** A result as a code block with tappable paths; JSON pretty-printed, folded to a few lines until "Show all". */
 @Composable
-private fun ResultBlock(text: String, onLink: LinkHandler, lang: String = "", maxLines: Int = 40) {
+internal fun ResultBlock(text: String, onLink: LinkHandler, lang: String = "", maxLines: Int = 40) {
     val json = remember(text) { prettyJson(text) }
     var all by rememberSaveable(text.hashCode()) { mutableStateOf(false) }
     val shown = json ?: text
@@ -489,8 +513,30 @@ private fun TaskBody(task: TaskInfo, running: Boolean, onLink: LinkHandler) {
     }
     Text(word, style = MaterialTheme.typography.labelMedium, color = color, fontWeight = FontWeight.SemiBold)
     task.summary?.takeIf { it.isNotBlank() }?.let { LinkedText(it, onLink, style = MaterialTheme.typography.bodyMedium) }
-    task.result?.takeIf { it.isNotBlank() }?.let { ResultBlock(it, onLink) }
+    task.result?.takeIf { it.isNotBlank() }?.let { TaskResult(it, task.truncated, onLink) }
+    task.output?.let { TaskOutputLines(it, onLink) }
 }
+
+/**
+ * What background work returned: an MCP task's JSON pretty-printed, its `tail` of output lines
+ * apart as a monospace block; anything else as it came. Paths in either open as files.
+ */
+@Composable
+internal fun TaskResult(result: String, truncated: Boolean, onLink: LinkHandler) {
+    val view = remember(result) { resultView(result) }
+    view.text?.let { ResultBlock(it + if (truncated) "\n…" else "", onLink) }
+    view.fields?.let { ResultBlock(it, onLink) }
+    if (view.tail.isNotEmpty()) CodeBlock(view.tail.joinToString("\n"), "output", maxLines = TAIL_LINES, onLink = onLink)
+}
+
+/** The last lines of output a `BashOutput` / `TaskOutput` read. */
+@Composable
+internal fun TaskOutputLines(output: String, onLink: LinkHandler) {
+    val last = remember(output) { output.trimEnd().lines().takeLast(TAIL_LINES).joinToString("\n") }
+    if (last.isNotBlank()) CodeBlock(last, "output", maxLines = TAIL_LINES, onLink = onLink)
+}
+
+private const val TAIL_LINES = 20
 
 @Composable
 private fun PathLink(path: String, onLink: LinkHandler) {

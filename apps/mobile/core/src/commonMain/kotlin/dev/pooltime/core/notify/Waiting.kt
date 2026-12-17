@@ -86,8 +86,8 @@ object AppForeground {
 }
 
 /**
- * Follows the live sessions and tells the user when one starts waiting, unless notifications are
- * off in the settings or the session is on screen ([viewing]).
+ * Follows the live sessions and tells the user when one starts waiting, unless notifications (or
+ * their Needs you category) are off in the settings or the session is on screen ([viewing]).
  *
  * - In the background (or with the screen off): a system notification, as before.
  * - In the foreground (any screen, any tab, split screen too): never a system notification; the
@@ -109,7 +109,7 @@ class WaitingNotifications(
         settings: dev.pooltime.core.repo.SettingsRepository,
         notifier: Notifier,
         scope: CoroutineScope,
-    ) : this(sessions.state, { settings.settings.value.notifications }, notifier, scope)
+    ) : this(sessions.state, { settings.settings.value.let { it.notifications && it.notify.needsInput } }, notifier, scope)
 
     private val watcher = WaitingWatcher()
     private var job: Job? = null

@@ -350,6 +350,7 @@ fn snapshot() -> Snapshot {
         ],
         // As an older server sends it: the fixture predates server capabilities.
         server_capabilities: vec![],
+        assistant: None,
     }
 }
 

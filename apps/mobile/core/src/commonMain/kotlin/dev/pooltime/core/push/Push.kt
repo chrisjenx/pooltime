@@ -1,6 +1,8 @@
 package dev.pooltime.core.push
 
 import dev.pooltime.core.net.ApiError
+import dev.pooltime.core.proto.FleetJson
+import dev.pooltime.core.repo.NotificationPrefs
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.SettingsRepository
 import dev.pooltime.core.store.Preferences
@@ -83,7 +85,8 @@ sealed interface PushStatus {
 /**
  * Keeps this device's push token registered with the fleet server (D59): while joined and with
  * notifications on, it asks the server for its push config, gets a token from the platform and
- * registers it (again when the token changes or the device joins another server); turning
+ * registers it with the notification settings (again when the token changes or the device joins
+ * another server; a settings change alone goes to `push/prefs`); turning
  * notifications off unregisters, and so does leaving the fleet ([unregisterNow], before the token
  * is forgotten). The last registration is remembered so a restart does not re-register.
  */
@@ -104,9 +107,9 @@ class PushRegistrar(
     fun start() {
         if (job != null) return
         job = scope.launch {
-            combine(connection.credentials, settings.settings, tokens) { c, s, t -> Triple(c?.server, s.notifications, t) }
+            combine(connection.credentials, settings.settings, tokens) { c, s, t -> Watched(c?.server, s.notifications, s.notify, t) }
                 .distinctUntilChanged()
-                .collect { (server, on, _) -> sync(server, on) }
+                .collect { sync(it.server, it.on) }
         }
     }
 
@@ -121,6 +124,7 @@ class PushRegistrar(
             if (!on) {
                 registered()?.let { (srv, token) -> if (srv == server) api.pushUnregister(token) }
                 prefs.set(KEY, null)
+                prefs.set(SENT, null)
                 _status.value = PushStatus.Off
                 return@withLock
             }
@@ -138,13 +142,29 @@ class PushRegistrar(
                 return@withLock
             }
             tokens.value = token
+            val notify = settings.settings.value.notify
+            val sent = FleetJson.encodeToString(NotificationPrefs.serializer(), notify)
             // The server knows no device of this view (it lost or dropped the token, say): register
             // again even if this device remembers doing so.
             if (registered() != server to token || config.registered == 0) {
                 // A token registered elsewhere (another server, or before a rotation) is replaced.
                 registered()?.let { (srv, old) -> if (srv == server && old != token) runCatching { api.pushUnregister(old) } }
-                api.pushRegister(token, provider.platform)
+                val kept = api.pushRegister(token, provider.platform, notify)
                 prefs.set(KEY, "$server\n$token")
+                prefs.set(SENT, if (kept) sent else null)
+            } else if (prefs.get(SENT) != sent) {
+                // Settings changed (or were never kept: an app upgraded from before them, or a
+                // server from before them, which may have been upgraded since).
+                val kept = try {
+                    api.pushPrefs(token, notify)
+                    true
+                } catch (e: ApiError.Server) {
+                    if (e.status != 404) throw e
+                    // The server does not know this device after all (or has no `push/prefs`):
+                    // register it afresh.
+                    api.pushRegister(token, provider.platform, notify)
+                }
+                prefs.set(SENT, if (kept) sent else null)
             }
             _status.value = if (config.enabled) PushStatus.Registered else PushStatus.ServerOff
         } catch (e: CancellationException) {
@@ -159,13 +179,22 @@ class PushRegistrar(
         val api = connection.api()
         registered()?.let { (_, token) -> runCatching { api?.pushUnregister(token) } }
         prefs.set(KEY, null)
+        prefs.set(SENT, null)
         _status.value = PushStatus.Off
     }
+
+    private data class Watched(val server: String?, val on: Boolean, val notify: NotificationPrefs, val token: String?)
 
     private fun registered(): Pair<String, String>? =
         prefs.get(KEY)?.split('\n')?.takeIf { it.size == 2 }?.let { it[0] to it[1] }
 
     private companion object {
         const val KEY = "push.registered"
+
+        /**
+         * The notification settings the server last kept for this device: set only when `push/prefs`
+         * answered 200 or `push/register` echoed them (a server that ignores them never marks them).
+         */
+        const val SENT = "push.prefs"
     }
 }

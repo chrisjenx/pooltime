@@ -33,6 +33,7 @@ class SettingsViewModel(
     fun setTheme(t: ThemeMode) = settingsRepo.setTheme(t)
     fun setHaptics(on: Boolean) = settingsRepo.setHaptics(on)
     fun setNotifications(on: Boolean) = settingsRepo.setNotifications(on)
+    fun setNotify(p: dev.pooltime.core.repo.NotificationPrefs) = settingsRepo.setNotify(p)
     fun setVoice(v: dev.pooltime.core.repo.VoiceInput) = settingsRepo.setVoice(v)
     fun setScriptsAlways(machine: String, on: Boolean) = settingsRepo.setScriptsAlways(machine, on)
 

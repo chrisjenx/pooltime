@@ -1,6 +1,9 @@
 package dev.pooltime.core.repo
 
+import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.store.Preferences
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -14,10 +17,36 @@ enum class ThemeMode { System, Light, Dark }
  */
 enum class VoiceInput { Keyboard, Builtin }
 
+/**
+ * What this phone wants to be notified of (Settings > Notifications). The fleet server keeps a copy
+ * with the phone's push registration and sends only these. The JSON names are the server's.
+ */
+@Serializable
+data class NotificationPrefs(
+    @SerialName("needs_input") val needsInput: Boolean = true,
+    val finished: Boolean = true,
+    val reminders: Boolean = true,
+    /** Minutes between reminders, one of [INTERVALS]; at most three per wait. */
+    @SerialName("reminder_minutes") val reminderMinutes: Int = 15,
+) {
+    /** The reminder interval in minutes, or null when reminders are off. */
+    val interval: Int? get() = reminderMinutes.takeIf { reminders }
+
+    /** With reminders every [minutes], or off for null (the interval is kept for turning them on again). */
+    fun withInterval(minutes: Int?): NotificationPrefs =
+        if (minutes == null) copy(reminders = false) else copy(reminders = true, reminderMinutes = minutes)
+
+    companion object {
+        /** The intervals offered, in minutes (besides Off). */
+        val INTERVALS = listOf(5, 10, 15, 30, 60)
+    }
+}
+
 data class AppSettings(
     val theme: ThemeMode = ThemeMode.System,
     val haptics: Boolean = true,
     val notifications: Boolean = true,
+    val notify: NotificationPrefs = NotificationPrefs(),
     val voice: VoiceInput = VoiceInput.Keyboard,
     /** Machines whose HTML pages open with their scripts running ("Always for <machine>"). */
     val scriptMachines: Set<String> = emptySet(),
@@ -30,6 +59,8 @@ class SettingsRepository(private val prefs: Preferences) {
             theme = prefs.get("theme")?.let { t -> ThemeMode.entries.firstOrNull { it.name == t } } ?: ThemeMode.System,
             haptics = prefs.get("haptics") != "off",
             notifications = prefs.get("notifications") != "off",
+            notify = prefs.get(NOTIFY)?.let { runCatching { FleetJson.decodeFromString(NotificationPrefs.serializer(), it) }.getOrNull() }
+                ?: NotificationPrefs(),
             voice = prefs.get("voice")?.let { v -> VoiceInput.entries.firstOrNull { it.name == v } } ?: VoiceInput.Keyboard,
             scriptMachines = prefs.get(SCRIPT_MACHINES)?.split('\n')?.filter { it.isNotEmpty() }?.toSet().orEmpty(),
         ),
@@ -49,6 +80,11 @@ class SettingsRepository(private val prefs: Preferences) {
     fun setNotifications(on: Boolean) {
         prefs.set("notifications", if (on) "on" else "off")
         _settings.value = _settings.value.copy(notifications = on)
+    }
+
+    fun setNotify(p: NotificationPrefs) {
+        prefs.set(NOTIFY, FleetJson.encodeToString(NotificationPrefs.serializer(), p))
+        _settings.value = _settings.value.copy(notify = p)
     }
 
     fun setVoice(v: VoiceInput) {
@@ -75,5 +111,6 @@ class SettingsRepository(private val prefs: Preferences) {
 
     private companion object {
         const val SCRIPT_MACHINES = "scripts.machines"
+        const val NOTIFY = "notify.prefs"
     }
 }

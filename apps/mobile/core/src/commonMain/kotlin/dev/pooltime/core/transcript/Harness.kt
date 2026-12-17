@@ -1,5 +1,9 @@
 package dev.pooltime.core.transcript
 
+import dev.pooltime.core.proto.Block
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
 
@@ -21,6 +25,10 @@ sealed interface UserPart {
         val summary: String?,
         val result: String?,
         val outputFile: String?,
+        /** What a monitor saw (`<event>`): a monitor reports each event while it keeps running. */
+        val event: String? = null,
+        /** The notification was cut short (the agent caps long rows): its last field is partial. */
+        val truncated: Boolean = false,
     ) : UserPart
 
     /** `<system-reminder>`: context the harness gave the model. */
@@ -58,6 +66,28 @@ private val INTERRUPTED_RE = Regex("""^\[Request interrupted by user[^\]]*]\s*$"
 private fun inner(xml: String, tag: String): String? =
     Regex("""<$tag>([\s\S]*?)</$tag>""").find(xml)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
 
+/** [inner], or for a notification cut short, the tag's text up to the cut. */
+private fun innerOrRest(xml: String, tag: String): String? =
+    inner(xml, tag) ?: xml.indexOf("<$tag>").takeIf { it >= 0 }?.let { i ->
+        xml.substring(i + tag.length + 2).trimEnd().removeSuffix("…").trim().takeIf { it.isNotEmpty() }
+    }
+
+private fun taskNotice(body: String, truncated: Boolean = false): UserPart.TaskNotice {
+    val field = if (truncated) ::innerOrRest else ::inner
+    return UserPart.TaskNotice(
+        taskId = field(body, "task-id"),
+        toolUseId = field(body, "tool-use-id"),
+        status = field(body, "status")?.lowercase(),
+        summary = field(body, "summary"),
+        result = field(body, "result"),
+        outputFile = field(body, "output-file"),
+        event = field(body, "event"),
+        truncated = truncated,
+    )
+}
+
+private const val NOTICE_OPEN = "<task-notification>"
+
 /** A preamble line the harness may put before a notification is short; longer text is the user's. */
 private const val MAX_PREAMBLE = 300
 
@@ -66,6 +96,9 @@ enum class Author { Harness, Person, Unknown }
 
 private val PERSON_ORIGINS = setOf("human", "user", "typed", "prompt", "person")
 
+/** `promptSource` values that name the harness, not a person. */
+private val HARNESS_SOURCES = setOf("system", "harness", "task-notification")
+
 /**
  * The author of [e] (a user row): what Claude Code recorded (`isMeta`, `origin.kind`,
  * `promptSource`); [Author.Unknown] when it recorded nothing.
@@ -73,7 +106,7 @@ private val PERSON_ORIGINS = setOf("human", "user", "typed", "prompt", "person")
 fun authorOf(e: dev.pooltime.core.proto.TranscriptEntry): Author = when {
     e.meta -> Author.Harness
     e.origin != null -> if (e.origin.lowercase() in PERSON_ORIGINS) Author.Person else Author.Harness
-    e.promptSource != null -> Author.Person
+    e.promptSource != null -> if (e.promptSource.lowercase() in HARNESS_SOURCES) Author.Harness else Author.Person
     else -> Author.Unknown
 }
 
@@ -117,14 +150,7 @@ private fun parseHarness(text: String, dropPreamble: Boolean): List<UserPart> {
         last = m.range.last + 1
         val body = m.groupValues[3]
         when (m.groupValues[1]) {
-            "task-notification" -> parts += UserPart.TaskNotice(
-                taskId = inner(body, "task-id"),
-                toolUseId = inner(body, "tool-use-id"),
-                status = inner(body, "status")?.lowercase(),
-                summary = inner(body, "summary"),
-                result = inner(body, "result"),
-                outputFile = inner(body, "output-file"),
-            )
+            "task-notification" -> parts += taskNotice(body)
             "system-reminder" -> parts += UserPart.Reminder(body.trim())
             "command-name" -> command = body.trim()
             "command-message" -> if (command == null) command = body.trim()
@@ -139,7 +165,14 @@ private fun parseHarness(text: String, dropPreamble: Boolean): List<UserPart> {
             }
         }
     }
-    plain.append(text, last, text.length)
+    // A notification the agent cut short (a long result) has no closing tag: still a notification.
+    val open = text.indexOf(NOTICE_OPEN, last)
+    if (open >= 0) {
+        plain.append(text, last, open)
+        parts += taskNotice(text.substring(open + NOTICE_OPEN.length), truncated = true)
+    } else {
+        plain.append(text, last, text.length)
+    }
     command?.let { c -> parts.add(0, UserPart.Command(if (c.startsWith("/")) c else "/$c", args)) }
     val rest = plain.toString().trim()
     val notice = parts.any { it is UserPart.TaskNotice }
@@ -172,7 +205,57 @@ data class TaskInfo(
     val result: String? = null,
     /** When the notification arrived (ISO 8601), the end of the work. */
     val endedAt: String? = null,
+    /** The last output read with BashOutput / TaskOutput, when the transcript has it. */
+    val output: String? = null,
+    /** Where Claude Code writes the work's output (on the session's machine). */
+    val outputFile: String? = null,
+    /** Its notification was cut short: [result] is partial. */
+    val truncated: Boolean = false,
+    /** When a message resumed it (a subagent runs again after it finished). */
+    val resumedAt: String? = null,
 )
+
+/** Something that happened to background work, in transcript order (see [buildItems]). */
+internal sealed interface TaskEvent {
+    val at: String?
+    val taskId: String?
+    val toolUseId: String? get() = null
+
+    /** Its `<task-notification>`. */
+    data class Notice(val n: UserPart.TaskNotice, override val at: String?) : TaskEvent {
+        override val taskId: String? get() = n.taskId
+        override val toolUseId: String? get() = n.toolUseId
+    }
+
+    /** `TaskStop` (or the older `KillShell` / `KillBash`) stopped it. */
+    data class Stopped(override val taskId: String, override val at: String?) : TaskEvent
+
+    /** `SendMessage` resumed a subagent that had finished. */
+    data class Resumed(override val taskId: String, override val at: String?) : TaskEvent
+
+    /** `BashOutput` / `TaskOutput` read what it printed so far. */
+    data class Output(override val taskId: String, val text: String, override val at: String?) : TaskEvent
+}
+
+private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+
+private val RESUMED_RE = Regex("""(?i)\b(resuming agent|resumed agent|agent resumed|revived)""")
+private val RESUMED_ID_RE = Regex(""""resumedAgentId"\s*:\s*"([\w-]+)"""")
+
+/** What [use]'s result [r] did to background work, if anything. */
+internal fun taskEventOf(use: Block, r: ToolResult, at: String?): TaskEvent? {
+    if (r.isError) return null
+    val input = use.input as? JsonObject ?: return null
+    return when (use.name) {
+        "TaskStop", "KillShell", "KillBash" -> (input.text("task_id") ?: input.text("shell_id") ?: input.text("bash_id"))?.let { TaskEvent.Stopped(it, at) }
+        "SendMessage" -> if (!RESUMED_RE.containsMatchIn(r.text)) null else {
+            (RESUMED_ID_RE.find(r.text)?.groupValues?.get(1) ?: input.text("to"))?.let { TaskEvent.Resumed(it, at) }
+        }
+        "BashOutput", "TaskOutput" -> (input.text("task_id") ?: input.text("bash_id") ?: input.text("shell_id"))
+            ?.takeIf { r.text.isNotBlank() }?.let { TaskEvent.Output(it, r.text, at) }
+        else -> null
+    }
+}
 
 fun taskStatus(s: String?): TaskStatus = when (s?.lowercase()) {
     null, "", "running", "started", "in_progress", "pending" -> TaskStatus.Running
@@ -186,8 +269,12 @@ private val LAUNCH_ID_RES = listOf(
     Regex("""(?i)\bagentId:\s*([\w-]{4,})"""),
     Regex("""(?i)\btask[ _-]?id["':=\s]+([\w-]{4,})"""),
     Regex("""(?i)\b(?:monitor|workflow|task|shell)\s+(?:id\s+)?([a-z0-9]{6,}[\w-]*)\s+(?:started|launched|running)"""),
+    // An MCP call Claude Code moved to the background: "… moved to the background as task k1a2b3c4d …".
+    Regex("""(?i)\bbackground as task\s+([a-z0-9][\w-]{3,})"""),
+    // A monitor: "Monitor started (task b1a2b3c4d, expires in 30m …)".
+    Regex("""(?i)\(task\s+([a-z0-9][\w-]{3,})[,)]"""),
 )
-private val LAUNCHED_RE = Regex("""(?i)(running in (?:the )?background|launched successfully|started in (?:the )?background|async agent|is now running|monitor started|workflow started)""")
+private val LAUNCHED_RE = Regex("""(?i)(running in (?:the )?background|launched successfully|started in (?:the )?background|moved to the background|async agent|is now running|monitor started|workflow started)""")
 
 /** The id of the background task [call]'s result says it started, or null when it ran in the foreground. */
 fun launchedTaskId(call: ToolCall): String? {
@@ -210,7 +297,23 @@ val ToolCall.workKind: WorkKind
         else -> WorkKind.Tool
     }
 
-private fun kindOfSummary(s: String): WorkKind = when {
+/**
+ * The kind of work a notification's summary names. Claude Code starts each the same way:
+ * `Background command "…"`, `Agent "…"` / `Background agent "…"`, `MCP task k… (server/tool)`,
+ * `Monitor event: "…"` / `Monitor "…" stream ended`; older words are looked for anywhere.
+ */
+fun kindOfSummary(s: String): WorkKind = s.trimStart().let { t ->
+    when {
+        t.startsWith("MCP task", ignoreCase = true) -> WorkKind.Mcp
+        t.startsWith("Monitor", ignoreCase = true) -> WorkKind.Monitor
+        t.startsWith("Workflow", ignoreCase = true) -> WorkKind.Workflow
+        t.startsWith("Background command", ignoreCase = true) || t.startsWith("Background shell", ignoreCase = true) -> WorkKind.Shell
+        t.startsWith("Agent ", ignoreCase = true) || t.startsWith("Background agent", ignoreCase = true) -> WorkKind.Subagent
+        else -> kindOfWords(t)
+    }
+}
+
+private fun kindOfWords(s: String): WorkKind = when {
     s.contains("command", ignoreCase = true) || s.contains("shell", ignoreCase = true) -> WorkKind.Shell
     s.contains("agent", ignoreCase = true) && !s.contains("MCP", ignoreCase = true) -> WorkKind.Subagent
     s.contains("MCP", ignoreCase = true) -> WorkKind.Mcp

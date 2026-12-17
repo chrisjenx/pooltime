@@ -64,6 +64,9 @@ pub struct AgentConfig {
     /// Whether sessions may be rewound here.
     #[serde(default, skip_serializing_if = "RewindConfig::is_default")]
     pub rewind: RewindConfig,
+    /// Whether files views upload are fetched into sessions' folders here.
+    #[serde(default, skip_serializing_if = "UploadsConfig::is_default")]
+    pub uploads: UploadsConfig,
     /// Display names by profile id, over the derived ones ("claude-work" → "Work").
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profile_labels: BTreeMap<String, String>,
@@ -157,6 +160,25 @@ impl TunnelConfig {
     }
 }
 
+/// `[uploads]`: files a view uploads into a session's folder (`docs/fleet.md`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UploadsConfig {
+    pub enabled: bool,
+}
+
+impl Default for UploadsConfig {
+    fn default() -> Self {
+        UploadsConfig { enabled: true }
+    }
+}
+
+impl UploadsConfig {
+    fn is_default(&self) -> bool {
+        *self == UploadsConfig::default()
+    }
+}
+
 /// A directory whose oldest top-level entries are deleted while it is over `max_gb`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CacheConfig {
@@ -211,6 +233,7 @@ impl AgentConfig {
             cleanup: CleanupConfig::default(),
             share: Default::default(),
             rewind: RewindConfig::default(),
+            uploads: UploadsConfig::default(),
             profile_labels: BTreeMap::new(),
             tunnel: TunnelConfig::default(),
             report_every: default_report_every(),

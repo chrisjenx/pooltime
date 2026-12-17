@@ -1,7 +1,12 @@
 //! The fleet server over real TLS on a loopback port, in this process.
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+use pooltime::config::{AssistantCfg, Level, ProfileCfg, PushCfg};
+use pooltime::fleet::agent::{self, AgentConfig};
+use pooltime::fleet::claude::ClaudeCli;
 
 use pooltime::fleet::proto::{
     Cleanup, Command as FleetCommand, CommandInfo, CommandResult, Load, MachineReport,
@@ -16,9 +21,9 @@ use serde_json::{json, Value};
 use crate::support::procs;
 
 pub(crate) struct Fleet {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     pub(crate) base: String,
-    client: reqwest::Client,
+    pub(crate) client: reqwest::Client,
     pub(crate) auth: std::sync::Arc<FleetState>,
     pub(crate) fingerprint: String,
     server: tokio::task::JoinHandle<()>,
@@ -31,7 +36,13 @@ impl Drop for Fleet {
 }
 
 pub(crate) async fn start(settings: Settings) -> Fleet {
+    start_in(|_| settings).await
+}
+
+/// [`start`] with settings that may use the server's own data dir (an uploads folder).
+pub(crate) async fn start_in(settings: impl FnOnce(&std::path::Path) -> Settings) -> Fleet {
     let dir = tempfile::tempdir().unwrap();
+    let settings = settings(dir.path());
     let material = tls::load_or_create(&dir.path().join("tls"), None).unwrap();
     let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
     let state = FleetState::new(auth, settings);
@@ -43,7 +54,7 @@ pub(crate) async fn start(settings: Settings) -> Fleet {
         let _ = server::serve(listener, cfg, router).await;
     });
     Fleet {
-        _dir: dir,
+        dir,
         base: format!("https://127.0.0.1:{port}"),
         client: tls::pinned_client(&material.cert_pem).unwrap(),
         auth: state,
@@ -53,9 +64,9 @@ pub(crate) async fn start(settings: Settings) -> Fleet {
 }
 
 impl Fleet {
-    fn code(&self, role: Role, name: &str) -> String {
-        let s = self
-            .auth
+    /// A join code as `pooltime agent join` takes it (server URL and pin included).
+    fn join_code(&self, role: Role, name: &str) -> String {
+        self.auth
             .auth
             .create_join_code(
                 role,
@@ -64,8 +75,11 @@ impl Fleet {
                 &self.base,
                 CodeTrust::Pinned(&self.fingerprint),
             )
-            .unwrap();
-        JoinCode::decode(&s).unwrap().code
+            .unwrap()
+    }
+
+    fn code(&self, role: Role, name: &str) -> String {
+        JoinCode::decode(&self.join_code(role, name)).unwrap().code
     }
 
     pub(crate) async fn join(&self, role: Role, name: &str) -> String {
@@ -1834,4 +1848,561 @@ async fn a_file_request_carries_the_session_when_the_view_names_one() {
         assert_eq!(status, 200);
         assert_eq!(&body[..], b"hi");
     }
+}
+
+// ---- The assistant end to end: a real fleet server running the assistant, a real agent, a fake
+// `claude` per profile and a fake FCM. ----
+
+/// A fake `claude`. It logs `config dir|cwd|args` per run (a `-p` run logs only `-p`, its
+/// `--add-dir` folders, `--strict-mcp-config`, and its `--settings` and `--disallowedTools`
+/// values, never the prompt), lists `$CLAUDE_CONFIG_DIR/agents.json`, and answers `-p` with
+/// `$FAKE_DIR/verdict.json`. Named `claude` so one agent may serve several profiles.
+const ASSISTANT_CLAUDE: &str = r#"#!/bin/sh
+if [ "$1" = "-p" ]; then
+  line="${CLAUDE_CONFIG_DIR-<unset>}|$PWD|-p"
+  prev=""
+  for a in "$@"; do
+    [ "$a" = "--" ] && break
+    [ "$prev" = "--add-dir" ] && line="$line|add-dir=$a"
+    [ "$prev" = "--settings" ] && line="$line|settings=$a"
+    [ "$prev" = "--disallowedTools" ] && line="$line|disallowed=$a"
+    [ "$a" = "--strict-mcp-config" ] && line="$line|strict-mcp-config"
+    prev="$a"
+  done
+  printf '%s\n' "$line" >> "$FAKE_DIR/calls.log"
+  cat "$FAKE_DIR/verdict.json"
+  exit 0
+fi
+printf '%s|%s|%s\n' "${CLAUDE_CONFIG_DIR-<unset>}" "$PWD" "$*" >> "$FAKE_DIR/calls.log"
+case "$1" in
+  --version) echo "2.1.99 (Claude Code)" ;;
+  agents) cat "$CLAUDE_CONFIG_DIR/agents.json" ;;
+  *) true ;;
+esac
+"#;
+
+/// What the stuck session asks, what the judge would answer and why: session text that must
+/// never reach the server's disk for a profile that keeps none.
+const STUCK_ASKS: &str = "Want me to run the remaining migration tests on this branch?";
+const STUCK_REPLY: &str = "Yes, run the remaining migration tests on this branch.";
+const STUCK_REASON: &str = "The standing rule says to apply the session's own recommendation.";
+/// The URL the pooled profile's settings point at (never contacted).
+const GATEWAY: &str = "https://127.0.0.1:9/inference";
+
+/// One profile's run of the fake `claude`.
+struct ClaudeCall {
+    dir: String,
+    args: String,
+}
+
+/// Profile folders in a temp dir, a git repo per project, the agent's fleet dir and the fake.
+struct Machine {
+    root: tempfile::TempDir,
+}
+
+impl Machine {
+    /// Profiles named `names` (`.claude-personal`, say), each listing no sessions.
+    fn new(names: &[&str]) -> Machine {
+        use std::os::unix::fs::PermissionsExt;
+        let m = Machine {
+            root: tempfile::tempdir().unwrap(),
+        };
+        for n in names {
+            std::fs::create_dir_all(m.profile(n)).unwrap();
+            std::fs::write(m.profile(n).join("agents.json"), "[]").unwrap();
+        }
+        let bin = m.root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("claude"), ASSISTANT_CLAUDE).unwrap();
+        std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        // A High-confidence reply to a reversible, private step a standing rule answers. The
+        // session blocks with `needs`, so the detector confirms a Question, and the loop keeps
+        // that over the judge's lower-risk `offer` label. At `safe` a Question is sent only when
+        // a standing rule answers it: `rule_cited: true` is what lets this blocked session be
+        // answered at `safe` (without it, the item is held).
+        let verdict = json!({
+            "stall": "offer", "verdict": "reply", "ask_type": "none",
+            "reply": STUCK_REPLY, "owner_question": null, "steps": [], "suggested_answers": [],
+            "reason": STUCK_REASON, "precedent": null, "rule_cited": true,
+            "confidence": "high", "decision_key": "run-remaining-tests",
+            "reversible": true, "private": true,
+        });
+        let out = json!({"type": "result", "is_error": false, "structured_output": verdict});
+        std::fs::write(m.root.path().join("verdict.json"), out.to_string()).unwrap();
+        m
+    }
+
+    fn profile(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn fleet_dir(&self) -> PathBuf {
+        self.root.path().join("fleet")
+    }
+
+    /// The profile runs on the pool: its settings point Claude Code at the fleet's gateway.
+    fn pooled(&self, name: &str) {
+        std::fs::write(
+            self.profile(name).join("settings.json"),
+            json!({"env": {"ANTHROPIC_BASE_URL": GATEWAY}}).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// A git checkout whose origin is `github.com/<project>`.
+    fn repo(&self, project: &str) -> PathBuf {
+        let dir = self.root.path().join("src").join(project.replace('/', "-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                &format!("https://github.com/{project}.git"),
+            ],
+        ] {
+            let out = procs::output(Command::new("git").args(&args).current_dir(&dir));
+            assert!(out.status.success(), "git {args:?}");
+        }
+        dir
+    }
+
+    /// List one session of job `job` in `profile`, started in `cwd`: working, or blocked on
+    /// [`STUCK_ASKS`].
+    fn session(&self, profile: &str, job: &str, name: &str, cwd: &Path, blocked: bool) {
+        let state = if blocked { "blocked" } else { "working" };
+        let sid = session_id(job);
+        let cwd = cwd.to_string_lossy();
+        let row = json!({"id": job, "sessionId": sid, "name": name, "cwd": cwd,
+            "kind": "background", "state": state});
+        std::fs::write(
+            self.profile(profile).join("agents.json"),
+            json!([row]).to_string(),
+        )
+        .unwrap();
+        let mut file = json!({"sessionId": sid, "name": name, "state": state, "cwd": cwd});
+        if blocked {
+            file["needs"] = json!(STUCK_ASKS);
+        }
+        let jobs = self.profile(profile).join("jobs").join(job);
+        std::fs::create_dir_all(&jobs).unwrap();
+        std::fs::write(jobs.join("state.json"), file.to_string()).unwrap();
+    }
+
+    /// The session's job file (a reply the agent could not hand to a running service is queued
+    /// there as `queuedPrompt`).
+    fn job_state(&self, profile: &str, job: &str) -> Value {
+        let path = self
+            .profile(profile)
+            .join("jobs")
+            .join(job)
+            .join("state.json");
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn calls(&self) -> Vec<ClaudeCall> {
+        std::fs::read_to_string(self.root.path().join("calls.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let mut parts = l.splitn(3, '|');
+                let dir = parts.next()?.to_string();
+                let _cwd = parts.next()?;
+                Some(ClaudeCall {
+                    dir,
+                    args: parts.next()?.to_string(),
+                })
+            })
+            .collect()
+    }
+
+    fn judge_runs(&self) -> Vec<ClaudeCall> {
+        self.calls()
+            .into_iter()
+            .filter(|c| c.args == "-p" || c.args.starts_with("-p|"))
+            .collect()
+    }
+
+    /// The agent's status line cache, once it exists.
+    fn status_cache(&self) -> Option<Value> {
+        let text = std::fs::read_to_string(self.fleet_dir().join("assistant-status.json")).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// Join `f` as machine `name`, serving `profiles` (the first is the default) with the fake.
+    async fn join(&self, f: &Fleet, name: &str, profiles: &[&str]) -> AgentConfig {
+        let fleet_dir = self.fleet_dir();
+        agent::join(&fleet_dir, &f.join_code(Role::Machine, name))
+            .await
+            .unwrap();
+        let mut cfg = AgentConfig::load(&fleet_dir).unwrap();
+        cfg.claude = vec![self.root.path().join("bin/claude").to_string_lossy().into()];
+        cfg.claude_profiles = profiles
+            .iter()
+            .map(|p| self.profile(p).to_string_lossy().into_owned())
+            .collect();
+        cfg.gateway_url = Some(GATEWAY.into());
+        cfg.ssh = Some(format!("x@{name}.local"));
+        cfg.auto_update = false;
+        cfg.save(&fleet_dir).unwrap();
+        AgentConfig::load(&fleet_dir).unwrap()
+    }
+
+    fn cli(&self) -> ClaudeCli {
+        let mut cli = ClaudeCli::new(vec![self
+            .root
+            .path()
+            .join("bin/claude")
+            .to_string_lossy()
+            .into()]);
+        cli.env
+            .insert("FAKE_DIR".into(), self.root.path().to_string_lossy().into());
+        cli
+    }
+}
+
+fn session_id(job: &str) -> String {
+    format!("{job}-0000-0000-0000-000000000001")
+}
+
+/// A fleet server with the assistant on (`cfg`, looking at a stall at once) and `push`, its push
+/// watcher and the assistant's loop running, as `pooltime server run` starts them.
+async fn assistant_fleet(cfg: AssistantCfg, push: PushCfg) -> Fleet {
+    let f = start_in(|dir| Settings {
+        push,
+        assistant: AssistantCfg {
+            enabled: true,
+            grace: Duration::ZERO,
+            ..cfg
+        },
+        assistant_dir: Some(dir.join("assistant")),
+        ..Settings::default()
+    })
+    .await;
+    assert!(f.auth.assistant.is_some(), "the assistant is on");
+    f.auth.start_push();
+    server::assistant::run::spawn(&f.auth);
+    f
+}
+
+/// A view with one phone registered for pushes.
+async fn phone(f: &Fleet) -> String {
+    let v = f.join(Role::View, "phone").await;
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/push/register",
+            Some(&v),
+            Some(json!({"token": "live-token", "platform": "android"})),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    v
+}
+
+async fn get_json(f: &Fleet, path: &str, token: &str) -> Value {
+    let r = f.req("GET", path, Some(token), None).await;
+    assert_eq!(r.status(), 200, "{path}");
+    r.json().await.unwrap()
+}
+
+/// Generous: the machine running the tests may be busy.
+const E2E_WAIT: Duration = Duration::from_secs(90);
+
+/// Wait (up to [`E2E_WAIT`]) for `check`.
+async fn soon(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    crate::support::until(what, E2E_WAIT, Duration::from_millis(200), async || {
+        check().await.then_some(())
+    })
+    .await
+}
+
+/// The session is in the fleet, in `project`, and the push watcher has had time to take the
+/// machine's baseline (so the block that follows is news).
+async fn listed_working(f: &Fleet, view: &str, sid: &str, project: &str) {
+    soon("the session in the fleet", async || {
+        let snap: Snapshot = f
+            .req("GET", "/fleet/v1/sessions", Some(view), None)
+            .await
+            .json()
+            .await
+            .unwrap();
+        snap.sessions
+            .iter()
+            .any(|s| s.info.session_id == sid && s.info.project == project)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+}
+
+/// The generic "needs input" pushes the fake FCM has seen.
+fn needs_input_pushes(fcm: &crate::fleet_push::Fake) -> usize {
+    fcm.fcm()
+        .iter()
+        .filter(|(_, _, b)| b["message"]["data"]["event"] == "needs_input")
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assistant_answers_a_stuck_session_at_safe_end_to_end() {
+    let fcm = crate::fleet_push::fake().await;
+    let keys = tempfile::tempdir().unwrap();
+    let sa = crate::fleet_push::service_account(keys.path(), &fcm);
+    let f = assistant_fleet(
+        AssistantCfg::default(),
+        crate::fleet_push::push_cfg(&sa, &fcm),
+    )
+    .await;
+    let view = phone(&f).await;
+
+    let m = Machine::new(&[".claude-personal"]);
+    m.pooled(".claude-personal");
+    let repo = m.repo("o/homelab");
+    m.session(".claude-personal", "aaaa1111", "tidy-up", &repo, false);
+    let cfg = m.join(&f, "mini", &[".claude-personal"]).await;
+    let agent = crate::fleet_agent::spawn_agent_with(cfg, m.cli());
+    let sid = session_id("aaaa1111");
+    listed_working(&f, &view, &sid, "o/homelab").await;
+
+    // The owner raises the project to safe; the assistant sees it there.
+    let r = f
+        .req(
+            "PUT",
+            "/fleet/v1/assistant/settings",
+            Some(&view),
+            Some(json!({"profile": "claude-personal", "project": "o/homelab", "level": "safe"})),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    soon("the session at safe", async || {
+        let snap = get_json(&f, "/fleet/v1/sessions", &view).await;
+        snap["assistant"]["levels"][&sid] == "safe"
+    })
+    .await;
+
+    // It stalls: the assistant judges it in its own profile and answers it.
+    m.session(".claude-personal", "aaaa1111", "tidy-up", &repo, true);
+    soon("the reply delivered to the session", async || {
+        m.calls().iter().any(|c| c.args == "respawn aaaa1111")
+    })
+    .await;
+    assert_eq!(
+        m.job_state(".claude-personal", "aaaa1111")["queuedPrompt"],
+        STUCK_REPLY
+    );
+    let personal = m.profile(".claude-personal").to_string_lossy().into_owned();
+    let runs = m.judge_runs();
+    assert_eq!(runs.len(), 1, "one judge run");
+    assert_eq!(runs[0].dir, personal);
+    // No MCP server or tool, and none of the profile's hooks.
+    let flags: Vec<&str> = runs[0].args.split('|').collect();
+    assert!(flags.contains(&"strict-mcp-config"), "{}", runs[0].args);
+    assert!(
+        flags.contains(&r#"settings={"disableAllHooks":true}"#),
+        "{}",
+        runs[0].args
+    );
+    assert!(
+        flags.iter().any(|f| f
+            .strip_prefix("disallowed=")
+            .is_some_and(|d| d.split(',').any(|t| t == "mcp__*"))),
+        "{}",
+        runs[0].args
+    );
+
+    soon("one handled item", async || {
+        let o = get_json(&f, "/fleet/v1/assistant", &view).await;
+        o["handled"].as_array().is_some_and(|h| h.len() == 1)
+    })
+    .await;
+    let o = get_json(&f, "/fleet/v1/assistant", &view).await;
+    let item = &o["handled"][0];
+    assert_eq!(item["session_id"], sid.as_str());
+    assert_eq!(item["kind"], "handled");
+    assert_eq!(item["level"], "safe");
+    assert_eq!(item["reply"], STUCK_REPLY);
+    assert_eq!(o["needs_you"], json!([]));
+
+    // The agent's status line cache lists the session at safe.
+    soon("the status cache", async || {
+        m.status_cache()
+            .is_some_and(|c| c["sessions"][&sid]["level"] == "safe")
+    })
+    .await;
+
+    // The generic push was held back for the assistant, which answered: the phone hears nothing,
+    // not even a late one sent once the claim's settle time is up.
+    tokio::time::sleep(server::assistant::claims::SETTLE + Duration::from_secs(3)).await;
+    assert_eq!(needs_input_pushes(&fcm), 0, "{:?}", fcm.fcm());
+    assert!(fcm.fcm().is_empty(), "{:?}", fcm.fcm());
+    agent.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_profile_runs_in_its_own_profile_end_to_end() {
+    use pooltime::fleet::agent::share::project_dir_name;
+
+    // The work profile is raised to safe in the config; it keeps no text (the default for a
+    // profile off the pool).
+    let mut cfg = AssistantCfg::default();
+    cfg.profiles.insert(
+        "claude-work".into(),
+        ProfileCfg {
+            max_level: Some(Level::Safe),
+            default_level: Some(Level::Safe),
+            ..ProfileCfg::default()
+        },
+    );
+    let f = assistant_fleet(cfg, PushCfg::default()).await;
+    let view = f.join(Role::View, "laptop").await;
+
+    let m = Machine::new(&[".claude-personal", ".claude-work"]);
+    m.pooled(".claude-personal");
+    let repo = m.repo("o/shop-app");
+    // Both profiles have a memory folder for the project; only the work one may be read.
+    let memory = |p: &str| {
+        let d = m
+            .profile(p)
+            .join("projects")
+            .join(project_dir_name(&repo))
+            .join("memory");
+        std::fs::create_dir_all(&d).unwrap();
+        d.to_string_lossy().into_owned()
+    };
+    let (personal_memory, work_memory) = (memory(".claude-personal"), memory(".claude-work"));
+    m.session(".claude-work", "cccc3333", "work-task", &repo, false);
+    let agent_cfg = m
+        .join(&f, "mini", &[".claude-personal", ".claude-work"])
+        .await;
+    let agent = crate::fleet_agent::spawn_agent_with(agent_cfg, m.cli());
+    let sid = session_id("cccc3333");
+    listed_working(&f, &view, &sid, "o/shop-app").await;
+
+    m.session(".claude-work", "cccc3333", "work-task", &repo, true);
+    soon("the reply delivered to the work session", async || {
+        m.calls().iter().any(|c| c.args == "respawn cccc3333")
+    })
+    .await;
+
+    let (personal, work) = (
+        m.profile(".claude-personal").to_string_lossy().into_owned(),
+        m.profile(".claude-work").to_string_lossy().into_owned(),
+    );
+    let runs = m.judge_runs();
+    assert_eq!(runs.len(), 1, "one judge run");
+    for run in &runs {
+        assert_eq!(run.dir, work, "the judge runs in the work profile");
+        assert!(!run.args.contains(&personal), "{}", run.args);
+        assert!(
+            run.args.contains(&format!("add-dir={work_memory}")),
+            "{}",
+            run.args
+        );
+        assert!(!run.args.contains(&personal_memory));
+    }
+    let respawn: Vec<_> = m
+        .calls()
+        .into_iter()
+        .filter(|c| c.args.starts_with("respawn"))
+        .collect();
+    assert!(respawn.iter().all(|c| c.dir == work));
+    assert_eq!(
+        m.job_state(".claude-work", "cccc3333")["queuedPrompt"],
+        STUCK_REPLY
+    );
+
+    // The item is there, without its text on the server's disk.
+    soon("the handled work item", async || {
+        let o = get_json(&f, "/fleet/v1/assistant", &view).await;
+        o["handled"]
+            .as_array()
+            .is_some_and(|h| h.iter().any(|i| i["session_id"] == sid.as_str()))
+    })
+    .await;
+    let o = get_json(&f, "/fleet/v1/assistant", &view).await;
+    assert_eq!(o["handled"][0]["profile"], "claude-work");
+    // The item's line in the decision log, written with its row; then a settle, so the scan
+    // covers the activity entry and any write that follows it.
+    let decisions = f.dir.path().join("assistant/decisions.md");
+    soon("the item in the decision log", async || {
+        std::fs::read_to_string(&decisions).is_ok_and(|t| {
+            t.lines()
+                .any(|l| l.contains(&format!("session={sid}")) && l.contains("kind=handled"))
+        })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut files = Vec::new();
+    let mut dirs = vec![f.dir.path().to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else {
+                files.push(p);
+            }
+        }
+    }
+    assert!(files.iter().any(|p| p.ends_with("fleet.db")));
+    for p in &files {
+        let bytes = std::fs::read(p).unwrap();
+        for text in [STUCK_ASKS, STUCK_REPLY, STUCK_REASON, "work-task"] {
+            assert!(
+                !bytes.windows(text.len()).any(|w| w == text.as_bytes()),
+                "{} holds session text",
+                p.display()
+            );
+        }
+    }
+    agent.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_watch_never_runs_claude_p() {
+    let fcm = crate::fleet_push::fake().await;
+    let keys = tempfile::tempdir().unwrap();
+    let sa = crate::fleet_push::service_account(keys.path(), &fcm);
+    let f = assistant_fleet(
+        AssistantCfg::default(),
+        crate::fleet_push::push_cfg(&sa, &fcm),
+    )
+    .await;
+    let view = phone(&f).await;
+
+    let m = Machine::new(&[".claude-personal"]);
+    m.pooled(".claude-personal");
+    let repo = m.repo("o/homelab");
+    m.session(".claude-personal", "aaaa1111", "tidy-up", &repo, false);
+    let cfg = m.join(&f, "mini", &[".claude-personal"]).await;
+    let agent = crate::fleet_agent::spawn_agent_with(cfg, m.cli());
+    let sid = session_id("aaaa1111");
+    listed_working(&f, &view, &sid, "o/homelab").await;
+
+    // No settings: the project is at watch. The stall is listed with its own question and the
+    // phone gets the generic push.
+    m.session(".claude-personal", "aaaa1111", "tidy-up", &repo, true);
+    soon("one held item", async || {
+        let o = get_json(&f, "/fleet/v1/assistant", &view).await;
+        o["needs_you"].as_array().is_some_and(|h| h.len() == 1)
+    })
+    .await;
+    let o = get_json(&f, "/fleet/v1/assistant", &view).await;
+    let item = &o["needs_you"][0];
+    assert_eq!(item["session_id"], sid.as_str());
+    assert_eq!(item["kind"], "held");
+    assert_eq!(item["level"], "watch");
+    assert_eq!(item["question"], STUCK_ASKS);
+    soon("the generic push", async || needs_input_pushes(&fcm) == 1).await;
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(m.judge_runs().is_empty(), "no claude -p at watch");
+    assert!(m.calls().iter().all(|c| !c.args.starts_with("respawn")));
+    assert_eq!(needs_input_pushes(&fcm), 1);
+    let o = get_json(&f, "/fleet/v1/assistant", &view).await;
+    assert_eq!(o["needs_you"].as_array().map(Vec::len), Some(1));
+    assert_eq!(o["handled"], json!([]));
+    agent.stop().await;
 }

@@ -51,7 +51,7 @@ pub fn build(
     }
 }
 
-/// The command kinds this agent runs; tunnels as its `[tunnel]` allows.
+/// The command kinds this agent runs; tunnels and uploads as its `[tunnel]` and `[uploads]` allow.
 fn capabilities(cfg: &AgentConfig) -> Vec<String> {
     let mut caps: Vec<String> = [
         capability::DISPATCH,
@@ -69,6 +69,7 @@ fn capabilities(cfg: &AgentConfig) -> Vec<String> {
         capability::LIST_FILES,
         capability::REWIND,
         capability::PROFILES,
+        capability::JUDGE,
     ]
     .map(String::from)
     .to_vec();
@@ -77,6 +78,9 @@ fn capabilities(cfg: &AgentConfig) -> Vec<String> {
         if cfg.tunnel.any_port {
             caps.push(capability::TUNNEL_ANY_PORT.into());
         }
+    }
+    if cfg.uploads.enabled {
+        caps.push(capability::UPLOADS.into());
     }
     caps
 }
@@ -235,10 +239,28 @@ mod tests {
                 "list_files",
                 "rewind",
                 "profiles",
-                "tunnel"
+                "judge",
+                "tunnel",
+                "uploads"
             ]
         );
         assert_eq!(r.protocol, PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn uploads_turned_off_are_not_advertised() {
+        let mut c = cfg();
+        c.uploads.enabled = false;
+        let r = build(
+            &c,
+            &id(),
+            None,
+            Load::default(),
+            vec![],
+            Resources::default(),
+        );
+        assert!(!r.capabilities.iter().any(|x| x == "uploads"));
+        assert!(r.capabilities.iter().any(|x| x == "dispatch"));
     }
 
     #[test]

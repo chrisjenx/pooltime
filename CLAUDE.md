@@ -18,3 +18,5 @@ Claude Max and ChatGPT/Codex accounts behind one local Anthropic-compatible endp
 - Tests: `cargo test`; no network in tests. Gates before every commit: `cargo fmt --check`,
   `cargo clippy --all-targets -- -D warnings`, `cargo test`.
 - The plan's Global Constraints apply to every task.
+- PR titles are conventional commits (`feat(app): ...`, `fix: ...`, `docs: ...`); squash-merged titles become the
+  changelog. Releases are release-please PRs: never edit versions or `CHANGELOG.md` by hand (AGENTS.md, "Releasing").
