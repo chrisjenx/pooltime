@@ -18,7 +18,7 @@ use serde_json::json;
 
 use super::auth::{Platform, Principal, Role};
 use super::placement::PlacementError;
-use super::push::PushConfigView;
+use super::push::{PushConfigView, PushPrefs};
 use super::FleetState;
 use crate::fleet::proto::{
     capability, Command, CommandPoll, CommandResult, MachineReport, PastedImage, Snapshot,
@@ -101,6 +101,7 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/push", get(push_get))
         .route("/fleet/v1/push/register", post(push_register))
         .route("/fleet/v1/push/unregister", post(push_unregister))
+        .route("/fleet/v1/push/prefs", post(push_prefs))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
         .layer(middleware::from_fn(version_gate))
@@ -790,6 +791,15 @@ async fn push_get(
 struct PushRegister {
     token: String,
     platform: String,
+    /// The device's notification settings; absent from apps that predate them.
+    #[serde(default)]
+    prefs: Option<PushPrefs>,
+}
+
+#[derive(Deserialize)]
+struct PushPrefsReq {
+    token: String,
+    prefs: PushPrefs,
 }
 
 #[derive(Deserialize)]
@@ -826,9 +836,41 @@ async fn push_register(
     })?;
     state
         .auth
-        .push_register(&p, &req.token, platform)
+        .push_register(
+            &p,
+            &req.token,
+            platform,
+            req.prefs.map(PushPrefs::clamped).as_ref(),
+        )
         .map_err(internal)?;
     Ok(Json(json!({ "enabled": state.push.active() })))
+}
+
+/// `POST /fleet/v1/push/prefs`: replace the notification settings of one of this view's devices
+/// (404 when it registered no such token). Answers the settings as stored.
+async fn push_prefs(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let p = authorize(&state, &headers, Role::View)?;
+    let req: PushPrefsReq = json_body(
+        &body,
+        r#"{"token": "...", "prefs": {"needs_input": true, "finished": true, "reminders": true, "reminder_minutes": 15}}"#,
+    )?;
+    valid_push_token(&req.token)?;
+    let prefs = req.prefs.clamped();
+    if !state
+        .auth
+        .push_set_prefs(&p, &req.token, &prefs)
+        .map_err(internal)?
+    {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "this view registered no such device: register it first",
+        ));
+    }
+    Ok(Json(json!({ "prefs": prefs })))
 }
 
 /// `POST /fleet/v1/push/unregister`: forget this view's device token (idempotent).

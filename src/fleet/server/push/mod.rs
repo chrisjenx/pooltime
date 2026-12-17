@@ -159,6 +159,70 @@ impl Category {
     }
 }
 
+/// The reminder intervals the app offers, in minutes.
+pub const REMINDER_MINUTES: [u32; 5] = [5, 10, 15, 30, 60];
+/// At most this many reminders per wait.
+pub const MAX_REMINDERS: u32 = 3;
+
+/// A device's notification settings, as its app sends them with its registration. A device that
+/// registered without any (an app from before categories) has none: it is "legacy".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PushPrefs {
+    pub needs_input: bool,
+    pub finished: bool,
+    pub reminders: bool,
+    /// Minutes between reminders: one of [`REMINDER_MINUTES`].
+    pub reminder_minutes: u32,
+}
+
+impl Default for PushPrefs {
+    fn default() -> Self {
+        PushPrefs {
+            needs_input: true,
+            finished: true,
+            reminders: true,
+            reminder_minutes: 15,
+        }
+    }
+}
+
+impl PushPrefs {
+    /// With `reminder_minutes` moved up to the nearest offered interval (at most the longest).
+    pub fn clamped(self) -> PushPrefs {
+        let max = REMINDER_MINUTES[REMINDER_MINUTES.len() - 1];
+        let m = REMINDER_MINUTES
+            .into_iter()
+            .find(|m| *m >= self.reminder_minutes)
+            .unwrap_or(max);
+        PushPrefs {
+            reminder_minutes: m,
+            ..self
+        }
+    }
+
+    /// The reminder interval, or `None` when reminders are off.
+    pub fn reminder_every(&self) -> Option<Duration> {
+        self.reminders
+            .then(|| Duration::from_secs(u64::from(self.clamped().reminder_minutes) * 60))
+    }
+}
+
+impl PushToken {
+    /// Whether this device wants notices of category `c`. A legacy device gets what every device
+    /// got before categories: needs input, finished and tests, and no reminders.
+    pub fn wants(&self, c: Category) -> bool {
+        match (self.prefs, c) {
+            (_, Category::System) => true,
+            (None, Category::Reminder) => false,
+            (None, _) => true,
+            (Some(p), Category::NeedsInput) => p.needs_input,
+            (Some(p), Category::Finished) => p.finished,
+            (Some(p), Category::Reminder) => p.reminders,
+        }
+    }
+}
+
 /// One notification, before it is addressed to a device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -327,7 +391,10 @@ impl Dispatcher {
 
     /// Send `notice` to one device and handle the answer.
     pub async fn send(&mut self, auth: &FleetAuth, notice: &Notice, device: &PushToken) -> Outcome {
-        let outcome = self.fcm.send(&notice.message(&device.token, true)).await;
+        let outcome = self
+            .fcm
+            .send(&notice.message(&device.token, device.prefs.is_none()))
+            .await;
         match &outcome {
             Outcome::Sent => {
                 self.step = Duration::ZERO;
@@ -479,6 +546,9 @@ async fn deliver(
         let notice = Notice::of(t, cfg.include_names, profiles);
         let mut gone = Vec::new();
         for (i, device) in devices.iter().enumerate() {
+            if !device.wants(notice.category) {
+                continue;
+            }
             if dispatcher.backing_off()
                 || !limiter.allow(&device.token, &t.session_id, t.event, Instant::now())
             {
@@ -726,6 +796,72 @@ mod tests {
         let body = f(PushEvent::Finished, &long, true);
         assert_eq!(body.chars().count(), NAME_MAX + " finished".len());
         assert!(body.contains('…'));
+    }
+
+    #[test]
+    fn prefs_default_and_clamp_minutes() {
+        let p: PushPrefs = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(
+            p,
+            PushPrefs {
+                needs_input: true,
+                finished: true,
+                reminders: true,
+                reminder_minutes: 15
+            }
+        );
+        let m = |n: u32| {
+            PushPrefs {
+                reminder_minutes: n,
+                ..PushPrefs::default()
+            }
+            .clamped()
+            .reminder_minutes
+        };
+        assert_eq!(
+            [0, 5, 7, 10, 15, 20, 30, 45, 60, 600].map(m),
+            [5, 5, 10, 10, 15, 30, 30, 60, 60, 60]
+        );
+    }
+
+    #[test]
+    fn finished_off_skips_finished_pushes_for_that_device_only() {
+        let device = |token: &str, prefs: Option<PushPrefs>| PushToken {
+            token: token.into(),
+            name: "phone".into(),
+            platform: super::super::auth::Platform::Android,
+            prefs,
+        };
+        let quiet = PushPrefs {
+            finished: false,
+            ..PushPrefs::default()
+        };
+        let no_reminders = PushPrefs {
+            reminders: false,
+            needs_input: false,
+            ..PushPrefs::default()
+        };
+        let devices = [
+            device("loud", Some(PushPrefs::default())),
+            device("quiet", Some(quiet)),
+            device("legacy", None),
+            device("calm", Some(no_reminders)),
+        ];
+        let to = |c: Category| -> Vec<&str> {
+            devices
+                .iter()
+                .filter(|d| d.wants(c))
+                .map(|d| d.token.as_str())
+                .collect()
+        };
+        assert_eq!(to(Category::Finished), ["loud", "legacy", "calm"]);
+        assert_eq!(to(Category::NeedsInput), ["loud", "quiet", "legacy"]);
+        assert_eq!(
+            to(Category::Reminder),
+            ["loud", "quiet"],
+            "an old app gets no reminders"
+        );
+        assert_eq!(to(Category::System), ["loud", "quiet", "legacy", "calm"]);
     }
 
     #[test]

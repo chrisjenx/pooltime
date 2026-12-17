@@ -321,6 +321,118 @@ async fn push_off_still_stores_tokens_and_serves_android_ids() {
 }
 
 #[tokio::test]
+async fn prefs_endpoint_updates_and_validates_minutes() {
+    let f = start(Settings::default()).await;
+    f.auth.start_push();
+    let v = f.join(Role::View, "phone").await;
+    let m = f.join(Role::Machine, "mini-1").await;
+    let prefs_of = |token: &str| {
+        f.auth
+            .auth
+            .push_tokens(None)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.token == token)
+            .unwrap()
+            .prefs
+    };
+    // Registering with prefs stores them (minutes clamped to an offered interval); without, legacy.
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/push/register",
+            Some(&v),
+            Some(json!({"token": "new-app", "platform": "android",
+                        "prefs": {"finished": false, "reminder_minutes": 7}})),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let p = prefs_of("new-app").unwrap();
+    assert!(p.needs_input && p.reminders && !p.finished);
+    assert_eq!(p.reminder_minutes, 10);
+    f.req(
+        "POST",
+        "/fleet/v1/push/register",
+        Some(&v),
+        Some(json!({"token": "old-app", "platform": "ios"})),
+    )
+    .await;
+    assert_eq!(prefs_of("old-app"), None);
+
+    // Updating: the new settings, clamped; an old-app device becomes a new-app one.
+    let set = |token: &str, prefs: Value| json!({"token": token, "prefs": prefs});
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/push/prefs",
+            Some(&v),
+            Some(set(
+                "new-app",
+                json!({"needs_input": true, "finished": true, "reminders": false, "reminder_minutes": 600}),
+            )),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"prefs": {"needs_input": true, "finished": true, "reminders": false, "reminder_minutes": 60}})
+    );
+    let p = prefs_of("new-app").unwrap();
+    assert!(!p.reminders && p.finished);
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/push/prefs",
+            Some(&v),
+            Some(set("old-app", json!({}))),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(prefs_of("old-app").unwrap().reminder_minutes, 15);
+
+    // Unknown device: 404. Another view's device: 404. A machine: 403. Bad bodies: 400.
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/push/prefs",
+            Some(&v),
+            Some(set("nope", json!({}))),
+        )
+        .await;
+    assert_eq!(r.status(), 404);
+    let other = f.join(Role::View, "tablet").await;
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/push/prefs",
+            Some(&other),
+            Some(set("new-app", json!({}))),
+        )
+        .await;
+    assert_eq!(r.status(), 404);
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/push/prefs",
+            Some(&m),
+            Some(set("new-app", json!({}))),
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+    for bad in [
+        json!({"token": "new-app"}),
+        set("", json!({})),
+        set("new-app", json!({"reminder_minutes": "soon"})),
+    ] {
+        let r = f
+            .req("POST", "/fleet/v1/push/prefs", Some(&v), Some(bad))
+            .await;
+        assert_eq!(r.status(), 400);
+    }
+    assert!(!prefs_of("new-app").unwrap().reminders, "unchanged");
+}
+
+#[tokio::test]
 async fn push_test_sends_to_every_device_of_a_view() {
     let fake = fake().await;
     let home = tempfile::tempdir().unwrap();
@@ -339,9 +451,10 @@ async fn push_test_sends_to_every_device_of_a_view() {
         role: Role::View,
         name: "phone".into(),
     };
-    auth.push_register(&phone, "live-token", Platform::Android)
+    auth.push_register(&phone, "live-token", Platform::Android, None)
         .unwrap();
-    auth.push_register(&phone, DEAD, Platform::Ios).unwrap();
+    auth.push_register(&phone, DEAD, Platform::Ios, None)
+        .unwrap();
     let home_path = home.path().to_path_buf();
     let run = move |args: &'static [&'static str]| {
         let home = home_path.clone();
