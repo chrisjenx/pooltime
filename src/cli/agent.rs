@@ -66,6 +66,12 @@ pub enum AgentCmd {
         /// writes to). `""` clears it: the one `--claude-config-dir` names.
         #[arg(long = "profile", value_name = "DIR")]
         profiles: Vec<String>,
+        /// A hidden folder directly in home, e.g. `~/.mytool`, whose files a session's
+        /// references open (and where a session's work tree is a root) as if it weren't hidden
+        /// (repeatable; replaces the list). `""` clears it. Credentials and settings folders
+        /// (`.ssh`, `.config`, `.claude*`, …) are refused.
+        #[arg(long = "share-hidden", value_name = "DIR")]
+        share_hidden: Vec<String>,
     },
     /// Remove merged, clean, pushed worktrees idle past `[cleanup] worktree_idle_hours` and trim
     /// configured caches over their cap, once, now.
@@ -222,6 +228,34 @@ fn set_profiles(
     Ok(notes)
 }
 
+/// Share the hidden folders `dirs` (replacing the list; a single `""` clears it), each checked
+/// against `home` ([`agent::files::shareable_hidden`]). Refused, leaving `cfg` as it was, when
+/// one can't be shared.
+fn set_share_hidden(
+    cfg: &mut AgentConfig,
+    dirs: Vec<String>,
+    home: &std::path::Path,
+) -> anyhow::Result<()> {
+    if dirs.len() == 1 && dirs[0].is_empty() {
+        cfg.share_hidden.clear();
+        return Ok(());
+    }
+    let mut list: Vec<PathBuf> = Vec::new();
+    for d in dirs {
+        if d.is_empty() {
+            bail!("--share-hidden \"\": name a folder (a single \"\" clears the list)");
+        }
+        agent::files::shareable_hidden(std::path::Path::new(&d), home)
+            .map_err(|e| anyhow::anyhow!("--share-hidden {d}: {e}"))?;
+        let d = PathBuf::from(d);
+        if !list.contains(&d) {
+            list.push(d);
+        }
+    }
+    cfg.share_hidden = list;
+    Ok(())
+}
+
 /// Run each profile's `claude` once to check it lists from its own folder
 /// ([`agent::profiles::ProfileSet::verify`]); the agent makes the same check when it starts.
 async fn verify_profiles(cfg: &AgentConfig) -> anyhow::Result<()> {
@@ -229,6 +263,19 @@ async fn verify_profiles(cfg: &AgentConfig) -> anyhow::Result<()> {
     agent::profiles::ProfileSet::new(cfg, &cfg.claude_cli(), &home)?
         .verify()
         .await
+}
+
+/// One line saying which hidden folders sessions' references open.
+fn describe_share_hidden(cfg: &AgentConfig) -> String {
+    if cfg.share_hidden.is_empty() {
+        return "sharing no hidden folders".into();
+    }
+    let dirs: Vec<String> = cfg
+        .share_hidden
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect();
+    format!("sharing hidden folders: {}", dirs.join(", "))
 }
 
 fn split_command(s: &str) -> Vec<String> {
@@ -356,6 +403,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             repo_roots,
             probe,
             profiles,
+            share_hidden,
         } => {
             let mut cfg = AgentConfig::load(&dir)?;
             if let Some(c) = claude {
@@ -394,8 +442,16 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 }
                 verify_profiles(&cfg).await?;
             }
+            let sharing = !share_hidden.is_empty();
+            if sharing {
+                let home = crate::config::home_dir().context("HOME is not set")?;
+                set_share_hidden(&mut cfg, share_hidden, &home)?;
+            }
             cfg.save(&dir)?;
             println!("saved {}", AgentConfig::path(&dir).display());
+            if sharing {
+                println!("{}", describe_share_hidden(&cfg));
+            }
             Ok(0)
         }
         AgentCmd::Cleanup { dry_run } => {
@@ -577,5 +633,59 @@ mod tests {
         assert_eq!(c.claude_profiles, before.claude_profiles);
         // One profile with a wrapper is fine.
         set_profiles(&mut c, vec![dir(".claude-a")], h).unwrap();
+    }
+
+    #[test]
+    fn share_hidden_sets_replaces_and_clears() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        for d in [".mytool", ".other", ".ssh", ".config", ".claude-x", "docs"] {
+            std::fs::create_dir_all(h.join(d)).unwrap();
+        }
+        let dir = |n: &str| h.join(n).to_string_lossy().into_owned();
+        let mut c = cfg();
+        set_share_hidden(&mut c, vec![dir(".mytool"), dir(".other")], h).unwrap();
+        assert_eq!(
+            c.share_hidden,
+            [PathBuf::from(dir(".mytool")), PathBuf::from(dir(".other"))]
+        );
+        assert_eq!(
+            describe_share_hidden(&c),
+            format!(
+                "sharing hidden folders: {}, {}",
+                dir(".mytool"),
+                dir(".other")
+            )
+        );
+        // `~/…` is kept as given.
+        set_share_hidden(&mut c, vec!["~/.mytool".into()], h).unwrap();
+        assert_eq!(c.share_hidden, [PathBuf::from("~/.mytool")]);
+        // Refused, and nothing changed: credentials and settings, home, outside home, a plain
+        // folder, a missing one.
+        let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+        for bad in [
+            dir(".ssh"),
+            dir(".config"),
+            dir(".claude-x"),
+            dir(""),
+            "~".into(),
+            "/tmp".into(),
+            tmp,
+            dir("docs"),
+            dir(".gone"),
+            String::new(),
+        ] {
+            let err = set_share_hidden(&mut c, vec![dir(".other"), bad.clone()], h);
+            assert!(err.is_err(), "{bad} accepted");
+            assert_eq!(c.share_hidden, [PathBuf::from("~/.mytool")], "{bad}");
+        }
+        let err = set_share_hidden(&mut c, vec![dir(".ssh")], h)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("never shared"), "{err}");
+        // `""` clears it.
+        set_share_hidden(&mut c, vec![String::new()], h).unwrap();
+        assert!(c.share_hidden.is_empty());
+        assert_eq!(describe_share_hidden(&c), "sharing no hidden folders");
     }
 }

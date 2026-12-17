@@ -6,6 +6,14 @@
   the `<command-message>`/`<command-name>`/`<command-args>` tags Claude Code now records for it as
   typed by you; anything else you type still shows verbatim. A local command's output loses its
   terminal colour codes (`[2mCompacted …[22m`).
+- Files a session names in a tool's hidden work folder in home (say `~/.mytool/stacks/…/page.html`)
+  can open in the phone app: list the folder with `pooltime agent set --share-hidden ~/.mytool`
+  (`share_hidden` in `agent.toml`; repeatable, `""` clears it) and the agent treats it like a
+  folder that isn't hidden, for named files and for session work trees. Only folders directly in
+  home are accepted; `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.config`, `.local`,
+  `.pooltime`, `.codex` and `.claude*` never are (refused by `agent set`, ignored with a warning by
+  the agent), and credentials and hidden folders inside a shared one stay refused. A file refused
+  for being in such a folder now says which command would share it.
 - Rewind: the safety ref could miss a file edited in the same second it was last staged, at the
   same size, on Linux (the temporary index lost the real one's modified time, so git trusted its
   stale cache). The copy keeps that time now, and git re-reads such files as it would for the
