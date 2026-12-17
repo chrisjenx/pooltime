@@ -11,6 +11,63 @@ work, by hand and with the Ansible playbooks in [`deploy/ansible/`](../deploy/an
 > (`pooltime_install_method: cargo` in Ansible, or `cargo install`, see [Install](install.md));
 > source builds never update themselves.
 
+## One command
+
+Step 1 for every new machine is one line. On the fleet server:
+
+```sh
+pooltime server join-url https://fleet.example.lan:3470   # once: the URL machines join (shown with no argument)
+pooltime server add-machine mini-1 --role heavy --repo app=https://github.com/me/app.git
+```
+
+`add-machine` prints the join code on stdout and, on stderr, a one-liner valid for 10 minutes:
+
+```
+ { curl -fsSLk --pinnedpubkey 'sha256//…' 'https://fleet.example.lan:3470/fleet/v1/join/<secret>/install.sh' || echo '…'; } | sh
+```
+
+Paste it into a terminal on the mini (at the console, or over `ssh -t`), with its leading space:
+the link is the join secret until the machine joins, and shells set to ignore lines starting with a
+space (bash `HISTCONTROL=ignorespace`, zsh `HIST_IGNORE_SPACE`) keep it out of history. If the
+script can't be fetched (the code is used, expired or wrong) the line fails saying so, rather than
+running nothing. The script it fetches is the
+same on macOS and Linux and safe to re-run. It:
+
+1. checks the Command Line Tools, git, curl and tar;
+2. installs pooltime (with Homebrew if it is there, else the release tarball, checksum verified)
+   and Claude Code if missing;
+3. joins the fleet as `mini-1` (skipped when already joined under that name);
+4. sets the profile (`~/.claude-personal` unless `--profile`), role, capacity, the `claude` path,
+   clones the repos, trusts them in Claude Code (`pooltime agent trust`), and checks inference;
+5. installs the service (a LaunchDaemon on macOS, `--gui` for a LaunchAgent in the login session;
+   a systemd user unit on Linux), asking for `sudo` on the terminal (`/dev/tty`) when it needs it;
+6. runs `pooltime agent doctor`, then lists what is left to do at the console (Energy settings,
+   FileVault or auto-login, Xcode, Android Studio, `gh auth login`).
+
+The URL holds the join secret: fetching it does not use the code up, joining does. Once the code is
+used, revoked or expired the URL answers a bare 404. The script never prints the code or any key.
+If it stops after joining, it says how to finish: the step's `pooltime` command by hand, then
+`pooltime agent doctor`, or a new code from `pooltime server add-machine` for the same name, whose
+one-liner skips the join and carries on.
+
+From a laptop with an `--admin` view you can do both halves at once over SSH:
+
+```sh
+pooltime fleet onboard me@mini-1.example.lan --role heavy --repo app=https://github.com/me/app.git
+pooltime fleet onboard me@mini-1.example.lan --dry-run    # print the script, change nothing
+```
+
+`fleet onboard` asks the server for a code (`POST /fleet/v1/machines/join-code`, admins only, 10
+per 10 minutes), uploads the same script over SSH into a 0600 temp file and runs it with a
+terminal, so `sudo` can ask for your password. Then it waits for the machine to come online. The
+remote profile defaults to the one this shell uses, at the same place in the mini's home, and it
+warns when no other machine serves that profile. A view made before this release can be made an
+admin with `pooltime server promote NAME` on the server. Nothing it sets up depends on the laptop:
+the machine keeps running with the laptop off.
+
+The steps below are the same work by hand or with Ansible, for when you want to see or change each
+one.
+
 ## Overview
 
 | Step | Where | By hand | Ansible |

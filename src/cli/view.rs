@@ -682,6 +682,7 @@ mod tests {
             let mut s = crate::fleet::proto::FleetSession {
                 machine: "m".into(),
                 info: Default::default(),
+                placement: None,
             };
             s.info.session_id = id.into();
             snap.sessions.push(s);

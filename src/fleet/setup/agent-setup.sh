@@ -1,0 +1,324 @@
+# The body of the machine setup script (`pooltime server add-machine`, `pooltime fleet onboard`).
+# The fleet server puts the P_* settings above it (see src/fleet/setup/mod.rs). POSIX sh.
+# Everything runs inside main, so the whole script has been read before anything runs: a
+# command that reads stdin can't eat the rest of a `curl … | sh`.
+
+LABEL=dev.pooltime.fleet-agent
+UNIT=pooltime-fleet-agent.service
+LEFT=''
+# Set once this machine has joined: from then on the one-liner's code is used up.
+JOINED=0
+# Where sudo can ask for a password. Under `curl … | sh` stdin is the pipe, not the terminal.
+TTY=${POOLTIME_SETUP_TTY:-/dev/tty}
+
+say() { printf '%s\n' "$*"; }
+step() { printf '\n%s\n' "$*"; }
+ok() { printf '  \342\234\223 %s\n' "$*"; }
+doing() { printf '  \342\206\222 %s\n' "$*"; }
+note() { printf '    %s\n' "$*"; }
+# Something for the user to do by hand, listed at the end.
+left() {
+    LEFT="$LEFT
+  ! $*"
+}
+# Stop here: say why, list what is left, exit 1. Running the script again carries on.
+blocker() {
+    printf '  ! %s\n' "$*"
+    finish 1
+}
+finish() {
+    if [ -n "$LEFT" ]; then
+        step "Left for you"
+        printf '%s\n' "$LEFT" | sed 1d
+    fi
+    if [ "$1" != 0 ] && [ "$JOINED" = 1 ]; then
+        say ""
+        say "stopped: this machine has joined the fleet as $P_NAME, so the code this script came with is used up and its one-liner won't fetch it again."
+        say "Do what the ! above says, then either finish by hand here (the pooltime command it names, then pooltime agent doctor),"
+        say "or make a new code on the fleet server (pooltime server add-machine $P_NAME, with the same options) and run its one-liner: it skips the join and carries on."
+    elif [ "$1" != 0 ]; then
+        say ""
+        say "stopped: do what the ! above says, then run this again; it carries on from there."
+    fi
+    exit "$1"
+}
+has() { command -v "$1" >/dev/null 2>&1; }
+# Run a command that may need sudo with the terminal as stdin when there is one, so sudo can ask
+# for a password (pooltime only lets sudo ask when stdin is a terminal).
+on_tty() {
+    # In a subshell: a failed redirection on `:` (a special builtin) ends dash itself.
+    if (: <"$TTY") 2>/dev/null; then
+        "$@" <"$TTY"
+    else
+        "$@" </dev/null
+    fi
+}
+
+# A checksum of agent.toml without its token: changes when its settings do.
+settings_sum() {
+    if [ -f "$1" ]; then grep -v '^token' "$1" | cksum; fi
+}
+
+# pooltime from its latest release into ~/.local/bin, checked against the release's checksum
+# (the project's install.sh, verbatim).
+install_pooltime() {
+    sh <<'POOLTIME_INSTALL_SH'
+@INSTALL_SH@
+POOLTIME_INSTALL_SH
+}
+
+gui_notes() {
+    note "--gui: the agent runs in $user's login session, so iOS simulators and Android emulators get the GUI they need; it stops when $user logs out."
+    note "To come back by itself after a restart it needs automatic login (System Settings > Users & Groups > Automatically log in as $user), which macOS offers only with FileVault off (System Settings > Privacy & Security > FileVault)."
+    note "The trade-off: FileVault off and automatic login means whoever holds this Mac gets an unencrypted disk and a logged-in session; FileVault on means logging in at the console after every restart (sudo fdesetup authrestart for planned ones)."
+    note "After logging in, lock the screen rather than log out (System Settings > Lock Screen)."
+}
+
+main() {
+    PATH="$P_PATH_PREFIX:$PATH"
+    export PATH
+    # `pooltime fleet onboard` copies this script to a private temp file: gone once read.
+    case "$0" in */pooltime-setup.*) rm -f "$0" ;; esac
+    os=$(uname -s)
+    arch=$(uname -m)
+    user=$(id -un)
+    case "$P_PROFILE" in
+    "~/"*) profile_dir="$HOME/${P_PROFILE#??}" ;;
+    *) profile_dir=$P_PROFILE ;;
+    esac
+    cfg="${POOLTIME_HOME:-$HOME/.pooltime}/fleet/agent.toml"
+    say "pooltime fleet setup: this machine joins the fleet as $P_NAME (safe to run again)"
+
+    step "[1/6] Prerequisites"
+    case "$os" in
+    Darwin)
+        if ! xcode-select -p >/dev/null 2>&1; then
+            blocker "the Command Line Tools (git) are missing: in Terminal on this Mac run xcode-select --install, click Install, wait for it to finish, then run this again"
+        fi
+        ;;
+    Linux) ;;
+    *) blocker "this is $os: only macOS and Linux can be fleet agents" ;;
+    esac
+    for t in git curl tar; do
+        has "$t" || blocker "$t is missing: install it (e.g. sudo apt-get install -y $t), then run this again"
+    done
+    ok "$os $arch, user $user"
+
+    step "[2/6] pooltime and Claude Code"
+    if has pooltime; then
+        ok "pooltime present"
+    elif has brew; then
+        doing "brew install $P_FORMULA"
+        brew install "$P_FORMULA" </dev/null
+    else
+        doing "install pooltime from its latest release (checksum verified) into ~/.local/bin"
+        install_pooltime
+    fi
+    has pooltime || blocker "pooltime was installed but isn't on PATH ($PATH)"
+    if ! pooltime agent join --help 2>/dev/null | grep -q -- --code-file; then
+        doing "update pooltime (this release can't read a join code from stdin)"
+        if has brew && brew list --versions pooltime >/dev/null 2>&1; then
+            brew upgrade "$P_FORMULA" </dev/null || true
+        else
+            install_pooltime || true
+        fi
+        if ! pooltime agent join --help 2>/dev/null | grep -q -- --code-file; then
+            blocker "$(pooltime --version 2>/dev/null) is too old for this setup and no newer release was found"
+        fi
+    fi
+    ok "$(pooltime --version)"
+    if has claude; then
+        ok "Claude Code present"
+    else
+        doing "install Claude Code (official installer, into ~/.local/bin)"
+        curl -fsSL https://claude.ai/install.sh | bash
+        has claude || blocker "Claude Code was installed but claude isn't on PATH"
+        ok "Claude Code installed"
+    fi
+    # The service gets this exact path: a launchd job's PATH has no ~/.local/bin.
+    claude_bin=$(command -v claude)
+    if has brew; then
+        missing=''
+        for t in gh jq; do has "$t" || missing="$missing $t"; done
+        if [ -n "$missing" ]; then
+            doing "brew install$missing"
+            # shellcheck disable=SC2086
+            brew install $missing </dev/null
+        fi
+    else
+        for t in gh jq; do
+            has "$t" || left "$t isn't installed (optional: gh lets sessions open PRs and views show them)"
+        done
+    fi
+
+    step "[3/6] Join the fleet"
+    joined=''
+    if [ -f "$cfg" ]; then
+        joined=$(sed -n 's/^machine = "\(.*\)"$/\1/p' "$cfg" | head -n 1)
+    fi
+    if [ "$joined" = "$P_NAME" ]; then
+        ok "joined as $P_NAME"
+    elif [ -n "$joined" ]; then
+        blocker "this machine is already joined as $joined: set it up under that name, or revoke it on the fleet server (pooltime server revoke $joined --role machine) and remove $cfg first"
+    else
+        mkdir -p "$profile_dir"
+        doing "join as $P_NAME (with a single-use code, read from stdin)"
+        # printf is a builtin: the code is never on a command line. CLAUDE_CONFIG_DIR: a key the
+        # server hands out lands in the profile the agent serves.
+        if out=$(printf '%s\n' "$P_CODE" | CLAUDE_CONFIG_DIR="$profile_dir" pooltime agent join --code-file - 2>&1); then
+            ok "joined as $P_NAME"
+            JOINED=1
+        else
+            printf '%s\n' "$out" | grep -v -F -e "$P_CODE" | sed 's/^/    /' || true
+            blocker "joining failed: a code works once, within 10 minutes of being made; make a new one on the fleet server and run its new one-liner"
+        fi
+    fi
+    P_CODE=''
+
+    step "[4/6] Configure"
+    mkdir -p "$profile_dir" "$HOME/git"
+    gh_ok=0
+    if has gh && gh auth status >/dev/null 2>&1; then gh_ok=1; fi
+    before=$(settings_sum "$cfg")
+    ssh_target=$P_SSH
+    if [ -z "$ssh_target" ]; then ssh_target="$user@$(hostname)"; fi
+    set -- --profile "$P_PROFILE" --claude "$claude_bin" --ssh "$ssh_target"
+    repo_names=''
+    old_ifs=$IFS
+    IFS='
+'
+    set -f
+    for line in $P_REPOS; do
+        name=${line%% *}
+        url=${line#* }
+        dir="$HOME/git/$name"
+        if [ -d "$dir/.git" ]; then
+            ok "~/git/$name is cloned"
+        elif [ "$gh_ok" = 1 ]; then
+            doing "clone $name into ~/git/$name (gh)"
+            gh repo clone "$url" "$dir" </dev/null || blocker "cloning $name failed (above); fix it"
+            ok "~/git/$name cloned"
+        else
+            doing "clone $name into ~/git/$name (git over HTTPS)"
+            git clone "$url" "$dir" </dev/null || blocker "cloning $name failed: a private repo needs GitHub credentials here (gh auth login --insecure-storage, then gh auth setup-git)"
+            ok "~/git/$name cloned"
+        fi
+        set -- "$@" --repo "$name=$dir"
+        repo_names="$repo_names $name"
+    done
+    set +f
+    IFS=$old_ifs
+    sethelp=$(pooltime agent set --help 2>/dev/null || true)
+    if [ -n "$P_ROLE" ]; then
+        case "$sethelp" in
+        *--role*) set -- "$@" --role "$P_ROLE" ;;
+        *) left "role $P_ROLE isn't set: this pooltime's agent set has no --role yet; once it updates: pooltime agent set --role $P_ROLE" ;;
+        esac
+    fi
+    if [ -n "$P_CAPACITY" ]; then
+        case "$sethelp" in
+        *--capacity*) set -- "$@" --capacity "$P_CAPACITY" ;;
+        *) left "capacity $P_CAPACITY isn't set: this pooltime's agent set has no --capacity yet; once it updates: pooltime agent set --capacity $P_CAPACITY" ;;
+        esac
+    fi
+    pooltime agent set "$@" </dev/null >/dev/null || blocker "saving the agent settings failed (above): pooltime agent set $*"
+    ok "settings saved: profile $P_PROFILE, ssh $ssh_target, repos:${repo_names:- none}"
+    if [ -n "$repo_names" ]; then
+        if pooltime agent trust --help >/dev/null 2>&1; then
+            if pooltime agent trust --all </dev/null; then
+                ok "repos trusted in Claude Code"
+            else
+                left "trusting the repos in Claude Code failed (above): pooltime agent trust --all"
+            fi
+        else
+            for name in $repo_names; do
+                left "trust ~/git/$name once in Claude Code (sessions refuse an untrusted folder): cd ~/git/$name && CLAUDE_CONFIG_DIR=$profile_dir claude, accept, quit"
+            done
+        fi
+    fi
+    changed=0
+    if [ "$before" != "$(settings_sum "$cfg")" ]; then changed=1; fi
+    if grep -q ANTHROPIC_BASE_URL "$profile_dir/settings.json" 2>/dev/null; then
+        ok "Claude Code here uses the pool ($P_PROFILE)"
+    else
+        left "inference not configured: point Claude Code at the pool with pooltime agent setup --base-url URL --auth-token-file FILE --claude-config-dir $profile_dir (the fleet server hands out no key: no [fleet] inference_url)"
+    fi
+
+    step "[5/6] Agent service"
+    if [ "$os" = Darwin ]; then
+        daemon="$P_DAEMON_DIR/$LABEL.plist"
+        login_agent="$HOME/Library/LaunchAgents/$LABEL.plist"
+        if [ "$P_GUI" = 1 ]; then
+            if ! launchctl print "gui/$(id -u)" >/dev/null 2>&1; then
+                gui_notes
+                blocker "nobody is logged in at this Mac's console as $user, so a login-session agent (--gui) can't start: log in there (or turn on automatic login, above)"
+            fi
+            if [ -f "$login_agent" ] && [ ! -f "$daemon" ] && [ "$changed" = 0 ]; then
+                ok "installed as a login-session agent"
+            else
+                if [ -f "$daemon" ]; then
+                    doing "remove the headless daemon first (sudo asks for $user's password)"
+                    on_tty pooltime agent service uninstall || blocker "removing the headless daemon failed (it needs sudo on a terminal): run pooltime agent service uninstall, then pooltime agent service install"
+                fi
+                doing "install the agent as a login-session agent"
+                pooltime agent service install </dev/null || blocker "installing the service failed (above): pooltime agent service install"
+                ok "installed as a login-session agent"
+            fi
+            gui_notes
+        elif [ -f "$daemon" ] && [ "$changed" = 0 ]; then
+            ok "installed as a headless launchd daemon (starts at boot, nobody logged in)"
+        else
+            doing "install the agent as a headless launchd daemon, which starts at boot (sudo asks for $user's password)"
+            on_tty pooltime agent service install --headless || blocker "installing the service failed (it needs sudo on a terminal): pooltime agent service install --headless"
+            ok "installed as a headless launchd daemon (starts at boot, nobody logged in)"
+        fi
+    else
+        unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$UNIT"
+        lingers=0
+        if has loginctl && loginctl show-user "$user" -p Linger 2>/dev/null | grep -q yes; then lingers=1; fi
+        if [ "$P_GUI" = 1 ]; then
+            flag=''
+            what="install the agent as a systemd user unit"
+        else
+            flag='--headless'
+            what="install the agent as a systemd user unit that starts at boot (may ask for $user's password)"
+        fi
+        if [ -f "$unit" ] && { [ "$P_GUI" = 1 ] || [ "$lingers" = 1 ]; } && [ "$changed" = 0 ]; then
+            ok "installed as a systemd user unit"
+        else
+            doing "$what"
+            # shellcheck disable=SC2086
+            on_tty pooltime agent service install $flag || blocker "installing the service failed (above): pooltime agent service install $flag"
+            ok "installed as a systemd user unit"
+        fi
+    fi
+
+    step "[6/6] Check"
+    if pooltime agent doctor --help >/dev/null 2>&1; then
+        pooltime agent doctor </dev/null || left "pooltime agent doctor found problems (above)"
+    else
+        ok "agent configured; it shows online in views within seconds"
+    fi
+
+    if [ "$os" = Darwin ]; then
+        if [ -z "${SSH_CONNECTION:-}" ]; then
+            left "Remote Login, so views can open sessions here: System Settings > General > Sharing > Remote Login (on for $user)"
+        fi
+        left "System Settings > Energy: prevent automatic sleep, and start up after a power failure"
+        if [ "$P_GUI" = 1 ]; then
+            left "automatic login vs FileVault: pick one (see the service step above)"
+        else
+            left "FileVault: with it on, a restart waits at the unlock screen until someone unlocks it at the console; plan restarts with sudo fdesetup authrestart"
+        fi
+        left "Xcode, for iOS and macOS builds: the App Store, or brew install xcodesorg/made/xcodes && xcodes install --latest; then sudo xcodebuild -license accept and sudo xcodebuild -runFirstLaunch"
+        left "simulator runtimes: xcodebuild -downloadPlatform iOS (and any other platform you build for)"
+        left "Android: Android Studio (brew install --cask android-studio), then the SDK and emulator images from its SDK Manager"
+    fi
+    if [ "$gh_ok" != 1 ]; then
+        left "sign gh in without the Keychain (a headless agent can't open it), so sessions can push and views show PRs: gh auth login --insecure-storage, then gh auth setup-git"
+    fi
+    step "Done: $P_NAME is set up."
+    finish 0
+}
+
+main "$@"

@@ -8,21 +8,38 @@ use clap::{Args, Subcommand};
 
 use crate::config::{FleetCfg, Paths};
 use crate::fleet::server::auth::{CodeTrust, FleetAuth, Role, JOIN_TTL};
-use crate::fleet::server::Hosted;
+use crate::fleet::server::{check_system_url, Hosted, JoinTarget, SavedJoin, SavedTrust};
 use crate::fleet::service;
 use crate::fleet::tls;
 
-const DEFAULT_PORT: u16 = 3470;
+const DEFAULT_PORT: u16 = crate::fleet::server::DEFAULT_PORT;
 
 #[derive(Debug, Subcommand)]
 pub enum ServerCmd {
     /// Run the fleet server in the foreground.
     Run(RunArgs),
-    /// Print a join code for a machine (an agent).
+    /// Print a join code for a machine (an agent), and the one-liner that sets the machine up
+    /// with it: run that on the machine (or `pooltime fleet onboard` from an admin view).
     AddMachine {
         name: String,
         #[command(flatten)]
         target: Target,
+        #[command(flatten)]
+        setup: SetupArgs,
+    },
+    /// Show or save the URL (and trust) join codes and setup one-liners carry by default, for
+    /// when machines reach this server some other way than its first advertised host (a
+    /// reverse proxy with a public URL: `--trust system`).
+    JoinUrl {
+        /// The https URL machines and views reach the server at.
+        url: Option<String>,
+        /// `pinned` (this server's own certificate; default) or `system` (the proxy's public
+        /// certificate).
+        #[arg(long, value_enum, requires = "url")]
+        trust: Option<TrustArg>,
+        /// Forget the saved URL: back to the first advertised host.
+        #[arg(long, conflicts_with_all = ["url", "trust"])]
+        clear: bool,
     },
     /// Print a join code for a view.
     AddView {
@@ -36,6 +53,10 @@ pub enum ServerCmd {
         #[command(flatten)]
         target: Target,
     },
+    /// Let a joined view manage the fleet too (make it an admin, as `add-view --admin` would),
+    /// e.g. so `pooltime fleet onboard` can make machine join codes from it. The view keeps its
+    /// token; nothing to re-join.
+    Promote { name: String },
     /// Revoke a machine's or view's token (and any unused join code).
     Revoke {
         name: String,
@@ -103,10 +124,49 @@ pub struct Target {
     #[arg(long)]
     pub port: Option<u16>,
     /// How the joiner trusts the server: `pinned` to this server's own certificate, or `system`
-    /// (needs --url) for a server behind a reverse proxy with a publicly trusted certificate:
-    /// the system's certificate authorities and the URL's host name.
-    #[arg(long, value_enum, default_value_t = TrustArg::Pinned)]
-    pub trust: TrustArg,
+    /// (needs a URL) for a server behind a reverse proxy with a publicly trusted certificate:
+    /// the system's certificate authorities and the URL's host name. Default: the saved join
+    /// URL's (`pooltime server join-url`), else pinned.
+    #[arg(long, value_enum)]
+    pub trust: Option<TrustArg>,
+}
+
+/// What a machine's setup script does, chosen with its join code.
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    /// Placement role.
+    #[arg(long, value_parser = ["heavy", "light"])]
+    pub role: Option<String>,
+    /// Sessions the machine takes at once.
+    #[arg(long, value_name = "N")]
+    pub capacity: Option<u32>,
+    /// A repo to clone into ~/git/NAME and offer (repeatable).
+    #[arg(long = "repo", value_name = "NAME=GIT_URL", value_parser = crate::fleet::setup::parse_repo)]
+    pub repos: Vec<crate::fleet::setup::RepoSpec>,
+    /// The Claude Code profile (settings dir) the agent serves (default ~/.claude-personal, the
+    /// fleet's profile id).
+    #[arg(long, value_name = "DIR")]
+    pub profile: Option<String>,
+    /// Run the agent in the login session (iOS simulators, Android emulators) instead of as a
+    /// headless service.
+    #[arg(long)]
+    pub gui: bool,
+    /// `[user@]host` views attach with (default: the machine's user@hostname).
+    #[arg(long, value_name = "TARGET")]
+    pub ssh: Option<String>,
+}
+
+impl SetupArgs {
+    pub fn options(&self) -> crate::fleet::setup::SetupOptions {
+        crate::fleet::setup::SetupOptions {
+            role: self.role.clone(),
+            capacity: self.capacity,
+            repos: self.repos.clone(),
+            profile: self.profile.clone(),
+            gui: self.gui,
+            ssh: self.ssh.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -196,8 +256,60 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
     let dir = paths.fleet_dir();
     match cmd {
         ServerCmd::Run(args) => run_server(paths, args).await,
-        ServerCmd::AddMachine { name, target } => {
-            add(paths, Role::Machine, &name, &target, false)?;
+        ServerCmd::AddMachine {
+            name,
+            target,
+            setup,
+        } => {
+            let opts = setup.options();
+            opts.validate()?;
+            add(paths, Role::Machine, &name, &target, false, Some(&opts))?;
+            Ok(0)
+        }
+        ServerCmd::JoinUrl { url, trust, clear } => {
+            if clear {
+                let had = SavedJoin::clear(&dir)?;
+                println!(
+                    "{}",
+                    if had {
+                        "join URL forgotten: codes carry the first advertised host again"
+                    } else {
+                        "no join URL saved"
+                    }
+                );
+                return Ok(0);
+            }
+            if let Some(url) = url {
+                let trust = trust.unwrap_or(TrustArg::Pinned);
+                match trust {
+                    TrustArg::System => {
+                        check_system_url(&url).map_err(|e| anyhow::anyhow!("{e}"))?
+                    }
+                    TrustArg::Pinned if !url.starts_with("https://") => {
+                        anyhow::bail!("the join URL must be https://")
+                    }
+                    TrustArg::Pinned => {}
+                }
+                SavedJoin {
+                    url: url.trim_end_matches('/').to_string(),
+                    trust: match trust {
+                        TrustArg::Pinned => SavedTrust::Pinned,
+                        TrustArg::System => SavedTrust::System,
+                    },
+                }
+                .save(&dir)?;
+            }
+            let material = tls::load_or_create(&dir.join("tls"), None)?;
+            let (url, system) = JoinTarget::under(&dir, &[], None, &material).current();
+            let from = if SavedJoin::load(&dir).is_some() {
+                "saved"
+            } else {
+                "the first advertised host; save another with `pooltime server join-url URL`"
+            };
+            println!(
+                "join codes carry {url} ({} trust; {from})",
+                if system { "system" } else { "pinned" }
+            );
             Ok(0)
         }
         ServerCmd::AddView {
@@ -207,7 +319,12 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             target,
         } => {
             let role = if admin { Role::Admin } else { Role::View };
-            add(paths, role, &name, &target, qr)?;
+            add(paths, role, &name, &target, qr, None)?;
+            Ok(0)
+        }
+        ServerCmd::Promote { name } => {
+            open_auth(&dir)?.promote(&name)?;
+            println!("{name} is now an admin (it may onboard machines): its token's role is admin now, so `pooltime server revoke {name}` or `pooltime server revoke {name} --role admin` takes it away, not `--role view`");
             Ok(0)
         }
         ServerCmd::Revoke { name, role } => {
@@ -315,38 +432,88 @@ fn open_auth(dir: &std::path::Path) -> anyhow::Result<FleetAuth> {
     FleetAuth::open(&dir.join("fleet.db"))
 }
 
-fn add(paths: &Paths, role: Role, name: &str, target: &Target, qr: bool) -> anyhow::Result<()> {
+fn add(
+    paths: &Paths,
+    role: Role,
+    name: &str,
+    target: &Target,
+    qr: bool,
+    setup: Option<&crate::fleet::setup::SetupOptions>,
+) -> anyhow::Result<()> {
     let dir = paths.fleet_dir();
-    if target.trust == TrustArg::System {
-        let Some(url) = &target.url else {
-            anyhow::bail!("--trust system needs --url: the public https URL the proxy serves (e.g. https://fleet.example.com)");
-        };
-        check_system_url(url)?;
-    }
     let material = tls::load_or_create(&dir.join("tls"), None)?;
-    let url = match &target.url {
-        Some(u) => u.clone(),
-        None => {
-            let host = advertised_hosts(&dir).into_iter().next();
-            let port = target
-                .port
-                .or_else(|| Hosted::last_port(&dir))
-                .unwrap_or(DEFAULT_PORT);
-            join_url(host.as_deref().unwrap_or("127.0.0.1"), port)
-        }
+    let server = JoinTarget::under(&dir, &[], target.port, &material);
+    let (url, system) = match (&target.url, target.trust) {
+        (Some(u), t) => (u.clone(), t == Some(TrustArg::System)),
+        (None, Some(TrustArg::System)) => match server.current() {
+            (u, true) => (u, true),
+            _ => anyhow::bail!("--trust system needs --url: the public https URL the proxy serves (e.g. https://fleet.example.com), or save one with `pooltime server join-url URL --trust system`"),
+        },
+        (None, Some(TrustArg::Pinned)) => (server.url.clone(), false),
+        (None, None) => server.current(),
     };
-    let trust = match target.trust {
-        TrustArg::Pinned => CodeTrust::Pinned(&material.fingerprint),
-        TrustArg::System => CodeTrust::System,
+    if system {
+        check_system_url(&url).map_err(|e| anyhow::anyhow!("--url: {e}"))?;
+    }
+    let trust = if system {
+        CodeTrust::System
+    } else {
+        CodeTrust::Pinned(&material.fingerprint)
     };
-    let code = open_auth(&dir)?.create_join_code(role, name, JOIN_TTL, &url, trust)?;
+    let auth = open_auth(&dir)?;
+    let setup_json = setup.map(serde_json::to_string).transpose()?;
+    let code =
+        auth.create_join_code_with(role, name, JOIN_TTL, &url, trust, setup_json.as_deref())?;
     println!("{code}");
     // stdout keeps only the code, so `$(pooltime server add-view …)` still captures it.
     if qr {
         eprintln!("\n{}", qr_text(&code)?);
     }
     eprintln!("valid for 10 minutes, single use");
+    if let Some(warning) = unreachable_warning(&url, &auth.join_hosts().unwrap_or_default()) {
+        eprintln!("warning: {warning}");
+    }
+    if setup.is_some() {
+        let secret = crate::fleet::server::auth::JoinCode::decode(&code)?.code;
+        let spki = (!system)
+            .then_some(server.spki.as_str())
+            .filter(|s| !s.is_empty());
+        eprintln!("\nto set the machine up, run this on it (it installs pooltime and Claude Code, joins, configures the agent and its service):\n");
+        eprintln!(
+            "   {}\n",
+            crate::fleet::setup::one_liner(&url, &secret, spki)
+        );
+        eprintln!("the link is the join secret until the machine joins: paste it with the leading space, which keeps it out of shell history (bash with HISTCONTROL=ignorespace, zsh with HIST_IGNORE_SPACE)");
+        eprintln!("or from an admin view: pooltime fleet onboard [user@]host --name {name}");
+    }
     Ok(())
+}
+
+/// Why a code for `url` may not reach the server from another machine: its host is this host
+/// only, or no client ever joined through it while others joined through `joined` hosts.
+fn unreachable_warning(url: &str, joined: &[String]) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    let host = u.host_str()?.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    {
+        return Some(format!(
+            "the code points at {url}, which only this host reaches: run the server with --advertise HOST, or `pooltime server join-url URL`"
+        ));
+    }
+    let authority = match u.port() {
+        Some(p) => format!("{}:{p}", u.host_str()?),
+        None => u.host_str()?.to_string(),
+    };
+    if joined.is_empty() || joined.iter().any(|h| h.eq_ignore_ascii_case(&authority)) {
+        return None;
+    }
+    Some(format!(
+        "the code points at {authority}, but machines and views joined through {} so far; if the machine can't reach {authority}, save the URL that works: `pooltime server join-url URL [--trust system]`",
+        joined.join(", ")
+    ))
 }
 
 /// `code` as a terminal QR code: Unicode half blocks (two modules per character row) with a
@@ -361,41 +528,6 @@ fn qr_text(code: &str) -> anyhow::Result<String> {
         .light_color(Dense1x2::Dark)
         .quiet_zone(true)
         .build())
-}
-
-/// A system-trust URL must be https with a host name: public certificate authorities don't
-/// certify bare IPs in practice, and host name verification is the whole check.
-fn check_system_url(url: &str) -> anyhow::Result<()> {
-    let u = reqwest::Url::parse(url).with_context(|| format!("invalid --url {url:?}"))?;
-    if u.scheme() != "https" {
-        anyhow::bail!("--trust system needs an https:// URL");
-    }
-    if u.host_str().is_none() {
-        anyhow::bail!("--url has no host");
-    }
-    if u.domain().is_none() {
-        anyhow::bail!(
-            "--trust system needs a host name in --url, not an IP address (use the default pinned trust for an IP)"
-        );
-    }
-    Ok(())
-}
-
-/// `https://host:port`, bracketing a bare IPv6 address.
-fn join_url(host: &str, port: u16) -> String {
-    if host.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("https://[{host}]:{port}")
-    } else {
-        format!("https://{host}:{port}")
-    }
-}
-
-/// The persisted `--advertise` list, in the order given on the command line.
-fn advertised_hosts(dir: &std::path::Path) -> Vec<String> {
-    std::fs::read(dir.join("tls").join("advertise.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
 }
 
 /// `[fleet.push]` from `config.toml`; a broken config only turns pushes off.
@@ -476,10 +608,30 @@ mod tests {
 
     #[test]
     fn join_url_brackets_ipv6_only() {
+        use crate::fleet::server::join_url;
         assert_eq!(join_url("mini.local", 3470), "https://mini.local:3470");
         assert_eq!(join_url("10.0.0.5", 4000), "https://10.0.0.5:4000");
         assert_eq!(join_url("fd00::5", 3470), "https://[fd00::5]:3470");
         assert_eq!(join_url("[fd00::5]", 3470), "https://[fd00::5]:3470");
+    }
+
+    #[test]
+    fn codes_pointing_where_nobody_joined_are_warned_about() {
+        assert!(unreachable_warning("https://127.0.0.1:3470", &[]).is_some());
+        assert!(unreachable_warning("https://localhost:3470", &[]).is_some());
+        assert!(unreachable_warning("https://[::1]:3470", &[]).is_some());
+        // Nobody joined yet: nothing to compare with.
+        assert_eq!(unreachable_warning("https://10.0.0.5:3470", &[]), None);
+        let joined = ["fleet.example.com".to_string()];
+        assert_eq!(
+            unreachable_warning("https://fleet.example.com", &joined),
+            None
+        );
+        let w = unreachable_warning("https://10.0.0.5:3470", &joined).unwrap();
+        assert!(
+            w.contains("10.0.0.5:3470") && w.contains("fleet.example.com"),
+            "{w}"
+        );
     }
 
     #[test]
