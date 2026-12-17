@@ -47,6 +47,7 @@ pub fn build(
             capability::LIST_FILES,
             capability::REWIND,
             capability::PROFILES,
+            capability::JUDGE,
         ]
         .map(String::from)
         .to_vec(),
@@ -199,7 +200,8 @@ mod tests {
                 "transcript",
                 "list_files",
                 "rewind",
-                "profiles"
+                "profiles",
+                "judge"
             ]
         );
         assert_eq!(r.protocol, PROTOCOL_VERSION);

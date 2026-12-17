@@ -6,6 +6,7 @@ pub mod config;
 pub mod files;
 pub mod images;
 pub mod inbox;
+pub mod judge;
 pub mod ledger;
 pub mod profiles;
 pub mod report;

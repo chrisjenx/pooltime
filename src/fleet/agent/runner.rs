@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 
 use super::cleanup::{self, Tracker};
 use super::config::AgentConfig;
+use super::judge;
 use super::ledger::{Claim, Ledger};
 use super::profiles::ProfileSet;
 use super::report::{self, Identity, Sent};
@@ -840,7 +841,9 @@ async fn run_command(
         }
         | Command::ListFiles { .. }
         | Command::RewindPoints { .. }
-        | Command::Rewind { dry_run: true, .. }) => {
+        | Command::Rewind { dry_run: true, .. }
+        | Command::Judge { .. }
+        | Command::Compare { .. }) => {
             let _permit = HEAVY_READS.acquire().await;
             handle(cfg, profiles, command).await
         }
@@ -1167,8 +1170,52 @@ async fn handle(
                 ..Default::default()
             })
         }
-        Command::Judge { .. } | Command::Compare { .. } => {
-            Ok(CommandResult::err("judge is not available on this agent"))
+        Command::Judge {
+            session_id,
+            stall,
+            rules,
+            care,
+            model,
+        } => {
+            let input = judge::gather(cli, session_id, *stall, *care, rules).await?;
+            let verdict = judge::judge(
+                cli,
+                &judge::work_dir(&state_dir(cfg)),
+                input,
+                model.as_deref(),
+                judge::RUN_TIMEOUT,
+            )
+            .await?;
+            Ok(CommandResult {
+                ok: true,
+                session_id: Some(session_id.clone()),
+                judge: Some(verdict),
+                ..Default::default()
+            })
+        }
+        Command::Compare {
+            session_id,
+            question,
+            owner_text,
+            would_text,
+            model,
+        } => {
+            let verdict = judge::compare(
+                cli,
+                &judge::work_dir(&state_dir(cfg)),
+                question,
+                owner_text,
+                would_text,
+                model.as_deref(),
+                judge::RUN_TIMEOUT,
+            )
+            .await?;
+            Ok(CommandResult {
+                ok: true,
+                session_id: Some(session_id.clone()),
+                compare: Some(verdict),
+                ..Default::default()
+            })
         }
         Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
@@ -1595,6 +1642,100 @@ esac
                 .iter()
                 .any(|v| v["op"] == "reply" && v["short"] == "bbbb2222"));
             assert!(t.requests(0).iter().all(|v| v["short"] == "aaaa1111"));
+        }
+
+        const VERDICT: &str = r#"{"structured_output":{"stall":"offer","verdict":"reply",
+            "ask_type":"none","reply":"Yes, go ahead.","reason":"own recommendation",
+            "confidence":"high","decision_key":"offer/next-step"}}"#;
+
+        fn judge_cmd(sid: &str) -> Command {
+            Command::Judge {
+                session_id: sid.into(),
+                stall: crate::fleet::proto::StallKind::Offer,
+                rules: "NEVER ASK: next steps".into(),
+                care: crate::config::Care::Normal,
+                model: Some("sonnet".into()),
+            }
+        }
+
+        #[tokio::test]
+        async fn judge_runs_in_the_sessions_own_profile_only() {
+            let t = two();
+            let slug = crate::fleet::agent::share::project_dir_name(&t.repo);
+            for i in 0..2 {
+                std::fs::write(t.f.dir(i).join("judge-out.json"), VERDICT).unwrap();
+                std::fs::create_dir_all(t.f.dir(i).join("projects").join(&slug).join("memory"))
+                    .unwrap();
+            }
+            let r = handle(&t.cfg, &t.set, &judge_cmd(SB)).await.unwrap();
+            assert!(r.ok, "{:?}", r.error);
+            assert_eq!(r.session_id.as_deref(), Some(SB));
+            let v = r.judge.expect("a verdict");
+            assert_eq!(v.verdict, crate::fleet::proto::Verdict::Reply);
+            let runs = |i: usize| -> Vec<_> {
+                let dir = t.f.dir(i).to_string_lossy().into_owned();
+                t.f.calls()
+                    .into_iter()
+                    .filter(|c| c.dir == dir && c.args.starts_with("-p "))
+                    .collect()
+            };
+            assert!(runs(0).is_empty(), "A's profile ran nothing");
+            let b = runs(1);
+            assert_eq!(b.len(), 1, "{b:?}");
+            assert!(b[0].cwd.ends_with("/pooltime-assistant"), "{}", b[0].cwd);
+            assert!(b[0].args.contains("--tools Read,Grep,Glob"));
+            assert!(b[0].args.contains("--model sonnet"));
+            let own = t.f.dir(1).to_string_lossy().into_owned();
+            let other = t.f.dir(0).to_string_lossy().into_owned();
+            assert!(b[0].args.contains(&format!("--add-dir {own}/projects")));
+            assert!(!b[0].args.contains(&other), "A's memory is never named");
+        }
+
+        #[tokio::test]
+        async fn judge_of_an_unknown_session_fails_and_runs_nothing() {
+            let t = two();
+            for i in 0..2 {
+                std::fs::write(t.f.dir(i).join("judge-out.json"), VERDICT).unwrap();
+            }
+            let e = handle(
+                &t.cfg,
+                &t.set,
+                &judge_cmd("cccc3333-0000-0000-0000-00000000000c"),
+            )
+            .await
+            .unwrap_err();
+            assert!(e.to_string().contains("unknown session"), "{e:#}");
+            let c = Command::Compare {
+                session_id: "cccc3333-0000-0000-0000-00000000000c".into(),
+                question: "q".into(),
+                owner_text: "a".into(),
+                would_text: "b".into(),
+                model: None,
+            };
+            assert!(handle(&t.cfg, &t.set, &c).await.is_err());
+            assert!(t.f.calls().iter().all(|c| !c.args.starts_with("-p ")));
+        }
+
+        #[tokio::test]
+        async fn compare_answers_from_the_sessions_profile() {
+            let t = two();
+            std::fs::write(
+                t.f.dir(0).join("judge-out.json"),
+                r#"{"structured_output":{"matched":false,"reason":"different region"}}"#,
+            )
+            .unwrap();
+            let c = Command::Compare {
+                session_id: SA.into(),
+                question: "Which region?".into(),
+                owner_text: "use B".into(),
+                would_text: "use A".into(),
+                model: None,
+            };
+            let r = handle(&t.cfg, &t.set, &c).await.unwrap();
+            let v = r.compare.expect("a verdict");
+            assert!(!v.matched);
+            assert!(t.calls_in(1).iter().all(|c| !c.starts_with("-p ")));
+            assert!(t.calls_in(0).iter().any(|c| c.starts_with("-p ")));
         }
 
         #[tokio::test]
