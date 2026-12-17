@@ -750,6 +750,7 @@ fn profiled_fleet() -> Snapshot {
     Snapshot {
         machines: vec![laptop, machine("mini-1", "mini-1.local", true)],
         server_capabilities: vec![],
+        assistant: None,
         sessions: vec![
             in_profile(
                 sess(

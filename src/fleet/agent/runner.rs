@@ -1167,6 +1167,9 @@ async fn handle(
                 ..Default::default()
             })
         }
+        Command::Judge { .. } | Command::Compare { .. } => {
+            Ok(CommandResult::err("judge is not available on this agent"))
+        }
         Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
         )),
@@ -1187,6 +1190,8 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Transcript { session_id, .. }
         | Command::TranscriptWatch { session_id, .. }
         | Command::Rewind { session_id, .. }
+        | Command::Judge { session_id, .. }
+        | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
         Command::Dispatch { .. } | Command::ListFiles { .. } | Command::Unsupported => None,
@@ -1204,6 +1209,8 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::ListFiles { .. }
             | Command::RewindPoints { .. }
             | Command::Rewind { dry_run: true, .. }
+            | Command::Judge { .. }
+            | Command::Compare { .. }
             | Command::Unsupported
     )
 }
@@ -1225,6 +1232,8 @@ fn kind_of(command: &Command) -> &'static str {
         Command::ListFiles { .. } => "list_files",
         Command::Rewind { .. } => "rewind",
         Command::RewindPoints { .. } => "rewind_points",
+        Command::Judge { .. } => "judge",
+        Command::Compare { .. } => "compare",
         Command::Unsupported => "unsupported",
     }
 }
@@ -1259,6 +1268,8 @@ fn target_of(command: &Command) -> &str {
         | Command::Transcript { session_id, .. }
         | Command::TranscriptWatch { session_id, .. }
         | Command::Rewind { session_id, .. }
+        | Command::Judge { session_id, .. }
+        | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id } => session_id,
         Command::Unsupported => "",
     }

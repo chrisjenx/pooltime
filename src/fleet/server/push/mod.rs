@@ -433,6 +433,7 @@ mod tests {
         Snapshot {
             machines: vec![],
             server_capabilities: vec![],
+            assistant: None,
             sessions: profiles
                 .iter()
                 .enumerate()

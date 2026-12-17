@@ -261,6 +261,7 @@ impl Registry {
             machines,
             sessions: self.sessions(now),
             server_capabilities: vec![crate::fleet::proto::server_capability::PROFILES.into()],
+            assistant: None,
         }
     }
 
