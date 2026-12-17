@@ -1127,6 +1127,13 @@ machine's report as before.
   starting with `-`); each word is quoted for the remote shell. Only the view's own `agent.toml`
   makes a machine local: a machine reporting the view's host name is still opened over ssh.
   PR links open only when they are plain `http(s)://` URLs.
+- **Assistant text on the server.** With the assistant on (`[fleet.assistant] enabled`), the server
+  stores text derived from sessions at level `watch` and above: the question a session is stuck on,
+  the replies it would send or sent, the assistant's reasons, and the decision log
+  (`fleet/assistant/decisions.md`). It lives in `fleet.db` (mode 0600) and is deleted after
+  `retention` once the assistant is turned off. Sessions at `off` store none, and neither does a
+  profile with `store_text = false`: its rows keep only ids, levels and outcomes, and its
+  `decisions.md` lines hold no text.
 
 ### What leaves a machine
 

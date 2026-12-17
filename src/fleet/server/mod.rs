@@ -1,6 +1,7 @@
 //! The fleet server: JSON over HTTPS under `/fleet/v1`, an in-memory registry of what the agents
 //! report, and the TLS accept loop.
 
+pub mod assistant;
 pub mod auth;
 pub mod placement;
 pub mod push;
