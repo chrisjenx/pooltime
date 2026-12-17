@@ -1097,16 +1097,11 @@ impl Recorder<'_> {
     }
 
     /// Held without a verdict for now (`reason` is fixed text), once per stall, and not marked
-    /// seen: the stall is judged when it can be.
+    /// seen: the stall is judged when it can be. Once means once: a placeholder the owner
+    /// dismissed is not filed (nor pushed) again on the next retry.
     async fn held_for_now(&self, reason: &str, level: Level, care: Care) {
         let (sid, fp) = (self.job.sid().to_string(), self.fp.clone());
-        let filed = db(self.a, move |st| {
-            Ok(st
-                .open_items_for_session(&sid)?
-                .iter()
-                .any(|i| i.fingerprint == fp))
-        })
-        .await;
+        let filed = db(self.a, move |st| st.has_item_for(&sid, &fp)).await;
         if !matches!(filed, Ok(true)) {
             self.file(self.plain(level, care, reason), false).await;
         }
@@ -2478,6 +2473,45 @@ mod tests {
                 .resolution,
             Some(Resolution::ResolvedWithoutYou)
         );
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_paused_placeholder_is_not_filed_again() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(
+            d.path(),
+            AssistantCfg {
+                daily_judge_cap: 0,
+                ..on()
+            },
+        );
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(Verdict::Reply, Confidence::High, Some("B"))),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let held = open(&state);
+        assert_eq!(held.len(), 1);
+        // The owner dismisses the "couldn't judge" placeholder.
+        a(&state)
+            .store()
+            .resolve(held[0].id, Resolution::Dismissed, now_ms())
+            .unwrap();
+        // Retried while still paused: no new item (a held item is what pushes).
+        run(&mut sup, &state).await;
+        run(&mut sup, &state).await;
+        assert!(f.judges().is_empty());
+        assert!(open(&state).is_empty(), "{:?}", open(&state));
     }
 
     #[tokio::test]

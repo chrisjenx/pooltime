@@ -538,6 +538,15 @@ impl AssistantStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Whether session `sid` has any item, open or resolved, for the stall `fp`.
+    pub fn has_item_for(&self, sid: &str, fp: &str) -> anyhow::Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM assistant_items WHERE session_id = ?1 AND fingerprint = ?2)",
+            [sid, fp],
+            |r| r.get::<_, bool>(0),
+        )?)
+    }
+
     /// Replies the assistant sent (handled or guessed) created at or after `since_ms`, newest
     /// first.
     pub fn handled_since(&self, since_ms: u64) -> anyhow::Result<Vec<Item>> {
