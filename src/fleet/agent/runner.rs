@@ -194,6 +194,11 @@ pub async fn run(
     let ports = Arc::new(PortWatch::default());
     let ledger = Arc::new(Ledger::new(&state_dir(&cfg)));
     ledger.prune(super::ledger::KEEP, SystemTime::now());
+    for dir in &cfg.share_hidden {
+        if let Err(e) = super::files::shareable_hidden(dir, &home) {
+            tracing::warn!("share_hidden: ignoring {}: {e}", dir.display());
+        }
+    }
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
@@ -1104,6 +1109,8 @@ async fn handle(
             } = file_scope(cfg, profiles, routed.unwrap_or(default), session_id).await;
             let with_session = session_id.is_some();
             let repos = super::files::repo_roots(cfg);
+            let shared = super::files::share_hidden(cfg);
+            let machine = cfg.machine.clone();
             let path = path.clone();
             let bytes = tokio::task::spawn_blocking(move || {
                 let home = crate::config::home_dir();
@@ -1111,6 +1118,7 @@ async fn handle(
                     folders.iter().map(String::as_str),
                     home.as_deref(),
                     &repos,
+                    &shared,
                     &protected,
                     super::files::git_toplevel,
                 ));
@@ -1125,6 +1133,8 @@ async fn handle(
                 let session = refs.as_ref().map(|refs| super::files::SessionFiles {
                     refs,
                     protected: &protected,
+                    shared: &shared,
+                    machine: &machine,
                 });
                 super::files::read_for(&roots, &path, session.as_ref())
             })

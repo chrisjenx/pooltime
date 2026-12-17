@@ -22,6 +22,83 @@ pub fn roots(cfg: &AgentConfig) -> Vec<PathBuf> {
     roots
 }
 
+/// The hidden folders in home `share_hidden` lists (`~` expanded; checked with
+/// [`shareable_hidden`] where they are used).
+pub fn share_hidden(cfg: &AgentConfig) -> Vec<PathBuf> {
+    cfg.share_hidden
+        .iter()
+        .map(|p| expand_home(&p.to_string_lossy()))
+        .collect()
+}
+
+/// Hidden folders in home that are never shared, whatever `share_hidden` lists (case ignored),
+/// besides every `.claude*` profile: credentials, settings, pooltime's and Codex's own state.
+const NEVER_SHARED: [&str; 10] = [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".config",
+    ".local",
+    ".pooltime",
+    ".codex",
+];
+
+fn never_shared(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with(".claude") || NEVER_SHARED.contains(&n.as_str())
+}
+
+/// `dir` (`~/…` meaning `home`) as a hidden folder `share_hidden` may list, resolved: once links
+/// are resolved it must be a folder directly in `home` whose name starts with `.`, and neither
+/// that name nor the one given may be in [`NEVER_SHARED`] or start `.claude` (nor be
+/// [`sensitive`]). Home itself and anything above or outside it never is.
+pub fn shareable_hidden(dir: &Path, home: &Path) -> Result<PathBuf, String> {
+    let shown = dir.display();
+    let never = || format!("{shown} holds credentials or settings and is never shared");
+    let given = expand_tilde(&dir.to_string_lossy(), Some(home));
+    if given
+        .file_name()
+        .is_some_and(|n| never_shared(&n.to_string_lossy()))
+    {
+        return Err(never());
+    }
+    let home = home
+        .canonicalize()
+        .map_err(|_| "the home folder is not there".to_owned())?;
+    let real = given
+        .canonicalize()
+        .map_err(|_| format!("no folder at {shown}"))?;
+    if home.parent().is_none() || real.parent() != Some(home.as_path()) || !real.is_dir() {
+        return Err(format!(
+            "{shown} is not a folder directly in the home folder; only those can be shared"
+        ));
+    }
+    let name = real
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !name.starts_with('.') {
+        return Err(format!(
+            "{shown} is not a hidden folder; only hidden folders in home are shared this way"
+        ));
+    }
+    if never_shared(&name) || sensitive(&real) {
+        return Err(never());
+    }
+    Ok(real)
+}
+
+/// The entries of `shared` that [`shareable_hidden`] accepts, resolved.
+fn shareable(shared: &[PathBuf], home: &Path) -> Vec<PathBuf> {
+    shared
+        .iter()
+        .filter_map(|s| shareable_hidden(s, home).ok())
+        .collect()
+}
+
 /// The configured repos and repo roots (as configured, resolved when read).
 pub fn repo_roots(cfg: &AgentConfig) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = cfg.all_repos().values().map(|p| expand_home(p)).collect();
@@ -60,7 +137,8 @@ pub fn job_roots<'a>(
 /// designs. The root is the work tree's top level (per `toplevel`, normally [`git_toplevel`]),
 /// not the folder itself, and it counts only when it is:
 /// - strictly inside `home`, under a first folder that is neither hidden (`.ssh`, `.config`,
-///   `.claude*`, …) nor `Library`, or inside one of `repos` (the configured repos and roots);
+///   `.claude*`, …) nor `Library`, or is one of `shared` ([`shareable_hidden`]), or inside one of
+///   `repos` (the configured repos and roots);
 /// - not `home`, `/` or a folder above home, and not inside or holding one of `protected`, nor
 ///   `~/.pooltime`, `~/.codex` or any `~/.claude*` profile;
 /// - not under `/dev`, `/proc` or `/sys`.
@@ -71,6 +149,7 @@ pub fn session_roots<'a>(
     folders: impl IntoIterator<Item = &'a str>,
     home: Option<&Path>,
     repos: &[PathBuf],
+    shared: &[PathBuf],
     protected: &[PathBuf],
     toplevel: impl Fn(&Path) -> Option<PathBuf>,
 ) -> Vec<PathBuf> {
@@ -80,6 +159,7 @@ pub fn session_roots<'a>(
     if home.parent().is_none() {
         return Vec::new();
     }
+    let shared = shareable(shared, &home);
     let resolve = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let repos: Vec<PathBuf> = repos.iter().filter_map(|r| r.canonicalize().ok()).collect();
     // A protected entry that is home or above it would hold every folder; files directly in
@@ -96,8 +176,12 @@ pub fn session_roots<'a>(
         let placed = match top.strip_prefix(&home) {
             Ok(rest) => match rest.components().next() {
                 Some(Component::Normal(first)) => {
-                    let first = first.to_string_lossy();
-                    !first.starts_with('.') && !first.eq_ignore_ascii_case("Library")
+                    let name = first.to_string_lossy();
+                    if name.starts_with('.') {
+                        shared.contains(&home.join(first))
+                    } else {
+                        !name.eq_ignore_ascii_case("Library")
+                    }
                 }
                 _ => false,
             },
@@ -311,11 +395,16 @@ pub trait Referenced {
 }
 
 /// The files one session opens besides the roots: those its transcript names, and the assets of
-/// the HTML pages it names, when they are in the home folder, outside its hidden folders and
-/// `~/Library`, and in none of `protected` (the Claude config dir, pooltime's state dir, …).
+/// the HTML pages it names, when they are in the home folder, outside its hidden folders (but
+/// those of `shared`) and `~/Library`, and in none of `protected` (the Claude config dir,
+/// pooltime's state dir, …).
 pub struct SessionFiles<'a> {
     pub refs: &'a dyn Referenced,
     pub protected: &'a [PathBuf],
+    /// The hidden folders in home shared as if they weren't hidden (`share_hidden`, expanded).
+    pub shared: &'a [PathBuf],
+    /// This machine's name, for the hint on how to share a hidden folder.
+    pub machine: &'a str,
 }
 
 /// How far below an HTML page's folder its assets may be.
@@ -365,16 +454,25 @@ fn read_in(roots: &[PathBuf], path: &str, home: Option<&Path>) -> Result<Vec<u8>
 
 /// Where a session's reference may open a file: strictly inside `home`, through no hidden folder
 /// (nor a hidden file) at any depth, under a first folder that is not `Library`, and in none of
-/// `protected`, nor `/dev`, `/proc` or `/sys`. `p` is resolved.
-fn session_place(p: &Path, home: &Path, protected: &[PathBuf]) -> bool {
+/// `protected`, nor `/dev`, `/proc` or `/sys`. A first folder in `shared` (resolved, directly in
+/// home) counts as not hidden; below it the rule holds as anywhere. `p` is resolved.
+fn session_place(p: &Path, home: &Path, protected: &[PathBuf], shared: &[PathBuf]) -> bool {
     let Ok(rest) = p.strip_prefix(home) else {
         return false;
     };
-    let first_ok = match rest.components().next() {
-        Some(Component::Normal(first)) => !first.to_string_lossy().eq_ignore_ascii_case("Library"),
+    let mut parts = rest.components();
+    let first_ok = match parts.next() {
+        Some(Component::Normal(first)) => {
+            let name = first.to_string_lossy();
+            if name.starts_with('.') {
+                shared.contains(&home.join(first))
+            } else {
+                !name.eq_ignore_ascii_case("Library")
+            }
+        }
         _ => false,
     };
-    first_ok && plain(rest) && !special(p) && !protected.iter().any(|d| p.starts_with(d))
+    first_ok && plain(parts.as_path()) && !special(p) && !protected.iter().any(|d| p.starts_with(d))
 }
 
 /// Whether every component of the relative path `p` is a plain name that is not hidden.
@@ -411,7 +509,8 @@ fn session_grant(
         .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
         .filter(|p| p.is_absolute() && !home.starts_with(p))
         .collect();
-    let place = |p: &Path| session_place(p, &home, &protected);
+    let shared = shareable(s.shared, &home);
+    let place = |p: &Path| session_place(p, &home, &protected, &shared);
     // The file itself is named (as asked for, or where it really is); a file found open
     // somewhere else than it resolved to counts only when that is named too.
     let named = (s.refs.names(lex) || s.refs.names(real)) && (at == real || s.refs.names(at));
@@ -823,17 +922,6 @@ fn read_with(
     use std::os::unix::fs::OpenOptionsExt;
 
     const ROOTS: &str = "this machine's repos, temp folders or session job folders";
-    let refuse = |grant: Option<Grant>| match grant {
-        None => format!("{path} is not under {ROOTS}"),
-        Some(Grant::NotNamed | Grant::Yes) => {
-            format!("{path} is not referenced by this session and not under {ROOTS}")
-        }
-        Some(Grant::Elsewhere) => format!(
-            "{path} is referenced by this session but not under {ROOTS}, and a session's \
-             references only open files in the home folder outside its hidden folders, \
-             ~/Library and the Claude and pooltime folders"
-        ),
-    };
     let too_big = |len: u64| {
         format!(
             "{path} is {} MiB; the limit is {} MiB",
@@ -856,6 +944,20 @@ fn read_with(
         } else {
             real.clone()
         }
+    };
+    let refuse = |grant: Option<Grant>| match grant {
+        None => format!("{path} is not under {ROOTS}"),
+        Some(Grant::NotNamed | Grant::Yes) => {
+            format!("{path} is not referenced by this session and not under {ROOTS}")
+        }
+        Some(Grant::Elsewhere) => format!(
+            "{path} is referenced by this session but not under {ROOTS}, and a session's \
+             references only open files in the home folder outside its hidden folders, \
+             ~/Library and the Claude and pooltime folders{}",
+            session
+                .and_then(|s| share_hint(&real, home, s))
+                .unwrap_or_default()
+        ),
     };
     let roots = resolved(roots);
     let check = |p: &Path| {
@@ -891,6 +993,26 @@ fn read_with(
         return Err(too_big(bytes.len() as u64));
     }
     Ok(bytes)
+}
+
+/// How to open the resolved file `real`, refused for a session, when it is in a hidden folder
+/// directly in `home` that isn't shared but could be ([`shareable_hidden`]).
+fn share_hint(real: &Path, home: Option<&Path>, s: &SessionFiles) -> Option<String> {
+    let home = home?;
+    let top = private_top(real, Some(home))?;
+    let name = top.file_name()?.to_string_lossy().into_owned();
+    if !name.starts_with('.') {
+        return None;
+    }
+    let top = shareable_hidden(&top, home).ok()?;
+    if shareable(s.shared, home).contains(&top) {
+        return None;
+    }
+    let dir = format!("~/{name}");
+    Some(format!(
+        "; to open files in {dir}, run `pooltime agent set --share-hidden {dir}` on {}",
+        s.machine
+    ))
 }
 
 /// Where the open `file` really is, per the kernel.
@@ -1215,6 +1337,7 @@ mod tests {
             [cwd.as_str(), project.as_str()],
             Some(&home),
             &[],
+            &[],
             &protected,
             app_tree(&home),
         );
@@ -1257,12 +1380,12 @@ mod tests {
             s(&home.join("missing")),
         ];
         for f in &refused {
-            let got = session_roots([f.as_str()], Some(&home), &[], &protected, every_tree);
+            let got = session_roots([f.as_str()], Some(&home), &[], &[], &protected, every_tree);
             assert!(got.is_empty(), "{f} was accepted as {got:?}");
         }
         // Without a known home nothing is accepted.
         let app = s(&home.join("src/app"));
-        assert!(session_roots([app.as_str()], None, &[], &protected, every_tree).is_empty());
+        assert!(session_roots([app.as_str()], None, &[], &[], &protected, every_tree).is_empty());
     }
 
     #[test]
@@ -1276,6 +1399,7 @@ mod tests {
             [git.as_str(), notes.as_str()],
             Some(&home),
             &[],
+            &[],
             &protected,
             none
         )
@@ -1283,13 +1407,16 @@ mod tests {
         // A home that is itself a work tree doesn't make its folders roots.
         let h = home.canonicalize().unwrap();
         let at_home = move |_: &Path| Some(h.clone());
-        assert!(session_roots([notes.as_str()], Some(&home), &[], &protected, at_home).is_empty());
+        assert!(
+            session_roots([notes.as_str()], Some(&home), &[], &[], &protected, at_home).is_empty()
+        );
         // Nor does a top level in a hidden folder, or one that doesn't hold the folder.
         for top in [home.join(".ssh"), home.join("src/app")] {
             let t = top.clone();
             let got = session_roots(
                 [notes.as_str()],
                 Some(&home),
+                &[],
                 &[],
                 &protected,
                 move |_: &Path| Some(t.clone()),
@@ -1312,6 +1439,7 @@ mod tests {
             [s(&outside).as_str()],
             Some(&home),
             &repos,
+            &[],
             &prot,
             every_tree
         )
@@ -1322,6 +1450,7 @@ mod tests {
             Some(&home),
             &repos,
             &[],
+            &[],
             every_tree,
         );
         assert_eq!(roots.len(), 1);
@@ -1329,12 +1458,21 @@ mod tests {
         let repos = vec![home.clone()];
         for f in [".ssh", ".pooltime/fleet", ".codex", ".claude-x"] {
             let f = s(&home.join(f));
-            assert!(session_roots([f.as_str()], Some(&home), &repos, &[], every_tree).is_empty());
+            assert!(
+                session_roots([f.as_str()], Some(&home), &repos, &[], &[], every_tree).is_empty()
+            );
         }
         // A state dir (or `POOLTIME_HOME`) that is home itself, or above it, protects nothing
         // more, rather than everything.
         let prot = vec![home.clone(), PathBuf::from("/"), d.path().join("elsewhere")];
-        let roots = session_roots([app.as_str()], Some(&home), &[], &prot, app_tree(&home));
+        let roots = session_roots(
+            [app.as_str()],
+            Some(&home),
+            &[],
+            &[],
+            &prot,
+            app_tree(&home),
+        );
         assert_eq!(roots.len(), 1);
     }
 
@@ -1349,7 +1487,7 @@ mod tests {
         std::os::unix::fs::symlink(&app, home.join("app-link")).unwrap();
         for f in ["up", "cfg", "keys", "etc", "design/../up"] {
             let f = s(&app.join(f));
-            let got = session_roots([f.as_str()], Some(&home), &[], &protected, every_tree);
+            let got = session_roots([f.as_str()], Some(&home), &[], &[], &protected, every_tree);
             assert!(got.is_empty(), "{f} was accepted");
         }
         // A top level that is a link to a hidden folder is resolved, then refused.
@@ -1357,6 +1495,7 @@ mod tests {
         let got = session_roots(
             [s(&app).as_str()],
             Some(&home),
+            &[],
             &[],
             &protected,
             move |_: &Path| Some(link.clone()),
@@ -1366,6 +1505,7 @@ mod tests {
         let roots = session_roots(
             [s(&home.join("app-link")).as_str()],
             Some(&home),
+            &[],
             &[],
             &protected,
             app_tree(&home),
@@ -1377,6 +1517,7 @@ mod tests {
         let roots = session_roots(
             [s(&home_link.join("src/app/design")).as_str()],
             Some(&home_link),
+            &[],
             &[],
             &protected,
             app_tree(&home),
@@ -1409,28 +1550,42 @@ mod tests {
             [design.as_str()],
             Some(&home),
             &[],
+            &[],
             &protected,
             git_toplevel,
         );
         assert_eq!(roots, [app.canonicalize().unwrap()]);
         // Outside any work tree there is no top level.
         let notes = s(&home.join("git/notes"));
-        assert!(
-            session_roots([notes.as_str()], Some(&home), &[], &protected, git_toplevel).is_empty()
-        );
+        assert!(session_roots(
+            [notes.as_str()],
+            Some(&home),
+            &[],
+            &[],
+            &protected,
+            git_toplevel
+        )
+        .is_empty());
         // A home that is a work tree is never the root of a plain folder in it.
         assert!(git(&home, &["init", "-q"]));
         assert_eq!(
             git_toplevel(&home.join("git/notes")).map(|t| t.canonicalize().unwrap()),
             Some(home.canonicalize().unwrap())
         );
-        assert!(
-            session_roots([notes.as_str()], Some(&home), &[], &protected, git_toplevel).is_empty()
-        );
+        assert!(session_roots(
+            [notes.as_str()],
+            Some(&home),
+            &[],
+            &[],
+            &protected,
+            git_toplevel
+        )
+        .is_empty());
         // The nested work tree still is one.
         let roots = session_roots(
             [design.as_str()],
             Some(&home),
+            &[],
             &[],
             &protected,
             git_toplevel,
@@ -1772,15 +1927,31 @@ mod tests {
         }
 
         fn read_as(&self, rel: &str, folders: &[String]) -> Result<Vec<u8>, String> {
+            self.read_sharing(rel, folders, &[])
+        }
+
+        /// [`Self::read_as`] on an agent sharing the hidden folders `shared` (`~/…` allowed).
+        fn read_sharing(
+            &self,
+            rel: &str,
+            folders: &[String],
+            shared: &[&str],
+        ) -> Result<Vec<u8>, String> {
             let refs = crate::fleet::claude::refs::SessionRefs::of(
                 &self.transcript,
                 folders,
                 Some(&self.home),
             );
             let protected = [self.home.join("cfg/claude")];
+            let shared: Vec<PathBuf> = shared
+                .iter()
+                .map(|d| expand_tilde(d, Some(&self.home)))
+                .collect();
             let session = SessionFiles {
                 refs: &refs,
                 protected: &protected,
+                shared: &shared,
+                machine: "mach-a",
             };
             read_with(
                 &[],
@@ -2156,6 +2327,8 @@ mod tests {
         let session = SessionFiles {
             refs: &refs,
             protected: &[],
+            shared: &[],
+            machine: "mach-a",
         };
         let spec = s(&t.home.join("mocks/proj-1/spec.md"));
         let err = read_with(&[], &spec, Some(Path::new("/")), Some(&session)).unwrap_err();
@@ -2216,6 +2389,8 @@ mod tests {
         let session = SessionFiles {
             refs: &none,
             protected: &[],
+            shared: &[],
+            machine: "mach-a",
         };
         let err = read_with(&[], &spec, Some(&t.home), Some(&session)).unwrap_err();
         assert!(err.contains("not referenced by this session"), "{err}");
@@ -2270,5 +2445,163 @@ mod tests {
         assert_eq!(walk(wide.path(), MAX_SCANNED).len(), 20);
         assert!(walk(wide.path(), 20).is_empty());
         assert!(walk(wide.path(), 25).len() < 20);
+    }
+
+    /// A session naming files in `~/.mytool` (a tool's hidden work folder) and around it.
+    fn tool_session() -> Session {
+        let files = [
+            ".mytool/stacks/t-1/compare/page.html",
+            ".mytool/stacks/t-1/compare/a.css",
+            ".mytool/stacks/t-1/.env",
+            ".mytool/stacks/t-1/id_rsa",
+            ".mytool/.cache/a.html",
+            ".mytool/.git/config",
+            ".other/notes.md",
+        ];
+        let t = Session::new(&files, &[]);
+        for f in files {
+            let p = t.home.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+        }
+        std::fs::write(
+            t.home.join(".mytool/stacks/t-1/compare/page.html"),
+            b"<link href=\"a.css\">",
+        )
+        .unwrap();
+        t
+    }
+
+    #[test]
+    fn a_named_file_in_a_shared_hidden_folder_opens() {
+        let t = tool_session();
+        let page = ".mytool/stacks/t-1/compare/page.html";
+        assert!(t.read_sharing(page, &[], &["~/.mytool"]).is_ok());
+        // As an absolute path too, and the page's assets with it.
+        let abs = s(&t.home.join(".mytool"));
+        assert!(t.read_sharing(page, &[], &[abs.as_str()]).is_ok());
+        let css = ".mytool/stacks/t-1/compare/a.css";
+        assert_eq!(t.read_sharing(css, &[], &["~/.mytool"]).unwrap(), b"x");
+        // Sharing one hidden folder opens no other.
+        let err = t
+            .read_sharing(".other/notes.md", &[], &["~/.mytool"])
+            .unwrap_err();
+        assert!(err.contains("is referenced by this session but"), "{err}");
+    }
+
+    #[test]
+    fn a_named_file_in_an_unshared_hidden_folder_is_refused_with_a_hint() {
+        let t = tool_session();
+        let page = ".mytool/stacks/t-1/compare/page.html";
+        let err = t.read(page).unwrap_err();
+        assert!(err.contains("is referenced by this session but"), "{err}");
+        assert!(
+            err.ends_with(
+                "; to open files in ~/.mytool, run \
+                 `pooltime agent set --share-hidden ~/.mytool` on mach-a"
+            ),
+            "{err}"
+        );
+        // No hint for a folder that is never shared, nor inside one already shared.
+        let t2 = Session::new(&[".config/gh/hosts.yml"], &[]);
+        let err = t2.read(".config/gh/hosts.yml").unwrap_err();
+        assert!(!err.contains("share-hidden"), "{err}");
+        let err = t
+            .read_sharing(".mytool/.cache/a.html", &[], &["~/.mytool"])
+            .unwrap_err();
+        assert!(!err.contains("share-hidden"), "{err}");
+    }
+
+    #[test]
+    fn credentials_and_nested_hidden_folders_in_a_shared_folder_stay_refused() {
+        let t = tool_session();
+        let shared = ["~/.mytool"];
+        for f in [".mytool/stacks/t-1/.env", ".mytool/stacks/t-1/id_rsa"] {
+            let err = t.read_sharing(f, &[], &shared).unwrap_err();
+            assert!(err.starts_with("refused: sensitive file"), "{f}: {err}");
+        }
+        for f in [".mytool/.cache/a.html", ".mytool/.git/config"] {
+            assert!(t.read_sharing(f, &[], &shared).is_err(), "{f}");
+        }
+    }
+
+    #[test]
+    fn folders_that_are_never_shared_are_ignored_when_listed() {
+        let t = Session::new(&[".config/gh/hosts.yml", ".claude-x/notes.md"], &[]);
+        let notes = t.home.join(".claude-x/notes.md");
+        std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
+        std::fs::write(&notes, b"x").unwrap();
+        let home = s(&t.home);
+        let all = [
+            "~/.config",
+            "~/.claude-x",
+            "~/.ssh",
+            "~",
+            home.as_str(),
+            "/tmp",
+        ];
+        for f in [".config/gh/hosts.yml", ".claude-x/notes.md"] {
+            assert!(t.read_sharing(f, &[], &all).is_err(), "{f}");
+        }
+        for d in all {
+            assert!(shareable_hidden(Path::new(d), &t.home).is_err(), "{d}");
+        }
+        assert!(shareable_hidden(Path::new("~/.CONFIG"), &t.home).is_err());
+    }
+
+    #[test]
+    fn a_shared_link_to_a_credentials_folder_is_refused() {
+        let t = Session::new(&[".tool-link/known_hosts", ".tool-link2/notes.md"], &[]);
+        std::os::unix::fs::symlink(t.home.join(".ssh"), t.home.join(".tool-link")).unwrap();
+        std::fs::write(t.home.join(".ssh/known_hosts"), b"x").unwrap();
+        let err = shareable_hidden(Path::new("~/.tool-link"), &t.home).unwrap_err();
+        assert!(err.contains("never shared"), "{err}");
+        assert!(t
+            .read_sharing(".tool-link/known_hosts", &[], &["~/.tool-link"])
+            .is_err());
+        // Nor a link out of home, even to a hidden folder.
+        let out = t.home.parent().unwrap().join(".elsewhere");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("notes.md"), b"x").unwrap();
+        std::os::unix::fs::symlink(&out, t.home.join(".tool-link2")).unwrap();
+        assert!(shareable_hidden(Path::new("~/.tool-link2"), &t.home).is_err());
+        assert!(t
+            .read_sharing(".tool-link2/notes.md", &[], &["~/.tool-link2"])
+            .is_err());
+    }
+
+    #[test]
+    fn a_work_tree_in_a_shared_hidden_folder_is_a_session_root() {
+        let (_d, home, protected) = home_dir();
+        let tree = home.join(".mytool/stacks/t-1");
+        std::fs::create_dir_all(tree.join("compare")).unwrap();
+        let folder = s(&tree.join("compare"));
+        let top = tree.clone();
+        let at = move |_: &Path| Some(top.clone());
+        let shared = [home.join(".mytool")];
+        assert!(
+            session_roots([folder.as_str()], Some(&home), &[], &[], &protected, &at).is_empty()
+        );
+        let roots = session_roots(
+            [folder.as_str()],
+            Some(&home),
+            &[],
+            &shared,
+            &protected,
+            &at,
+        );
+        assert_eq!(roots, [tree.canonicalize().unwrap()]);
+        // A listed folder that is never shared still makes no root.
+        let ssh = home.join(".ssh");
+        let s2 = s(&ssh);
+        let got = session_roots(
+            [s2.as_str()],
+            Some(&home),
+            &[],
+            std::slice::from_ref(&ssh),
+            &protected,
+            every_tree,
+        );
+        assert!(got.is_empty());
     }
 }
