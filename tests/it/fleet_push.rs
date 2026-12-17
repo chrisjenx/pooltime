@@ -32,13 +32,13 @@ struct Seen {
 }
 
 #[derive(Clone)]
-struct Fake {
+pub(crate) struct Fake {
     base: String,
     seen: Arc<Mutex<Seen>>,
 }
 
 impl Fake {
-    fn fcm(&self) -> Vec<(String, String, Value)> {
+    pub(crate) fn fcm(&self) -> Vec<(String, String, Value)> {
         self.seen.lock().unwrap().fcm.clone()
     }
     fn oauth(&self) -> Vec<String> {
@@ -79,7 +79,7 @@ async fn handle(
     axum::Json(json!({"name": "projects/demo-project/messages/1"})).into_response()
 }
 
-async fn fake() -> Fake {
+pub(crate) async fn fake() -> Fake {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let app = axum::Router::new()
         .fallback(handle)
@@ -93,7 +93,7 @@ async fn fake() -> Fake {
 }
 
 /// A service account JSON (fresh RSA key) whose token endpoint is the fake's.
-fn service_account(dir: &std::path::Path, fake: &Fake) -> std::path::PathBuf {
+pub(crate) fn service_account(dir: &std::path::Path, fake: &Fake) -> std::path::PathBuf {
     let kp = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
     let der = AsDer::<Pkcs8V1Der>::as_der(&kp).unwrap();
     let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
@@ -110,7 +110,7 @@ fn service_account(dir: &std::path::Path, fake: &Fake) -> std::path::PathBuf {
     path
 }
 
-fn push_cfg(sa: &std::path::Path, fake: &Fake) -> PushCfg {
+pub(crate) fn push_cfg(sa: &std::path::Path, fake: &Fake) -> PushCfg {
     PushCfg {
         enabled: true,
         service_account: Some(sa.to_path_buf()),

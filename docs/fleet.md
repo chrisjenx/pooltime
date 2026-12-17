@@ -854,6 +854,26 @@ daily_judge_cap = 30
 | `retention` | `"30d"` | how long decisions and stored session text are kept |
 | `profiles.NAME` | (none) | per-profile policy, below |
 
+### Turning it on
+
+Add the `[fleet.assistant]` table with `enabled = true` to the fleet server's `config.toml` and restart
+the fleet server (`pooltime server run`, its service, or `pooltime serve` when that runs it); the
+config is read at start. Nothing changes for your sessions yet: every project and session of the
+pooled profile starts at `watch`, which lists stalls with the session's own question and runs no
+model (other profiles stay `off`; see [Automating a work profile](#automating-a-work-profile)). Then,
+one project at a time:
+
+1. Raise a project to `shadow` to gather figures: the assistant judges each stall and shows what it
+   would have said beside the item, and sends nothing.
+2. When those suggestions look right, raise it to `safe`: low-risk steps go out on their own, the rest
+   is held for you with its suggested answer ready.
+3. Projects with a good track record go to `autopilot` (the Assistant mode suggests "move to
+   autopilot?" when the figures argue for it).
+
+Give a customer-facing project care `strict`, infrastructure and hobby projects `relaxed`. Agents
+need no change beyond being up to date: an agent that answers the assistant's judge runs reports the
+capability `judge`; an older one keeps working, and its sessions are not judged.
+
 ### Levels
 
 A level is how much the assistant may do. Order: `off < watch < shadow < safe < autopilot`.
@@ -962,6 +982,82 @@ pooltime view assistant resume
 lists, is a project; anything else is looked up as a session id. `default` clears a level (or, after
 `--care`, a care); a care you do not name is left alone. `--profile ID` (or `CLAUDE_CONFIG_DIR`) scopes it
 to one profile.
+
+### Raising a project, pausing
+
+Levels and care live on the fleet server, per profile and project (and per session when you set one),
+and every change shows in Activity. Change them from the view (`l` / `L` / `c` in the Assistant mode),
+the phone app, or the command line:
+
+```sh
+pooltime view assistant level o/homelab shadow            # judge and show, send nothing
+pooltime view assistant level o/homelab safe --care relaxed
+pooltime view --profile claude-work assistant level o/shop-app safe --care strict
+pooltime view assistant level SESSION-ID off              # leave this one session alone
+```
+
+A level above the profile's `max_level` is stored but has no effect beyond the cap. `pooltime view
+assistant pause` (or `P` in the view) is the global Pause: everything is capped at `shadow`, so the
+assistant still judges and shows what it would have said but sends nothing, until `pooltime view
+assistant resume`. The Pause survives a server restart. Taking a session over (`t`) keeps the
+assistant out of that one session until you hand it back.
+
+### Automating a work profile
+
+A work profile (one whose settings do not point at the pool) is its own tenant, and it is `off`
+until the config raises it:
+
+```toml
+[fleet.assistant.profiles.claude-work]
+max_level = "safe"          # the most any work project may reach
+default_care = "strict"     # optional: high confidence only, guesses held
+daily_judge_cap = 30        # optional: judge and compare runs a day for this profile
+# store_text = true         # optional: keep this profile's session text in fleet.db (off by default)
+```
+
+Then raise the work projects you want, as above (`pooltime view --profile claude-work assistant
+level ...`). What that means:
+
+- **Its own account.** The judge runs `claude -p` on the machine the session runs on, with that
+  profile's `CLAUDE_CONFIG_DIR`, so it bills the work profile's own account, never the pool, and
+  never runs on another machine. It reads only the session's folder and that profile's memory and
+  transcript folders for the project; it has read-only tools (`Read`, `Grep`, `Glob`) and keeps no
+  session of its own.
+- **Its own rules, budget and record.** The work profile has its own rules file (seeded with the
+  always-ask list only, none of the personal rules), its own daily cap, its own items, activity and
+  figures. No decision in one profile reads another profile's data.
+- **No text on the server.** With `store_text` off (the default for every profile but the pooled
+  one), `fleet.db` holds no session-derived text for the profile: its rows keep ids, levels, kinds
+  and outcomes. The question and suggested answers are held in the server's memory only (gone after a
+  restart; a view then fetches the live question from the machine with a peek), and the view shows
+  "(text isn't kept for this profile)" where it has none.
+
+### Rules and the decision log
+
+The assistant's files are in the fleet server's `assistant` folder, beside `fleet.db`
+(`~/.pooltime/fleet/assistant/` by default; `GET /fleet/v1/assistant` lists the rules paths under
+`rules_paths`):
+
+- `rules/<profile>.md`: your standing rules for one profile, in plain markdown (`## Never ask`,
+  `## Always ask`, and `### owner/repo` headings for rules that apply to one project only). Each is
+  made on first use: the pooled profile's with the personal starting rules, every other profile's
+  with the always-ask list alone. Edit them in any editor; the next judge run reads the change. The
+  hard limits (money, going public, contacting people, secrets, destructive actions, physical or
+  console steps, risky deploys) are code, not rules, and no rule loosens them.
+- `decisions.md`: one line per item, resolution and level or care change, with ids, levels, kinds
+  and outcomes (and the judge's reason, only for a profile that keeps text). It is pruned with the
+  rest after `retention`.
+
+### Turning it off
+
+Set `enabled = false` (or remove the `[fleet.assistant]` table) and restart the fleet server. The
+server, agents, pushes, views and the status line then behave as they did before it was on: the
+Assistant mode and the `/fleet/v1/assistant` routes go away (404), sessions get the generic push
+again, and each agent removes its `assistant-status.json` with its next report, so the status line
+clause goes too. Settings, items and the rules files are kept for when you turn it back on; what is
+past `retention` is still pruned once a day while it is off. Delete `~/.pooltime/fleet/assistant/`
+to drop the rules files and the decision log at once. To stop it acting without turning it off, use
+the Pause, or lower the projects to `watch`.
 
 ## Targeting and grouping
 

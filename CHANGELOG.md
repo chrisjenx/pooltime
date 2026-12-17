@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Fleet assistant (preview, off by default; `docs/fleet.md`, "Assistant"): the fleet server can
+  supervise background sessions that stall. Turn it on with `[fleet.assistant] enabled = true`.
+  Every project starts at `watch` (stalls are listed with the session's own question, no model
+  runs); raise a project to `shadow` (it judges and shows "I would have said ..."), `safe` (it
+  sends low-risk steps itself and holds the rest with a suggested answer) or `autopilot`, and set
+  its care (`strict`, `normal`, `relaxed`), from the new Assistant mode in `pooltime view`
+  (`ctrl+s`), the item card, or `pooltime view assistant level PROJECT LEVEL`. `pooltime view
+  assistant pause` caps everything at `shadow`. The judge is a read-only `claude -p` on the
+  session's own machine and in its own profile; hard limits (money, going public, contacting
+  people, secrets, destructive steps, physical steps, risky deploys) and tool permissions are
+  always held for you. Each profile is a separate tenant with its own rules file
+  (`fleet/assistant/rules/<profile>.md`), budget, items and figures: a work profile stays `off`
+  until `[fleet.assistant.profiles.<id>] max_level` raises it, its judge runs bill its own
+  account, and it keeps no session text in `fleet.db` unless `store_text = true`. At `safe` and
+  above, a session the assistant answers gets no "needs input" push and one it holds for you
+  pushes "needs you"; below that, pushes are as before. The status line adds
+  "✻ 3 need you · shadow" for the session's profile.
+
 - Phone app: a slash command or skill you ran (`/deploy ticket-1`) shows as its command chip, not as
   the `<command-message>`/`<command-name>`/`<command-args>` tags Claude Code now records for it as
   typed by you; anything else you type still shows verbatim. A local command's output loses its
