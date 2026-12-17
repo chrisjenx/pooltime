@@ -24,6 +24,8 @@ import dev.pooltime.core.drafts.removeOwnLine
 import dev.pooltime.core.util.debugLog
 import dev.pooltime.core.util.nowMs
 import dev.pooltime.core.transcript.Item
+import dev.pooltime.core.transcript.BackgroundItem
+import dev.pooltime.core.transcript.backgroundWork
 import dev.pooltime.core.transcript.Suggestion
 import dev.pooltime.core.transcript.ToolCall
 import dev.pooltime.core.transcript.Trigger
@@ -141,6 +143,8 @@ data class TranscriptUi(
     val cached: Boolean = false,
     /** Bumped when the server's history replaced the rows (a rewind's reset): back to the newest. */
     val generation: Int = 0,
+    /** Background work the loaded conversation started (shells, subagents, monitors, MCP tasks), newest first. */
+    val background: List<BackgroundItem> = emptyList(),
 )
 
 class SessionDetailViewModel(
@@ -186,7 +190,13 @@ class SessionDetailViewModel(
     private var pendingIds = 0L
 
     /** Rows, subagent rows and parsed markdown: rebuilt only when entries change (not on every snapshot). */
-    private class Built(val items: List<Item>, val rows: List<Row>, val subagents: Map<String, List<Item>>, val markdown: Map<String, List<MdBlock>>)
+    private class Built(
+        val items: List<Item>,
+        val rows: List<Row>,
+        val subagents: Map<String, List<Item>>,
+        val markdown: Map<String, List<MdBlock>>,
+        val background: List<BackgroundItem>,
+    )
 
     private val built = transcriptRepo.state
         .map { it.entries to it.subagents }
@@ -199,7 +209,7 @@ class SessionDetailViewModel(
             val t1 = nowMs()
             val md = markdownOf(items, subs)
             if (entries.isNotEmpty()) debugLog("transcript rows: ${items.size} items built in ${t1 - t0} ms, markdown in ${nowMs() - t1} ms (off the main thread)")
-            Built(items, rows, subs, md)
+            Built(items, rows, subs, md, backgroundWork(items))
         }
         .flowOn(compute)
 
@@ -228,6 +238,7 @@ class SessionDetailViewModel(
             TranscriptUi(
                 items = items + waiting,
                 rows = b.rows + waiting.map { Row.One(it) },
+                background = b.background,
                 subagents = subs,
                 markdown = md,
                 cached = t.cached,

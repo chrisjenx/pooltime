@@ -356,6 +356,26 @@ A compaction (`/compact` or automatic) is one row like a tool call, as in the te
 compacted", auto or manual and the tokens before and after (`auto · 167.8k → 12.4k`). Tap it for
 the summary Claude Code wrote, as markdown; it never shows as your message.
 
+Background work a session starts (a Bash command run in the background, a background subagent, a
+`Monitor`, a workflow, or an MCP call Claude Code moved to the background after it ran long) shows
+as the call's row with its state: a spinner while it runs, then done, failed or stopped with how
+long it took. Claude Code's `<task-notification>` for it never shows as your message: it updates
+the row that started the work, or, when that row is on an older page, is a compact row of its own
+with the kind's icon and the summary ("MCP task … (server/tool) completed."). Tap a row for what the
+work reported: an MCP task's JSON result pretty-printed, its `tail` of output lines as a monospace
+block, paths in either opening as files. A notification about no one task (a goal check-in) is a
+dim one-line note. `TaskStop` marks the work stopped, a subagent resumed with `SendMessage` runs
+again until its next report, and the last output read with `BashOutput`/`TaskOutput` is kept.
+
+While any of it runs, a **Background · N running** row sits over the composer; tap it for a sheet
+listing each piece of work in the loaded conversation: kind, what it is (description, command or
+MCP tool), running, done, failed or stopped, how long it ran (ticking while it runs) and, once
+finished, its summary; tap one for its result and output. All of it is read from the transcript
+(no extra reads on the machine): work started before the oldest loaded page shows only once it
+reports, and work that never reported shows as "no report" once the session stops (Claude Code's
+background work does not outlive its process). The session list already says "waiting on N
+background tasks" for a session whose turn ended while its work runs.
+
 A session (Android): a waiting question, back-to-back tool calls folded into one row (tap to
 expand), a linked file, a new session, and in dark; and on iOS, streaming in:
 

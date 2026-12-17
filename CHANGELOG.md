@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Phone app: background work. A session's background shells, subagents, monitors and MCP calls
+  Claude Code moved to the background show their state (running, done, failed, stopped) with how
+  long they ran, and a **Background · N running** row over the composer opens a sheet listing each
+  with its kind, description, state, elapsed time and, once finished, its summary and result. A
+  `<task-notification>` is never a raw message bubble any more, including one the agent cut short
+  (a long MCP result) and one marked only `promptSource: system`: it updates the row that started
+  the work or is a compact row of its own; an MCP task's JSON result is pretty-printed with its
+  `tail` as output lines. MCP calls moved to the background and monitors are now linked to their
+  reports; `TaskStop`, a subagent resumed with `SendMessage`, and `BashOutput`/`TaskOutput` reads
+  update the work's state.
+
 - Fleet assistant (preview, off by default; `docs/fleet.md`, "Assistant"): the fleet server can
   supervise background sessions that stall. Turn it on with `[fleet.assistant] enabled = true`.
   Every project starts at `watch` (stalls are listed with the session's own question, no model
