@@ -142,6 +142,9 @@ pub fn session_keys<'a>(r: &'a MachineReport, s: &'a SessionInfo) -> Vec<&'a str
     let mut keys = Vec::new();
     if !s.project.is_empty() {
         keys.push(s.project.as_str());
+    }
+    // `owner/repo/sub` is also `owner/repo` (not a `~/…` folder project).
+    if !s.project.is_empty() && !s.project.starts_with(['~', '/']) {
         let mut parts = s.project.match_indices('/');
         if let (Some(_), Some((i, _))) = (parts.next(), parts.next()) {
             keys.push(&s.project[..i]);
@@ -258,12 +261,15 @@ fn disk_penalty(r: &MachineReport) -> f64 {
 
 /// Known free disk under `max(LOW_DISK_BYTES, LOW_DISK_FRACTION of the volume)`.
 pub fn low_disk(r: &MachineReport) -> bool {
-    let Some(free) = r.resources.disk_free_bytes else {
-        return false;
-    };
-    let floor = r
-        .resources
-        .disk_total_bytes
+    r.resources
+        .disk_free_bytes
+        .is_some_and(|free| low_disk_bytes(free, r.resources.disk_total_bytes))
+}
+
+/// `free` bytes is under `max(LOW_DISK_BYTES, LOW_DISK_FRACTION of total)`: the floor under
+/// which placement avoids a machine and its agent cleans up at once.
+pub fn low_disk_bytes(free: u64, total: Option<u64>) -> bool {
+    let floor = total
         .map_or(0, |t| (t as f64 * LOW_DISK_FRACTION) as u64)
         .max(LOW_DISK_BYTES);
     free < floor

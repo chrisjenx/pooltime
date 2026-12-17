@@ -103,7 +103,14 @@ pub struct CleanupConfig {
     /// A merged, clean, pushed worktree is removed once untouched this long.
     pub worktree_idle_hours: u64,
     pub interval_minutes: u64,
+    /// Caches trimmed to a cap; one at the path of a built-in cache replaces it.
     pub caches: Vec<CacheConfig>,
+    /// Delete the build output (untracked, git-ignored `target/` and `build/` folders) of
+    /// merged worktrees at once, without the idle wait; the source stays.
+    pub build_output: bool,
+    /// Trim the usual build caches when they exist: Xcode DerivedData (40 GB), Gradle's build
+    /// cache and transforms (20 GB each), cargo's registry cache (10 GB).
+    pub builtin_caches: bool,
 }
 
 impl Default for CleanupConfig {
@@ -113,6 +120,8 @@ impl Default for CleanupConfig {
             worktree_idle_hours: 24,
             interval_minutes: 30,
             caches: Vec::new(),
+            build_output: true,
+            builtin_caches: true,
         }
     }
 }
@@ -537,6 +546,7 @@ mod tests {
         assert!(c.enabled);
         assert_eq!((c.worktree_idle_hours, c.interval_minutes), (72, 30));
         assert_eq!(c.caches[0].max_gb, 20.0);
+        assert!(c.build_output && c.builtin_caches, "on by default");
     }
 
     #[test]
