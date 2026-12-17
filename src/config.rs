@@ -642,6 +642,9 @@ pub enum PushEvent {
     /// The assistant holds an item for the owner (a session at `safe` or `autopilot`). Not in
     /// the default list: with it off, a held item still pushes when `needs_input` is on.
     Held,
+    /// A session still needs input some minutes after it first asked (sent only to devices whose
+    /// notification settings ask for reminders; not an `events` entry: it follows `needs_input`).
+    Reminder,
 }
 
 impl PushEvent {
@@ -650,6 +653,7 @@ impl PushEvent {
             PushEvent::NeedsInput => "needs_input",
             PushEvent::Finished => "finished",
             PushEvent::Held => "held",
+            PushEvent::Reminder => "reminder",
         }
     }
 }

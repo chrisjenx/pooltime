@@ -23,7 +23,7 @@ use crate::support::procs;
 pub(crate) struct Fleet {
     dir: tempfile::TempDir,
     pub(crate) base: String,
-    client: reqwest::Client,
+    pub(crate) client: reqwest::Client,
     pub(crate) auth: std::sync::Arc<FleetState>,
     pub(crate) fingerprint: String,
     server: tokio::task::JoinHandle<()>,
@@ -36,11 +36,13 @@ impl Drop for Fleet {
 }
 
 pub(crate) async fn start(settings: Settings) -> Fleet {
-    start_in(tempfile::tempdir().unwrap(), settings).await
+    start_in(|_| settings).await
 }
 
-/// [`start`] with `fleet.db` and the certificate under `dir`.
-async fn start_in(dir: tempfile::TempDir, settings: Settings) -> Fleet {
+/// [`start`] with settings that may use the server's own data dir (an uploads folder).
+pub(crate) async fn start_in(settings: impl FnOnce(&std::path::Path) -> Settings) -> Fleet {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings(dir.path());
     let material = tls::load_or_create(&dir.path().join("tls"), None).unwrap();
     let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
     let state = FleetState::new(auth, settings);
@@ -2064,18 +2066,17 @@ fn session_id(job: &str) -> String {
 /// A fleet server with the assistant on (`cfg`, looking at a stall at once) and `push`, its push
 /// watcher and the assistant's loop running, as `pooltime server run` starts them.
 async fn assistant_fleet(cfg: AssistantCfg, push: PushCfg) -> Fleet {
-    let dir = tempfile::tempdir().unwrap();
-    let settings = Settings {
+    let f = start_in(|dir| Settings {
         push,
         assistant: AssistantCfg {
             enabled: true,
             grace: Duration::ZERO,
             ..cfg
         },
-        assistant_dir: Some(dir.path().join("assistant")),
+        assistant_dir: Some(dir.join("assistant")),
         ..Settings::default()
-    };
-    let f = start_in(dir, settings).await;
+    })
+    .await;
     assert!(f.auth.assistant.is_some(), "the assistant is on");
     f.auth.start_push();
     server::assistant::run::spawn(&f.auth);

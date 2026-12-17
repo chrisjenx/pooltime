@@ -301,6 +301,9 @@ interval_minutes = 30             # how often the cleanup runs
 enabled = true                    # false: refuse rewinds on this machine
 any_claude_version = false        # true: try on Claude Code versions outside the tested range
 
+[uploads]                         # see "Uploads from the phone app"
+enabled = true                    # false: take no uploads (the app offers no File for this machine)
+
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
 max_gb = 20
@@ -645,6 +648,54 @@ it (`~/.mytool/.cache/…`, `~/.mytool/.git/config`) still is. A named file refu
 a hidden folder that could be shared says how, ending ``…; to open files in ~/.mytool, run
 `pooltime agent set --share-hidden ~/.mytool` on MACHINE``. A running agent picks the list up when it restarts.
 
+## Uploads from the phone app
+
+The phone app can send a file (a screen recording, a log, any file up to 100 MiB) to the folder
+of the session you have open, for Claude to use with its tools (`ffmpeg`, a script): Claude models
+take images but not video, so a video has to land on the machine as a file. Images pasted into a
+prompt still travel inline with it.
+
+The file lands in `<session folder>/.pooltime-uploads/<name>`, where the session folder is where
+the session runs now (its worktree, say), in whatever profile it belongs to. The app puts a plain
+line in the composer, `Uploaded .pooltime-uploads/clip.mp4 (video/mp4, 42.1 MB)`, which you send
+with your message (it is not an `@` mention: Claude Code would try to attach the file itself).
+
+How it travels, so a reverse proxy that cuts requests at 60 s and a slow phone uplink both work:
+
+1. The app hashes the file (SHA-256, read as a stream) and asks the server for an upload:
+   `POST /fleet/v1/sessions/{id}/uploads` with `{name, size, sha256, mime}`. The server answers
+   the upload's id and chunk size (4 MiB), or refuses: `413` over 100 MiB, `409` when the
+   session's machine can't take uploads, `507` when the server's upload space is full, `404` for
+   a session no online machine has.
+2. It sends each chunk, `PUT /fleet/v1/uploads/{id}/chunks/{index}`, raw. Sending one again is
+   fine. After a dropped connection or a while in the background it asks
+   `GET /fleet/v1/uploads/{id}` which chunks the server has and sends the rest.
+3. `POST /fleet/v1/uploads/{id}/finish`: once every chunk is in and the whole file's SHA-256
+   matches (`422` and the upload is deleted when it doesn't), the server asks the session's
+   machine to fetch it and waits up to 20 s for the answer: `200` with the path, or `202` while
+   the machine is still at it (the app asks again). A machine that could not save it answers
+   `502` with its reason, once; finishing again tries again. `DELETE /fleet/v1/uploads/{id}`
+   cancels.
+4. The agent fetches `GET /fleet/v1/uploads/{id}/content` with its own token, picking a cut
+   fetch up with `Range: bytes=N-`, into a hidden temporary file in `.pooltime-uploads/`, checks
+   the size and SHA-256, then gives it its name. A file that fails the check is not kept.
+
+The name is the file's own, made safe: only its last path component, control characters and
+leading dots removed (`../x` is `x`, `.env` is `env`), at most 200 bytes, `upload` if nothing is
+left; when the name is taken the new file is `clip (2).mp4`, `clip (3).mp4`, …, never replacing
+one. In a git checkout the agent adds `.pooltime-uploads/` to the repo's own `.git/info/exclude`
+(once, local to that clone, never committed), so uploads don't show as untracked files. Files in
+`.pooltime-uploads/` older than 7 days are deleted when the next upload arrives there.
+
+The server keeps uploads under its data dir (`fleet/uploads/`), at most 1 GiB of them at once
+(their announced sizes); one untouched for an hour is deleted, and each is deleted as soon as its
+machine has fetched it. They are not kept across a server restart. The server and the agent each
+refuse more than 100 MiB too.
+
+Machines list the capability `uploads` and the server lists `uploads` in the snapshot's
+`server_capabilities`; the app offers File only when both do. `[uploads] enabled = false` in a
+machine's `agent.toml` turns uploads off there (it then refuses any it is sent).
+
 ## Session transcripts
 
 A view can read a session's whole conversation, live (the phone app does; see `docs/mobile.md`).
@@ -796,6 +847,43 @@ minutes); transitions that happen during the pause are dropped, not queued. The 
 the service account file is readable by group or others. Logs show only counts
 and outcomes, never device tokens.
 
+**Categories.** Each push has a category, which the app turns into its own notification channel
+(Android) or interruption level (iOS), so priority and sound can be changed per kind in the
+system settings:
+
+| Category | `data.event` | Android channel, FCM priority | iOS | Group / thread |
+|---|---|---|---|---|
+| Needs you | `needs_input`, `held` | `waiting`, high | `active`, sound | `needs_input` |
+| Reminders | `reminder` | `reminders`, high | `active`, sound | `reminder` |
+| Finished | `finished` | `finished` (low, silent), normal | `passive`, silent | `finished` |
+| System | `test` | `system`, normal | `active`, sound | `system` |
+
+Notifications stack per category (`data.group` for the app, APNs `thread-id`); a session still
+replaces its own (collapse key, tag and `apns-collapse-id` are the session id). A device whose
+app registered without notification settings (one from before categories) keeps the old
+behaviour: everything on the `waiting` channel at high priority, threaded by session, and no
+reminders.
+
+**Notification settings and reminders.** The app sends its settings with its registration and
+whenever they change (Settings > Notifications): Needs you, Finished and Reminders on or off, and
+the reminder interval (5, 10, 15, 30 or 60 minutes; other values move up to the next one, at most
+60). Each device gets only the categories it asked for. While a session still needs input, a
+device with Needs you and Reminders on gets a reminder ("fix-login still needs your input", or "A session still
+needs your input") at `interval`, `2 × interval` and `3 × interval` after the wait started, then
+no more; answering stops them, and a new wait starts over. A changed interval applies from the
+next check (about every second); when it makes several reminders due at once, one is sent.
+Reminders follow `needs_input` in `events`. What has been sent is kept in memory: a session
+already waiting when the server (re)starts gets at most one reminder, never a burst. Reminders
+wait out a backoff and a device's full cap (20 in ten minutes) but do not count toward that cap,
+so they never use up what new questions need; one held back is sent on a later check, not
+dropped, and only reminders sent count toward the three.
+
+With the [assistant](#assistant-fleetassistant) on, a session it is handling (its generic push
+held back while it may answer, at `safe` or above) gets no reminders: you have not been told yet.
+Once the assistant holds the item for you (the `held` push) or lets go of it (the late generic
+push), reminders count from then, not from when the wait began. A `held` push is a Needs you
+notice: a device with Needs you off gets neither it nor the late generic push.
+
 **Routes** (view or admin token; machine tokens get 403; errors are `{"error": "..."}`):
 
 - `GET /fleet/v1/push`: `{"enabled": true, "events": ["needs_input", "finished"], "android":
@@ -803,10 +891,17 @@ and outcomes, never device tokens.
   the service account loaded; `registered` counts this view's devices, `devices` those of every
   view together (how many devices a push reaches; the Slack plugin reads it to leave
   notifications to the app). Counts only, never tokens.
-- `POST /fleet/v1/push/register` `{"token": "<FCM registration token>", "platform": "android"}`
-  (or `"ios"`): stores the device token, also while pushes are off (turning them on later needs
-  nothing from the phone). Answers `{"enabled": bool}`. Tokens are 1 to 4096 printable ASCII
+- `POST /fleet/v1/push/register` `{"token": "<FCM registration token>", "platform": "android",
+  "prefs": {...}}` (or `"ios"`): stores the device token, also while pushes are off (turning them
+  on later needs nothing from the phone). `prefs` is optional: `{"needs_input": true, "finished":
+  true, "reminders": true, "reminder_minutes": 15}` (missing fields take these defaults); without
+  it the device is a legacy one (see Categories). Answers `{"enabled": bool, "prefs": {...} or
+  null}`, `prefs` as stored (the app marks its settings as sent only when they come back: an
+  older server answers without them and ignores them). Tokens are 1 to 4096 printable ASCII
   characters; a view keeps its 10 newest.
+- `POST /fleet/v1/push/prefs` `{"token": "...", "prefs": {...}}`: replaces the notification
+  settings of one of this view's devices. Answers `{"prefs": {...}}` as stored (the interval
+  moved to an offered one); 404 when this view registered no such token.
 - `POST /fleet/v1/push/unregister` `{"token": "..."}`: forgets it. Answers `{"ok": true}`, also
   when it was not registered.
 
@@ -1060,6 +1155,82 @@ past `retention` is still pruned once a day while it is off. Delete `~/.pooltime
 to drop the rules files and the decision log at once. To stop it acting without turning it off, use
 the Pause, or lower the projects to `watch`.
 
+## Port tunnels
+
+A session's dev server (Vite on `127.0.0.1:5173`, an API on `3000`) listens only on its machine's
+loopback. Port tunnels open it in the phone app's in-app browser from anywhere the app reaches the
+fleet server, with no port exposed on the machine or the server. The page behaves as if the phone
+were the machine: it is opened at `http://127.0.0.1:<port>/`, so cookies, forms, redirects and
+websockets (a dev server's hot reload) work unchanged. Android only for now; `pooltime view` does
+not open tunnels.
+
+**Which ports.** The agent reports, with each session, the TCP ports its processes listen on
+(on loopback or all addresses): processes the session started (descendants of its process), or
+processes running in the session's folder. Never Claude Code's own ports, the agent's, or those of
+any process named `claude` or `pooltime`; and nothing by folder when the session runs in the home
+folder or above it. It looks at most every 2 seconds, with `lsof` on macOS and `/proc` on Linux.
+In the app, a session with ports shows them under its title bar (`5173 · node`); a tap opens the
+browser.
+
+**Only what you open, same numbers.** The browser screen listens on the phone's loopback
+(`127.0.0.1`, and `::1` where the phone has it) on the port you tapped, on the same number, so a
+dev server's hot reload on that port just works. A page that also calls another local port (an API
+on 3000) needs that port open too: the browser's menu offers the machine's other session ports
+(**Open 3000 · node**), and **Open another port…** any other where the machine allows it. A number
+already taken on the phone, on either loopback, is not moved (the page would still call the
+original): it is shown as unavailable. Pages of different machines share the same
+`127.0.0.1:<port>` origins, so the browser clears its cookies, storage and cache when you open a
+different machine than the last one it showed.
+
+**How a connection travels.** Each TCP connection the browser opens becomes one tunnel: the app asks
+`POST /fleet/v1/tunnels` for a grant (single use, valid 30 seconds) and opens the
+`/fleet/v1/tunnels/{id}/view` websocket; the server asks the machine's agent, which checks the port
+again (with a scan at most 2 seconds old, shared by tunnels opened together), connects to
+`127.0.0.1:<port>` or `[::1]:<port>` (only an address the session's own process listens on and no
+other process shares), and opens `/fleet/v1/tunnels/{id}/agent`. The server joins the two
+websockets and copies bytes both ways, one frame in flight per direction so a slow reader slows the
+sender instead of filling memory. A refused tunnel closes with the reason
+("nothing is listening on 5173 on laptop"), which the browser shows as a page.
+
+**Configuration** (`agent.toml`, read when the agent starts):
+
+```toml
+[tunnel]
+enabled = true     # the default; false reports no ports and opens no tunnels
+any_port = false   # true also opens a port no session owns, when a view asks for it by number
+```
+
+With `any_port`, the app offers **Open another port…** in the session and in the browser (it asks
+with `any_port`, also when the tunnels open again after the background). A
+machine lists the `tunnel` capability (and `tunnel_any_port`), and the server lists `tunnel` in its
+snapshot's `server_capabilities`; the app shows ports only when both do, so an older server or agent
+shows nothing new.
+
+**Limits.**
+
+- 32 open tunnels per view and 64 per machine; past that the server answers 429 and the app waits
+  for a place (a page's parallel requests queue rather than fail). An agent also opens at most 64
+  at once, and refuses more with a clear error.
+- A grant nobody connects within 30 seconds is dropped; a view whose machine doesn't connect in 30
+  seconds is closed with "the machine didn't answer".
+- Both halves are pinged every 20 seconds and closed after 60 seconds without an answer. Time a
+  half isn't read because its data waits for a slow reader on the other side doesn't count.
+  Websocket frames are at most 1 MiB (the copy is 16 KiB at a time).
+- A local port that takes nothing written to it for 60 seconds ends its tunnel.
+- The app's listeners close when the browser screen closes and after 10 minutes in the background
+  (the page reloads when you come back).
+- TCP only, and the page talks HTTP/1.1 to the dev server, as a browser does to `http://`
+  localhost.
+
+**Security.** Only joined views get grants (not the daemon's own internal tokens), and a grant
+names one machine and one port. The agent half needs that machine's own token. The agent connects
+only to its own loopback, and only to a port one of its sessions owns, on an address that
+session's process itself listens on, unless `any_port` is on and the view asked for it. Claude
+Code's and pooltime's own ports are never a session's. The phone's listeners bind loopback only
+(`127.0.0.1` and `::1`), so other apps on the phone could reach them while the browser screen is
+open; they reach only the ports you opened, one at a time. Each machine's cookies stay its own. The server and agent log that a tunnel opened
+and closed, with its port and byte counts, never its contents.
+
 ## Targeting and grouping
 
 A project is identified by its GitHub `owner/repo` (from `git remote get-url origin`), plus the
@@ -1230,7 +1401,7 @@ on disk (`commands/` in the agent's fleet folder, kept for a day), so one handed
 the agent restarted, or to a second agent running on the same pooltime home, is not run again: a
 finished one is answered with its first result. One left unfinished by an agent that stopped
 midway is answered with an error saying so (it may have started a session), not run again. A
-rewind is noted the same way.
+rewind, and an upload's fetch, are noted the same way.
 
 ### Starting a session
 
@@ -1273,7 +1444,10 @@ machine's report as before.
   - `view`: list sessions and machines, follow live updates, start, stop, remove, pin, rename,
     reorder, reply to and rewind sessions, and fetch files from under a machine's repos, repo
     roots, temp folders, its sessions' job folders and its running sessions' git work trees, never
-    credentials files (see [Files from remote sessions](#files-from-remote-sessions)).
+    credentials files (see [Files from remote sessions](#files-from-remote-sessions)). It can
+    also upload a file into a session's `.pooltime-uploads/` folder (see
+    [Uploads from the phone app](#uploads-from-the-phone-app)); only the view that started an
+    upload can add to, finish or cancel it, and only the machine it is for can fetch it.
   - `admin`: everything a view can do, plus the pool the server runs in (`pooltime serve` with
     `[fleet]`): `pooltime view status` shows its accounts, and `pooltime view login NAME` signs an
     account in from here (open the URL in any browser, paste the code it shows; a new name creates
@@ -1297,6 +1471,8 @@ machine's report as before.
   `retention` once the assistant is turned off. Sessions at `off` store none, and neither does a
   profile with `store_text = false`: its rows keep only ids, levels and outcomes, and its
   `decisions.md` lines hold no text.
+- **Port tunnels** reach only a machine's own loopback, on ports its sessions listen on unless the
+  machine allows any port; see [Port tunnels](#port-tunnels).
 
 ### What leaves a machine
 
@@ -1320,7 +1496,9 @@ names of files a restore would change). A file goes
 to a view only when that view asks for it (a clicked link), through the server, which keeps it in
 memory only while passing it on. An image pasted into a prompt or reply goes the other way, from
 the view to the session's machine with that prompt; the agent saves it in a private folder in its
-temp dir.
+temp dir. A file uploaded from the phone app goes the same way, through the server's disk: it waits
+there (at most an hour) until the machine fetches it into the session's `.pooltime-uploads/`
+folder, then the server deletes it.
 
 Text you type in a view does travel: a new session's prompt and a peek reply go view → server →
 agent, because that is how they reach the session. The server keeps them in memory only until the

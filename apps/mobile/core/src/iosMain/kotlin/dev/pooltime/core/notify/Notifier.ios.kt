@@ -11,7 +11,8 @@ import platform.UserNotifications.UNNotificationSound
 import platform.UserNotifications.UNUserNotificationCenter
 
 /**
- * Local notifications on iOS. Permission is asked the first time one is needed. The Swift shell
+ * Local notifications on iOS, threaded per [NotifyCategory] like the server's pushes (whose
+ * interruption level the server sets: Finished is passive). Permission is asked the first time one is needed. The Swift shell
  * sets the notification-centre delegate that shows banners while the app is in the foreground and
  * opens `pooltime://session/<id>` on tap.
  */
@@ -40,7 +41,8 @@ class IosNotifier : Notifier {
                 setTitle(alert.title)
                 setBody(alert.body)
                 setSound(UNNotificationSound.defaultSound)
-                setThreadIdentifier("waiting")
+                // Stacks with the server's Needs you pushes (their APNs thread-id is the category).
+                setThreadIdentifier(NotifyCategory.NeedsInput.key)
                 setCategoryIdentifier(CATEGORY)
                 setUserInfo(mapOf<Any?, Any?>("session" to alert.sessionId))
             }

@@ -9,6 +9,7 @@ pub mod registry;
 pub mod routes;
 pub mod transcripts;
 pub mod tunnel;
+pub mod uploads;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -51,6 +52,8 @@ pub struct Settings {
     /// The assistant's folder (rules files, `decisions.md`), beside the `fleet.db` whose tables
     /// it shares. `None`: no assistant, whatever `assistant` says.
     pub assistant_dir: Option<PathBuf>,
+    /// Uploads from views to sessions' machines; `None` takes none.
+    pub uploads: Option<uploads::UploadSettings>,
 }
 
 /// Default [`Settings::sse_keepalive`].
@@ -66,6 +69,7 @@ impl Default for Settings {
             push: Default::default(),
             assistant: AssistantCfg::default(),
             assistant_dir: None,
+            uploads: None,
         }
     }
 }
@@ -83,6 +87,8 @@ pub struct FleetState {
     pub push: push::Push,
     /// Port tunnels being paired or open.
     tunnels: Mutex<tunnel::Tunnels>,
+    /// Files views upload for sessions' machines; `None` when this server takes none.
+    pub uploads: Option<uploads::Uploads>,
     /// The supervising assistant; `None` when it is off.
     pub assistant: Option<Arc<Assistant>>,
     /// [`FleetState::snapshot_json`] with the assistant's brief.
@@ -141,11 +147,26 @@ impl FleetState {
         settings: Settings,
         pool: Arc<std::sync::OnceLock<Pool>>,
     ) -> Arc<FleetState> {
+        let uploads = settings
+            .uploads
+            .clone()
+            .and_then(|cfg| match uploads::Uploads::new(cfg) {
+                Ok(u) => Some(u),
+                Err(e) => {
+                    tracing::warn!(error = %e, "fleet uploads are off: their folder can't be set up");
+                    None
+                }
+            });
+        let mut registry = Registry::new(settings.stale_after);
+        if uploads.is_some() {
+            registry.advertise(crate::fleet::proto::server_capability::UPLOADS);
+        }
         Arc::new(FleetState {
             auth,
             pool,
+            uploads,
             push: push::Push::from_cfg(&settings.push),
-            registry: Mutex::new(Registry::new(settings.stale_after)),
+            registry: Mutex::new(registry),
             assistant: Assistant::from_settings(&settings).map(Arc::new),
             assistant_json: Mutex::new(None),
             settings,
@@ -159,6 +180,23 @@ impl FleetState {
     /// service account loaded. Needs a tokio runtime.
     pub fn start_push(self: &Arc<Self>) {
         push::spawn(self);
+    }
+
+    /// Delete expired uploads now and then (each upload call sweeps too). Needs a tokio runtime.
+    pub fn start_upload_sweeps(self: &Arc<Self>) {
+        if self.uploads.is_none() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                let Some(state) = weak.upgrade() else { return };
+                if let Some(u) = &state.uploads {
+                    u.sweep(Instant::now());
+                }
+            }
+        });
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -319,6 +357,9 @@ impl Hosted {
                 push: cfg.push.clone(),
                 assistant: cfg.assistant.clone(),
                 assistant_dir: Some(fleet_dir.join("assistant")),
+                uploads: Some(uploads::UploadSettings::under(uploads::dir_under(
+                    fleet_dir,
+                ))),
                 ..Settings::default()
             },
             pool: Arc::default(),
@@ -354,6 +395,7 @@ impl Hosted {
         } else {
             assistant::run::prune_while_off(&state.settings);
         }
+        state.start_upload_sweeps();
         serve(listener, self.tls, router(state)).await
     }
 

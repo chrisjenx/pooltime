@@ -191,6 +191,8 @@ data class FleetSession(
     @SerialName("profile_label") val profileLabel: String? = null,
     /** The command that attaches to this session in its own profile. */
     @SerialName("attach_cmd") val attachCmd: String? = null,
+    /** Loopback ports the session's processes listen on (agents with [Capability.TUNNEL]). */
+    val ports: List<PortInfo> = emptyList(),
 )
 
 /** One Claude Code profile (settings dir) a machine's agent serves (`proto::ProfileInfo`). */
@@ -207,6 +209,27 @@ data class ProfileInfo(
     @SerialName("claude_version") val claudeVersion: String? = null,
     val commands: List<CommandInfo> = emptyList(),
 )
+
+/** A TCP port a session's processes listen on, reachable on its machine's loopback. */
+@Serializable
+data class PortInfo(
+    val port: Int = 0,
+    /** The listening executable's name (`node`). */
+    val process: String = "",
+)
+
+/** `POST /fleet/v1/tunnels`: one tunnel (one TCP connection) to [port] on [machine]. */
+@Serializable
+data class TunnelRequest(
+    val machine: String,
+    val port: Int,
+    @SerialName("session_id") val sessionId: String? = null,
+    @SerialName("any_port") val anyPort: Boolean = false,
+)
+
+/** Connect `/fleet/v1/tunnels/{id}/view` within [expiresIn] seconds; single use. */
+@Serializable
+data class TunnelGrant(val id: String = "", @SerialName("expires_in") val expiresIn: Long = 0)
 
 @Serializable
 data class MachineInfo(
@@ -230,9 +253,15 @@ data class MachineInfo(
 data class Snapshot(
     val machines: List<MachineInfo> = emptyList(),
     val sessions: List<FleetSession> = emptyList(),
-    /** What the server itself understands ([Capability.PROFILES]); empty from older servers. */
+    /** What the server itself can do ([ServerCapability]); empty from older servers. */
     @SerialName("server_capabilities") val serverCapabilities: List<String> = emptyList(),
 )
+
+/** Capability names a server lists in [Snapshot.serverCapabilities] (`proto::server_capability`). */
+object ServerCapability {
+    /** Pairs port tunnels (`/fleet/v1/tunnels`). */
+    const val TUNNEL = "tunnel"
+}
 
 /** An image sent with a new session's prompt or a reply; `[Image #id]` in the text refers to it. */
 @Serializable
@@ -267,7 +296,50 @@ object Capability {
     const val REPLY = "reply"
     const val IMAGES = "images"
     const val REWIND = "rewind"
+    /** Opens tunnels to the ports its sessions listen on. */
+    const val TUNNEL = "tunnel"
+    /** Also opens other ports, when asked for one by number. */
+    const val TUNNEL_ANY_PORT = "tunnel_any_port"
 
     /** Serves several Claude Code profiles: sessions carry one, a dispatch can name one. */
     const val PROFILES = "profiles"
+
+    /**
+     * Takes files uploaded from a view into a session's folder. A machine lists it, and so does the
+     * server in [Snapshot.serverCapabilities]: a view offers uploads only when both do.
+     */
+    const val UPLOADS = "uploads"
 }
+
+/** Where an upload stands on the server (`/fleet/v1/uploads/{id}`). */
+@Serializable
+enum class UploadState {
+    @SerialName("receiving") Receiving,
+    @SerialName("fetching") Fetching,
+    @SerialName("done") Done,
+    @SerialName("failed") Failed,
+    Unknown,
+}
+
+/** An upload as the server has it: which chunks it holds, and, once the machine has the file, its path. */
+@Serializable
+data class UploadStatus(
+    @SerialName("upload_id") val uploadId: String = "",
+    val name: String = "",
+    val size: Long = 0,
+    val sha256: String = "",
+    val mime: String = "",
+    @SerialName("chunk_size") val chunkSize: Long = 0,
+    /** How many chunks the whole file is. */
+    val chunks: Int = 0,
+    /** The chunks the server has (indices). */
+    val received: List<Int> = emptyList(),
+    val state: UploadState = UploadState.Unknown,
+    /** Relative to the session's folder (`.pooltime-uploads/clip.mp4`); set once done. */
+    val path: String? = null,
+    /** Why the machine could not take it; set when failed. */
+    val error: String? = null,
+)
+
+@Serializable
+data class UploadCreate(val name: String, val size: Long, val sha256: String, val mime: String)

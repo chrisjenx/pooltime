@@ -16,6 +16,7 @@ pub mod share;
 pub mod status_cache;
 pub mod tail;
 pub mod update;
+pub mod uploads;
 pub mod watch;
 pub mod worktrees;
 

@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use super::push::PushPrefs;
+
 use crate::util::{now_secs, random_hex};
 
 /// A join code that pins the server's certificate by its fingerprint.
@@ -213,6 +215,8 @@ pub struct PushToken {
     /// The view it belongs to.
     pub name: String,
     pub platform: Platform,
+    /// The device's notification settings; `None` from an app that sent none (legacy).
+    pub prefs: Option<PushPrefs>,
 }
 
 impl std::fmt::Debug for PushToken {
@@ -221,6 +225,7 @@ impl std::fmt::Debug for PushToken {
             .field("token", &"<redacted>")
             .field("name", &self.name)
             .field("platform", &self.platform)
+            .field("prefs", &self.prefs)
             .finish()
     }
 }
@@ -311,6 +316,13 @@ impl FleetAuth {
                  created_at INTEGER NOT NULL
              );",
         )?;
+        // Notification settings (JSON) came later; NULL = a device that sent none.
+        let has_prefs = conn
+            .prepare("SELECT 1 FROM pragma_table_info('push_tokens') WHERE name = 'prefs'")?
+            .exists([])?;
+        if !has_prefs {
+            conn.execute_batch("ALTER TABLE push_tokens ADD COLUMN prefs TEXT")?;
+        }
         Ok(FleetAuth {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -536,26 +548,30 @@ impl FleetAuth {
         Ok(roles)
     }
 
-    /// Store the push `token` of a view's device (`p`), moving it from any other view, and keep
-    /// only that view's [`PUSH_TOKENS_PER_VIEW`] newest.
+    /// Store the push `token` of a view's device (`p`) with its notification settings (`None`:
+    /// an app that sent none), moving it from any other view, and keep only that view's
+    /// [`PUSH_TOKENS_PER_VIEW`] newest.
     pub fn push_register(
         &self,
         p: &Principal,
         token: &str,
         platform: Platform,
+        prefs: Option<&PushPrefs>,
     ) -> anyhow::Result<()> {
+        let prefs = prefs.map(serde_json::to_string).transpose()?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         // REPLACE deletes and re-inserts, so the rowid orders tokens by their last registration.
         tx.execute(
-            "INSERT OR REPLACE INTO push_tokens (token, name, role, platform, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR REPLACE INTO push_tokens (token, name, role, platform, created_at, prefs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 token,
                 p.name,
                 p.role.as_str(),
                 platform.as_str(),
-                now_secs()
+                now_secs(),
+                prefs
             ],
         )?;
         tx.execute(
@@ -566,6 +582,25 @@ impl FleetAuth {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Replace the notification settings of `p`'s device `token`; false when it has no such device.
+    pub fn push_set_prefs(
+        &self,
+        p: &Principal,
+        token: &str,
+        prefs: &PushPrefs,
+    ) -> anyhow::Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE push_tokens SET prefs = ?4 WHERE token = ?1 AND name = ?2 AND role = ?3",
+            params![
+                token,
+                p.name,
+                p.role.as_str(),
+                serde_json::to_string(prefs)?
+            ],
+        )?;
+        Ok(n > 0)
     }
 
     /// Forget the push `token` of `p`'s device; nothing when it is not theirs.
@@ -607,7 +642,7 @@ impl FleetAuth {
     pub fn push_tokens(&self, name: Option<&str>) -> anyhow::Result<Vec<PushToken>> {
         let conn = self.conn();
         let mut st = conn.prepare(
-            "SELECT token, name, platform FROM push_tokens
+            "SELECT token, name, platform, prefs FROM push_tokens
              WHERE ?1 IS NULL OR name = ?1 ORDER BY rowid",
         )?;
         let rows = st
@@ -616,15 +651,18 @@ impl FleetAuth {
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows
             .into_iter()
-            .map(|(token, name, platform)| PushToken {
+            .map(|(token, name, platform, prefs)| PushToken {
                 token,
                 name,
                 platform: Platform::parse(&platform).unwrap_or(Platform::Android),
+                // Unreadable settings (never written so) fall back to the defaults, not legacy.
+                prefs: prefs.map(|p| serde_json::from_str(&p).unwrap_or_default()),
             })
             .collect())
     }
@@ -962,7 +1000,7 @@ mod tests {
         let phone = principal(Role::View, "phone");
         let tab = principal(Role::Admin, "tab");
         for i in 0..12 {
-            a.push_register(&phone, &format!("tok-{i}"), Platform::Android)
+            a.push_register(&phone, &format!("tok-{i}"), Platform::Android, None)
                 .unwrap();
         }
         assert_eq!(a.push_count(&phone).unwrap(), 10);
@@ -978,8 +1016,9 @@ mod tests {
             "oldest dropped"
         );
         // Re-registering refreshes it, so the next overflow drops another.
-        a.push_register(&phone, "tok-2", Platform::Ios).unwrap();
-        a.push_register(&phone, "tok-new", Platform::Android)
+        a.push_register(&phone, "tok-2", Platform::Ios, None)
+            .unwrap();
+        a.push_register(&phone, "tok-new", Platform::Android, None)
             .unwrap();
         let toks = a.push_tokens(Some("phone")).unwrap();
         assert!(toks
@@ -987,7 +1026,7 @@ mod tests {
             .any(|t| t.token == "tok-2" && t.platform == Platform::Ios));
         assert!(!toks.iter().any(|t| t.token == "tok-3"));
         // The same device under another view moves.
-        a.push_register(&tab, "tok-2", Platform::Ios).unwrap();
+        a.push_register(&tab, "tok-2", Platform::Ios, None).unwrap();
         assert_eq!(a.push_count(&phone).unwrap(), 9);
         assert_eq!(a.push_count(&tab).unwrap(), 1);
         assert_eq!(a.push_count_all().unwrap(), 10, "every view's devices");
@@ -1000,11 +1039,77 @@ mod tests {
     }
 
     #[test]
+    fn register_without_prefs_is_legacy() {
+        let (_d, a) = auth();
+        let phone = principal(Role::View, "phone");
+        a.push_register(&phone, "t1", Platform::Android, None)
+            .unwrap();
+        assert_eq!(a.push_tokens(None).unwrap()[0].prefs, None);
+        // Re-registering without prefs (the old app again) forgets any it had.
+        let prefs = PushPrefs::default();
+        a.push_register(&phone, "t1", Platform::Android, Some(&prefs))
+            .unwrap();
+        a.push_register(&phone, "t1", Platform::Android, None)
+            .unwrap();
+        assert_eq!(a.push_tokens(None).unwrap()[0].prefs, None);
+    }
+
+    #[test]
+    fn register_with_prefs_stores_them() {
+        let (_d, a) = auth();
+        let phone = principal(Role::View, "phone");
+        let prefs = PushPrefs {
+            finished: false,
+            reminder_minutes: 30,
+            ..PushPrefs::default()
+        };
+        a.push_register(&phone, "t1", Platform::Ios, Some(&prefs))
+            .unwrap();
+        a.push_register(&phone, "t2", Platform::Android, None)
+            .unwrap();
+        let toks = a.push_tokens(None).unwrap();
+        assert_eq!(toks[0].prefs, Some(prefs));
+        assert_eq!(toks[1].prefs, None);
+        // Updating needs the device to be this view's.
+        let quiet = PushPrefs {
+            reminders: false,
+            ..prefs
+        };
+        let other = principal(Role::View, "tablet");
+        assert!(!a.push_set_prefs(&other, "t1", &quiet).unwrap());
+        assert!(!a.push_set_prefs(&phone, "nope", &quiet).unwrap());
+        assert!(a.push_set_prefs(&phone, "t1", &quiet).unwrap());
+        assert_eq!(a.push_tokens(None).unwrap()[0].prefs, Some(quiet));
+    }
+
+    #[test]
+    fn an_old_push_table_gains_the_prefs_column() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("fleet.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE push_tokens (token TEXT PRIMARY KEY, name TEXT NOT NULL,
+                 role TEXT NOT NULL, platform TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 INSERT INTO push_tokens VALUES ('old', 'phone', 'view', 'android', 1);",
+            )
+            .unwrap();
+        }
+        let a = FleetAuth::open(&path).unwrap();
+        let toks = a.push_tokens(None).unwrap();
+        assert_eq!((toks[0].token.as_str(), toks[0].prefs), ("old", None));
+        drop(a);
+        // Opening again is fine.
+        FleetAuth::open(&path).unwrap();
+    }
+
+    #[test]
     fn revoking_or_rejoining_a_view_drops_its_push_tokens() {
         let (_d, a) = auth();
         let (_, phone) = a.redeem(&make(&a, Role::View, "phone")).unwrap();
         let (_, mini) = a.redeem(&make(&a, Role::Machine, "phone")).unwrap();
-        a.push_register(&phone, "t1", Platform::Android).unwrap();
+        a.push_register(&phone, "t1", Platform::Android, None)
+            .unwrap();
         a.revoke_roles("phone", Some(Role::Machine)).unwrap();
         assert_eq!(
             a.push_count(&phone).unwrap(),
@@ -1018,7 +1123,8 @@ mod tests {
             0,
             "rejoining replaces the device"
         );
-        a.push_register(&phone, "t2", Platform::Android).unwrap();
+        a.push_register(&phone, "t2", Platform::Android, None)
+            .unwrap();
         a.revoke("phone").unwrap();
         assert!(a.push_tokens(None).unwrap().is_empty());
     }

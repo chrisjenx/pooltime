@@ -17,9 +17,28 @@
   until `[fleet.assistant.profiles.<id>] max_level` raises it, its judge runs bill its own
   account, and it keeps no session text in `fleet.db` unless `store_text = true`. At `safe` and
   above, a session the assistant answers gets no "needs input" push and one it holds for you
-  pushes "needs you"; below that, pushes are as before. The status line adds
+  pushes "needs you"; below that, pushes are as before. A "needs you" push is a Needs you
+  notification (the app's setting covers it), and a session the assistant is handling gets no
+  reminders until it holds or lets go, counted from then. The status line adds
   "✻ 3 need you · shadow" for the session's profile.
 
+## 1.14.0 - 2026-12-17
+
+- Notifications: the phone app has **Settings > Notifications**. Needs you and Finished can each be
+  switched off, and a session that still waits after you were told gets reminders every 5, 10, 15
+  (default), 30 or 60 minutes, at most three, until you answer (sent by the fleet server, so they
+  arrive with the app closed). Reminders come only while Needs you is on (the app disables their
+  row otherwise); one held back by a push backoff or a phone's full per-device cap is sent later,
+  not dropped, and reminders do not count toward that cap, so they never use up what new
+  questions need. Each kind is its own category: on Android a notification channel (Needs you and
+  Reminders loud, Finished quiet with no sound or banner, System for tests), whose sound and
+  importance "Sound & priority…" opens; on iOS an interruption level (Finished passive) and a
+  thread. Notifications stack per category (the summary itself never sounds). The fleet server
+  keeps each phone's choice with its push registration (new `POST /fleet/v1/push/prefs`; the
+  `push/register` answer echoes it) and sends it only what it asked for; a phone with an older app
+  keeps getting everything as before, without reminders. The app counts its settings as sent only
+  once the server echoed or accepted them, so an app updated before its server sends them again
+  once the server is.
 - Phone app: a slash command or skill you ran (`/deploy ticket-1`) shows as its command chip, not as
   the `<command-message>`/`<command-name>`/`<command-args>` tags Claude Code now records for it as
   typed by you; anything else you type still shows verbatim. A local command's output loses its
@@ -32,6 +51,28 @@
   `.pooltime`, `.codex` and `.claude*` never are (refused by `agent set`, ignored with a warning by
   the agent), and credentials and hidden folders inside a shared one stay refused. A file refused
   for being in such a folder now says which command would share it.
+- Phone app: send a video or any other file (up to 100 MiB) to the session you have open. **+**
+  offers Photo and File when the session's machine and the fleet server both take uploads, and
+  videos and files shared into the app go to a session you pick. The file is uploaded in 4 MiB
+  chunks (fine behind a proxy that cuts requests at 60 s), resumes after a dropped connection,
+  and lands in the session's folder as `.pooltime-uploads/<name>`; the composer gets a line naming
+  it for you to send. New fleet routes (`/fleet/v1/sessions/{id}/uploads`, `/fleet/v1/uploads/…`),
+  server capability `uploads`, agent capability `uploads` (`[uploads] enabled` in `agent.toml`)
+  and command `fetch_upload`. The server keeps at most 1 GiB of uploads, an hour each, and deletes
+  each once fetched; git checkouts get `.pooltime-uploads/` in their local `.git/info/exclude`, and
+  uploads older than a week are cleared. See `docs/fleet.md`, "Uploads from the phone app".
+- Port tunnels: open a session's dev server in the phone app's in-app browser from anywhere, through
+  the fleet server, with no port exposed. Agents report the ports each session's processes listen
+  on (`5173 · node` under the session's title in the app); a tap opens `http://127.0.0.1:5173/` in
+  the app, forwarding that port on the same number (the machine's other session ports open from the
+  browser's menu), so pages, cookies, forms and websockets (hot reload) work as on the machine. Each
+  connection is its own single-use tunnel over two websockets the server joins; an agent connects
+  only to its own loopback, only to a port a session owns (never Claude Code's or pooltime's own)
+  and only on an address that session's process listens on, unless `[tunnel] any_port = true`.
+  Each machine's cookies stay apart in the app's browser. On by default
+  (`[tunnel] enabled = false` turns it off); the app shows ports only when both the server and the
+  machine list `tunnel`. Android only for now. Behind nginx, the tunnel paths need the websocket
+  upgrade headers (see the remote-access guide). See `docs/fleet.md`, "Port tunnels".
 - Rewind: the safety ref could miss a file edited in the same second it was last staged, at the
   same size, on Linux (the temporary index lost the real one's modified time, so git trusted its
   stale cache). The copy keeps that time now, and git re-reads such files as it would for the

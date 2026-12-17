@@ -10,7 +10,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ use serde_json::json;
 
 use super::auth::{Platform, Principal, Role};
 use super::placement::PlacementError;
-use super::push::PushConfigView;
+use super::push::{PushConfigView, PushPrefs};
 use super::{CallError, FleetState};
 use crate::fleet::proto::{
     capability, Command, CommandPoll, CommandResult, MachineReport, PastedImage, Snapshot,
@@ -28,6 +28,7 @@ use crate::server::auth::{bearer_of, FleetClient};
 
 mod assistant;
 mod transcript;
+mod uploads;
 
 type Shared = Arc<FleetState>;
 
@@ -70,6 +71,13 @@ const RESULT_LIMIT: usize = 40 << 20;
 const PASTE_LIMIT: usize = 64 << 20;
 
 pub fn router(state: Shared) -> Router {
+    // A chunk is at most the uploads' chunk size; a bigger body is refused before it is read.
+    let chunk_limit = state
+        .uploads
+        .as_ref()
+        .map_or(crate::fleet::proto::UPLOAD_CHUNK_BYTES, |u| {
+            u.settings().chunk_size
+        }) as usize;
     Router::new()
         .route("/fleet/v1/join", post(join))
         .route("/fleet/v1/report", post(report))
@@ -92,6 +100,26 @@ pub fn router(state: Shared) -> Router {
                 .get(transcript::session_get),
         )
         .route(
+            "/fleet/v1/sessions/{session_id}/uploads",
+            post(uploads::create),
+        )
+        .route(
+            "/fleet/v1/uploads/{upload_id}",
+            get(uploads::status).delete(uploads::delete),
+        )
+        .route(
+            "/fleet/v1/uploads/{upload_id}/chunks/{index}",
+            put(uploads::put_chunk).layer(axum::extract::DefaultBodyLimit::max(chunk_limit)),
+        )
+        .route(
+            "/fleet/v1/uploads/{upload_id}/finish",
+            post(uploads::finish),
+        )
+        .route(
+            "/fleet/v1/uploads/{upload_id}/content",
+            get(uploads::content),
+        )
+        .route(
             "/fleet/v1/transcript/{session_id}",
             post(transcript::push)
                 .layer(axum::extract::DefaultBodyLimit::max(transcript::PUSH_LIMIT)),
@@ -102,6 +130,7 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/push", get(push_get))
         .route("/fleet/v1/push/register", post(push_register))
         .route("/fleet/v1/push/unregister", post(push_unregister))
+        .route("/fleet/v1/push/prefs", post(push_prefs))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
         .merge(assistant::routes())
@@ -762,6 +791,15 @@ async fn push_get(
 struct PushRegister {
     token: String,
     platform: String,
+    /// The device's notification settings; absent from apps that predate them.
+    #[serde(default)]
+    prefs: Option<PushPrefs>,
+}
+
+#[derive(Deserialize)]
+struct PushPrefsReq {
+    token: String,
+    prefs: PushPrefs,
 }
 
 #[derive(Deserialize)]
@@ -781,7 +819,7 @@ fn valid_push_token(token: &str) -> Result<(), ApiError> {
 }
 
 /// `POST /fleet/v1/push/register`: remember this view's device token (also while pushes are off,
-/// so turning them on later needs nothing from the phone).
+/// so turning them on later needs nothing from the phone) and its settings, echoed as stored.
 async fn push_register(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -796,11 +834,43 @@ async fn push_register(
             "platform must be \"android\" or \"ios\"",
         )
     })?;
+    let prefs = req.prefs.map(PushPrefs::clamped);
     state
         .auth
-        .push_register(&p, &req.token, platform)
+        .push_register(&p, &req.token, platform, prefs.as_ref())
         .map_err(internal)?;
-    Ok(Json(json!({ "enabled": state.push.active() })))
+    // `prefs` echoes the settings as stored (null for a device without): an app that sees them
+    // knows this server keeps them; one that does not (an older server) resends them later.
+    Ok(Json(
+        json!({ "enabled": state.push.active(), "prefs": prefs }),
+    ))
+}
+
+/// `POST /fleet/v1/push/prefs`: replace the notification settings of one of this view's devices
+/// (404 when it registered no such token). Answers the settings as stored.
+async fn push_prefs(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let p = authorize(&state, &headers, Role::View)?;
+    let req: PushPrefsReq = json_body(
+        &body,
+        r#"{"token": "...", "prefs": {"needs_input": true, "finished": true, "reminders": true, "reminder_minutes": 15}}"#,
+    )?;
+    valid_push_token(&req.token)?;
+    let prefs = req.prefs.clamped();
+    if !state
+        .auth
+        .push_set_prefs(&p, &req.token, &prefs)
+        .map_err(internal)?
+    {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "this view registered no such device: register it first",
+        ));
+    }
+    Ok(Json(json!({ "prefs": prefs })))
 }
 
 /// `POST /fleet/v1/push/unregister`: forget this view's device token (idempotent).

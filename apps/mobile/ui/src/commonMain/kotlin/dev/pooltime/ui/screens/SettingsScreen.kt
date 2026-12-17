@@ -50,7 +50,7 @@ import org.koin.compose.viewmodel.koinViewModel
 const val APP_VERSION = "0.1.0"
 
 @Composable
-fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = koinViewModel()) {
+fun SettingsScreen(onBack: () -> Unit, onNotifications: () -> Unit = {}, vm: SettingsViewModel = koinViewModel()) {
     val creds by vm.credentials.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     var confirmLeave by remember { mutableStateOf(false) }
@@ -131,8 +131,8 @@ fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = koinViewModel()) 
                 )
             }
             Gap(16)
-            Toggle("Haptic feedback", settings.haptics, vm::setHaptics)
-            Toggle("Notify when a session waits for you", settings.notifications, vm::setNotifications)
+            Toggle("Haptic feedback", settings.haptics, set = vm::setHaptics)
+            Toggle("Notifications", settings.notifications, set = vm::setNotifications)
             val push by vm.push.collectAsStateWithLifecycle()
             Text(
                 pushText(push, settings.notifications),
@@ -140,6 +140,11 @@ fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = koinViewModel()) 
                 color = if (push is PushStatus.Failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (push is PushStatus.Failed) TextButton(onClick = vm::retryPush) { Text("Try again") }
+            if (settings.notifications) {
+                TextButton(onClick = onNotifications, contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)) {
+                    Text("Notifications: categories, reminders, sound…")
+                }
+            }
             if (settings.scriptMachines.isNotEmpty()) {
                 Gap(24)
                 SectionLabel("Pages that run their scripts")
@@ -176,10 +181,10 @@ fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = koinViewModel()) 
 }
 
 @Composable
-private fun Toggle(label: String, on: Boolean, set: (Boolean) -> Unit) {
+internal fun Toggle(label: String, on: Boolean, modifier: Modifier = Modifier, enabled: Boolean = true, set: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f).padding(end = Spacing.m))
-        Switch(on, set)
+        Switch(on, set, modifier, enabled = enabled)
     }
 }
 

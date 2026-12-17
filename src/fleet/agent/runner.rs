@@ -774,7 +774,10 @@ async fn execute(
     // agent process on this home; a finished one is answered again as before.
     let once = matches!(
         queued.command,
-        Command::Dispatch { .. } | Command::Reply { .. } | Command::Rewind { dry_run: false, .. }
+        Command::Dispatch { .. }
+            | Command::Reply { .. }
+            | Command::Rewind { dry_run: false, .. }
+            | Command::FetchUpload { .. }
     );
     // A file create or read: too small to move off this thread.
     let claim = if once {
@@ -880,6 +883,21 @@ async fn run_command(
             Ok(p) => watch_transcript(&p.cli, link, session_id, *after, *lease_secs).await,
             Err(e) => Err(e),
         },
+        Command::FetchUpload {
+            upload_id,
+            session_id,
+            name,
+            size,
+            sha256,
+        } => {
+            let up = Upload {
+                id: upload_id,
+                name,
+                size: *size,
+                sha256,
+            };
+            fetch_upload(cfg, profiles, link, session_id, &up).await
+        }
         // File reads (transcript pages scan up to 16 MiB, file lists walk a tree) are limited to
         // a few at a time, however many views ask.
         command @ (Command::Transcript { .. }
@@ -955,6 +973,137 @@ async fn open_tunnel(
         ok: true,
         ..Default::default()
     })
+}
+
+/// How many times a fetch that made no progress is tried before giving up.
+const FETCH_TRIES: u32 = 5;
+/// One fetch request's limit; a cut one picks up where it was (a proxy may cut much sooner).
+const FETCH_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// An upload to fetch ([`Command::FetchUpload`]).
+struct Upload<'a> {
+    id: &'a str,
+    name: &'a str,
+    size: u64,
+    sha256: &'a str,
+}
+
+/// Whether this agent takes an upload of `size` bytes.
+fn fetch_allowed(cfg: &AgentConfig, size: u64) -> anyhow::Result<()> {
+    if !cfg.uploads.enabled {
+        bail!(
+            "uploads are turned off on {} (`[uploads] enabled = false` in agent.toml)",
+            cfg.machine
+        );
+    }
+    if size > crate::fleet::proto::MAX_UPLOAD_BYTES {
+        bail!(
+            "the file is over {} MiB",
+            crate::fleet::proto::MAX_UPLOAD_BYTES >> 20
+        );
+    }
+    Ok(())
+}
+
+/// Fetch an upload from the server into `<session folder>/.pooltime-uploads/`, picking up after a
+/// cut connection with a range; answer its path relative to the session's folder.
+async fn fetch_upload(
+    cfg: &AgentConfig,
+    profiles: &ProfileSet,
+    link: &Link,
+    session_id: &str,
+    up: &Upload<'_>,
+) -> anyhow::Result<CommandResult> {
+    fetch_allowed(cfg, up.size)?;
+    let p = profiles.route(session_id).await?;
+    let sessions = sessions_for_files(&p.cli).await?;
+    let s = sessions
+        .iter()
+        .find(|s| s.session_id == session_id)
+        .ok_or_else(|| anyhow!("unknown session {session_id}"))?;
+    // Where the session runs now (a worktree, say), where its paths are relative to.
+    let folder = PathBuf::from(if s.cwd.is_empty() {
+        &s.project_dir
+    } else {
+        &s.cwd
+    });
+    let size = up.size;
+    let mut incoming = tokio::task::spawn_blocking(move || {
+        super::uploads::Incoming::begin(&folder, size, SystemTime::now())
+    })
+    .await??;
+    let path = format!("/fleet/v1/uploads/{}/content", up.id);
+    let mut failures = 0;
+    while incoming.written() < up.size {
+        let from = incoming.written();
+        let mut req = link
+            .request(reqwest::Method::GET, &path)
+            .timeout(FETCH_TIMEOUT);
+        if from > 0 {
+            req = req.header("range", format!("bytes={from}-"));
+        }
+        let got: anyhow::Result<()> = async {
+            let mut resp = req.send().await?;
+            let want = if from > 0 {
+                reqwest::StatusCode::PARTIAL_CONTENT
+            } else {
+                reqwest::StatusCode::OK
+            };
+            if resp.status() != want {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                let err = anyhow!("the server answered {status}: {}", text.trim());
+                // Its answer is final unless it says to come back.
+                return Err(if status.is_server_error() || status.as_u16() == 429 {
+                    err
+                } else {
+                    err.context(FinalFetchError)
+                });
+            }
+            while let Some(chunk) = resp.chunk().await? {
+                incoming.write(&chunk)?;
+            }
+            Ok(())
+        }
+        .await;
+        match got {
+            Ok(()) => {}
+            Err(e) if e.downcast_ref::<FinalFetchError>().is_some() => return Err(e),
+            Err(e) => {
+                failures = if incoming.written() > from {
+                    1
+                } else {
+                    failures + 1
+                };
+                if failures >= FETCH_TRIES {
+                    return Err(e.context("fetching the upload kept failing"));
+                }
+                tracing::debug!(
+                    "upload fetch cut at {} bytes ({e:#}); picking up",
+                    incoming.written()
+                );
+                tokio::time::sleep(Duration::from_millis(500) * failures).await;
+            }
+        }
+    }
+    let (name, sha) = (up.name.to_owned(), up.sha256.to_owned());
+    let rel = tokio::task::spawn_blocking(move || incoming.finish(&name, &sha)).await??;
+    Ok(CommandResult {
+        ok: true,
+        session_id: Some(session_id.to_owned()),
+        path: Some(rel),
+        ..Default::default()
+    })
+}
+
+/// The server refused a fetch for good (gone, not this machine's).
+#[derive(Debug)]
+struct FinalFetchError;
+
+impl std::fmt::Display for FinalFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server refused the fetch")
+    }
 }
 
 /// The profile a dispatch starts in: the one it names, else the default.
@@ -1306,6 +1455,7 @@ async fn handle(
         }
         // Opened by `run_command` before it gets here.
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
+        Command::FetchUpload { .. } => bail!("uploads are fetched in run_command"),
         Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
         )),
@@ -1328,7 +1478,8 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Rewind { session_id, .. }
         | Command::Judge { session_id, .. }
         | Command::Compare { session_id, .. }
-        | Command::RewindPoints { session_id } => Some(session_id),
+        | Command::RewindPoints { session_id }
+        | Command::FetchUpload { session_id, .. } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
         Command::Dispatch { .. }
         | Command::ListFiles { .. }
@@ -1351,6 +1502,7 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::Judge { .. }
             | Command::Compare { .. }
             | Command::OpenTunnel { .. }
+            | Command::FetchUpload { .. }
             | Command::Unsupported
     )
 }
@@ -1375,6 +1527,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Judge { .. } => "judge",
         Command::Compare { .. } => "compare",
         Command::OpenTunnel { .. } => "open_tunnel",
+        Command::FetchUpload { .. } => "fetch_upload",
         Command::Unsupported => "unsupported",
     }
 }
@@ -1398,6 +1551,7 @@ fn target_of(command: &Command) -> &str {
         Command::Dispatch { repo, .. } => repo,
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
+        Command::FetchUpload { upload_id, .. } => upload_id,
         Command::Stop { session_id }
         | Command::Remove { session_id }
         | Command::Pin { session_id, .. }
@@ -1457,6 +1611,16 @@ mod tests {
     use super::{parse_version, start_dir};
     use crate::fleet::retry::refusal;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn an_upload_is_refused_when_turned_off_or_too_big() {
+        let mut cfg = AgentConfig::new("s".into(), "t".into(), "mini".into(), "/c".into());
+        assert!(fetch_allowed(&cfg, 10).is_ok());
+        assert!(fetch_allowed(&cfg, (100 << 20) + 1).is_err());
+        cfg.uploads.enabled = false;
+        let e = fetch_allowed(&cfg, 10).unwrap_err();
+        assert!(e.to_string().contains("turned off"), "{e}");
+    }
 
     /// `deliver` over a server that answers each post with the next of `answers` (then 200);
     /// returns the outcome and when (since the start) each post was made.
