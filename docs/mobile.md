@@ -97,11 +97,21 @@ stay visible on both themes. Swipe a session row right to pin or unpin it, left 
 ### Claude profiles
 
 When the fleet's agents serve more than one Claude Code profile (see
-[fleet.md](fleet.md#profiles)), the Sessions title gets a profile chip ("Personal ▾"). It opens a
-sheet: **All profiles**, then each profile with "N need you · M working". The list, and the counts
-above it, show the chosen profile; the choice is remembered per fleet. In All, each row carries a
-small profile tag. The chip and tags are hidden when the fleet has one profile or none. Sessions
-from older agents carry no profile: they show under every filter and count in every profile. The
+[fleet.md](fleet.md#profiles)), the Sessions title gets a profile chip ("Personal ▾"). Switching is
+quick:
+
+- **Tap the chip** to flip between the last two profiles shown (Personal ↔ Work, or a profile ↔
+  All). Before there is a previous one, a tap goes to the next along All → each profile → All.
+- **Long-press the chip** for the sheet: **All profiles**, then each profile with "N need you · M
+  working".
+- **Swipe left or right on the header** (the title or the counts row, not the list, whose rows
+  swipe to pin and stop) to step along All → each profile → All, or back.
+
+A short haptic and a snackbar ("Showing Work") confirm each quick switch. Screen readers get the
+chip's tap ("Switch profile") and long press ("Choose profile") as actions. The list, and the counts
+above it, show the chosen profile; the choice, and the one before it, are remembered per fleet. In
+All, each row carries a small profile tag. The chip, the tags and the header swipe are off when the
+fleet has one profile or none. Sessions from older agents carry no profile: they show under every filter and count in every profile. The
 Sessions tab's badge counts the sessions waiting in every profile, whatever the filter.
 
 New session has a **Claude profile** picker. It defaults to the chosen profile, or with All to the

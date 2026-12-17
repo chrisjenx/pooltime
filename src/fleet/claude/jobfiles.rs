@@ -55,6 +55,20 @@ fn patch_state(
     job_id: &str,
     mut edit: impl FnMut(&mut Map<String, Value>),
 ) -> Result<()> {
+    patch_state_if(config_dir, job_id, |obj| {
+        edit(obj);
+        true
+    })
+    .map(drop)
+}
+
+/// [`patch_state`], where `edit` says whether it changed anything; the file is left untouched
+/// (not even its mtime) when it didn't. Whether it was written.
+fn patch_state_if(
+    config_dir: &Path,
+    job_id: &str,
+    mut edit: impl FnMut(&mut Map<String, Value>) -> bool,
+) -> Result<bool> {
     let file = job_dir(config_dir, job_id)?.join("state.json");
     let outcome = guarded_patch(&file, NEW_FILE_MODE, RETRIES, |current| {
         let Some(bytes) = current else {
@@ -65,12 +79,15 @@ fn patch_state(
         let Some(obj) = v.as_object_mut() else {
             bail!("{} is not a JSON object", file.display());
         };
-        edit(obj);
+        if !edit(obj) {
+            return Ok(Patch::Unchanged);
+        }
         let mut out = serde_json::to_vec_pretty(&v)?;
         out.push(b'\n');
         Ok(Patch::Write(out))
     })?;
-    finish(outcome, &file)
+    finish(outcome, &file)?;
+    Ok(outcome == WriteOutcome::Written)
 }
 
 /// Rename the session the way Claude Code's own rename does: `name`, with `nameSource: "user"`.
@@ -78,6 +95,22 @@ pub fn rename(config_dir: &Path, job_id: &str, name: &str) -> Result<()> {
     patch_state(config_dir, job_id, |obj| {
         obj.insert("name".into(), Value::String(name.to_owned()));
         obj.insert("nameSource".into(), Value::String("user".into()));
+    })
+}
+
+/// Give the session the colour `/color NAME` would (`color` in `state.json`, which the agent
+/// view tints the name with and the session's prompt bar uses), unless it already has one: a
+/// colour the user picked is never replaced. Whether it was written.
+pub fn set_color_if_unset(config_dir: &Path, job_id: &str, color: &str) -> Result<bool> {
+    patch_state_if(config_dir, job_id, |obj| {
+        let has = obj
+            .get("color")
+            .and_then(Value::as_str)
+            .is_some_and(|c| !c.is_empty() && c != "default");
+        if !has {
+            obj.insert("color".into(), Value::String(color.to_owned()));
+        }
+        !has
     })
 }
 
@@ -197,6 +230,32 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    #[test]
+    fn set_color_fills_an_unset_colour_and_never_replaces_one() {
+        for body in [
+            r#"{"name":"a"}"#,
+            r#"{"name":"a","color":null}"#,
+            r#"{"name":"a","color":""}"#,
+            r#"{"name":"a","color":"default"}"#,
+        ] {
+            let dir = config_with_state(body);
+            assert!(
+                set_color_if_unset(dir.path(), "abc", "green").unwrap(),
+                "{body}"
+            );
+            assert_eq!(state(dir.path())["color"], "green", "{body}");
+            assert_eq!(state(dir.path())["name"], "a");
+        }
+        let body = r#"{"name":"a","color":"red"}"#;
+        let dir = config_with_state(body);
+        let file = dir.path().join("jobs/abc/state.json");
+        assert!(!set_color_if_unset(dir.path(), "abc", "green").unwrap());
+        // Untouched, byte for byte.
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), body);
+        assert!(set_color_if_unset(dir.path(), "missing", "green").is_err());
+        assert!(set_color_if_unset(dir.path(), "../abc", "green").is_err());
     }
 
     #[test]
