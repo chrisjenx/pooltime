@@ -229,6 +229,17 @@ impl Limiter {
         });
     }
 
+    /// Whether `device` has had [`GLOBAL_CAP`] pushes in the last [`GLOBAL_WINDOW`]; counts
+    /// nothing (reminders look, so they never use up the budget of new pushes).
+    pub fn full(&self, device: &str, now: Instant) -> bool {
+        self.recent.get(device).is_some_and(|q| {
+            q.iter()
+                .filter(|t| now.duration_since(**t) < GLOBAL_WINDOW)
+                .count()
+                >= GLOBAL_CAP
+        })
+    }
+
     /// Forget a device (its token was dropped).
     pub fn forget(&mut self, device: &str) {
         self.recent.remove(device);
@@ -491,6 +502,22 @@ mod tests {
         assert_eq!(display_name(&s), "example/app");
         s.info.project.clear();
         assert_eq!(display_name(&s), "01234567");
+    }
+
+    #[test]
+    fn checking_the_cap_spends_none_of_it() {
+        let mut l = Limiter::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        // Reminders only look: however often, the budget for new pushes stays whole.
+        for _ in 0..100 {
+            assert!(!l.full("dev", t0));
+        }
+        for i in 0..GLOBAL_CAP {
+            assert!(l.allow("dev", &format!("s{i}"), PushEvent::NeedsInput, t0));
+        }
+        assert!(l.full("dev", t0), "at the cap");
+        assert!(!l.full("other", t0), "per device");
+        assert!(!l.full("dev", t0 + GLOBAL_WINDOW), "the window moved on");
     }
 
     #[test]

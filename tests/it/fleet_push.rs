@@ -178,7 +178,10 @@ async fn a_session_that_blocks_pushes_once_to_registered_devices() {
         )
         .await;
     assert_eq!(r.status(), 200);
-    assert_eq!(r.json::<Value>().await.unwrap(), json!({"enabled": true}));
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"enabled": true, "prefs": null})
+    );
     let r = f
         .req("GET", "/fleet/v1/push", Some(&v), None)
         .await
@@ -308,7 +311,10 @@ async fn push_off_still_stores_tokens_and_serves_android_ids() {
             Some(json!({"token": "t-1", "platform": "android"})),
         )
         .await;
-    assert_eq!(r.json::<Value>().await.unwrap(), json!({"enabled": false}));
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"enabled": false, "prefs": null})
+    );
     let r = f
         .req("GET", "/fleet/v1/push", Some(&v), None)
         .await
@@ -347,16 +353,23 @@ async fn prefs_endpoint_updates_and_validates_minutes() {
         )
         .await;
     assert_eq!(r.status(), 200);
+    // The answer echoes the settings as stored, so the app knows this server keeps them.
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["prefs"],
+        json!({"needs_input": true, "finished": false, "reminders": true, "reminder_minutes": 10})
+    );
     let p = prefs_of("new-app").unwrap();
     assert!(p.needs_input && p.reminders && !p.finished);
     assert_eq!(p.reminder_minutes, 10);
-    f.req(
-        "POST",
-        "/fleet/v1/push/register",
-        Some(&v),
-        Some(json!({"token": "old-app", "platform": "ios"})),
-    )
-    .await;
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/push/register",
+            Some(&v),
+            Some(json!({"token": "old-app", "platform": "ios"})),
+        )
+        .await;
+    assert_eq!(r.json::<Value>().await.unwrap()["prefs"], Value::Null);
     assert_eq!(prefs_of("old-app"), None);
 
     // Updating: the new settings, clamped; an old-app device becomes a new-app one.

@@ -819,7 +819,7 @@ fn valid_push_token(token: &str) -> Result<(), ApiError> {
 }
 
 /// `POST /fleet/v1/push/register`: remember this view's device token (also while pushes are off,
-/// so turning them on later needs nothing from the phone).
+/// so turning them on later needs nothing from the phone) and its settings, echoed as stored.
 async fn push_register(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -834,16 +834,16 @@ async fn push_register(
             "platform must be \"android\" or \"ios\"",
         )
     })?;
+    let prefs = req.prefs.map(PushPrefs::clamped);
     state
         .auth
-        .push_register(
-            &p,
-            &req.token,
-            platform,
-            req.prefs.map(PushPrefs::clamped).as_ref(),
-        )
+        .push_register(&p, &req.token, platform, prefs.as_ref())
         .map_err(internal)?;
-    Ok(Json(json!({ "enabled": state.push.active() })))
+    // `prefs` echoes the settings as stored (null for a device without): an app that sees them
+    // knows this server keeps them; one that does not (an older server) resends them later.
+    Ok(Json(
+        json!({ "enabled": state.push.active(), "prefs": prefs }),
+    ))
 }
 
 /// `POST /fleet/v1/push/prefs`: replace the notification settings of one of this view's devices

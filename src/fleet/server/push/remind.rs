@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use super::{PushToken, MAX_REMINDERS};
+use super::{Category, PushToken, MAX_REMINDERS};
 
 /// A session that needs input now, and since when.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,26 +31,37 @@ pub struct Reminders {
     sent: HashMap<(String, String), Sent>,
 }
 
+/// A reminder that is due: [`Reminders::sent`] counts it once it was handed to the sender.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Due {
+    pub token: String,
+    pub session_id: String,
+    since: Instant,
+    /// The count once sent.
+    count: u32,
+}
+
 impl Reminders {
-    /// The (device token, session id) pairs to remind now. A wait's k-th reminder (k = 1..3) is
-    /// due at `since + k × interval`, with the device's current interval (so a settings change
-    /// applies on the next tick). When several thresholds have passed since the last tick (the
+    /// The reminders to send now, at most one per (device, session). A wait's k-th reminder
+    /// (k = 1..3) is due at `since + k × interval`, with the device's current interval (so a
+    /// settings change applies on the next tick). Nothing counts until [`Reminders::sent`]: one
+    /// held back (a backoff, a full per-device cap) is due again on the next tick, so it is
+    /// delayed, not lost. When several thresholds have passed since the last one sent (the
     /// interval was shortened, reminders were switched back on, the session came back after its
-    /// machine was gone) only one reminder is sent and the ones missed count as sent: never a
-    /// burst. A wait with an unknown start ([`Wait::baseline`]) gets at most one. A session that
-    /// no longer waits, or waits anew, starts from zero; a device without reminders gets none.
-    pub fn due(
-        &mut self,
-        now: Instant,
-        waiting: &[Wait],
-        devices: &[PushToken],
-    ) -> Vec<(String, String)> {
+    /// machine was gone, the reminder was held back) only one reminder is sent and the ones
+    /// missed count as sent: never a burst. A wait with an unknown start ([`Wait::baseline`])
+    /// gets at most one. A session that no longer waits, or waits anew, starts from zero; a
+    /// device without reminders, or with Needs you off, gets none.
+    pub fn due(&mut self, now: Instant, waiting: &[Wait], devices: &[PushToken]) -> Vec<Due> {
         let mut out = Vec::new();
         let mut live = HashSet::new();
         for w in waiting {
             for d in devices {
                 let key = (d.token.clone(), w.session_id.clone());
                 live.insert(key.clone());
+                if !d.wants(Category::Reminder) {
+                    continue;
+                }
                 let Some(every) = d.prefs.and_then(|p| p.reminder_every()) else {
                     continue;
                 };
@@ -72,13 +83,28 @@ impl Reminders {
                     / every.as_secs().max(1))
                 .min(u64::from(MAX_REMINDERS)) as u32;
                 if passed > s.count {
-                    s.count = if w.baseline { cap } else { passed };
-                    out.push(key);
+                    out.push(Due {
+                        token: key.0,
+                        session_id: key.1,
+                        since: w.since,
+                        count: if w.baseline { cap } else { passed },
+                    });
                 }
             }
         }
         self.sent.retain(|k, _| live.contains(k));
         out
+    }
+
+    /// Count `due` as sent (it was handed to the sender), unless its wait has ended since.
+    pub fn sent(&mut self, due: &Due) {
+        if let Some(s) = self
+            .sent
+            .get_mut(&(due.token.clone(), due.session_id.clone()))
+            .filter(|s| s.since == due.since)
+        {
+            s.count = s.count.max(due.count);
+        }
     }
 }
 
@@ -127,8 +153,9 @@ mod tests {
         let mut fired = Vec::new();
         let mut s = from * 60;
         while s <= to * 60 {
-            for (token, _) in r.due(t0 + Duration::from_secs(s), waiting, devices) {
-                fired.push((s / 60, token));
+            for d in r.due(t0 + Duration::from_secs(s), waiting, devices) {
+                r.sent(&d);
+                fired.push((s / 60, d.token));
             }
             s += 10;
         }
@@ -266,5 +293,47 @@ mod tests {
             [(60, "on".to_string()), (60, "on".to_string())],
             "both sessions, only the device that wants them"
         );
+    }
+
+    #[test]
+    fn needs_you_off_sends_no_reminders() {
+        let t0 = Instant::now();
+        let w = [wait("s1", t0)];
+        let deaf = PushPrefs {
+            needs_input: false,
+            ..PushPrefs::default()
+        };
+        let mut r = Reminders::default();
+        let d = [device("deaf", Some(deaf)), device("on", Some(every(15)))];
+        let fired = run(&mut r, t0, 0, 120, &w, &d);
+        assert!(fired.iter().all(|(_, t)| t == "on"), "{fired:?}");
+        assert_eq!(at(&fired), [15, 30, 45]);
+    }
+
+    #[test]
+    fn a_blocked_reminder_is_delayed_not_lost() {
+        let t0 = Instant::now();
+        let w = [wait("s1", t0)];
+        let d = [device("phone", Some(PushPrefs::default()))];
+        let mut r = Reminders::default();
+        // Due at 15, but held back (backoff, a full cap) until minute 17: it is due on every
+        // tick meanwhile, once per tick, and counts only when it is handed over.
+        let mut held = 0;
+        let mut s = 0;
+        while s < 17 * 60 {
+            let due = r.due(t0 + Duration::from_secs(s), &w, &d);
+            assert!(due.len() <= 1, "never a burst");
+            held += due.len();
+            s += 10;
+        }
+        assert_eq!(held, 6 * 2, "every tick from 15:00 to 16:50");
+        assert_eq!(at(&run(&mut r, t0, 17, 120, &w, &d)), [17, 30, 45]);
+        // Held back past the next threshold: one catch-up when it goes through (the threshold
+        // passed meanwhile counts, as with any catch-up), then the schedule goes on.
+        let mut r = Reminders::default();
+        for s in (0..=35 * 60).step_by(10) {
+            r.due(t0 + Duration::from_secs(s), &w, &d);
+        }
+        assert_eq!(at(&run(&mut r, t0, 36, 120, &w, &d)), [36, 45]);
     }
 }

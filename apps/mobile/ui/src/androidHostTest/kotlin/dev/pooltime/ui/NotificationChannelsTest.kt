@@ -61,4 +61,27 @@ class NotificationChannelsTest {
         n.clearAllBut(emptySet())
         assertTrue(manager.activeNotifications.isEmpty())
     }
+
+    @Test
+    fun the_summary_never_alerts_only_its_children_do() {
+        val n = AndroidNotifier(app)
+        n.waiting(WaitingAlert("s1", "fix-login", "Which database?"))
+        n.waiting(WaitingAlert("s2", "docs", "Approve?"))
+        n.waiting(WaitingAlert("s3", "infra", "Deploy?"))
+        val (summaries, children) = manager.activeNotifications.partition { it.tag == AndroidNotifier.SUMMARY_TAG }
+        val summary = summaries.single().notification
+        // Re-posted on each change (and on every clear) in a high-importance channel: silent.
+        assertEquals(android.app.Notification.GROUP_ALERT_CHILDREN, summary.groupAlertBehavior)
+        assertTrue(summary.flags and android.app.Notification.FLAG_ONLY_ALERT_ONCE != 0)
+        // Each new question alerts once, by itself; the summary posted with it does not.
+        assertEquals(3, children.size)
+        for (c in children) assertEquals(android.app.Notification.GROUP_ALERT_CHILDREN, c.notification.groupAlertBehavior)
+
+        // Clearing one re-posts the summary over the other two: still silent.
+        n.clear("s1")
+        val again = manager.activeNotifications.single { it.tag == AndroidNotifier.SUMMARY_TAG }.notification
+        assertEquals("2 sessions need you", again.extras.getString("android.title"))
+        assertEquals(android.app.Notification.GROUP_ALERT_CHILDREN, again.groupAlertBehavior)
+        assertTrue(again.flags and android.app.Notification.FLAG_ONLY_ALERT_ONCE != 0)
+    }
 }

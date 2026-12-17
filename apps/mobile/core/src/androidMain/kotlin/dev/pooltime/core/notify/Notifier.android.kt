@@ -58,12 +58,18 @@ class AndroidNotifier(private val context: Context) : Notifier {
             .setPublicVersion(public)
             .setAutoCancel(true)
             .setGroup(category.key)
+            // The question alerts; the summary posted with it does not (see [summarize]).
+            .setGroupAlertBehavior(android.app.Notification.GROUP_ALERT_CHILDREN)
             .build()
         manager.notify(alert.sessionId, ID, n)
         summarize(category)
     }
 
-    /** The group's summary, counting its notifications; none (or gone) below two. */
+    /**
+     * The group's summary, counting its notifications; none (or gone) below two. It is re-posted on
+     * every change (each clear, too) in the category's channel, which may be high importance: it
+     * never alerts itself (only once, and only its children alert), so a new question alerts once.
+     */
     private fun summarize(category: NotifyCategory) {
         val n = shown().count { it.tag != SUMMARY_TAG && it.notification.group == category.key }
         if (n < 2) {
@@ -75,6 +81,8 @@ class AndroidNotifier(private val context: Context) : Notifier {
             .setContentTitle(summaryText(category, n))
             .setGroup(category.key)
             .setGroupSummary(true)
+            .setGroupAlertBehavior(android.app.Notification.GROUP_ALERT_CHILDREN)
+            .setOnlyAlertOnce(true)
             .setAutoCancel(true)
             .build()
         manager.notify(SUMMARY_TAG, category.ordinal, summary)

@@ -66,7 +66,7 @@ fun NotificationSettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = koinV
 
 /**
  * The settings themselves: Needs you and Finished on or off, the reminder interval (Off, or 5 to 60
- * minutes), and a way to the system's per-category sound and importance. [on] is the main
+ * minutes; disabled while Needs you is off), and a way to the system's per-category sound and importance. [on] is the main
  * Notifications switch; with it off everything here is disabled. [pushed]: the fleet server sends
  * this phone pushes, so reminders and Finished work while the app is closed.
  */
@@ -102,7 +102,13 @@ fun NotificationSettingsContent(
     Gap(24)
     SectionLabel("Reminders")
     Gap(4)
-    hint("While a session still waits for you, remind me every … minutes (at most 3 times).")
+    // Reminders are of what Needs you announces: nothing to remind of with it off (the server
+    // sends none either).
+    val reminding = on && prefs.needsInput
+    hint(
+        if (on && !prefs.needsInput) "Reminders follow Needs you: switch it on for them."
+        else "While a session still waits for you, remind me every … minutes (at most 3 times).",
+    )
     Gap(8)
     val options: List<Int?> = listOf(null) + NotificationPrefs.INTERVALS
     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
@@ -110,7 +116,7 @@ fun NotificationSettingsContent(
             SegmentedButton(
                 selected = prefs.interval == m,
                 onClick = { onChange(prefs.withInterval(m)) },
-                enabled = on,
+                enabled = reminding,
                 shape = SegmentedButtonDefaults.itemShape(i, options.size),
                 icon = {},
                 modifier = Modifier.testTag(intervalTag(m)),

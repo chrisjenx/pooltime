@@ -5,12 +5,18 @@
 - Notifications: the phone app has **Settings > Notifications**. Needs you and Finished can each be
   switched off, and a session that still waits after you were told gets reminders every 5, 10, 15
   (default), 30 or 60 minutes, at most three, until you answer (sent by the fleet server, so they
-  arrive with the app closed). Each kind is its own category: on Android a notification channel
-  (Needs you and Reminders loud, Finished quiet with no sound or banner, System for tests), whose
-  sound and importance "Sound & priority…" opens; on iOS an interruption level (Finished passive)
-  and a thread. Notifications stack per category. The fleet server keeps each phone's choice with
-  its push registration (new `POST /fleet/v1/push/prefs`) and sends it only what it asked for; a
-  phone with an older app keeps getting everything as before, without reminders.
+  arrive with the app closed). Reminders come only while Needs you is on (the app disables their
+  row otherwise); one held back by a push backoff or a phone's full per-device cap is sent later,
+  not dropped, and reminders do not count toward that cap, so they never use up what new
+  questions need. Each kind is its own category: on Android a notification channel (Needs you and
+  Reminders loud, Finished quiet with no sound or banner, System for tests), whose sound and
+  importance "Sound & priority…" opens; on iOS an interruption level (Finished passive) and a
+  thread. Notifications stack per category (the summary itself never sounds). The fleet server
+  keeps each phone's choice with its push registration (new `POST /fleet/v1/push/prefs`; the
+  `push/register` answer echoes it) and sends it only what it asked for; a phone with an older app
+  keeps getting everything as before, without reminders. The app counts its settings as sent only
+  once the server echoed or accepted them, so an app updated before its server sends them again
+  once the server is.
 - Phone app: a slash command or skill you ran (`/deploy ticket-1`) shows as its command chip, not as
   the `<command-message>`/`<command-name>`/`<command-args>` tags Claude Code now records for it as
   typed by you; anything else you type still shows verbatim. A local command's output loses its

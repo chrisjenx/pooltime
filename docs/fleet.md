@@ -817,13 +817,15 @@ reminders.
 whenever they change (Settings > Notifications): Needs you, Finished and Reminders on or off, and
 the reminder interval (5, 10, 15, 30 or 60 minutes; other values move up to the next one, at most
 60). Each device gets only the categories it asked for. While a session still needs input, a
-device with reminders on gets a reminder ("fix-login still needs your input", or "A session still
+device with Needs you and Reminders on gets a reminder ("fix-login still needs your input", or "A session still
 needs your input") at `interval`, `2 × interval` and `3 × interval` after the wait started, then
 no more; answering stops them, and a new wait starts over. A changed interval applies from the
 next check (about every second); when it makes several reminders due at once, one is sent.
 Reminders follow `needs_input` in `events`. What has been sent is kept in memory: a session
-already waiting when the server (re)starts gets at most one reminder, never a burst. The
-per-device limits above apply to reminders too.
+already waiting when the server (re)starts gets at most one reminder, never a burst. Reminders
+wait out a backoff and a device's full cap (20 in ten minutes) but do not count toward that cap,
+so they never use up what new questions need; one held back is sent on a later check, not
+dropped, and only reminders sent count toward the three.
 
 **Routes** (view or admin token; machine tokens get 403; errors are `{"error": "..."}`):
 
@@ -836,8 +838,10 @@ per-device limits above apply to reminders too.
   "prefs": {...}}` (or `"ios"`): stores the device token, also while pushes are off (turning them
   on later needs nothing from the phone). `prefs` is optional: `{"needs_input": true, "finished":
   true, "reminders": true, "reminder_minutes": 15}` (missing fields take these defaults); without
-  it the device is a legacy one (see Categories). Answers `{"enabled": bool}`. Tokens are 1 to
-  4096 printable ASCII characters; a view keeps its 10 newest.
+  it the device is a legacy one (see Categories). Answers `{"enabled": bool, "prefs": {...} or
+  null}`, `prefs` as stored (the app marks its settings as sent only when they come back: an
+  older server answers without them and ignores them). Tokens are 1 to 4096 printable ASCII
+  characters; a view keeps its 10 newest.
 - `POST /fleet/v1/push/prefs` `{"token": "...", "prefs": {...}}`: replaces the notification
   settings of one of this view's devices. Answers `{"prefs": {...}}` as stored (the interval
   moved to an offered one); 404 when this view registered no such token.

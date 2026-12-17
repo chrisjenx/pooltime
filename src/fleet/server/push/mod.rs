@@ -221,7 +221,8 @@ impl PushToken {
             (None, _) => true,
             (Some(p), Category::NeedsInput) => p.needs_input,
             (Some(p), Category::Finished) => p.finished,
-            (Some(p), Category::Reminder) => p.reminders,
+            // Reminders are of what Needs you announces: off with it.
+            (Some(p), Category::Reminder) => p.reminders && p.needs_input,
         }
     }
 }
@@ -571,23 +572,24 @@ async fn remind(
         }
     };
     let only: Vec<Wait> = waits.iter().map(|(w, _)| w.clone()).collect();
-    for (token, session) in reminders.due(Instant::now(), &only, &devices) {
+    for due in reminders.due(Instant::now(), &only, &devices) {
         let (Some(device), Some((_, t))) = (
-            devices.iter().find(|d| d.token == token),
-            waits.iter().find(|(w, _)| w.session_id == session),
+            devices.iter().find(|d| d.token == due.token),
+            waits.iter().find(|(w, _)| w.session_id == due.session_id),
         ) else {
             continue;
         };
-        if dispatcher.backing_off()
-            || !limiter.allow(&token, &session, PushEvent::Reminder, Instant::now())
-        {
+        // Reminders wait out a backoff and a device's full cap, but do not count toward that cap:
+        // it stays for new questions. Held back, a reminder is due again on the next tick.
+        if dispatcher.backing_off() || limiter.full(&due.token, Instant::now()) {
             tally.skipped += 1;
             continue;
         }
         let notice = Notice::of(t, cfg.include_names, profiles);
         let o = dispatcher.send(auth, &notice, device).await;
+        reminders.sent(&due);
         if o == Outcome::Unregistered {
-            limiter.forget(&token);
+            limiter.forget(&due.token);
         }
         count(&mut tally, &o);
     }
@@ -909,11 +911,16 @@ mod tests {
             needs_input: false,
             ..PushPrefs::default()
         };
+        let deaf = PushPrefs {
+            needs_input: false,
+            ..PushPrefs::default()
+        };
         let devices = [
             device("loud", Some(PushPrefs::default())),
             device("quiet", Some(quiet)),
             device("legacy", None),
             device("calm", Some(no_reminders)),
+            device("deaf", Some(deaf)),
         ];
         let to = |c: Category| -> Vec<&str> {
             devices
@@ -922,14 +929,17 @@ mod tests {
                 .map(|d| d.token.as_str())
                 .collect()
         };
-        assert_eq!(to(Category::Finished), ["loud", "legacy", "calm"]);
+        assert_eq!(to(Category::Finished), ["loud", "legacy", "calm", "deaf"]);
         assert_eq!(to(Category::NeedsInput), ["loud", "quiet", "legacy"]);
         assert_eq!(
             to(Category::Reminder),
             ["loud", "quiet"],
-            "an old app gets no reminders"
+            "an old app gets no reminders, nor one with Needs you off"
         );
-        assert_eq!(to(Category::System), ["loud", "quiet", "legacy", "calm"]);
+        assert_eq!(
+            to(Category::System),
+            ["loud", "quiet", "legacy", "calm", "deaf"]
+        );
     }
 
     #[test]

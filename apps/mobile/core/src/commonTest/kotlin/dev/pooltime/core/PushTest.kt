@@ -23,6 +23,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -38,6 +39,9 @@ class PushTest {
     private var registeredOnServer = 0
     private var pushRoute = true
     private var prefsRoute = true
+
+    /** A server that keeps notification settings echoes them from `push/register`; an older one does not. */
+    private var echoPrefs = true
 
     private class FakeProvider(var token: String?) : PushProvider {
         var asked: PushConfig? = null
@@ -61,7 +65,8 @@ class PushTest {
                     }
                 "/fleet/v1/push/register" -> {
                     registeredOnServer++
-                    respond("""{"enabled":$enabled}""", HttpStatusCode.OK, json)
+                    val sent = FleetJson.parseToJsonElement(body).jsonObject["prefs"]
+                    respond(if (echoPrefs) """{"enabled":$enabled,"prefs":${sent ?: "null"}}""" else """{"enabled":$enabled}""", HttpStatusCode.OK, json)
                 }
                 "/fleet/v1/push/prefs" ->
                     if (prefsRoute) {
@@ -230,6 +235,48 @@ class PushTest {
         assertTrue(calls[1].startsWith("POST /fleet/v1/push/prefs"))
         assertTrue(calls[2].startsWith("POST /fleet/v1/push/register") && calls[2].contains(""""finished":false"""))
         assertEquals(PushStatus.Registered, reg.status.value)
+    }
+
+    @Test
+    fun an_older_server_that_ignores_prefs_gets_them_once_it_keeps_them() = runTest {
+        // A server from before notification settings: registers the token, ignores prefs, has no
+        // `push/prefs`. Push still works; the settings are not marked as sent.
+        echoPrefs = false
+        prefsRoute = false
+        val (conn, settings, prefs) = setup()
+        val reg = PushRegistrar(conn, settings, prefs, FakeProvider("tok-1"), backgroundScope, MutableStateFlow(null))
+        reg.sync()
+        assertEquals(PushStatus.Registered, reg.status.value)
+        assertEquals(listOf("GET /fleet/v1/push", """POST /fleet/v1/push/register $REG"""), calls)
+        calls.clear()
+        reg.sync()
+        assertEquals(PushStatus.Registered, reg.status.value)
+        assertEquals(listOf("GET /fleet/v1/push", """POST /fleet/v1/push/prefs {"token":"tok-1","prefs":{"needs_input":true,"finished":true,"reminders":true,"reminder_minutes":15}}""", """POST /fleet/v1/push/register $REG"""), calls)
+        // The server upgrades (its row still has no prefs): the next sync sends them, then not again.
+        echoPrefs = true
+        prefsRoute = true
+        calls.clear()
+        reg.sync()
+        assertEquals(listOf("GET /fleet/v1/push", """POST /fleet/v1/push/prefs {"token":"tok-1","prefs":{"needs_input":true,"finished":true,"reminders":true,"reminder_minutes":15}}"""), calls)
+        calls.clear()
+        reg.sync()
+        assertEquals(listOf("GET /fleet/v1/push"), calls)
+    }
+
+    @Test
+    fun a_register_that_echoes_prefs_marks_them_sent() = runTest {
+        val (conn, settings, prefs) = setup()
+        val reg = PushRegistrar(conn, settings, prefs, FakeProvider("tok-1"), backgroundScope, MutableStateFlow(null))
+        reg.sync()
+        calls.clear()
+        // The 404 fallback re-registers; an upgraded server echoes, so nothing more is sent after.
+        prefsRoute = false
+        settings.setNotify(NotificationPrefs(finished = false))
+        reg.sync()
+        prefsRoute = true
+        calls.clear()
+        reg.sync()
+        assertEquals(listOf("GET /fleet/v1/push"), calls)
     }
 
     @Test

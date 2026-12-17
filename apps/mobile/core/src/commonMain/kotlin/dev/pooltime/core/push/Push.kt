@@ -149,19 +149,22 @@ class PushRegistrar(
             if (registered() != server to token || config.registered == 0) {
                 // A token registered elsewhere (another server, or before a rotation) is replaced.
                 registered()?.let { (srv, old) -> if (srv == server && old != token) runCatching { api.pushUnregister(old) } }
-                api.pushRegister(token, provider.platform, notify)
+                val kept = api.pushRegister(token, provider.platform, notify)
                 prefs.set(KEY, "$server\n$token")
-                prefs.set(SENT, sent)
+                prefs.set(SENT, if (kept) sent else null)
             } else if (prefs.get(SENT) != sent) {
-                // Settings changed (or were never sent: an app upgraded from before them).
-                try {
+                // Settings changed (or were never kept: an app upgraded from before them, or a
+                // server from before them, which may have been upgraded since).
+                val kept = try {
                     api.pushPrefs(token, notify)
+                    true
                 } catch (e: ApiError.Server) {
                     if (e.status != 404) throw e
-                    // The server does not know this device after all: register it afresh.
+                    // The server does not know this device after all (or has no `push/prefs`):
+                    // register it afresh.
                     api.pushRegister(token, provider.platform, notify)
                 }
-                prefs.set(SENT, sent)
+                prefs.set(SENT, if (kept) sent else null)
             }
             _status.value = if (config.enabled) PushStatus.Registered else PushStatus.ServerOff
         } catch (e: CancellationException) {
@@ -188,7 +191,10 @@ class PushRegistrar(
     private companion object {
         const val KEY = "push.registered"
 
-        /** The notification settings the server last accepted for this device. */
+        /**
+         * The notification settings the server last kept for this device: set only when `push/prefs`
+         * answered 200 or `push/register` echoed them (a server that ignores them never marks them).
+         */
         const val SENT = "push.prefs"
     }
 }

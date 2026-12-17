@@ -5,6 +5,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
@@ -71,6 +73,19 @@ class NotificationSettingsTest {
         rule.onNodeWithTag(notifyToggleTag("finished")).assertIsOff()
         rule.onNodeWithTag(notifyToggleTag("needs_input")).performClick()
         assertEquals(NotificationPrefs(needsInput = false, finished = false), prefs)
+    }
+
+    @Test
+    fun reminders_are_disabled_while_needs_you_is_off() {
+        show()
+        rule.onNodeWithTag(intervalTag(15)).assertIsEnabled()
+        rule.onNodeWithTag(notifyToggleTag("needs_input")).performClick()
+        rule.waitForIdle()
+        for (m in listOf(null) + NotificationPrefs.INTERVALS) rule.onNodeWithTag(intervalTag(m)).assertIsNotEnabled()
+        rule.onNodeWithText("Reminders follow Needs you: switch it on for them.").assertIsDisplayed()
+        rule.onNodeWithTag(notifyToggleTag("needs_input")).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag(intervalTag(15)).assertIsEnabled()
     }
 
     @Test
