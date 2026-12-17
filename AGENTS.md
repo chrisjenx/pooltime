@@ -142,7 +142,7 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
    changelog lines, or to fix a merged title, put the replacement messages in its description
    between `BEGIN_COMMIT_OVERRIDE` and `END_COMMIT_OVERRIDE` (one conventional message per paragraph).
 2. On every push to `main`, `.github/workflows/release.yml` (job `release-please`) opens or updates the
-   release PR, `chore: release X.Y.Z`: the version in every workspace `Cargo.toml` and `Cargo.lock`
+   release PR, `chore(main): release X.Y.Z`: the version in every workspace `Cargo.toml` and `Cargo.lock`
    and a new `CHANGELOG.md` section at the top.
 3. Merging the release PR is the release: the next run creates the tag `vX.Y.Z` and a draft GitHub
    release with that section as its notes, builds the four targets from the tag, uploads them with

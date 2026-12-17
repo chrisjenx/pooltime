@@ -2,7 +2,7 @@ name: Release
 
 # Releases are cut by release-please (release-please-config.json, .release-please-manifest.json).
 #
-# release-please  on every push to main, opens or updates the release PR ("chore: release X.Y.Z"):
+# release-please  on every push to main, opens or updates the release PR ("chore(main): release X.Y.Z"):
 #                 it bumps the version in every workspace Cargo.toml and Cargo.lock and adds the
 #                 CHANGELOG.md section generated from the conventional commit titles since the last
 #                 release. Merging that PR makes the next run create the tag vX.Y.Z (at the merge
