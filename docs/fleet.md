@@ -1423,9 +1423,12 @@ A running agent picks the setting up within a few seconds.
 
 Repos without a GitHub origin take no part in memory or repo-file sharing.
 
-**Kept per machine:** `env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY`
-and `apiKeyHelper` never go into the share; each machine keeps its own values in its
-`settings.json`.
+**Kept per machine:** credentials and endpoints (`env.ANTHROPIC_BASE_URL`,
+`env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY`, `env.ANTHROPIC_CUSTOM_HEADERS`,
+`env.CLAUDE_CODE_OAUTH_TOKEN`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
+`otelHeadersHelper`) never go into the share; each machine keeps its own values in its
+`settings.json`. `[share] machine_keys` in `agent.toml` adds more keys to that list; it can never
+remove these.
 
 **Home paths:** in shared copies the home directory (`/Users/me`, `/home/me`) is replaced by a
 marker and filled back in on each machine, so paths fit every machine.
