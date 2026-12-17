@@ -189,6 +189,66 @@ async fn join_report_and_sessions_are_visible_to_a_view() {
 }
 
 #[tokio::test]
+async fn whoami_names_the_token_and_the_profiles_other_machines_serve() {
+    let f = start(Settings::default()).await;
+    let a = f.join(Role::Machine, "a").await;
+    let b = f.join(Role::Machine, "b").await;
+    let view = f.join(Role::View, "laptop").await;
+    let with = |name: &str, ids: &[&str]| {
+        let mut r = machine(name, &[], 0);
+        r.profiles = ids
+            .iter()
+            .map(|id| pooltime::fleet::proto::ProfileInfo {
+                id: id.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        r
+    };
+    assert_eq!(
+        f.report(&a, &with("a", &["claude-work", "only-a"]))
+            .await
+            .status(),
+        204
+    );
+    assert_eq!(
+        f.report(&b, &with("b", &["claude-personal", "claude-work"]))
+            .await
+            .status(),
+        204
+    );
+    let path = "/fleet/v1/whoami";
+    let v: Value = f
+        .req("GET", path, Some(&a), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["name"], "a");
+    assert_eq!(v["role"], "machine");
+    assert_eq!(
+        v["fleet_profiles"],
+        json!(["claude-personal", "claude-work"])
+    );
+    let v: Value = f
+        .req("GET", path, Some(&view), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["role"], "view");
+    assert_eq!(
+        v["fleet_profiles"],
+        json!(["claude-personal", "claude-work", "only-a"])
+    );
+    assert_eq!(f.req("GET", path, None, None).await.status(), 401);
+    assert_eq!(
+        f.req("GET", path, Some("ptf_nope"), None).await.status(),
+        401
+    );
+}
+
+#[tokio::test]
 async fn resources_and_version_reach_the_snapshot() {
     let f = start(Settings::default()).await;
     let m = f.join(Role::Machine, "mini").await;

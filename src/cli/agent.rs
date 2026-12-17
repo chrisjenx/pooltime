@@ -72,7 +72,23 @@ pub enum AgentCmd {
         /// (`.ssh`, `.config`, `.claude*`, …) are refused.
         #[arg(long = "share-hidden", value_name = "DIR")]
         share_hidden: Vec<String>,
+        /// Also mark the `--repo` repos trusted in Claude Code (as `pooltime agent trust`).
+        #[arg(long, requires = "repos")]
+        trust: bool,
     },
+    /// Mark repos trusted in Claude Code, in every profile the agent serves: a session refuses
+    /// to start in a folder whose trust prompt nobody accepted.
+    Trust {
+        /// Repo names (from `agent set --repo` or a repo root) or folders.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        repos: Vec<String>,
+        /// Every repo the agent offers by name (`--repo`).
+        #[arg(long)]
+        all: bool,
+    },
+    /// Check this machine's agent: its settings, the fleet server and its token, `claude`, each
+    /// repo's trust, inference, and the profile against the fleet's. Exit 1 on any ✗.
+    Doctor,
     /// Remove merged, clean, pushed worktrees idle past `[cleanup] worktree_idle_hours` and trim
     /// configured caches over their cap, once, now.
     Cleanup {
@@ -404,8 +420,10 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             probe,
             profiles,
             share_hidden,
+            trust,
         } => {
             let mut cfg = AgentConfig::load(&dir)?;
+            let new_repos: Vec<String> = repos.iter().map(|(n, _)| n.clone()).collect();
             if let Some(c) = claude {
                 let argv = split_command(&c);
                 if argv.is_empty() {
@@ -452,7 +470,59 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             if sharing {
                 println!("{}", describe_share_hidden(&cfg));
             }
+            if !new_repos.is_empty() {
+                let home = crate::config::home_dir().unwrap_or_default();
+                let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+                let named = new_repos
+                    .iter()
+                    .map(|n| agent::trust::resolve_repo(&cfg, n))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                if trust {
+                    for line in agent::trust::trust_repos(&cfg, &named, &home, env_dir)? {
+                        println!("{line}");
+                    }
+                } else {
+                    for name in agent::trust::untrusted(&cfg, &named, &home, env_dir) {
+                        println!("not trusted yet in Claude Code: pooltime agent trust {name}");
+                    }
+                }
+            }
             Ok(0)
+        }
+        AgentCmd::Trust { repos, all } => {
+            let cfg = AgentConfig::load(&dir)?;
+            let names: Vec<String> = if all {
+                cfg.repos.keys().cloned().collect()
+            } else {
+                repos
+            };
+            if names.is_empty() {
+                bail!("no repos: add them with `pooltime agent set --repo NAME=PATH`");
+            }
+            let named = names
+                .iter()
+                .map(|n| agent::trust::resolve_repo(&cfg, n))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let home = crate::config::home_dir().unwrap_or_default();
+            let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+            for line in agent::trust::trust_repos(&cfg, &named, &home, env_dir)? {
+                println!("{line}");
+            }
+            Ok(0)
+        }
+        AgentCmd::Doctor => {
+            let cfg = match AgentConfig::load(&dir) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("✗ agent.toml: {e:#}");
+                    return Ok(1);
+                }
+            };
+            let report = agent::doctor::run(&cfg).await;
+            for line in &report.lines {
+                println!("{line}");
+            }
+            Ok(if report.failed() { 1 } else { 0 })
         }
         AgentCmd::Cleanup { dry_run } => {
             init_logging();

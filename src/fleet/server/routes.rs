@@ -81,6 +81,7 @@ pub fn router(state: Shared) -> Router {
     Router::new()
         .route("/fleet/v1/join", post(join))
         .route("/fleet/v1/report", post(report))
+        .route("/fleet/v1/whoami", get(whoami))
         .route("/fleet/v1/commands", get(poll_commands))
         .route(
             "/fleet/v1/commands/{id}/result",
@@ -161,14 +162,19 @@ async fn version_gate(req: Request, next: Next) -> Response {
     resp
 }
 
+/// The principal behind the request's token, whatever its role.
+pub(super) fn authenticate(state: &FleetState, headers: &HeaderMap) -> Result<Principal, ApiError> {
+    bearer_of(headers)
+        .and_then(|t| state.auth.verify(t))
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "missing or invalid token"))
+}
+
 pub(super) fn authorize(
     state: &FleetState,
     headers: &HeaderMap,
     needed: Role,
 ) -> Result<Principal, ApiError> {
-    let principal = bearer_of(headers)
-        .and_then(|t| state.auth.verify(t))
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "missing or invalid token"))?;
+    let principal = authenticate(state, headers)?;
     if principal.role.allows(needed) {
         Ok(principal)
     } else {
@@ -223,6 +229,29 @@ async fn join(
         inference_url,
         proxy_key,
     }))
+}
+
+/// `GET /fleet/v1/whoami` (any token): who the token is, and the Claude Code profile ids the
+/// other machines serve, so a machine can check its own profile groups with theirs.
+async fn whoami(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let p = authenticate(&state, &headers)?;
+    let mut ids: Vec<String> = state
+        .snapshot()
+        .machines
+        .into_iter()
+        .filter(|m| m.name != p.name)
+        .flat_map(|m| m.profiles.into_iter().map(|pr| pr.id))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(Json(json!({
+        "name": p.name,
+        "role": p.role,
+        "fleet_profiles": ids,
+    })))
 }
 
 /// Record a machine's report. With the assistant off the answer is `204` as ever; with it on,

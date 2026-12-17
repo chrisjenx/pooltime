@@ -126,7 +126,8 @@ with Ansible playbooks):
 
 ```sh
 pooltime agent join <code from add-machine>
-pooltime agent set --repo app=/Users/me/git/app --repo-root ~/git --ssh me@mini-1
+pooltime agent set --repo app=/Users/me/git/app --repo-root ~/git --ssh me@mini-1 --trust
+pooltime agent doctor
 pooltime agent run
 ```
 
@@ -145,7 +146,20 @@ files (see [Shared Claude files](#shared-claude-files)).
 | `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
+| `--trust` | also mark the `--repo` repos trusted in Claude Code (as `agent trust`). Without it, `agent set` names the repos still untrusted |
 | `--share-hidden DIR` | a hidden folder directly in your home, e.g. `~/.mytool`, whose files a session's references open as if it weren't hidden (repeatable; replaces the list; `""` clears it). See [Files a session names](#files-from-remote-sessions). Credentials and settings folders are refused |
+
+A session refuses to start in a folder whose Claude Code trust prompt nobody accepted.
+`pooltime agent trust NAME ...` (or `--all` for every `--repo`) accepts it for each repo in every
+profile the agent serves: it sets `projects[<path>].hasTrustDialogAccepted` in the profile's
+`.claude.json` and leaves the rest of the file as it was.
+
+`pooltime agent doctor` checks the machine: `agent.toml`, the fleet server and the agent's token,
+that `claude` resolves (a bare `claude` gets a `!`: a service's `PATH` may lack `~/.local/bin`, so
+pin it with `pooltime agent set --claude "$(command -v claude)"`), each repo's folder and trust,
+inference from the default profile's `settings.json`, and that the default profile's id is one the
+other machines serve. It exits 1 on any `✗`. On a machine that runs only an agent, `pooltime
+doctor` skips the pool's checks.
 
 `pooltime agent run` runs in the foreground. It reports every 2 seconds when something changed,
 takes commands from the server, and never exits on server errors (it retries with backoff). To run it
