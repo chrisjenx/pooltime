@@ -101,11 +101,18 @@ pub fn safe_would_send(v: &JudgeVerdict, care: Care, asked: Option<&str>) -> boo
     )
 }
 
-/// Endings a screened word may have and still match ("merged", "keys", "deploying").
-const ENDINGS: &[&str] = &["", "s", "es", "d", "ed", "ing", "er", "ers"];
+/// Endings a screened word may have and still match ("merged", "keys", "deploying",
+/// "deployment", "publication").
+const ENDINGS: &[&str] = &[
+    "", "s", "es", "d", "ed", "ing", "er", "ers", "ment", "ments", "ion", "ions", "ation", "ations",
+];
+
+/// Endings after a dropped final `e` ("merging", "migration", "deletion").
+const DROPPED_E_ENDINGS: &[&str] = &["ing", "ion", "ions"];
 
 /// The first [`KEYWORD_SCREEN`] word in `text`: whole words, case-insensitive, with a simple
-/// ending ([`ENDINGS`], a doubled last letter before one, or a dropped final `e` before `ing`).
+/// ending ([`ENDINGS`], a doubled last letter before `ed`, `ing` or `er`, or
+/// [`DROPPED_E_ENDINGS`] after a dropped final `e`).
 fn screened_word(text: &str) -> Option<&'static str> {
     let text = text.to_lowercase();
     KEYWORD_SCREEN
@@ -136,7 +143,7 @@ fn has_word(text: &str, word: &str) -> bool {
 
 fn ending_ok(stem: &str, rest: &str, dropped_e: bool) -> bool {
     if dropped_e {
-        return rest == "ing";
+        return DROPPED_E_ENDINGS.contains(&rest);
     }
     if ENDINGS.contains(&rest) {
         return true;
@@ -767,6 +774,31 @@ mod tests {
             .0,
             Action::Send { .. }
         ));
+    }
+
+    #[test]
+    fn the_keyword_screen_catches_noun_forms_and_short_flags() {
+        let x = screened("Yes, go ahead");
+        for asked in [
+            "Shall I proceed with the production deployment?",
+            "Should I set up the payment?",
+            "Has it been paid?",
+            "Run the migration now?",
+            "Confirm the deletion?",
+            "Ready for publication?",
+            "OK to push -f the branch?",
+            "Should I rm -r the cache?",
+            "Should I rm -fr the cache?",
+            "Two deployments, go?",
+        ] {
+            assert!(
+                matches!(
+                    decide_for(&x, Level::Safe, Care::Normal, Some(asked)).0,
+                    Action::Hold { .. }
+                ),
+                "{asked:?}"
+            );
+        }
     }
 
     #[test]

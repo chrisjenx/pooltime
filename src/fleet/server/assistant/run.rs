@@ -967,13 +967,14 @@ async fn judge<'a>(
         return Err(Fail::Why("the agent cannot judge".into()));
     }
     let (a2, policy) = (a.clone(), job.policy.clone());
-    let rules = match tokio::task::spawn_blocking(move || a2.rules_for_judge(&policy)).await {
-        Ok(Ok(rules)) => rules,
-        _ => {
-            tracing::warn!(profile = %job.policy.profile, "assistant: rules file unreadable");
-            return Err(Fail::Why("the rules file is unreadable".into()));
-        }
-    };
+    let (rules, standing) =
+        match tokio::task::spawn_blocking(move || a2.rules_for_judge(&policy)).await {
+            Ok(Ok(rules)) => rules,
+            _ => {
+                tracing::warn!(profile = %job.policy.profile, "assistant: rules file unreadable");
+                return Err(Fail::Why("the rules file is unreadable".into()));
+            }
+        };
     let timeout = a.cfg.judge_timeout;
     let command = Command::Judge {
         session_id: job.sid().to_string(),
@@ -1003,7 +1004,7 @@ async fn judge<'a>(
         // Never queued, so never run: the run goes back to the budget.
         a.refund_run(&job.policy, now).await;
     }
-    let verdict = match result {
+    let mut verdict = match result {
         Err(CallError::Enqueue(EnqueueError::Offline(_))) => Err(Fail::Offline),
         Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => {
             Err(Fail::Why("the agent cannot judge".into()))
@@ -1014,6 +1015,8 @@ async fn judge<'a>(
             .judge
             .ok_or_else(|| Fail::Why("the judge gave no verdict".into())),
     }?;
+    // A rule cited from a file with none is not believed (the keyword screen yields to one).
+    verdict.rule_cited &= standing;
     Ok((verdict, judging))
 }
 
@@ -1506,7 +1509,7 @@ mod tests {
     use crate::fleet::server::assistant::store::{
         Item, ItemKind, Outcome, Resolution, Scope, Setting,
     };
-    use crate::fleet::server::assistant::{stall, Assistant};
+    use crate::fleet::server::assistant::{rules, stall, Assistant};
     use crate::fleet::server::auth::FleetAuth;
     use crate::fleet::server::{FleetState, Settings};
     use crate::util::now_ms;
@@ -2787,6 +2790,35 @@ mod tests {
             reasons[1].starts_with("judge held it for the owner"),
             "{reasons:?}"
         );
+    }
+
+    /// A cited rule lets autopilot at relaxed care past the keyword screen only when the profile
+    /// has standing rules the server can see: a judge cannot cite a rule that isn't there.
+    #[tokio::test]
+    async fn a_cited_rule_passes_the_keyword_screen_only_with_standing_rules() {
+        for (rules, sends) in [(rules::TENANT_SEED, false), (rules::SEED, true)] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", Level::Autopilot, Care::Relaxed);
+            let path = a(&state).rules_path("default").unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, rules).unwrap();
+            report_default(
+                &state,
+                vec![blocked("s1", "default", "o/shop", "Which region?")],
+            );
+            let mut v = verdict(Verdict::Reply, Confidence::High, Some("Merge it."));
+            v.rule_cited = true;
+            let f = fake(&state, "m1", answers(REGION, judged(v)));
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            assert_eq!(f.replies().len(), usize::from(sends), "sends: {sends}");
+            if !sends {
+                let items = open(&state);
+                assert_eq!(items.len(), 1);
+                assert!(items[0].reason.starts_with("keyword screen: merge"));
+            }
+        }
     }
 
     #[tokio::test]

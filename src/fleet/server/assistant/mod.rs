@@ -614,12 +614,13 @@ impl Assistant {
         sh.push_claims.retain(present);
     }
 
-    /// The profile's rules for a judge run, re-read if the file changed. Blocking file I/O.
-    pub(crate) fn rules_for_judge(&self, policy: &ProfilePolicy) -> anyhow::Result<String> {
+    /// The profile's rules for a judge run, re-read if the file changed, and whether they hold a
+    /// standing rule the judge could cite. Blocking file I/O.
+    pub(crate) fn rules_for_judge(&self, policy: &ProfilePolicy) -> anyhow::Result<(String, bool)> {
         let mut set = self.rules.lock().unwrap_or_else(|e| e.into_inner());
         let rules = set.for_profile(policy)?;
         rules.refresh()?;
-        Ok(rules.for_judge())
+        Ok((rules.for_judge(), rules.has_standing()))
     }
 
     pub(crate) fn owner_quiet(

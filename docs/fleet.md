@@ -988,12 +988,15 @@ deploys, anything that leaves the machine or the repo.
 
 On top of the judge's own answer, a fixed **keyword screen** reads the session's question, the
 judge's question and the reply. If any of them has one of these words (whole words, any case,
-simple endings such as "merged" or "keys"), the reply is held with the reason "keyword screen:
-WORD": merge, release, tag, deploy, publish, public, force-push, push --force, delete, drop,
-rm -rf, purge, migrate, pay, purchase, invoice, price, email, message, slack, tweet, post,
-secret, token, password, credential, key. At `safe` it always holds, whatever the rules say. At
-`autopilot` it holds too, unless the care is `relaxed` and the judge cited one of your standing
-rules for the reply; `shadow` files what autopilot would have done. It over-holds on purpose (a
+simple endings such as "merged", "keys", "deployment", "migration" or "publication"), the reply
+is held with the reason "keyword screen: WORD": merge, release, tag, deploy, publish, public,
+force-push, push --force, push -f, delete, drop, rm -rf, rm -fr, rm -r, purge, migrate, pay,
+paid, purchase, invoice, price, email, message, slack, tweet, post, secret, token, password,
+credential, key. At `safe` it always holds, whatever the rules say. At `autopilot` it holds too,
+unless the care is `relaxed` and the judge cited one of your standing rules for the reply, and
+your rules file for that profile has a standing rule to cite (a list item outside `## Always
+ask`; a new profile's starting file has none, so nothing gets past the screen there until you
+add one); `shadow` files what autopilot would have done. It over-holds on purpose (a
 "commit message" is held): a held item only means you are asked. Like the hard limits it is code,
 not rules.
 
