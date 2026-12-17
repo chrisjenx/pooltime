@@ -929,7 +929,7 @@ session text unless `store_text = true`.
 ### What the config does not hold
 
 The config only sets defaults and per-profile policy. The level and care of an individual project or session
-are set from the view (`l` on a project or session), the app or the `pooltime view` command line, stored on
+are set from the view (`l` on a project or session) or the `pooltime view` command line, stored on
 the fleet server and logged in Activity.
 
 ### In `pooltime view`
@@ -980,14 +980,15 @@ pooltime view assistant resume
 
 `level` takes a project or a session id: a name with a `/` (`owner/repo`), or one the assistant already
 lists, is a project; anything else is looked up as a session id. `default` clears a level (or, after
-`--care`, a care); a care you do not name is left alone. `--profile ID` (or `CLAUDE_CONFIG_DIR`) scopes it
-to one profile.
+`--care`, a care); a care you do not name is left alone. To scope it to one profile, put `--profile ID`
+before `assistant` (`pooltime view --profile ID assistant …`); without it, `CLAUDE_CONFIG_DIR` decides,
+as for the view.
 
 ### Raising a project, pausing
 
 Levels and care live on the fleet server, per profile and project (and per session when you set one),
-and every change shows in Activity. Change them from the view (`l` / `L` / `c` in the Assistant mode),
-the phone app, or the command line:
+and every change shows in Activity. Change them from the view (`l` / `L` / `c` in the Assistant mode)
+or the command line (any view client can also use `PUT /fleet/v1/assistant/settings`):
 
 ```sh
 pooltime view assistant level o/homelab shadow            # judge and show, send nothing

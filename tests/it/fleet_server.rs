@@ -1910,7 +1910,11 @@ impl Machine {
         std::fs::write(bin.join("claude"), ASSISTANT_CLAUDE).unwrap();
         std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
-        // A High-confidence reply to a reversible, private step a standing rule answers.
+        // A High-confidence reply to a reversible, private step a standing rule answers. The
+        // session blocks with `needs`, so the detector confirms a Question, and the loop keeps
+        // that over the judge's lower-risk `offer` label. At `safe` a Question is sent only when
+        // a standing rule answers it: `rule_cited: true` is what lets this blocked session be
+        // answered at `safe` (without it, the item is held).
         let verdict = json!({
             "stall": "offer", "verdict": "reply", "ask_type": "none",
             "reply": STUCK_REPLY, "owner_question": null, "steps": [], "suggested_answers": [],
@@ -2298,6 +2302,17 @@ async fn work_profile_runs_in_its_own_profile_end_to_end() {
     .await;
     let o = get_json(&f, "/fleet/v1/assistant", &view).await;
     assert_eq!(o["handled"][0]["profile"], "claude-work");
+    // The item's line in the decision log, written with its row; then a settle, so the scan
+    // covers the activity entry and any write that follows it.
+    let decisions = f.dir.path().join("assistant/decisions.md");
+    soon("the item in the decision log", async || {
+        std::fs::read_to_string(&decisions).is_ok_and(|t| {
+            t.lines()
+                .any(|l| l.contains(&format!("session={sid}")) && l.contains("kind=handled"))
+        })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let mut files = Vec::new();
     let mut dirs = vec![f.dir.path().to_path_buf()];
     while let Some(d) = dirs.pop() {
@@ -2365,6 +2380,8 @@ async fn default_watch_never_runs_claude_p() {
     assert!(m.judge_runs().is_empty(), "no claude -p at watch");
     assert!(m.calls().iter().all(|c| !c.args.starts_with("respawn")));
     assert_eq!(needs_input_pushes(&fcm), 1);
+    let o = get_json(&f, "/fleet/v1/assistant", &view).await;
+    assert_eq!(o["needs_you"].as_array().map(Vec::len), Some(1));
     assert_eq!(o["handled"], json!([]));
     agent.stop().await;
 }
