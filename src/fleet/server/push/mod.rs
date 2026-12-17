@@ -92,13 +92,81 @@ pub fn load(cfg: &PushCfg) -> anyhow::Result<Fcm> {
     Fcm::load(&path, &cfg.endpoint)
 }
 
+/// What kind of notification a push is. Each is an Android notification channel (so its sound
+/// and importance can be changed in the system settings), an FCM delivery priority, an APNs
+/// interruption level, and the group (Android) or thread (iOS) its notifications stack in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Category {
+    /// "Needs you": a session asks a question or waits for approval.
+    NeedsInput,
+    /// A session still waits some minutes later.
+    Reminder,
+    /// A session finished: quiet, in the shade only.
+    Finished,
+    /// Tests and errors.
+    System,
+}
+
+impl Category {
+    pub fn of(event: PushEvent) -> Category {
+        match event {
+            PushEvent::NeedsInput => Category::NeedsInput,
+            PushEvent::Reminder => Category::Reminder,
+            PushEvent::Finished => Category::Finished,
+        }
+    }
+
+    /// The group (`data.group`) and APNs `thread-id` its notifications stack under.
+    pub fn key(&self) -> &'static str {
+        match self {
+            Category::NeedsInput => "needs_input",
+            Category::Reminder => "reminder",
+            Category::Finished => "finished",
+            Category::System => "system",
+        }
+    }
+
+    /// The Android notification channel the app creates for it (`waiting` predates categories).
+    pub fn channel(&self) -> &'static str {
+        match self {
+            Category::NeedsInput => "waiting",
+            Category::Reminder => "reminders",
+            Category::Finished => "finished",
+            Category::System => "system",
+        }
+    }
+
+    /// FCM's Android delivery priority: `high` wakes the device for it.
+    pub fn android_priority(&self) -> &'static str {
+        match self {
+            Category::NeedsInput | Category::Reminder => "high",
+            Category::Finished | Category::System => "normal",
+        }
+    }
+
+    /// The APNs `interruption-level`. `time-sensitive` would need an entitlement the app does not
+    /// have, so the loud ones are `active`.
+    pub fn apns_level(&self) -> &'static str {
+        match self {
+            Category::Finished => "passive",
+            _ => "active",
+        }
+    }
+
+    /// Whether it plays a sound.
+    fn sound(&self) -> bool {
+        *self != Category::Finished
+    }
+}
+
 /// One notification, before it is addressed to a device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
     pub title: String,
     pub body: String,
-    /// `data.event`: `needs_input`, `finished` or `test`.
+    /// `data.event`: `needs_input`, `reminder`, `finished` or `test`.
     pub event: String,
+    pub category: Category,
     pub session: Option<String>,
 }
 
@@ -120,6 +188,7 @@ impl Notice {
         let body = match (include_names, t.event) {
             (false, PushEvent::NeedsInput) => "A session needs your input".to_string(),
             (false, PushEvent::Finished) => "A session finished".to_string(),
+            (false, PushEvent::Reminder) => "A session still needs your input".to_string(),
             (true, event) => {
                 let mut name: String = t.name.chars().take(NAME_MAX).collect();
                 if t.name.chars().count() > NAME_MAX {
@@ -129,6 +198,7 @@ impl Notice {
                 let text = match event {
                     PushEvent::NeedsInput => format!("{name} needs your input"),
                     PushEvent::Finished => format!("{name} finished"),
+                    PushEvent::Reminder => format!("{name} still needs your input"),
                 };
                 match t.profile_label.as_deref().filter(|_| profiles >= 2) {
                     Some(label) => format!("{label} · {text}"),
@@ -140,6 +210,7 @@ impl Notice {
             title: "pooltime".into(),
             body,
             event: t.event.as_str().into(),
+            category: Category::of(t.event),
             session: Some(t.session_id.clone()),
         }
     }
@@ -149,16 +220,34 @@ impl Notice {
             title: "pooltime".into(),
             body: "pooltime test notification".into(),
             event: "test".into(),
+            category: Category::System,
             session: None,
         }
     }
 
-    /// The FCM `Message` for device `token`.
-    pub fn message(&self, token: &str) -> Value {
+    /// The FCM `Message` for device `token`. A `legacy` device (an app from before categories,
+    /// which registered without notification settings) has only the `waiting` channel: it gets
+    /// every notice there, at high priority, as before.
+    pub fn message(&self, token: &str, legacy: bool) -> Value {
         let mut data = json!({ "event": self.event });
+        let c = self.category;
+        let (channel, priority) = if legacy {
+            ("waiting", "high")
+        } else {
+            (c.channel(), c.android_priority())
+        };
         let mut android =
-            json!({ "priority": "high", "notification": { "channel_id": "waiting" } });
-        let mut apns = json!({ "payload": { "aps": { "sound": "default" } } });
+            json!({ "priority": priority, "notification": { "channel_id": channel } });
+        let mut aps = json!({});
+        if legacy || c.sound() {
+            aps["sound"] = json!("default");
+        }
+        if !legacy {
+            data["group"] = json!(c.key());
+            aps["thread-id"] = json!(c.key());
+            aps["interruption-level"] = json!(c.apns_level());
+        }
+        let mut apns = json!({ "payload": { "aps": aps } });
         if let Some(id) = &self.session {
             data["session"] = json!(id);
             data["url"] = json!(format!("pooltime://session/{id}"));
@@ -166,7 +255,9 @@ impl Notice {
             android["notification"]["tag"] = json!(id);
             let collapse: String = id.chars().take(64).collect();
             apns["headers"] = json!({ "apns-collapse-id": collapse });
-            apns["payload"]["aps"]["thread-id"] = json!(id);
+            if legacy {
+                apns["payload"]["aps"]["thread-id"] = json!(id);
+            }
         }
         json!({
             "token": token,
@@ -236,7 +327,7 @@ impl Dispatcher {
 
     /// Send `notice` to one device and handle the answer.
     pub async fn send(&mut self, auth: &FleetAuth, notice: &Notice, device: &PushToken) -> Outcome {
-        let outcome = self.fcm.send(&notice.message(&device.token)).await;
+        let outcome = self.fcm.send(&notice.message(&device.token, true)).await;
         match &outcome {
             Outcome::Sent => {
                 self.step = Duration::ZERO;
@@ -492,7 +583,7 @@ mod tests {
         let n = Notice::of(&transition(PushEvent::NeedsInput, "fix-login"), false, 1);
         let id = "a1b2c3d4-8b4d-4c7a-9e21-5d0b7a9c3f6c";
         assert_eq!(
-            n.message("dev-token"),
+            n.message("dev-token", true),
             json!({
                 "token": "dev-token",
                 "notification": {"title": "pooltime", "body": "A session needs your input"},
@@ -503,10 +594,120 @@ mod tests {
                          "payload": {"aps": {"sound": "default", "thread-id": id}}},
             })
         );
-        let t = Notice::test().message("x");
+        let t = Notice::test().message("x", true);
         assert_eq!(t["data"], json!({"event": "test"}));
         assert_eq!(t["notification"]["body"], "pooltime test notification");
         assert!(t["android"].get("collapse_key").is_none());
+    }
+
+    const ID: &str = "a1b2c3d4-8b4d-4c7a-9e21-5d0b7a9c3f6c";
+
+    #[test]
+    fn each_category_maps_channel_priority_and_apns() {
+        let cases = [
+            (
+                Category::NeedsInput,
+                "needs_input",
+                "waiting",
+                "high",
+                "active",
+            ),
+            (
+                Category::Reminder,
+                "reminder",
+                "reminders",
+                "high",
+                "active",
+            ),
+            (
+                Category::Finished,
+                "finished",
+                "finished",
+                "normal",
+                "passive",
+            ),
+            (Category::System, "system", "system", "normal", "active"),
+        ];
+        for (c, key, channel, prio, level) in cases {
+            assert_eq!(
+                (c.key(), c.channel(), c.android_priority(), c.apns_level()),
+                (key, channel, prio, level)
+            );
+            let n = Notice {
+                category: c,
+                ..Notice::of(&transition(PushEvent::NeedsInput, "x"), false, 1)
+            };
+            let m = n.message("dev-token", false);
+            assert_eq!(m["android"]["notification"]["channel_id"], channel);
+            assert_eq!(m["android"]["priority"], prio);
+            assert_eq!(m["data"]["group"], key, "the app groups by it");
+            assert_eq!(m["apns"]["payload"]["aps"]["thread-id"], key);
+            assert_eq!(m["apns"]["payload"]["aps"]["interruption-level"], level);
+        }
+        assert_eq!(Category::of(PushEvent::NeedsInput), Category::NeedsInput);
+        assert_eq!(Category::of(PushEvent::Reminder), Category::Reminder);
+        assert_eq!(Category::of(PushEvent::Finished), Category::Finished);
+        assert_eq!(Notice::test().category, Category::System);
+        let r = Notice::of(&transition(PushEvent::Reminder, "fix-login"), true, 1);
+        assert_eq!(
+            (r.category, r.event.as_str(), r.body.as_str()),
+            (
+                Category::Reminder,
+                "reminder",
+                "fix-login still needs your input"
+            )
+        );
+        let r = Notice::of(&transition(PushEvent::Reminder, "fix-login"), false, 1);
+        assert_eq!(r.body, "A session still needs your input");
+    }
+
+    #[test]
+    fn finished_is_low_and_passive() {
+        let n = Notice::of(&transition(PushEvent::Finished, "fix-login"), false, 1);
+        let m = n.message("dev-token", false);
+        assert_eq!(m["android"]["priority"], "normal");
+        assert_eq!(m["android"]["notification"]["channel_id"], "finished");
+        let aps = &m["apns"]["payload"]["aps"];
+        assert_eq!(aps["interruption-level"], "passive");
+        assert!(aps.get("sound").is_none(), "silent: {aps}");
+        // The others keep their sound.
+        let m = Notice::of(&transition(PushEvent::NeedsInput, "x"), false, 1).message("t", false);
+        assert_eq!(m["apns"]["payload"]["aps"]["sound"], "default");
+    }
+
+    #[test]
+    fn legacy_device_keeps_the_waiting_channel() {
+        // A device that registered without prefs (an app from before categories) gets today's
+        // message whatever the category: one `waiting` channel, high priority, its old thread.
+        for e in [PushEvent::NeedsInput, PushEvent::Finished] {
+            let m = Notice::of(&transition(e, "x"), false, 1).message("t", true);
+            assert_eq!(m["android"]["notification"]["channel_id"], "waiting");
+            assert_eq!(m["android"]["priority"], "high");
+            assert!(m["data"].get("group").is_none());
+            let aps = &m["apns"]["payload"]["aps"];
+            assert_eq!(aps["thread-id"], ID);
+            assert!(aps.get("interruption-level").is_none());
+            assert_eq!(aps["sound"], "default");
+        }
+        let t = Notice::test().message("t", true);
+        assert_eq!(t["android"]["notification"]["channel_id"], "waiting");
+    }
+
+    #[test]
+    fn session_still_collapses_by_id() {
+        for legacy in [true, false] {
+            for e in [
+                PushEvent::NeedsInput,
+                PushEvent::Reminder,
+                PushEvent::Finished,
+            ] {
+                let m = Notice::of(&transition(e, "x"), false, 1).message("t", legacy);
+                assert_eq!(m["android"]["collapse_key"], ID);
+                assert_eq!(m["android"]["notification"]["tag"], ID);
+                assert_eq!(m["apns"]["headers"]["apns-collapse-id"], ID);
+                assert_eq!(m["data"]["session"], ID);
+            }
+        }
     }
 
     #[test]
