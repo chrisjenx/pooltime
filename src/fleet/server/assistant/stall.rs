@@ -1,6 +1,8 @@
 //! Stall detection: when a session is stuck waiting on the owner. Pure functions over fleet
 //! state and a transcript peek, plus the grace gate that keeps the assistant from jumping in too
-//! early. Everything is conservative: a missed cue only means no nudge.
+//! early. Everything is conservative: a missed cue only means no nudge. The one exception is
+//! permission prompts, where a miss is the dangerous direction (a permission is always held, a
+//! question can be answered), so those cues are wide.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -11,22 +13,31 @@ use sha2::{Digest, Sha256};
 use crate::fleet::proto::{ActivityKind, FleetSession, SessionState, StallKind};
 use crate::fleet::server::push::watch::needs_input;
 
-/// `needs` that starts with one of these words is a tool permission prompt.
-const PERMISSION_LEADS: &[&str] = &["approve", "allow", "permission"];
-/// `needs` that contains one of these phrases is a tool permission prompt.
-const PERMISSION_PHRASES: &[&str] = &["wants to run"];
+// Cue lists are stored already normalised (see `words`): lowercase, single spaces between whole
+// words, and a `:` written as its own word (`remaining :`). A test checks that each one is.
 
-/// A question addressed to the reader has one of these (whole words or phrases).
+/// `needs` containing one of these is a tool permission prompt.
+const PERMISSION_CUES: &[&str] = &[
+    "permission",
+    "approve",
+    "approval",
+    "wants to run",
+    "wants to use",
+];
+/// `needs` starting with one of these is a tool permission prompt.
+const PERMISSION_LEADS: &[&str] = &["allow"];
+
+/// A question is addressed to the reader when it has one of these.
 const READER_CUES: &[&str] = &[
     "you",
     "your",
     "you're",
     "should i",
     "do you want",
-    "which",
     "can you",
-    "confirm",
 ];
+/// A question that says one of these asks the reader outright, even when the session carries on.
+const DIRECT_ASKS: &[&str] = &["for you", "can you", "do you want", "should i", "your call"];
 /// A sentence after a question that starts like this answers it.
 const ANSWER_LEADS: &[&str] = &[
     "because",
@@ -36,8 +47,23 @@ const ANSWER_LEADS: &[&str] = &[
     "it is because",
     "this is because",
     "the answer",
-    "answer:",
+    "answer :",
     "turns out",
+];
+/// A sentence right after a question that starts like this is the session going to find out
+/// for itself, so the question was to itself.
+const SELF_DIRECTED_LEADS: &[&str] = &[
+    "let me",
+    "let's",
+    "i'll",
+    "i will",
+    "i'm going to",
+    "checking",
+    "reading",
+    "looking",
+    "searching",
+    "running",
+    "trying",
 ];
 
 /// A final question that starts like this is an offer to do more.
@@ -48,26 +74,21 @@ const OFFER_LEADS: &[&str] = &[
     "would you like",
     "do you want me to",
 ];
-/// The last text says it is waiting on CI, checks or a merge queue.
-const WAITING_CUES: &[&str] = &[
-    "waiting on ci",
-    "waiting for ci",
-    "waiting on the ci",
-    "waiting for the ci",
-    "waiting on checks",
-    "waiting for checks",
-    "waiting on the checks",
-    "waiting for the checks",
-    "ci to pass",
-    "ci to finish",
-    "ci to complete",
-    "checks to pass",
-    "checks to finish",
-    "checks to complete",
-    "merge queue",
+/// A sentence with one of these and one of `WAIT_TARGETS` says the session waits on CI.
+const WAIT_VERBS: &[&str] = &[
+    "waiting", "wait", "awaiting", "queued", "enqueued", "once", "until",
 ];
+const WAIT_TARGETS: &[&str] = &["ci", "checks", "merge queue"];
 /// The last text lists work that is still to do.
-const REMAINING_CUES: &[&str] = &["remaining", "still need", "left to do", "next i", "todo"];
+const REMAINING_CUES: &[&str] = &[
+    "remaining :",
+    "still need",
+    "left to do",
+    "next steps",
+    "next i'll",
+    "next i will",
+    "todo :",
+];
 
 /// A stall visible from fleet state alone, before any transcript is read.
 pub fn suspect(s: &FleetSession) -> Option<StallKind> {
@@ -81,7 +102,7 @@ pub fn suspect(s: &FleetSession) -> Option<StallKind> {
     if s.info.state != SessionState::Done {
         return None;
     }
-    let kind = s.info.activity.as_ref().map(|a| a.kind);
+    let kind = activity_kind(s);
     if kind == Some(ActivityKind::Scheduled) {
         return None;
     }
@@ -93,7 +114,19 @@ pub fn suspect(s: &FleetSession) -> Option<StallKind> {
 
 /// `suspect`, refined with the transcript. Without a transcript this is `suspect` itself.
 pub fn confirm(s: &FleetSession, peek: &Peek) -> Option<StallKind> {
-    if !peek.transcript || needs_input(s) {
+    if !peek.transcript {
+        return suspect(s);
+    }
+    if needs_input(s) {
+        // A tool call still running while the session waits, and no question open, is a tool
+        // waiting on approval.
+        let tool_running = peek
+            .tools
+            .last()
+            .is_some_and(|t| t.status == ToolStatus::Running);
+        if peek.question.is_none() && tool_running {
+            return Some(StallKind::Permission);
+        }
         return suspect(s);
     }
     match s.info.state {
@@ -105,21 +138,23 @@ pub fn confirm(s: &FleetSession, peek: &Peek) -> Option<StallKind> {
             }
         }
         SessionState::Done => {
-            if s.info.activity.as_ref().map(|a| a.kind) == Some(ActivityKind::Scheduled) {
+            let kind = activity_kind(s);
+            if kind == Some(ActivityKind::Scheduled) {
                 return None;
             }
             let last = last_text(peek);
             if last.is_some_and(ends_on_offer) {
                 return Some(StallKind::Offer);
             }
-            if last.is_some_and(|t| has_cue(t, WAITING_CUES)) {
+            // Background work (an armed watch) is loose ends, which `suspect` reports.
+            if kind != Some(ActivityKind::Background) && last.is_some_and(says_waiting) {
                 return Some(StallKind::Waiting);
             }
             let failed_last = peek
                 .tools
                 .last()
                 .is_some_and(|t| t.status == ToolStatus::Error);
-            if failed_last && last.is_some_and(|t| has_cue(t, REMAINING_CUES)) {
+            if failed_last && last.is_some_and(|t| has_cue(&words(t), REMAINING_CUES)) {
                 return Some(StallKind::SilentEnd);
             }
             suspect(s)
@@ -128,20 +163,35 @@ pub fn confirm(s: &FleetSession, peek: &Peek) -> Option<StallKind> {
     }
 }
 
-/// The question sentences in the session's own text that are addressed to the owner: each has a
-/// cue for the reader and is not answered by the sentence right after it.
+/// The question sentences in the session's own text that are addressed to the owner. A question
+/// is dropped when it has no cue for the reader, when a later sentence in its paragraph answers
+/// it, or when the very next sentence is the session going to look for itself (unless the
+/// question asks the reader outright).
 pub fn owner_questions(said: &[String]) -> Vec<String> {
     let mut found = Vec::new();
     for text in said {
-        let sentences = sentences(text);
-        for (i, sentence) in sentences.iter().enumerate() {
-            if !is_question(sentence) || !has_cue(sentence, READER_CUES) {
-                continue;
-            }
-            let answered = sentences
-                .get(i + 1)
-                .is_some_and(|next| starts_with_cue(next, ANSWER_LEADS));
-            if !answered {
+        for paragraph in paragraphs(text) {
+            for (i, sentence) in paragraph.iter().enumerate() {
+                if !is_question(sentence) {
+                    continue;
+                }
+                let question = words(sentence);
+                if !has_cue(&question, READER_CUES) {
+                    continue;
+                }
+                let later = &paragraph[i + 1..];
+                if later
+                    .iter()
+                    .any(|s| starts_with_cue(&words(s), ANSWER_LEADS))
+                {
+                    continue;
+                }
+                let self_directed = later
+                    .first()
+                    .is_some_and(|s| starts_with_cue(&words(s), SELF_DIRECTED_LEADS));
+                if self_directed && !has_cue(&question, DIRECT_ASKS) {
+                    continue;
+                }
                 found.push(sentence.to_string());
             }
         }
@@ -237,14 +287,15 @@ impl Gate {
     }
 }
 
+fn activity_kind(s: &FleetSession) -> Option<ActivityKind> {
+    s.info.activity.as_ref().map(|a| a.kind)
+}
+
+/// Wide on purpose: a permission prompt taken for a question could be answered by the assistant.
 fn is_permission(needs: Option<&str>) -> bool {
     let Some(needs) = needs else { return false };
-    let lower = needs.trim().to_lowercase();
-    let first = lower
-        .split(|c: char| !c.is_alphabetic())
-        .next()
-        .unwrap_or_default();
-    PERMISSION_LEADS.contains(&first) || has_cue(&lower, PERMISSION_PHRASES)
+    let needs = words(needs);
+    has_cue(&needs, PERMISSION_CUES) || starts_with_cue(&needs, PERMISSION_LEADS)
 }
 
 /// A PR badge or entry that is open or a draft.
@@ -266,16 +317,32 @@ fn last_text(peek: &Peek) -> Option<&str> {
 }
 
 fn ends_on_offer(text: &str) -> bool {
-    sentences(text)
+    paragraphs(text)
         .last()
-        .is_some_and(|last| is_question(last) && starts_with_cue(last, OFFER_LEADS))
+        .and_then(|p| p.last())
+        .is_some_and(|last| is_question(last) && starts_with_cue(&words(last), OFFER_LEADS))
 }
 
-/// Sentences of `text`, each trimmed. A sentence ends at `.`, `!` or `?` followed by whitespace
-/// or the end, and at a line break.
-fn sentences(text: &str) -> Vec<&str> {
+/// Some sentence both waits (or queues) and names CI, checks or a merge queue.
+fn says_waiting(text: &str) -> bool {
+    paragraphs(text).iter().flatten().any(|sentence| {
+        let w = words(sentence);
+        has_cue(&w, WAIT_VERBS) && has_cue(&w, WAIT_TARGETS)
+    })
+}
+
+/// The sentences of `text`, grouped by paragraph (a blank line ends one), each trimmed. A
+/// sentence ends at `.`, `!` or `?` followed by whitespace or the end, and at a line break.
+fn paragraphs(text: &str) -> Vec<Vec<&str>> {
     let mut out = Vec::new();
+    let mut current = Vec::new();
     for line in text.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
         let mut start = 0;
         let mut chars = line.char_indices().peekable();
         while let Some((i, c)) = chars.next() {
@@ -283,11 +350,14 @@ fn sentences(text: &str) -> Vec<&str> {
             let boundary = end_mark && chars.peek().is_none_or(|(_, next)| next.is_whitespace());
             if boundary {
                 let end = i + c.len_utf8();
-                push_sentence(&mut out, &line[start..end]);
+                push_sentence(&mut current, &line[start..end]);
                 start = end;
             }
         }
-        push_sentence(&mut out, &line[start..]);
+        push_sentence(&mut current, &line[start..]);
+    }
+    if !current.is_empty() {
+        out.push(current);
     }
     out
 }
@@ -306,27 +376,38 @@ fn is_question(sentence: &str) -> bool {
         .ends_with('?')
 }
 
-/// The text as lowercase words (letters, digits and apostrophes) joined by single spaces.
+/// The text as lowercase words (letters, digits and apostrophes) joined by single spaces, with
+/// each `:` as a word of its own. This is the form the cue lists are written in.
 fn words(text: &str) -> String {
-    text.to_lowercase()
-        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let spaced: String = text
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            '\u{2019}' => "'".to_string(),
+            ':' => " : ".to_string(),
+            c if c.is_alphanumeric() || c == '\'' => c.to_string(),
+            _ => " ".to_string(),
+        })
+        .collect();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Any cue appears as whole words, in any case.
+/// Any cue appears in `text` (already through `words`) as whole words.
 fn has_cue(text: &str, cues: &[&str]) -> bool {
-    let padded = format!(" {} ", words(text));
-    cues.iter()
-        .any(|cue| padded.contains(&format!(" {} ", words(cue))))
+    let hay: Vec<&str> = text.split(' ').collect();
+    cues.iter().any(|cue| {
+        let n = cue.split(' ').count();
+        hay.windows(n).any(|w| w.iter().copied().eq(cue.split(' ')))
+    })
 }
 
-/// The text starts with a cue as whole words, in any case.
+/// `text` (already through `words`) starts with a cue as whole words.
 fn starts_with_cue(text: &str, cues: &[&str]) -> bool {
-    let padded = format!("{} ", words(text));
-    cues.iter()
-        .any(|cue| padded.starts_with(&format!("{} ", words(cue))))
+    let hay: Vec<&str> = text.split(' ').collect();
+    cues.iter().any(|cue| {
+        let n = cue.split(' ').count();
+        hay.len() >= n && hay[..n].iter().copied().eq(cue.split(' '))
+    })
 }
 
 #[cfg(test)]
@@ -414,6 +495,11 @@ mod tests {
             "Permission: read /etc/hosts",
             "Claude wants to run npm install",
             "claude WANTS TO RUN a command",
+            "Claude needs your permission to use Bash",
+            "(approve Bash: ls)",
+            "`allow` edit?",
+            "Claude wants to use the Edit tool",
+            "Needs approval to push",
         ] {
             assert_eq!(
                 suspect(&sess(Blocked, Some(needs))),
@@ -427,6 +513,61 @@ mod tests {
                 Some(StallKind::Question),
                 "{needs}"
             );
+        }
+    }
+
+    #[test]
+    fn a_running_tool_while_waiting_is_a_permission_but_an_open_question_is_not() {
+        let mut waiting = sess(Blocked, Some("Claude is waiting"));
+        waiting.info.status = Some(SessionStatus::Waiting);
+        let mut p = peek(&["Running the tests."]);
+        p.tools = vec![tool(ToolStatus::Ok), tool(ToolStatus::Running)];
+        assert_eq!(confirm(&waiting, &p), Some(StallKind::Permission));
+        assert_eq!(
+            confirm(&sess(Blocked, None), &p),
+            Some(StallKind::Permission)
+        );
+
+        // An AskUserQuestion is open: the pending tool is the question itself.
+        let mut asking = p.clone();
+        asking.question = Some(Default::default());
+        assert_eq!(
+            confirm(&sess(Blocked, Some("Which region?")), &asking),
+            Some(StallKind::Question)
+        );
+        // The last tool finished: nothing is waiting on approval.
+        let mut done_tool = p.clone();
+        done_tool.tools = vec![tool(ToolStatus::Running), tool(ToolStatus::Ok)];
+        assert_eq!(
+            confirm(&sess(Blocked, Some("Which region?")), &done_tool),
+            Some(StallKind::Question)
+        );
+        // No transcript: nothing to look at, so the state alone decides.
+        let mut no_transcript = p;
+        no_transcript.transcript = false;
+        assert_eq!(
+            confirm(&sess(Blocked, Some("Which region?")), &no_transcript),
+            Some(StallKind::Question)
+        );
+    }
+
+    #[test]
+    fn cue_lists_are_stored_normalised() {
+        for list in [
+            PERMISSION_CUES,
+            PERMISSION_LEADS,
+            READER_CUES,
+            DIRECT_ASKS,
+            ANSWER_LEADS,
+            SELF_DIRECTED_LEADS,
+            OFFER_LEADS,
+            WAIT_VERBS,
+            WAIT_TARGETS,
+            REMAINING_CUES,
+        ] {
+            for cue in list {
+                assert_eq!(words(cue), *cue);
+            }
         }
     }
 
@@ -597,8 +738,10 @@ mod tests {
         for last in [
             "PR is up. Waiting on CI to go green.",
             "Pushed. I am waiting for the checks to finish.",
-            "It is in the merge queue now.",
+            "The PR is queued in the merge queue.",
             "Now we wait for CI to pass.",
+            "Once the checks pass I can merge.",
+            "Awaiting CI.",
         ] {
             assert_eq!(
                 confirm(&sess(Done, None), &peek(&[last])),
@@ -606,6 +749,26 @@ mod tests {
                 "{last}"
             );
         }
+    }
+
+    #[test]
+    fn mentioning_ci_without_waiting_on_it_is_not_waiting() {
+        for last in [
+            "Removed the merge queue config.",
+            "CI is green and the PR is merged.",
+            "Fixed the checks script.",
+        ] {
+            assert_eq!(confirm(&sess(Done, None), &peek(&[last])), None, "{last}");
+        }
+    }
+
+    #[test]
+    fn a_background_session_waiting_on_ci_is_loose_ends_not_waiting() {
+        let s = activity(sess(Done, None), ActivityKind::Background);
+        assert_eq!(
+            confirm(&s, &peek(&["Armed a watch. Waiting on CI to go green."])),
+            Some(StallKind::LooseEnds)
+        );
     }
 
     #[test]
@@ -649,6 +812,19 @@ mod tests {
         let mut no_tools = peek(&["Still need to fix the lint errors."]);
         no_tools.tools = vec![];
         assert_eq!(confirm(&sess(Done, None), &no_tools), None);
+    }
+
+    #[test]
+    fn a_bare_remaining_or_todo_is_not_listed_work() {
+        for last in [
+            "All remaining tests pass.",
+            "Fixed the TODO comments.",
+            "Nothing remaining to report.",
+        ] {
+            let mut p = peek(&[last]);
+            p.tools = vec![tool(ToolStatus::Error)];
+            assert_eq!(confirm(&sess(Done, None), &p), None, "{last}");
+        }
     }
 
     #[test]
@@ -726,7 +902,7 @@ mod tests {
     fn buried_asks_need_a_cue_for_the_reader_and_no_answer() {
         // Rhetorical, answered in the next sentence, even with a reader cue.
         assert!(owner_questions(&[
-            "Which one wins? Because the later write replaces the earlier one.".into()
+            "Which one should you pick? Because the later write replaces the earlier one.".into()
         ])
         .is_empty());
         // No cue for the reader.
@@ -737,10 +913,10 @@ mod tests {
         // Each cue on its own.
         for ask in [
             "Can you check the staging key?",
-            "Please confirm the region?",
+            "Can you confirm the region?",
             "Should I drop the old table?",
             "Do you want the long form?",
-            "Which branch is the base?",
+            "Which branch should I use as the base?",
             "Is that your intent?",
         ] {
             assert_eq!(
@@ -752,18 +928,73 @@ mod tests {
     }
 
     #[test]
+    fn which_and_confirm_alone_do_not_address_the_reader() {
+        for ask in [
+            "Which file defines the route?",
+            "Does this confirm the theory?",
+            "Which branch is the base?",
+        ] {
+            assert!(owner_questions(&[ask.into()]).is_empty(), "{ask}");
+        }
+    }
+
+    #[test]
+    fn a_question_to_itself_followed_by_action_is_not_a_buried_ask() {
+        for text in [
+            "Which file defines the route? Let me grep.",
+            "Does this confirm the theory? Checking now.",
+            "What happens if you pass null? Reading the code.",
+            "Is your config loaded here? I'll check the loader.",
+            "What does your handler return? Looking at it now.",
+        ] {
+            assert!(owner_questions(&[text.into()]).is_empty(), "{text}");
+            assert_eq!(
+                confirm(&sess(Working, None), &peek(&[text])),
+                None,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_direct_ask_stays_even_when_the_session_carries_on() {
+        for text in [
+            "Quick question for you: should the export include archived rows? I'll carry on with the UI meanwhile.",
+            "Can you tell me the region? Checking the docs meanwhile.",
+            "Do you want the long form? Let me draft it either way.",
+            "Should I keep the old column? Running the migration in the meantime.",
+            "Is this the right schema for you? Let me continue.",
+        ] {
+            assert_eq!(owner_questions(&[text.into()]).len(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_answer_anywhere_later_in_the_paragraph_drops_the_question() {
+        assert!(owner_questions(&[
+            "What does your handler return? It is a string. Because the codec wraps it.".into()
+        ])
+        .is_empty());
+        // A new paragraph is not an answer.
+        assert_eq!(
+            owner_questions(&["Can you pick the region?\n\nBecause I need it later.".into()]).len(),
+            1
+        );
+    }
+
+    #[test]
     fn buried_asks_come_from_every_said_entry_in_order() {
         let q = owner_questions(&[
             "Should I rename it?".into(),
             "Done with that.".into(),
-            "Can you send the key?\nAnd then which port?".into(),
+            "Can you send the key?\nAnd then which port should I use?".into(),
         ]);
         assert_eq!(
             q,
             vec![
                 "Should I rename it?".to_string(),
                 "Can you send the key?".to_string(),
-                "And then which port?".to_string(),
+                "And then which port should I use?".to_string(),
             ]
         );
         assert!(owner_questions(&[]).is_empty());
