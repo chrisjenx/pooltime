@@ -194,7 +194,7 @@ serves:
 | Question | `blocked` with `needs` text, or a pending AskUserQuestion |
 | Permission | `blocked` on a tool approval (`needs` starts "approve …") |
 | Offer | `done` and the last assistant text ends on an optional next step ("Want me to…?", trailing `?`) |
-| Loose ends | `done` while its PR is open, CI is pending or failed, or background work it started is still listed |
+| Loose ends | `done` while its PR is open, CI is pending or failed, or background work it started is still listed. Loose ends that ask the owner nothing go to To check, not Needs you, and push nothing |
 | Silent end | `done` after an API error or interrupt with work unfinished |
 | Waiting | "waiting on CI/merge queue/…" with no watch armed |
 | Buried ask | the session asked the owner something in its text but kept working (state `working`), so nothing is blocked and the ask is easy to miss (owner: long RV sessions do this) |
@@ -257,7 +257,7 @@ grow; treat projects with different rigour. Two settings, per project, overridab
 | Level | Notices stalls | Judges them | Sends | Use |
 |---|---|---|---|---|
 | `off` | no (fleet state only, no transcript text read or stored) | no | no | other people's or work profiles |
-| `watch` | yes, lists them in Needs you with the session's own question | no | no | the default: free, no model runs |
+| `watch` | yes, lists them in Needs you with the session's own question (loose ends that ask nothing go to To check) | no | no | the default: free, no model runs |
 | `shadow` | yes | yes, and shows "I would have said …" beside each item | no | gathering data before trusting it |
 | `safe` | yes | yes | only low-risk steps (below); the rest held with its suggested answer ready | first real use |
 | `autopilot` | yes | yes | everything the acting rules allow | trusted projects |
@@ -266,6 +266,15 @@ grow; treat projects with different rigour. Two settings, per project, overridab
 reversible and private; finish loose ends on its own branch (fix CI, push, re-arm a watch); "continue" after a
 silent end; answer a question only when a standing rule answers it word for word (a cited rule, not a guess).
 Never at `safe`: merges to a shared branch, releases, deploys, anything that leaves the machine or the repo.
+
+**Keyword screen** (code, not rules): after the hard limits and the confidence check, a fixed word list (merge,
+release, tag, deploy, publish, public, force pushes, delete, drop, `rm -r`, purge, migrate, pay, paid, purchase,
+invoice, price, email, message, slack, tweet, post, secret, token, password, credential, key) is matched against
+the session's question, the judge's question and the reply: whole words, any case, with simple endings and noun
+forms ("merged", "deployment", "migration", "publication"). A match holds the reply ("keyword screen: WORD").
+At `safe` it always holds. At `autopilot` (and so in what `shadow` records) it gives way only at `relaxed` care
+when the judge cited a standing rule and the profile's rules file has one to cite (a list item outside
+"Always ask"). It over-holds on purpose: a held item only means the owner is asked.
 
 **Care**: how sure it must be, whatever the level.
 
@@ -290,12 +299,23 @@ profile caps. Every change is logged in Activity.
 **Data to decide with**: each project shows how its last decisions went, so raising a level is an informed call.
 
 - In `shadow`, when the owner answers an item the assistant would have answered, a cheap judgement compares the
-  two (same intent or not) and records **matched** or **differed**, with both texts.
-- In `safe` and `autopilot`, each sent reply counts as **kept**, **undone** or **marked wrong**.
-- Per project: "shadow: 18 of 20 matched · 2 differed (both merges)". When a project has at least 15 shadow
-  decisions with 90 % matched and none differing on an always-ask type, the assistant suggests the next level
-  once ("homelab: move to safe?"). After an undo or a "wrong" at `safe` or above it suggests stepping down. It
-  never changes a level by itself.
+  two (same intent or not) and records **matched** or **differed**, and what kind of decision the owner's answer
+  made (its ask type). The compare runs whether the owner answers from the item or replies to the session any
+  other way through the fleet (a view's reply, the phone app) while the session still stands at that stall, on
+  the session's own machine and profile. The owner can also mark a would-reply right (`k`) or wrong (`w`) by
+  hand, with no model run; a compare never overrides that mark.
+- In `safe` and `autopilot`, a sent reply is **kept** only when the owner confirms it (`k`), **undone** or
+  **marked wrong**; otherwise it is **unreviewed** and counts toward nothing.
+- Per project: "shadow: 18 of 20 matched · 2 differed (both merges)". The figures count from when the project's
+  level was last set (a care change keeps them), over the last 14 days at most.
+- Raise to `safe`: at least 15 would-replies that `safe` itself would have sent (its rules and the keyword
+  screen, at the project's care), at least 90 % of them matched by an owner answer whose ask type is known and
+  not always-ask; none, matched or not, where the owner's answer was of an always-ask type; and nothing undone
+  or marked wrong. Raise to `autopilot`: at least 15 kept replies and nothing undone or marked wrong. After an
+  undo or a "wrong" at `safe` or above it suggests stepping down.
+- A suggestion is shown and logged once; it comes back only when its figures grow materially (15 more decisions
+  for a raise, one more undo or wrong for a lowering). `x` on the project dismisses it until then. It never
+  changes a level by itself.
 
 ### The plate
 
@@ -527,8 +547,8 @@ Sketches (placeholder data; column widths are the builder's):
 
  Projects            level       care      last 2 weeks
    shop-app          shadow      strict    18 of 20 matched · 2 differed (both merges)
-   homelab           safe        relaxed   11 sent · 11 kept · move to autopilot?
-   trip-planner      autopilot   normal    23 sent · 22 kept · 1 undone
+   homelab           safe        relaxed   16 sent · 15 kept · 1 unreviewed · move to autopilot?
+   trip-planner      autopilot   normal    23 sent · 19 kept · 3 unreviewed · 1 undone
    shop-site         shadow      strict    4 of 4 matched
    work profile      off
 
