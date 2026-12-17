@@ -54,8 +54,9 @@ const BUDGET_RETRY: Duration = Duration::from_secs(10 * 60);
 /// At once in tests, so the next pass looks again.
 #[cfg(test)]
 const BUDGET_RETRY: Duration = Duration::ZERO;
-/// An owner message in the transcript this soon after the assistant's own reply (or before it)
-/// is that reply: the agent's clock and the server's may differ a little.
+/// An owner message in the transcript up to this long before the assistant's own send was noted
+/// is that reply (the send is noted once the machine confirms it). Never after the send: that is
+/// the owner typing.
 const SENT_SLACK_MS: u64 = 10_000;
 /// The gate key of a working session (its buried-ask scans).
 const WORKING: &str = "working";
@@ -868,7 +869,8 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
 }
 
 /// When the owner last typed in the session: the transcript's last message from a person,
-/// unless it is the assistant's own reply (sent at or shortly after it). Its sends are known
+/// unless it is the assistant's own reply (in the transcript at most [`SENT_SLACK_MS`] before
+/// the send was noted, never after). Its sends are known
 /// from memory, or after a restart from its sent items.
 async fn owner_typed_at(a: &Arc<Assistant>, sid: &str, last_user_at: Option<u64>) -> Option<u64> {
     let at = last_user_at?;
@@ -880,7 +882,9 @@ async fn owner_typed_at(a: &Arc<Assistant>, sid: &str, last_user_at: Option<u64>
         }
     };
     match sent {
-        Some(sent) if at <= sent.saturating_add(SENT_SLACK_MS) => None,
+        // Its own reply is in the transcript at or a little before the send was noted (noted
+        // once the machine confirmed it); anything after the send is the owner's.
+        Some(sent) if (sent.saturating_sub(SENT_SLACK_MS)..=sent).contains(&at) => None,
         _ => Some(at),
     }
 }
@@ -1396,6 +1400,7 @@ impl Recorder<'_> {
             safe_would_send: d.safe_would_send,
             owner_always_ask: None,
             to_check,
+            wrong_note: None,
         };
         let text = (!store_text).then(|| ItemText {
             name: item.name.clone(),
@@ -2385,6 +2390,24 @@ mod tests {
         let mut sup = Supervisor::new(a(&state).clone());
         run(&mut sup, &state).await;
         assert_eq!(f.judges().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_owner_typing_seconds_after_the_assistants_reply_still_waits() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        // The slack is only before the send: a message 3 s after it is the owner's.
+        let sent = now_ms() - 5000;
+        a(&state).note_sent("s1", sent);
+        let f = fake(&state, "m1", typed_at(sent + 3000));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert!(f.judges().is_empty());
     }
 
     #[tokio::test]
@@ -3801,6 +3824,7 @@ mod tests {
             safe_would_send: Some(true),
             owner_always_ask: Some(false),
             to_check: false,
+            wrong_note: None,
         }
     }
 

@@ -338,12 +338,30 @@ async fn overview(
     .await?;
     let mut needs_you = Vec::new();
     let mut to_check = Vec::new();
-    // Newest first: a session's first waiting item is the one that needs the owner.
-    let mut waiting: HashSet<String> = HashSet::new();
-    for i in open.into_iter().filter(|i| kept(&filter, &i.profile)) {
+    let open: Vec<Item> = open
+        .into_iter()
+        .filter(|i| kept(&filter, &i.profile))
+        .collect();
+    // The one item per session that needs the owner: a held item before a would-hold before a
+    // would-reply, the newest of its kind (`open` is newest first).
+    let rank = |k: ItemKind| match k {
+        ItemKind::Held => 0,
+        ItemKind::WouldHold => 1,
+        _ => 2,
+    };
+    let mut best: HashMap<&str, (u8, i64)> = HashMap::new();
+    for i in open.iter().filter(|i| i.waits()) {
+        let r = rank(i.kind);
+        let e = best.entry(i.session_id.as_str()).or_insert((r, i.id));
+        if r < e.0 {
+            *e = (r, i.id);
+        }
+    }
+    let needing: HashSet<i64> = best.values().map(|&(_, id)| id).collect();
+    for i in open {
         let i = with_text(&a, i);
         if i.waits() {
-            if waiting.insert(i.session_id.clone()) {
+            if needing.contains(&i.id) {
                 needs_you.push(i);
             } else {
                 to_check.push(i);
@@ -948,7 +966,7 @@ async fn wrong(
             st.set_outcome(id, Outcome::Wrong)?;
         }
         if let (true, Some(t)) = (keep, &text) {
-            st.set_owner_text(id, t)?;
+            st.set_wrong_note(id, t)?;
         }
         st.log(&entry)
     })
@@ -1355,12 +1373,19 @@ async fn put_settings(
     let max_level = policy.max_level;
     let stored = db(&a, move |st| {
         let old = st.setting(&scope)?;
-        let new = Setting {
-            level: level.unwrap_or(old.and_then(|o| o.level)),
-            care: care.unwrap_or(old.and_then(|o| o.care)),
-            set_at: now,
+        let new_level = level.unwrap_or(old.and_then(|o| o.level));
+        // `set_at` is when the level was set: the figures count from it, and a care change
+        // alone keeps them.
+        let set_at = match old {
+            Some(o) if o.level == new_level => o.set_at,
+            _ => now,
         };
-        st.set(&scope, &new)?;
+        let new = Setting {
+            level: new_level,
+            care: care.unwrap_or(old.and_then(|o| o.care)),
+            set_at,
+        };
+        st.set_logged_at(&scope, &new, now)?;
         let target = session_id.as_deref().unwrap_or(&project);
         st.log(&ActivityEntry {
             at: now,
@@ -1743,6 +1768,7 @@ mod tests {
             safe_would_send: None,
             owner_always_ask: None,
             to_check: false,
+            wrong_note: None,
         }
     }
 
@@ -2086,15 +2112,16 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["enabled"], true);
         assert_eq!(v["paused"], false);
-        // One item per session needs you: its newest (the loop closes the older ones; any it
-        // has not closed yet are listed to check). A would-reply waits whether or not fleet
-        // state shows the session stalled: the loop closes it once the session moves on.
+        // One item per session needs you: a held item first, then a would-hold, then a
+        // would-reply, the newest of a kind (the loop closes the older ones; any it has not
+        // closed yet are listed to check). A would-reply waits whether or not fleet state shows
+        // the session stalled: the loop closes it once the session moves on.
         let mut needs = ids(&v["needs_you"]);
         needs.sort();
-        assert_eq!(needs, vec![waiting_would, later_would]);
+        assert_eq!(needs, vec![held, would_hold]);
         let mut check = ids(&v["to_check"]);
         check.sort();
-        assert_eq!(check, vec![held, would_hold, guessed]);
+        assert_eq!(check, vec![waiting_would, later_would, guessed]);
         let mut sent = ids(&v["handled"]);
         sent.sort();
         assert_eq!(sent, vec![guessed, handled]);
@@ -2122,10 +2149,10 @@ mod tests {
         let (_, v) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
         let mut needs = ids(&v["needs_you"]);
         needs.sort();
-        assert_eq!(needs, vec![waiting_would, later_would]);
+        assert_eq!(needs, vec![held, would_hold]);
         let mut check = ids(&v["to_check"]);
         check.sort();
-        assert_eq!(check, vec![held, would_hold, loose]);
+        assert_eq!(check, vec![waiting_would, later_would, loose]);
         assert!(stored(&state, loose).to_check);
         // `since` leaves out older sends.
         let (_, v) = send(
@@ -2137,6 +2164,50 @@ mod tests {
         )
         .await;
         assert_eq!(v["handled"], json!([]));
+    }
+
+    /// The figures count from when the level was set: a care change keeps the window.
+    #[tokio::test]
+    async fn only_a_level_change_restarts_the_figures_window() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![working("s1", "default", "o/homelab")]);
+        let view = token(&state, Role::View, "phone");
+        let put = |body: Value| {
+            let (state, view) = (state.clone(), view.clone());
+            async move {
+                let (status, v) = send(
+                    &state,
+                    "PUT",
+                    "/fleet/v1/assistant/settings",
+                    &view,
+                    Some(body),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{v}");
+            }
+        };
+        let set_at = || {
+            a(&state)
+                .store()
+                .setting(&Scope::Project {
+                    profile: "default".into(),
+                    project: "o/homelab".into(),
+                })
+                .unwrap()
+                .unwrap()
+                .set_at
+        };
+        put(json!({"project": "o/homelab", "level": "shadow"})).await;
+        let first = set_at();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        put(json!({"project": "o/homelab", "care": "relaxed"})).await;
+        assert_eq!(set_at(), first, "a care change keeps the window");
+        put(json!({"project": "o/homelab", "level": "shadow", "care": "strict"})).await;
+        assert_eq!(set_at(), first, "the same level again keeps it too");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        put(json!({"project": "o/homelab", "level": "safe"})).await;
+        assert!(set_at() > first, "a new level starts a new window");
     }
 
     #[tokio::test]
@@ -3220,7 +3291,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let it = stored(&state, guessed);
         assert_eq!(it.outcome, Some(Outcome::Wrong));
-        assert_eq!(it.owner_text.as_deref(), Some("we use region A"));
+        assert_eq!(it.wrong_note.as_deref(), Some("we use region A"));
         let log = a(&state).store().activity(20, Some("s1"), None).unwrap();
         assert!(log
             .iter()
@@ -3254,7 +3325,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(stored(&state, work).outcome, Some(Outcome::Wrong));
-        assert_eq!(stored(&state, work).owner_text, None);
+        assert_eq!(stored(&state, work).wrong_note, None);
         let (status, _) = send(
             &state,
             "POST",
@@ -4037,7 +4108,7 @@ mod tests {
         let it = stored(&state, id);
         assert_eq!(it.outcome, Some(Outcome::Differed));
         assert_eq!(it.owner_always_ask, None);
-        assert_eq!(it.owner_text.as_deref(), Some("A is cheaper"));
+        assert_eq!(it.wrong_note.as_deref(), Some("A is cheaper"));
         assert!(f.compares().is_empty() && f.replies().is_empty());
         // A later compare (an answer) does not overwrite the owner's own verdict.
         let (status, _) = send(
@@ -4051,7 +4122,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         until("the compare", || !f.compares().is_empty()).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(stored(&state, id).outcome, Some(Outcome::Differed));
+        let it = stored(&state, id);
+        assert_eq!(it.outcome, Some(Outcome::Differed));
+        // The answer is kept beside the owner's note, not over it.
+        assert_eq!(it.owner_text.as_deref(), Some("use B"));
+        assert_eq!(it.wrong_note.as_deref(), Some("A is cheaper"));
     }
 
     #[tokio::test]

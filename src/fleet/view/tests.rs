@@ -2976,7 +2976,9 @@ mod assistant {
         press(&mut shadow, KeyCode::Enter);
         let text = screen(&shadow, 140, 34);
         assert!(
-            text.contains("k right") && text.contains("w wrong") && !text.contains("u undo"),
+            text.contains("k would've been right")
+                && text.contains("w wrong")
+                && !text.contains("u undo"),
             "{text}"
         );
         assert_eq!(ch(&mut shadow, 'u'), Action::None);

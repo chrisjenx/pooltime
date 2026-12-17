@@ -479,7 +479,7 @@ impl State {
                 keys.push("k keep".into());
                 keys.push("u undo".into());
             } else {
-                keys.push("k right".into());
+                keys.push("k would've been right".into());
             }
             keys.push("w wrong".into());
         }
@@ -2244,6 +2244,7 @@ mod tests {
             safe_would_send: None,
             owner_always_ask: None,
             to_check: false,
+            wrong_note: None,
         }
     }
 

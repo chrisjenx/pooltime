@@ -1032,13 +1032,15 @@ again on something else.
 
 **To check** lists what is for when you have a minute: loose ends that ask nothing (a finished
 session with a PR up for review), guesses the assistant sent that you have not kept yet, and any
-older item of a session that is not its newest. Loose ends whose text does ask you something
+other open item of a session that has more than one (the one in Needs you is a held item before
+a would-hold before a would-reply, the newest of its kind). Loose ends whose text does ask you something
 still need you. Nothing in To check pushes a notification.
 
 ### Figures and suggestions
 
 Each project's track record is counted per profile, over the last 14 days but only since the
-project's level or care was last set (figures from another setting never argue for this one):
+project's level was last set (figures from another level never argue for this one; changing only
+the care keeps them):
 
 - **Shadow**: whether each "I would have said ..." matched what you then said. It is compared
   when you answer from the item (`enter`/`r` in the view) and also when you reply to the

@@ -113,6 +113,10 @@ pub struct Item {
     /// a question waiting on them (loose ends that ask nothing, such as a PR up for review).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub to_check: bool,
+    /// What the owner said was wrong with the reply (kept, like `owner_text`, only for a profile
+    /// that stores text). Apart from `owner_text`, so a later answer to a would-reply keeps it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrong_note: Option<String>,
 }
 
 impl Item {
@@ -196,7 +200,7 @@ pub struct AssistantStore {
 const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project, name, level, \
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
-    safe_would_send, owner_always_ask, to_check";
+    safe_would_send, owner_always_ask, to_check, wrong_note";
 
 /// The enum as its snake_case string.
 fn enc<T: Serialize>(v: &T) -> anyhow::Result<String> {
@@ -269,6 +273,7 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
         safe_would_send: row.get(26)?,
         owner_always_ask: row.get(27)?,
         to_check: row.get(28)?,
+        wrong_note: row.get(29)?,
     })
 }
 
@@ -418,6 +423,7 @@ impl AssistantStore {
             ("safe_would_send", "INTEGER"),
             ("owner_always_ask", "INTEGER"),
             ("to_check", "INTEGER NOT NULL DEFAULT 0"),
+            ("wrong_note", "TEXT"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -467,7 +473,7 @@ impl AssistantStore {
         conn.execute(
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -499,6 +505,7 @@ impl AssistantStore {
                 item.safe_would_send,
                 item.owner_always_ask,
                 item.to_check,
+                text(&item.wrong_note),
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -627,6 +634,15 @@ impl AssistantStore {
         Ok(())
     }
 
+    /// What the owner said was wrong with the reply; kept only for a profile that stores text.
+    pub fn set_wrong_note(&self, id: i64, text: &str) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE assistant_items SET wrong_note = ?2 WHERE id = ?1 AND text_stored = 1",
+            params![id, text],
+        )?;
+        Ok(())
+    }
+
     pub fn set_outcome(&self, id: i64, o: Outcome) -> anyhow::Result<()> {
         self.conn().execute(
             "UPDATE assistant_items SET outcome = ?2 WHERE id = ?1",
@@ -731,8 +747,13 @@ impl AssistantStore {
 
     // ---- settings ----
 
-    /// Replace the setting of `scope`.
+    /// Replace the setting of `scope`, logged in `decisions.md` at its `set_at`.
     pub fn set(&self, scope: &Scope, s: &Setting) -> anyhow::Result<()> {
+        self.set_logged_at(scope, s, s.set_at)
+    }
+
+    /// [`Self::set`], logged at `at` (a care change keeps the level's `set_at`).
+    pub fn set_logged_at(&self, scope: &Scope, s: &Setting, at: u64) -> anyhow::Result<()> {
         let (kind, profile, key) = scope_cols(scope);
         let conn = self.conn();
         conn.execute(
@@ -758,7 +779,7 @@ impl AssistantStore {
             Scope::Session(id) => format!("session session={}", token(id)),
         };
         self.append_decision(
-            s.set_at,
+            at,
             &format!(
                 "set {target} level={} care={}",
                 opt_str(&s.level),
@@ -1090,6 +1111,7 @@ mod tests {
             safe_would_send: None,
             owner_always_ask: None,
             to_check: false,
+            wrong_note: None,
         }
     }
 
