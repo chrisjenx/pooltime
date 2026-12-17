@@ -18,9 +18,11 @@ import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.sessions.DispatchTarget
 import dev.pooltime.core.sessions.ProfileCount
 import dev.pooltime.core.sessions.ProfileFilter
+import dev.pooltime.core.sessions.cycleFilter
 import dev.pooltime.core.sessions.dispatchTarget
 import dev.pooltime.core.sessions.profileCounts
 import dev.pooltime.core.sessions.profileOptions
+import dev.pooltime.core.sessions.quickSwitchFilter
 import dev.pooltime.core.store.CredentialStore
 import dev.pooltime.core.store.Credentials
 import dev.pooltime.core.store.MemoryFileCache
@@ -231,6 +233,90 @@ class ProfilesTest {
         runCurrent()
         assertTrue(two.ui.value.showSwitcher)
         assertFalse(two.ui.value.tagRows)
+    }
+
+    @Test
+    fun store_remembers_the_previous_filter() {
+        val prefs = Preferences(MemoryStore())
+        val fleet = MutableStateFlow<Credentials?>(fleetA)
+        val store = ProfileFilterStore(prefs, fleet)
+        assertNull(store.previous(), "nothing before the first change")
+
+        store.set(ProfileFilter.Only("claude-work"))
+        assertEquals(ProfileFilter.All, store.previous())
+        store.set(ProfileFilter.Only("claude-personal"))
+        assertEquals(ProfileFilter.Only("claude-work"), store.previous())
+        // Setting the one shown again keeps the one before it.
+        store.set(ProfileFilter.Only("claude-personal"))
+        assertEquals(ProfileFilter.Only("claude-work"), store.previous())
+
+        // Remembered across restarts, per fleet.
+        assertEquals(ProfileFilter.Only("claude-work"), ProfileFilterStore(prefs, MutableStateFlow(fleetA)).previous())
+        fleet.value = fleetB
+        assertNull(store.previous())
+        fleet.value = fleetA
+
+        // Leaving the fleet forgets both.
+        store.forget()
+        assertEquals(ProfileFilter.All, store.current())
+        assertNull(store.previous())
+    }
+
+    @Test
+    fun cycle_goes_all_then_each_profile_then_all() {
+        val profiles = profileCounts(twoProfiles)
+        val all = ProfileFilter.All
+        val personal = ProfileFilter.Only("claude-personal")
+        val work = ProfileFilter.Only("claude-work")
+        assertEquals(personal, cycleFilter(all, profiles))
+        assertEquals(work, cycleFilter(personal, profiles))
+        assertEquals(all, cycleFilter(work, profiles))
+        // Backwards wraps the other way.
+        assertEquals(work, cycleFilter(all, profiles, step = -1))
+        assertEquals(all, cycleFilter(personal, profiles, step = -1))
+        // A profile the fleet no longer has counts as All.
+        assertEquals(personal, cycleFilter(ProfileFilter.Only("gone"), profiles))
+    }
+
+    @Test
+    fun quick_switch_flips_between_the_last_two() {
+        val profiles = profileCounts(twoProfiles)
+        val personal = ProfileFilter.Only("claude-personal")
+        val work = ProfileFilter.Only("claude-work")
+        assertEquals(work, quickSwitchFilter(personal, work, profiles))
+        assertEquals(ProfileFilter.All, quickSwitchFilter(work, ProfileFilter.All, profiles))
+        // No previous yet (or it is the one shown, or gone): the next along the cycle.
+        assertEquals(personal, quickSwitchFilter(ProfileFilter.All, null, profiles))
+        assertEquals(work, quickSwitchFilter(personal, personal, profiles))
+        assertEquals(ProfileFilter.All, quickSwitchFilter(work, ProfileFilter.Only("gone"), profiles))
+    }
+
+    @Test
+    fun vm_quick_switch_and_cycle() = runTest {
+        val store = ProfileFilterStore(Preferences(MemoryStore()), MutableStateFlow(fleetA))
+        val vm = sessionsVm(twoProfiles, store)
+        val personal = ProfileFilter.Only("claude-personal")
+        val work = ProfileFilter.Only("claude-work")
+        // First tap, nothing before: the next profile.
+        assertEquals(personal, vm.quickSwitch())
+        // Picked from the sheet, then taps flip Personal <-> Work, even before the list catches up.
+        vm.setFilter(work)
+        assertEquals(personal, vm.quickSwitch())
+        assertEquals(work, vm.quickSwitch())
+        runCurrent()
+        assertEquals(work, vm.ui.value.filter)
+        assertEquals(setOf("w1", "w2", "w3", "o1"), vm.shownIds())
+        // Swipes walk the cycle either way.
+        assertEquals(ProfileFilter.All, vm.cycleProfile(1))
+        assertEquals(personal, vm.cycleProfile(1))
+        assertEquals(ProfileFilter.All, vm.cycleProfile(-1))
+
+        // One profile: nothing to switch, nothing changes.
+        val oneStore = ProfileFilterStore(Preferences(MemoryStore()), MutableStateFlow(fleetA))
+        val one = sessionsVm(twoProfiles.copy(machines = listOf(laptop.copy(profiles = listOf(this@ProfilesTest.personal))), sessions = twoProfiles.sessions.filter { it.profile != "claude-work" }), oneStore)
+        assertEquals(ProfileFilter.All, one.quickSwitch())
+        assertEquals(ProfileFilter.All, one.cycleProfile(1))
+        assertNull(oneStore.previous())
     }
 
     @Test

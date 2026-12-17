@@ -76,6 +76,27 @@ fun effectiveFilter(f: ProfileFilter, profiles: List<ProfileCount>): ProfileFilt
     else -> f
 }
 
+/**
+ * The filter [step] places along All → each profile (in [profiles]' order) → All from [current]:
+ * 1 is the next, -1 the one before. A [current] the fleet no longer has counts as All.
+ */
+fun cycleFilter(current: ProfileFilter, profiles: List<ProfileCount>, step: Int = 1): ProfileFilter {
+    val ring = listOf<ProfileFilter>(ProfileFilter.All) + profiles.map { ProfileFilter.Only(it.id) }
+    val at = ring.indexOf(current).coerceAtLeast(0)
+    return ring[((at + step) % ring.size + ring.size) % ring.size]
+}
+
+/**
+ * What a tap on the profile chip shows: the filter shown before [current] ([previous]), so a tap flips
+ * between the last two; the next along [cycleFilter] when there is no previous one yet, it is
+ * [current], or it names a profile the fleet no longer has.
+ */
+fun quickSwitchFilter(current: ProfileFilter, previous: ProfileFilter?, profiles: List<ProfileCount>): ProfileFilter = when {
+    previous == null || previous == current -> cycleFilter(current, profiles)
+    previous is ProfileFilter.Only && profiles.none { it.id == previous.id } -> cycleFilter(current, profiles)
+    else -> previous
+}
+
 /** The name a row's tag shows: the session's own label, else the fleet's, else the id. */
 fun profileLabelOf(s: FleetSession, profiles: List<ProfileCount>): String? {
     val id = s.profile ?: return null

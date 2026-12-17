@@ -7,7 +7,9 @@ import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.ProfileFilterStore
 import dev.pooltime.core.sessions.ProfileCount
 import dev.pooltime.core.sessions.ProfileFilter
+import dev.pooltime.core.sessions.cycleFilter
 import dev.pooltime.core.sessions.effectiveFilter
+import dev.pooltime.core.sessions.quickSwitchFilter
 import dev.pooltime.core.sessions.profileCounts
 import dev.pooltime.core.sessions.showsSwitcher
 import dev.pooltime.core.repo.SessionsRepository
@@ -123,6 +125,23 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
 
     /** Show [f]'s sessions; remembered for this fleet. */
     fun setFilter(f: ProfileFilter) = profileFilter.set(f)
+
+    /**
+     * The chip's tap: flip to the filter shown before this one (or the next profile when there is
+     * none yet). Returns the filter now shown; nothing changes when there is nothing to switch.
+     */
+    fun quickSwitch(): ProfileFilter = switchTo { current, profiles -> quickSwitchFilter(current, profileFilter.previous(), profiles) }
+
+    /** A swipe on the header: the next ([step] 1) or previous (-1) along All → each profile → All. */
+    fun cycleProfile(step: Int): ProfileFilter = switchTo { current, profiles -> cycleFilter(current, profiles, step) }
+
+    /** From the store's filter (not [ui]'s, which may trail a quick second tap). */
+    private fun switchTo(pick: (ProfileFilter, List<ProfileCount>) -> ProfileFilter): ProfileFilter {
+        val profiles = ui.value.profiles
+        val current = effectiveFilter(profileFilter.current(), profiles)
+        if (!showsSwitcher(profiles)) return current
+        return pick(current, profiles).also(profileFilter::set)
+    }
 
     init {
         repo.start()
