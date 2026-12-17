@@ -167,8 +167,9 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
   check; with the tag of a release release-please created (`v1.15.0`) it builds, uploads and
   publishes that release, to recover one whose build failed (re-running the failed jobs works too).
   Don't push version tags by hand.
-- Repository settings it relies on: Actions may create pull requests (Settings → Actions → General),
-  and squash merges use the PR title (Settings → General → Pull Requests).
+- Repository settings it relies on: Actions may create pull requests (Settings → Actions → General).
+  Merge with the PR title as the squash subject (`gh pr merge N --squash --subject "<title> (#N)"`);
+  GitHub's own default may take a one-commit PR's commit message instead.
 
 ## Docs
 

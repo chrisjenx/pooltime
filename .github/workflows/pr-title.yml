@@ -31,6 +31,6 @@ jobs:
             build
             ci
             chore
-          # A one-commit PR is squash-merged with that commit's message unless the repository's
-          # squash title is set to the PR title, so check the commit too.
-          validateSingleCommit: true
+          # Only the title is checked: PRs are squash-merged with the PR title as the commit
+          # subject (`gh pr merge --squash --subject "<title> (#N)"`), so a one-commit PR's own
+          # message never reaches main.
