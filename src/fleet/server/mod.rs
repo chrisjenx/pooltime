@@ -355,7 +355,7 @@ impl Hosted {
             settings: Settings {
                 inference_url: cfg.inference_url.clone(),
                 push: cfg.push.clone(),
-                assistant: cfg.assistant.clone(),
+                assistant: cfg.assistant.clone().bounded(),
                 assistant_dir: Some(fleet_dir.join("assistant")),
                 uploads: Some(uploads::UploadSettings::under(uploads::dir_under(
                     fleet_dir,

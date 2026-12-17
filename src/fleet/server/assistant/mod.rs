@@ -247,21 +247,26 @@ impl Assistant {
     }
 
     /// The policy of the session's profile, pooled when its machine says that profile runs on
-    /// the pool.
+    /// the pool. A session that names no profile is of its machine's default profile; only an
+    /// older agent that reports no profiles at all gets the open policy of `None`.
     pub fn policy_for(&self, s: &FleetSession, snap: &Snapshot) -> ProfilePolicy {
-        let profile = s.info.profile.as_deref();
-        let pooled = snap
+        let profiles = snap
             .machines
             .iter()
             .find(|m| m.name == s.machine)
-            .and_then(|m| {
-                m.profiles.iter().find(|p| match profile {
-                    Some(id) => p.id == id,
-                    None => p.default,
-                })
-            })
-            .is_some_and(|p| p.pooled);
-        self.cfg.policy(profile, pooled)
+            .map_or(&[][..], |m| &m.profiles[..]);
+        match s.info.profile.as_deref() {
+            Some(id) => {
+                let pooled = profiles.iter().any(|p| p.id == id && p.pooled);
+                self.cfg.policy(Some(id), pooled)
+            }
+            None if profiles.is_empty() => self.cfg.policy(None, false),
+            None => match profiles.iter().find(|p| p.default) {
+                Some(p) => self.cfg.policy(Some(&p.id), p.pooled),
+                // Profiles but none marked default: closed rather than guessed open.
+                None => self.cfg.policy(Some("default"), false),
+            },
+        }
     }
 
     /// The session's level and care now. A store that cannot be read gives `off`: nothing is

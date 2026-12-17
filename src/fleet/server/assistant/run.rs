@@ -25,7 +25,7 @@ use super::store::{ActivityEntry, AssistantStore, Item, ItemKind, Resolution};
 use super::{db_path, Assistant, ItemText, Lookup};
 use crate::config::{Care, Level, ProfilePolicy};
 use crate::fleet::proto::{
-    capability, Command, FleetSession, JudgeVerdict, SessionState, StallKind,
+    capability, ActivityKind, Command, FleetSession, JudgeVerdict, SessionState, StallKind,
 };
 use crate::fleet::server::push::{self, watch::display_name};
 use crate::fleet::server::registry::EnqueueError;
@@ -255,10 +255,15 @@ impl Supervisor {
                     }
                 }
                 None if s.info.state == SessionState::Working => {
-                    // Its question was answered or it went on; a buried ask waits for a scan.
+                    // Its question was answered or it went on; a buried ask (or, while nothing
+                    // runs, an offer) waits for a scan.
+                    let idle = activity_kind(s) == Some(ActivityKind::Idle);
                     sweeps.extend(
                         survey
-                            .held_of(sid, |i| i.stall != StallKind::BuriedAsk)
+                            .held_of(sid, |i| {
+                                i.stall != StallKind::BuriedAsk
+                                    && !(idle && i.stall == StallKind::Offer)
+                            })
                             .into_iter()
                             .map(|i| (i, row.policy.store_text)),
                     );
@@ -276,6 +281,33 @@ impl Supervisor {
                     }
                     self.scanned.insert(sid.clone(), now);
                     self.start(state, row, WORKING.into(), true);
+                }
+                None if s.info.state == SessionState::Done
+                    && activity_kind(s) != Some(ActivityKind::Scheduled) =>
+                {
+                    // Finished, and fleet state shows no stall: only its transcript can show an
+                    // offer, a wait on CI or a silent end. What was held for any other stall is
+                    // over; those three wait for the look.
+                    sweeps.extend(
+                        survey
+                            .held_of(sid, |i| !DONE_STALLS.contains(&i.stall))
+                            .into_iter()
+                            .map(|i| (i, row.policy.store_text)),
+                    );
+                    self.scanned.remove(sid);
+                    // One look per state of the session: a settled one is not peeked again
+                    // until its fleet state changes.
+                    let key = done_key(s);
+                    if !self.gate.ripe(sid, &key, now) {
+                        continue;
+                    }
+                    let settled = self
+                        .done
+                        .get(sid)
+                        .is_some_and(|d| d.key == key && d.retry_at.is_none_or(|at| now < at));
+                    if !settled {
+                        self.start(state, row, key, false);
+                    }
                 }
                 None => {
                     sweeps.extend(
@@ -602,9 +634,26 @@ impl Supervisor {
     }
 }
 
+/// The stalls only a finished session's transcript shows ([`stall::confirm`]).
+const DONE_STALLS: [StallKind; 3] = [StallKind::Offer, StallKind::Waiting, StallKind::SilentEnd];
+
+fn activity_kind(s: &FleetSession) -> Option<ActivityKind> {
+    s.info.activity.as_ref().map(|a| a.kind)
+}
+
 /// What a stall is, as fleet state shows it: a change restarts the grace clock and lets a
 /// settled session be looked at again.
 fn stall_key(s: &FleetSession, kind: StallKind) -> String {
+    format!("{kind:?}\u{1f}{}", state_key(s))
+}
+
+/// The gate key of a finished session that fleet state shows no stall for: its transcript is
+/// looked at once per state.
+fn done_key(s: &FleetSession) -> String {
+    format!("done\u{1f}{}", state_key(s))
+}
+
+fn state_key(s: &FleetSession) -> String {
     let i = &s.info;
     let prs: Vec<String> = i
         .prs
@@ -617,7 +666,7 @@ fn stall_key(s: &FleetSession, kind: StallKind) -> String {
         })
         .collect();
     format!(
-        "{kind:?}\u{1f}{}\u{1f}{:?}\u{1f}{:?}\u{1f}{:?}\u{1f}{:?}\u{1f}{}",
+        "{}\u{1f}{:?}\u{1f}{:?}\u{1f}{:?}\u{1f}{:?}\u{1f}{}",
         i.needs.as_deref().unwrap_or_default(),
         i.state,
         i.status,
@@ -711,7 +760,7 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         rec.sweep().await;
         return End::Cleared;
     };
-    let fp = stall::fingerprint(&job.session, &peek);
+    let fp = stall::fingerprint_for(&job.session, &peek, stall);
     let now = now_ms();
     let replied = a.owner_replied_at(job.sid());
     if !a.owner_quiet(peek.last_user_at, replied, now) {
@@ -722,18 +771,14 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         tracing::debug!(session = job.sid(), "assistant: owner active, waiting");
         return End::Retry(Duration::from_millis(wait).max(Duration::from_secs(1)));
     }
+    // A stall already filed (before a restart, too) is left. It is marked only once an outcome
+    // is filed ([`Recorder::record`], a "left" note, or just before a reply goes out), so a
+    // job cut short (a restart while the judge runs) looks at it again; `busy` keeps a second
+    // job off the session meanwhile.
     let mark = fp.clone();
-    match db(&a, move |st| {
-        if st.seen(&mark)? {
-            return Ok(false);
-        }
-        st.mark_seen(&mark, now)?;
-        Ok(true)
-    })
-    .await
-    {
-        Ok(true) => {}
-        Ok(false) => return End::Settled,
+    match db(&a, move |st| st.seen(&mark)).await {
+        Ok(false) => {}
+        Ok(true) => return End::Settled,
         Err(e) => {
             tracing::warn!(error = %e, "assistant: fingerprint store failed");
             return End::Retry(RETRY);
@@ -760,10 +805,7 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     // through the send.
     let (mut verdict, _judging) = match judge(&state, &a, &job, stall).await {
         Ok(v) => v,
-        Err(Fail::Offline) => {
-            rec.forget_seen().await;
-            return End::Retry(RETRY);
-        }
+        Err(Fail::Offline) => return End::Retry(RETRY),
         Err(Fail::Why(why)) => {
             tracing::info!(session = job.sid(), why = %why, "assistant: couldn't judge");
             rec.couldnt(&format!("couldn't judge: {why}"), job.level, job.care)
@@ -1026,15 +1068,13 @@ impl Recorder<'_> {
 
     /// Resolve the level again and decide at it. Anything but a send is filed here: listed at
     /// `watch`, held or would-reply as `decide` says; or dropped at `off`, when the owner has
-    /// the session (driving) or when the store cannot say, and then the stall is forgotten so it
-    /// surfaces again later.
+    /// the session (driving) or when the store cannot say. A dropped stall is not marked seen,
+    /// so it surfaces again later.
     async fn decide_now(&self, v: &JudgeVerdict) -> Decided {
         let Some((level, care)) = current(self.state, self.a, self.job).await else {
-            self.forget_seen().await;
             return Decided::Done(End::Settled);
         };
         if level == Level::Off {
-            self.forget_seen().await;
             return Decided::Done(End::Settled);
         }
         if !level.judges() {
@@ -1061,7 +1101,7 @@ impl Recorder<'_> {
                     .await;
             }
             Action::Nothing => {
-                self.note("left", format!("Nothing to do: {}", v.reason))
+                self.note("left", format!("Nothing to do: {}", v.reason), true)
                     .await;
             }
         }
@@ -1077,9 +1117,9 @@ impl Recorder<'_> {
         self.note(
             "moved_on",
             "Dropped my reply: the owner or session moved on".into(),
+            false,
         )
         .await;
-        self.forget_seen().await;
         End::Again
     }
 
@@ -1106,7 +1146,7 @@ impl Recorder<'_> {
             None => Some(false),
             Some(s) => peek(self.state, self.job)
                 .await
-                .map(|p| stall::fingerprint(&s, &p) == self.fp),
+                .map(|p| stall::fingerprint_for(&s, &p, self.stall) == self.fp),
         };
         match same {
             Some(true) => {}
@@ -1118,9 +1158,6 @@ impl Recorder<'_> {
                 return End::Settled;
             }
         }
-        if self.a.owner_replied_at(sid).is_some_and(|at| at >= started) {
-            return self.moved_on().await;
-        }
         let (level, care, kind, text) = match self.decide_now(v).await {
             Decided::Send {
                 level,
@@ -1130,6 +1167,17 @@ impl Recorder<'_> {
             } => (level, care, kind, text),
             Decided::Done(end) => return end,
         };
+        // Last, right before sending: an owner reply from a view since the job began, even one
+        // made while the level was read again, wins.
+        if self.a.owner_replied_at(sid).is_some_and(|at| at >= started) {
+            return self.moved_on().await;
+        }
+        // Marked before it goes, so a restart can never send it twice.
+        let fp = self.fp.clone();
+        if let Err(e) = db(self.a, move |st| st.mark_seen(&fp, now_ms())).await {
+            tracing::warn!(error = %e, "assistant: fingerprint store failed; not sent");
+            return End::Retry(RETRY);
+        }
         let command = Command::Reply {
             session_id: sid.to_string(),
             text: text.clone(),
@@ -1161,13 +1209,6 @@ impl Recorder<'_> {
         End::Settled
     }
 
-    async fn forget_seen(&self) {
-        let fp = self.fp.clone();
-        if let Err(e) = db(self.a, move |st| st.forget_seen(&fp)).await {
-            tracing::warn!(error = %e, "assistant: fingerprint store failed");
-        }
-    }
-
     /// Close the session's open held and would-hold items: its stall is gone.
     async fn sweep(&self) {
         let sid = self.job.sid().to_string();
@@ -1195,8 +1236,8 @@ impl Recorder<'_> {
         }
     }
 
-    /// An activity entry with no item.
-    async fn note(&self, kind: &'static str, text: String) {
+    /// An activity entry with no item; `settles` when it is the stall's outcome (marked seen).
+    async fn note(&self, kind: &'static str, text: String, settles: bool) {
         let s = &self.job.session.info;
         let entry = ActivityEntry {
             at: now_ms(),
@@ -1209,7 +1250,16 @@ impl Recorder<'_> {
             by_owner: false,
             text_stored: self.job.policy.store_text,
         };
-        if let Err(e) = db(self.a, move |st| st.log(&entry)).await {
+        let fp = settles.then(|| self.fp.clone());
+        let at = entry.at;
+        if let Err(e) = db(self.a, move |st| {
+            if let Some(fp) = fp {
+                st.mark_seen(&fp, at)?;
+            }
+            st.log(&entry)
+        })
+        .await
+        {
             tracing::warn!(error = %e, "assistant: activity not stored");
         }
         self.a.changed();
@@ -1276,6 +1326,8 @@ impl Recorder<'_> {
                 }
             }
             let id = st.insert_item(&item)?;
+            // Filed: this stall is not looked at again (not after a restart either).
+            st.mark_seen(&item.fingerprint, now)?;
             st.log(&ActivityEntry {
                 at: now,
                 profile: item.profile.clone(),
@@ -1351,8 +1403,9 @@ mod tests {
 
     use crate::config::{AssistantCfg, Care, Level, ProfileCfg};
     use crate::fleet::proto::{
-        capability, AskType, Command, CommandResult, Confidence, FleetSession, JudgeVerdict,
-        MachineReport, ProfileInfo, SessionInfo, SessionSetting, SessionState, StallKind, Verdict,
+        capability, Activity, ActivityKind, AskType, Command, CommandResult, Confidence,
+        FleetSession, JudgeVerdict, MachineReport, ProfileInfo, SessionInfo, SessionSetting,
+        SessionState, StallKind, Verdict,
     };
     use crate::fleet::server::assistant::claims::Claim;
     use crate::fleet::server::assistant::store::{
@@ -2051,6 +2104,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restart_while_judging_files_the_stall_after_all() {
+        let d = tempfile::tempdir().unwrap();
+        let sessions = || vec![blocked("s1", "default", "o/shop", "Which region?")];
+        {
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+            report_default(&state, sessions());
+            let f = fake(&state, "m1", |c| match c {
+                Command::Peek { .. } => peeked(REGION),
+                Command::Judge { .. } => silent(),
+                _ => ok(),
+            });
+            let mut sup = Supervisor::new(a(&state).clone());
+            sup.tick(&state).await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while f.judges().is_empty() {
+                assert!(Instant::now() < deadline, "the judge never started");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // The server stops while the judge runs: the job goes with it.
+            drop(sup);
+            let fp = stall::fingerprint(&fleet_session(&state, "s1"), &the_peek(REGION));
+            assert!(
+                !a(&state).store().seen(&fp).unwrap(),
+                "nothing is marked before an outcome is filed"
+            );
+        }
+        let state = fleet_in(d.path(), on());
+        report_default(&state, sessions());
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(Verdict::Hold, Confidence::High, None)),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1, "judged again after the restart");
+        let items = open(&state);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, ItemKind::Held);
+        // Filed now: marked, so a later pass (or restart) leaves it.
+        let fp = stall::fingerprint(&fleet_session(&state, "s1"), &the_peek(REGION));
+        assert!(a(&state).store().seen(&fp).unwrap());
+    }
+
+    #[tokio::test]
     async fn owner_replied_recently_waits() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet_in(d.path(), on());
@@ -2176,6 +2278,32 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(a(&state).brief().levels.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_naming_no_profile_takes_its_machines_default_profile() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        let unnamed = |id: &str| SessionInfo {
+            profile: None,
+            ..blocked(id, "default", "o/app", "Which region?")
+        };
+        // The machine's default profile is off the pool: closed, like any such profile.
+        report(
+            &state,
+            "m1",
+            ALL,
+            vec![profile("default", false)],
+            vec![unnamed("s1")],
+        );
+        // An older agent that reports no profiles at all: the pooled default, as before.
+        report(&state, "m2", ALL, vec![], vec![unnamed("s2")]);
+        let snap = state.snapshot();
+        let policy = |sid: &str| a(&state).policy_for(&fleet_session(&state, sid), &snap);
+        let closed = policy("s1");
+        assert_eq!((closed.max_level, closed.store_text), (Level::Off, false));
+        let open = policy("s2");
+        assert_eq!((open.max_level, open.store_text), (Level::Autopilot, true));
     }
 
     #[tokio::test]
@@ -2470,6 +2598,425 @@ mod tests {
         // The next scan waits for `buried_scan_every`.
         run(&mut sup, &state).await;
         assert_eq!(f.peeks(), 2, "one scan plus the check before sending");
+    }
+
+    fn done(id: &str, project: &str) -> SessionInfo {
+        session(id, "default", project, SessionState::Done, None)
+    }
+
+    fn with_activity(mut s: SessionInfo, kind: ActivityKind) -> SessionInfo {
+        s.activity = Some(Activity {
+            kind,
+            ..Activity::default()
+        });
+        s
+    }
+
+    /// A low-risk verdict of `stall` replying `text`, as `safe` may send.
+    fn low_risk(stall: StallKind, text: &str) -> CommandResult {
+        judged(JudgeVerdict {
+            stall,
+            ..verdict(Verdict::Reply, Confidence::High, Some(text))
+        })
+    }
+
+    /// Peeks answer `peek`, judges answer `judge`, anything else succeeds.
+    fn answers_peek(
+        peek: Peek,
+        judge: CommandResult,
+    ) -> impl Fn(&Command) -> CommandResult + Send + Sync + 'static {
+        move |c| match c {
+            Command::Peek { .. } => CommandResult {
+                ok: true,
+                peek: Some(peek.clone()),
+                ..CommandResult::default()
+            },
+            Command::Judge { .. } => judge.clone(),
+            _ => ok(),
+        }
+    }
+
+    const OFFERED: &[&str] = &["Tests pass and the PR is up.", "Want me to add the guard?"];
+
+    #[tokio::test]
+    async fn a_done_session_ending_on_an_offer_is_answered_at_safe() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        report_default(&state, vec![done("s1", "o/shop")]);
+        let f = fake(
+            &state,
+            "m1",
+            answers(OFFERED, low_risk(StallKind::Offer, "Yes, add it.")),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let judges = f.judges();
+        assert!(
+            matches!(
+                &judges[..],
+                [Command::Judge {
+                    stall: StallKind::Offer,
+                    ..
+                }]
+            ),
+            "{judges:?}"
+        );
+        assert_eq!(
+            f.replies(),
+            [("s1".to_string(), "Yes, add it.".to_string())]
+        );
+        let items = open(&state);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (items[0].kind, items[0].stall, items[0].level),
+            (ItemKind::Handled, StallKind::Offer, Level::Safe)
+        );
+        // Settled: later passes neither peek nor judge it again.
+        for _ in 0..3 {
+            run(&mut sup, &state).await;
+        }
+        assert_eq!(f.peeks(), 2, "one look plus the check before sending");
+        assert_eq!(f.judges().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_idle_working_session_ending_on_an_offer_is_answered_at_safe() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        let idle = with_activity(
+            session("s1", "default", "o/shop", SessionState::Working, None),
+            ActivityKind::Idle,
+        );
+        report_default(&state, vec![idle]);
+        let f = fake(
+            &state,
+            "m1",
+            answers(OFFERED, low_risk(StallKind::Offer, "Yes, add it.")),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(
+            f.replies(),
+            [("s1".to_string(), "Yes, add it.".to_string())]
+        );
+        let items = open(&state);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (items[0].kind, items[0].stall),
+            (ItemKind::Handled, StallKind::Offer)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_held_offer_of_an_idle_working_session_stays_open() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        let idle = with_activity(
+            session("s1", "default", "o/shop", SessionState::Working, None),
+            ActivityKind::Idle,
+        );
+        report_default(&state, vec![idle]);
+        let _f = fake(&state, "m1", answers(OFFERED, ok()));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(open(&state).len(), 1);
+        run(&mut sup, &state).await;
+        let items = open(&state);
+        assert_eq!(
+            items.len(),
+            1,
+            "the pass does not sweep the offer it listed"
+        );
+        assert_eq!(items[0].stall, StallKind::Offer);
+    }
+
+    /// One pass over a lone session at `watch` that peeks as `peek`: the stall it lists, if any.
+    async fn listed_at_watch(s: SessionInfo, peek: Peek) -> (Option<StallKind>, usize) {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        report_default(&state, vec![s]);
+        let f = fake(&state, "m1", answers_peek(peek, ok()));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let items = open(&state);
+        assert!(items.len() <= 1, "{items:?}");
+        assert!(items
+            .iter()
+            .all(|i| i.kind == ItemKind::Held && i.level == Level::Watch));
+        assert!(f.judges().is_empty(), "watch runs no model");
+        // A second and third pass look no further.
+        run(&mut sup, &state).await;
+        run(&mut sup, &state).await;
+        assert_eq!(open(&state).len(), items.len(), "nothing is swept or added");
+        (items.first().map(|i| i.stall), f.peeks())
+    }
+
+    #[tokio::test]
+    async fn each_stall_kind_is_listed_from_a_pass_at_watch() {
+        // Question and permission: blocked.
+        let q = listed_at_watch(
+            blocked("s1", "default", "o/shop", "Which region?"),
+            the_peek(REGION),
+        )
+        .await;
+        assert_eq!(q, (Some(StallKind::Question), 1));
+        let perm = listed_at_watch(
+            blocked("s1", "default", "o/shop", "Approve running git push?"),
+            the_peek(REGION),
+        )
+        .await;
+        assert_eq!(perm, (Some(StallKind::Permission), 1));
+        // Done with an open PR: loose ends.
+        let mut pr = done("s1", "o/shop");
+        pr.prs = vec![crate::fleet::proto::PrInfo {
+            number: 7,
+            state: "open".into(),
+            ..Default::default()
+        }];
+        let loose = listed_at_watch(pr, the_peek(&["PR opened."])).await;
+        assert_eq!(loose, (Some(StallKind::LooseEnds), 1));
+        // Done, with only its transcript to go on: offer, waiting, silent end.
+        let offer = listed_at_watch(done("s1", "o/shop"), the_peek(OFFERED)).await;
+        assert_eq!(offer, (Some(StallKind::Offer), 1));
+        let waiting = listed_at_watch(
+            done("s1", "o/shop"),
+            the_peek(&["PR is up. Waiting on CI to go green."]),
+        )
+        .await;
+        assert_eq!(waiting, (Some(StallKind::Waiting), 1));
+        let silent = listed_at_watch(
+            done("s1", "o/shop"),
+            Peek {
+                tools: vec![pooltime_plugin::ToolCall {
+                    name: "Bash".into(),
+                    summary: "cargo test".into(),
+                    status: pooltime_plugin::ToolStatus::Error,
+                }],
+                ..the_peek(&["The build failed. Remaining work: fix the lint errors."])
+            },
+        )
+        .await;
+        assert_eq!(silent, (Some(StallKind::SilentEnd), 1));
+        // Working: a buried ask.
+        let buried = listed_at_watch(
+            session("s1", "default", "o/shop", SessionState::Working, None),
+            the_peek(&["Step one is done. Should I also migrate the old rows?"]),
+        )
+        .await;
+        assert_eq!(buried, (Some(StallKind::BuriedAsk), 1));
+        // Done and plain: nothing, looked at once.
+        let plain =
+            listed_at_watch(done("s1", "o/shop"), the_peek(&["Merged and released."])).await;
+        assert_eq!(plain, (None, 1));
+    }
+
+    #[tokio::test]
+    async fn a_done_session_is_looked_at_again_only_when_its_state_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        report_default(&state, vec![done("s1", "o/shop")]);
+        let f = fake(&state, "m1", answers(&["Merged and released."], ok()));
+        let mut sup = Supervisor::new(a(&state).clone());
+        for _ in 0..3 {
+            run(&mut sup, &state).await;
+        }
+        assert_eq!(f.peeks(), 1);
+        // A scheduled wake-up: not a stall, never peeked.
+        report_default(
+            &state,
+            vec![with_activity(done("s1", "o/shop"), ActivityKind::Scheduled)],
+        );
+        run(&mut sup, &state).await;
+        assert_eq!(f.peeks(), 1);
+        // Its state changed (a merged PR showed up): one more look.
+        let mut merged = done("s1", "o/shop");
+        merged.prs = vec![crate::fleet::proto::PrInfo {
+            number: 7,
+            state: "merged".into(),
+            ..Default::default()
+        }];
+        report_default(&state, vec![merged]);
+        run(&mut sup, &state).await;
+        run(&mut sup, &state).await;
+        assert_eq!(f.peeks(), 2);
+        assert!(open(&state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn when_a_session_finishes_only_what_its_transcript_may_still_show_stays_open() {
+        let d = tempfile::tempdir().unwrap();
+        // A long grace: the finished session's transcript is not looked at in this test.
+        let state = fleet_in(d.path(), with_grace(Duration::from_secs(3600)));
+        let held = |stall: StallKind| Item {
+            session_id: "s1".into(),
+            kind: ItemKind::Held,
+            level: Level::Watch,
+            stall,
+            resolved_at: None,
+            resolution: None,
+            outcome: None,
+            ..matched_item("default", "o/shop", Outcome::Matched)
+        };
+        let st = a(&state).store();
+        let question = st.insert_item(&held(StallKind::Question)).unwrap();
+        let offer = st.insert_item(&held(StallKind::Offer)).unwrap();
+        report_default(&state, vec![done("s1", "o/shop")]);
+        let f = fake(&state, "m1", answers(&["Merged."], ok()));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.peeks(), 0, "not ripe yet");
+        let resolution = |id| st.item(id).unwrap().unwrap().resolution;
+        assert_eq!(resolution(question), Some(Resolution::ResolvedWithoutYou));
+        assert_eq!(resolution(offer), None, "the transcript check decides");
+    }
+
+    /// Peeks answer the next of `said` each time (the last one from then on).
+    fn growing(
+        said: &'static [&'static [&'static str]],
+        judge: CommandResult,
+    ) -> impl Fn(&Command) -> CommandResult + Send + Sync + 'static {
+        let n = AtomicUsize::new(0);
+        move |c| match c {
+            Command::Peek { .. } => {
+                let i = n.fetch_add(1, Ordering::SeqCst).min(said.len() - 1);
+                peeked(said[i])
+            }
+            Command::Judge { .. } => judge.clone(),
+            _ => ok(),
+        }
+    }
+
+    const ASK: &str = "Step one is done. Should I also migrate the old rows?";
+    const TALKING: &[&[&str]] = &[
+        &[ASK],
+        &[ASK, "Meanwhile I fixed the parser."],
+        &[ASK, "Meanwhile I fixed the parser.", "And the UI."],
+    ];
+
+    #[tokio::test]
+    async fn a_buried_ask_is_one_stall_while_the_session_keeps_talking() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(
+            d.path(),
+            AssistantCfg {
+                buried_scan_every: Duration::ZERO,
+                ..on()
+            },
+        );
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        report_default(
+            &state,
+            vec![session(
+                "s1",
+                "default",
+                "o/shop",
+                SessionState::Working,
+                None,
+            )],
+        );
+        let f = fake(
+            &state,
+            "m1",
+            growing(
+                TALKING,
+                judged(JudgeVerdict {
+                    stall: StallKind::BuriedAsk,
+                    ..verdict(Verdict::Hold, Confidence::High, None)
+                }),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        for _ in 0..3 {
+            run(&mut sup, &state).await;
+        }
+        assert_eq!(f.peeks(), 3, "scanned every pass");
+        assert_eq!(f.judges().len(), 1, "judged once");
+        let items = open(&state);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (items[0].kind, items[0].stall),
+            (ItemKind::Held, StallKind::BuriedAsk)
+        );
+        let held = a(&state)
+            .store()
+            .activity(50, Some("s1"), None)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "held")
+            .count();
+        assert_eq!(held, 1, "held (and pushed) once");
+    }
+
+    #[tokio::test]
+    async fn a_buried_ask_is_answered_though_the_session_said_more_before_the_send() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        report_default(
+            &state,
+            vec![session(
+                "s1",
+                "default",
+                "o/shop",
+                SessionState::Working,
+                None,
+            )],
+        );
+        let f = fake(
+            &state,
+            "m1",
+            growing(
+                TALKING,
+                judged(JudgeVerdict {
+                    stall: StallKind::BuriedAsk,
+                    ..verdict(Verdict::Reply, Confidence::High, Some("Yes, migrate them."))
+                }),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.peeks(), 2);
+        assert_eq!(
+            f.replies(),
+            [("s1".to_string(), "Yes, migrate them.".to_string())],
+            "the question still stands, so the reply goes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_buried_ask_overtaken_by_a_newer_question_is_not_answered() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        report_default(
+            &state,
+            vec![session(
+                "s1",
+                "default",
+                "o/shop",
+                SessionState::Working,
+                None,
+            )],
+        );
+        const OVERTAKEN: &[&[&str]] = &[&[ASK], &[ASK, "Can you send the staging key?"]];
+        let f = fake(
+            &state,
+            "m1",
+            growing(
+                OVERTAKEN,
+                judged(JudgeVerdict {
+                    stall: StallKind::BuriedAsk,
+                    ..verdict(Verdict::Reply, Confidence::High, Some("Yes, migrate them."))
+                }),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert!(f.replies().is_empty(), "{:?}", f.replies());
+        let act = a(&state).store().activity(10, Some("s1"), None).unwrap();
+        assert!(act.iter().any(|e| e.kind == "moved_on"), "{act:?}");
     }
 
     #[tokio::test]

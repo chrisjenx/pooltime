@@ -249,7 +249,10 @@ async fn report(
     match &state.assistant {
         Some(a) => match assistant::report_answer(&state, a, p.name).await {
             Ok(answer) => Ok(Json(answer).into_response()),
-            Err(_) => Ok(StatusCode::NO_CONTENT.into_response()),
+            Err(_) => {
+                tracing::warn!("assistant: report answer could not be made; sent none");
+                Ok(StatusCode::NO_CONTENT.into_response())
+            }
         },
         None => Ok(StatusCode::NO_CONTENT.into_response()),
     }

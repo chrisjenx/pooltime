@@ -17,9 +17,10 @@ pub enum Action {
 
 /// Decides what to do with a verdict at this level and care, and how to file it.
 ///
-/// Order: hard limits, then `Leave`, then a missing or blank reply, then low confidence, then the
-/// level's rules. `Off` and `Watch` never send (the loop does not call `decide` there, so this
-/// fails closed). `Shadow` applies the autopilot rules at the same care and files what would have
+/// Order: hard limits (held), then `Leave` (nothing), then a level below `Shadow` (held), then a
+/// `Hold` verdict (held), then a missing or blank reply, then low confidence, then the level's
+/// rules. `Off` and `Watch` never send (the loop does not call `decide` there, so this fails
+/// closed). `Shadow` applies the autopilot rules at the same care and files what would have
 /// happened as `WouldReply` or `WouldHold`.
 pub fn decide(v: &JudgeVerdict, level: Level, care: Care) -> (Action, ItemKind) {
     if let Some(reason) = hard_limit(v) {
@@ -145,7 +146,9 @@ mod tests {
         self, Contact, Destructive, Direction, Money, Physical, Public, RiskyDeploy, Secrets,
     };
     use crate::fleet::proto::Confidence::{self, High, Low, Medium};
-    use crate::fleet::proto::StallKind::{self, LooseEnds, Offer, Permission, Question, Waiting};
+    use crate::fleet::proto::StallKind::{
+        self, BuriedAsk, LooseEnds, Offer, Permission, Question, SilentEnd, Waiting,
+    };
     use crate::fleet::proto::Verdict::{self, Hold, Leave, Reply};
 
     const ALL_ASKS: [AskType; 8] = [
@@ -218,12 +221,90 @@ mod tests {
             Care::Relaxed,
         );
         assert!(is_hold(&out.0));
+        assert_eq!(out.1, ItemKind::Held);
         let out = decide(
             &v(Leave, High, AskType::None, Permission, true, true, true),
             Level::Safe,
             Care::Normal,
         );
         assert!(is_hold(&out.0));
+        assert_eq!(out.1, ItemKind::Held);
+    }
+
+    #[test]
+    fn safe_sends_a_silent_end_and_holds_a_buried_ask() {
+        let n = AskType::None;
+        for care in [Care::Strict, Care::Normal, Care::Relaxed] {
+            assert_eq!(
+                decide(
+                    &v(Reply, High, n, SilentEnd, true, true, false),
+                    Level::Safe,
+                    care
+                )
+                .1,
+                ItemKind::Handled
+            );
+            let out = decide(
+                &v(Reply, High, n, BuriedAsk, true, true, false),
+                Level::Safe,
+                care,
+            );
+            assert_eq!(
+                out,
+                (
+                    Action::Hold {
+                        reason: "not a low-risk step at safe".into()
+                    },
+                    ItemKind::Held
+                )
+            );
+            // A standing rule that answers it word for word lets it go.
+            assert_eq!(
+                decide(
+                    &v(Reply, High, n, BuriedAsk, true, true, true),
+                    Level::Safe,
+                    care
+                )
+                .1,
+                ItemKind::Handled
+            );
+        }
+    }
+
+    #[test]
+    fn autopilot_relaxed_sends_high_confidence_even_when_irreversible() {
+        let out = decide(
+            &v(Reply, High, AskType::None, Question, false, false, false),
+            Level::Autopilot,
+            Care::Relaxed,
+        );
+        assert_eq!(
+            out,
+            (
+                Action::Send {
+                    text: "go ahead".into()
+                },
+                ItemKind::Handled
+            )
+        );
+    }
+
+    #[test]
+    fn the_level_is_checked_before_a_hold_verdict_or_a_blank_reply() {
+        let mut blank = v(Hold, Low, AskType::None, Question, true, true, false);
+        blank.reply = None;
+        assert_eq!(
+            decide(&blank, Level::Watch, Care::Normal).0,
+            Action::Hold {
+                reason: "level does not send replies".into()
+            }
+        );
+        assert_eq!(
+            decide(&blank, Level::Autopilot, Care::Normal).0,
+            Action::Hold {
+                reason: "judge held it for the owner".into()
+            }
+        );
     }
 
     #[test]

@@ -75,13 +75,40 @@ const OFFER_LEADS: &[&str] = &[
     "do you want me to",
 ];
 /// A sentence with one of these and one of `WAIT_TARGETS` says the session waits on CI.
-const WAIT_VERBS: &[&str] = &[
-    "waiting", "wait", "awaiting", "queued", "enqueued", "once", "until",
+const WAIT_VERBS: &[&str] = &["waiting", "wait", "awaiting", "queued", "enqueued"];
+/// "once" and "until" wait only when the sentence looks ahead (`WAIT_AHEAD`): "once the checks
+/// pass I can merge" waits, "fixed the build once CI ran" does not.
+const WAIT_WHEN: &[&str] = &["once", "until"];
+const WAIT_AHEAD: &[&str] = &[
+    "pass",
+    "passes",
+    "finish",
+    "finishes",
+    "complete",
+    "completes",
+    "go green",
+    "goes green",
+    "turn green",
+    "turns green",
+    "is green",
+    "are green",
+    "land",
+    "lands",
+    "clear",
+    "clears",
+    "i can",
+    "we can",
+    "i'll",
+    "i will",
+    "we'll",
+    "will",
+    "then",
 ];
 const WAIT_TARGETS: &[&str] = &["ci", "checks", "merge queue"];
 /// The last text lists work that is still to do.
 const REMAINING_CUES: &[&str] = &[
     "remaining :",
+    "remaining work :",
     "still need",
     "left to do",
     "next steps",
@@ -131,6 +158,12 @@ pub fn confirm(s: &FleetSession, peek: &Peek) -> Option<StallKind> {
     }
     match s.info.state {
         SessionState::Working => {
+            // Claude Code still says working, but nothing runs: an offer it ended on waits.
+            if activity_kind(s) == Some(ActivityKind::Idle)
+                && last_text(peek).is_some_and(ends_on_offer)
+            {
+                return Some(StallKind::Offer);
+            }
             if owner_questions(&peek.said).is_empty() {
                 None
             } else {
@@ -215,6 +248,33 @@ pub fn fingerprint(s: &FleetSession, peek: &Peek) -> String {
     h.update((peek.said.len() as u64).to_le_bytes());
     for said in &peek.said {
         put_str(&mut h, said);
+    }
+    match peek.last_user_at {
+        Some(at) => {
+            h.update([1]);
+            h.update(at.to_le_bytes());
+        }
+        None => h.update([0]),
+    }
+    hex::encode(h.finalize())
+}
+
+/// [`fingerprint`] for a stall of `kind`. A buried ask is the question itself: the session id,
+/// the latest question it put to the owner and when the owner last wrote, so a working session
+/// that keeps talking is still the same stall while that question stands.
+pub fn fingerprint_for(s: &FleetSession, peek: &Peek, kind: StallKind) -> String {
+    if kind != StallKind::BuriedAsk {
+        return fingerprint(s, peek);
+    }
+    let mut h = Sha256::new();
+    h.update(b"buried_ask\0");
+    put_str(&mut h, &s.info.session_id);
+    match owner_questions(&peek.said).last() {
+        Some(q) => {
+            h.update([1]);
+            put_str(&mut h, q);
+        }
+        None => h.update([0]),
     }
     match peek.last_user_at {
         Some(at) => {
@@ -327,7 +387,8 @@ fn ends_on_offer(text: &str) -> bool {
 fn says_waiting(text: &str) -> bool {
     paragraphs(text).iter().flatten().any(|sentence| {
         let w = words(sentence);
-        has_cue(&w, WAIT_VERBS) && has_cue(&w, WAIT_TARGETS)
+        let waits = has_cue(&w, WAIT_VERBS) || (has_cue(&w, WAIT_WHEN) && has_cue(&w, WAIT_AHEAD));
+        waits && has_cue(&w, WAIT_TARGETS)
     })
 }
 
@@ -562,6 +623,8 @@ mod tests {
             SELF_DIRECTED_LEADS,
             OFFER_LEADS,
             WAIT_VERBS,
+            WAIT_WHEN,
+            WAIT_AHEAD,
             WAIT_TARGETS,
             REMAINING_CUES,
         ] {
@@ -752,6 +815,43 @@ mod tests {
     }
 
     #[test]
+    fn once_or_until_wait_only_when_the_sentence_looks_ahead() {
+        for last in [
+            "Fixed the build once CI ran.",
+            "Merged once CI was green.",
+            "It failed until the checks were rerun.",
+        ] {
+            assert_eq!(confirm(&sess(Done, None), &peek(&[last])), None, "{last}");
+        }
+        for last in [
+            "I'll merge once CI is green.",
+            "Holding until the checks pass.",
+            "Once CI finishes, then I tag it.",
+        ] {
+            assert_eq!(
+                confirm(&sess(Done, None), &peek(&[last])),
+                Some(StallKind::Waiting),
+                "{last}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_idle_working_session_ending_on_an_offer_is_an_offer() {
+        let p = peek(&["Tests pass.", "Want me to add the migration guard?"]);
+        let idle = activity(sess(Working, None), ActivityKind::Idle);
+        assert_eq!(confirm(&idle, &p), Some(StallKind::Offer));
+        // Still running a turn: it may yet carry on, and the offer asks nothing of the reader.
+        let active = activity(sess(Working, None), ActivityKind::Active);
+        assert_eq!(confirm(&active, &p), None);
+        assert_eq!(confirm(&sess(Working, None), &p), None);
+        // Idle without an offer: a buried ask is still found, and plain text is nothing.
+        let asked = peek(&["Done. Can you check the staging key? I'll wait."]);
+        assert_eq!(confirm(&idle, &asked), Some(StallKind::BuriedAsk));
+        assert_eq!(confirm(&idle, &peek(&["Done."])), None);
+    }
+
+    #[test]
     fn mentioning_ci_without_waiting_on_it_is_not_waiting() {
         for last in [
             "Removed the merge queue config.",
@@ -797,6 +897,13 @@ mod tests {
                 "{last}"
             );
         }
+    }
+
+    #[test]
+    fn remaining_work_is_listed_work() {
+        let mut p = peek(&["Stopped. Remaining work: update the docs."]);
+        p.tools = vec![tool(ToolStatus::Error)];
+        assert_eq!(confirm(&sess(Done, None), &p), Some(StallKind::SilentEnd));
     }
 
     #[test]
@@ -1045,6 +1152,59 @@ mod tests {
         assert_ne!(
             fingerprint(&sess(Blocked, None), &peek(&["a"])),
             fingerprint(&sess(Blocked, Some("")), &peek(&["a"]))
+        );
+    }
+
+    #[test]
+    fn a_buried_ask_is_fingerprinted_by_its_question() {
+        let s = sess(Working, None);
+        let ask = "Can you send the staging key?";
+        let a = fingerprint_for(&s, &peek(&["Fixed it.", ask]), StallKind::BuriedAsk);
+        // The session keeps talking; the question stands: the same stall.
+        assert_eq!(
+            a,
+            fingerprint_for(
+                &s,
+                &peek(&["Fixed it.", ask, "Now on the UI.", "UI done."]),
+                StallKind::BuriedAsk
+            )
+        );
+        // A newer question, or the owner writing, is a new stall.
+        assert_ne!(
+            a,
+            fingerprint_for(
+                &s,
+                &peek(&[ask, "Should I drop the old table?"]),
+                StallKind::BuriedAsk
+            )
+        );
+        assert_ne!(
+            a,
+            fingerprint_for(
+                &s,
+                &Peek {
+                    last_user_at: Some(5),
+                    ..peek(&["Fixed it.", ask])
+                },
+                StallKind::BuriedAsk
+            )
+        );
+        let mut other = s.clone();
+        other.info.session_id = "s2".into();
+        assert_ne!(
+            a,
+            fingerprint_for(&other, &peek(&["Fixed it.", ask]), StallKind::BuriedAsk)
+        );
+        // Any other kind is the plain fingerprint.
+        let p = peek(&["x"]);
+        let b = sess(Blocked, Some("q"));
+        assert_eq!(
+            fingerprint_for(&b, &p, StallKind::Question),
+            fingerprint(&b, &p)
+        );
+        assert_ne!(
+            fingerprint_for(&b, &p, StallKind::BuriedAsk),
+            fingerprint(&b, &p)
         );
     }
 

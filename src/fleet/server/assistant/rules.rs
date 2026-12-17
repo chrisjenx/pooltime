@@ -74,6 +74,8 @@ pub const HARD_LIMITS: &str = "\
 ";
 
 const MAX_PROFILE_LEN: usize = 64;
+/// Reads of a rules file that keeps changing under the read, before the last one is kept.
+const RELOAD_TRIES: usize = 3;
 
 /// A profile id comes from an agent report, so it is untrusted: only a plain file stem passes
 /// (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`).
@@ -123,18 +125,40 @@ impl Rules {
 
     /// Read the file (seeding it first if it's missing) and remember what was read.
     fn reload(&mut self) -> Result<()> {
+        self.reload_with(|p| fs::read_to_string(p))
+    }
+
+    /// [`Rules::reload`] with `read` doing the read. The file is stat'ed before and after the
+    /// read and read again when the two differ, so the mtime and length kept are those of the
+    /// text kept: an edit saved during a read is never taken as already seen.
+    fn reload_with(
+        &mut self,
+        mut read: impl FnMut(&Path) -> std::io::Result<String>,
+    ) -> Result<()> {
         if fs::symlink_metadata(&self.path).is_err() {
             let seed = if self.pooled { SEED } else { TENANT_SEED };
             atomic_write(&self.path, seed.as_bytes(), 0o600)
                 .with_context(|| format!("seeding {}", self.path.display()))?;
         }
-        let text = fs::read_to_string(&self.path)
-            .with_context(|| format!("reading {}", self.path.display()))?;
-        let meta = fs::metadata(&self.path)?;
-        self.text = text;
-        self.mtime = meta.modified().ok();
-        self.len = meta.len();
-        Ok(())
+        let stat = |p: &Path| -> Result<(Option<SystemTime>, u64)> {
+            let meta = fs::metadata(p).with_context(|| format!("reading {}", p.display()))?;
+            Ok((meta.modified().ok(), meta.len()))
+        };
+        let mut tries = 0;
+        loop {
+            let before = stat(&self.path)?;
+            let text =
+                read(&self.path).with_context(|| format!("reading {}", self.path.display()))?;
+            let after = stat(&self.path)?;
+            tries += 1;
+            // Still changing after a few tries: keep the text with the earlier stat, so the
+            // next refresh reads it again.
+            if before == after || tries >= RELOAD_TRIES {
+                self.text = text;
+                (self.mtime, self.len) = before;
+                return Ok(());
+            }
+        }
     }
 
     /// Re-read the file if its mtime or length changed (a coarse mtime can miss a quick edit).
@@ -263,6 +287,33 @@ mod tests {
         assert!(r.for_judge().contains("other  edit"));
         // rewritten with identical text: not a change
         std::fs::write(&path, "## Never ask\n- other  edit\n").unwrap();
+        assert!(!r.refresh().unwrap());
+    }
+
+    #[test]
+    fn an_edit_landing_during_a_read_is_not_lost() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("rules/default.md");
+        let mut r = Rules::load_or_seed(d.path(), "default", true).unwrap();
+        std::fs::write(&path, "## Never ask\n- first\n").unwrap();
+        // The owner saves again right after the first read: a later stat sees the new file.
+        let mut reads = 0;
+        let read = |p: &Path| {
+            let text = fs::read_to_string(p);
+            reads += 1;
+            if reads == 1 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::fs::write(p, "## Never ask\n- second, longer\n").unwrap();
+            }
+            text
+        };
+        r.reload_with(read).unwrap();
+        assert!(
+            r.for_judge().contains("second, longer"),
+            "{}",
+            r.for_judge()
+        );
+        // What was read is what was stat'ed: nothing new on the next refresh.
         assert!(!r.refresh().unwrap());
     }
 

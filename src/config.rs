@@ -629,6 +629,18 @@ impl AssistantCfg {
     fn is_default(&self) -> bool {
         *self == AssistantCfg::default()
     }
+
+    /// Kept within what the assistant can use: `allowance` a share from 0 to 1 (a value that is
+    /// not a number spends nothing), `judge_timeout` from 30 s to 30 min (what an agent allows).
+    pub fn bounded(mut self) -> AssistantCfg {
+        self.allowance = if self.allowance.is_finite() {
+            self.allowance.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.judge_timeout = self.judge_timeout.clamp(SECS(30), SECS(1800));
+        self
+    }
 }
 
 /// What a push notification announces.
@@ -845,6 +857,7 @@ impl Config {
             .anthropic
             .usage_fetch_timeout
             .max(Duration::from_millis(250));
+        self.fleet.assistant = std::mem::take(&mut self.fleet.assistant).bounded();
     }
 
     /// Atomically write `config.toml` with mode 0600.
@@ -1154,6 +1167,31 @@ mod tests {
         assert_eq!(c.judge_timeout, Duration::from_secs(600));
         assert_eq!(c.buried_scan_every, Duration::from_secs(300));
         assert_eq!(c.retention, Duration::from_secs(30 * 86400));
+    }
+
+    #[test]
+    fn assistant_values_are_kept_in_bounds() {
+        let b = |allowance: f64, judge_timeout: u64| {
+            let c = AssistantCfg {
+                allowance,
+                judge_timeout: Duration::from_secs(judge_timeout),
+                ..AssistantCfg::default()
+            }
+            .bounded();
+            (c.allowance, c.judge_timeout.as_secs())
+        };
+        assert_eq!(b(0.15, 600), (0.15, 600));
+        assert_eq!(b(-1.0, 5), (0.0, 30));
+        assert_eq!(b(3.0, 100_000), (1.0, 1800));
+        assert_eq!(b(f64::NAN, 30), (0.0, 30));
+        assert_eq!(b(f64::INFINITY, 1800), (0.0, 1800));
+        // The runtime config is bounded on load.
+        let mut cfg = Config::default();
+        cfg.fleet.assistant.allowance = 2.0;
+        cfg.fleet.assistant.judge_timeout = Duration::ZERO;
+        cfg.normalize();
+        assert_eq!(cfg.fleet.assistant.allowance, 1.0);
+        assert_eq!(cfg.fleet.assistant.judge_timeout, Duration::from_secs(30));
     }
 
     #[test]

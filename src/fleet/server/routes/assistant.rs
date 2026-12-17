@@ -438,7 +438,7 @@ async fn live_question(state: &Shared, a: &Arc<Assistant>, item: &Item) -> Optio
         tracing::debug!(item = item.id, "assistant: live question unavailable");
         return None;
     };
-    if stall::fingerprint(&s, &peek) != item.fingerprint {
+    if stall::fingerprint_for(&s, &peek, item.stall) != item.fingerprint {
         tracing::debug!(
             item = item.id,
             "assistant: session moved on; no live question"
@@ -484,7 +484,7 @@ async fn answer(
     if !req.force {
         let fresh = peek_session(&state, &item.session_id)
             .await
-            .map(|(s, p)| stall::fingerprint(&s, &p) == item.fingerprint);
+            .map(|(s, p)| stall::fingerprint_for(&s, &p, item.stall) == item.fingerprint);
         match fresh {
             Some(true) => {}
             Some(false) => {
@@ -584,8 +584,8 @@ async fn deliver_answer(
 
 /// Whether the owner's answer matches what the assistant would have said, recorded as the item's
 /// outcome. Runs only on the machine holding the session, whose agent runs it in the session's
-/// own profile; skipped (no outcome) when that machine is offline, can't judge, or the profile's
-/// budget is paused.
+/// own profile; skipped (no outcome) when the item has no question, when that machine is
+/// offline or can't judge, or when the profile's budget is paused.
 async fn compare(
     state: Shared,
     a: Arc<Assistant>,
@@ -595,6 +595,11 @@ async fn compare(
     would_text: String,
 ) {
     let id = item.id;
+    // A no-store item after a restart has no question left: nothing to weigh the answers by.
+    let Some(question) = item.question.clone().filter(|q| !q.trim().is_empty()) else {
+        tracing::info!(item = id, "assistant: compare skipped, no question");
+        return;
+    };
     let Some(machine) = state.registry().holder(&item.session_id, Instant::now()) else {
         tracing::info!(item = id, "assistant: compare skipped, session offline");
         return;
@@ -612,7 +617,7 @@ async fn compare(
     let timeout = a.cfg().judge_timeout;
     let command = Command::Compare {
         session_id: item.session_id.clone(),
-        question: item.question.clone().unwrap_or_default(),
+        question,
         owner_text,
         would_text,
         model: policy.model_for(item.care).map(str::to_owned),
@@ -1416,7 +1421,7 @@ mod tests {
             .iter()
             .find(|s| s.info.session_id == item.session_id)
         {
-            item.fingerprint = stall::fingerprint(s, peek);
+            item.fingerprint = stall::fingerprint_for(s, peek, item.stall);
         }
         a(state).store().insert_item(&item).unwrap()
     }
@@ -2115,6 +2120,51 @@ mod tests {
         let it = stored(&state, id);
         assert_eq!(it.resolution, Some(Resolution::Answered));
         assert_eq!(it.outcome, None);
+    }
+
+    #[tokio::test]
+    async fn compare_is_skipped_without_a_question() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &Item {
+                question: None,
+                ..item(
+                    "default",
+                    "s1",
+                    ItemKind::WouldReply,
+                    Some("Region B"),
+                    true,
+                )
+            },
+        );
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.replies().len(), 1);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            f.compares().is_empty(),
+            "nothing to compare the answers against"
+        );
+        assert_eq!(stored(&state, id).outcome, None);
+        // Not a run spent from the budget either.
+        let runs = a(&state)
+            .budgets()
+            .lock()
+            .await
+            .views(OffsetDateTime::now_utc());
+        assert!(runs.iter().all(|b| b.runs_today == 0), "{runs:?}");
     }
 
     #[tokio::test]
