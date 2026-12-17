@@ -993,11 +993,14 @@ A session's level is its own setting, else its project's, else `default_level`; 
 
 Care is how sure the assistant must be, whatever the level.
 
-| Care | Sends at | Merges / releases | Learning | Drift check |
-|---|---|---|---|---|
-| `strict` | high confidence only; guesses are always held | held unless a rule scoped to this project allows it | proposes a rule for you to accept; never adopts one alone | after 15 min or 2 turns off plan |
-| `normal` | high; medium if reversible and private | per the rules | adopts after 3 consistent answers | after 30 min or 3 turns |
-| `relaxed` | high; medium if reversible | per the rules | adopts after 3 consistent answers | after 60 min |
+| Care | Sends at | Merges / releases |
+|---|---|---|
+| `strict` | high confidence only; guesses are always held | held unless a rule scoped to this project allows it |
+| `normal` | high; medium if reversible and private | per the rules |
+| `relaxed` | high; medium if reversible | per the rules |
+
+Learning rules from your answers and checking a session for drift from its plan come in a later
+phase; for now, care sets only how sure the assistant must be and which model judges.
 
 Care also picks the judge model: `strict` uses the profile's default (strongest) model, `normal` and
 `relaxed` use `routine_model`. Hard limits (money, going public, contacting people, secrets, destructive
@@ -1024,8 +1027,8 @@ session text unless `store_text = true`.
 ### What the config does not hold
 
 The config only sets defaults and per-profile policy. The level and care of an individual project or session
-are set from the view (`l` on a project or session) or the `pooltime view` command line, stored on
-the fleet server and logged in Activity.
+are set from the view (`l` on a project, `L` on a session, `c` for care) or the `pooltime view` command
+line, stored on the fleet server and logged in the activity feed (`GET /fleet/v1/assistant/activity`).
 
 ### In `pooltime view`
 
@@ -1044,12 +1047,15 @@ than one is shown, and `p` still switches the profile. Bare letters are commands
 | `r` | reply in your own words (type in the input line, `enter` sends). If the session has moved on, or could not be checked, the view says so and asks: `y` sends anyway, `n` or `esc` cancels (Enter never does) |
 | `o` | open the session |
 | `t` | take the session over, or hand it back |
-| `l` / `L` | step the level of the project (of the item's project), or with `L` of the item's own session: off, watch, shadow, safe, autopilot |
+| `l` / `L` | step the level of the project (of the item's project), or with `L` of the item's own session: off, watch, shadow, safe, autopilot, then off again. It steps from the level you stored (a level above the profile's cap is shown capped, "autopilot (capped at safe)") and wraps at the cap |
 | `c` | step the care of the project: strict, normal, relaxed |
 | `x` / `u` / `w` | dismiss an item / undo a reply it sent / say "that was wrong" (with an optional note) |
 | `enter` on the Handled line | open or close the handled items |
 | `enter` on an item | open its card (below) |
 | `P` | pause or resume the assistant (nothing is sent while paused) |
+| `ctrl+c` | clear the reply or note being typed (a second one ends it); with nothing typed, press twice to quit |
+| `?` | the keys |
+| `esc` | close the help, else leave the mode |
 
 The **item card** shows one item in full: project, session, level, care and how long it was held; the
 question with its numbered suggested answers; "If you don't answer" and "Why it came to you" in grey; "I
@@ -1075,14 +1081,14 @@ pooltime view assistant resume
 
 `level` takes a project or a session id: a name with a `/` (`owner/repo`), or one the assistant already
 lists, is a project; anything else is looked up as a session id. `default` clears a level (or, after
-`--care`, a care); a care you do not name is left alone. To scope it to one profile, put `--profile ID`
-before `assistant` (`pooltime view --profile ID assistant …`); without it, `CLAUDE_CONFIG_DIR` decides,
-as for the view.
+`--care`, a care); a care you do not name is left alone. To scope it to one profile, add `--profile ID`
+(`pooltime view assistant --profile ID …`, or before `assistant`); without it, `CLAUDE_CONFIG_DIR`
+decides, as for the view.
 
 ### Raising a project, pausing
 
 Levels and care live on the fleet server, per profile and project (and per session when you set one),
-and every change shows in Activity. Change them from the view (`l` / `L` / `c` in the Assistant mode)
+and every change is logged in the activity feed (`GET /fleet/v1/assistant/activity`). Change them from the view (`l` / `L` / `c` in the Assistant mode)
 or the command line (any view client can also use `PUT /fleet/v1/assistant/settings`):
 
 ```sh
@@ -1117,14 +1123,17 @@ level ...`). What that means:
 - **Its own account.** The judge runs `claude -p` on the machine the session runs on, with that
   profile's `CLAUDE_CONFIG_DIR`, so it bills the work profile's own account, never the pool, and
   never runs on another machine. It reads only the session's folder and that profile's memory and
-  transcript folders for the project; it has read-only tools (`Read`, `Grep`, `Glob`) and keeps no
-  session of its own.
+  transcript folders for the project (not the session's folder when that is the home folder or
+  holds a profile's or the agent's own folder); it has read-only tools (`Read`, `Grep`, `Glob`),
+  starts none of the profile's MCP servers (`--strict-mcp-config`, every `mcp__*` tool refused),
+  fires none of its hooks (`--settings '{"disableAllHooks":true}'`) and keeps no session of its
+  own. The session's words reach it fenced, as data it is told never to take as rules.
 - **Its own rules, budget and record.** The work profile has its own rules file (seeded with the
   always-ask list only, none of the personal rules), its own daily cap, its own items, activity and
   figures. No decision in one profile reads another profile's data.
 - **No text on the server.** With `store_text` off (the default for every profile but the pooled
   one), `fleet.db` holds no session-derived text for the profile: its rows keep ids, levels, kinds
-  and outcomes. The question and suggested answers are held in the server's memory only (gone after a
+  and outcomes, plus the project and machine names (as the fleet itself lists them). The question and suggested answers are held in the server's memory only (gone after a
   restart; a view then fetches the live question from the machine with a peek), and the view shows
   "(text isn't kept for this profile)" where it has none.
 

@@ -1553,6 +1553,135 @@ mod assistant {
         assert!(a.status_now(Instant::now()).is_some_and(|s| s.error));
     }
 
+    /// `project()` with what a newer server adds: the stored level and the profile's cap.
+    fn capped(name: &str, level: &str, stored: Option<&str>, max: &str) -> ProjectRow {
+        serde_json::from_value(json!({
+            "profile": "default", "project": name, "level": level, "care": "normal",
+            "explicit": stored.is_some(), "stored_level": stored, "max_level": max,
+            "figures": figures(json!({})), "suggestion": null, "sessions": 1
+        }))
+        .unwrap()
+    }
+
+    fn level_sent(a: &mut App, key: char) -> Option<Level> {
+        match ch(a, key) {
+            Action::AssistantSetting { level, .. } => level,
+            _ => None,
+        }
+    }
+
+    /// The Assistant mode on the shop-app item, its project as `row`.
+    fn on_item_with(row: ProjectRow) -> App {
+        let mut a = mode_app();
+        let ov = a.assistant.overview.clone().unwrap();
+        load(&mut a, ov, vec![row]);
+        a
+    }
+
+    #[test]
+    fn l_steps_from_the_stored_level_and_wraps_at_the_cap() {
+        // At the cap: the next step wraps to off, never past the cap.
+        let mut a = on_item_with(capped("shop-app", "safe", Some("safe"), "safe"));
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Off));
+        // Stored above the cap (shown capped): it steps from what is stored, so it can come down.
+        let mut a = on_item_with(capped("shop-app", "safe", Some("autopilot"), "safe"));
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Off));
+        // Nothing stored: from the level in effect.
+        let mut a = on_item_with(capped("shop-app", "watch", None, "autopilot"));
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Shadow));
+        // Capped at off: nothing to step through, and it says why.
+        let mut a = on_item_with(capped("shop-app", "off", Some("safe"), "off"));
+        assert_eq!(ch(&mut a, 'l'), Action::None);
+        let status = a.status_now(Instant::now()).unwrap();
+        assert!(
+            status.error && status.text.contains("max_level"),
+            "{}",
+            status.text
+        );
+        // A server that sends neither (older): as before, from the level shown.
+        let mut a = on_item_with(project(
+            "default",
+            "shop-app",
+            "shadow",
+            "strict",
+            figures(json!({})),
+        ));
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
+    }
+
+    #[test]
+    fn a_second_l_before_the_refetch_steps_from_the_level_just_sent() {
+        let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "autopilot"));
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Autopilot));
+        // The server's answer lands (a newer version): it counts from what it says again.
+        with_brief(&mut a, |b| b.version += 1);
+        let ov = a.assistant.overview.clone().unwrap();
+        load(
+            &mut a,
+            ov,
+            vec![capped("shop-app", "watch", Some("watch"), "autopilot")],
+        );
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Shadow));
+    }
+
+    /// `mode_app()` with the overview's per-session levels set to `sessions`.
+    fn with_sessions(sessions: Value) -> App {
+        let mut a = mode_app();
+        let mut ov = a.assistant.overview.clone().unwrap();
+        ov.sessions = serde_json::from_value(sessions).unwrap();
+        let projects = a.assistant.projects.clone();
+        load(&mut a, ov, projects);
+        a
+    }
+
+    #[test]
+    fn a_session_below_shadow_shows_and_steps_from_its_own_level() {
+        // Its project is at shadow, the session itself at watch (not in the brief's levels).
+        let mut a = with_sessions(json!({
+            "laptop-SSE:RVRoutes": {"level": "watch", "stored": "watch", "max_level": "autopilot"}
+        }));
+        let lines = lines_of(&a, 120, 30);
+        let held = &lines[row_with(&lines, "shop-app · checkout-v2")];
+        assert!(held.contains("watch") && !held.contains("shadow"), "{held}");
+        assert_eq!(level_sent(&mut a, 'L'), Some(Level::Shadow));
+    }
+
+    #[test]
+    fn shift_l_steps_a_capped_session_from_its_stored_level() {
+        let mut a = with_sessions(json!({
+            "laptop-SSE:RVRoutes": {"level": "safe", "stored": "autopilot", "max_level": "safe"}
+        }));
+        assert_eq!(level_sent(&mut a, 'L'), Some(Level::Off));
+        let mut a = with_sessions(json!({
+            "laptop-SSE:RVRoutes": {"level": "shadow", "max_level": "autopilot"}
+        }));
+        assert_eq!(level_sent(&mut a, 'L'), Some(Level::Safe));
+    }
+
+    #[test]
+    fn the_setting_status_says_the_level_in_effect() {
+        use crate::fleet::view::assistant::setting_words;
+        let w = |v: Value| setting_words("shop-app", &v);
+        assert_eq!(
+            w(json!({"level": "autopilot", "care": null, "effective": "safe"})),
+            "shop-app: level autopilot (capped at safe), care default"
+        );
+        assert_eq!(
+            w(json!({"level": "safe", "care": "strict", "effective": "safe"})),
+            "shop-app: level safe, care strict"
+        );
+        assert_eq!(
+            w(json!({"level": null, "care": null, "effective": "watch"})),
+            "shop-app: level default (watch), care default"
+        );
+        // An older server says only what it stored.
+        assert_eq!(
+            w(json!({"level": "safe", "care": null})),
+            "shop-app: level safe, care default"
+        );
+    }
+
     #[test]
     fn shift_p_toggles_pause_and_banner_shows() {
         let mut a = mode_app();
@@ -1895,6 +2024,84 @@ mod assistant {
         assert_eq!(a.input.text, "fix the docs");
     }
 
+    fn ctrl_c(a: &mut App) -> Action {
+        a.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Instant::now(),
+        )
+    }
+
+    #[test]
+    fn ctrl_c_in_the_mode_clears_the_reply_not_the_hidden_list_draft() {
+        let mut a = on_app();
+        let now = Instant::now();
+        for c in "fix the docs".chars() {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
+        }
+        let before = a.input.clone();
+        let ov = overview(
+            vec![item(
+                1,
+                "laptop-SSE:RVRoutes",
+                "shop-app",
+                "checkout-v2",
+                "held",
+                "Q?",
+            )],
+            vec![],
+            vec![],
+        );
+        load(&mut a, ov, vec![]);
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        assert_eq!(a.mode, ViewMode::Assistant);
+        // A reply being typed from the list: the first ctrl+c clears it, the second ends it.
+        ch(&mut a, 'r');
+        for c in "my reply".chars() {
+            ch(&mut a, c);
+        }
+        assert_eq!(ctrl_c(&mut a), Action::None);
+        assert!(a.assistant.draft.is_empty());
+        assert!(
+            a.assistant.composing(),
+            "still replying, with the line cleared"
+        );
+        assert_eq!(a.input, before, "the list's draft is untouched");
+        assert_eq!(ctrl_c(&mut a), Action::None);
+        assert!(!a.assistant.composing());
+        assert_eq!(a.mode, ViewMode::Assistant);
+        // On a card: the typed reply goes first, then the writing ends, then nothing is left.
+        press(&mut a, KeyCode::Enter);
+        assert!(a.assistant.card_open());
+        ch(&mut a, 'r');
+        for c in "on the card".chars() {
+            ch(&mut a, c);
+        }
+        assert_eq!(ctrl_c(&mut a), Action::None);
+        assert!(a.assistant.draft.is_empty() && a.assistant.card_open());
+        assert_eq!(ctrl_c(&mut a), Action::None);
+        assert_eq!(a.input, before);
+        // Nothing typed: ctrl+c asks for a second press, which quits.
+        assert_eq!(ctrl_c(&mut a), Action::None);
+        assert_eq!(ctrl_c(&mut a), Action::Quit);
+        assert_eq!(a.input, before);
+    }
+
+    #[test]
+    fn ctrl_c_cancels_a_send_anyway_question() {
+        let mut a = mode_app();
+        a.assistant_conflict(
+            1,
+            "go".into(),
+            "the session has moved on".into(),
+            Instant::now(),
+        );
+        assert!(a.assistant.confirming());
+        assert_eq!(ctrl_c(&mut a), Action::None);
+        assert!(!a.assistant.confirming());
+    }
+
     #[test]
     fn a_find_left_open_does_not_swallow_the_replies_typing() {
         let mut a = mode_app();
@@ -2233,6 +2440,33 @@ mod assistant {
                 "{e:#}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_timed_out_may_still_be_delivered() {
+        use super::super::{answer_refused, Msg};
+        use anyhow::Context;
+        // A server on this machine that takes the request and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let (_conn, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let e = reqwest::Client::new()
+            .post(format!("http://{addr}/fleet/v1/assistant/items/4/answer"))
+            .timeout(std::time::Duration::from_millis(200))
+            .send()
+            .await
+            .context("reach the fleet server")
+            .unwrap_err();
+        hold.abort();
+        let msg = answer_refused(4, "go".into(), false, &e);
+        assert!(
+            matches!(&msg, Msg::Done { error: true, text, .. }
+                if text.contains("may still be delivered") && !text.contains("could not send")),
+            "a timeout is not a failure to send"
+        );
     }
 
     #[test]

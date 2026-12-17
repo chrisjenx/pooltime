@@ -16,10 +16,15 @@ pub struct ViewArgs {
     pub json: bool,
     /// Show one Claude Code profile (`claude-work`, `default`); by default the view follows
     /// `CLAUDE_CONFIG_DIR`, and shows every profile when it is unset.
-    #[arg(long, value_name = "ID", conflicts_with = "all_profiles")]
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with = "all_profiles",
+        global = true
+    )]
     pub profile: Option<String>,
     /// Show every profile, whatever `CLAUDE_CONFIG_DIR` says.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub all_profiles: bool,
 }
 
@@ -151,6 +156,10 @@ async fn run_assistant(
     profile: Option<&str>,
     cmd: AssistantCmd,
 ) -> anyhow::Result<i32> {
+    // An older server (or one with the assistant off) has none of its routes: say so, not 404.
+    if let Some(why) = no_assistant(&client.snapshot().await?) {
+        anyhow::bail!(why);
+    }
     match cmd.cmd {
         None => {
             let overview = client.assistant_overview(None, profile).await?;
@@ -196,11 +205,23 @@ async fn run_assistant(
             let set = client
                 .assistant_set(&scope, level, care.unwrap_or(Field::Keep))
                 .await?;
-            let word = |k: &str| set[k].as_str().unwrap_or("default").to_owned();
-            println!("{target}: level {}, care {}", word("level"), word("care"));
+            println!("{}", assistant::setting_words(&target, &set));
         }
     }
     Ok(0)
+}
+
+/// Why `pooltime view assistant` can do nothing on a server, if it can't: the server does not
+/// say it runs the assistant.
+fn no_assistant(snap: &crate::fleet::proto::Snapshot) -> Option<&'static str> {
+    let on = snap
+        .server_capabilities
+        .iter()
+        .any(|c| c == crate::fleet::proto::server_capability::ASSISTANT);
+    (!on).then_some(
+        "the fleet server has no assistant: it is off there (`[fleet.assistant] enabled = true` \
+         in the server's config) or the server's pooltime is older than this one",
+    )
 }
 
 /// The management API of the server's pool, reached with this view's token.
@@ -304,5 +325,58 @@ mod tests {
         let plain = assistant(&[]);
         assert!(plain.cmd.is_none() && !plain.json);
         assert!(assistant(&["--json"]).json);
+    }
+
+    #[test]
+    fn profile_may_come_before_or_after_assistant() {
+        for argv in [
+            &[
+                "pooltime",
+                "--profile",
+                "claude-work",
+                "assistant",
+                "level",
+                "x",
+                "safe",
+            ][..],
+            &[
+                "pooltime",
+                "assistant",
+                "--profile",
+                "claude-work",
+                "level",
+                "x",
+                "safe",
+            ],
+            &[
+                "pooltime",
+                "assistant",
+                "level",
+                "x",
+                "safe",
+                "--profile",
+                "claude-work",
+            ],
+        ] {
+            let v = Cli::try_parse_from(argv).unwrap().view;
+            assert_eq!(v.profile.as_deref(), Some("claude-work"), "{argv:?}");
+            assert!(matches!(v.cmd, Some(ViewCmd::Assistant(_))), "{argv:?}");
+        }
+        let v = Cli::try_parse_from(["pooltime", "assistant", "--all-profiles"])
+            .unwrap()
+            .view;
+        assert!(v.all_profiles);
+        assert!(
+            Cli::try_parse_from(["pooltime", "assistant", "--all-profiles", "--profile", "x"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_older_server_is_said_to_have_no_assistant() {
+        let mut snap = crate::fleet::proto::Snapshot::default();
+        assert!(no_assistant(&snap).is_some_and(|m| m.contains("no assistant")));
+        snap.server_capabilities = vec!["assistant".into()];
+        assert_eq!(no_assistant(&snap), None);
     }
 }

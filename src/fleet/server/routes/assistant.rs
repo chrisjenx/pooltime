@@ -35,7 +35,7 @@ use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
     ActivityEntry, AssistantStore, Figures, Item, ItemKind, Outcome, Resolution, Scope, Setting,
 };
-use crate::fleet::server::assistant::Assistant;
+use crate::fleet::server::assistant::{Assistant, Lookup};
 use crate::fleet::server::auth::Role;
 use crate::fleet::server::registry::EnqueueError;
 use crate::fleet::server::CallError;
@@ -295,6 +295,20 @@ struct Overview {
     judging: Vec<String>,
     budgets: Vec<BudgetView>,
     rules_paths: BTreeMap<String, PathBuf>,
+    /// Each online session's level now, its own setting and its profile's cap, so a view shows
+    /// and steps the right one.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    sessions: BTreeMap<String, SessionLevels>,
+}
+
+/// A session's level in effect, its own stored level (absent when it inherits) and the cap of
+/// its profile.
+#[derive(Serialize)]
+struct SessionLevels {
+    level: Level,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stored: Option<Level>,
+    max_level: Level,
 }
 
 /// Open items split the way the loop counts them: held and would-hold items, and a would-reply
@@ -366,6 +380,14 @@ async fn overview(
         .filter(|p| kept(&filter, p))
         .filter_map(|p| a.rules_path(&p).map(|path| (p, path)))
         .collect();
+    let (a2, f2) = (a.clone(), filter.clone());
+    let sessions = tokio::task::spawn_blocking(move || session_levels(&a2, &snap, &f2))
+        .await
+        .map_err(|_| store_failed())?
+        .map_err(|e| {
+            tracing::warn!(error = %e, "assistant route: store failed");
+            store_failed()
+        })?;
     Ok(Json(Overview {
         enabled: true,
         paused,
@@ -375,7 +397,37 @@ async fn overview(
         judging,
         budgets,
         rules_paths,
+        sessions,
     }))
+}
+
+/// Blocking: every online session of the filter's profiles with its levels.
+fn session_levels(
+    a: &Assistant,
+    snap: &Snapshot,
+    filter: &Option<String>,
+) -> anyhow::Result<BTreeMap<String, SessionLevels>> {
+    let lookup = Lookup::all(a.store())?;
+    let mut out = BTreeMap::new();
+    for s in &snap.sessions {
+        let policy = a.policy_for(s, snap);
+        if !kept(filter, &policy.profile) {
+            continue;
+        }
+        let stored = a
+            .store()
+            .setting(&Scope::Session(s.info.session_id.clone()))?
+            .and_then(|v| v.level);
+        out.insert(
+            s.info.session_id.clone(),
+            SessionLevels {
+                level: lookup.resolve(s, &policy).0,
+                stored,
+                max_level: policy.max_level,
+            },
+        );
+    }
+    Ok(out)
 }
 
 // ---- GET /fleet/v1/assistant/items/{id} ----
@@ -816,6 +868,11 @@ struct ProjectView {
     care: Care,
     /// The project has a level of its own (not the profile's default).
     explicit: bool,
+    /// That level of its own as stored, which may be above the cap; absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stored_level: Option<Level>,
+    /// The profile's cap.
+    max_level: Level,
     /// The track record over the last 14 days.
     figures: Figures,
     suggestion: Option<Suggestion>,
@@ -886,6 +943,8 @@ fn project_views(
                 level,
                 care,
                 explicit: setting.is_some_and(|s| s.level.is_some()),
+                stored_level: setting.and_then(|s| s.level),
+                max_level: policy.max_level,
                 figures,
                 suggestion,
                 sessions,
@@ -921,6 +980,10 @@ struct SettingsRequest {
 struct SettingView {
     level: Option<Level>,
     care: Option<Care>,
+    /// The level in effect now (for a project, its sessions without one of their own): the
+    /// stored one, or the default, under the profile's cap and, for a session, the pause.
+    effective: Level,
+    max_level: Level,
 }
 
 fn parse<T: serde::de::DeserializeOwned>(
@@ -967,7 +1030,7 @@ async fn put_settings(
     }
     let nonblank = |s: &String| !s.trim().is_empty();
     let snap = state.snapshot();
-    let (scope, profile, project, session_id, store_text) = match (
+    let (scope, profile, project, session_id, policy, session) = match (
         req.project.filter(nonblank),
         req.session_id.filter(nonblank),
     ) {
@@ -981,7 +1044,7 @@ async fn put_settings(
                 profile: profile.clone(),
                 project: project.clone(),
             };
-            (scope, profile, project, None, policy.store_text)
+            (scope, profile, project, None, policy, None)
         }
         (None, Some(sid)) => {
             let s = snap
@@ -995,10 +1058,11 @@ async fn put_settings(
             let project = s.info.project.clone();
             (
                 Scope::Session(sid.clone()),
-                policy.profile,
+                policy.profile.clone(),
                 project,
                 Some(sid),
-                policy.store_text,
+                policy,
+                Some(s.clone()),
             )
         }
         _ => {
@@ -1016,6 +1080,8 @@ async fn put_settings(
     };
     let name = |v: Option<&'static str>| v.unwrap_or("default");
     let profile_log = profile.clone();
+    let store_text = policy.store_text;
+    let max_level = policy.max_level;
     let stored = db(&a, move |st| {
         let old = st.setting(&scope)?;
         let new = Setting {
@@ -1051,9 +1117,21 @@ async fn put_settings(
         "assistant: setting changed"
     );
     changed(&state, &a);
+    let effective = match session {
+        // As the loop resolves it: its own setting, else its project's, the cap, the pause.
+        Some(s) => {
+            let (a2, snap2) = (a.clone(), snap.clone());
+            tokio::task::spawn_blocking(move || a2.setting_for(&s, &snap2).0)
+                .await
+                .map_err(|_| store_failed())?
+        }
+        None => levels::resolve(None, Some(&stored), &policy, false).0,
+    };
     Ok(Json(SettingView {
         level: stored.level,
         care: stored.care,
+        effective,
+        max_level,
     }))
 }
 
@@ -1900,6 +1978,105 @@ mod tests {
         let (_, v) = send(&state, "GET", "/fleet/v1/assistant/projects", &view, None).await;
         assert_eq!(v[0]["level"], "shadow");
         assert_eq!(v[0]["explicit"], true);
+        // What was stored and the cap ride along, so a view steps from the stored level.
+        assert_eq!(v[0]["stored_level"], "autopilot");
+        assert_eq!(v[0]["max_level"], "shadow");
+    }
+
+    #[tokio::test]
+    async fn the_setting_answer_says_the_level_in_effect() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), work_raised(Level::Safe));
+        report(
+            &state,
+            "m1",
+            vec![profile("claude-work", false)],
+            vec![working("w1", "claude-work", "o/work-app")],
+        );
+        let view = token(&state, Role::View, "phone");
+        let put = |body: Value| {
+            send(
+                &state,
+                "PUT",
+                "/fleet/v1/assistant/settings",
+                &view,
+                Some(body),
+            )
+        };
+        let (status, v) =
+            put(json!({"profile": "claude-work", "project": "o/work-app", "level": "autopilot"}))
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&v["level"], &v["effective"], &v["max_level"]),
+            (&json!("autopilot"), &json!("safe"), &json!("safe"))
+        );
+        // A session override, and the pause, as the session resolves now.
+        a(&state).store().set_paused(true).unwrap();
+        let (_, v) = put(json!({"session_id": "w1", "level": "safe"})).await;
+        assert_eq!(
+            (&v["level"], &v["effective"], &v["max_level"]),
+            (&json!("safe"), &json!("shadow"), &json!("safe"))
+        );
+        // Cleared: the default, and what that comes to.
+        let (_, v) = put(json!({"session_id": "w1", "level": null})).await;
+        assert_eq!(
+            (&v["level"], &v["effective"]),
+            (&Value::Null, &json!("shadow"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_overview_carries_each_online_sessions_levels() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(
+            &state,
+            vec![
+                working("s1", "default", "o/homelab"),
+                working("s2", "default", "o/homelab"),
+            ],
+        );
+        let set = |scope: Scope, level: Level| {
+            a(&state)
+                .store()
+                .set(
+                    &scope,
+                    &Setting {
+                        level: Some(level),
+                        care: None,
+                        set_at: 1,
+                    },
+                )
+                .unwrap()
+        };
+        set(
+            Scope::Project {
+                profile: "default".into(),
+                project: "o/homelab".into(),
+            },
+            Level::Safe,
+        );
+        set(Scope::Session("s2".into()), Level::Watch);
+        let view = token(&state, Role::View, "phone");
+        let (_, v) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        assert_eq!(
+            v["sessions"],
+            json!({
+                "s1": {"level": "safe", "max_level": "autopilot"},
+                "s2": {"level": "watch", "stored": "watch", "max_level": "autopilot"},
+            })
+        );
+        // Filtered by profile like the rest.
+        let (_, v) = send(
+            &state,
+            "GET",
+            "/fleet/v1/assistant?profile=claude-work",
+            &view,
+            None,
+        )
+        .await;
+        assert!(v.get("sessions").is_none(), "{v}");
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@
 //! Everything here is inert unless the server has the assistant on ([`App::assistant_on`]): no
 //! request is made and the list renders as it always did.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -147,6 +147,19 @@ pub struct Overview {
     pub handled: Vec<AItem>,
     pub judging: Vec<String>,
     pub budgets: Vec<Budget>,
+    /// Each online session's levels (a newer server; empty from an older one).
+    pub sessions: BTreeMap<String, SessionLevels>,
+}
+
+/// A session's level in effect, its own stored level (none when it inherits) and its profile's
+/// cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct SessionLevels {
+    pub level: Level,
+    #[serde(default)]
+    pub stored: Option<Level>,
+    #[serde(default)]
+    pub max_level: Option<Level>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -173,8 +186,16 @@ pub enum Suggest {
 pub struct ProjectRow {
     pub profile: String,
     pub project: String,
+    /// The level in effect (capped by the profile's `max_level`).
     pub level: Level,
     pub care: Care,
+    /// The project's own level as stored, which may be above the cap (a newer server; none
+    /// when it has no level of its own).
+    #[serde(default)]
+    pub stored_level: Option<Level>,
+    /// The profile's cap (a newer server).
+    #[serde(default)]
+    pub max_level: Option<Level>,
     #[serde(default)]
     pub figures: Figures,
     #[serde(default)]
@@ -262,6 +283,9 @@ pub struct State {
     driving: HashSet<String>,
     /// The item card that is open (it reuses [`State::draft`] as its reply line).
     card: Option<Card>,
+    /// The level last sent for a scope, at the brief's version then: the next `l` or `L` on it
+    /// steps from there until a later fetch says where it stands.
+    pending: Option<(Scope, Level, u64)>,
 }
 
 /// An open item card: which item, and what its own fetch brought.
@@ -527,6 +551,32 @@ pub fn next_level(level: Level) -> Level {
     LEVELS[(at + 1) % LEVELS.len()]
 }
 
+/// The next level after `level` within off up to `cap`, wrapping to off; a level above the cap
+/// (stored before the cap was lowered) wraps to off too.
+pub fn next_level_within(level: Level, cap: Level) -> Level {
+    let next = next_level(level);
+    if level >= cap || next > cap {
+        Level::Off
+    } else {
+        next
+    }
+}
+
+/// The status line for a setting the server stored: `{name}: level …, care …`, the level as it
+/// stands ("autopilot (capped at safe)", "default (watch)") when the server says what is in
+/// effect.
+pub fn setting_words(name: &str, v: &serde_json::Value) -> String {
+    let word = |k: &str| v[k].as_str().map(str::to_owned);
+    let level = match (word("level"), word("effective")) {
+        (Some(l), Some(e)) if l != e => format!("{l} (capped at {e})"),
+        (Some(l), _) => l,
+        (None, Some(e)) => format!("default ({e})"),
+        (None, None) => "default".to_owned(),
+    };
+    let care = word("care").unwrap_or_else(|| "default".to_owned());
+    format!("{name}: level {level}, care {care}")
+}
+
 /// The next care in the cycle `c` steps through (strict, normal, relaxed, then strict).
 pub fn next_care(care: Care) -> Care {
     let at = CARES.iter().position(|c| *c == care).unwrap_or(0);
@@ -782,18 +832,47 @@ impl App {
             .find(|p| p.profile == profile && p.project == project)
     }
 
-    /// The level shown for a session: the one the brief gives (sessions at shadow or above),
-    /// else its project's, else what the item was made at.
-    fn assistant_level_of(&self, i: &AItem) -> Level {
-        self.snap
-            .assistant
+    /// The levels the server gave for a session (a newer server, while it is online).
+    fn assistant_session_levels(&self, session_id: &str) -> Option<SessionLevels> {
+        self.assistant
+            .overview
             .as_ref()
-            .and_then(|b| b.levels.get(&i.session_id).copied())
+            .and_then(|ov| ov.sessions.get(session_id).copied())
+    }
+
+    /// The level shown for a session: the one the server gave for it, else the one the brief
+    /// gives (sessions at shadow or above), else its project's, else what the item was made at.
+    fn assistant_level_of(&self, i: &AItem) -> Level {
+        self.assistant_session_levels(&i.session_id)
+            .map(|l| l.level)
+            .or_else(|| {
+                self.snap
+                    .assistant
+                    .as_ref()
+                    .and_then(|b| b.levels.get(&i.session_id).copied())
+            })
             .or_else(|| {
                 self.assistant_project(&i.profile, &i.project)
                     .map(|p| p.level)
             })
             .unwrap_or(i.level)
+    }
+
+    /// What `l` steps a project from, and the cap it wraps at: its stored level (else the one
+    /// in effect) and its profile's `max_level`, as the server last said them.
+    fn assistant_project_base(
+        &self,
+        profile: &str,
+        project: &str,
+        fallback: Level,
+    ) -> (Level, Level) {
+        match self.assistant_project(profile, project) {
+            Some(p) => (
+                p.stored_level.unwrap_or(p.level),
+                p.max_level.unwrap_or(Level::Autopilot),
+            ),
+            None => (fallback, Level::Autopilot),
+        }
     }
 
     // -- fetching --
@@ -840,6 +919,13 @@ impl App {
         let st = &mut self.assistant;
         st.in_flight = false;
         st.retry_at = None;
+        if st
+            .pending
+            .as_ref()
+            .is_some_and(|(_, _, at)| f.version > *at)
+        {
+            st.pending = None;
+        }
         st.fetched = Some((f.version, f.profile, f.projects.is_some()));
         st.overview = Some(f.overview);
         if let Some(projects) = f.projects {
@@ -1093,6 +1179,28 @@ impl App {
         Action::None
     }
 
+    /// ctrl+c in the mode: cancel a "send anyway?" question, else clear a typed reply or note,
+    /// else end the reply, note or card writing begun. False when there is none of that.
+    pub(super) fn assistant_interrupt(&mut self, now: Instant) -> bool {
+        let st = &mut self.assistant;
+        if st.confirm.take().is_some() {
+            self.set_status("not sent", false, now);
+            return true;
+        }
+        if !st.draft.is_empty() {
+            st.draft.clear();
+            return true;
+        }
+        if st.compose.take().is_some() {
+            return true;
+        }
+        if let Some(card) = st.card.as_mut().filter(|c| c.typing) {
+            card.typing = false;
+            return true;
+        }
+        false
+    }
+
     /// Keys on the item card. With the reply line empty, `1`-`9` (an answer that exists), `r`,
     /// `o`, `t` and, for a sent reply, `u` and `w` are commands; anything else starts the reply.
     /// Once the line has text (or after `r`) every key is text, so a reply can be anything.
@@ -1340,10 +1448,12 @@ impl App {
     }
 
     /// `l`: the level of the project under the cursor (of an item's project too); `L`: the
-    /// override of an item's own session.
+    /// override of an item's own session. Each steps from the stored level (the one in effect
+    /// when none is stored, or the one just sent until a fetch says otherwise) and wraps within
+    /// off up to the profile's cap.
     fn assistant_level(&mut self, session: bool, now: Instant) -> Action {
         let rows = self.assistant_rows();
-        let (scope, current) = match rows.into_iter().nth(self.assistant.idx) {
+        let (scope, current, cap) = match rows.into_iter().nth(self.assistant.idx) {
             Some(Row::Item(_)) if session && self.assistant_paused() => {
                 self.set_status(
                     "paused: levels are capped at shadow, so a session's level can't be set; resume first",
@@ -1352,10 +1462,16 @@ impl App {
                 );
                 return Action::None;
             }
-            Some(Row::Item(i)) if session => (
-                Scope::Session(i.session_id.clone()),
-                self.assistant_level_of(i),
-            ),
+            Some(Row::Item(i)) if session => {
+                let (base, cap) = match self.assistant_session_levels(&i.session_id) {
+                    Some(l) => (
+                        l.stored.unwrap_or(l.level),
+                        l.max_level.unwrap_or(Level::Autopilot),
+                    ),
+                    None => (self.assistant_level_of(i), Level::Autopilot),
+                };
+                (Scope::Session(i.session_id.clone()), base, cap)
+            }
             Some(Row::Item(i)) if i.project.is_empty() => {
                 self.set_status(
                     "this session has no project: L sets its own level",
@@ -1364,21 +1480,28 @@ impl App {
                 );
                 return Action::None;
             }
-            Some(Row::Item(i)) => (
-                Scope::Project {
-                    profile: i.profile.clone(),
-                    project: i.project.clone(),
-                },
-                self.assistant_project(&i.profile, &i.project)
-                    .map_or(i.level, |p| p.level),
-            ),
-            Some(Row::Project(p)) if !session => (
-                Scope::Project {
-                    profile: p.profile.clone(),
-                    project: p.project.clone(),
-                },
-                p.level,
-            ),
+            Some(Row::Item(i)) => {
+                let (base, cap) = self.assistant_project_base(&i.profile, &i.project, i.level);
+                (
+                    Scope::Project {
+                        profile: i.profile.clone(),
+                        project: i.project.clone(),
+                    },
+                    base,
+                    cap,
+                )
+            }
+            Some(Row::Project(p)) if !session => {
+                let (base, cap) = self.assistant_project_base(&p.profile, &p.project, p.level);
+                (
+                    Scope::Project {
+                        profile: p.profile.clone(),
+                        project: p.project.clone(),
+                    },
+                    base,
+                    cap,
+                )
+            }
             _ => {
                 let what = if session {
                     "an item to set its session"
@@ -1389,9 +1512,24 @@ impl App {
                 return Action::None;
             }
         };
+        if cap == Level::Off {
+            self.set_status(
+                "this profile is capped at off: raise its max_level in the server's config",
+                true,
+                now,
+            );
+            return Action::None;
+        }
+        let current = match &self.assistant.pending {
+            Some((s, l, _)) if *s == scope => *l,
+            _ => current,
+        };
+        let next = next_level_within(current, cap);
+        let version = self.snap.assistant.as_ref().map_or(0, |b| b.version);
+        self.assistant.pending = Some((scope.clone(), next, version));
         Action::AssistantSetting {
             scope,
-            level: Some(next_level(current)),
+            level: Some(next),
             care: None,
         }
     }

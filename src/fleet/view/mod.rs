@@ -518,12 +518,7 @@ fn ui_loop(
                         assistant::Scope::Project { project, .. } => project.as_str(),
                         assistant::Scope::Session(_) => "session",
                     };
-                    let word = |k: &str| v[k].as_str().unwrap_or("default").to_owned();
-                    Ok(format!(
-                        "{name}: level {}, care {}",
-                        word("level"),
-                        word("care")
-                    ))
+                    Ok(assistant::setting_words(name, &v))
                 });
             }
             Action::AssistantPause(paused) => {
@@ -800,8 +795,21 @@ fn answer_refused(id: i64, text: String, force: bool, e: &anyhow::Error) -> Msg 
     let reason = refused
         .filter(|r| !force && r.status == reqwest::StatusCode::CONFLICT)
         .and_then(|r| assistant::force_reason(&r.message));
+    // The server may still be delivering it (a reply waits on the session's machine): not
+    // "could not send".
+    let timed_out = e.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
+    });
     match reason {
         Some(reason) => Msg::AssistantConflict { id, text, reason },
+        None if timed_out => Msg::Done {
+            text: "the answer may still be delivered: the server did not answer in time; check \
+                   the session before answering again"
+                .into(),
+            error: true,
+            open: None,
+        },
         None => Msg::Done {
             text: format!("could not send the answer: {e:#}"),
             error: true,

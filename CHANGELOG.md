@@ -8,8 +8,8 @@
   runs); raise a project to `shadow` (it judges and shows "I would have said ..."), `safe` (it
   sends low-risk steps itself and holds the rest with a suggested answer) or `autopilot`, and set
   its care (`strict`, `normal`, `relaxed`), from the new Assistant mode in `pooltime view`
-  (`ctrl+s`), the item card, or `pooltime view assistant level PROJECT LEVEL`. `pooltime view
-  assistant pause` caps everything at `shadow`. The judge is a read-only `claude -p` on the
+  (`ctrl+s`; answer an item from its card) or `pooltime view assistant level PROJECT LEVEL`.
+  `pooltime view assistant pause` caps everything at `shadow`. The judge is a read-only `claude -p` on the
   session's own machine and in its own profile; hard limits (money, going public, contacting
   people, secrets, destructive steps, physical steps, risky deploys) and tool permissions are
   always held for you. Each profile is a separate tenant with its own rules file

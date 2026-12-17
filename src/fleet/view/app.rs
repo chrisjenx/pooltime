@@ -1687,9 +1687,16 @@ impl App {
         true
     }
 
-    /// ctrl+c, as in Claude Code: clears typed text, else asks for a second press to quit.
+    /// ctrl+c, as in Claude Code: clears typed text, else asks for a second press to quit. In
+    /// the Assistant mode the text is the reply being typed there (the list's draft is hidden and
+    /// left alone): ctrl+c clears it, or ends the reply or the question in hand.
     fn interrupt(&mut self, now: Instant) -> Action {
-        if !self.input.is_empty() {
+        if self.mode == ViewMode::Assistant {
+            if self.assistant_interrupt(now) {
+                self.quit_armed = None;
+                return Action::None;
+            }
+        } else if !self.input.is_empty() {
             self.input.clear();
             self.cleared = true;
             self.quit_armed = None;
