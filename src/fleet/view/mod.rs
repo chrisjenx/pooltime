@@ -438,7 +438,7 @@ fn ui_loop(
                     let asked = Instant::now();
                     let r = match clipboard::load(&images) {
                         Ok(images) => {
-                            c.dispatch(&client::NewSession {
+                            c.dispatch_placed(&client::NewSession {
                                 repo: &repo,
                                 subdir: subdir.as_deref(),
                                 name: &name,
@@ -681,10 +681,18 @@ fn send_place(
 /// The message for the answer to the start `client_ref`.
 fn started_msg(
     client_ref: String,
-    r: anyhow::Result<(String, CommandResult)>,
+    r: anyhow::Result<(
+        String,
+        CommandResult,
+        Option<crate::fleet::proto::Placement>,
+    )>,
     attach: bool,
 ) -> Msg {
     let mut new = None;
+    let (r, placement) = match r {
+        Ok((m, res, p)) => (Ok((m, res)), p),
+        Err(e) => (Err(e), None),
+    };
     let done = finished("start a session", r, |m, res| {
         new = res.job_id.clone().map(|job_id| app::Started {
             machine: m.to_owned(),
@@ -704,12 +712,12 @@ fn started_msg(
                 .map(|info| FleetSession {
                     machine: m.to_owned(),
                     info,
-                    placement: None,
+                    placement: placement.clone(),
                 }),
             job_id,
             attach,
         });
-        (format!("started on {m}"), None)
+        (started_text(m, placement.as_ref()), None)
     });
     let Msg::Done { text, error, .. } = done else {
         unreachable!("finished answers Done")
@@ -719,6 +727,17 @@ fn started_msg(
         text,
         error,
         new: new.filter(|_| !error).map(Box::new),
+    }
+}
+
+/// The status line after a start: where it went, and why when the server said.
+fn started_text(machine: &str, placement: Option<&crate::fleet::proto::Placement>) -> String {
+    match placement {
+        Some(p) if !p.summary.is_empty() => match &p.warning {
+            Some(w) => format!("started on {} (warning: {w})", p.summary),
+            None => format!("started on {}", p.summary),
+        },
+        _ => format!("started on {machine}"),
     }
 }
 

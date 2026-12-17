@@ -587,7 +587,7 @@ fn a_start_answer_offers_its_row_only_when_it_is_that_session() {
             session: Some(session),
             ..Default::default()
         };
-        match super::started_msg("v1-1".into(), Ok(("m".into(), res)), true) {
+        match super::started_msg("v1-1".into(), Ok(("m".into(), res, None)), true) {
             super::Msg::Started { new, error, .. } => {
                 assert!(!error);
                 new.unwrap().row
@@ -604,6 +604,47 @@ fn a_start_answer_offers_its_row_only_when_it_is_that_session() {
     let mut other_job = row("s1");
     other_job.job_id = "ffff0000".into();
     assert!(msg(Some("s1"), other_job).is_none(), "another job's row");
+}
+
+#[test]
+fn a_start_says_where_it_went_and_why() {
+    use crate::fleet::proto::{CommandResult, Placement};
+    let res = CommandResult {
+        ok: true,
+        job_id: Some("abcd1234".into()),
+        session_id: Some("s1".into()),
+        session: Some(SessionInfo {
+            session_id: "s1".into(),
+            job_id: "abcd1234".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let text = |p: Option<Placement>| match super::started_msg(
+        "v1-1".into(),
+        Ok(("mini-a".into(), res.clone(), p)),
+        false,
+    ) {
+        super::Msg::Started { text, new, .. } => (text, new.unwrap().row.unwrap().placement),
+        _ => panic!("not a start answer"),
+    };
+    assert_eq!(text(None).0, "started on mini-a", "an older server");
+    let p = Placement {
+        machine: "mini-a".into(),
+        summary: "mini-a: least loaded · busy 6/12".into(),
+        ..Default::default()
+    };
+    let (t, row) = text(Some(p.clone()));
+    assert_eq!(t, "started on mini-a: least loaded · busy 6/12");
+    assert_eq!(row, Some(p.clone()), "the row carries it for its details");
+    let warned = Placement {
+        warning: Some("mini-a is over capacity (busy 14/12): started anyway".into()),
+        ..p
+    };
+    assert_eq!(
+        text(Some(warned)).0,
+        "started on mini-a: least loaded · busy 6/12 (warning: mini-a is over capacity (busy 14/12): started anyway)"
+    );
 }
 
 fn opening_screen(app: &App, s: &FleetSession, w: &super::relay::Waiting) -> String {

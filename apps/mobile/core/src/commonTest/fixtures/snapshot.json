@@ -24,7 +24,8 @@
         "load1": 2.5,
         "mem_free": 0.42,
         "swap_used_mb": 0.0,
-        "custom": null
+        "custom": null,
+        "mem_pressure": false
       },
       "capabilities": [
         "dispatch",
@@ -106,7 +107,9 @@
           "claude_version": "2.1.0",
           "commands": []
         }
-      ]
+      ],
+      "role": "heavy",
+      "capacity": 6
     },
     {
       "name": "mini-2",
@@ -178,7 +181,20 @@
       },
       "profile": "claude-personal",
       "profile_label": "Personal",
-      "attach_cmd": "env CLAUDE_CONFIG_DIR=/Users/me/.claude-personal claude --resume"
+      "attach_cmd": "env CLAUDE_CONFIG_DIR=/Users/me/.claude-personal claude --resume",
+      "placement": {
+        "machine": "mini-1",
+        "rule": "least_loaded",
+        "summary": "mini-1: least loaded · busy 4/6 · load 2.5/10 · 13.4 GB free",
+        "weight": 2.0,
+        "busy": 4.0,
+        "capacity": 6.0,
+        "load1": 2.5,
+        "cores": 10,
+        "mem_free_bytes": 14428917186,
+        "swap_used_mb": 0.0,
+        "mem_pressure": false
+      }
     },
     {
       "machine": "mini-1",

@@ -120,6 +120,27 @@ pub async fn join(fleet_dir: &Path, code: &str) -> anyhow::Result<ViewConfig> {
 struct Outcome {
     machine: String,
     result: CommandResult,
+    /// A dispatch's placement (newer servers).
+    #[serde(default)]
+    placement: Option<crate::fleet::proto::Placement>,
+}
+
+/// The `/dispatch` body for `new`.
+fn dispatch_body(new: &NewSession<'_>, model: Option<&str>) -> Value {
+    let mut body = json!({
+        "repo": new.repo, "subdir": new.subdir, "name": new.name, "prompt": new.prompt,
+        "machine": new.machine, "attach": new.attach, "images": new.images
+    });
+    if let Some(m) = model {
+        body["model"] = json!(m);
+    }
+    if let Some(r) = new.client_ref {
+        body["client_ref"] = json!(r);
+    }
+    if let Some(p) = new.profile {
+        body["profile"] = json!(p);
+    }
+    body
 }
 
 /// A new session to start ([`Client::dispatch`]).
@@ -287,26 +308,30 @@ impl Client {
         self.dispatch_with_model(new, None).await
     }
 
+    /// [`Self::dispatch`], with why the server picked the machine (newer servers say).
+    pub async fn dispatch_placed(
+        &self,
+        new: &NewSession<'_>,
+    ) -> anyhow::Result<(
+        String,
+        CommandResult,
+        Option<crate::fleet::proto::Placement>,
+    )> {
+        let o = self
+            .command("/dispatch", Some(dispatch_body(new, None)))
+            .await?;
+        Ok((o.machine, o.result, o.placement))
+    }
+
     /// [`Self::dispatch`] on a given model (`claude --bg --model`; only agents listing the `model` capability take it).
     pub async fn dispatch_with_model(
         &self,
         new: &NewSession<'_>,
         model: Option<&str>,
     ) -> anyhow::Result<(String, CommandResult)> {
-        let mut body = json!({
-            "repo": new.repo, "subdir": new.subdir, "name": new.name, "prompt": new.prompt,
-            "machine": new.machine, "attach": new.attach, "images": new.images
-        });
-        if let Some(m) = model {
-            body["model"] = json!(m);
-        }
-        if let Some(r) = new.client_ref {
-            body["client_ref"] = json!(r);
-        }
-        if let Some(p) = new.profile {
-            body["profile"] = json!(p);
-        }
-        let o = self.command("/dispatch", Some(body)).await?;
+        let o = self
+            .command("/dispatch", Some(dispatch_body(new, model)))
+            .await?;
         Ok((o.machine, o.result))
     }
 

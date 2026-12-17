@@ -1099,7 +1099,10 @@ mod tests {
         assert!(text.contains("[fleet.weights]"), "{text}");
         assert!(text.contains("haynet-app = \"heavy\""), "{text}");
         assert!(text.contains("\"acme/odd\" = 1.5"), "{text}");
-        assert_eq!(Config::load_file(&p).unwrap().fleet.weights, cfg.fleet.weights);
+        assert_eq!(
+            Config::load_file(&p).unwrap().fleet.weights,
+            cfg.fleet.weights
+        );
         assert_eq!(ProjectWeight(2.0).label(), "medium");
         assert!(ProjectWeight::parse("-1").is_err());
         let empty = toml::to_string(&Config::default()).unwrap();
