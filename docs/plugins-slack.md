@@ -61,7 +61,7 @@ user = "U0123456789"              # or: user_email = "user@example.com"
 # quiet_hours = "slack"           # "slack" (your Do Not Disturb, else 22:00-08:00), "22:00-08:00", or "off"
 # presence = true                 # no card while you're in the session
 # defer_to_app = true             # no card when the pooltime app already gets the push (below)
-# escalate_after = "15m"          # ...unless still waiting this long; "off" never escalates
+# escalate_after = "off"          # or e.g. "15m": post the card anyway once still waiting this long
 # self_check = "1h"
 # models = ["opus", "sonnet", "haiku"]
 # linear_workspace = "acme"       # both set: ACME-123 links to Linear
@@ -117,11 +117,11 @@ default Slack steps back:
 - When a card is due, the plugin asks the fleet (`host.push`) whether it pushes `needs_input` to
   at least one device of any of your views. If it does, **no card**. The answer is cached for a
   minute.
-- **Escalation:** a session still waiting `escalate_after` (15 min) after it started waiting gets
-  its card once, as usual (quiet hours and "you're in it" still apply), so nothing sits unnoticed
-  for long. That card gets no `remind_after` reminder; it is the reminder. Once the session stops
-  waiting (you answered on the phone), nothing is posted. `escalate_after = "off"` never
-  escalates.
+- **Escalation** (off by default): with `escalate_after` set, say `"15m"`, a session still
+  waiting that long after it started waiting gets its card once, as usual (quiet hours and
+  "you're in it" still apply), so nothing sits unnoticed for long. That card gets no
+  `remind_after` reminder; it is the reminder. Once the session stops waiting (you answered on
+  the phone), nothing is posted. Unset or `"off"`, Slack leaves those sessions to the app.
 - **Fails open:** push off on the server, `needs_input` not among its `events`, no registered
   device, or the fleet can't be reached (or the daemon is older than this feature): cards post
   exactly as before.
@@ -136,7 +136,10 @@ Escalation timers live in memory: after a plugin restart, a session that still w
 
 ## What a card shows
 
-- The header: session name, repo, the **machine** it runs on, how long it has waited.
+- The header: session name, repo, the **machine** it runs on, how long it has waited. When your
+  fleet's sessions span more than one Claude Code profile ([docs/fleet.md](fleet.md#profiles)),
+  the header and the notification text also name the session's profile ("Work · Fix login needs
+  you on mini-1").
 - The session's latest message since your last one: what it posted right before asking, such as
   a summary, mocks or links. Long messages keep their end, where the ask usually is. Markdown is
   converted for Slack. `#1234` links to the PR in the session's GitHub repo; ticket ids like

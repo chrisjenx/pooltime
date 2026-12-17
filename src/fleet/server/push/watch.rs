@@ -13,6 +13,8 @@ pub struct Transition {
     /// What the session is called (its name, else project, else the start of its id).
     pub name: String,
     pub event: PushEvent,
+    /// The session's profile label ("Work"), else its profile id; `None` from an old agent.
+    pub profile_label: Option<String>,
 }
 
 /// A session that has vanished (its machine went offline, say) is remembered this long, so it
@@ -101,6 +103,12 @@ impl Detector {
                     session_id: s.info.session_id.clone(),
                     name: display_name(s),
                     event,
+                    profile_label: s
+                        .info
+                        .profile_label
+                        .clone()
+                        .filter(|l| !l.trim().is_empty())
+                        .or_else(|| s.info.profile.clone()),
                 });
             }
         }

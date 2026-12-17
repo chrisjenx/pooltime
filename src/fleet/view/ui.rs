@@ -10,7 +10,7 @@ use ratatui::Frame;
 
 use super::app::{App, Pointer};
 use super::model::{
-    age, badge_rgb, counts, done_but_working, glyph, pad, pr_cell, pr_tone, row_age, scroll_offset,
+    age, badge_rgb, done_but_working, glyph, pad, pr_cell, pr_tone, row_age, scroll_offset,
     state_group, state_label, summary, truncate, Entry, Group, Head, PrTone, RowId, ViewMode,
 };
 use crate::fleet::proto::{FleetSession, PrInfo, SessionState};
@@ -67,7 +67,7 @@ fn tone_color(tone: PrTone) -> Color {
 }
 
 fn counts_line(app: &App) -> String {
-    let c = counts(&app.snap);
+    let c = super::model::counts_for(&app.snap, &app.profile);
     let mut parts = vec![
         format!("{} awaiting input", c.blocked),
         format!("{} working", c.working),
@@ -93,6 +93,11 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
         Some(m) => format!("on {m}"),
         None => "placed automatically".to_owned(),
     };
+    let profile = match app.profile.id() {
+        Some(id) => Some(format!(" · {} ▾", app.profile_label(id))),
+        None if !app.profiles().is_empty() => Some(" · All profiles".to_owned()),
+        None => None,
+    };
     let mut version = format!(" · pooltime v{}", env!("CARGO_PKG_VERSION"));
     if let Some(cc) = app.cc_version() {
         let cc = cc.strip_suffix(" (Claude Code)").unwrap_or(cc);
@@ -106,6 +111,7 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
                 "Claude Code fleet",
                 Style::new().add_modifier(Modifier::BOLD),
             ),
+            Span::styled(profile.unwrap_or_default(), Style::new().fg(LAVENDER)),
             Span::styled(version, grey()),
         ]),
         Line::from({
@@ -115,6 +121,7 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
             let pool = app
                 .pool
                 .as_ref()
+                .filter(|_| app.pool_shown())
                 .map(|p| super::pool::spans(p, room, GREY, AMBER, ROSE))
                 .unwrap_or_default();
             if !pool.is_empty() {
@@ -205,7 +212,7 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     ];
     if cols.machine > 0 {
         spans.push(Span::styled(
-            format!("  {:>w$}", s.machine, w = cols.machine),
+            format!("  {:>w$}", machine_cell(app, s), w = cols.machine),
             Style::new().fg(DARK_GREY),
         ));
     }
@@ -217,6 +224,24 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         grey(),
     ));
     Line::from(spans)
+}
+
+/// A row's machine cell: with every profile shown and more than one in the fleet, the
+/// session's profile beside it (`?` for a session from an agent that reports none).
+fn machine_cell(app: &App, s: &FleetSession) -> String {
+    if app.profile.id().is_some() || app.profiles().len() < 2 {
+        return s.machine.clone();
+    }
+    let label = match s.info.profile.as_deref() {
+        Some(id) => s
+            .info
+            .profile_label
+            .clone()
+            .filter(|l| !l.trim().is_empty())
+            .unwrap_or_else(|| app.profile_label(id)),
+        None => "?".to_owned(),
+    };
+    format!("{} · {label}", s.machine)
 }
 
 struct Cols {
@@ -239,7 +264,7 @@ fn columns(app: &App, entries: &[Entry], width: usize) -> Cols {
         .unwrap_or(0)
         .min(NAME_MAX)
         .min(width / 2);
-    let machine = widest(&|s| s.machine.chars().count()).unwrap_or(0);
+    let machine = widest(&|s| machine_cell(app, s).chars().count()).unwrap_or(0);
     let pr = widest(&|s| pr_cell(&s.info.prs).chars().count()).unwrap_or(0);
     let fixed = 4
         + name
@@ -507,7 +532,7 @@ fn help_cells(app: &App) -> [&'static str; 16] {
         "ctrl+o to choose machine",
         "ctrl+] to leave a session",
         "ctrl+v to paste an image",
-        "",
+        "p to switch profiles",
     ]
 }
 
