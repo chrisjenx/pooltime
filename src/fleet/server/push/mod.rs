@@ -17,6 +17,7 @@ use self::watch::{Detector, Limiter, Transition};
 use super::auth::{FleetAuth, PushToken};
 use super::FleetState;
 use crate::config::{AndroidPushCfg, PushCfg, PushEvent};
+use crate::fleet::proto::Snapshot;
 
 /// `GET /fleet/v1/push`: whether this server sends pushes and how a view's app sets them up.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -101,9 +102,21 @@ pub struct Notice {
     pub session: Option<String>,
 }
 
+/// How many distinct Claude Code profiles the snapshot's sessions span (sessions from old agents,
+/// which carry none, don't count).
+pub fn profile_count(snap: &Snapshot) -> usize {
+    snap.sessions
+        .iter()
+        .filter_map(|s| s.info.profile.as_deref())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
 impl Notice {
-    /// The notice for `t`: generic wording unless `include_names`, never transcript text.
-    pub fn of(t: &Transition, include_names: bool) -> Notice {
+    /// The notice for `t`: generic wording unless `include_names`, never transcript text. With
+    /// names, and when the fleet's sessions span `profiles` ≥ 2 profiles, the body starts with
+    /// the session's profile label ("Work · …").
+    pub fn of(t: &Transition, include_names: bool, profiles: usize) -> Notice {
         let body = match (include_names, t.event) {
             (false, PushEvent::NeedsInput) => "A session needs your input".to_string(),
             (false, PushEvent::Finished) => "A session finished".to_string(),
@@ -113,9 +126,13 @@ impl Notice {
                     name.pop();
                     name.push('…');
                 }
-                match event {
+                let text = match event {
                     PushEvent::NeedsInput => format!("{name} needs your input"),
                     PushEvent::Finished => format!("{name} finished"),
+                };
+                match t.profile_label.as_deref().filter(|_| profiles >= 2) {
+                    Some(label) => format!("{label} · {text}"),
+                    None => text,
                 }
             }
         };
@@ -326,6 +343,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                         &state.auth,
                         &cfg,
                         &transitions,
+                        profile_count(&snap),
                         &mut limiter,
                         &mut dispatcher,
                     )
@@ -354,6 +372,7 @@ async fn deliver(
     auth: &FleetAuth,
     cfg: &PushCfg,
     transitions: &[Transition],
+    profiles: usize,
     limiter: &mut Limiter,
     dispatcher: &mut Dispatcher,
 ) -> Tally {
@@ -366,7 +385,7 @@ async fn deliver(
         }
     };
     for t in transitions {
-        let notice = Notice::of(t, cfg.include_names);
+        let notice = Notice::of(t, cfg.include_names, profiles);
         let mut gone = Vec::new();
         for (i, device) in devices.iter().enumerate() {
             if dispatcher.backing_off()
@@ -398,12 +417,79 @@ mod tests {
             session_id: "a1b2c3d4-8b4d-4c7a-9e21-5d0b7a9c3f6c".into(),
             name: name.into(),
             event,
+            profile_label: None,
+        }
+    }
+
+    fn labelled(event: PushEvent, name: &str, label: &str) -> Transition {
+        Transition {
+            profile_label: Some(label.into()),
+            ..transition(event, name)
+        }
+    }
+
+    fn snap_with(profiles: &[Option<&str>]) -> Snapshot {
+        use crate::fleet::proto::{FleetSession, SessionInfo};
+        Snapshot {
+            machines: vec![],
+            server_capabilities: vec![],
+            sessions: profiles
+                .iter()
+                .enumerate()
+                .map(|(i, p)| FleetSession {
+                    machine: "mini-1".into(),
+                    info: SessionInfo {
+                        session_id: format!("s{i}"),
+                        profile: p.map(str::to_owned),
+                        ..SessionInfo::default()
+                    },
+                })
+                .collect(),
         }
     }
 
     #[test]
+    fn single_profile_fleet_has_no_prefix() {
+        let snap = snap_with(&[Some("claude-work"), Some("claude-work"), None]);
+        assert_eq!(profile_count(&snap), 1);
+        let t = labelled(PushEvent::NeedsInput, "fix-login", "Work");
+        assert_eq!(
+            Notice::of(&t, true, profile_count(&snap)).body,
+            "fix-login needs your input"
+        );
+        assert_eq!(profile_count(&snap_with(&[None, None])), 0);
+    }
+
+    #[test]
+    fn two_profiles_prefix_the_label() {
+        let snap = snap_with(&[Some("claude-work"), Some("claude-personal"), None]);
+        assert_eq!(profile_count(&snap), 2);
+        let t = labelled(PushEvent::NeedsInput, "fix-login", "Work");
+        assert_eq!(
+            Notice::of(&t, true, 2).body,
+            "Work · fix-login needs your input"
+        );
+        let t = labelled(PushEvent::Finished, "fix-login", "Personal");
+        assert_eq!(
+            Notice::of(&t, true, 2).body,
+            "Personal · fix-login finished"
+        );
+        // A session from an old agent has no profile: no prefix.
+        let t = transition(PushEvent::Finished, "fix-login");
+        assert_eq!(Notice::of(&t, true, 2).body, "fix-login finished");
+    }
+
+    #[test]
+    fn generic_text_never_names_the_profile() {
+        let t = labelled(PushEvent::NeedsInput, "fix-login", "Work");
+        assert_eq!(Notice::of(&t, false, 2).body, "A session needs your input");
+        let t = labelled(PushEvent::Finished, "fix-login", "Work");
+        assert_eq!(Notice::of(&t, false, 3).body, "A session finished");
+    }
+
+    #[test]
     fn the_message_matches_the_contract() {
-        let n = Notice::of(&transition(PushEvent::NeedsInput, "fix-login"), false);
+        let n = Notice::of(&transition(PushEvent::NeedsInput, "fix-login"), false, 1);
         let id = "a1b2c3d4-8b4d-4c7a-9e21-5d0b7a9c3f6c";
         assert_eq!(
             n.message("dev-token"),
@@ -425,7 +511,7 @@ mod tests {
 
     #[test]
     fn bodies_are_generic_unless_names_are_included() {
-        let f = |e, name: &str, names| Notice::of(&transition(e, name), names).body;
+        let f = |e, name: &str, names| Notice::of(&transition(e, name), names, 1).body;
         assert_eq!(f(PushEvent::Finished, "x", false), "A session finished");
         assert_eq!(
             f(PushEvent::NeedsInput, "fix-login", true),

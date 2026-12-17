@@ -15,8 +15,9 @@
 //!   and not while the owner is in the session).
 //! - Session removed → deleted.
 //! - Deferred to the app: when a card is due but the fleet already pushes `needs_input` to the
-//!   owner's phone ([`Inputs::app_covers`]), no card; the entry waits `Deferred`. Still waiting
-//!   `escalate_after` after the wait began → the card is posted once (outside quiet hours, not
+//!   owner's phone ([`Inputs::app_covers`]), no card; the entry waits `Deferred`. With
+//!   `escalate_after` set (off by default), still waiting that long after the wait began → the
+//!   card is posted once (outside quiet hours, not
 //!   while the owner is in the session), with no reminder after it. Not waiting any more →
 //!   forgotten, nothing posted.
 

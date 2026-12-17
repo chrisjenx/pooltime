@@ -36,7 +36,7 @@ use self::client::{Client, ViewConfig};
 use self::model::RowId;
 use crate::config::Paths;
 use crate::fleet::agent::AgentConfig;
-use crate::fleet::proto::{CommandResult, FleetSession, Snapshot};
+use crate::fleet::proto::{CommandResult, FleetSession, MachineInfo, Snapshot};
 use crate::util::now_ms;
 
 pub use client::join;
@@ -134,7 +134,12 @@ impl Drop for Screen {
 
 /// Run the interactive view until the user quits. `paths` is this machine's pooltime home,
 /// whose daemon the header's pool line falls back to.
-pub async fn run(cfg: ViewConfig, fleet_dir: &Path, paths: &Paths) -> anyhow::Result<()> {
+pub async fn run(
+    cfg: ViewConfig,
+    fleet_dir: &Path,
+    paths: &Paths,
+    profile: Profile,
+) -> anyhow::Result<()> {
     let client = Client::new(&cfg)?;
     let (tx, rx) = channel::<Msg>();
     let pool_task = pool::enabled(fleet_dir).then(|| {
@@ -161,8 +166,9 @@ pub async fn run(cfg: ViewConfig, fleet_dir: &Path, paths: &Paths) -> anyhow::Re
     };
     {
         let tx = tx.clone();
+        let dir = profile.dir.clone();
         std::thread::spawn(move || {
-            if let Some(v) = local_cc_version() {
+            if let Some(v) = local_cc_version(dir.as_deref()) {
                 let _ = tx.send(Msg::CcVersion(v));
             }
         });
@@ -176,6 +182,7 @@ pub async fn run(cfg: ViewConfig, fleet_dir: &Path, paths: &Paths) -> anyhow::Re
         });
     }
     let mut app = App::new(AgentConfig::load(fleet_dir).ok().map(|c| c.machine));
+    app.profile = profile.filter;
     app.links = links::serve(client.clone()).await.ok();
     let state = ViewState::load(fleet_dir);
     app.place = state.place;
@@ -221,12 +228,59 @@ impl ViewState {
     }
 }
 
-/// The version `claude --version` prints (`2.1.333 (Claude Code)` gives `2.1.333`).
-fn local_cc_version() -> Option<String> {
-    let out = std::process::Command::new("claude")
-        .arg("--version")
-        .output()
-        .ok()?;
+/// The profile the view starts on, and its settings dir on this machine when known.
+pub struct Profile {
+    pub filter: model::ProfileFilter,
+    /// Where `claude --version` runs: this profile's settings dir; `None` is the default one.
+    pub dir: Option<std::path::PathBuf>,
+}
+
+impl Profile {
+    /// From `pooltime view`'s flags and the `CLAUDE_CONFIG_DIR` it was started with. The dir
+    /// is the environment's when it names the filter's profile, else `home/.<id>` (`.claude`
+    /// for `default`) when that exists; all profiles use the default dir.
+    pub fn new(
+        env_dir: Option<&std::ffi::OsStr>,
+        flag: Option<&str>,
+        all: bool,
+        home: &Path,
+    ) -> Profile {
+        let filter = model::profile_filter(env_dir, flag, all, home);
+        let dir = filter.id().and_then(|id| {
+            let from_env = env_dir
+                .filter(|d| !d.is_empty())
+                .filter(|_| model::profile_filter(env_dir, None, false, home).id() == Some(id))
+                .map(|d| expand_tilde(d, home));
+            let named = if id == "default" {
+                home.join(".claude")
+            } else {
+                home.join(format!(".{id}"))
+            };
+            from_env.or_else(|| named.is_dir().then_some(named))
+        });
+        Profile { filter, dir }
+    }
+}
+
+fn expand_tilde(dir: &std::ffi::OsStr, home: &Path) -> std::path::PathBuf {
+    let text = dir.to_string_lossy();
+    match text.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None if text == "~" => home.to_path_buf(),
+        None => std::path::PathBuf::from(dir),
+    }
+}
+
+/// The version `claude --version` prints (`2.1.333 (Claude Code)` gives `2.1.333`), run with
+/// `dir` as its settings dir (`None`: the default one, never an inherited `CLAUDE_CONFIG_DIR`).
+fn local_cc_version(dir: Option<&Path>) -> Option<String> {
+    let mut cmd = std::process::Command::new("claude");
+    cmd.arg("--version");
+    match dir {
+        Some(d) => cmd.env("CLAUDE_CONFIG_DIR", d),
+        None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
+    };
+    let out = cmd.output().ok()?;
     crate::fleet::agent::runner::parse_version(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -322,6 +376,7 @@ fn ui_loop(
                 attach,
                 images,
                 client_ref,
+                profile,
             } => {
                 let (c, tx) = (client.clone(), tx.clone());
                 rt.spawn(async move {
@@ -337,6 +392,7 @@ fn ui_loop(
                                 attach,
                                 images: &images,
                                 client_ref: Some(&client_ref),
+                                profile: profile.as_deref(),
                             })
                             .await
                         }
@@ -663,6 +719,17 @@ fn warm_machines(app: &App) {
     relay::keep_spares(&remote);
 }
 
+/// The Claude Code command that attaches to `s` on `m`: the session's own (pinned to its
+/// profile), else the machine's (older agents), else `claude`.
+fn attach_claude<'a>(s: &'a FleetSession, m: &'a MachineInfo) -> &'a str {
+    s.info
+        .attach_cmd
+        .as_deref()
+        .filter(|c| !c.trim().is_empty())
+        .or(m.claude_cmd.as_deref())
+        .unwrap_or("claude")
+}
+
 /// Hand the terminal to `claude attach` and take it back when that ends.
 fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::Result<()> {
     let now = Instant::now();
@@ -671,7 +738,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         app.set_status(format!("{} is not in the fleet", s.machine), true, now);
         return Ok(());
     };
-    let claude = m.claude_cmd.as_deref().unwrap_or("claude");
+    let claude = attach_claude(s, m);
     let local = app.local_machine() == Some(m.name.as_str());
     let links = app
         .links

@@ -19,6 +19,7 @@ class SettingsViewModel(
     private val pushRegistrar: dev.pooltime.core.push.PushRegistrar,
     private val appScope: kotlinx.coroutines.CoroutineScope,
     private val transcripts: dev.pooltime.core.repo.TranscriptCache,
+    private val profileFilter: dev.pooltime.core.repo.ProfileFilterStore,
 ) : ViewModel() {
     val push: StateFlow<dev.pooltime.core.push.PushStatus> = pushRegistrar.status
 
@@ -48,6 +49,7 @@ class SettingsViewModel(
                 drafts.clearAll()
                 transcripts.clearAll()
                 settingsRepo.clearScriptMachines()
+                profileFilter.forget()
                 connection.leave()
             }
         }

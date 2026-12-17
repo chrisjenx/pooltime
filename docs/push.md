@@ -137,8 +137,10 @@ Troubleshooting:
 | A burst of sessions waited but fewer pushes came | while FCM asks the server to back off (429/5xx) pushes are dropped, not queued |
 
 What a push contains: the title "pooltime", the body "A session needs your input" / "A session
-finished" (or the session name with `include_names`), and data `{session, event, url}`. Never
-transcript, question or file text.
+finished" (or the session name with `include_names`), and data `{session, event, url}`. With
+`include_names`, when the fleet's sessions span more than one Claude Code profile
+([fleet.md](fleet.md#profiles)), the body starts with the session's profile ("Work · fix-login
+needs your input"); generic wording never names it. Never transcript, question or file text.
 
 What else talks to Firebase: only messaging. The Android app turns off Firebase Analytics, FCM
 auto-init (no token is created until the app is joined with notifications on) and the BigQuery

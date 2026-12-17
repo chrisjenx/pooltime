@@ -152,6 +152,29 @@ class HarnessTest {
     }
 
     @Test
+    fun aCommandAPersonRanIsAChipNotItsTags() {
+        // Claude Code marks a slash command or skill the user ran as typed by a person
+        // (origin.kind human), and writes it as these three tags in this order.
+        val ran = "<command-message>deploy</command-message>\n<command-name>/deploy</command-name>\n<command-args>ticket-1</command-args>"
+        assertEquals(listOf(UserPart.Command("/deploy", "ticket-1")), parseUserText(ran, Author.Person))
+        // The other order, and no args.
+        val bare = "<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>"
+        assertEquals(listOf(UserPart.Command("/compact", "")), parseUserText(bare, Author.Person))
+        // Words around the tags make it the person's text, verbatim.
+        val said = "look: $ran"
+        assertEquals(listOf(UserPart.Plain(said)), parseUserText(said, Author.Person))
+    }
+
+    @Test
+    fun commandOutputLosesTerminalColours() {
+        val out = "<local-command-stdout>\u001b[2mCompacted (ctrl+o to see full summary)\u001b[22m</local-command-stdout>"
+        assertEquals(
+            listOf(UserPart.CommandOutput("Compacted (ctrl+o to see full summary)", error = false)),
+            parseUserText(out, Author.Unknown),
+        )
+    }
+
+    @Test
     fun harnessTagsAreReadOnlyInTheHarnesssRows() {
         val typed = "Why did this show up?\n<task-notification><task-id>t9</task-id><status>completed</status></task-notification>"
         // A person's words stay as typed, tags and all; no notification comes out of them.

@@ -210,11 +210,13 @@ class FleetApi(
         machine: String? = null,
         subdir: String? = null,
         images: List<PastedImage> = emptyList(),
+        /** The Claude Code profile to start in; null for the machine's default (and older servers). */
+        profile: String? = null,
     ): CommandOutcome = command(
         "/dispatch",
         FleetJson.encodeToString(
             DispatchRequest.serializer(),
-            DispatchRequest(repo, subdir, name, prompt, machine, false, images),
+            DispatchRequest(repo, subdir, name, prompt, machine, false, images, profile),
         ),
     )
 
@@ -431,6 +433,8 @@ private data class DispatchRequest(
     val machine: String?,
     val attach: Boolean,
     val images: List<PastedImage>,
+    /** Left out when null (explicitNulls = false): older servers never see it. */
+    val profile: String? = null,
 )
 
 @Serializable
