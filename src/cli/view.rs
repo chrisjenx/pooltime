@@ -13,6 +13,13 @@ pub struct ViewArgs {
     /// Print the fleet snapshot as JSON and exit.
     #[arg(long)]
     pub json: bool,
+    /// Show one Claude Code profile (`claude-work`, `default`); by default the view follows
+    /// `CLAUDE_CONFIG_DIR`, and shows every profile when it is unset.
+    #[arg(long, value_name = "ID", conflicts_with = "all_profiles")]
+    pub profile: Option<String>,
+    /// Show every profile, whatever `CLAUDE_CONFIG_DIR` says.
+    #[arg(long)]
+    pub all_profiles: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -64,12 +71,21 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         }
         _ => {}
     }
+    let home = crate::config::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
+    let profile = view::Profile::new(
+        env_dir.as_deref(),
+        args.profile.as_deref(),
+        args.all_profiles,
+        &home,
+    );
     if args.json {
         let snap = Client::new(&cfg)?.snapshot().await?;
+        let snap = view::model::filter_snapshot(snap, &profile.filter);
         println!("{}", serde_json::to_string_pretty(&snap)?);
         return Ok(0);
     }
-    view::run(cfg, &dir, paths).await?;
+    view::run(cfg, &dir, paths, profile).await?;
     Ok(0)
 }
 

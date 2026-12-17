@@ -178,6 +178,13 @@ pub struct Session {
     /// Newest first.
     pub prs: Vec<Pr>,
     pub worktree_branch: Option<String>,
+    /// The Claude Code profile it runs in (its settings dir's id, `claude-work`); `None` from
+    /// agents that don't report profiles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// The profile's display name ("Work").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_label: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
