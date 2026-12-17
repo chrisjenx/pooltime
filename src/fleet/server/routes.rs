@@ -19,7 +19,7 @@ use serde_json::json;
 use super::auth::{Platform, Principal, Role};
 use super::placement::PlacementError;
 use super::push::PushConfigView;
-use super::FleetState;
+use super::{CallError, FleetState};
 use crate::fleet::proto::{
     capability, Command, CommandPoll, CommandResult, MachineReport, PastedImage, Snapshot,
     ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
@@ -371,26 +371,6 @@ struct CommandOutcome {
     result: CommandResult,
 }
 
-/// Drops a pending command (and its queued copy) unless disarmed by a delivered result.
-struct CancelOnDrop<'a> {
-    state: &'a FleetState,
-    id: Option<String>,
-}
-
-impl CancelOnDrop<'_> {
-    fn disarm(mut self) {
-        self.id = None;
-    }
-}
-
-impl Drop for CancelOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            self.state.registry().cancel(&id);
-        }
-    }
-}
-
 /// Queue `command` for `machine` and wait for the agent's answer.
 async fn run_command(
     state: &FleetState,
@@ -400,46 +380,20 @@ async fn run_command(
     run_command_for(state, machine, command, state.settings.command_wait).await
 }
 
-/// [`run_command`], waiting up to `wait` for the answer.
+/// [`run_command`], waiting up to `wait` for the answer ([`FleetState::call`]).
 async fn run_command_for(
     state: &FleetState,
     machine: String,
     command: Command,
     wait: Duration,
 ) -> Result<Json<CommandOutcome>, ApiError> {
-    // Reads (transcript pages, the 20 s transcript lease renewals, file lists) change nothing a
-    // view shows, so they do not wake every `/events` stream.
-    let reads = matches!(
-        command,
-        Command::Transcript { .. }
-            | Command::TranscriptWatch { .. }
-            | Command::ListFiles { .. }
-            | Command::RewindPoints { .. }
-            | Command::Rewind { dry_run: true, .. }
-    );
-    let (id, rx) = state
-        .registry()
-        .enqueue(&machine, command, Instant::now())?;
-    if !reads {
-        state.bump();
-    }
-    // Cancels on timeout and also when the caller disconnects and this future is dropped.
-    let guard = CancelOnDrop {
-        state,
-        id: Some(id),
-    };
-    match tokio::time::timeout(wait, rx).await {
-        Ok(Ok(result)) => {
-            guard.disarm();
-            Ok(Json(CommandOutcome { machine, result }))
-        }
-        _ => {
-            drop(guard);
-            Err(ApiError::new(
-                StatusCode::GATEWAY_TIMEOUT,
-                format!("machine {machine} did not answer in time"),
-            ))
-        }
+    match state.call(&machine, command, wait).await {
+        Ok(result) => Ok(Json(CommandOutcome { machine, result })),
+        Err(CallError::Enqueue(e)) => Err(e.into()),
+        Err(CallError::Timeout) => Err(ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            format!("machine {machine} did not answer in time"),
+        )),
     }
 }
 

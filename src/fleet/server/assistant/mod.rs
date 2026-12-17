@@ -1,9 +1,409 @@
-//! The assistant that supervises sessions: its server-side persistence and (in later tasks) its
-//! levels, loop and routes.
+//! The assistant that supervises sessions: its persistence, levels, stall detection, acting
+//! rules, rules files, budgets, and the loop ([`run`]) that ties them together. [`Assistant`] is
+//! the handle the fleet server holds while the assistant is on.
 
 pub mod act;
 pub mod budget;
 pub mod levels;
 pub mod rules;
+pub mod run;
 pub mod stall;
 pub mod store;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use serde::Serialize;
+
+use self::budget::Budgets;
+use self::rules::RulesSet;
+use self::stall::Gate;
+use self::store::{AssistantStore, Scope, Setting};
+use super::Settings;
+use crate::config::{AssistantCfg, Care, Level, ProfilePolicy};
+use crate::fleet::proto::{
+    server_capability, AssistantBrief, FleetSession, MachineAssistant, SessionSetting, Snapshot,
+};
+use crate::util::now_ms;
+
+/// The text of an item whose profile keeps none in `fleet.db` (`store_text` off). Held in memory
+/// only, so it is gone after a restart; the routes then fetch the question live with a peek.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ItemText {
+    pub name: String,
+    pub question: Option<String>,
+    pub steps: Vec<String>,
+    pub suggested_answers: Vec<String>,
+    pub reply: Option<String>,
+    pub reason: String,
+    pub precedent: Option<String>,
+    pub decision_key: Option<String>,
+    /// Unix milliseconds the item was made (texts go with the retention).
+    pub created_at: u64,
+}
+
+/// What the loop last worked out, plus the live state the routes and pushes read.
+#[derive(Default)]
+struct Shared {
+    /// Bumps on every change a view would refetch for.
+    version: u64,
+    /// Open items waiting on the owner, per profile.
+    needs_you: BTreeMap<String, u32>,
+    /// Sessions at `shadow` or above, with their level.
+    levels: BTreeMap<String, Level>,
+    paused: bool,
+    /// Sessions being judged now, with the level they were judged at.
+    judging: BTreeMap<String, Level>,
+    /// When the owner last replied to a session from a view (Unix ms).
+    owner_replied: HashMap<String, u64>,
+    /// When the assistant last sent a reply to a session (Unix ms).
+    sent: HashMap<String, u64>,
+    texts: HashMap<i64, ItemText>,
+}
+
+/// The supervising assistant's handle: its store, per-profile rules and budgets, and the summary
+/// the loop keeps for snapshots and agents.
+pub struct Assistant {
+    cfg: AssistantCfg,
+    store: AssistantStore,
+    rules: Mutex<RulesSet>,
+    /// Behind an async lock: a refresh reads the pool across an await.
+    budgets: tokio::sync::Mutex<Budgets>,
+    /// Only its `owner_quiet` is used (the loop keeps the grace clocks).
+    quiet: Gate,
+    shared: Mutex<Shared>,
+    /// Wakes the loop ([`Assistant::bump`]).
+    wake: tokio::sync::Notify,
+}
+
+/// The stored settings a level is resolved from.
+pub(crate) struct Lookup {
+    settings: HashMap<Scope, Setting>,
+    paused: bool,
+}
+
+impl Lookup {
+    /// Every setting and the pause flag.
+    pub(crate) fn all(store: &AssistantStore) -> anyhow::Result<Lookup> {
+        Ok(Lookup {
+            settings: store.settings()?.into_iter().collect(),
+            paused: store.paused()?,
+        })
+    }
+
+    /// Only what `s` under `policy` needs.
+    fn of(
+        store: &AssistantStore,
+        s: &FleetSession,
+        policy: &ProfilePolicy,
+    ) -> anyhow::Result<Self> {
+        let mut settings = HashMap::new();
+        for scope in [session_scope(s), project_scope(s, policy)] {
+            if let Some(v) = store.setting(&scope)? {
+                settings.insert(scope, v);
+            }
+        }
+        Ok(Lookup {
+            settings,
+            paused: store.paused()?,
+        })
+    }
+
+    pub(crate) fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// The session's level and care ([`levels::resolve`]).
+    pub(crate) fn resolve(&self, s: &FleetSession, policy: &ProfilePolicy) -> (Level, Care) {
+        levels::resolve(
+            self.settings.get(&session_scope(s)),
+            self.settings.get(&project_scope(s, policy)),
+            policy,
+            self.paused,
+        )
+    }
+
+    /// The project's own level, without a session override or the pause: what a suggestion is
+    /// about.
+    pub(crate) fn project_level(
+        &self,
+        profile: &str,
+        project: &str,
+        policy: &ProfilePolicy,
+    ) -> Level {
+        let scope = Scope::Project {
+            profile: profile.to_string(),
+            project: project.to_string(),
+        };
+        levels::resolve(None, self.settings.get(&scope), policy, false).0
+    }
+}
+
+fn session_scope(s: &FleetSession) -> Scope {
+    Scope::Session(s.info.session_id.clone())
+}
+
+fn project_scope(s: &FleetSession, policy: &ProfilePolicy) -> Scope {
+    Scope::Project {
+        profile: policy.profile.clone(),
+        project: s.info.project.clone(),
+    }
+}
+
+impl Assistant {
+    /// The assistant with its tables in the `fleet.db` beside `dir` and its files under `dir`.
+    pub fn open(cfg: &AssistantCfg, dir: &Path) -> anyhow::Result<Assistant> {
+        let store = AssistantStore::open(&db_path(dir), dir)?;
+        Ok(Assistant {
+            cfg: cfg.clone(),
+            store,
+            rules: Mutex::new(RulesSet::new(dir)),
+            budgets: tokio::sync::Mutex::new(Budgets::new(cfg)),
+            quiet: Gate::new(cfg.grace, cfg.owner_quiet),
+            shared: Mutex::new(Shared::default()),
+            wake: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// The assistant the server's settings ask for: `None` when it is off, has no folder, or
+    /// cannot open its store (logged; the server runs on without it).
+    pub(crate) fn from_settings(settings: &Settings) -> Option<Assistant> {
+        if !settings.assistant.enabled {
+            return None;
+        }
+        let Some(dir) = &settings.assistant_dir else {
+            tracing::warn!("assistant enabled but the fleet server has no folder for it; off");
+            return None;
+        };
+        match Assistant::open(&settings.assistant, dir) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "assistant store unavailable; off");
+                None
+            }
+        }
+    }
+
+    fn shared(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn cfg(&self) -> &AssistantCfg {
+        &self.cfg
+    }
+
+    pub fn store(&self) -> &AssistantStore {
+        &self.store
+    }
+
+    /// The policy of the session's profile, pooled when its machine says that profile runs on
+    /// the pool.
+    pub fn policy_for(&self, s: &FleetSession, snap: &Snapshot) -> ProfilePolicy {
+        let profile = s.info.profile.as_deref();
+        let pooled = snap
+            .machines
+            .iter()
+            .find(|m| m.name == s.machine)
+            .and_then(|m| {
+                m.profiles.iter().find(|p| match profile {
+                    Some(id) => p.id == id,
+                    None => p.default,
+                })
+            })
+            .is_some_and(|p| p.pooled);
+        self.cfg.policy(profile, pooled)
+    }
+
+    /// The session's level and care now. A store that cannot be read gives `off`: nothing is
+    /// read or sent on a guess.
+    pub fn setting_for(&self, s: &FleetSession, snap: &Snapshot) -> (Level, Care) {
+        let policy = self.policy_for(s, snap);
+        match Lookup::of(&self.store, s, &policy) {
+            Ok(l) => l.resolve(s, &policy),
+            Err(e) => {
+                tracing::warn!(error = %e, "assistant settings unreadable; treating as off");
+                (Level::Off, policy.default_care)
+            }
+        }
+    }
+
+    /// The owner replied to the session from a view at `at_ms`: the assistant keeps quiet there
+    /// for the quiet period.
+    pub fn owner_replied(&self, session_id: &str, at_ms: u64) {
+        self.shared()
+            .owner_replied
+            .insert(session_id.to_string(), at_ms);
+    }
+
+    pub(crate) fn owner_replied_at(&self, session_id: &str) -> Option<u64> {
+        self.shared().owner_replied.get(session_id).copied()
+    }
+
+    /// The assistant may answer this session itself, so a generic "needs input" push would be
+    /// early: it is at `safe` or above and being judged, or was sent a reply within the grace.
+    pub fn defers_push(&self, session_id: &str) -> bool {
+        let sh = self.shared();
+        let judging = sh.judging.get(session_id).is_some_and(|l| l.sends());
+        let grace = u64::try_from(self.cfg.grace.as_millis()).unwrap_or(u64::MAX);
+        let sent = sh
+            .sent
+            .get(session_id)
+            .is_some_and(|at| now_ms().saturating_sub(*at) < grace);
+        judging || sent
+    }
+
+    pub fn brief(&self) -> AssistantBrief {
+        let sh = self.shared();
+        AssistantBrief {
+            version: sh.version,
+            needs_you: sh.needs_you.values().sum(),
+            judging: sh.judging.keys().cloned().collect(),
+            paused: sh.paused,
+            levels: sh.levels.clone(),
+        }
+    }
+
+    /// What `machine`'s agent is told: needs-you counts for each profile it serves, the pause,
+    /// and the level and care of each of its sessions.
+    pub fn machine_summary(&self, machine: &str, snap: &Snapshot) -> MachineAssistant {
+        let mine: Vec<&FleetSession> = snap
+            .sessions
+            .iter()
+            .filter(|s| s.machine == machine)
+            .collect();
+        let mut profiles: BTreeSet<String> = snap
+            .machines
+            .iter()
+            .filter(|m| m.name == machine)
+            .flat_map(|m| m.profiles.iter().map(|p| p.id.clone()))
+            .collect();
+        profiles.extend(
+            mine.iter()
+                .map(|s| s.info.profile.clone().unwrap_or_else(|| "default".into())),
+        );
+        let lookup = Lookup::all(&self.store);
+        let sessions = mine
+            .iter()
+            .map(|s| {
+                let policy = self.policy_for(s, snap);
+                let (level, care) = match &lookup {
+                    Ok(l) => l.resolve(s, &policy),
+                    Err(_) => (Level::Off, policy.default_care),
+                };
+                (s.info.session_id.clone(), SessionSetting { level, care })
+            })
+            .collect();
+        let sh = self.shared();
+        MachineAssistant {
+            needs_you: profiles
+                .into_iter()
+                .map(|p| {
+                    let n = sh.needs_you.get(&p).copied().unwrap_or(0);
+                    (p, n)
+                })
+                .collect(),
+            paused: sh.paused,
+            sessions,
+        }
+    }
+
+    /// Something changed that views should refetch for; also wakes the loop to look again.
+    pub fn bump(&self) {
+        self.changed();
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn version(&self) -> u64 {
+        self.shared().version
+    }
+
+    /// Bump the version only (the loop's own changes).
+    pub(crate) fn changed(&self) {
+        let mut sh = self.shared();
+        sh.version = sh.version.wrapping_add(1);
+    }
+
+    /// The in-memory text of a no-store item, when the server still has it.
+    pub fn item_text(&self, id: i64) -> Option<ItemText> {
+        self.shared().texts.get(&id).cloned()
+    }
+
+    pub(crate) fn keep_text(&self, id: i64, text: ItemText) {
+        self.shared().texts.insert(id, text);
+    }
+
+    /// Drop in-memory texts made before `before_ms`, as the store prunes its rows.
+    pub(crate) fn forget_texts_before(&self, before_ms: u64) {
+        self.shared().texts.retain(|_, t| t.created_at >= before_ms);
+    }
+
+    pub(crate) fn set_judging(&self, session_id: &str, level: Option<Level>) {
+        let mut sh = self.shared();
+        match level {
+            Some(l) => sh.judging.insert(session_id.to_string(), l),
+            None => sh.judging.remove(session_id),
+        };
+        sh.version = sh.version.wrapping_add(1);
+    }
+
+    pub(crate) fn note_sent(&self, session_id: &str, at_ms: u64) {
+        self.shared().sent.insert(session_id.to_string(), at_ms);
+    }
+
+    /// Publish the loop's summary; true when it differs from the last one (the version bumps).
+    pub(crate) fn publish(
+        &self,
+        needs_you: BTreeMap<String, u32>,
+        levels: BTreeMap<String, Level>,
+        paused: bool,
+    ) -> bool {
+        let mut sh = self.shared();
+        if sh.needs_you == needs_you && sh.levels == levels && sh.paused == paused {
+            return false;
+        }
+        sh.needs_you = needs_you;
+        sh.levels = levels;
+        sh.paused = paused;
+        sh.version = sh.version.wrapping_add(1);
+        true
+    }
+
+    /// Forget per-session memory of sessions no longer listed.
+    pub(crate) fn retain_sessions(&self, present: &BTreeSet<String>) {
+        let mut sh = self.shared();
+        sh.owner_replied.retain(|k, _| present.contains(k));
+        sh.sent.retain(|k, _| present.contains(k));
+    }
+
+    /// The profile's rules for a judge run, re-read if the file changed. Blocking file I/O.
+    pub(crate) fn rules_for_judge(&self, policy: &ProfilePolicy) -> anyhow::Result<String> {
+        let mut set = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+        let rules = set.for_profile(policy)?;
+        rules.refresh()?;
+        Ok(rules.for_judge())
+    }
+
+    pub(crate) fn owner_quiet(
+        &self,
+        last_user_at: Option<u64>,
+        replied: Option<u64>,
+        now: u64,
+    ) -> bool {
+        self.quiet.owner_quiet(last_user_at, replied, now)
+    }
+
+    /// Add the brief and the server capability to a snapshot.
+    pub(crate) fn annotate(&self, snap: &mut Snapshot) {
+        snap.assistant = Some(self.brief());
+        snap.server_capabilities
+            .push(server_capability::ASSISTANT.into());
+    }
+}
+
+/// The `fleet.db` the assistant's tables live in: beside its folder.
+pub(crate) fn db_path(dir: &Path) -> PathBuf {
+    dir.parent()
+        .map(|p| p.join("fleet.db"))
+        .unwrap_or_else(|| PathBuf::from("fleet.db"))
+}

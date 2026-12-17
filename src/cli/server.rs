@@ -288,11 +288,13 @@ fn advertised_hosts(dir: &std::path::Path) -> Vec<String> {
 }
 
 /// `[fleet.push]` from `config.toml`; a broken config only turns pushes off.
-fn push_cfg(paths: &Paths) -> crate::config::PushCfg {
+/// The config file's `[fleet]`, for its push and assistant sections. An unreadable file turns
+/// both off rather than failing the server.
+fn file_fleet_cfg(paths: &Paths) -> FleetCfg {
     match crate::config::Config::load_file(paths) {
-        Ok(c) => c.fleet.push,
+        Ok(c) => c.fleet,
         Err(e) => {
-            tracing::warn!(error = %format!("{e:#}"), "config unreadable; fleet push notifications are off");
+            tracing::warn!(error = %format!("{e:#}"), "config unreadable; fleet push notifications and the assistant are off");
             Default::default()
         }
     }
@@ -306,6 +308,7 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
         )
         .with_writer(std::io::stderr)
         .try_init();
+    let file = file_fleet_cfg(paths);
     let hosted = Hosted::open(
         &paths.fleet_dir(),
         &FleetCfg {
@@ -314,8 +317,8 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
             port: args.port,
             advertise: args.advertise,
             inference_url: None,
-            push: push_cfg(paths),
-            ..FleetCfg::default()
+            push: file.push,
+            assistant: file.assistant,
         },
     )?;
     let addr = hosted.addr;

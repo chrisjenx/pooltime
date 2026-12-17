@@ -758,6 +758,15 @@ impl AssistantStore {
             .is_some_and(|v| v == "1"))
     }
 
+    /// Note `key` as done; true only the first time. For what is said once (a level suggestion).
+    pub fn mark_once(&self, key: &str) -> anyhow::Result<bool> {
+        let added = self.conn().execute(
+            "INSERT OR IGNORE INTO assistant_kv (key, value) VALUES (?1, '1')",
+            [format!("once/{key}")],
+        )?;
+        Ok(added == 1)
+    }
+
     // ---- fingerprints ----
 
     /// Whether the stall with this fingerprint was already looked at.
@@ -949,6 +958,17 @@ mod tests {
 
     fn decisions(d: &tempfile::TempDir) -> String {
         std::fs::read_to_string(d.path().join("assistant/decisions.md")).unwrap()
+    }
+
+    #[test]
+    fn mark_once_is_true_only_the_first_time() {
+        let (s, _d) = store();
+        assert!(s.mark_once("suggest/default/o/a/raise/safe").unwrap());
+        assert!(!s.mark_once("suggest/default/o/a/raise/safe").unwrap());
+        assert!(s.mark_once("suggest/default/o/a/lower/shadow").unwrap());
+        // Its own namespace: a key named like the pause flag leaves the pause alone.
+        assert!(s.mark_once("paused").unwrap());
+        assert!(!s.paused().unwrap());
     }
 
     #[test]

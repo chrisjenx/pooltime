@@ -10,7 +10,7 @@ pub mod routes;
 pub mod transcripts;
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -21,10 +21,11 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
+use self::assistant::Assistant;
 use self::auth::FleetAuth;
-use self::registry::Registry;
-use crate::config::FleetCfg;
-use crate::fleet::proto::Snapshot;
+use self::registry::{EnqueueError, Registry};
+use crate::config::{AssistantCfg, FleetCfg};
+use crate::fleet::proto::{Command, CommandResult, Snapshot};
 use crate::fleet::tls;
 
 pub use routes::router;
@@ -44,6 +45,11 @@ pub struct Settings {
     pub sse_keepalive: Duration,
     /// `[fleet.push]`: remote push notifications.
     pub push: crate::config::PushCfg,
+    /// `[fleet.assistant]`: the supervising assistant. Off by default.
+    pub assistant: AssistantCfg,
+    /// The assistant's folder (rules files, `decisions.md`), beside the `fleet.db` whose tables
+    /// it shares. `None`: no assistant, whatever `assistant` says.
+    pub assistant_dir: Option<PathBuf>,
 }
 
 /// Default [`Settings::sse_keepalive`].
@@ -57,6 +63,8 @@ impl Default for Settings {
             inference_url: None,
             sse_keepalive: SSE_KEEPALIVE,
             push: Default::default(),
+            assistant: AssistantCfg::default(),
+            assistant_dir: None,
         }
     }
 }
@@ -72,6 +80,52 @@ pub struct FleetState {
     pub transcripts: transcripts::Hubs,
     /// Push notifications ([`FleetState::start_push`]).
     pub push: push::Push,
+    /// The supervising assistant; `None` when it is off.
+    pub assistant: Option<Arc<Assistant>>,
+    /// [`FleetState::snapshot_json`] with the assistant's brief.
+    assistant_json: Mutex<Option<BriefedJson>>,
+}
+
+/// A snapshot's JSON with the assistant's brief: the registry's JSON it was made from, the
+/// brief's version, and the result.
+type BriefedJson = (Arc<str>, u64, Arc<str>);
+
+/// Why [`FleetState::call`] got no answer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CallError {
+    /// The machine is offline or its agent lacks the command.
+    Enqueue(EnqueueError),
+    /// No answer within the wait (the command is cancelled).
+    Timeout,
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallError::Enqueue(e) => e.fmt(f),
+            CallError::Timeout => f.write_str("the machine did not answer in time"),
+        }
+    }
+}
+
+/// Drops a pending command (and its queued copy) unless disarmed by a delivered result.
+struct CancelOnDrop<'a> {
+    state: &'a FleetState,
+    id: Option<String>,
+}
+
+impl CancelOnDrop<'_> {
+    fn disarm(mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.state.registry().cancel(&id);
+        }
+    }
 }
 
 impl FleetState {
@@ -89,6 +143,8 @@ impl FleetState {
             pool,
             push: push::Push::from_cfg(&settings.push),
             registry: Mutex::new(Registry::new(settings.stale_after)),
+            assistant: Assistant::from_settings(&settings).map(Arc::new),
+            assistant_json: Mutex::new(None),
             settings,
             changed: watch::channel(0).0,
             transcripts: Default::default(),
@@ -109,13 +165,80 @@ impl FleetState {
         self.changed.send_modify(|v| *v += 1);
     }
 
+    /// Queue `command` for `machine` and wait up to `wait` for the agent's answer. The command is
+    /// cancelled on timeout and also when this future is dropped (a caller that disconnected).
+    /// Every command but a read wakes the `/events` streams.
+    pub async fn call(
+        &self,
+        machine: &str,
+        command: Command,
+        wait: Duration,
+    ) -> Result<CommandResult, CallError> {
+        // Reads (transcript pages, the 20 s transcript lease renewals, file lists) and the
+        // assistant's judge and compare runs change nothing a view shows, so they do not wake
+        // every `/events` stream.
+        let reads = matches!(
+            command,
+            Command::Transcript { .. }
+                | Command::TranscriptWatch { .. }
+                | Command::ListFiles { .. }
+                | Command::RewindPoints { .. }
+                | Command::Rewind { dry_run: true, .. }
+                | Command::Judge { .. }
+                | Command::Compare { .. }
+        );
+        let (id, rx) = self
+            .registry()
+            .enqueue(machine, command, Instant::now())
+            .map_err(CallError::Enqueue)?;
+        if !reads {
+            self.bump();
+        }
+        let guard = CancelOnDrop {
+            state: self,
+            id: Some(id),
+        };
+        match tokio::time::timeout(wait, rx).await {
+            Ok(Ok(result)) => {
+                guard.disarm();
+                Ok(result)
+            }
+            _ => {
+                drop(guard);
+                Err(CallError::Timeout)
+            }
+        }
+    }
+
     pub fn snapshot(&self) -> Snapshot {
-        self.registry().snapshot(Instant::now())
+        let mut snap = self.registry().snapshot(Instant::now());
+        if let Some(a) = &self.assistant {
+            a.annotate(&mut snap);
+        }
+        snap
     }
 
     /// [`FleetState::snapshot`] as JSON, serialized once per change for all subscribers.
     pub fn snapshot_json(&self) -> Arc<str> {
-        self.registry().snapshot_json(Instant::now())
+        let base = self.registry().snapshot_json(Instant::now());
+        let Some(a) = &self.assistant else {
+            return base;
+        };
+        let version = a.version();
+        let mut cached = self
+            .assistant_json
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((from, v, json)) = &*cached {
+            if Arc::ptr_eq(from, &base) && *v == version {
+                return json.clone();
+            }
+        }
+        let json: Arc<str> = serde_json::to_string(&self.snapshot())
+            .unwrap_or_default()
+            .into();
+        *cached = Some((base, version, json.clone()));
+        json
     }
 }
 
@@ -160,6 +283,8 @@ impl Hosted {
             settings: Settings {
                 inference_url: cfg.inference_url.clone(),
                 push: cfg.push.clone(),
+                assistant: cfg.assistant.clone(),
+                assistant_dir: Some(fleet_dir.join("assistant")),
                 ..Settings::default()
             },
             pool: Arc::default(),
@@ -190,6 +315,11 @@ impl Hosted {
     pub async fn serve_on(self, listener: TcpListener) -> std::io::Result<()> {
         let state = FleetState::in_pool(self.auth, self.settings, self.pool);
         state.start_push();
+        if state.assistant.is_some() {
+            assistant::run::spawn(&state);
+        } else {
+            assistant::run::prune_while_off(&state.settings);
+        }
         serve(listener, self.tls, router(state)).await
     }
 
@@ -251,6 +381,124 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn machine(state: &FleetState, caps: &[&str]) {
+        state.registry().report(
+            "m1",
+            crate::fleet::proto::MachineReport {
+                machine: "m1".into(),
+                capabilities: caps.iter().map(|c| c.to_string()).collect(),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+    }
+
+    fn state_in(d: &Path) -> Arc<FleetState> {
+        FleetState::new(
+            FleetAuth::open(&d.join("fleet.db")).unwrap(),
+            Settings {
+                stale_after: Duration::from_secs(3600),
+                ..Settings::default()
+            },
+        )
+    }
+
+    /// Answer `m1`'s next command with `ok`, once it is queued.
+    async fn answer_next(state: &FleetState) -> Command {
+        loop {
+            let next = state.registry().take_commands("m1").pop();
+            if let Some(q) = next {
+                let ok = CommandResult {
+                    ok: true,
+                    ..CommandResult::default()
+                };
+                state.registry().complete("m1", &q.id, ok, Instant::now());
+                return q.command;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn call_wakes_views_except_for_reads_and_judge_runs() {
+        use crate::fleet::proto::{capability, StallKind};
+        let d = tempfile::tempdir().unwrap();
+        let state = state_in(d.path());
+        machine(&state, &[capability::PEEK, capability::JUDGE]);
+        let changed = state.changed.subscribe();
+        let judge = Command::Judge {
+            session_id: "s1".into(),
+            stall: StallKind::Question,
+            rules: String::new(),
+            care: crate::config::Care::Normal,
+            model: None,
+            timeout_secs: None,
+        };
+        let (r, _) = tokio::join!(
+            state.call("m1", judge, Duration::from_secs(5)),
+            answer_next(&state)
+        );
+        assert!(r.unwrap().ok);
+        assert!(!changed.has_changed().unwrap(), "a judge run wakes no view");
+        let peek = Command::Peek {
+            session_id: "s1".into(),
+            tools: None,
+        };
+        let (r, _) = tokio::join!(
+            state.call("m1", peek, Duration::from_secs(5)),
+            answer_next(&state)
+        );
+        assert!(r.unwrap().ok);
+        assert!(
+            changed.has_changed().unwrap(),
+            "a peek wakes views as before"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_times_out_and_cancels_unsupported_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let state = state_in(d.path());
+        machine(&state, &[crate::fleet::proto::capability::PEEK]);
+        let peek = || Command::Peek {
+            session_id: "s1".into(),
+            tools: None,
+        };
+        let r = state.call("m1", peek(), Duration::from_millis(20)).await;
+        assert_eq!(r, Err(CallError::Timeout));
+        assert!(state.registry().take_commands("m1").is_empty(), "cancelled");
+        let reply = Command::Reply {
+            session_id: "s1".into(),
+            text: "x".into(),
+            images: vec![],
+        };
+        let r = state.call("m1", reply, Duration::from_millis(20)).await;
+        assert!(matches!(
+            r,
+            Err(CallError::Enqueue(EnqueueError::Unsupported(_)))
+        ));
+        let r = state
+            .call("nobody", peek(), Duration::from_millis(20))
+            .await;
+        assert!(matches!(
+            r,
+            Err(CallError::Enqueue(EnqueueError::Offline(_)))
+        ));
+    }
+
+    #[test]
+    fn open_passes_the_assistant_config_and_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = FleetCfg::default();
+        cfg.assistant.enabled = true;
+        let hosted = Hosted::open(d.path(), &cfg).unwrap();
+        assert!(hosted.settings.assistant.enabled);
+        assert_eq!(
+            hosted.settings.assistant_dir.as_deref(),
+            Some(d.path().join("assistant").as_path())
+        );
+    }
 
     #[test]
     fn open_remembers_the_port_for_join_codes() {
