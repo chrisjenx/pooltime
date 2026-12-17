@@ -658,6 +658,9 @@ async fn command_loop(
 /// Concurrent transcript pages and file listings on this machine.
 static HEAVY_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
+/// Concurrent judge and compare runs on this machine.
+static JUDGE_RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 /// How long a file read reuses the session list and a session's transcript path: an HTML page's
 /// assets come in a burst, and each would otherwise run `claude agents --json --all`.
 const FILE_LIST_TTL: Duration = Duration::from_secs(3);
@@ -841,10 +844,13 @@ async fn run_command(
         }
         | Command::ListFiles { .. }
         | Command::RewindPoints { .. }
-        | Command::Rewind { dry_run: true, .. }
-        | Command::Judge { .. }
-        | Command::Compare { .. }) => {
+        | Command::Rewind { dry_run: true, .. }) => {
             let _permit = HEAVY_READS.acquire().await;
+            handle(cfg, profiles, command).await
+        }
+        // Model runs take minutes: their own few at a time, so they never hold up the reads.
+        command @ (Command::Judge { .. } | Command::Compare { .. }) => {
+            let _permit = JUDGE_RUNS.acquire().await;
             handle(cfg, profiles, command).await
         }
         command => handle(cfg, profiles, command).await,
@@ -1176,6 +1182,7 @@ async fn handle(
             rules,
             care,
             model,
+            timeout_secs,
         } => {
             let input = judge::gather(cli, session_id, *stall, *care, rules).await?;
             let verdict = judge::judge(
@@ -1183,7 +1190,7 @@ async fn handle(
                 &judge::work_dir(&state_dir(cfg)),
                 input,
                 model.as_deref(),
-                judge::RUN_TIMEOUT,
+                judge::run_timeout(*timeout_secs),
             )
             .await?;
             Ok(CommandResult {
@@ -1199,6 +1206,7 @@ async fn handle(
             owner_text,
             would_text,
             model,
+            timeout_secs,
         } => {
             let verdict = judge::compare(
                 cli,
@@ -1207,7 +1215,7 @@ async fn handle(
                 owner_text,
                 would_text,
                 model.as_deref(),
-                judge::RUN_TIMEOUT,
+                judge::run_timeout(*timeout_secs),
             )
             .await?;
             Ok(CommandResult {
@@ -1655,6 +1663,7 @@ esac
                 rules: "NEVER ASK: next steps".into(),
                 care: crate::config::Care::Normal,
                 model: Some("sonnet".into()),
+                timeout_secs: None,
             }
         }
 
@@ -1711,6 +1720,7 @@ esac
                 owner_text: "a".into(),
                 would_text: "b".into(),
                 model: None,
+                timeout_secs: None,
             };
             assert!(handle(&t.cfg, &t.set, &c).await.is_err());
             assert!(t.f.calls().iter().all(|c| !c.args.starts_with("-p ")));
@@ -1730,6 +1740,7 @@ esac
                 owner_text: "use B".into(),
                 would_text: "use A".into(),
                 model: None,
+                timeout_secs: None,
             };
             let r = handle(&t.cfg, &t.set, &c).await.unwrap();
             let v = r.compare.expect("a verdict");

@@ -22,14 +22,26 @@ use crate::fleet::proto::{CompareVerdict, JudgeVerdict, StallKind};
 /// Name of the work folder (last path component), which the pool reports as the project.
 pub const WORK_DIR_NAME: &str = "pooltime-assistant";
 
-/// How long one judge or compare run may take.
-pub const RUN_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a run may take when the command doesn't say, and the bounds on what it may say.
+const DEFAULT_TIMEOUT_SECS: u32 = 600;
+const MIN_TIMEOUT_SECS: u32 = 30;
+const MAX_TIMEOUT_SECS: u32 = 1800;
+
+/// How long one judge or compare run may take: what the command asked for, kept within bounds.
+pub fn run_timeout(asked: Option<u32>) -> Duration {
+    let secs = asked
+        .unwrap_or(DEFAULT_TIMEOUT_SECS)
+        .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
+    Duration::from_secs(u64::from(secs))
+}
 
 /// The newest this much of what a session said goes into a prompt.
 const MAX_SAID_BYTES: usize = 8 * 1024;
 
-/// The tools a run may use: reads only, never Bash, Edit or Write.
+/// The tools a judge run has: reads only, never Bash, Edit or Write.
 const READ_ONLY_TOOLS: &str = "Read,Grep,Glob";
+/// Tools a run is refused even if some setting would offer them.
+const REFUSED_TOOLS: &str = "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch";
 
 /// The work folder under the agent's own state folder.
 pub fn work_dir(state_dir: &Path) -> PathBuf {
@@ -248,11 +260,29 @@ pub fn compare_prompt(question: &str, owner_text: &str, would_text: &str) -> Str
     )
 }
 
-/// The arguments of a read-only, stateless run: `-p`, the read-only tools only, JSON out, the
+/// The arguments of a read-only, stateless run: `-p`, only the read-only tools, JSON out, the
 /// schema, the model if given, one `--add-dir` per folder, and the prompt after `--`.
+///
+/// No `--allowedTools`: that would pre-approve reads of any path. Without it, `-p` reads freely
+/// in the work folder and the `--add-dir` folders and is denied a read anywhere else.
 pub fn judge_args(
     schema: &str,
     model: Option<&str>,
+    add_dirs: &[PathBuf],
+    prompt: &str,
+) -> Vec<String> {
+    run_args(schema, model, READ_ONLY_TOOLS, add_dirs, prompt)
+}
+
+/// [`judge_args`] for a compare run: no tools and no folders.
+pub fn compare_args(schema: &str, model: Option<&str>, prompt: &str) -> Vec<String> {
+    run_args(schema, model, "", &[], prompt)
+}
+
+fn run_args(
+    schema: &str,
+    model: Option<&str>,
+    tools: &str,
     add_dirs: &[PathBuf],
     prompt: &str,
 ) -> Vec<String> {
@@ -263,9 +293,11 @@ pub fn judge_args(
         "--json-schema",
         schema,
         "--tools",
-        READ_ONLY_TOOLS,
-        "--allowedTools",
-        READ_ONLY_TOOLS,
+        tools,
+        "--permission-mode",
+        "default",
+        "--disallowedTools",
+        REFUSED_TOOLS,
         "--no-session-persistence",
     ]
     .map(String::from)
@@ -347,17 +379,26 @@ async fn run_claude<T: DeserializeOwned>(
     let out = cli
         .run_for(&refs, Some(work_dir), timeout)
         .await
-        .map_err(|e| {
-            // The failure line names the arguments, which carry the prompt: keep the rest.
-            let mut msg = format!("{e:#}");
-            let mut long: Vec<&String> = args.iter().filter(|a| a.len() > 16).collect();
-            long.sort_by_key(|a| std::cmp::Reverse(a.len()));
-            for a in long {
-                msg = msg.replace(a.as_str(), "[arg]");
-            }
-            anyhow!(msg)
-        })?;
+        .map_err(|e| anyhow!(failure(&format!("{e:#}"), args)))?;
     parse_output(&out)
+}
+
+/// What to say of a failed run: the failure line names every argument (the prompt, so the
+/// session's text) and the program's first line of stderr, and neither is passed on.
+fn failure(line: &str, args: &[String]) -> String {
+    let mut msg = line.to_owned();
+    let mut long: Vec<&String> = args.iter().filter(|a| a.len() > 16).collect();
+    long.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    for a in long {
+        msg = msg.replace(a.as_str(), "[arg]");
+    }
+    match msg.find(" failed (") {
+        Some(i) => {
+            let status = msg[i + " failed (".len()..].split(')').next().unwrap_or("");
+            format!("claude -p failed ({status})")
+        }
+        None => msg,
+    }
 }
 
 fn checked_model(model: Option<&str>) -> Result<Option<&str>> {
@@ -377,12 +418,27 @@ pub async fn judge(
     timeout: Duration,
 ) -> Result<JudgeVerdict> {
     let model = checked_model(model)?;
-    // Only this profile's own memory: a folder elsewhere is neither readable nor named.
-    let config = cli.resolved_config_dir();
-    input.memory_dirs.retain(|d| d.starts_with(&config));
+    // Only this profile's own folders: one elsewhere is neither readable nor named.
+    let projects = cli.resolved_config_dir().join("projects");
+    input.memory_dirs.retain(|d| d.starts_with(&projects));
+    input.transcript_path = input
+        .transcript_path
+        .filter(|t| t.starts_with(&projects) && t.is_file());
     input.cwd = input.cwd.filter(|d| d.is_dir());
     let mut dirs: Vec<PathBuf> = input.cwd.iter().cloned().collect();
-    dirs.extend(input.memory_dirs.iter().cloned());
+    // The session's project folder in the profile holds its transcript and its memory.
+    dirs.extend(
+        input
+            .transcript_path
+            .iter()
+            .filter_map(|t| t.parent())
+            .map(Path::to_path_buf),
+    );
+    for d in &input.memory_dirs {
+        if !dirs.contains(d) {
+            dirs.push(d.clone());
+        }
+    }
     let schema = serde_json::to_string(&verdict_schema())?;
     let args = judge_args(&schema, model, &dirs, &judge_prompt(&input));
     run_claude(cli, work_dir, &args, timeout).await
@@ -401,10 +457,9 @@ pub async fn compare(
 ) -> Result<CompareVerdict> {
     let model = checked_model(model)?;
     let schema = serde_json::to_string(&compare_schema())?;
-    let args = judge_args(
+    let args = compare_args(
         &schema,
         model,
-        &[],
         &compare_prompt(question, owner_text, would_text),
     );
     run_claude(cli, work_dir, &args, timeout).await
@@ -492,7 +547,8 @@ mod tests {
         assert_eq!(a[0], "-p");
         for want in [
             "--tools Read,Grep,Glob",
-            "--allowedTools Read,Grep,Glob",
+            "--permission-mode default",
+            "--disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch",
             "--no-session-persistence",
             "--output-format json",
             "--json-schema {}",
@@ -501,11 +557,54 @@ mod tests {
         ] {
             assert!(s.contains(want), "missing {want}: {s}");
         }
-        assert!(!s.contains("Bash") && !s.contains("Edit") && !s.contains("Write"));
+        // Pre-approving the tools would let a read reach any path, not just the folders given.
+        assert!(!s.contains("--allowedTools") && !s.contains("--allowed-tools"));
+        let tools = a.iter().position(|x| x == "--tools").unwrap();
+        assert_eq!(a[tools + 1], "Read,Grep,Glob");
         assert_eq!(&a[a.len() - 2..], ["--", "P"]);
         assert!(!judge_args("{}", None, &[], "P")
             .join(" ")
             .contains("--model"));
+    }
+
+    #[test]
+    fn compare_has_no_tools_and_no_folders() {
+        let a = compare_args("{}", Some("sonnet"), "P");
+        let at = a.iter().position(|x| x == "--tools").unwrap();
+        assert_eq!(a[at + 1], "", "an empty list is no tools");
+        let s = a.join(" ");
+        for want in [
+            "--permission-mode default",
+            "--disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch",
+            "--no-session-persistence",
+            "--output-format json",
+            "--model sonnet",
+        ] {
+            assert!(s.contains(want), "missing {want}: {s}");
+        }
+        assert!(!s.contains("--add-dir") && !s.contains("--allowedTools"));
+        assert_eq!(&a[a.len() - 2..], ["--", "P"]);
+    }
+
+    #[test]
+    fn timeouts_follow_the_command_within_bounds() {
+        assert_eq!(run_timeout(None), Duration::from_secs(600));
+        assert_eq!(run_timeout(Some(120)), Duration::from_secs(120));
+        assert_eq!(run_timeout(Some(1)), Duration::from_secs(30));
+        assert_eq!(run_timeout(Some(0)), Duration::from_secs(30));
+        assert_eq!(run_timeout(Some(100_000)), Duration::from_secs(1800));
+    }
+
+    #[test]
+    fn a_failure_reports_the_status_only() {
+        let args = vec![
+            "-p".to_owned(),
+            "--".to_owned(),
+            "PRIVATE prompt text here".to_owned(),
+        ];
+        let line = "claude -p -- PRIVATE prompt text here failed (exit status: 3): PRIVATE stderr";
+        assert_eq!(failure(line, &args), "claude -p failed (exit status: 3)");
+        assert_eq!(failure("claude -p timed out", &args), "claude -p timed out");
     }
 
     #[test]
@@ -726,6 +825,10 @@ mod tests {
         let cli = fake.cli();
         let mem = cli.resolved_config_dir().join("projects/p/memory");
         std::fs::create_dir_all(&mem).unwrap();
+        let transcript = cli.resolved_config_dir().join("projects/p/s1.jsonl");
+        std::fs::write(&transcript, "{}").unwrap();
+        let foreign = tempfile::tempdir().unwrap().keep().join("s2.jsonl");
+        std::fs::write(&foreign, "{}").unwrap();
         let other = tempfile::tempdir().unwrap().keep().join("memory");
         std::fs::create_dir_all(&other).unwrap();
         let v = judge(
@@ -734,6 +837,7 @@ mod tests {
             JudgeInput {
                 cwd: Some(repo.path().to_path_buf()),
                 memory_dirs: vec![mem.clone(), other.clone()],
+                transcript_path: Some(transcript.clone()),
                 said: vec!["SECRET-SESSION-TEXT".into()],
                 ..Default::default()
             },
@@ -750,6 +854,13 @@ mod tests {
         assert_eq!(cwd, work.canonicalize().unwrap());
         let args = fake.read("args");
         assert!(args.contains(&mem.display().to_string()));
+        let project = transcript.parent().unwrap().display().to_string();
+        assert!(
+            args.lines().any(|l| l == project),
+            "the session's project folder in its profile is readable"
+        );
+        assert!(args.contains(&format!("Transcript (JSONL): {}", transcript.display())));
+        assert!(!args.contains("--allowedTools"));
         assert!(args.contains(&repo.path().display().to_string()));
         assert!(
             !args.contains(&other.display().to_string()),
@@ -757,6 +868,31 @@ mod tests {
         );
         assert!(args.contains("SECRET-SESSION-TEXT"));
         std::fs::remove_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(foreign.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_transcript_outside_the_profile_is_neither_named_nor_readable() {
+        let fake = Fake::new(VERDICT);
+        let state = tempfile::tempdir().unwrap();
+        let foreign_dir = tempfile::tempdir().unwrap();
+        let foreign = foreign_dir.path().join("s2.jsonl");
+        std::fs::write(&foreign, "{}").unwrap();
+        judge(
+            &fake.cli(),
+            &work_dir(state.path()),
+            JudgeInput {
+                transcript_path: Some(foreign.clone()),
+                ..Default::default()
+            },
+            None,
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        assert!(!fake
+            .read("args")
+            .contains(&foreign_dir.path().display().to_string()));
     }
 
     #[tokio::test]
@@ -790,7 +926,8 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(!format!("{e:#}").contains("PRIVATE-OWNER-TEXT"), "{e:#}");
+        // The fake printed the arguments on stderr: neither they nor stderr are passed on.
+        assert_eq!(format!("{e:#}"), "claude -p failed (exit status: 3)");
     }
 
     #[tokio::test]

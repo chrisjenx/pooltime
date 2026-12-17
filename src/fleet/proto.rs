@@ -716,6 +716,10 @@ pub enum Command {
         care: Care,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// How long the run may take, in seconds; the agent clamps it to 30..=1800 and uses 600
+        /// when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u32>,
     },
     /// Whether what the assistant would have said matches what the owner said.
     Compare {
@@ -725,6 +729,10 @@ pub enum Command {
         would_text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// How long the run may take, in seconds; the agent clamps it to 30..=1800 and uses 600
+        /// when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u32>,
     },
     #[serde(other)]
     Unsupported,
@@ -866,6 +874,7 @@ mod tests {
             rules: "r".into(),
             care: Care::Strict,
             model: None,
+            timeout_secs: Some(900),
         };
         let c = Command::Compare {
             session_id: "s1".into(),
@@ -873,12 +882,32 @@ mod tests {
             owner_text: "a".into(),
             would_text: "b".into(),
             model: None,
+            timeout_secs: None,
         };
         for cmd in [j, c] {
             let v = serde_json::to_value(&cmd).unwrap();
             assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
             assert_eq!(cmd.capability(), Some(capability::JUDGE));
         }
+        // The timeout is optional on the wire: left out when unset, and an older sender's
+        // command decodes without it.
+        let v = serde_json::to_value(Command::Compare {
+            session_id: "s1".into(),
+            question: "q".into(),
+            owner_text: "a".into(),
+            would_text: "b".into(),
+            model: None,
+            timeout_secs: None,
+        })
+        .unwrap();
+        assert!(v.get("timeout_secs").is_none());
+        let Command::Judge { timeout_secs, .. } = serde_json::from_value(json!({
+            "kind": "judge", "session_id": "s1", "stall": "offer", "rules": "", "care": "normal"
+        }))
+        .unwrap() else {
+            panic!("not a judge");
+        };
+        assert_eq!(timeout_secs, None);
     }
 
     #[test]
