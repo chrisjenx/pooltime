@@ -174,6 +174,27 @@ impl FleetState {
         command: Command,
         wait: Duration,
     ) -> Result<CommandResult, CallError> {
+        self.call_with(machine, command, wait, true).await
+    }
+
+    /// [`FleetState::call`] that never wakes the `/events` streams: the assistant's own peeks,
+    /// which change nothing a view shows.
+    pub(crate) async fn call_quietly(
+        &self,
+        machine: &str,
+        command: Command,
+        wait: Duration,
+    ) -> Result<CommandResult, CallError> {
+        self.call_with(machine, command, wait, false).await
+    }
+
+    async fn call_with(
+        &self,
+        machine: &str,
+        command: Command,
+        wait: Duration,
+        wakes: bool,
+    ) -> Result<CommandResult, CallError> {
         // Reads (transcript pages, the 20 s transcript lease renewals, file lists) and the
         // assistant's judge and compare runs change nothing a view shows, so they do not wake
         // every `/events` stream.
@@ -191,7 +212,7 @@ impl FleetState {
             .registry()
             .enqueue(machine, command, Instant::now())
             .map_err(CallError::Enqueue)?;
-        if !reads {
+        if wakes && !reads {
             self.bump();
         }
         let guard = CancelOnDrop {
@@ -454,6 +475,24 @@ mod tests {
             changed.has_changed().unwrap(),
             "a peek wakes views as before"
         );
+    }
+
+    #[tokio::test]
+    async fn a_quiet_call_wakes_no_view() {
+        let d = tempfile::tempdir().unwrap();
+        let state = state_in(d.path());
+        machine(&state, &[crate::fleet::proto::capability::PEEK]);
+        let changed = state.changed.subscribe();
+        let peek = Command::Peek {
+            session_id: "s1".into(),
+            tools: None,
+        };
+        let (r, _) = tokio::join!(
+            state.call_quietly("m1", peek, Duration::from_secs(5)),
+            answer_next(&state)
+        );
+        assert!(r.unwrap().ok);
+        assert!(!changed.has_changed().unwrap());
     }
 
     #[tokio::test]

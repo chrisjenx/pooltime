@@ -157,6 +157,13 @@ impl Budget {
         self.runs += 1;
     }
 
+    /// Give back a run counted at `now` that never went out (its command could not be queued).
+    pub fn refund(&mut self, now: OffsetDateTime) {
+        if self.day == Some(utc_day(now)) {
+            self.runs = self.runs.saturating_sub(1);
+        }
+    }
+
     fn runs_on(&self, now: OffsetDateTime) -> u32 {
         if self.day == Some(utc_day(now)) {
             self.runs
@@ -316,6 +323,21 @@ mod tests {
 
     fn paused(a: &Allowance) -> bool {
         matches!(a, Allowance::Paused { .. })
+    }
+
+    #[test]
+    fn a_refund_gives_the_run_back_the_same_day_only() {
+        let mut b = Budget::new(0.15, 1);
+        b.ran(now());
+        assert!(paused(&b.check(now())));
+        b.refund(now());
+        assert_eq!(b.check(now()), Allowance::Ok);
+        b.refund(now());
+        assert_eq!(b.view("p", now()).runs_today, 0, "never below zero");
+        b.ran(now());
+        let tomorrow = now() + time::Duration::days(1);
+        b.refund(tomorrow);
+        assert_eq!(b.view("p", now()).runs_today, 1, "yesterday's count stays");
     }
 
     #[test]
