@@ -69,9 +69,24 @@ pub struct ShareConfig {
     pub files: Vec<String>,
     /// Files of each repo kept in step (git-ignored, machine-local by Claude Code's convention).
     pub repo_files: Vec<String>,
-    /// Dotted JSON keys that stay this machine's own (`env.ANTHROPIC_BASE_URL`).
+    /// More dotted JSON keys that stay this machine's own, on top of [`CREDENTIAL_KEYS`] (which
+    /// are always kept local, whatever this list says).
     pub machine_keys: Vec<String>,
 }
+
+/// Dotted JSON keys that hold a credential or point at this machine's own endpoint: never copied
+/// into the share, whatever `[share] machine_keys` says (an older persisted list may lack some).
+pub const CREDENTIAL_KEYS: &[&str] = &[
+    "env.ANTHROPIC_BASE_URL",
+    "env.ANTHROPIC_AUTH_TOKEN",
+    "env.ANTHROPIC_API_KEY",
+    "env.ANTHROPIC_CUSTOM_HEADERS",
+    "env.CLAUDE_CODE_OAUTH_TOKEN",
+    "apiKeyHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "otelHeadersHelper",
+];
 
 impl Default for ShareConfig {
     fn default() -> Self {
@@ -94,12 +109,7 @@ impl Default for ShareConfig {
                 "keybindings.json",
             ]),
             repo_files: v(&[".claude/settings.local.json", "CLAUDE.local.md"]),
-            machine_keys: v(&[
-                "env.ANTHROPIC_BASE_URL",
-                "env.ANTHROPIC_AUTH_TOKEN",
-                "env.ANTHROPIC_API_KEY",
-                "apiKeyHelper",
-            ]),
+            machine_keys: Vec::new(),
         }
     }
 }
@@ -107,6 +117,17 @@ impl Default for ShareConfig {
 impl ShareConfig {
     pub fn enabled(&self) -> bool {
         !self.dir.as_os_str().is_empty()
+    }
+
+    /// Every key kept machine-local: [`CREDENTIAL_KEYS`] first, then the configured extras.
+    pub fn local_keys(&self) -> Vec<&str> {
+        let mut keys: Vec<&str> = CREDENTIAL_KEYS.to_vec();
+        for k in &self.machine_keys {
+            if !keys.contains(&k.as_str()) {
+                keys.push(k);
+            }
+        }
+        keys
     }
 }
 
@@ -505,7 +526,7 @@ impl Sharer {
             return Ok(mark_home(text, &self.home));
         }
         let mut v: Value = serde_json::from_str(text).context("not valid JSON")?;
-        for key in &self.cfg.machine_keys {
+        for key in self.cfg.local_keys() {
             remove_key(&mut v, key);
         }
         let out = serde_json::to_string_pretty(&v)? + "\n";
@@ -521,7 +542,7 @@ impl Sharer {
         }
         let mut v: Value = serde_json::from_str(&text).context("shared copy is not valid JSON")?;
         if let Some(cur) = current.and_then(|c| serde_json::from_str::<Value>(c).ok()) {
-            for key in &self.cfg.machine_keys {
+            for key in self.cfg.local_keys() {
                 if let Some(x) = get_key(&cur, key) {
                     set_key(&mut v, key, x.clone());
                 }
@@ -1073,6 +1094,94 @@ mod tests {
             r#"{"version":2,"plugins":{"a@m":[{"scope":"user"}],"d@m":[{"scope":"project"}]}}"#,
         );
         assert_eq!(missing_plugins(&c), ["b@m", "d@m"]);
+    }
+
+    /// A `[share]` table persisted by an older version: its `machine_keys` lacks the pool key.
+    const STALE_SHARE_TOML: &str = r#"
+machine_keys = ["env.ANTHROPIC_BASE_URL", "env.MY_LOCAL"]
+"#;
+
+    #[test]
+    fn a_stale_machine_keys_list_never_shares_credentials() {
+        let f = fx();
+        let [lap, mini] = &f.homes;
+        let stale: ShareConfig = toml::from_str(STALE_SHARE_TOML).unwrap();
+        assert!(!stale
+            .machine_keys
+            .iter()
+            .any(|k| k == "env.ANTHROPIC_AUTH_TOKEN"));
+        let make = |i: usize, seed: bool| {
+            let home = &f.homes[i];
+            Sharer::with_home(
+                ShareConfig {
+                    dir: f.share.clone(),
+                    seed,
+                    ..stale.clone()
+                },
+                home.join(".claude"),
+                home,
+                ["laptop", "mini"][i].into(),
+                &home.join(".pooltime"),
+            )
+            .unwrap()
+        };
+        write(
+            &lap.join(".claude/settings.json"),
+            r#"{"theme":"dark","apiKeyHelper":"/bin/lap-helper","env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:3460","ANTHROPIC_AUTH_TOKEN":"lap-key","ANTHROPIC_API_KEY":"lap-api","ANTHROPIC_CUSTOM_HEADERS":"x-k: lap-h","CLAUDE_CODE_OAUTH_TOKEN":"lap-oauth","MY_LOCAL":"lap-only","X":"1"}}"#,
+        );
+        write(
+            &mini.join(".claude/settings.json"),
+            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"mini-key","MY_LOCAL":"mini-only"}}"#,
+        );
+        let (mut a, mut b) = (make(0, true), make(1, false));
+        let st = a.tick(&[]);
+        assert!(st.online && st.problems.is_empty(), "{st:?}");
+        let shared = std::fs::read_to_string(f.share.join("config/settings.json")).unwrap();
+        for secret in [
+            "lap-key",
+            "lap-api",
+            "lap-h",
+            "lap-oauth",
+            "lap-helper",
+            "lap-only",
+            "127.0.0.1",
+        ] {
+            assert!(!shared.contains(secret), "{secret} leaked: {shared}");
+        }
+        assert!(shared.contains(r#""X": "1""#), "{shared}");
+
+        b.tick(&[]);
+        let m = json(&mini.join(".claude/settings.json"));
+        assert_eq!(m["theme"], "dark");
+        assert_eq!(m["env"]["ANTHROPIC_AUTH_TOKEN"], "mini-key");
+        assert_eq!(m["env"]["MY_LOCAL"], "mini-only");
+        assert!(m.get("apiKeyHelper").is_none(), "{m}");
+        assert!(m["env"].get("ANTHROPIC_BASE_URL").is_none(), "{m}");
+
+        // The laptop keeps its own credentials after pulling the share back.
+        a.tick(&[]);
+        let l = json(&lap.join(".claude/settings.json"));
+        assert_eq!(l["env"]["ANTHROPIC_AUTH_TOKEN"], "lap-key");
+        assert_eq!(l["apiKeyHelper"], "/bin/lap-helper");
+    }
+
+    #[test]
+    fn configured_machine_keys_only_add_to_the_credential_keys() {
+        let empty = ShareConfig {
+            machine_keys: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(empty.local_keys(), CREDENTIAL_KEYS);
+        let extra = ShareConfig {
+            machine_keys: vec!["env.ANTHROPIC_AUTH_TOKEN".into(), "env.MINE".into()],
+            ..Default::default()
+        };
+        let keys = extra.local_keys();
+        assert_eq!(keys.len(), CREDENTIAL_KEYS.len() + 1);
+        assert!(keys.contains(&"env.MINE"));
+        for k in CREDENTIAL_KEYS {
+            assert!(keys.contains(k), "{k}");
+        }
     }
 
     #[test]
