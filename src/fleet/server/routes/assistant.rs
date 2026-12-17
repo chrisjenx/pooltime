@@ -42,6 +42,9 @@ use crate::fleet::server::CallError;
 use crate::util::now_ms;
 
 const DAY_MS: u64 = 24 * 3600 * 1000;
+/// How long the owner's own reply waits on the peek that lets it be compared: past this the
+/// reply goes out uncompared rather than late.
+const OWNER_PEEK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Activity entries listed when the view gives no `limit`, and the most it may ask for.
 const ACTIVITY_DEFAULT: usize = 50;
 const ACTIVITY_MAX: usize = 500;
@@ -691,7 +694,15 @@ pub(super) async fn before_owner_reply(
         return None;
     }
     let policy = a.policy_for(&s, &snap);
-    let (s, peek) = peek_session(state, session_id).await?;
+    let Ok(peeked) = tokio::time::timeout(OWNER_PEEK_WAIT, peek_session(state, session_id)).await
+    else {
+        tracing::debug!(
+            item = item.id,
+            "assistant: peek too slow, reply not compared"
+        );
+        return None;
+    };
+    let (s, peek) = peeked?;
     if stall::fingerprint_for(&s, &peek, item.stall) != item.fingerprint {
         tracing::debug!(
             item = item.id,
@@ -3759,6 +3770,48 @@ mod tests {
             }
             other => panic!("expected one compare, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_slow_peek_does_not_hold_up_the_owners_generic_reply() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        // The machine never answers the peek (within the 60 s command wait).
+        let f = fake(&state, "m1", |c| match c {
+            Command::Peek { .. } => CommandResult::err(SILENT),
+            _ => ok(),
+        });
+        let view = token(&state, Role::View, "phone");
+        let started = Instant::now();
+        let (status, v) = send(
+            &state,
+            "POST",
+            "/fleet/v1/sessions/s1/reply",
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(f.replies(), vec![("s1".to_string(), "use B".to_string())]);
+        // Not compared: the peek timed out.
+        assert!(f.compares().is_empty());
+        assert_eq!(stored(&state, id).outcome, None);
     }
 
     #[tokio::test]
