@@ -1793,7 +1793,8 @@ async fn a_reset_push_reaches_the_view_as_a_history_event() {
 
 /// `GET /fleet/v1/files/{machine}` hands the agent the session the view reads (the phone app
 /// sends `session=`) so it may open what that session's transcript names; an older view without
-/// it asks as before.
+/// it asks as before. The file the agent really read, when not the one asked for, comes back in
+/// `x-pooltime-path`.
 #[tokio::test]
 async fn a_file_request_carries_the_session_when_the_view_names_one() {
     let f = start(Settings::default()).await;
@@ -1824,7 +1825,11 @@ async fn a_file_request_carries_the_session_when_the_view_names_one() {
                     .send()
                     .await
                     .unwrap();
-                (r.status().as_u16(), r.bytes().await.unwrap())
+                let at = r
+                    .headers()
+                    .get("x-pooltime-path")
+                    .map(|v| v.to_str().unwrap().to_owned());
+                (r.status().as_u16(), at, r.bytes().await.unwrap())
             })
         };
         let cmds: Vec<QueuedCommand> = f
@@ -1842,11 +1847,20 @@ async fn a_file_request_carries_the_session_when_the_view_names_one() {
             "{query}"
         );
         let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
-        let result = json!({"ok": true, "data": "aGk="});
+        // An agent that found the file elsewhere says where; the view gets it percent-encoded.
+        let result = match session {
+            Some(_) => json!({"ok": true, "data": "aGk=", "path": "/Users/me/out/spec 2.md"}),
+            None => json!({"ok": true, "data": "aGk="}),
+        };
         f.req("POST", &path, Some(&m_token), Some(result)).await;
-        let (status, body) = file.await.unwrap();
+        let (status, at, body) = file.await.unwrap();
         assert_eq!(status, 200);
         assert_eq!(&body[..], b"hi");
+        assert_eq!(
+            at.as_deref(),
+            session.map(|_| "%2FUsers%2Fme%2Fout%2Fspec%202.md"),
+            "{query}"
+        );
     }
 }
 

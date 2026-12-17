@@ -148,6 +148,9 @@ struct Survey {
     open: Vec<Item>,
     /// Names of the machines online now.
     online: HashSet<String>,
+    /// Unix ms just before the fleet was read: what the push path saw before this, this pass
+    /// saw too or later ([`super::claims::View::covers`]).
+    read_ms: u64,
 }
 
 impl Survey {
@@ -378,7 +381,8 @@ impl Supervisor {
             }
             stalled.insert(sid);
         }
-        self.a.sync_push_claims(&claimable, &stalled);
+        self.a
+            .sync_push_claims(&claimable, &stalled, survey.read_ms);
     }
 
     /// Wait for every job in flight, then publish.
@@ -455,6 +459,7 @@ impl Supervisor {
     }
 
     async fn survey(&self, state: &FleetState) -> Option<Survey> {
+        let read_ms = now_ms();
         let snap = state.snapshot();
         let sids: Vec<String> = snap
             .sessions
@@ -513,6 +518,7 @@ impl Supervisor {
             lookup,
             open,
             online,
+            read_ms,
         })
     }
 
@@ -1779,7 +1785,7 @@ mod tests {
         let f = fake(&state, "m1", move |c| match c {
             Command::Peek { .. } => peeked(REGION),
             Command::Judge { .. } => {
-                if a2.defers_push("s1") && a2.brief().judging == ["s1"] {
+                if a2.defers_push("s1", None) && a2.brief().judging == ["s1"] {
                     d2.fetch_add(1, Ordering::SeqCst);
                 }
                 judged(verdict(
@@ -1789,7 +1795,7 @@ mod tests {
                 ))
             }
             Command::Reply { .. } => {
-                if a2.defers_push("s1") {
+                if a2.defers_push("s1", None) {
                     d2.fetch_add(1, Ordering::SeqCst);
                 }
                 ok()
@@ -3647,7 +3653,7 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].reason, "couldn't judge: the judge timed out");
         assert!(a(&state).brief().judging.is_empty());
-        assert!(!a(&state).defers_push("s1"));
+        assert!(!a(&state).defers_push("s1", None));
     }
 
     #[tokio::test]
@@ -3930,6 +3936,52 @@ mod tests {
         for secret in ["region", "owner picked", "Region"] {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
+    }
+
+    /// The pass finds the stall and the assistant answers it before the push path looks again
+    /// (its last read still showed the session working). The push path then sees the answered
+    /// wait begin: that push is the claim's to decide, and is dropped. A wait the push path saw
+    /// begin only after it had seen the session clear again, after the pass, is a newer one
+    /// and goes now.
+    #[tokio::test]
+    async fn a_wait_answered_before_the_push_path_saw_it_never_pushes() {
+        use crate::fleet::server::assistant::claims::Fate;
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(
+                    Verdict::Reply,
+                    Confidence::High,
+                    Some("Use region B."),
+                )),
+            ),
+        );
+        // The push path's last read, while the session worked.
+        let clear = now_ms();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.replies().len(), 1);
+        assert_eq!(a(&state).push_claim("s1"), Some(Claim::Replied));
+        // Only now does the push path see the session wait: held back, then dropped.
+        assert!(a(&state).defers_push("s1", Some(clear)));
+        assert_eq!(
+            a(&state).stash_fate("s1", now_ms(), clear, Duration::ZERO),
+            Fate::Drop
+        );
+        assert_eq!(a(&state).push_claim("s1"), Some(Claim::Replied));
+        // Seen clear after the pass read the fleet: a newer wait, which pushes now.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(!a(&state).defers_push("s1", Some(now_ms())));
     }
 
     #[tokio::test]

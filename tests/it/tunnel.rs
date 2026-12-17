@@ -739,8 +739,10 @@ esac
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
         let ahead = r.produced().await - read;
-        // Socket buffers on four hops and a frame or two per side, not the 64 MiB body.
-        assert!(ahead < 24 << 20, "the dev server ran {ahead} bytes ahead");
+        // Socket buffers on four hops and a frame or two per side, not the 64 MiB body. Linux
+        // grows each socket's buffers to several MiB on its own (25 MiB ahead was seen on CI),
+        // so the bound is what would still catch unbounded buffering.
+        assert!(ahead < 40 << 20, "the dev server ran {ahead} bytes ahead");
         // Then the rest arrives intact.
         let mut sum = 0u64;
         let mut total = read;

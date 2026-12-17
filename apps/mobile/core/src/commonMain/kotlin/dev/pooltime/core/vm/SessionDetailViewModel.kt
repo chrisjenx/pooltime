@@ -34,6 +34,7 @@ import dev.pooltime.core.transcript.buildItems
 import dev.pooltime.core.transcript.Row
 import dev.pooltime.core.transcript.groupTools
 import dev.pooltime.core.transcript.mentionSuggestions
+import dev.pooltime.core.transcript.sessionCommands
 import dev.pooltime.core.transcript.openPlan
 import dev.pooltime.core.transcript.openQuestion
 import dev.pooltime.core.transcript.closingChoices
@@ -339,7 +340,7 @@ class SessionDetailViewModel(
         val session = ui.value.session
         val machine = snap?.machines?.firstOrNull { it.name == session?.machine }
         if (t.char == '/') {
-            local.update { it.copy(suggestions = slashSuggestions(t.query, machine?.resources?.commands.orEmpty())) }
+            local.update { it.copy(suggestions = slashSuggestions(t.query, sessionCommands(machine, session))) }
             return
         }
         val machines = snap?.machines?.map { it.name }.orEmpty()

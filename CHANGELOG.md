@@ -1,38 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Phone app: background work. A session's background shells, subagents, monitors and MCP calls
-  Claude Code moved to the background show their state (running, done, failed, stopped) with how
-  long they ran, and a **Background · N running** row over the composer opens a sheet listing each
-  with its kind, description, state, elapsed time and, once finished, its summary and result. A
-  `<task-notification>` is never a raw message bubble any more, including one the agent cut short
-  (a long MCP result) and one marked only `promptSource: system`: it updates the row that started
-  the work or is a compact row of its own; an MCP task's JSON result is pretty-printed with its
-  `tail` as output lines. MCP calls moved to the background and monitors are now linked to their
-  reports; `TaskStop`, a subagent resumed with `SendMessage`, and `BashOutput`/`TaskOutput` reads
-  update the work's state.
-
-- Fleet assistant (preview, off by default; `docs/fleet.md`, "Assistant"): the fleet server can
-  supervise background sessions that stall. Turn it on with `[fleet.assistant] enabled = true`.
-  Every project starts at `watch` (stalls are listed with the session's own question, no model
-  runs); raise a project to `shadow` (it judges and shows "I would have said ..."), `safe` (it
-  sends low-risk steps itself and holds the rest with a suggested answer) or `autopilot`, and set
-  its care (`strict`, `normal`, `relaxed`), from the new Assistant mode in `pooltime view`
-  (`ctrl+s`; answer an item from its card) or `pooltime view assistant level PROJECT LEVEL`.
-  `pooltime view assistant pause` caps everything at `shadow`. The judge is a read-only `claude -p` on the
-  session's own machine and in its own profile; hard limits (money, going public, contacting
-  people, secrets, destructive steps, physical steps, risky deploys) and tool permissions are
-  always held for you. Each profile is a separate tenant with its own rules file
-  (`fleet/assistant/rules/<profile>.md`), budget, items and figures: a work profile stays `off`
-  until `[fleet.assistant.profiles.<id>] max_level` raises it, its judge runs bill its own
-  account, and it keeps no session text in `fleet.db` unless `store_text = true`. At `safe` and
-  above, a session the assistant answers gets no "needs input" push and one it holds for you
-  pushes "needs you"; below that, pushes are as before. A "needs you" push is a Needs you
-  notification (the app's setting covers it), and a session the assistant is handling gets no
-  reminders until it holds or lets go, counted from then. The status line adds
-  "✻ 3 need you · shadow" for the session's profile.
-
 ## 1.14.0 - 2026-12-17
 
 - Notifications: the phone app has **Settings > Notifications**. Needs you and Finished can each be
