@@ -773,7 +773,7 @@ sender_id = "123456789012"
 |---|---|---|
 | `enabled` | `false` | send pushes |
 | `service_account` | (none) | path of the Firebase service account JSON. Its contents are never logged; the project id and token URL come from it |
-| `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting). `finished`: a working session ended done or failed. `held`: the assistant holds an item for you in a session at `safe` or `autopilot` (a held item also pushes when only `needs_input` is on; for those sessions it replaces the generic `needs_input` push) |
+| `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting). `finished`: a working session ended done or failed. `held`: the assistant holds an item for you in a session at `safe` or `autopilot` (a held item also pushes when only `needs_input` is on; for those sessions it replaces the generic `needs_input` push, which waits while the assistant may still answer and goes late if the assistant lets go of the stall without holding or replying) |
 | `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name instead of "A session" (at most 60 characters), after the session's profile label ("Work · …") when the fleet's sessions span more than one profile. Never transcript or question text |
 | `min_interval` | `60s` | at most one push per device, session and event this often |
 | `android` | (none) | `app_id`, `api_key`, `project_id`, `sender_id` of the Firebase Android app, served to views |

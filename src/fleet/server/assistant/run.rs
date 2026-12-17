@@ -229,6 +229,7 @@ impl Supervisor {
             }
             budgets.refresh(state.pool.get()).await;
         }
+        self.sync_push_claims(&survey);
         let now = Instant::now();
         let mut sweeps = Vec::new();
         for row in &survey.rows {
@@ -330,6 +331,24 @@ impl Supervisor {
         self.publish(state, &survey, sweeps).await;
     }
 
+    /// Claim the generic needs-input push of every session at `safe` or above, from the first
+    /// pass that suspects a stall on it, for as long as the assistant may still answer it.
+    fn sync_push_claims(&self, survey: &Survey) {
+        let mut claimable = HashMap::new();
+        let mut stalled = HashSet::new();
+        for row in &survey.rows {
+            let Some(kind) = stall::suspect(&row.session) else {
+                continue;
+            };
+            let sid = row.session.info.session_id.clone();
+            if row.level.sends() && !row.driving && row.peeks {
+                claimable.insert(sid.clone(), stall_key(&row.session, kind));
+            }
+            stalled.insert(sid);
+        }
+        self.a.sync_push_claims(&claimable, &stalled);
+    }
+
     /// Wait for every job in flight, then publish.
     #[cfg(test)]
     pub(crate) async fn settle(&mut self, state: &Arc<FleetState>) {
@@ -368,6 +387,11 @@ impl Supervisor {
             return;
         };
         self.busy.remove(&sid);
+        // A job that ended with nothing held or sent lets go of the session's claim, so its
+        // generic push is not kept waiting.
+        if matches!(end, End::Settled | End::Cleared) {
+            self.a.release_push_claim(&sid, &key);
+        }
         match end {
             End::Settled => {
                 self.done.insert(
@@ -923,7 +947,7 @@ pub(crate) fn own_question(s: &FleetSession, peek: &Peek, stall: StallKind) -> O
 
 /// Files a job's outcome as items and activity, in the session's own profile.
 struct Recorder<'a> {
-    state: &'a FleetState,
+    state: &'a Arc<FleetState>,
     a: &'a Arc<Assistant>,
     job: &'a Job,
     stall: StallKind,
@@ -1282,8 +1306,13 @@ impl Recorder<'_> {
                 self.a.changed();
                 self.state.bump();
                 if pushes {
-                    // Once: it is tied to the item just created.
-                    push::held(self.state, self.job.sid(), &display_name(&self.job.session)).await;
+                    // Once: it is tied to the item just created. The claim on the session's
+                    // generic push ends here; the push is sent off the job's path, so a slow
+                    // FCM never holds the loop.
+                    self.a.note_held(self.job.sid());
+                    let state = self.state.clone();
+                    let (sid, name) = (self.job.sid().to_string(), display_name(&self.job.session));
+                    tokio::spawn(async move { push::held(&state, &sid, &name).await });
                 }
             }
             Err(e) => tracing::warn!(error = %e, "assistant: item not stored"),
@@ -1326,6 +1355,7 @@ mod tests {
         capability, AskType, Command, CommandResult, Confidence, FleetSession, JudgeVerdict,
         MachineReport, ProfileInfo, SessionInfo, SessionSetting, SessionState, StallKind, Verdict,
     };
+    use crate::fleet::server::assistant::claims::Claim;
     use crate::fleet::server::assistant::store::{
         Item, ItemKind, Outcome, Resolution, Scope, Setting,
     };
@@ -3175,24 +3205,49 @@ mod tests {
         assert_eq!(open(&state).len(), 1);
     }
 
+    use crate::fleet::server::push::fake::{fake_fcm, register_phone, FakeFcm};
+
+    const SAFE: (&str, &str) = ("s-safe", "o/shop");
+    const WATCH: (&str, &str) = ("s-watch", "o/blog");
+    const SHADOW: (&str, &str) = ("s-shadow", "o/ops");
+
+    /// [`on()`] with `grace`.
+    fn with_grace(grace: Duration) -> AssistantCfg {
+        AssistantCfg { grace, ..on() }
+    }
+
     /// A fleet with pushes going to `fake`, one phone registered, and the machine `m1` reporting
-    /// `ids` working. Its push watcher has taken its baseline.
+    /// `ids` working. One pass has published the levels and the push watcher has taken its
+    /// baseline.
     async fn pushing_fleet(
         dir: &Path,
-        fake: &crate::fleet::server::push::fake::FakeFcm,
+        fake: &FakeFcm,
+        cfg: AssistantCfg,
         ids: &[(&str, &str)],
-    ) -> Arc<FleetState> {
+    ) -> (Arc<FleetState>, Supervisor) {
         let push = fake.cfg(dir);
-        let state = fleet_with(dir, on(), |s| s.push = push);
-        crate::fleet::server::push::fake::register_phone(&state.auth);
+        let state = fleet_with(dir, cfg, |s| s.push = push);
+        register_phone(&state.auth);
+        for (id, project) in ids {
+            let l = match *id {
+                "s-shadow" => Level::Shadow,
+                "s-watch" => Level::Watch,
+                "s-auto" => Level::Autopilot,
+                _ => Level::Safe,
+            };
+            level(&state, "default", project, l, Care::Normal);
+        }
         let working: Vec<SessionInfo> = ids
             .iter()
             .map(|(id, project)| session(id, "default", project, SessionState::Working, None))
             .collect();
-        report_default(&state, working);
+        // The machine cannot peek yet, so the pass that publishes the levels starts no scan.
+        report(&state, "m1", &[], vec![profile("default", true)], working);
+        let mut sup = Supervisor::new(a(&state).clone());
+        sup.tick(&state).await;
         state.start_push();
         tokio::time::sleep(Duration::from_millis(400)).await;
-        state
+        (state, sup)
     }
 
     fn block(state: &FleetState, ids: &[(&str, &str)]) {
@@ -3211,43 +3266,54 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn safe_session_held_pushes_once_watch_and_shadow_push_as_today() {
-        let fcm = crate::fleet::server::push::fake::fake_fcm().await;
-        let d = tempfile::tempdir().unwrap();
-        let ids = [
-            ("s-safe", "o/shop"),
-            ("s-watch", "o/blog"),
-            ("s-shadow", "o/ops"),
-        ];
-        let state = pushing_fleet(d.path(), &fcm, &ids).await;
-        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
-        level(&state, "default", "o/ops", Level::Shadow, Care::Normal);
-        let _f = fake(&state, "m1", holds());
+    fn sorted(mut v: Vec<(String, String)>) -> Vec<(String, String)> {
+        v.sort();
+        v
+    }
 
-        // The safe session is being judged when all three block: its generic push is deferred.
-        a(&state).set_judging("s-safe", Some(Level::Safe));
+    fn ev(event: &str, session: &str) -> (String, String) {
+        (event.to_string(), session.to_string())
+    }
+
+    /// The safe session's stall is suspected but not ripe: no generic push (the assistant has
+    /// claimed it, whether or not a pass has looked at it yet); watch and shadow push at once.
+    /// Once it is ripe and held: exactly one push, the held one.
+    async fn unripe_then_held(tick_after_block: bool) {
+        let fcm = fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let ids = [SAFE, WATCH, SHADOW];
+        let (state, mut sup) = pushing_fleet(
+            d.path(),
+            &fcm,
+            with_grace(Duration::from_millis(1500)),
+            &ids,
+        )
+        .await;
+        let _f = fake(&state, "m1", holds());
         block(&state, &ids);
+        if tick_after_block {
+            run(&mut sup, &state).await;
+            assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Active));
+            assert_eq!(a(&state).push_claim("s-watch"), None);
+            assert_eq!(a(&state).push_claim("s-shadow"), None);
+        }
         fcm.wait_for(2).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let mut now = fcm.events();
-        now.sort();
+        tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(
-            now,
-            [
-                ("needs_input".to_string(), "s-shadow".to_string()),
-                ("needs_input".to_string(), "s-watch".to_string()),
-            ],
+            sorted(fcm.events()),
+            [ev("needs_input", "s-shadow"), ev("needs_input", "s-watch")],
             "watch and shadow push as today; the safe session's generic push waits"
         );
-
-        // The judge holds it: one held push for the safe session, and the loop's repeats add none.
-        a(&state).set_judging("s-safe", None);
-        let mut sup = Supervisor::new(a(&state).clone());
+        if !tick_after_block {
+            // The first pass to look at the stalls starts their grace clocks.
+            run(&mut sup, &state).await;
+        }
+        // Ripe now: the judge holds it. One held push, and the loop's repeats add none.
+        tokio::time::sleep(Duration::from_millis(1700)).await;
         run(&mut sup, &state).await;
         fcm.wait_for(3).await;
         run(&mut sup, &state).await;
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         let sent = fcm.messages();
         assert_eq!(sent.len(), 3, "{:?}", fcm.events());
         let held: Vec<_> = sent
@@ -3257,12 +3323,7 @@ mod tests {
         assert_eq!(held.len(), 1);
         assert_eq!(held[0]["data"]["session"], "s-safe");
         assert_eq!(held[0]["notification"]["body"], "A session needs you");
-        assert!(
-            !sent
-                .iter()
-                .any(|m| m["data"]["event"] == "needs_input" && m["data"]["session"] == "s-safe"),
-            "no generic push for the safe session"
-        );
+        assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Held));
         // Watch listed its item and shadow would have held: neither is a held push.
         let kinds: BTreeMap<_, _> = open(&state)
             .into_iter()
@@ -3271,6 +3332,16 @@ mod tests {
         assert_eq!(kinds["s-safe"], (ItemKind::Held, Level::Safe));
         assert_eq!(kinds["s-watch"], (ItemKind::Held, Level::Watch));
         assert_eq!(kinds["s-shadow"], (ItemKind::WouldHold, Level::Shadow));
+    }
+
+    #[tokio::test]
+    async fn safe_session_held_pushes_once_watch_and_shadow_push_as_today() {
+        unripe_then_held(true).await;
+    }
+
+    #[tokio::test]
+    async fn the_claim_holds_the_generic_push_before_any_pass_has_looked() {
+        unripe_then_held(false).await;
     }
 
     #[tokio::test]
@@ -3303,11 +3374,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_the_assistant_answers_pushes_nothing() {
-        let fcm = crate::fleet::server::push::fake::fake_fcm().await;
+        let fcm = fake_fcm().await;
         let d = tempfile::tempdir().unwrap();
         let ids = [("s-auto", "o/shop")];
-        let state = pushing_fleet(d.path(), &fcm, &ids).await;
-        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        let (state, mut sup) = pushing_fleet(
+            d.path(),
+            &fcm,
+            with_grace(Duration::from_millis(1500)),
+            &ids,
+        )
+        .await;
         let f = fake(
             &state,
             "m1",
@@ -3320,15 +3396,102 @@ mod tests {
                 )),
             ),
         );
-        a(&state).set_judging("s-auto", Some(Level::Autopilot));
         block(&state, &ids);
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        a(&state).set_judging("s-auto", None);
-        let mut sup = Supervisor::new(a(&state).clone());
         run(&mut sup, &state).await;
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        run(&mut sup, &state).await;
         assert_eq!(f.replies().len(), 1);
         assert_eq!(open(&state)[0].kind, ItemKind::Handled);
+        assert_eq!(a(&state).push_claim("s-auto"), Some(Claim::Replied));
+        // Past the push watcher's next ticks: the stashed generic push was dropped, not sent.
+        tokio::time::sleep(Duration::from_millis(2000)).await;
         assert!(fcm.events().is_empty(), "{:?}", fcm.events());
+    }
+
+    /// The assistant is waiting on a judge that never runs (the owner just replied from a view,
+    /// so it keeps quiet): the claim ends at its deadline and the generic push goes late, once.
+    #[tokio::test]
+    async fn a_judge_that_never_runs_lets_the_generic_push_go_late_once() {
+        let fcm = fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let ids = [SAFE];
+        // The deadline is grace + judge_timeout + the slack.
+        let cfg = AssistantCfg {
+            judge_timeout: Duration::ZERO,
+            ..on()
+        };
+        let (state, mut sup) = pushing_fleet(d.path(), &fcm, cfg, &ids).await;
+        a(&state).set_claim_slack(Duration::from_millis(1500));
+        let f = fake(&state, "m1", holds());
+        a(&state).owner_replied("s-safe", now_ms());
+        block(&state, &ids);
+        run(&mut sup, &state).await;
+        assert_eq!(f.peeks(), 1);
+        assert!(f.judges().is_empty(), "the owner is not quiet: no judge");
+        assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Active));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            fcm.events().is_empty(),
+            "held back while the claim is active"
+        );
+        fcm.wait_for(1).await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(fcm.events(), [ev("needs_input", "s-safe")], "once, late");
+        assert_eq!(
+            fcm.messages()[0]["notification"]["body"],
+            "A session needs your input"
+        );
+        assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Released));
+    }
+
+    /// The same wait, ended by the owner instead of the deadline.
+    #[tokio::test]
+    async fn lowering_the_level_or_pausing_while_claimed_releases_the_stashed_push() {
+        for pause in [false, true] {
+            let fcm = fake_fcm().await;
+            let d = tempfile::tempdir().unwrap();
+            let ids = [SAFE];
+            let (state, mut sup) = pushing_fleet(d.path(), &fcm, on(), &ids).await;
+            let _f = fake(&state, "m1", holds());
+            a(&state).owner_replied("s-safe", now_ms());
+            block(&state, &ids);
+            run(&mut sup, &state).await;
+            assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Active));
+            tokio::time::sleep(Duration::from_millis(1600)).await;
+            assert!(fcm.events().is_empty(), "pause={pause}: held back");
+            if pause {
+                a(&state).store().set_paused(true).unwrap();
+                a(&state).note_paused(true);
+            } else {
+                level(&state, "default", "o/shop", Level::Watch, Care::Normal);
+            }
+            run(&mut sup, &state).await;
+            assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Released));
+            fcm.wait_for(1).await;
+            tokio::time::sleep(Duration::from_millis(1600)).await;
+            assert_eq!(fcm.events(), [ev("needs_input", "s-safe")], "pause={pause}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_judge_that_leaves_it_releases_the_generic_push() {
+        let fcm = fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let ids = [SAFE];
+        let (state, mut sup) = pushing_fleet(d.path(), &fcm, on(), &ids).await;
+        let _f = fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(Verdict::Leave, Confidence::High, None)),
+            ),
+        );
+        block(&state, &ids);
+        run(&mut sup, &state).await;
+        assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Released));
+        fcm.wait_for(1).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(fcm.events(), [ev("needs_input", "s-safe")], "late, once");
     }
 }

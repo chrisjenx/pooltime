@@ -4,6 +4,7 @@
 
 pub mod act;
 pub mod budget;
+pub mod claims;
 pub mod levels;
 pub mod rules;
 pub mod run;
@@ -13,10 +14,12 @@ pub mod store;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use serde::Serialize;
 
 use self::budget::Budgets;
+use self::claims::{Claim, Claims, Fate};
 use self::rules::RulesSet;
 use self::stall::Gate;
 use self::store::{AssistantStore, Scope, Setting};
@@ -62,7 +65,14 @@ struct Shared {
     texts: HashMap<i64, ItemText>,
     /// Items an owner action is sending a reply for now ([`Assistant::claim`]).
     acting: HashSet<i64>,
+    /// Sessions whose generic needs-input push is held back ([`claims`]).
+    push_claims: Claims,
+    /// Past a claim's `grace + judge_timeout` this much longer, it counts as released.
+    claim_slack_ms: u64,
 }
+
+/// How much longer than `grace + judge_timeout` a claim holds a push back.
+const CLAIM_SLACK_MS: u64 = 60_000;
 
 /// The supervising assistant's handle: its store, per-profile rules and budgets, and the summary
 /// the loop keeps for snapshots and agents.
@@ -163,7 +173,10 @@ impl Assistant {
             rules: Mutex::new(RulesSet::new(dir)),
             budgets: tokio::sync::Mutex::new(Budgets::new(cfg)),
             quiet: Gate::new(cfg.grace, cfg.owner_quiet),
-            shared: Mutex::new(Shared::default()),
+            shared: Mutex::new(Shared {
+                claim_slack_ms: CLAIM_SLACK_MS,
+                ..Shared::default()
+            }),
             wake: tokio::sync::Notify::new(),
         })
     }
@@ -276,16 +289,80 @@ impl Assistant {
     }
 
     /// The assistant may answer this session itself, so a generic "needs input" push would be
-    /// early: it is at `safe` or above and being judged, or was sent a reply within the grace.
+    /// early. True while its claim is active (from the first pass that suspects a stall at
+    /// `safe` or above, until it holds or replies, lets go, or its deadline passes). Before a
+    /// pass has looked at a session, the levels of the last pass stand in: at `safe` or above,
+    /// the claim is expected. Also true while the session is being judged, and within the grace
+    /// after a reply (unless its claim was released).
     pub fn defers_push(&self, session_id: &str) -> bool {
         let sh = self.shared();
+        let now = now_ms();
+        let claim = sh.push_claims.state(session_id, now);
+        match claim {
+            Some(Claim::Active) => return true,
+            Some(Claim::Released) => return false,
+            Some(Claim::Held | Claim::Replied) | None => {}
+        }
+        let expected = claim.is_none() && sh.levels.get(session_id).is_some_and(|l| l.sends());
         let judging = sh.judging.get(session_id).is_some_and(|l| l.sends());
         let grace = u64::try_from(self.cfg.grace.as_millis()).unwrap_or(u64::MAX);
         let sent = sh
             .sent
             .get(session_id)
-            .is_some_and(|at| now_ms().saturating_sub(*at) < grace);
-        judging || sent
+            .is_some_and(|at| now.saturating_sub(*at) < grace);
+        expected || judging || sent
+    }
+
+    /// What to do with a generic push [`Assistant::defers_push`] held back `age` ago, for a
+    /// session that still needs input: wait while the assistant may answer, drop it when the
+    /// assistant held or replied, send it (late) when the claim was released. A session no pass
+    /// has claimed yet waits for [`claims::SETTLE`], then is sent.
+    pub fn stash_fate(&self, session_id: &str, age: Duration) -> Fate {
+        let claim = self.shared().push_claims.state(session_id, now_ms());
+        match claim {
+            Some(Claim::Active) => Fate::Wait,
+            Some(Claim::Held | Claim::Replied) => Fate::Drop,
+            Some(Claim::Released) => Fate::Deliver,
+            None if age < claims::SETTLE && self.defers_push(session_id) => Fate::Wait,
+            None => Fate::Deliver,
+        }
+    }
+
+    /// One pass's claims (see [`Claims::sync`]): `claimable` sessions with their stall keys,
+    /// `stalled` the sessions with a suspected stall.
+    pub(crate) fn sync_push_claims(
+        &self,
+        claimable: &HashMap<String, String>,
+        stalled: &HashSet<String>,
+    ) {
+        let mut sh = self.shared();
+        let window =
+            self.cfg.grace + self.cfg.judge_timeout + Duration::from_millis(sh.claim_slack_ms);
+        sh.push_claims.sync(claimable, stalled, now_ms(), window);
+    }
+
+    /// A job for stall `key` came to nothing the owner needs to hear of: the claim lets go.
+    pub(crate) fn release_push_claim(&self, session_id: &str, key: &str) {
+        self.shared()
+            .push_claims
+            .end(session_id, Claim::Released, Some(key), now_ms());
+    }
+
+    /// A held item was made at `safe` or above: its push is the one that needs the owner.
+    pub(crate) fn note_held(&self, session_id: &str) {
+        self.shared()
+            .push_claims
+            .end(session_id, Claim::Held, None, now_ms());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_claim(&self, session_id: &str) -> Option<Claim> {
+        self.shared().push_claims.state(session_id, now_ms())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_claim_slack(&self, slack: Duration) {
+        self.shared().claim_slack_ms = u64::try_from(slack.as_millis()).unwrap_or(u64::MAX);
     }
 
     pub fn brief(&self) -> AssistantBrief {
@@ -382,8 +459,11 @@ impl Assistant {
         sh.version = sh.version.wrapping_add(1);
     }
 
+    /// The assistant sent the session a reply: it never pushes for that stall.
     pub(crate) fn note_sent(&self, session_id: &str, at_ms: u64) {
-        self.shared().sent.insert(session_id.to_string(), at_ms);
+        let mut sh = self.shared();
+        sh.sent.insert(session_id.to_string(), at_ms);
+        sh.push_claims.end(session_id, Claim::Replied, None, at_ms);
     }
 
     /// Publish the loop's summary; true when it differs from the last one (the version bumps).
@@ -409,6 +489,7 @@ impl Assistant {
         let mut sh = self.shared();
         sh.owner_replied.retain(|k, _| present.contains(k));
         sh.sent.retain(|k, _| present.contains(k));
+        sh.push_claims.retain(present);
     }
 
     /// The profile's rules for a judge run, re-read if the file changed. Blocking file I/O.

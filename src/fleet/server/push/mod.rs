@@ -9,6 +9,7 @@ pub mod watch;
 #[cfg(test)]
 pub(crate) mod fake;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use serde_json::{json, Value};
 
 use self::fcm::{Fcm, Outcome};
 use self::watch::{Detector, Limiter, Transition};
+use super::assistant::claims::Fate;
 use super::auth::{FleetAuth, PushToken};
 use super::FleetState;
 use crate::config::{AndroidPushCfg, PushCfg, PushEvent};
@@ -333,13 +335,58 @@ pub async fn send_test(cfg: &PushCfg, auth: &FleetAuth, name: &str) -> anyhow::R
     Ok(tally)
 }
 
-/// What the assistant claims: `transitions` less the generic "needs input" ones of sessions it
-/// is about to answer (`defers`), which push once as a held item if it comes to that.
+/// `transitions` less the generic "needs input" ones of sessions the assistant claims
+/// (`defers`): it may answer those itself, and a held item is their "needs you" push.
 pub fn deferred(transitions: Vec<Transition>, defers: impl Fn(&str) -> bool) -> Vec<Transition> {
+    held_back(transitions, defers).0
+}
+
+/// [`deferred`] and what it took out, in order.
+pub fn held_back(
+    transitions: Vec<Transition>,
+    defers: impl Fn(&str) -> bool,
+) -> (Vec<Transition>, Vec<Transition>) {
     transitions
         .into_iter()
-        .filter(|t| !(t.event == PushEvent::NeedsInput && defers(&t.session_id)))
-        .collect()
+        .partition(|t| !(t.event == PushEvent::NeedsInput && defers(&t.session_id)))
+}
+
+/// Generic pushes the assistant held back, by session, until its claim ends. At most this many
+/// are kept; sessions that vanish or stop needing input are forgotten.
+const STASH_MAX: usize = 256;
+
+struct Stashed {
+    transition: Transition,
+    at: Instant,
+}
+
+/// Settle the stash against what the assistant says now: the pushes due now, late because the
+/// assistant let go while the session still needs input.
+fn release_stash(
+    stash: &mut HashMap<String, Stashed>,
+    snap: &Snapshot,
+    now: Instant,
+    fate: impl Fn(&str, Duration) -> Fate,
+) -> Vec<Transition> {
+    let mut due = Vec::new();
+    stash.retain(|id, s| {
+        let waiting = snap
+            .sessions
+            .iter()
+            .any(|x| x.info.session_id == *id && watch::needs_input(x));
+        if !waiting {
+            return false;
+        }
+        match fate(id, now.saturating_duration_since(s.at)) {
+            Fate::Wait => true,
+            Fate::Drop => false,
+            Fate::Deliver => {
+                due.push(s.transition.clone());
+                false
+            }
+        }
+    });
+    due
 }
 
 /// The assistant (when on) is answering this session itself, so a generic push would be early.
@@ -361,6 +408,7 @@ pub fn spawn(state: &Arc<FleetState>) {
     let cfg = state.push.cfg.clone();
     tokio::spawn(async move {
         let mut detector = Detector::default();
+        let mut stash: HashMap<String, Stashed> = HashMap::new();
         loop {
             {
                 let Some(state) = weak.upgrade() else { return };
@@ -368,13 +416,26 @@ pub fn spawn(state: &Arc<FleetState>) {
                     return;
                 };
                 let snap = state.snapshot();
-                let transitions: Vec<Transition> =
-                    deferred(detector.next(&snap, Instant::now()), |id| {
-                        claims(&state, id)
-                    })
-                    .into_iter()
-                    .filter(|t| cfg.events.contains(&t.event))
-                    .collect();
+                let now = Instant::now();
+                let (mut transitions, held) =
+                    held_back(detector.next(&snap, now), |id| claims(&state, id));
+                for t in held {
+                    if stash.len() < STASH_MAX || stash.contains_key(&t.session_id) {
+                        let at = now;
+                        stash.insert(t.session_id.clone(), Stashed { transition: t, at });
+                    }
+                }
+                // What the assistant let go of while the session still needs input goes now,
+                // late; what it held or replied to, never.
+                match state.assistant.as_ref() {
+                    Some(a) => {
+                        transitions.extend(release_stash(&mut stash, &snap, now, |id, age| {
+                            a.stash_fate(id, age)
+                        }))
+                    }
+                    None => stash.clear(),
+                }
+                transitions.retain(|t| cfg.events.contains(&t.event));
                 if !transitions.is_empty() {
                     let mut sender = sender.lock().await;
                     let Sender {
@@ -722,6 +783,22 @@ mod tests {
         state.bump();
     }
 
+    fn snap_of(infos: Vec<SessionInfo>) -> Snapshot {
+        use crate::fleet::proto::FleetSession;
+        Snapshot {
+            machines: vec![],
+            server_capabilities: vec![],
+            assistant: None,
+            sessions: infos
+                .into_iter()
+                .map(|info| FleetSession {
+                    machine: "mini-1".into(),
+                    info,
+                })
+                .collect(),
+        }
+    }
+
     fn info(id: &str, state: SessionState, profile: &str, label: &str) -> SessionInfo {
         SessionInfo {
             session_id: id.into(),
@@ -871,5 +948,77 @@ mod tests {
         );
         assert_eq!(sent[1]["data"]["event"], "finished");
         assert_eq!(sent[1]["notification"]["body"], "A session finished");
+    }
+
+    #[test]
+    fn held_back_splits_what_deferred_drops() {
+        let t = |id: &str, event| Transition {
+            session_id: id.into(),
+            ..transition(event, "fix-login")
+        };
+        let all = vec![
+            t("s1", PushEvent::NeedsInput),
+            t("s2", PushEvent::NeedsInput),
+            t("s1", PushEvent::Finished),
+        ];
+        let (go, held) = held_back(all, |id| id == "s1");
+        assert_eq!(
+            go,
+            [t("s2", PushEvent::NeedsInput), t("s1", PushEvent::Finished)]
+        );
+        assert_eq!(held, [t("s1", PushEvent::NeedsInput)]);
+    }
+
+    #[test]
+    fn the_stash_is_settled_by_what_the_assistant_says() {
+        let waiting = |id: &str| info(id, SessionState::Blocked, "claude-work", "Work");
+        let working = |id: &str| info(id, SessionState::Working, "claude-work", "Work");
+        let snap = snap_of(vec![
+            waiting("wait"),
+            waiting("drop"),
+            waiting("late"),
+            working("moved-on"),
+        ]);
+        let now = Instant::now();
+        let stash_of = |ids: &[&str]| -> HashMap<String, Stashed> {
+            ids.iter()
+                .map(|id| {
+                    let transition = Transition {
+                        session_id: id.to_string(),
+                        ..transition(PushEvent::NeedsInput, "fix-login")
+                    };
+                    (
+                        id.to_string(),
+                        Stashed {
+                            transition,
+                            at: now,
+                        },
+                    )
+                })
+                .collect()
+        };
+        let mut stash = stash_of(&["wait", "drop", "late", "moved-on", "vanished"]);
+        let due = release_stash(&mut stash, &snap, now, |id, _| match id {
+            "wait" => Fate::Wait,
+            "drop" => Fate::Drop,
+            _ => Fate::Deliver,
+        });
+        // Delivered late: only the session that still needs input and the assistant let go of.
+        assert_eq!(
+            due.iter()
+                .map(|t| t.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["late"]
+        );
+        assert_eq!(due[0].event, PushEvent::NeedsInput);
+        // Kept: only the one still waiting on the assistant. Moved-on and vanished are forgotten.
+        assert_eq!(stash.keys().collect::<Vec<_>>(), ["wait"]);
+        // The age the stash has waited is passed on.
+        let mut stash = stash_of(&["wait"]);
+        let later = now + Duration::from_secs(7);
+        release_stash(&mut stash, &snap, later, |_, age| {
+            assert_eq!(age, Duration::from_secs(7));
+            Fate::Wait
+        });
     }
 }
