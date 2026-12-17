@@ -151,6 +151,14 @@ pub struct PushConfig {
     pub devices: usize,
 }
 
+/// A field of a level or care change: leave it, clear it (back to the default), or set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field<T> {
+    Keep,
+    Clear,
+    Set(T),
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -424,6 +432,193 @@ impl Client {
         Ok((o.machine, o.result))
     }
 
+    // ---- the assistant (`/fleet/v1/assistant/…`; Role::View). Each answer is the route's own
+    // JSON, so `pooltime view assistant --json` can pass it through. ----
+
+    async fn assistant_get(&self, path: &str) -> anyhow::Result<Value> {
+        let resp = self
+            .request(reqwest::Method::GET, path)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Self::decode(resp).await
+    }
+
+    /// A write: sent again when a proxy rate limits it (it never reached the server then).
+    async fn assistant_write(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> anyhow::Result<Value> {
+        let body = body.map(|b| serde_json::to_vec(&b)).transpose()?;
+        retry_rate_limited(|| async {
+            let mut req = self.request(method.clone(), path).timeout(COMMAND_TIMEOUT);
+            if let Some(b) = &body {
+                req = req
+                    .header("content-type", "application/json")
+                    .body(b.clone());
+            }
+            let resp = req.send().await.context("reach the fleet server")?;
+            Self::decode(resp).await
+        })
+        .await
+    }
+
+    /// `GET /assistant`: open items, handled ones since `since` (ms), budgets. `profile` limits
+    /// it to one profile.
+    pub async fn assistant_overview(
+        &self,
+        since: Option<u64>,
+        profile: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let mut query = Vec::new();
+        if let Some(s) = since {
+            query.push(format!("since={s}"));
+        }
+        if let Some(p) = profile {
+            query.push(format!("profile={}", crate::cli::client::seg(p)));
+        }
+        self.assistant_get(&with_query("/assistant", &query)).await
+    }
+
+    /// `GET /assistant/items/{id}`.
+    pub async fn assistant_item(&self, id: i64) -> anyhow::Result<Value> {
+        self.assistant_get(&format!("/assistant/items/{id}")).await
+    }
+
+    /// `GET /assistant/projects`.
+    pub async fn assistant_projects(&self, profile: Option<&str>) -> anyhow::Result<Value> {
+        let query: Vec<String> = profile
+            .map(|p| format!("profile={}", crate::cli::client::seg(p)))
+            .into_iter()
+            .collect();
+        self.assistant_get(&with_query("/assistant/projects", &query))
+            .await
+    }
+
+    /// `GET /assistant/activity`, newest first.
+    pub async fn assistant_activity(
+        &self,
+        limit: Option<usize>,
+        session: Option<&str>,
+        profile: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let mut query = Vec::new();
+        if let Some(n) = limit {
+            query.push(format!("limit={n}"));
+        }
+        if let Some(s) = session {
+            query.push(format!("session={}", crate::cli::client::seg(s)));
+        }
+        if let Some(p) = profile {
+            query.push(format!("profile={}", crate::cli::client::seg(p)));
+        }
+        self.assistant_get(&with_query("/assistant/activity", &query))
+            .await
+    }
+
+    /// `PUT /assistant/settings`: a project's or a session's level and care. `Clear` sends
+    /// `null` (back to the default).
+    pub async fn assistant_set(
+        &self,
+        scope: &super::assistant::Scope,
+        level: Field<crate::config::Level>,
+        care: Field<crate::config::Care>,
+    ) -> anyhow::Result<Value> {
+        use super::assistant::Scope;
+        let mut body = match scope {
+            Scope::Project { profile, project } => {
+                json!({ "profile": profile, "project": project })
+            }
+            Scope::Session(id) => json!({ "session_id": id }),
+        };
+        match level {
+            Field::Keep => {}
+            Field::Clear => body["level"] = Value::Null,
+            Field::Set(l) => body["level"] = json!(l.as_str()),
+        }
+        match care {
+            Field::Keep => {}
+            Field::Clear => body["care"] = Value::Null,
+            Field::Set(c) => body["care"] = json!(c.as_str()),
+        }
+        self.assistant_write(reqwest::Method::PUT, "/assistant/settings", Some(body))
+            .await
+    }
+
+    /// `POST /assistant/pause`.
+    pub async fn assistant_pause(&self, paused: bool) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            "/assistant/pause",
+            Some(json!({ "paused": paused })),
+        )
+        .await
+    }
+
+    /// `POST /assistant/items/{id}/answer`: the owner's own words. A 409 (the session moved on,
+    /// or could not be checked) is refused until `force` is set.
+    pub async fn assistant_answer(
+        &self,
+        id: i64,
+        text: &str,
+        force: bool,
+    ) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            &format!("/assistant/items/{id}/answer"),
+            Some(json!({ "text": text, "force": force })),
+        )
+        .await
+    }
+
+    pub async fn assistant_undo(&self, id: i64) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            &format!("/assistant/items/{id}/undo"),
+            None,
+        )
+        .await
+    }
+
+    /// `POST /assistant/items/{id}/wrong`, with an optional note.
+    pub async fn assistant_wrong(&self, id: i64, text: Option<&str>) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            &format!("/assistant/items/{id}/wrong"),
+            Some(json!({ "text": text })),
+        )
+        .await
+    }
+
+    pub async fn assistant_dismiss(&self, id: i64) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            &format!("/assistant/items/{id}/dismiss"),
+            None,
+        )
+        .await
+    }
+
+    /// `POST /sessions/{id}/driving`: take a session over or hand it back.
+    pub async fn assistant_driving(
+        &self,
+        session_id: &str,
+        driving: bool,
+    ) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            &format!(
+                "/assistant/sessions/{}/driving",
+                crate::cli::client::seg(session_id)
+            ),
+            Some(json!({ "driving": driving })),
+        )
+        .await
+    }
+
     /// Follow `/events` forever, calling `on_event(Some(snapshot))` for each snapshot and
     /// `on_event(None)` whenever the stream is down; reconnects with backoff.
     pub async fn follow(&self, mut on_event: impl FnMut(Option<Snapshot>)) {
@@ -455,6 +650,15 @@ impl Client {
             }
         }
         Ok(())
+    }
+}
+
+/// `path` with `query` (`name=value` items) after a `?`, when there are any.
+fn with_query(path: &str, query: &[String]) -> String {
+    if query.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{}", query.join("&"))
     }
 }
 
@@ -539,5 +743,108 @@ mod tests {
         })
         .await;
         assert_eq!(tries.lock().unwrap().len(), 1);
+    }
+
+    /// A server on loopback answering every request with `status` and `body`, remembering the
+    /// last request's method, path and body.
+    async fn echo(
+        status: u16,
+        body: Value,
+    ) -> (Client, Arc<std::sync::Mutex<Vec<(String, String, String)>>>) {
+        use axum::body::Bytes;
+        use axum::http::{Method, StatusCode, Uri};
+        use axum::response::IntoResponse;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(move |m: Method, u: Uri, b: Bytes| {
+            let (log, body) = (log.clone(), body.clone());
+            async move {
+                log.lock().unwrap().push((
+                    m.to_string(),
+                    u.to_string(),
+                    String::from_utf8_lossy(&b).into_owned(),
+                ));
+                (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = Client {
+            http: reqwest::Client::new(),
+            server: format!("http://127.0.0.1:{port}"),
+            token: "t".into(),
+        };
+        (client, seen)
+    }
+
+    #[tokio::test]
+    async fn the_assistant_methods_call_the_routes_with_their_shapes() {
+        use crate::config::{Care, Level};
+        use crate::fleet::view::assistant::Scope;
+        let (c, seen) = echo(200, json!({"ok": true})).await;
+        c.assistant_overview(Some(5), Some("claude work"))
+            .await
+            .unwrap();
+        c.assistant_projects(None).await.unwrap();
+        c.assistant_answer(3, "use B", true).await.unwrap();
+        c.assistant_set(
+            &Scope::Project {
+                profile: "default".into(),
+                project: "me/app".into(),
+            },
+            Field::Clear,
+            Field::Set(Care::Strict),
+        )
+        .await
+        .unwrap();
+        c.assistant_set(
+            &Scope::Session("s1".into()),
+            Field::Set(Level::Safe),
+            Field::Keep,
+        )
+        .await
+        .unwrap();
+        c.assistant_pause(true).await.unwrap();
+        c.assistant_driving("s 1", false).await.unwrap();
+        c.assistant_wrong(3, None).await.unwrap();
+        let got = seen.lock().unwrap().clone();
+        let body = |i: usize| serde_json::from_str::<Value>(&got[i].2).unwrap();
+        assert_eq!(got[0].0, "GET");
+        assert_eq!(
+            got[0].1,
+            "/fleet/v1/assistant?since=5&profile=claude%20work"
+        );
+        assert_eq!(got[1].1, "/fleet/v1/assistant/projects");
+        assert_eq!(got[2].1, "/fleet/v1/assistant/items/3/answer");
+        assert_eq!(body(2), json!({"text": "use B", "force": true}));
+        assert_eq!(
+            (got[3].0.as_str(), got[3].1.as_str()),
+            ("PUT", "/fleet/v1/assistant/settings")
+        );
+        // `default` is a null, an absent field is left out.
+        assert_eq!(
+            body(3),
+            json!({"profile": "default", "project": "me/app", "level": null, "care": "strict"})
+        );
+        assert_eq!(body(4), json!({"session_id": "s1", "level": "safe"}));
+        assert_eq!(body(5), json!({"paused": true}));
+        assert_eq!(got[6].1, "/fleet/v1/assistant/sessions/s%201/driving");
+        assert_eq!(body(6), json!({"driving": false}));
+        assert_eq!(body(7), json!({"text": null}));
+    }
+
+    #[tokio::test]
+    async fn a_conflict_carries_the_servers_words_and_status() {
+        let msg = "the session has moved on: send with \"force\": true to answer anyway";
+        let (c, _) = echo(409, json!({ "error": msg })).await;
+        let e = c.assistant_answer(1, "x", false).await.unwrap_err();
+        let refused = e.downcast_ref::<crate::fleet::retry::Refused>().unwrap();
+        assert_eq!(refused.status, reqwest::StatusCode::CONFLICT);
+        assert_eq!(refused.message, msg);
+        assert_eq!(
+            crate::fleet::view::assistant::force_reason(&refused.message).as_deref(),
+            Some("the session has moved on")
+        );
     }
 }

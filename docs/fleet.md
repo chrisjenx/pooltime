@@ -912,6 +912,46 @@ The config only sets defaults and per-profile policy. The level and care of an i
 are set from the view (`l` on a project or session), the app or the `pooltime view` command line, stored on
 the fleet server and logged in Activity.
 
+### In `pooltime view`
+
+With the assistant on, the session list gains three quiet touches: the header's counts end with
+"· 3 need you · 7 handled since 23:40" (each part only when there is something), a session the assistant
+is judging says "answering…" (and "answered 2m ago" for ten minutes after it replied), and a session at
+`shadow` or above shows its level at the right edge. With it off, the view looks and behaves as before.
+
+`ctrl+s` also cycles to the **Assistant** mode (after Machines, only when the server runs the assistant):
+Needs you, To check, the collapsed Handled and Working counts, then each project's level, care and track
+record (with "move to autopilot?" when the figures argue for it). Projects are grouped by profile when more
+than one is shown, and `p` still switches the profile. Bare letters are commands there, not a prompt:
+
+| Key | Does |
+|---|---|
+| `r` | reply in your own words (type in the input line, `enter` sends). If the session has moved on, or could not be checked, the view says so and asks: `enter` sends anyway, `esc` cancels |
+| `o` | open the session |
+| `t` | take the session over, or hand it back |
+| `l` / `L` | step the level of the project (of the item's project), or with `L` of the item's own session: off, watch, shadow, safe, autopilot |
+| `c` | step the care of the project: strict, normal, relaxed |
+| `x` / `u` / `w` | dismiss an item / undo a reply it sent / say "that was wrong" (with an optional note) |
+| `enter` on the Handled line | open or close the handled items |
+| `P` | pause or resume the assistant (nothing is sent while paused) |
+
+The same from the command line, for a script or a quick change:
+
+```sh
+pooltime view assistant                  # Needs you, To check and Projects, then exit
+pooltime view assistant --json           # the server's answers, {"overview": ..., "projects": ...}
+pooltime view assistant level shop-app safe --care strict
+pooltime view assistant level homelab default    # back to the default level
+pooltime view assistant level SESSION-ID autopilot
+pooltime view assistant pause
+pooltime view assistant resume
+```
+
+`level` takes a project or a session id: a name with a `/` (`owner/repo`), or one the assistant already
+lists, is a project; anything else is looked up as a session id. `default` clears a level (or, after
+`--care`, a care); a care you do not name is left alone. `--profile ID` (or `CLAUDE_CONFIG_DIR`) scopes it
+to one profile.
+
 ## Targeting and grouping
 
 A project is identified by its GitHub `owner/repo` (from `git remote get-url origin`), plus the

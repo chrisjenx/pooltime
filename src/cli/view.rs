@@ -2,9 +2,10 @@
 
 use clap::{Args, Subcommand};
 
-use crate::config::Paths;
+use crate::config::{Care, Level, Paths};
 use crate::fleet::view;
-use crate::fleet::view::client::{Client, ViewConfig};
+use crate::fleet::view::assistant::{self, Target};
+use crate::fleet::view::client::{Client, Field, ViewConfig};
 
 #[derive(Debug, Args)]
 pub struct ViewArgs {
@@ -41,6 +42,57 @@ pub enum ViewCmd {
         #[command(flatten)]
         signin: crate::cli::accounts::SignInFlags,
     },
+    /// What the fleet server's assistant holds for you, its levels, and the pause. Prints Needs
+    /// you, To check and Projects, then exits.
+    Assistant(AssistantCmd),
+}
+
+#[derive(Debug, Args)]
+pub struct AssistantCmd {
+    #[command(subcommand)]
+    pub cmd: Option<AssistantSub>,
+    /// Print what the server answered, as JSON (`{"overview": …, "projects": …}`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AssistantSub {
+    /// Set the level (and care) of a project or a session.
+    Level {
+        /// A project (`owner/repo`, or one the assistant lists) or a session id.
+        target: String,
+        /// off, watch, shadow, safe, autopilot, or `default` to clear it.
+        #[arg(value_parser = level_arg)]
+        level: Field<Level>,
+        /// strict, normal, relaxed, or `default` to clear it; left alone when not given.
+        #[arg(long, value_parser = care_arg)]
+        care: Option<Field<Care>>,
+    },
+    /// Pause the assistant: every level is capped at shadow, so nothing is sent.
+    Pause,
+    /// Resume after a pause.
+    Resume,
+}
+
+fn level_arg(s: &str) -> Result<Field<Level>, String> {
+    if s == "default" {
+        return Ok(Field::Clear);
+    }
+    serde_json::from_value(serde_json::Value::String(s.to_owned()))
+        .map(Field::Set)
+        .map_err(|_| {
+            format!("unknown level {s:?}: use off, watch, shadow, safe, autopilot or default")
+        })
+}
+
+fn care_arg(s: &str) -> Result<Field<Care>, String> {
+    if s == "default" {
+        return Ok(Field::Clear);
+    }
+    serde_json::from_value(serde_json::Value::String(s.to_owned()))
+        .map(Field::Set)
+        .map_err(|_| format!("unknown care {s:?}: use strict, normal, relaxed or default"))
 }
 
 pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
@@ -79,6 +131,9 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         args.all_profiles,
         &home,
     );
+    if let Some(ViewCmd::Assistant(cmd)) = args.cmd {
+        return run_assistant(&Client::new(&cfg)?, profile.filter.id(), cmd).await;
+    }
     if args.json {
         let snap = Client::new(&cfg)?.snapshot().await?;
         let snap = view::model::filter_snapshot(snap, &profile.filter);
@@ -86,6 +141,65 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         return Ok(0);
     }
     view::run(cfg, &dir, paths, profile).await?;
+    Ok(0)
+}
+
+/// `pooltime view assistant …`. `profile` is the profile the view is scoped to (`--profile`, or
+/// the one `CLAUDE_CONFIG_DIR` names): the routes are asked for it alone.
+async fn run_assistant(
+    client: &Client,
+    profile: Option<&str>,
+    cmd: AssistantCmd,
+) -> anyhow::Result<i32> {
+    match cmd.cmd {
+        None => {
+            let overview = client.assistant_overview(None, profile).await?;
+            let projects = client.assistant_projects(profile).await?;
+            if cmd.json {
+                let both = serde_json::json!({ "overview": overview, "projects": projects });
+                println!("{}", serde_json::to_string_pretty(&both)?);
+            } else {
+                let overview: assistant::Overview = serde_json::from_value(overview)?;
+                let projects: Vec<assistant::ProjectRow> = serde_json::from_value(projects)?;
+                print!(
+                    "{}",
+                    assistant::report(&overview, &projects, crate::util::now_ms())
+                );
+            }
+        }
+        Some(AssistantSub::Pause) => {
+            client.assistant_pause(true).await?;
+            println!("paused: nothing is sent");
+        }
+        Some(AssistantSub::Resume) => {
+            client.assistant_pause(false).await?;
+            println!("resumed");
+        }
+        Some(AssistantSub::Level {
+            target,
+            level,
+            care,
+        }) => {
+            let projects: Vec<assistant::ProjectRow> =
+                serde_json::from_value(client.assistant_projects(profile).await?)?;
+            let snap = client.snapshot().await?;
+            let scope = match assistant::resolve_target(&target, &projects, &snap, profile)
+                .map_err(|e| anyhow::anyhow!(e))?
+            {
+                // The server reads a missing profile as `default`.
+                Target::Project { profile, project } => assistant::Scope::Project {
+                    profile: profile.unwrap_or_else(|| "default".into()),
+                    project,
+                },
+                Target::Session(id) => assistant::Scope::Session(id),
+            };
+            let set = client
+                .assistant_set(&scope, level, care.unwrap_or(Field::Keep))
+                .await?;
+            let word = |k: &str| set[k].as_str().unwrap_or("default").to_owned();
+            println!("{target}: level {}, care {}", word("level"), word("care"));
+        }
+    }
     Ok(0)
 }
 
@@ -97,4 +211,98 @@ fn pool_client(cfg: &ViewConfig) -> anyhow::Result<crate::cli::client::Client> {
         http,
         cfg.token.clone(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        view: ViewArgs,
+    }
+
+    fn assistant(args: &[&str]) -> AssistantCmd {
+        let mut argv = vec!["pooltime", "assistant"];
+        argv.extend_from_slice(args);
+        match Cli::try_parse_from(argv).unwrap().view.cmd {
+            Some(ViewCmd::Assistant(a)) => a,
+            other => panic!("not the assistant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_level_parses_default_as_clear() {
+        let AssistantSub::Level {
+            target,
+            level,
+            care,
+        } = assistant(&["level", "shop-app", "default"]).cmd.unwrap()
+        else {
+            panic!("level")
+        };
+        assert_eq!(target, "shop-app");
+        assert_eq!(level, Field::Clear);
+        assert_eq!(care, None, "care is left alone unless asked for");
+
+        let AssistantSub::Level { level, care, .. } =
+            assistant(&["level", "me/homelab", "safe", "--care", "default"])
+                .cmd
+                .unwrap()
+        else {
+            panic!("level")
+        };
+        assert_eq!(level, Field::Set(Level::Safe));
+        assert_eq!(care, Some(Field::Clear));
+
+        let AssistantSub::Level { level, care, .. } =
+            assistant(&["level", "abc", "autopilot", "--care", "strict"])
+                .cmd
+                .unwrap()
+        else {
+            panic!("level")
+        };
+        assert_eq!(
+            (level, care),
+            (Field::Set(Level::Autopilot), Some(Field::Set(Care::Strict)))
+        );
+    }
+
+    #[test]
+    fn cli_rejects_unknown_levels_and_cares_and_knows_pause_resume_and_json() {
+        let err = Cli::try_parse_from(["pooltime", "assistant", "level", "x", "sometimes"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("off, watch, shadow, safe, autopilot or default"),
+            "{err}"
+        );
+        let err = Cli::try_parse_from([
+            "pooltime",
+            "assistant",
+            "level",
+            "x",
+            "safe",
+            "--care",
+            "wild",
+        ])
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("strict, normal, relaxed or default"), "{err}");
+        assert!(matches!(
+            assistant(&["pause"]).cmd,
+            Some(AssistantSub::Pause)
+        ));
+        assert!(matches!(
+            assistant(&["resume"]).cmd,
+            Some(AssistantSub::Resume)
+        ));
+        let plain = assistant(&[]);
+        assert!(plain.cmd.is_none() && !plain.json);
+        assert!(assistant(&["--json"]).json);
+    }
 }

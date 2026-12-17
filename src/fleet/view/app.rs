@@ -6,12 +6,14 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 
+use super::assistant::{self, Scope};
 use super::input::Input;
 use super::model::{
     command_suggestions, entries, file_suggestions, mention_suggestions, pick_repo, session_repo,
     word_at, Entry, Filter, GroupKey, Head, NewSession, ProfileFilter, RowId, Suggestion, Targets,
     ViewMode,
 };
+use crate::config::{Care, Level};
 use crate::fleet::proto::{capability, server_capability, FleetSession, SessionInfo, Snapshot};
 use crate::util::now_ms;
 
@@ -107,6 +109,31 @@ pub enum Action {
     PasteImage,
     /// A clicked PR number: open it in the browser.
     OpenUrl(String),
+    /// Assistant mode: the owner's own answer to an item; `force` sends it although the server
+    /// found the session had moved on (only after the owner confirmed).
+    AssistantAnswer {
+        id: i64,
+        text: String,
+        force: bool,
+    },
+    /// Set (not clear) a level or a care of a project or session.
+    AssistantSetting {
+        scope: Scope,
+        level: Option<Level>,
+        care: Option<Care>,
+    },
+    AssistantPause(bool),
+    /// Take a session over (`on`) or hand it back.
+    AssistantDriving {
+        session_id: String,
+        on: bool,
+    },
+    AssistantDismiss(i64),
+    AssistantUndo(i64),
+    AssistantWrong {
+        id: i64,
+        text: Option<String>,
+    },
 }
 
 /// What is under the mouse pointer.
@@ -291,6 +318,8 @@ pub struct App {
     rename_from: String,
     pub help: bool,
     pub mode: ViewMode,
+    /// The assistant's data and the Assistant mode's state; idle while the server has it off.
+    pub assistant: assistant::State,
     pub collapsed: HashSet<GroupKey>,
     pub status: Option<Status>,
     pub tick: u64,
@@ -365,6 +394,7 @@ impl App {
             rename_from: String::new(),
             help: false,
             mode: ViewMode::default(),
+            assistant: assistant::State::default(),
             collapsed: HashSet::new(),
             status: None,
             tick: 0,
@@ -478,7 +508,7 @@ impl App {
     }
 
     /// `p`: all profiles → each profile → all profiles.
-    fn cycle_profile(&mut self) {
+    pub(super) fn cycle_profile(&mut self) {
         let all = self.profiles();
         let next = match self.profile.id() {
             None => all.first().map(|(id, _)| id.clone()),
@@ -598,6 +628,11 @@ impl App {
 
     pub fn set_snapshot(&mut self, snap: Snapshot) {
         self.snap = snap;
+        if self.mode == ViewMode::Assistant && !self.assistant_on() {
+            // The server turned the assistant off: the mode goes with it.
+            self.mode = ViewMode::State;
+            self.assistant.reset();
+        }
         self.keep_starting(Instant::now());
         self.apply_pending(Instant::now());
         self.select_pending(Instant::now());
@@ -630,7 +665,11 @@ impl App {
 
     /// Keep the cursor on its row; if the row is gone, take the one now at its old position
     /// (the previous one when it was last). With no cursor yet, start on the first session.
-    fn fix_selection(&mut self) {
+    pub(super) fn fix_selection(&mut self) {
+        if self.mode == ViewMode::Assistant {
+            self.assistant_fix();
+            return;
+        }
         if self.mode == ViewMode::Machines {
             // No session rows: keep the cursor for coming back.
             return;
@@ -955,6 +994,12 @@ impl App {
     /// Put pasted `text` where the user is typing. A pasted (or dropped) image file becomes an
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
+        // In the Assistant mode only a reply being typed takes text.
+        if self.mode == ViewMode::Assistant
+            && !(self.assistant.composing() && self.renaming.is_none())
+        {
+            return Action::None;
+        }
         if self.renaming.is_none() && !self.finding {
             if let Some(path) = image_file(text) {
                 self.add_image(path, now);
@@ -1233,7 +1278,7 @@ impl App {
 
     /// Keys that add a line to what is being typed ([`is_newline`], or Enter after a `\\`), and
     /// ctrl+v for an image; `None` for any other key.
-    fn newline_or_paste(&mut self, key: KeyEvent) -> Option<Action> {
+    pub(super) fn newline_or_paste(&mut self, key: KeyEvent) -> Option<Action> {
         let input = self.editing();
         if is_newline(key) {
             input.insert('\n');
@@ -1249,7 +1294,7 @@ impl App {
     /// A plain ↑/↓ moves the cursor between the rows of a prompt or reply that spans several
     /// (lines or wrapped rows), as in Claude Code; on its first row ↑, and on its last row ↓,
     /// go to the list instead (where Claude Code goes to its history). Whether it moved.
-    fn arrow_in_text(&mut self, key: KeyEvent) -> bool {
+    pub(super) fn arrow_in_text(&mut self, key: KeyEvent) -> bool {
         if !key.modifiers.is_empty() || self.finding || self.renaming.is_some() {
             return false;
         }
@@ -1269,7 +1314,7 @@ impl App {
     }
 
     /// Readline-style editing of the active field; `None` when `key` is not an edit.
-    fn edit_key(&mut self, key: KeyEvent) -> Option<Action> {
+    pub(super) fn edit_key(&mut self, key: KeyEvent) -> Option<Action> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let word = ctrl || alt;
@@ -1313,7 +1358,7 @@ impl App {
     /// `/command` for where the session will run; in the peek box's reply, as in that session's
     /// own prompt, `@file` of its folder and a leading `/command` of its machine and repo.
     pub fn suggestions(&self) -> Vec<Suggestion> {
-        if self.finding || self.renaming.is_some() {
+        if self.finding || self.renaming.is_some() || self.mode == ViewMode::Assistant {
             return Vec::new();
         }
         if self.peek {
@@ -1504,6 +1549,9 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let has_text = !self.editing().is_empty();
+        if self.mode == ViewMode::Assistant {
+            return self.assistant_key(key, now);
+        }
         if !self.finding {
             if let Some(a) = self.newline_or_paste(key) {
                 return a;
@@ -1848,12 +1896,14 @@ impl App {
         Action::MovePin(s, b)
     }
 
-    /// Ctrl+S: by state → by folder → machines → by state.
-    fn switch_view(&mut self) {
+    /// Ctrl+S: by state → by folder → machines → (the assistant, when the server has it) → by
+    /// state.
+    pub(super) fn switch_view(&mut self) {
         self.mode = match self.mode {
             ViewMode::State => ViewMode::Folder,
             ViewMode::Folder => ViewMode::Machines,
-            ViewMode::Machines => ViewMode::State,
+            ViewMode::Machines if self.assistant_on() => ViewMode::Assistant,
+            ViewMode::Machines | ViewMode::Assistant => ViewMode::State,
         };
         self.peek = false;
         self.renaming = None;

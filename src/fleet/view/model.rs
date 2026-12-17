@@ -125,6 +125,8 @@ pub enum ViewMode {
     Folder,
     /// The machines themselves: load, disk, worktrees, cleanups.
     Machines,
+    /// What the assistant holds for the owner, and its levels (only when the server runs it).
+    Assistant,
 }
 
 /// A group header's stable identity: what folding remembers and the cursor rests on.
@@ -522,7 +524,7 @@ pub fn entries(
         }
     }
     match mode {
-        ViewMode::State | ViewMode::Machines => sections
+        ViewMode::State | ViewMode::Machines | ViewMode::Assistant => sections
             .sort_by_key(|(key, ..)| GROUP_ORDER.iter().position(|g| GroupKey::State(*g) == *key)),
         ViewMode::Folder => {
             // Pinned first, then folders by path.
