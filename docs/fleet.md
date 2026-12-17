@@ -870,6 +870,82 @@ registered, with the same configuration, and prints what happened (`sent 2, drop
 unregistered token`). It says so when pushes are disabled, the service account is missing, or
 VIEW has no registered devices (register in the app under Settings > Notifications).
 
+## Port tunnels
+
+A session's dev server (Vite on `127.0.0.1:5173`, an API on `3000`) listens only on its machine's
+loopback. Port tunnels open it in the phone app's in-app browser from anywhere the app reaches the
+fleet server, with no port exposed on the machine or the server. The page behaves as if the phone
+were the machine: it is opened at `http://127.0.0.1:<port>/`, so cookies, forms, redirects and
+websockets (a dev server's hot reload) work unchanged. Android only for now; `pooltime view` does
+not open tunnels.
+
+**Which ports.** The agent reports, with each session, the TCP ports its processes listen on
+(on loopback or all addresses): processes the session started (descendants of its process), or
+processes running in the session's folder. Never Claude Code's own ports, the agent's, or those of
+any process named `claude` or `pooltime`; and nothing by folder when the session runs in the home
+folder or above it. It looks at most every 2 seconds, with `lsof` on macOS and `/proc` on Linux.
+In the app, a session with ports shows them under its title bar (`5173 · node`); a tap opens the
+browser.
+
+**Only what you open, same numbers.** The browser screen listens on the phone's loopback
+(`127.0.0.1`, and `::1` where the phone has it) on the port you tapped, on the same number, so a
+dev server's hot reload on that port just works. A page that also calls another local port (an API
+on 3000) needs that port open too: the browser's menu offers the machine's other session ports
+(**Open 3000 · node**), and **Open another port…** any other where the machine allows it. A number
+already taken on the phone, on either loopback, is not moved (the page would still call the
+original): it is shown as unavailable. Pages of different machines share the same
+`127.0.0.1:<port>` origins, so the browser clears its cookies, storage and cache when you open a
+different machine than the last one it showed.
+
+**How a connection travels.** Each TCP connection the browser opens becomes one tunnel: the app asks
+`POST /fleet/v1/tunnels` for a grant (single use, valid 30 seconds) and opens the
+`/fleet/v1/tunnels/{id}/view` websocket; the server asks the machine's agent, which checks the port
+again (with a scan at most 2 seconds old, shared by tunnels opened together), connects to
+`127.0.0.1:<port>` or `[::1]:<port>` (only an address the session's own process listens on and no
+other process shares), and opens `/fleet/v1/tunnels/{id}/agent`. The server joins the two
+websockets and copies bytes both ways, one frame in flight per direction so a slow reader slows the
+sender instead of filling memory. A refused tunnel closes with the reason
+("nothing is listening on 5173 on laptop"), which the browser shows as a page.
+
+**Configuration** (`agent.toml`, read when the agent starts):
+
+```toml
+[tunnel]
+enabled = true     # the default; false reports no ports and opens no tunnels
+any_port = false   # true also opens a port no session owns, when a view asks for it by number
+```
+
+With `any_port`, the app offers **Open another port…** in the session and in the browser (it asks
+with `any_port`, also when the tunnels open again after the background). A
+machine lists the `tunnel` capability (and `tunnel_any_port`), and the server lists `tunnel` in its
+snapshot's `server_capabilities`; the app shows ports only when both do, so an older server or agent
+shows nothing new.
+
+**Limits.**
+
+- 32 open tunnels per view and 64 per machine; past that the server answers 429 and the app waits
+  for a place (a page's parallel requests queue rather than fail). An agent also opens at most 64
+  at once, and refuses more with a clear error.
+- A grant nobody connects within 30 seconds is dropped; a view whose machine doesn't connect in 30
+  seconds is closed with "the machine didn't answer".
+- Both halves are pinged every 20 seconds and closed after 60 seconds without an answer. Time a
+  half isn't read because its data waits for a slow reader on the other side doesn't count.
+  Websocket frames are at most 1 MiB (the copy is 16 KiB at a time).
+- A local port that takes nothing written to it for 60 seconds ends its tunnel.
+- The app's listeners close when the browser screen closes and after 10 minutes in the background
+  (the page reloads when you come back).
+- TCP only, and the page talks HTTP/1.1 to the dev server, as a browser does to `http://`
+  localhost.
+
+**Security.** Only joined views get grants (not the daemon's own internal tokens), and a grant
+names one machine and one port. The agent half needs that machine's own token. The agent connects
+only to its own loopback, and only to a port one of its sessions owns, on an address that
+session's process itself listens on, unless `any_port` is on and the view asked for it. Claude
+Code's and pooltime's own ports are never a session's. The phone's listeners bind loopback only
+(`127.0.0.1` and `::1`), so other apps on the phone could reach them while the browser screen is
+open; they reach only the ports you opened, one at a time. Each machine's cookies stay its own. The server and agent log that a tunnel opened
+and closed, with its port and byte counts, never its contents.
+
 ## Targeting and grouping
 
 A project is identified by its GitHub `owner/repo` (from `git remote get-url origin`), plus the
@@ -1103,6 +1179,8 @@ machine's report as before.
   starting with `-`); each word is quoted for the remote shell. Only the view's own `agent.toml`
   makes a machine local: a machine reporting the view's host name is still opened over ssh.
   PR links open only when they are plain `http(s)://` URLs.
+- **Port tunnels** reach only a machine's own loopback, on ports its sessions listen on unless the
+  machine allows any port; see [Port tunnels](#port-tunnels).
 
 ### What leaves a machine
 
