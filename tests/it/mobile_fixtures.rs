@@ -460,6 +460,47 @@ fn command_fixtures() {
         },
     });
     check("dispatch_outcome.json", &pretty(&placed));
+}
+
+#[test]
+fn weights_fixture() {
+    use pooltime::fleet::server::weights::WeightRow;
+    // `GET /fleet/v1/weights`: one configured project with a suggestion, one configured that
+    // behaves, one only seen (medium by default).
+    let v = json!({
+        "weights": [
+            WeightRow {
+                project: "app".into(),
+                weight: 2.0,
+                class: "medium".into(),
+                configured: true,
+                observed: Some(3.1),
+                sessions: 9,
+                suggested: Some(3.0),
+                suggested_class: Some("heavy".into()),
+            },
+            WeightRow {
+                project: "example/tools".into(),
+                weight: 1.0,
+                class: "light".into(),
+                configured: true,
+                observed: Some(0.8),
+                sessions: 6,
+                ..WeightRow::default()
+            },
+            WeightRow {
+                project: "web".into(),
+                weight: 2.0,
+                class: "medium".into(),
+                configured: false,
+                observed: None,
+                sessions: 0,
+                ..WeightRow::default()
+            },
+        ],
+        "can_apply": true,
+    });
+    check("weights.json", &pretty(&v));
     check(
         "command_error.json",
         &pretty(&json!({"error": "no online machine has that session"})),

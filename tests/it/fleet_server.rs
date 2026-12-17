@@ -348,6 +348,90 @@ async fn dispatch_goes_to_the_lowest_score_and_the_result_flows_back() {
     let out = dispatch.await.unwrap();
     assert_eq!(out["machine"], "idle");
     assert_eq!(out["result"]["session_id"], "new-session");
+    // Why: the least loaded, by busy weight (a medium session and this one, of 8).
+    assert_eq!(out["placement"]["machine"], "idle");
+    assert_eq!(out["placement"]["rule"], "least_loaded");
+    assert_eq!(out["placement"]["busy"], 4.0);
+    assert!(out["placement"]["summary"]
+        .as_str()
+        .unwrap()
+        .starts_with("idle: least loaded · busy 4/8"));
+    assert!(out["placement"].get("warning").is_none());
+}
+
+#[tokio::test]
+async fn weights_are_listed_to_views_and_set_by_admins_in_the_config() {
+    let f = start_in(|dir| Settings {
+        config: Some(pooltime::config::Paths::under(dir)),
+        fleet_db: Some(dir.join("fleet.db")),
+        weights: [("app".to_owned(), 3.0)].into_iter().collect(),
+        ..Settings::default()
+    })
+    .await;
+    let view = f.join(Role::View, "phone").await;
+    let admin = f.join(Role::Admin, "owner").await;
+    let get = |token: String| {
+        let f = &f;
+        async move {
+            let r = f.req("GET", "/fleet/v1/weights", Some(&token), None).await;
+            assert_eq!(r.status(), 200);
+            r.json::<Value>().await.unwrap()
+        }
+    };
+    let v = get(view.clone()).await;
+    assert_eq!(v["can_apply"], false, "a plain view can't apply");
+    assert_eq!(v["weights"][0]["project"], "app");
+    assert_eq!(v["weights"][0]["class"], "heavy");
+    assert_eq!(get(admin.clone()).await["can_apply"], true);
+
+    let set = |token: String, body: Value| {
+        let f = &f;
+        async move {
+            f.req("POST", "/fleet/v1/weights", Some(&token), Some(body))
+                .await
+        }
+    };
+    assert_eq!(
+        set(view.clone(), json!({"project": "web", "weight": "light"}))
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        set(admin.clone(), json!({"project": "web", "weight": "huge"}))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        set(admin.clone(), json!({"project": " ", "weight": 1}))
+            .await
+            .status(),
+        400
+    );
+    let r = set(admin.clone(), json!({"project": "web", "weight": "light"})).await;
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    let web = v["weights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["project"] == "web")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (web["weight"].as_f64(), web["configured"].as_bool()),
+        (Some(1.0), Some(true))
+    );
+    let text = std::fs::read_to_string(f.dir.path().join("config.toml")).unwrap();
+    assert!(text.contains("web = \"light\""), "{text}");
+    // Cleared: back to medium, out of the file.
+    let r = set(admin.clone(), json!({"project": "web", "weight": null})).await;
+    assert_eq!(r.status(), 200);
+    let text = std::fs::read_to_string(f.dir.path().join("config.toml")).unwrap();
+    assert!(!text.contains("web ="), "{text}");
+    let snap = f.snapshot(&view).await;
+    assert!(snap.server_capabilities.iter().any(|c| c == "weights"));
 }
 
 #[tokio::test]

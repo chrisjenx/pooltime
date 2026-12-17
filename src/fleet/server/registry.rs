@@ -174,9 +174,13 @@ impl Registry {
             stale_after,
             version: 0,
             cached: None,
-            server_capabilities: [server_capability::PROFILES, server_capability::TUNNEL]
-                .map(String::from)
-                .to_vec(),
+            server_capabilities: [
+                server_capability::PROFILES,
+                server_capability::TUNNEL,
+                server_capability::WEIGHTS,
+            ]
+            .map(String::from)
+            .to_vec(),
             weights: Weights::new(),
             placements: HashMap::new(),
         }
@@ -189,6 +193,11 @@ impl Registry {
 
     pub fn weights(&self) -> &Weights {
         &self.weights
+    }
+
+    /// `machine`'s last report.
+    pub fn report_of(&self, machine: &str) -> Option<&MachineReport> {
+        self.machines.get(machine).map(|e| &e.report)
     }
 
     /// The machines' last reports, online ones only.
@@ -785,11 +794,11 @@ mod tests {
         let t0 = Instant::now();
         let r = Registry::new(Duration::from_secs(15));
         let snap = r.snapshot(t0);
-        assert_eq!(snap.server_capabilities, ["profiles", "tunnel"]);
+        assert_eq!(snap.server_capabilities, ["profiles", "tunnel", "weights"]);
         let v = serde_json::to_value(&snap).unwrap();
         assert_eq!(
             v["server_capabilities"],
-            serde_json::json!(["profiles", "tunnel"])
+            serde_json::json!(["profiles", "tunnel", "weights"])
         );
         // An older server's snapshot has none: views offer no profile choice through it.
         let old: Snapshot =

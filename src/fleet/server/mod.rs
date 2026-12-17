@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
 use hyper_util::service::TowerToHyperService;
@@ -57,6 +58,8 @@ pub struct Settings {
     pub uploads: Option<uploads::UploadSettings>,
     /// `[fleet.weights]` as the server started.
     pub weights: placement::Weights,
+    /// `fleet.db`, where what projects cost is sampled for weight suggestions. `None`: none.
+    pub fleet_db: Option<PathBuf>,
     /// The pool's paths, whose `config.toml` holds `[fleet.weights]` (re-read when it changes,
     /// written by an Apply). `None`: the weights above, fixed.
     pub config: Option<crate::config::Paths>,
@@ -77,6 +80,7 @@ impl Default for Settings {
             assistant_dir: None,
             uploads: None,
             weights: placement::Weights::new(),
+            fleet_db: None,
             config: None,
         }
     }
@@ -103,6 +107,10 @@ pub struct FleetState {
     assistant_json: Mutex<Option<BriefedJson>>,
     /// `[fleet.weights]`, re-read when `config.toml` changes.
     weights_file: Mutex<weights::WeightsFile>,
+    /// What projects cost, for weight suggestions; `None` without a `fleet.db`.
+    pub weight_store: Option<weights::WeightStore>,
+    /// When each machine was last sampled for it.
+    sampled: Mutex<std::collections::HashMap<String, Instant>>,
 }
 
 /// A snapshot's JSON with the assistant's brief: the registry's JSON it was made from, the
@@ -169,6 +177,13 @@ impl FleetState {
             });
         let mut registry = Registry::new(settings.stale_after);
         registry.set_weights(settings.weights.clone());
+        let weight_store = settings.fleet_db.as_deref().and_then(|db| {
+            weights::WeightStore::open(db)
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "fleet weight suggestions are off: fleet.db");
+                })
+                .ok()
+        });
         let weights_file = weights::WeightsFile::new(
             settings.config.as_ref().map(|p| p.config.clone()),
             settings.weights.clone(),
@@ -189,7 +204,87 @@ impl FleetState {
             transcripts: Default::default(),
             tunnels: Default::default(),
             weights_file: Mutex::new(weights_file),
+            weight_store,
+            sampled: Default::default(),
         })
+    }
+
+    /// Sample what `machine`'s working sessions cost now (at most once per
+    /// [`weights::SAMPLE_EVERY`]), off the async threads.
+    pub fn sample_weights(&self, machine: &str) {
+        let Some(store) = self.weight_store.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        {
+            let mut sampled = self.sampled.lock().unwrap_or_else(|e| e.into_inner());
+            if sampled
+                .get(machine)
+                .is_some_and(|at| now.saturating_duration_since(*at) < weights::SAMPLE_EVERY)
+            {
+                return;
+            }
+            sampled.insert(machine.to_owned(), now);
+        }
+        self.refresh_weights();
+        let (samples, w) = {
+            let reg = self.registry();
+            let w = reg.weights().clone();
+            let samples = reg
+                .report_of(machine)
+                .map(|r| weights::samples(&w, r))
+                .unwrap_or_default();
+            (samples, w)
+        };
+        if samples.is_empty() {
+            return;
+        }
+        let machine = machine.to_owned();
+        let at = crate::util::now_ms();
+        // Not awaited: the report's answer never waits on the database.
+        drop(tokio::task::spawn_blocking(move || {
+            if let Err(e) = store.record(&machine, &samples, &w, at) {
+                tracing::warn!(error = %format!("{e:#}"), "fleet weights: could not record samples");
+            }
+        }));
+    }
+
+    /// Every project's weight, observed cost and suggestion.
+    pub fn weight_rows(&self) -> anyhow::Result<Vec<weights::WeightRow>> {
+        self.refresh_weights();
+        let w = self.registry().weights().clone();
+        match &self.weight_store {
+            Some(s) => s.rows(&w),
+            None => Ok(w
+                .iter()
+                .map(|(p, v)| weights::WeightRow {
+                    project: p.clone(),
+                    weight: *v,
+                    class: crate::config::ProjectWeight(*v).label(),
+                    configured: true,
+                    ..Default::default()
+                })
+                .collect()),
+        }
+    }
+
+    /// Set (or with `None`, clear) `project`'s weight in `config.toml` and use it at once.
+    pub fn set_weight(
+        &self,
+        project: &str,
+        weight: Option<crate::config::ProjectWeight>,
+    ) -> anyhow::Result<()> {
+        let paths = self
+            .settings
+            .config
+            .as_ref()
+            .context("this fleet server has no config.toml to write")?;
+        weights::write(paths, project, weight)?;
+        let mut f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
+        f.forget();
+        let (w, _) = f.current();
+        self.registry().set_weights(w.clone());
+        Ok(())
     }
 
     /// Bring the registry's project weights up to date with `config.toml`.
@@ -418,6 +513,7 @@ impl Hosted {
                     fleet_dir,
                 ))),
                 weights: crate::config::weight_map(&cfg.weights),
+                fleet_db: Some(fleet_dir.join("fleet.db")),
                 ..Settings::default()
             },
             pool: Arc::default(),

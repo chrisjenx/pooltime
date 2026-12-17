@@ -645,6 +645,8 @@ pub mod server_capability {
     pub const TUNNEL: &str = "tunnel";
     /// Takes chunked uploads for a session's machine (`/fleet/v1/sessions/{id}/uploads`).
     pub const UPLOADS: &str = "uploads";
+    /// Places by project weight and lists weights and suggestions (`/fleet/v1/weights`).
+    pub const WEIGHTS: &str = "weights";
 }
 
 /// What stopped a session, as the assistant's peek classifies it.

@@ -13,6 +13,7 @@ import dev.pooltime.core.proto.RewindPoints
 import dev.pooltime.core.proto.RewindRequest
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.VERSION_HEADER
+import dev.pooltime.core.proto.Weights
 import dev.pooltime.core.proto.FileList
 import dev.pooltime.core.proto.TranscriptPage
 import dev.pooltime.core.proto.TranscriptPush
@@ -54,7 +55,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -390,6 +394,44 @@ class FleetApi(
             header(VERSION_HEADER, PROTOCOL_VERSION.toString())
             token?.let { header(HttpHeaders.Authorization, "Bearer $it") }
         }
+    }
+
+    /** `GET /fleet/v1/weights`: every project's weight, what it is seen to cost, and suggestions. */
+    suspend fun weights(): Weights = call {
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/weights")
+            timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
+        }
+        decode(checked(resp).bodyAsText(), Weights.serializer())
+    }
+
+    /**
+     * `POST /fleet/v1/weights` (admin tokens): set [project]'s weight to a class (`heavy`, `medium`,
+     * `light`), or with null clear it back to medium. Answers the whole list as it is now.
+     */
+    suspend fun setWeight(project: String, weightClass: String?): Weights =
+        postWeight(project, weightClass?.let { JsonPrimitive(it) } ?: JsonNull)
+
+    /** As above, with a number (1 light … 3 heavy). */
+    suspend fun setWeight(project: String, weight: Double): Weights = postWeight(project, JsonPrimitive(weight))
+
+    private suspend fun postWeight(project: String, weight: JsonElement): Weights {
+        require(project.isNotBlank()) { "a project cannot be empty" }
+        return postWeightBody(project, weight)
+    }
+
+    private suspend fun postWeightBody(project: String, weight: JsonElement): Weights = call {
+        val body = buildJsonObject {
+            put("project", project)
+            put("weight", weight)
+        }.toString()
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/weights")
+            timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
+            contentType(ContentType.Application.Json)
+            setBody(body)
+        }
+        decode(checked(resp).bodyAsText(), Weights.serializer())
     }
 
     /** `GET /fleet/v1/push`: whether the server sends pushes, and Android's Firebase identifiers. */

@@ -108,6 +108,8 @@ data class Load(
     @SerialName("mem_free") val memFree: Double? = null,
     @SerialName("swap_used_mb") val swapUsedMb: Double? = null,
     val custom: Double? = null,
+    /** The machine is short of memory (swapping hard, or the system says so); null from older agents. */
+    @SerialName("mem_pressure") val memPressure: Boolean? = null,
 )
 
 @Serializable
@@ -193,6 +195,60 @@ data class FleetSession(
     @SerialName("attach_cmd") val attachCmd: String? = null,
     /** Loopback ports the session's processes listen on (agents with [Capability.TUNNEL]). */
     val ports: List<PortInfo> = emptyList(),
+    /** Why the server put it on its machine, for sessions it placed lately; null otherwise and from older servers. */
+    val placement: Placement? = null,
+)
+
+/**
+ * Why a new session went to its machine (`proto::Placement`): the server's own one-line [summary]
+ * and, when every machine was short, a [warning]. The numbers are what the choice was made on.
+ */
+@Serializable
+data class Placement(
+    val machine: String = "",
+    /** `least_loaded`, `kept_off_light`, `light_preferred`, `all_busy`, `all_under_pressure`, `requested`, `only_choice`. */
+    val rule: String = "",
+    /** One line: `mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free`. */
+    val summary: String = "",
+    /** Set when it started somewhere over capacity or short of memory. */
+    val warning: String? = null,
+    /** The project's weight. */
+    val weight: Double = 0.0,
+    /** The machine's weighted busy count before this session, and its capacity. */
+    val busy: Double = 0.0,
+    val capacity: Double = 0.0,
+    val load1: Double? = null,
+    val cores: Int = 0,
+    @SerialName("mem_free_bytes") val memFreeBytes: Long? = null,
+    @SerialName("swap_used_mb") val swapUsedMb: Double? = null,
+    @SerialName("mem_pressure") val memPressure: Boolean = false,
+)
+
+/** A project's weight next to what it is seen to cost (`GET /fleet/v1/weights`, one row). */
+@Serializable
+data class ProjectWeight(
+    val project: String = "",
+    /** The weight placement uses (medium, 2, when not configured). */
+    val weight: Double = 2.0,
+    /** `heavy`, `medium`, `light`, or the number. */
+    @SerialName("class") val weightClass: String = "",
+    /** Set in the server's `[fleet.weights]`. */
+    val configured: Boolean = false,
+    /** The median cost seen over the last week, in weight units; null before any sample. */
+    val observed: Double? = null,
+    /** Sessions the samples came from. */
+    val sessions: Int = 0,
+    /** A weight it behaves like, when that is clearly off its weight. */
+    val suggested: Double? = null,
+    @SerialName("suggested_class") val suggestedClass: String? = null,
+)
+
+/** `GET`/`POST /fleet/v1/weights`: every project's weight, and whether this token may set them. */
+@Serializable
+data class Weights(
+    val weights: List<ProjectWeight> = emptyList(),
+    /** An admin token, and a server with a `config.toml` to write. */
+    @SerialName("can_apply") val canApply: Boolean = false,
 )
 
 /** One Claude Code profile (settings dir) a machine's agent serves (`proto::ProfileInfo`). */
@@ -247,6 +303,10 @@ data class MachineInfo(
     @SerialName("pooltime_version") val pooltimeVersion: String? = null,
     /** The profiles its agent serves, the default first; empty from older agents and servers. */
     val profiles: List<ProfileInfo> = emptyList(),
+    /** `heavy` or `light` (placement keeps heavy projects off light machines); null from older agents. */
+    val role: String? = null,
+    /** How many weighted sessions it takes before it counts as busy; null from older agents. */
+    val capacity: Int? = null,
 )
 
 @Serializable
@@ -261,6 +321,9 @@ data class Snapshot(
 object ServerCapability {
     /** Pairs port tunnels (`/fleet/v1/tunnels`). */
     const val TUNNEL = "tunnel"
+
+    /** Lists and sets project weights (`/fleet/v1/weights`). */
+    const val WEIGHTS = "weights"
 }
 
 /** An image sent with a new session's prompt or a reply; `[Image #id]` in the text refers to it. */
@@ -278,7 +341,12 @@ data class CommandResult(
 )
 
 @Serializable
-data class CommandOutcome(val machine: String = "", val result: CommandResult = CommandResult())
+data class CommandOutcome(
+    val machine: String = "",
+    val result: CommandResult = CommandResult(),
+    /** A dispatch's: why the session went to [machine]; null from older servers. */
+    val placement: Placement? = null,
+)
 
 @Serializable
 data class JoinResponse(val token: String, val role: String, val name: String)

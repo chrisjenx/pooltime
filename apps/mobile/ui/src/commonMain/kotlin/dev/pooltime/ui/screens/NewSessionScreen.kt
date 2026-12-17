@@ -45,7 +45,7 @@ import dev.pooltime.ui.components.rememberHaptics
 import org.koin.compose.viewmodel.koinViewModel
 
 @Composable
-fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit, vm: NewSessionViewModel = koinViewModel()) {
+fun NewSessionScreen(onClose: () -> Unit, onStarted: (dev.pooltime.core.vm.Started) -> Unit, vm: NewSessionViewModel = koinViewModel()) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val haptics = rememberHaptics()
     LaunchedEffect(vm) {
