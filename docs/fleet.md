@@ -532,7 +532,13 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
 - `@repo/sub/folder` starts the session in that folder inside the repo (when it exists there).
 - `@machine` runs it on that machine. It must be online and have the repo.
 - `/command` starts the session with a slash command or skill. Completions list the target repo's
-  commands and skills first, then the target machine's own, then Claude Code's built-in ones.
+  commands and skills first, then the target machine's own (for the profile new sessions start
+  in), then Claude Code's built-in ones. The agent lists what Claude Code's own `/` menu would:
+  plugins only while `enabledPlugins` turns them on (the user's settings, or the repo's
+  `.claude/settings.json` and `settings.local.json`), with the paths a plugin's manifest names;
+  commands in nested folders (`a/b/c.md` is `/a:b:c`); and no skill marked
+  `user-invocable: false` or turned `off` in `skillOverrides`. MCP server prompts are not listed
+  (they are known only to a running session).
 - Any other `@word` stays in the prompt.
 
 `Ctrl+O` sets a machine for every new session until you change it; an `@machine` in the prompt wins
@@ -543,7 +549,8 @@ over it. The session is selected in the list once its machine reports it.
 - **Reply:** `Space` opens the peek box. Type and press `Enter` to send the text to the session,
   the way Claude Code's peek box does. With nothing typed, `Enter` or `→` opens the session.
   The reply completes as that session's own prompt would: `/` as its first word lists the slash
-  commands and skills of the session's machine and repo, and `@` lists files in the session's
+  commands and skills of the session's profile and repo (a worktree counts as its repo), and `@`
+  lists files in the session's
   folder (only from machines whose agent lists files; a path with a space goes in as `@"a b.md"`).
   The list shows in the box under the reply. `Esc` hides it; a second `Esc` closes the box.
 - **Pin:** `Ctrl+T` pins in Claude Code's own pin list on the session's machine, so `claude agents`
