@@ -933,7 +933,18 @@ than one is shown, and `p` still switches the profile. Bare letters are commands
 | `c` | step the care of the project: strict, normal, relaxed |
 | `x` / `u` / `w` | dismiss an item / undo a reply it sent / say "that was wrong" (with an optional note) |
 | `enter` on the Handled line | open or close the handled items |
+| `enter` on an item | open its card (below) |
 | `P` | pause or resume the assistant (nothing is sent while paused) |
+
+The **item card** shows one item in full: project, session, level, care and how long it was held; the
+question with its numbered suggested answers; "If you don't answer" and "Why it came to you" in grey; "I
+would have said" for a shadow reply; and the session's last few activity lines with the ask marked `▸`. The
+bottom input is its reply line. `1`-`9` fill the line with that answer without sending it, `enter` sends
+what is on it (a 409 asks `y`/`n`/`esc` as in the list), `o` opens the session, `t` takes it over or hands it
+back, and `u` / `w` appear for a reply the assistant sent at `safe` or `autopilot`. `r` starts a reply that
+begins with a command key. `esc` clears a typed reply first, and the next `esc` goes back to the list with
+the cursor where it was. A profile that keeps no text shows "(text isn't kept for this profile)" in place of
+what it doesn't have (the live question, when the session still shows it).
 
 The same from the command line, for a script or a quick change:
 

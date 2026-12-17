@@ -81,6 +81,8 @@ enum Msg {
     },
     /// The assistant's data, or why it could not be fetched.
     Assistant(Result<assistant::Fetched, String>),
+    /// What an open item card asked for.
+    AssistantCard(assistant::CardFetched),
     /// The server wants the owner's say before sending this answer anyway.
     AssistantConflict {
         id: i64,
@@ -384,6 +386,13 @@ fn ui_loop(
                     .await
                     .map_err(|e| format!("could not read the assistant: {e:#}"));
                 let _ = tx.send(Msg::Assistant(got));
+            });
+        }
+
+        if let Some(req) = app.assistant_card_wanted() {
+            let (c, tx) = (client.clone(), tx.clone());
+            rt.spawn(async move {
+                let _ = tx.send(Msg::AssistantCard(fetch_card(&c, req).await));
             });
         }
 
@@ -755,6 +764,27 @@ async fn fetch_assistant(
     })
 }
 
+/// What the item card shows beyond the lists: the item as the server has it now and its
+/// session's latest activity. Either failing leaves the card with what the lists gave it.
+async fn fetch_card(c: &Client, req: assistant::CardRequest) -> assistant::CardFetched {
+    let (item, recent) = tokio::join!(
+        c.assistant_item(req.id),
+        c.assistant_activity(
+            Some(assistant::CARD_RECENT_FETCH),
+            Some(&req.session_id),
+            req.profile.as_deref()
+        )
+    );
+    assistant::CardFetched {
+        id: req.id,
+        item: item.ok().and_then(|v| serde_json::from_value(v).ok()),
+        recent: recent
+            .ok()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
+    }
+}
+
 /// What an answer the server refused becomes: a question for the owner when `force` would get
 /// past the refusal (a 409 saying the session moved on, or could not be checked), else the
 /// server's own words as an error. Asked once: an answer sent with `force` is never asked again.
@@ -884,6 +914,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             } => app.files_answered(session_id, query, files),
             Msg::Assistant(Ok(fetched)) => app.assistant_loaded(fetched),
             Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
+            Msg::AssistantCard(fetched) => app.assistant_card_loaded(fetched),
             Msg::AssistantConflict { id, text, reason } => {
                 app.assistant_conflict(id, text, reason, now);
             }

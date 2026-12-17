@@ -1041,7 +1041,7 @@ mod assistant {
     use crate::config::{Care, Level};
     use crate::fleet::proto::AssistantBrief;
     use crate::fleet::view::app::Action;
-    use crate::fleet::view::assistant::{Fetched, Overview, ProjectRow, Scope};
+    use crate::fleet::view::assistant::{CardFetched, Fetched, Overview, ProjectRow, Scope};
     use crate::fleet::view::model::ViewMode;
 
     fn press(a: &mut App, code: KeyCode) -> Action {
@@ -1822,7 +1822,9 @@ mod assistant {
             ctrl_s(&mut a);
         }
         assert_eq!(a.mode, ViewMode::Assistant);
+        // (Enter on an item opens its card; esc comes back to the list.)
         assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        press(&mut a, KeyCode::Esc);
         assert_eq!(ch(&mut a, 'y'), Action::None);
         // A question open when the mode is left is gone on return.
         a.assistant_conflict(1, "x".into(), "the session has moved on".into(), now);
@@ -2241,5 +2243,651 @@ mod assistant {
         let mut a = mode_app();
         ctrl_s(&mut a);
         assert_eq!(a.mode, ViewMode::State);
+    }
+
+    // ---- the item card ----
+
+    const ANSWERS: [&str; 3] = [
+        "Run it now",
+        "Hold until Monday",
+        "Deploy without the purge",
+    ];
+    const DEPLOY_Q: &str = "Deploy runs migration 0042, which deletes 1,204 orders older than 2 \
+                            years. OK to run it?";
+
+    /// An item as the server sends it, with `f` applied.
+    fn card_item(id: i64, kind: &str, f: impl FnOnce(&mut Value)) -> Value {
+        let mut v = item(
+            id,
+            "laptop-api refactor",
+            "shop-app",
+            "checkout-v2",
+            kind,
+            DEPLOY_Q,
+        );
+        v["suggested_answers"] = json!(ANSWERS);
+        v["reason"] = json!("deletes data (always asked)");
+        f(&mut v);
+        v
+    }
+
+    fn card_app_with(needs: Vec<Value>, check: Vec<Value>, handled: Vec<Value>) -> App {
+        let mut a = on_app();
+        load(&mut a, overview(needs, check, handled), vec![]);
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        assert_eq!(a.mode, ViewMode::Assistant);
+        a
+    }
+
+    /// The Assistant mode with one held item, its card open.
+    fn card_app() -> App {
+        let mut a = card_app_with(vec![card_item(1, "held", |_| {})], vec![], vec![]);
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        a
+    }
+
+    /// A card on a reply the assistant sent (the Handled row opened, the item under it).
+    fn sent_card(kind: &str, level: &str) -> App {
+        let item = card_item(5, kind, |v| {
+            v["level"] = json!(level);
+            v["reply"] = json!("Run it now");
+        });
+        let mut a = card_app_with(vec![], vec![], vec![item]);
+        press(&mut a, KeyCode::Enter); // opens Handled
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        a
+    }
+
+    fn type_text(a: &mut App, text: &str) {
+        for c in text.chars() {
+            ch(a, c);
+        }
+    }
+
+    fn fetched_item(v: Value) -> crate::fleet::view::assistant::AItem {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn card_shows_question_answers_and_why() {
+        let a = card_app();
+        let lines = lines_of(&a, 120, 34);
+        let head = &lines[row_with(&lines, "shop-app · checkout-v2")];
+        assert!(
+            head.contains("shadow · normal · held 12m"),
+            "level, care and how long it was held on the header: {head}"
+        );
+        assert!(lines.join("\n").contains("OK to run it?"));
+        let answers = &lines[row_with(&lines, "1  Run it now")];
+        assert!(
+            answers.contains("2  Hold until Monday")
+                && answers.contains("3  Deploy without the purge"),
+            "the answers sit on one row when they fit: {answers}"
+        );
+        let waits = row_with(&lines, "If you don't answer: the session waits");
+        let why = row_with(&lines, "Why it came to you: deletes data (always asked)");
+        assert!(waits < why);
+        assert!(
+            lines.join("\n").contains("❯"),
+            "the reply line is on screen"
+        );
+        // The list is not drawn behind the card.
+        assert!(!lines.join("\n").contains("Projects"));
+    }
+
+    #[test]
+    fn card_consequence_is_fixed_by_the_kind_of_stall() {
+        for (stall, want) in [
+            ("question", "the session waits"),
+            ("permission", "the session waits"),
+            ("offer", "nothing more happens"),
+            ("loose_ends", "the loose ends stay open"),
+        ] {
+            let item = card_item(1, "held", |v| v["stall"] = json!(stall));
+            let mut a = card_app_with(vec![item], vec![], vec![]);
+            press(&mut a, KeyCode::Enter);
+            let text = screen(&a, 120, 34);
+            assert!(
+                text.contains(&format!("If you don't answer: {want}")),
+                "{stall}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn card_shows_would_have_said_only_with_a_would_reply() {
+        let open = |kind: &str, reply: Value| {
+            let item = card_item(1, kind, |v| v["reply"] = reply);
+            let mut a = card_app_with(vec![item], vec![], vec![]);
+            press(&mut a, KeyCode::Enter);
+            screen(&a, 120, 34)
+        };
+        assert!(open("would_reply", json!("Deploy without the purge"))
+            .contains("I would have said: Deploy without the purge"));
+        assert!(open("would_hold", json!("Hold until Monday"))
+            .contains("I would have said: Hold until Monday"));
+        // A shadow item with no reply, and an item that only waits for you, say nothing of it.
+        assert!(!open("would_hold", Value::Null).contains("I would have said"));
+        assert!(!open("held", json!("never shown")).contains("I would have said"));
+    }
+
+    #[test]
+    fn number_key_fills_but_does_not_send() {
+        let mut a = card_app();
+        assert_eq!(ch(&mut a, '2'), Action::None);
+        assert_eq!(a.assistant.draft.text, "Hold until Monday");
+        assert!(a.input.is_empty(), "the list prompt is not the reply line");
+        assert!(screen(&a, 120, 34).contains("❯ Hold until Monday"));
+        // Another number swaps an unedited suggestion; a number with no answer is not a command.
+        assert_eq!(ch(&mut a, '3'), Action::None);
+        assert_eq!(a.assistant.draft.text, "Deploy without the purge");
+        // Only enter sends.
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "Deploy without the purge".into(),
+                force: false
+            }
+        );
+        assert!(a.assistant.draft.is_empty());
+    }
+
+    #[test]
+    fn a_number_with_no_such_answer_is_typed_and_r_starts_a_reply_with_a_command_key() {
+        let mut a = card_app();
+        type_text(&mut a, "7 days");
+        assert_eq!(a.assistant.draft.text, "7 days");
+        press(&mut a, KeyCode::Esc);
+        assert!(a.assistant.draft.is_empty());
+        // `o`, `t`, a digit with an answer: commands, unless `r` says "I'm writing".
+        assert_eq!(ch(&mut a, 'r'), Action::None);
+        type_text(&mut a, "ok, 2 it is");
+        assert_eq!(a.assistant.draft.text, "ok, 2 it is");
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "ok, 2 it is".into(),
+                force: false
+            }
+        );
+    }
+
+    #[test]
+    fn enter_sends_typed_text_over_suggestion() {
+        let mut a = card_app();
+        ch(&mut a, '1');
+        assert_eq!(a.assistant.draft.text, "Run it now");
+        // Typing after a suggestion edits it: what is on the line is what is sent.
+        type_text(&mut a, ", but not on Friday");
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "Run it now, but not on Friday".into(),
+                force: false
+            }
+        );
+        // An empty line sends nothing and says so.
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert!(a.status_now(Instant::now()).is_some_and(|s| s.error));
+    }
+
+    #[test]
+    fn esc_returns_to_the_list_with_selection_kept() {
+        let mut a = card_app_with(
+            vec![card_item(1, "held", |_| {})],
+            vec![item(
+                2,
+                "laptop-api refactor",
+                "shop-site",
+                "seo-fixes",
+                "would_reply",
+                "Fix the typos?",
+            )],
+            vec![],
+        );
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        assert!(screen(&a, 120, 34).contains("Fix the typos?"));
+        assert!(
+            !screen(&a, 120, 34).contains("Projects"),
+            "the card, not the list"
+        );
+        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
+        assert_eq!(
+            a.mode,
+            ViewMode::Assistant,
+            "esc leaves the card, not the mode"
+        );
+        let text = screen(&a, 120, 34);
+        assert!(
+            text.contains("Needs you") && text.contains("Projects"),
+            "{text}"
+        );
+        // The cursor is still on item 2.
+        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(2));
+    }
+
+    #[test]
+    fn a_typed_reply_survives_one_esc() {
+        let mut a = card_app();
+        type_text(&mut a, "hold it");
+        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
+        assert!(
+            a.assistant.draft.is_empty(),
+            "the first esc clears the line"
+        );
+        assert!(
+            screen(&a, 120, 34).contains("OK to run it?"),
+            "and the card stays open"
+        );
+        press(&mut a, KeyCode::Esc);
+        let text = screen(&a, 120, 34);
+        assert!(text.contains("Projects"), "the second esc leaves: {text}");
+        assert_eq!(a.mode, ViewMode::Assistant);
+    }
+
+    #[test]
+    fn narrow_terminal_wraps_question_and_keeps_reply_line() {
+        let mut a = card_app();
+        ch(&mut a, '2');
+        let lines = lines_of(&a, 60, 30);
+        assert!(lines.iter().all(|l| l.chars().count() <= 60));
+        let first = row_with(&lines, "Deploy runs migration");
+        assert!(
+            lines[first + 1].contains("years") || lines[first + 1].contains("orders"),
+            "the question wraps onto the next row: {lines:#?}"
+        );
+        let answers: Vec<&String> = lines
+            .iter()
+            .filter(|l| ANSWERS.iter().any(|ans| l.contains(ans)))
+            .collect();
+        assert!(
+            answers.len() >= 2,
+            "three answers need more rows at 60: {answers:?}"
+        );
+        // The reply line stays at the bottom: only its rule and the footer are under it.
+        let reply = row_with(&lines, "❯ Hold until Monday");
+        assert_eq!(reply, lines.len() - 3, "{lines:#?}");
+        assert!(lines
+            .iter()
+            .take(reply)
+            .any(|l| l.contains("If you don't answer")));
+    }
+
+    #[test]
+    fn a_no_store_item_says_its_text_is_not_kept() {
+        let item = card_item(1, "held", |v| {
+            v["text_stored"] = json!(false);
+            v["question"] = Value::Null;
+            v["suggested_answers"] = json!([]);
+            v["reason"] = json!("");
+            v["name"] = json!("");
+        });
+        let mut a = card_app_with(vec![item.clone()], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        let text = screen(&a, 120, 34);
+        assert!(
+            text.contains("(text isn't kept for this profile)"),
+            "{text}"
+        );
+        assert!(!text.contains("OK to run it?"));
+        assert!(
+            !text.contains("Why it came to you"),
+            "no reason to show when none is kept: {text}"
+        );
+        // GET items/{id} may bring the live question: it replaces the placeholder, and the
+        // answers typed still go to the same item.
+        let mut live = item;
+        live["question"] = json!("Which region should the deploy go to?");
+        a.assistant_card_loaded(CardFetched {
+            id: 1,
+            item: Some(fetched_item(live)),
+            recent: vec![],
+        });
+        let text = screen(&a, 120, 34);
+        assert!(
+            text.contains("Which region should the deploy go to?"),
+            "{text}"
+        );
+        assert!(!text.contains("text isn't kept"), "{text}");
+        // The session moved on: no live question, so the placeholder stays.
+        let mut a = card_app_with(
+            vec![card_item(1, "held", |v| {
+                v["text_stored"] = json!(false);
+                v["question"] = Value::Null;
+            })],
+            vec![],
+            vec![],
+        );
+        press(&mut a, KeyCode::Enter);
+        a.assistant_card_loaded(CardFetched {
+            id: 1,
+            item: None,
+            recent: vec![],
+        });
+        assert!(screen(&a, 120, 34).contains("(text isn't kept for this profile)"));
+    }
+
+    #[test]
+    fn a_stored_item_with_no_question_names_its_stall_not_a_missing_store() {
+        let item = card_item(1, "held", |v| {
+            v["question"] = Value::Null;
+            v["stall"] = json!("permission");
+        });
+        let mut a = card_app_with(vec![item], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        let text = screen(&a, 120, 34);
+        assert!(text.contains("Needs a permission"), "{text}");
+        assert!(!text.contains("Projects"), "the card, not the list: {text}");
+        assert!(!text.contains("text isn't kept"), "{text}");
+    }
+
+    #[test]
+    fn recent_shows_the_last_lines_with_the_ask_marked() {
+        use crate::fleet::view::assistant::Act;
+        let mut a = card_app();
+        let act = |at_min: u64, text: &str, item_id: Option<i64>, by_owner: bool| Act {
+            at: NOW - at_min * 60_000,
+            text: text.into(),
+            item_id,
+            by_owner,
+        };
+        // Newest first, as the route gives them; seven of them, five are shown.
+        let recent = vec![
+            act(
+                12,
+                "Held for you: Deploy runs migration 0042",
+                Some(1),
+                false,
+            ),
+            act(20, "You took this session over", None, true),
+            act(30, "Answered \"yes\"", Some(9), false),
+            act(40, "line four", None, false),
+            act(50, "line five", None, false),
+            act(60, "line six (cut)", None, false),
+            act(70, "line seven (cut)", None, false),
+        ];
+        a.assistant_card_loaded(CardFetched {
+            id: 1,
+            item: None,
+            recent,
+        });
+        let lines = lines_of(&a, 120, 34);
+        let recent_at = row_with(&lines, "Recent");
+        let ask = row_with(&lines, "▸");
+        assert!(ask > recent_at);
+        assert!(lines[ask].contains("Held for you: Deploy runs migration 0042"));
+        let text = lines.join("\n");
+        assert!(!text.contains("cut"), "only the last five: {text}");
+        let owner = &lines[row_with(&lines, "You took this session over")];
+        assert!(owner.contains("you"), "{owner}");
+        let session = &lines[row_with(&lines, "line five")];
+        assert!(session.contains("assistant"), "{session}");
+        // Oldest first, so the ask (the newest) is the last of them.
+        assert!(row_with(&lines, "line five") < row_with(&lines, "line four"));
+        assert!(row_with(&lines, "line four") < ask);
+        assert_eq!(text.matches('▸').count(), 1, "one ask is marked");
+    }
+
+    #[test]
+    fn o_opens_the_session_and_t_takes_it_over_from_the_card() {
+        let mut a = card_app();
+        let Action::Attach(s) = ch(&mut a, 'o') else {
+            panic!("o opens the session");
+        };
+        assert_eq!(s.info.session_id, "laptop-api refactor");
+        assert_eq!(
+            ch(&mut a, 't'),
+            Action::AssistantDriving {
+                session_id: "laptop-api refactor".into(),
+                on: true
+            }
+        );
+        a.assistant_driving("laptop-api refactor", true);
+        assert_eq!(
+            ch(&mut a, 't'),
+            Action::AssistantDriving {
+                session_id: "laptop-api refactor".into(),
+                on: false
+            }
+        );
+        // Typing a reply, o and t are text.
+        type_text(&mut a, "so");
+        assert_eq!(ch(&mut a, 't'), Action::None);
+        assert_eq!(a.assistant.draft.text, "sot");
+    }
+
+    #[test]
+    fn u_and_w_are_offered_only_for_a_reply_the_assistant_sent() {
+        // Sent, at a level that sends: both shown and working.
+        for (kind, level) in [("handled", "safe"), ("guessed", "autopilot")] {
+            let mut a = sent_card(kind, level);
+            let text = screen(&a, 140, 34);
+            assert!(
+                text.contains("u undo") && text.contains("w wrong"),
+                "{kind}: {text}"
+            );
+            assert_eq!(ch(&mut a, 'u'), Action::AssistantUndo(5), "{kind}");
+            assert_eq!(ch(&mut a, 'w'), Action::None);
+            assert!(
+                screen(&a, 140, 34).contains("what was wrong with shop-app · checkout-v2"),
+                "w asks what was wrong"
+            );
+            type_text(&mut a, "wrong region");
+            assert_eq!(
+                press(&mut a, KeyCode::Enter),
+                Action::AssistantWrong {
+                    id: 5,
+                    text: Some("wrong region".into())
+                }
+            );
+            assert!(
+                screen(&a, 140, 34).contains("OK to run it?"),
+                "still on the card"
+            );
+        }
+        // Not sent (a held item, a shadow reply) or not at a sending level: neither offered,
+        // and the letters are just text.
+        let mut held = card_app();
+        let mut shadow = card_app_with(
+            vec![card_item(1, "would_reply", |v| v["reply"] = json!("yes"))],
+            vec![],
+            vec![],
+        );
+        press(&mut shadow, KeyCode::Enter);
+        let mut shadow_level = sent_card("handled", "shadow");
+        for a in [&mut held, &mut shadow, &mut shadow_level] {
+            let text = screen(a, 140, 34);
+            assert!(
+                !text.contains("u undo") && !text.contains("w wrong"),
+                "{text}"
+            );
+            assert_eq!(ch(a, 'u'), Action::None);
+            assert_eq!(ch(a, 'w'), Action::None);
+            assert_eq!(a.assistant.draft.text, "uw", "typed, not run");
+        }
+    }
+
+    #[test]
+    fn a_409_on_the_card_asks_and_only_y_sends_anyway() {
+        let mut a = card_app();
+        let now = Instant::now();
+        ch(&mut a, '1');
+        let Action::AssistantAnswer { id, text, force } = press(&mut a, KeyCode::Enter) else {
+            panic!("enter sends");
+        };
+        assert!(!force);
+        a.assistant_conflict(id, text.clone(), "the session has moved on".into(), now);
+        assert!(a.assistant.confirming());
+        let screen_text = screen(&a, 140, 34);
+        assert!(
+            screen_text.contains("y to send anyway")
+                && screen_text.contains("the session has moved on"),
+            "{screen_text}"
+        );
+        assert!(screen_text.contains("OK to run it?"), "on the card");
+        // Enter never confirms; neither do other keys.
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(ch(&mut a, '2'), Action::None);
+        assert!(a.assistant.confirming());
+        assert_eq!(
+            ch(&mut a, 'y'),
+            Action::AssistantAnswer {
+                id: 1,
+                text,
+                force: true
+            }
+        );
+        assert!(!a.assistant.confirming());
+        // `n` and esc cancel, and the card stays open.
+        for key in [KeyCode::Char('n'), KeyCode::Esc] {
+            a.assistant_conflict(
+                1,
+                "Run it now".into(),
+                "the session has moved on".into(),
+                now,
+            );
+            assert!(a.assistant.confirming());
+            assert_eq!(press(&mut a, key), Action::None);
+            assert!(!a.assistant.confirming());
+            assert!(screen(&a, 140, 34).contains("OK to run it?"), "{key:?}");
+        }
+        // A reply being typed on the card is never taken over by a late question.
+        type_text(&mut a, "something else");
+        a.assistant_conflict(
+            1,
+            "Run it now".into(),
+            "the session has moved on".into(),
+            now,
+        );
+        assert!(!a.assistant.confirming());
+        assert_eq!(a.assistant.draft.text, "something else");
+        assert!(a
+            .status_now(now)
+            .is_some_and(|s| s.error && s.text.contains("the session has moved on")));
+    }
+
+    #[test]
+    fn the_cards_footer_lists_its_keys() {
+        let a = card_app();
+        let lines = lines_of(&a, 140, 34);
+        let foot = lines.last().unwrap();
+        assert!(
+            foot.contains("enter send")
+                && foot.contains("o open")
+                && foot.contains("t take over")
+                && foot.contains("esc back"),
+            "{foot}"
+        );
+        let hint = &lines[row_with(&lines, "❯")];
+        assert!(hint.contains("your answer, or 1-3"), "{hint}");
+    }
+
+    #[test]
+    fn up_and_down_move_within_a_multi_line_reply_in_the_mode() {
+        // `r` in the list, and the card's reply line: the arrows act on the reply, not on the
+        // list prompt (which is empty and untouched).
+        let mut list = mode_app();
+        ch(&mut list, 'r');
+        let mut card = card_app();
+        type_text(&mut card, "one");
+        for a in [&mut list, &mut card] {
+            a.assistant.draft.set("one\ntwo");
+            assert_eq!(a.assistant.draft.cursor, 7);
+            press(a, KeyCode::Up);
+            assert_eq!(a.assistant.draft.cursor, 3, "up went to the first line");
+            press(a, KeyCode::Down);
+            assert_eq!(a.assistant.draft.cursor, 7, "and down to the second");
+            assert!(a.input.is_empty() && a.input.cursor == 0);
+        }
+    }
+
+    #[test]
+    fn an_image_cannot_be_pasted_into_a_reply_in_the_mode() {
+        for mut a in [
+            {
+                let mut a = mode_app();
+                ch(&mut a, 'r');
+                a
+            },
+            card_app(),
+        ] {
+            type_text(&mut a, "see");
+            let (draft, input) = (a.assistant.draft.clone(), a.input.clone());
+            a.add_image(std::path::PathBuf::from("/tmp/shot.png"), Instant::now());
+            assert_eq!(a.assistant.draft, draft, "no [Image #n] in the reply");
+            assert_eq!(a.input, input, "none in the list prompt either");
+            let st = a.status_now(Instant::now()).expect("said why");
+            assert!(st.error && st.text.contains("image"), "{}", st.text);
+        }
+    }
+
+    #[test]
+    fn pasted_text_goes_into_the_cards_reply_line() {
+        let mut a = card_app();
+        a.paste("use region B", Instant::now());
+        assert_eq!(a.assistant.draft.text, "use region B");
+        assert!(a.input.is_empty());
+    }
+
+    #[test]
+    fn leaving_the_mode_closes_the_card_and_drops_its_reply() {
+        let mut a = card_app();
+        type_text(&mut a, "half a reply");
+        ctrl_s(&mut a);
+        assert_eq!(a.mode, ViewMode::State);
+        assert!(a.assistant.draft.is_empty());
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        let text = screen(&a, 120, 34);
+        assert!(
+            text.contains("Projects"),
+            "back on the list, not the card: {text}"
+        );
+    }
+
+    #[test]
+    fn the_card_asks_for_its_item_once() {
+        let mut a = card_app();
+        let req = a
+            .assistant_card_wanted()
+            .expect("a fetch for the open card");
+        assert_eq!(req.id, 1);
+        assert_eq!(req.session_id, "laptop-api refactor");
+        assert_eq!(req.profile.as_deref(), Some("default"));
+        assert!(a.assistant_card_wanted().is_none(), "once");
+        // Not for a card that is not open, and a late answer for another card is ignored.
+        press(&mut a, KeyCode::Esc);
+        assert!(a.assistant_card_wanted().is_none());
+        a.assistant_card_loaded(CardFetched {
+            id: 1,
+            item: None,
+            recent: vec![],
+        });
+        press(&mut a, KeyCode::Enter);
+        assert!(
+            a.assistant_card_wanted().is_some(),
+            "a fresh card fetches afresh"
+        );
+    }
+
+    #[test]
+    fn an_item_that_is_gone_says_so_and_esc_still_goes_back() {
+        let mut a = card_app();
+        load(&mut a, overview(vec![], vec![], vec![]), vec![]);
+        let text = screen(&a, 120, 34);
+        assert!(
+            text.contains("no longer open") || text.contains("moved on"),
+            "{text}"
+        );
+        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
+        assert!(screen(&a, 120, 34).contains("Projects"));
     }
 }

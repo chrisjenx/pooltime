@@ -459,10 +459,14 @@ fn rule(width: u16) -> Line<'static> {
 /// The hint line under the input, as Claude Code words it for each state.
 fn footer_text(app: &App, now: Instant, head: Option<&Head>) -> String {
     if app.mode == ViewMode::Assistant {
-        return app.assistant.prompt().unwrap_or_else(|| {
-            "r reply · t take over · o open · l level · c care · x dismiss · u undo · P pause all · ? help"
-                .into()
-        });
+        return app
+            .assistant
+            .prompt()
+            .or_else(|| app.assistant.card_hint())
+            .unwrap_or_else(|| {
+                "enter card · r reply · t take over · o open · l level · c care · x dismiss · u undo · P pause all · ? help"
+                    .into()
+            });
     }
     if !app.armed(now).is_empty() {
         return "ctrl+x to confirm".into();
@@ -1321,7 +1325,11 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     let mut renaming_shown = false;
     match m.list {
         None if app.mode == ViewMode::Assistant => {
-            let (lines, selected) = app.assistant_lines(width, now_ms);
+            let (lines, selected) = if app.assistant.card_open() {
+                (app.assistant_card_lines(width, now_ms), 0)
+            } else {
+                app.assistant_lines(width, now_ms)
+            };
             let offset = scroll_offset(selected, lines.len(), a.list.height as usize);
             frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), a.list);
         }

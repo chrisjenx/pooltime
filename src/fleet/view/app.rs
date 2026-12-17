@@ -995,13 +995,13 @@ impl App {
     /// Put pasted `text` where the user is typing. A pasted (or dropped) image file becomes an
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
-        // In the Assistant mode only a reply being typed takes text.
-        if self.mode == ViewMode::Assistant
-            && !(self.assistant.composing() && self.renaming.is_none())
-        {
+        // In the Assistant mode only a reply being typed (or an open card's reply line) takes
+        // text, and never an image.
+        let in_assistant = self.mode == ViewMode::Assistant;
+        if in_assistant && !(self.assistant.replying() && self.renaming.is_none()) {
             return Action::None;
         }
-        if self.renaming.is_none() && !self.finding {
+        if self.renaming.is_none() && !self.finding && !in_assistant {
             if let Some(path) = image_file(text) {
                 self.add_image(path, now);
                 return Action::None;
@@ -1026,7 +1026,7 @@ impl App {
 
     /// Add the image at `path` to the prompt or reply being typed as `[Image #n]`.
     pub fn add_image(&mut self, path: PathBuf, now: Instant) {
-        if self.renaming.is_some() || self.finding {
+        if self.renaming.is_some() || self.finding || self.mode == ViewMode::Assistant {
             self.set_status("an image can only go in a prompt or a reply", true, now);
             return;
         }
@@ -1307,7 +1307,10 @@ impl App {
         if !key.modifiers.is_empty() || self.finding || self.renaming.is_some() {
             return false;
         }
-        let (input, room) = if self.peek {
+        let (input, room) = if self.mode == ViewMode::Assistant {
+            // A reply typed in the Assistant mode has its own buffer.
+            (&mut self.assistant.draft, super::ui::input_room(self.width))
+        } else if self.peek {
             (
                 &mut self.reply,
                 super::ui::input_room(super::ui::peek_inner(self.width)),

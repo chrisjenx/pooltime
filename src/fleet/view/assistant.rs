@@ -32,6 +32,11 @@ const RETRY_QUIET: Duration = Duration::from_secs(30);
 /// at once ignore this long (unless the cursor is moved), so a key meant for the old row never
 /// lands on the new one.
 const DISPLACED_FOR: Duration = Duration::from_millis(1500);
+/// How many of the session's latest activity lines the card shows, and how many it asks for.
+const CARD_RECENT: usize = 5;
+pub const CARD_RECENT_FETCH: usize = 8;
+/// What stands in the card for text the profile does not keep.
+const NOT_KEPT: &str = "(text isn't kept for this profile)";
 const LEVEL_WIDTH: usize = 9;
 const CARE_WIDTH: usize = 7;
 const AGE_WIDTH: usize = 4;
@@ -74,6 +79,49 @@ pub struct AItem {
     pub created_at: u64,
     #[serde(default)]
     pub resolution: Option<String>,
+    /// Whether the item's profile keeps the session's text; when not, the text fields are what
+    /// the server still had in memory (or none).
+    #[serde(default = "yes")]
+    pub text_stored: bool,
+    #[serde(default)]
+    pub suggested_answers: Vec<String>,
+    /// Why it came to the owner (or was handled as it was).
+    #[serde(default)]
+    pub reason: String,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// One line of `GET /fleet/v1/assistant/activity` (the parts the card uses).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Act {
+    pub at: u64,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub item_id: Option<i64>,
+    #[serde(default)]
+    pub by_owner: bool,
+}
+
+/// What the card's own fetch brought back: the item as `GET items/{id}` has it now (a live
+/// question for an item whose text isn't kept) and the session's latest activity.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CardFetched {
+    pub id: i64,
+    pub item: Option<AItem>,
+    /// Newest first, as the route gives it.
+    pub recent: Vec<Act>,
+}
+
+/// What the event loop is asked to fetch for an open card ([`App::assistant_card_wanted`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardRequest {
+    pub id: i64,
+    pub session_id: String,
+    pub profile: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -212,6 +260,34 @@ pub struct State {
     guard_until: Option<Instant>,
     /// Sessions the owner took over, as the server last said.
     driving: HashSet<String>,
+    /// The item card that is open (it reuses [`State::draft`] as its reply line).
+    card: Option<Card>,
+}
+
+/// An open item card: which item, and what its own fetch brought.
+#[derive(Clone, Debug, PartialEq)]
+struct Card {
+    id: i64,
+    /// The item as `GET items/{id}` has it now (see [`CardFetched`]).
+    fetched: Option<AItem>,
+    /// The session's latest activity, newest first.
+    recent: Vec<Act>,
+    /// Whether the card's fetch was handed out.
+    requested: bool,
+    /// The owner said `r`: every key is text until the reply line is cleared.
+    typing: bool,
+}
+
+impl Card {
+    fn new(id: i64) -> Card {
+        Card {
+            id,
+            fetched: None,
+            recent: Vec::new(),
+            requested: false,
+            typing: false,
+        }
+    }
 }
 
 impl State {
@@ -226,6 +302,7 @@ impl State {
 
     /// Leaving the mode: nothing typed or asked carries over.
     pub fn leave(&mut self) {
+        self.card = None;
         self.compose = None;
         self.confirm = None;
         self.draft.clear();
@@ -259,6 +336,14 @@ impl State {
             Some(Compose::Wrong { label, .. }) => {
                 format!("what was wrong with {label}? (optional)")
             }
+            None if self.card.is_some() => match self
+                .card_item()
+                .map_or(0, |i| i.suggested_answers.len().min(9))
+            {
+                0 => "your answer".into(),
+                1 => "your answer, or 1".into(),
+                n => format!("your answer, or 1-{n}"),
+            },
             None => "r to reply to the selected item · ? for keys".into(),
         }
     }
@@ -267,6 +352,142 @@ impl State {
     pub fn composing(&self) -> bool {
         self.compose.is_some()
     }
+
+    /// Whether the input line takes text: a reply or note from the list, or the card's reply
+    /// line.
+    pub fn replying(&self) -> bool {
+        self.compose.is_some() || self.card.is_some()
+    }
+
+    /// Whether the owner has something typed that a late question must not take over.
+    fn typed_over(&self) -> bool {
+        self.compose.is_some() || (self.card.is_some() && !self.draft.is_empty())
+    }
+
+    /// Whether an item card is open.
+    pub fn card_open(&self) -> bool {
+        self.card.is_some()
+    }
+
+    /// The card's item as the lists have it now, with what the card's own fetch adds (the live
+    /// question of an item whose text isn't kept). `None` once the item is no longer listed:
+    /// answered, dismissed or replaced.
+    fn card_item(&self) -> Option<AItem> {
+        let card = self.card.as_ref()?;
+        let Some(ov) = &self.overview else {
+            return card.fetched.clone();
+        };
+        let mut item = ov
+            .needs_you
+            .iter()
+            .chain(&ov.to_check)
+            .chain(&ov.handled)
+            .find(|i| i.id == card.id)?
+            .clone();
+        if let Some(f) = &card.fetched {
+            if item.question.is_none() {
+                item.question.clone_from(&f.question);
+            }
+            if item.suggested_answers.is_empty() {
+                item.suggested_answers.clone_from(&f.suggested_answers);
+            }
+            if item.reason.is_empty() {
+                item.reason.clone_from(&f.reason);
+            }
+            if item.reply.is_none() {
+                item.reply.clone_from(&f.reply);
+            }
+        }
+        Some(item)
+    }
+
+    /// What the card's footer says: its keys, with `u`/`w` only for a reply that was sent.
+    pub fn card_hint(&self) -> Option<String> {
+        self.card.as_ref()?;
+        let item = self.card_item();
+        if !self.draft.is_empty() || self.card.as_ref().is_some_and(|c| c.typing) {
+            return Some("enter to send · esc to clear the reply".into());
+        }
+        let mut keys = Vec::new();
+        if let Some(i) = &item {
+            match i.suggested_answers.len().min(9) {
+                0 => {}
+                1 => keys.push("1 fill".to_owned()),
+                n => keys.push(format!("1-{n} fill")),
+            }
+        }
+        keys.push("enter send".into());
+        keys.push("r write".into());
+        keys.push("o open".into());
+        let driving = item
+            .as_ref()
+            .is_some_and(|i| self.driving.contains(&i.session_id));
+        keys.push(
+            if driving {
+                "t hand back"
+            } else {
+                "t take over"
+            }
+            .into(),
+        );
+        if item.as_ref().is_some_and(sent_and_open) {
+            keys.push("u undo".into());
+            keys.push("w wrong".into());
+        }
+        keys.push("esc back".into());
+        Some(keys.join(" · "))
+    }
+}
+
+/// A reply the assistant sent, at a level that sends, that has not been undone: the card
+/// offers `u` and `w` for it.
+fn sent_and_open(i: &AItem) -> bool {
+    SENT_KINDS.contains(&i.kind.as_str())
+        && i.level.sends()
+        && i.resolution.as_deref() != Some("undone")
+}
+
+/// What happens if the owner leaves the item alone, by the kind of stall (fixed words: the
+/// judge says nothing of it).
+fn consequence(stall: &str) -> &'static str {
+    match stall {
+        "offer" => "nothing more happens",
+        "loose_ends" => "the loose ends stay open",
+        _ => "the session waits",
+    }
+}
+
+/// `text` broken into lines of at most `width` characters at spaces (a longer word is cut);
+/// each line break of `text` starts a new line.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let mut rest: Vec<char> = word.chars().collect();
+            while rest.len() > width {
+                if !line.is_empty() {
+                    out.push(std::mem::take(&mut line));
+                }
+                out.push(rest.drain(..width).collect());
+            }
+            let word: String = rest.into_iter().collect();
+            let used = line.chars().count();
+            if used == 0 {
+                line = word;
+            } else if used + 1 + word.chars().count() <= width {
+                line.push(' ');
+                line.push_str(&word);
+            } else {
+                out.push(std::mem::replace(&mut line, word));
+            }
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    out
 }
 
 /// The part of a 409 that says why, when sending with `force` would get past it ("the session
@@ -480,7 +701,32 @@ impl App {
         st.sel = keys.get(at).cloned();
     }
 
+    /// What to fetch for the card that was just opened, once: the item as the server has it now
+    /// (a live question for one whose text isn't kept) and its session's latest activity.
+    pub fn assistant_card_wanted(&mut self) -> Option<CardRequest> {
+        let item = self.assistant.card_item()?;
+        let card = self.assistant.card.as_mut().filter(|c| !c.requested)?;
+        card.requested = true;
+        Some(CardRequest {
+            id: item.id,
+            session_id: item.session_id,
+            profile: Some(item.profile).filter(|p| !p.is_empty()),
+        })
+    }
+
+    /// The card's own fetch landed; one for a card since closed or replaced is dropped.
+    pub fn assistant_card_loaded(&mut self, f: CardFetched) {
+        if let Some(card) = self.assistant.card.as_mut().filter(|c| c.id == f.id) {
+            card.fetched = f.item;
+            card.recent = f.recent;
+        }
+    }
+
     pub(super) fn assistant_step(&mut self, delta: isize) {
+        if self.assistant.card.is_some() {
+            // The wheel and page keys have nothing to move under a card.
+            return;
+        }
         let n = self.assistant_rows().len();
         let st = &mut self.assistant;
         st.idx = (st.idx as isize + delta).clamp(0, n as isize - 1) as usize;
@@ -585,13 +831,13 @@ impl App {
     }
 
     /// The server refused an answer in a way `force` gets past. The reply arrives late, so it
-    /// only asks (`y` sends anyway) when the owner is in the mode with nothing being typed and
-    /// no earlier question open; otherwise it is an error naming the item, and the owner
+    /// only asks (`y` sends anyway) when the owner is in the mode with nothing being typed (on
+    /// the list or on a card) and no earlier question open; otherwise it is an error naming the item, and the owner
     /// answers again from the mode.
     pub fn assistant_conflict(&mut self, id: i64, text: String, reason: String, now: Instant) {
         let label = self.assistant_label(id);
         let st = &self.assistant;
-        if self.mode != ViewMode::Assistant || st.composing() || st.confirming() {
+        if self.mode != ViewMode::Assistant || st.typed_over() || st.confirming() {
             self.set_status(
                 format!("{label}: {reason}. Answer it again from the Assistant mode (ctrl+s)"),
                 true,
@@ -730,6 +976,9 @@ impl App {
         if self.assistant.compose.is_some() {
             return self.compose_key(key, now);
         }
+        if self.assistant.card.is_some() {
+            return self.card_key(key, now);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -756,8 +1005,8 @@ impl App {
             KeyCode::PageDown => self.assistant_step(self.page as isize),
             KeyCode::Home => self.assistant_step(isize::MIN / 2),
             KeyCode::End => self.assistant_step(isize::MAX / 2),
-            KeyCode::Enter | KeyCode::Right | KeyCode::Left => {
-                if self.assistant.sel == Some(Sel::Handled) {
+            KeyCode::Enter | KeyCode::Right | KeyCode::Left => match self.assistant.sel.clone() {
+                Some(Sel::Handled) => {
                     self.assistant.handled_open = match key.code {
                         KeyCode::Left => false,
                         KeyCode::Right => true,
@@ -765,7 +1014,13 @@ impl App {
                     };
                     self.assistant_fix();
                 }
-            }
+                Some(Sel::Item(id)) if key.code == KeyCode::Enter => {
+                    self.assistant.draft.clear();
+                    self.assistant.card = Some(Card::new(id));
+                    self.help = false;
+                }
+                _ => {}
+            },
             KeyCode::Char('p') if !shift => self.cycle_profile(),
             KeyCode::Char('P' | 'p') => {
                 return Action::AssistantPause(!self.assistant_paused());
@@ -783,6 +1038,119 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+
+    /// Keys on the item card. With the reply line empty, `1`-`9` (an answer that exists), `r`,
+    /// `o`, `t` and, for a sent reply, `u` and `w` are commands; anything else starts the reply.
+    /// Once the line has text (or after `r`) every key is text, so a reply can be anything.
+    fn card_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && key.code == KeyCode::Char('s') {
+            self.switch_view();
+            return Action::None;
+        }
+        if let Some(a) = self.newline_or_paste(key) {
+            return a;
+        }
+        if self.arrow_in_text(key) {
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Esc if self.help => self.help = false,
+            // A typed reply is not lost by one key: the first esc clears it, the next leaves.
+            KeyCode::Esc if !self.assistant.draft.is_empty() => {
+                self.assistant.draft.clear();
+                self.card_typing(false);
+            }
+            KeyCode::Esc => {
+                self.assistant.card = None;
+                self.assistant.draft.clear();
+            }
+            KeyCode::Enter => return self.card_send(now),
+            KeyCode::Char('?') if self.card_fresh() => self.help = !self.help,
+            KeyCode::Char(c) if !ctrl && !alt => {
+                if let Some(a) = self.card_command(c, now) {
+                    return a;
+                }
+                return self.edit_key(key).unwrap_or(Action::None);
+            }
+            _ => return self.edit_key(key).unwrap_or(Action::None),
+        }
+        Action::None
+    }
+
+    fn card_typing(&mut self, on: bool) {
+        if let Some(c) = self.assistant.card.as_mut() {
+            c.typing = on;
+        }
+    }
+
+    /// Whether the reply line is empty and not being written: letters are commands.
+    fn card_fresh(&self) -> bool {
+        self.assistant.draft.is_empty() && self.assistant.card.as_ref().is_some_and(|c| !c.typing)
+    }
+
+    /// `enter` on the card: send the reply line.
+    fn card_send(&mut self, now: Instant) -> Action {
+        let Some(id) = self.assistant.card.as_ref().map(|c| c.id) else {
+            return Action::None;
+        };
+        let text = self.assistant.draft.text.trim().to_owned();
+        if text.is_empty() {
+            self.set_status("write the answer first, or press its number", true, now);
+            return Action::None;
+        }
+        if self.assistant.card_item().is_none() {
+            self.set_status("this item is no longer open: esc to go back", true, now);
+            return Action::None;
+        }
+        self.assistant.draft.clear();
+        self.card_typing(false);
+        Action::AssistantAnswer {
+            id,
+            text,
+            force: false,
+        }
+    }
+
+    /// A command key on the card; `None` when `c` is text for the reply line.
+    fn card_command(&mut self, c: char, now: Instant) -> Option<Action> {
+        let item = self.assistant.card_item();
+        let typing = self.assistant.card.as_ref().is_none_or(|card| card.typing);
+        let fresh = self.card_fresh();
+        let digit = c.to_digit(10).filter(|d| (1..=9).contains(d));
+        if let (Some(d), Some(i)) = (digit, &item) {
+            // A number fills the line with that answer (it isn't sent), and swaps one filled
+            // earlier and left as it was.
+            let unedited = !typing && i.suggested_answers.contains(&self.assistant.draft.text);
+            if fresh || unedited {
+                let answer = i.suggested_answers.get(d as usize - 1)?;
+                self.assistant.draft.set(answer);
+                return Some(Action::None);
+            }
+        }
+        if !fresh {
+            return None;
+        }
+        let i = item?;
+        match c {
+            'r' => {
+                self.card_typing(true);
+                Some(Action::None)
+            }
+            'o' => Some(self.open_session(&i.session_id, now)),
+            't' => Some(self.drive_session(&i.session_id)),
+            'u' if sent_and_open(&i) => Some(Action::AssistantUndo(i.id)),
+            'w' if sent_and_open(&i) => {
+                self.assistant.compose = Some(Compose::Wrong {
+                    id: i.id,
+                    label: item_label(&i),
+                });
+                Some(Action::None)
+            }
+            _ => None,
+        }
     }
 
     /// Whether keys that act at once are ignored now (see [`DISPLACED_FOR`]); says so when so.
@@ -864,11 +1232,17 @@ impl App {
             self.set_status("pick an item first", true, now);
             return Action::None;
         };
+        let session = i.session_id.clone();
+        self.open_session(&session, now)
+    }
+
+    /// Attach to a session (the full-screen view), when it is online.
+    fn open_session(&mut self, session_id: &str, now: Instant) -> Action {
         match self
             .snap
             .sessions
             .iter()
-            .find(|s| s.info.session_id == i.session_id)
+            .find(|s| s.info.session_id == session_id)
         {
             Some(s) => Action::Attach(s.clone()),
             None => {
@@ -883,10 +1257,15 @@ impl App {
             self.set_status("pick an item first", true, now);
             return Action::None;
         };
-        let on = !self.assistant.driving.contains(&i.session_id);
+        let session = i.session_id.clone();
+        self.drive_session(&session)
+    }
+
+    /// Take a session over, or hand it back, as the server last said it stands.
+    fn drive_session(&mut self, session_id: &str) -> Action {
         Action::AssistantDriving {
-            session_id: i.session_id.clone(),
-            on,
+            session_id: session_id.to_owned(),
+            on: !self.assistant.driving.contains(session_id),
         }
     }
 
@@ -994,6 +1373,126 @@ impl App {
     }
 
     // -- the screen --
+
+    /// The item card's lines: header, the question and its numbered answers, the grey lines,
+    /// and the session's latest activity with the ask marked. The reply line is the bottom
+    /// input, which the layout pins.
+    pub(super) fn assistant_card_lines(&self, width: usize, now_ms: u64) -> Vec<Line<'static>> {
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let grey = Style::new().fg(GREY);
+        let room = width.saturating_sub(2).max(1);
+        let Some(card) = &self.assistant.card else {
+            return Vec::new();
+        };
+        let Some(i) = self.assistant.card_item() else {
+            let text = if self.assistant.overview.is_none() {
+                " loading…"
+            } else {
+                " This item is no longer open: it was answered, dismissed or the session moved on. esc to go back."
+            };
+            return wrap(text.trim_start(), room)
+                .into_iter()
+                .map(|l| Line::styled(format!(" {l}"), grey))
+                .collect();
+        };
+        let mut out: Vec<Line<'static>> = Vec::new();
+
+        // Header: "project · session" on the left, level · care · how long on the right.
+        let care = self
+            .assistant_project(&i.profile, &i.project)
+            .map_or(i.care, |p| p.care);
+        let how_long = age(now_ms, Some(i.created_at));
+        let when = match i.kind.as_str() {
+            "held" | "would_hold" => format!("held {how_long}"),
+            _ => format!("{how_long} ago"),
+        };
+        let right = format!(
+            "{} · {} · {when}",
+            self.assistant_level_of(&i).as_str(),
+            care.as_str()
+        );
+        let left = item_label(&i);
+        let (lw, rw) = (left.chars().count(), right.chars().count());
+        if 1 + lw + 2 + rw < width {
+            out.push(Line::from(vec![
+                Span::styled(format!(" {left}"), bold),
+                Span::raw(" ".repeat(width - 1 - lw - rw - 1)),
+                Span::styled(right, grey),
+            ]));
+        } else {
+            out.push(Line::styled(format!(" {}", truncate(&left, room)), bold));
+            out.push(Line::styled(format!(" {}", truncate(&right, room)), grey));
+        }
+        out.push(Line::styled(
+            format!(" {}", "─".repeat(room)),
+            Style::new().fg(DARK_GREY),
+        ));
+
+        // The question, and the answers it can be given.
+        match i
+            .question
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
+            Some(q) => out.extend(
+                wrap(q, room)
+                    .into_iter()
+                    .map(|l| Line::raw(format!(" {l}"))),
+            ),
+            None if !i.text_stored => out.push(Line::styled(format!(" {NOT_KEPT}"), grey)),
+            None => out.push(Line::styled(format!(" {}", stall_label(&i.stall)), grey)),
+        }
+        if !i.suggested_answers.is_empty() {
+            out.push(Line::raw(""));
+            out.extend(answer_lines(&i.suggested_answers, width));
+        }
+
+        // What it means to leave it, why it came here, what the assistant did or would have.
+        let mut notes: Vec<String> = Vec::new();
+        let open = matches!(i.kind.as_str(), "held" | "would_hold" | "would_reply");
+        if open {
+            notes.push(format!("If you don't answer: {}.", consequence(&i.stall)));
+        }
+        if !i.reason.trim().is_empty() {
+            notes.push(format!("Why it came to you: {}", one_line(&i.reason)));
+        }
+        let reply = i.reply.as_deref().map(one_line).filter(|r| !r.is_empty());
+        if let Some(r) = reply {
+            match i.kind.as_str() {
+                "would_reply" | "would_hold" => notes.push(format!("I would have said: {r}")),
+                "handled" => notes.push(format!("I answered: {r}")),
+                "guessed" => notes.push(format!("I answered (a guess): {r}")),
+                _ => {}
+            }
+        }
+        if !notes.is_empty() {
+            out.push(Line::raw(""));
+        }
+        for note in notes {
+            for (n, l) in wrap(&note, room.saturating_sub(2)).into_iter().enumerate() {
+                let indent = if n == 0 { " " } else { "   " };
+                out.push(Line::styled(format!("{indent}{l}"), grey));
+            }
+        }
+
+        // The session's latest activity, oldest first, the ask marked.
+        if !card.recent.is_empty() {
+            out.push(Line::raw(""));
+            out.push(Line::styled(" Recent", bold));
+            for a in card.recent.iter().take(CARD_RECENT).rev() {
+                let ask = a.item_id == Some(i.id);
+                let who = if a.by_owner { "you" } else { "assistant" };
+                let text = format!(" {}  {}  {}", clock(a.at), pad(who, 9), one_line(&a.text));
+                let style = if ask { Style::new() } else { grey };
+                out.push(Line::from(vec![
+                    Span::styled(if ask { "▸" } else { " " }, Style::new().fg(LAVENDER)),
+                    Span::styled(truncate(&text, width.saturating_sub(1)), style),
+                ]));
+            }
+        }
+        out
+    }
 
     /// The mode's lines and the line the cursor is on.
     pub(super) fn assistant_lines(&self, width: usize, now_ms: u64) -> (Vec<Line<'static>>, usize) {
@@ -1226,6 +1725,60 @@ enum Resolve {
     Undo,
 }
 
+/// The suggested answers as `1  text`, as many to a row as fit `width`; one too long for a row
+/// wraps under itself.
+fn answer_lines(answers: &[String], width: usize) -> Vec<Line<'static>> {
+    const INDENT: usize = 3;
+    const GAP: usize = 6;
+    let number = Style::new().fg(LAVENDER);
+    let mut out = Vec::new();
+    let mut row: Vec<Span<'static>> = Vec::new();
+    let mut used = 0;
+    let flush = |row: &mut Vec<Span<'static>>, used: &mut usize, out: &mut Vec<Line<'static>>| {
+        if !row.is_empty() {
+            let mut spans = vec![Span::raw(" ".repeat(INDENT))];
+            spans.append(row);
+            out.push(Line::from(spans));
+        }
+        *used = 0;
+    };
+    for (n, answer) in answers.iter().take(9).enumerate() {
+        let text = one_line(answer);
+        let size = 3 + text.chars().count();
+        if INDENT + size > width {
+            flush(&mut row, &mut used, &mut out);
+            for (k, l) in wrap(&text, width.saturating_sub(INDENT + 3))
+                .into_iter()
+                .enumerate()
+            {
+                let head = if k == 0 {
+                    Span::styled(format!("{}  ", n + 1), number)
+                } else {
+                    Span::raw("   ")
+                };
+                out.push(Line::from(vec![
+                    Span::raw(" ".repeat(INDENT)),
+                    head,
+                    Span::raw(l),
+                ]));
+            }
+            continue;
+        }
+        if !row.is_empty() && INDENT + used + GAP + size > width {
+            flush(&mut row, &mut used, &mut out);
+        }
+        if !row.is_empty() {
+            row.push(Span::raw(" ".repeat(GAP)));
+            used += GAP;
+        }
+        row.push(Span::styled(format!("{}  ", n + 1), number));
+        row.push(Span::raw(text));
+        used += size;
+    }
+    flush(&mut row, &mut used, &mut out);
+    out
+}
+
 fn item_label(i: &AItem) -> String {
     if i.project.is_empty() {
         i.name.clone()
@@ -1248,7 +1801,7 @@ pub fn help_cells() -> [&'static str; 16] {
         "w to say it was wrong",
         "P to pause / resume all",
         "p to switch profiles",
-        "enter to open Handled",
+        "enter to open an item",
         "ctrl+s to switch views",
         "esc to go back",
         "↑/↓ to move",
