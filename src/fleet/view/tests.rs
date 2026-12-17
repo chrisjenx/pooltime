@@ -2890,4 +2890,290 @@ mod assistant {
         assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
         assert!(screen(&a, 120, 34).contains("Projects"));
     }
+
+    // ---- the card: fix round 1 ----
+
+    /// A card on a handled item the server has already resolved.
+    fn resolved_card() -> App {
+        let item = card_item(5, "handled", |v| {
+            v["level"] = json!("safe");
+            v["reply"] = json!("Run it now");
+            v["resolution"] = json!("answered");
+        });
+        let mut a = card_app_with(vec![], vec![], vec![item]);
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        a
+    }
+
+    #[test]
+    fn enter_on_a_resolved_item_keeps_the_reply_and_sends_nothing() {
+        let mut a = resolved_card();
+        assert!(screen(&a, 120, 34).contains("OK to run it?"), "on the card");
+        type_text(&mut a, "hello there");
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(
+            a.assistant.draft.text, "hello there",
+            "the words are still there"
+        );
+        let st = a.status_now(Instant::now()).expect("said why");
+        assert!(
+            st.error && st.text.contains("already resolved"),
+            "{}",
+            st.text
+        );
+    }
+
+    #[test]
+    fn enter_after_the_item_was_resolved_elsewhere_keeps_the_reply() {
+        let now = Instant::now();
+        // Resolved elsewhere and now listed as handled with its resolution.
+        let mut a = card_app();
+        type_text(&mut a, "use region B");
+        let done = card_item(1, "handled", |v| {
+            v["level"] = json!("safe");
+            v["resolution"] = json!("answered");
+        });
+        load(&mut a, overview(vec![], vec![], vec![done]), vec![]);
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(a.assistant.draft.text, "use region B");
+        assert!(a.status_now(now).is_some_and(|s| s.error));
+        // Or gone from the lists altogether.
+        let mut a = card_app();
+        type_text(&mut a, "use region B");
+        load(&mut a, overview(vec![], vec![], vec![]), vec![]);
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(a.assistant.draft.text, "use region B");
+        assert!(a.status_now(now).is_some_and(|s| s.error));
+    }
+
+    #[test]
+    fn a_refused_answer_puts_the_words_back() {
+        use super::super::{answer_failed, Msg};
+        // A refusal that is no question comes as the error and then the words.
+        let e = refused(409, "that item is already resolved");
+        let mut msgs = answer_failed(1, "Run it now".into(), false, &e);
+        assert!(matches!(
+            msgs.remove(0),
+            Msg::Done { error: true, text, .. } if text.contains("already resolved")
+        ));
+        let Msg::AssistantRestore { id, text } = msgs.remove(0) else {
+            panic!("the words come back");
+        };
+        assert_eq!((id, text.as_str()), (1, "Run it now"));
+        assert!(msgs.is_empty());
+        // A question keeps the words in the question instead.
+        let moved = "the session has moved on: send with \"force\": true to answer anyway";
+        let msgs = answer_failed(1, "Run it now".into(), false, &refused(409, moved));
+        assert!(matches!(msgs.as_slice(), [Msg::AssistantConflict { .. }]));
+
+        // On the card the words return to the reply line...
+        let mut a = card_app();
+        ch(&mut a, '1');
+        assert!(matches!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer { .. }
+        ));
+        assert!(a.assistant.draft.is_empty());
+        a.assistant_restore(1, "Run it now".into());
+        assert_eq!(a.assistant.draft.text, "Run it now");
+        assert!(screen(&a, 120, 34).contains("❯ Run it now"));
+        // ...unless something else is typed by then, or another card is open.
+        a.assistant_restore(1, "late".into());
+        assert_eq!(a.assistant.draft.text, "Run it now", "typed text wins");
+        let mut other = card_app();
+        other.assistant_restore(2, "not this card's".into());
+        assert!(other.assistant.draft.is_empty());
+
+        // From the list, the reply is back in its box.
+        let mut a = mode_app();
+        ch(&mut a, 'r');
+        type_text(&mut a, "use region B");
+        assert!(matches!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer { id: 1, .. }
+        ));
+        assert!(!a.assistant.composing() && a.assistant.draft.is_empty());
+        a.assistant_restore(1, "use region B".into());
+        assert!(a.assistant.composing());
+        assert_eq!(a.assistant.draft.text, "use region B");
+        assert!(screen(&a, 120, 30).contains("use region B"));
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "use region B".into(),
+                force: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_late_409_for_another_item_while_a_card_is_open_is_an_error_not_a_question() {
+        let mut a = card_app();
+        let now = Instant::now();
+        a.assistant_conflict(
+            2,
+            "elsewhere".into(),
+            "the session has moved on".into(),
+            now,
+        );
+        assert!(!a.assistant.confirming());
+        let st = a.status_now(now).expect("said so");
+        assert!(
+            st.error && st.text.contains("the session has moved on"),
+            "{}",
+            st.text
+        );
+        // For the card's own item it asks, and the question shows the words it would send.
+        a.assistant_conflict(
+            1,
+            "Run it now".into(),
+            "the session has moved on".into(),
+            now,
+        );
+        assert!(a.assistant.confirming());
+        let foot = lines_of(&a, 160, 34).pop().unwrap();
+        assert!(
+            foot.contains("\"Run it now\"") && foot.contains("y to send anyway"),
+            "{foot}"
+        );
+        // A long answer is cut to fit the line, the question still readable.
+        ch(&mut a, 'n');
+        let long = "x".repeat(300);
+        a.assistant_conflict(1, long, "the session has moved on".into(), now);
+        let foot = lines_of(&a, 160, 34).pop().unwrap();
+        assert!(
+            foot.contains('…') && foot.contains("y to send anyway"),
+            "{foot}"
+        );
+        assert!(foot.chars().count() <= 160);
+    }
+
+    /// The card opened on a short terminal, with a long history under it.
+    fn tall_card() -> App {
+        use crate::fleet::view::assistant::Act;
+        let mut a = card_app();
+        let recent = (0..5)
+            .map(|n| Act {
+                at: NOW - (n + 1) * 60_000,
+                text: format!("history line {n}"),
+                item_id: (n == 0).then_some(1),
+                by_owner: false,
+            })
+            .collect();
+        a.assistant_card_loaded(CardFetched {
+            id: 1,
+            item: None,
+            recent,
+        });
+        a.width = 60;
+        a.page = crate::fleet::view::ui::hit(
+            &a,
+            ratatui::layout::Rect::new(0, 0, 60, 17),
+            Instant::now(),
+            NOW,
+        )
+        .list_rows()
+        .saturating_sub(1)
+        .max(1);
+        a
+    }
+
+    #[test]
+    fn page_keys_scroll_the_card_and_the_reply_line_stays_put() {
+        let mut a = tall_card();
+        let top = lines_of(&a, 60, 17);
+        assert!(top.iter().any(|l| l.contains("shop-app · checkout-v2")));
+        assert!(
+            !top.iter().any(|l| l.contains("history line 0")),
+            "the end of the card doesn't fit: {top:#?}"
+        );
+        assert_eq!(press(&mut a, KeyCode::PageDown), Action::None);
+        let first = lines_of(&a, 60, 17);
+        assert!(!first.iter().any(|l| l.contains("shop-app · checkout-v2")));
+        // To the end: the ask is there, and it stops (more presses change nothing).
+        for _ in 0..6 {
+            press(&mut a, KeyCode::PageDown);
+        }
+        let end = lines_of(&a, 60, 17);
+        assert!(end
+            .iter()
+            .any(|l| l.contains("▸") && l.contains("history line 0")));
+        press(&mut a, KeyCode::PageDown);
+        assert_eq!(lines_of(&a, 60, 17), end);
+        // The reply line (and its rule and footer) are where they were.
+        assert_eq!(row_with(&end, "❯"), row_with(&top, "❯"));
+        assert_eq!(row_with(&end, "❯"), end.len() - 3);
+        // PageUp comes back to the top.
+        for _ in 0..7 {
+            press(&mut a, KeyCode::PageUp);
+        }
+        assert_eq!(lines_of(&a, 60, 17), top);
+        // A single row at a time with the arrows; a typed reply is untouched by it.
+        type_text(&mut a, "hold");
+        press(&mut a, KeyCode::Down);
+        assert_eq!(a.assistant.card_scroll(), 1);
+        press(&mut a, KeyCode::Up);
+        assert_eq!(a.assistant.card_scroll(), 0);
+        assert_eq!(a.assistant.draft.text, "hold");
+    }
+
+    #[test]
+    fn the_mouse_wheel_scrolls_the_card_not_the_list_under_it() {
+        use crossterm::event::MouseEventKind;
+        let mut a = tall_card();
+        let now = Instant::now();
+        let wheel = |a: &mut App, kind| {
+            a.handle_mouse(kind, crate::fleet::view::app::Pointer::Nothing, now);
+        };
+        wheel(&mut a, MouseEventKind::ScrollDown);
+        assert_eq!(a.assistant.card_scroll(), 1);
+        wheel(&mut a, MouseEventKind::ScrollDown);
+        assert_eq!(a.assistant.card_scroll(), 2);
+        wheel(&mut a, MouseEventKind::ScrollUp);
+        wheel(&mut a, MouseEventKind::ScrollUp);
+        wheel(&mut a, MouseEventKind::ScrollUp);
+        assert_eq!(a.assistant.card_scroll(), 0, "not below the top");
+        // Back on the list the cursor is where the card found it.
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(1));
+    }
+
+    #[test]
+    fn esc_after_r_with_an_empty_line_ends_the_writing_and_commands_work_again() {
+        let mut a = card_app();
+        ch(&mut a, 'r');
+        ch(&mut a, 'a');
+        press(&mut a, KeyCode::Backspace);
+        assert!(a.assistant.draft.is_empty());
+        // `o` is text while writing.
+        ch(&mut a, 'o');
+        assert_eq!(a.assistant.draft.text, "o");
+        press(&mut a, KeyCode::Backspace);
+        // The first esc ends the writing; the card stays.
+        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
+        assert!(screen(&a, 120, 34).contains("OK to run it?"));
+        assert!(matches!(ch(&mut a, 'o'), Action::Attach(_)));
+        // And the next leaves.
+        press(&mut a, KeyCode::Esc);
+        assert!(screen(&a, 120, 34).contains("Projects"));
+    }
+
+    #[test]
+    fn ctrl_v_on_the_card_asks_for_an_image_that_is_then_refused() {
+        let mut a = card_app();
+        type_text(&mut a, "see");
+        let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert_eq!(a.handle_key(ctrl_v, Instant::now()), Action::PasteImage);
+        a.add_image(std::path::PathBuf::from("/tmp/shot.png"), Instant::now());
+        assert_eq!(
+            a.assistant.draft.text, "see",
+            "no [Image #n] in the reply line"
+        );
+        assert!(a.input.is_empty());
+        let st = a.status_now(Instant::now()).expect("said why");
+        assert!(st.error && st.text.contains("image"), "{}", st.text);
+    }
 }

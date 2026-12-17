@@ -457,11 +457,11 @@ fn rule(width: u16) -> Line<'static> {
 }
 
 /// The hint line under the input, as Claude Code words it for each state.
-fn footer_text(app: &App, now: Instant, head: Option<&Head>) -> String {
+fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> String {
     if app.mode == ViewMode::Assistant {
         return app
             .assistant
-            .prompt()
+            .prompt(width)
             .or_else(|| app.assistant.card_hint())
             .unwrap_or_else(|| {
                 "enter card · r reply · t take over · o open · l level · c care · x dismiss · u undo · P pause all · ? help"
@@ -512,7 +512,7 @@ fn footer_text(app: &App, now: Instant, head: Option<&Head>) -> String {
     "enter to open · space to reply · ctrl+x to remove · ? for shortcuts".into()
 }
 
-fn footer(app: &App, now: Instant, head: Option<&Head>) -> Line<'static> {
+fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'static> {
     if let Some((name, machine)) = &app.opening {
         return Line::from(vec![
             Span::styled(
@@ -527,7 +527,7 @@ fn footer(app: &App, now: Instant, head: Option<&Head>) -> Line<'static> {
     }
     if app.mode == ViewMode::Assistant && app.assistant.confirming() {
         return Line::styled(
-            format!("  {}", footer_text(app, now, head)),
+            format!("  {}", footer_text(app, now, width, head)),
             Style::new().fg(AMBER),
         );
     }
@@ -542,7 +542,7 @@ fn footer(app: &App, now: Instant, head: Option<&Head>) -> Line<'static> {
     if !app.connected {
         return Line::styled("  reconnecting…", Style::new().fg(AMBER));
     }
-    Line::styled(format!("  {}", footer_text(app, now, head)), grey())
+    Line::styled(format!("  {}", footer_text(app, now, width, head)), grey())
 }
 
 /// Claude Code's shortcut table (3 rows of 4), our additions folded in where it has room.
@@ -859,7 +859,7 @@ fn place_spans(app: &App, with_project: bool) -> Vec<Span<'static>> {
 
 /// The hint row, with where a new session runs on its right while the bottom input shows.
 fn hint_row(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'static> {
-    let mut line = footer(app, now, head);
+    let mut line = footer(app, now, width, head);
     if app.peek || app.opening.is_some() || app.mode == ViewMode::Assistant {
         return line;
     }
@@ -1330,7 +1330,13 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
             } else {
                 app.assistant_lines(width, now_ms)
             };
-            let offset = scroll_offset(selected, lines.len(), a.list.height as usize);
+            let offset = if app.assistant.card_open() {
+                app.assistant
+                    .card_scroll()
+                    .min(lines.len().saturating_sub(a.list.height as usize))
+            } else {
+                scroll_offset(selected, lines.len(), a.list.height as usize)
+            };
             frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), a.list);
         }
         None => frame.render_widget(Paragraph::new(machine_lines(app, width, now_ms)), a.list),

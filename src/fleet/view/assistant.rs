@@ -276,6 +276,8 @@ struct Card {
     requested: bool,
     /// The owner said `r`: every key is text until the reply line is cleared.
     typing: bool,
+    /// How many lines of the body are scrolled off the top (short terminals).
+    scroll: usize,
 }
 
 impl Card {
@@ -286,6 +288,7 @@ impl Card {
             recent: Vec::new(),
             requested: false,
             typing: false,
+            scroll: 0,
         }
     }
 }
@@ -315,12 +318,20 @@ impl State {
     }
 
     /// What the footer says in the mode while something is being asked, if anything.
-    pub fn prompt(&self) -> Option<String> {
+    pub fn prompt(&self, width: usize) -> Option<String> {
         if let Some(c) = &self.confirm {
-            return Some(format!(
+            // The keys first, so a narrow line cuts the answer it would send, not them.
+            let base = format!(
                 "{}: {} — y to send anyway, n or esc to cancel",
                 c.label, c.reason
-            ));
+            );
+            let room = width.saturating_sub(2 + base.chars().count() + 5);
+            let said = one_line(&c.text);
+            return Some(if room >= 6 {
+                format!("{base} · \"{}\"", truncate(&said, room))
+            } else {
+                base
+            });
         }
         match &self.compose {
             Some(Compose::Reply { .. }) => Some("enter to send · esc to cancel".into()),
@@ -367,6 +378,11 @@ impl State {
     /// Whether an item card is open.
     pub fn card_open(&self) -> bool {
         self.card.is_some()
+    }
+
+    /// How far the card's body is scrolled.
+    pub fn card_scroll(&self) -> usize {
+        self.card.as_ref().map_or(0, |c| c.scroll)
     }
 
     /// The card's item as the lists have it now, with what the card's own fetch adds (the live
@@ -704,9 +720,9 @@ impl App {
     /// What to fetch for the card that was just opened, once: the item as the server has it now
     /// (a live question for one whose text isn't kept) and its session's latest activity.
     pub fn assistant_card_wanted(&mut self) -> Option<CardRequest> {
+        self.assistant.card.as_ref().filter(|c| !c.requested)?;
         let item = self.assistant.card_item()?;
-        let card = self.assistant.card.as_mut().filter(|c| !c.requested)?;
-        card.requested = true;
+        self.assistant.card.as_mut()?.requested = true;
         Some(CardRequest {
             id: item.id,
             session_id: item.session_id,
@@ -722,9 +738,21 @@ impl App {
         }
     }
 
+    /// Scroll the card's body by `delta` lines, as far as it has lines past the screen.
+    pub(super) fn card_scroll(&mut self, delta: isize) {
+        let len = self
+            .assistant_card_lines(self.width as usize, crate::util::now_ms())
+            .len();
+        let most = len.saturating_sub(self.page + 1);
+        if let Some(card) = self.assistant.card.as_mut() {
+            card.scroll = (card.scroll as isize + delta).clamp(0, most as isize) as usize;
+        }
+    }
+
     pub(super) fn assistant_step(&mut self, delta: isize) {
         if self.assistant.card.is_some() {
-            // The wheel and page keys have nothing to move under a card.
+            // Under a card the wheel scrolls its body.
+            self.card_scroll(delta);
             return;
         }
         let n = self.assistant_rows().len();
@@ -837,7 +865,9 @@ impl App {
     pub fn assistant_conflict(&mut self, id: i64, text: String, reason: String, now: Instant) {
         let label = self.assistant_label(id);
         let st = &self.assistant;
-        if self.mode != ViewMode::Assistant || st.typed_over() || st.confirming() {
+        // Over another item's card a late question would read as that card's: not asked.
+        let elsewhere = st.card.as_ref().is_some_and(|c| c.id != id);
+        if self.mode != ViewMode::Assistant || st.typed_over() || st.confirming() || elsewhere {
             self.set_status(
                 format!("{label}: {reason}. Answer it again from the Assistant mode (ctrl+s)"),
                 true,
@@ -851,6 +881,29 @@ impl App {
             text,
             reason,
         });
+    }
+
+    /// The server refused the answer `text` to item `id` for good: put it back where it was
+    /// typed (the card's reply line, or a reply from the list) when that is empty and still
+    /// there, so a refusal doesn't cost the owner their words.
+    pub fn assistant_restore(&mut self, id: i64, text: String) {
+        let label = self.assistant_label(id);
+        let st = &mut self.assistant;
+        if self.mode != ViewMode::Assistant
+            || st.confirming()
+            || st.compose.is_some()
+            || !st.draft.is_empty()
+        {
+            return;
+        }
+        match &st.card {
+            Some(card) if card.id == id => st.draft.set(&text),
+            Some(_) => {}
+            None => {
+                st.compose = Some(Compose::Reply { id, label });
+                st.draft.set(&text);
+            }
+        }
     }
 
     /// "project · session" of item `id`, as far as the fetched lists know it.
@@ -1063,10 +1116,19 @@ impl App {
                 self.assistant.draft.clear();
                 self.card_typing(false);
             }
+            // After `r` with the line emptied again, esc ends the writing first: commands work
+            // again.
+            KeyCode::Esc if self.assistant.card.as_ref().is_some_and(|c| c.typing) => {
+                self.card_typing(false);
+            }
             KeyCode::Esc => {
                 self.assistant.card = None;
                 self.assistant.draft.clear();
             }
+            KeyCode::PageUp => self.card_scroll(-(self.page as isize)),
+            KeyCode::PageDown => self.card_scroll(self.page as isize),
+            KeyCode::Up if key.modifiers.is_empty() => self.card_scroll(-1),
+            KeyCode::Down if key.modifiers.is_empty() => self.card_scroll(1),
             KeyCode::Enter => return self.card_send(now),
             KeyCode::Char('?') if self.card_fresh() => self.help = !self.help,
             KeyCode::Char(c) if !ctrl && !alt => {
@@ -1101,9 +1163,17 @@ impl App {
             self.set_status("write the answer first, or press its number", true, now);
             return Action::None;
         }
-        if self.assistant.card_item().is_none() {
-            self.set_status("this item is no longer open: esc to go back", true, now);
-            return Action::None;
+        // Nothing is sent, and nothing typed is lost, for an item the server would refuse.
+        match self.assistant.card_item() {
+            None => {
+                self.set_status("this item is no longer open: esc to go back", true, now);
+                return Action::None;
+            }
+            Some(i) if i.resolution.is_some() => {
+                self.set_status("already resolved: nothing sent", true, now);
+                return Action::None;
+            }
+            Some(_) => {}
         }
         self.assistant.draft.clear();
         self.card_typing(false);

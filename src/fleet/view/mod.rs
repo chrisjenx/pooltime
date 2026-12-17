@@ -81,6 +81,11 @@ enum Msg {
     },
     /// The assistant's data, or why it could not be fetched.
     Assistant(Result<assistant::Fetched, String>),
+    /// The server refused this answer for good: the words go back where they were typed.
+    AssistantRestore {
+        id: i64,
+        text: String,
+    },
     /// What an open item card asked for.
     AssistantCard(assistant::CardFetched),
     /// The server wants the owner's say before sending this answer anyway.
@@ -486,15 +491,17 @@ fn ui_loop(
             Action::AssistantAnswer { id, text, force } => {
                 let (c, tx) = (client.clone(), tx.clone());
                 rt.spawn(async move {
-                    let msg = match c.assistant_answer(id, &text, force).await {
-                        Ok(_) => Msg::Done {
+                    let msgs = match c.assistant_answer(id, &text, force).await {
+                        Ok(_) => vec![Msg::Done {
                             text: "answer sent".into(),
                             error: false,
                             open: None,
-                        },
-                        Err(e) => answer_refused(id, text, force, &e),
+                        }],
+                        Err(e) => answer_failed(id, text, force, &e),
                     };
-                    let _ = tx.send(msg);
+                    for msg in msgs {
+                        let _ = tx.send(msg);
+                    }
                 });
             }
             Action::AssistantSetting { scope, level, care } => {
@@ -803,6 +810,16 @@ fn answer_refused(id: i64, text: String, force: bool, e: &anyhow::Error) -> Msg 
     }
 }
 
+/// What an answer that did not go through becomes: [`answer_refused`], and, when that is an
+/// error rather than a question, the words put back on the line they were typed on.
+fn answer_failed(id: i64, text: String, force: bool, e: &anyhow::Error) -> Vec<Msg> {
+    let msg = answer_refused(id, text.clone(), force, e);
+    match msg {
+        Msg::Done { .. } => vec![msg, Msg::AssistantRestore { id, text }],
+        _ => vec![msg],
+    }
+}
+
 /// Run an assistant action; its answer is `ok` (shown) or an error that says what could not be
 /// done and why, in the server's words.
 fn spawn_assistant<F, Fut>(
@@ -915,6 +932,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::Assistant(Ok(fetched)) => app.assistant_loaded(fetched),
             Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
             Msg::AssistantCard(fetched) => app.assistant_card_loaded(fetched),
+            Msg::AssistantRestore { id, text } => app.assistant_restore(id, text),
             Msg::AssistantConflict { id, text, reason } => {
                 app.assistant_conflict(id, text, reason, now);
             }

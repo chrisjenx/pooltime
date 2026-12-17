@@ -943,7 +943,7 @@ bottom input is its reply line. `1`-`9` fill the line with that answer without s
 what is on it (a 409 asks `y`/`n`/`esc` as in the list), `o` opens the session, `t` takes it over or hands it
 back, and `u` / `w` appear for a reply the assistant sent at `safe` or `autopilot`. `r` starts a reply that
 begins with a command key. `esc` clears a typed reply first, and the next `esc` goes back to the list with
-the cursor where it was. A profile that keeps no text shows "(text isn't kept for this profile)" in place of
+the cursor where it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card on a short terminal (the reply line stays put). If the server refuses a reply, the words come back on the line. A profile that keeps no text shows "(text isn't kept for this profile)" in place of
 what it doesn't have (the live question, when the session still shows it).
 
 The same from the command line, for a script or a quick change:
