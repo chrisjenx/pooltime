@@ -154,18 +154,24 @@ struct Survey {
 }
 
 impl Survey {
-    /// The open held and would-hold items of `sid` that `pick` keeps.
+    /// The open items of `sid` that are about a stall (held, would-hold and would-reply) and that
+    /// `pick` keeps: what a stall that cleared closes.
     fn held_of(&self, sid: &str, pick: impl Fn(&Item) -> bool) -> Vec<Item> {
         self.open
             .iter()
-            .filter(|i| {
-                i.session_id == sid
-                    && matches!(i.kind, ItemKind::Held | ItemKind::WouldHold)
-                    && pick(i)
-            })
+            .filter(|i| i.session_id == sid && about_a_stall(i.kind) && pick(i))
             .cloned()
             .collect()
     }
+}
+
+/// An item about a stall that is still there or not: held, would-hold and would-reply (a sent
+/// reply is its own record and stays).
+fn about_a_stall(kind: ItemKind) -> bool {
+    matches!(
+        kind,
+        ItemKind::Held | ItemKind::WouldHold | ItemKind::WouldReply
+    )
 }
 
 /// How a session's job ended, for when to look at it again.
@@ -337,7 +343,7 @@ impl Supervisor {
                 .open
                 .iter()
                 .filter(|i| {
-                    matches!(i.kind, ItemKind::Held | ItemKind::WouldHold)
+                    about_a_stall(i.kind)
                         && !present.contains(&i.session_id)
                         && survey.online.contains(&i.machine)
                 })
@@ -546,23 +552,15 @@ impl Supervisor {
             tracing::info!(count = closed, "assistant: stalls resolved without you");
             self.a.changed();
         }
-        let stalled: HashSet<&str> = survey
-            .rows
+        // One per session: its open items are all about the one stall it stands at.
+        let waiting: BTreeSet<(&str, &str)> = open
             .iter()
-            .filter(|r| stall::suspect(&r.session).is_some())
-            .map(|r| r.session.info.session_id.as_str())
+            .filter(|i| i.waits())
+            .map(|i| (i.profile.as_str(), i.session_id.as_str()))
             .collect();
         let mut needs_you: BTreeMap<String, u32> = BTreeMap::new();
-        for i in &open {
-            let waits = match i.kind {
-                ItemKind::Held | ItemKind::WouldHold => true,
-                // "I would have said …" while the session still waits for an answer.
-                ItemKind::WouldReply => stalled.contains(i.session_id.as_str()),
-                ItemKind::Handled | ItemKind::Guessed => false,
-            };
-            if waits {
-                *needs_you.entry(i.profile.clone()).or_default() += 1;
-            }
+        for (profile, _) in waiting {
+            *needs_you.entry(profile.to_string()).or_default() += 1;
         }
         let levels = survey
             .rows
@@ -782,6 +780,8 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         return End::Cleared;
     };
     let fp = stall::fingerprint_for(&job.session, &peek, stall);
+    // What it would have said to an earlier stall no longer stands.
+    rec.moved_on_from(&fp).await;
     let now = now_ms();
     let replied = a.owner_replied_at(job.sid());
     if !a.owner_quiet(peek.last_user_at, replied, now) {
@@ -1234,15 +1234,29 @@ impl Recorder<'_> {
         End::Settled
     }
 
-    /// Close the session's open held and would-hold items: its stall is gone.
+    /// Close the session's open held, would-hold and would-reply items: its stall is gone.
     async fn sweep(&self) {
+        self.close_where(|_| true).await;
+    }
+
+    /// Close the session's open would-replies made for a stall other than `fp`: the session
+    /// moved on from it (an owner who answered through a view had it compared first).
+    async fn moved_on_from(&self, fp: &str) {
+        let fp = fp.to_string();
+        self.close_where(move |i| i.kind == ItemKind::WouldReply && i.fingerprint != fp)
+            .await;
+    }
+
+    /// Close the session's open items about a stall that `pick` keeps.
+    async fn close_where(&self, pick: impl Fn(&Item) -> bool + Send + 'static) {
         let sid = self.job.sid().to_string();
         let store_text = self.job.policy.store_text;
         let now = now_ms();
         let closed = db(self.a, move |st| {
             let mut closed = 0;
             for item in st.open_items_for_session(&sid)? {
-                if matches!(item.kind, ItemKind::Held | ItemKind::WouldHold)
+                if about_a_stall(item.kind)
+                    && pick(&item)
                     && resolve_without_you(st, &item, store_text, now)?
                 {
                     closed += 1;
@@ -1297,6 +1311,10 @@ impl Recorder<'_> {
         let s = &self.job.session;
         let store_text = self.job.policy.store_text;
         let now = now_ms();
+        // Loose ends that ask nothing (a PR up for review) are to check, not a question.
+        let to_check = matches!(d.kind, ItemKind::Held | ItemKind::WouldHold)
+            && self.stall == StallKind::LooseEnds
+            && d.question.as_deref().is_none_or(|q| q.trim().is_empty());
         let item = Item {
             id: 0,
             profile: self.job.policy.profile.clone(),
@@ -1326,6 +1344,7 @@ impl Recorder<'_> {
             outcome: None,
             safe_would_send: d.safe_would_send,
             owner_always_ask: None,
+            to_check,
         };
         let text = (!store_text).then(|| ItemText {
             name: item.name.clone(),
@@ -1341,14 +1360,13 @@ impl Recorder<'_> {
         let (label, line) = activity_of(&item);
         let (kind, level) = (item.kind, item.level);
         // A new held item at `safe` or above is the push that needs the owner (the generic one
-        // was deferred); a watch or shadow item never is.
-        let pushes = kind == ItemKind::Held && level.sends();
+        // was deferred); a watch or shadow item never is, nor one only to check.
+        let pushes = kind == ItemKind::Held && level.sends() && !item.to_check;
         let stored = db(self.a, move |st| {
-            // A new stall of this session replaces what was held for its earlier one.
+            // The session's newest stall replaces what was held, or would have been said, for
+            // an earlier one: one item per session stands for where it is now.
             for old in st.open_items_for_session(&item.session_id)? {
-                if matches!(old.kind, ItemKind::Held | ItemKind::WouldHold)
-                    && old.fingerprint != item.fingerprint
-                {
+                if about_a_stall(old.kind) {
                     resolve_without_you(st, &old, store_text, now)?;
                 }
             }
@@ -2539,7 +2557,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sweep_leaves_open_would_reply_items_open() {
+    async fn a_would_reply_closes_when_its_session_moves_on() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet_in(d.path(), on());
         level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
@@ -2560,6 +2578,7 @@ mod tests {
         let items = open(&state);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, ItemKind::WouldReply);
+        assert_eq!(a(&state).brief().needs_you, 1);
         report_default(
             &state,
             vec![session(
@@ -2572,9 +2591,114 @@ mod tests {
         );
         run(&mut sup, &state).await;
         let item = a(&state).store().item(items[0].id).unwrap().unwrap();
-        assert_eq!(item.resolution, None, "would-reply stays for To check");
-        // No longer stuck, so no longer waiting on the owner.
+        assert_eq!(
+            item.resolution,
+            Some(Resolution::ResolvedWithoutYou),
+            "a stale would-reply no longer lingers"
+        );
+        assert_eq!(item.outcome, None);
         assert_eq!(a(&state).brief().needs_you, 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_stall_closes_the_earlier_would_reply_and_counts_once() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let _f = fake(
+            &state,
+            "m1",
+            growing(
+                &[REGION, &["Which zone?"]],
+                judged(verdict(Verdict::Reply, Confidence::High, Some("B"))),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let first = open(&state);
+        assert_eq!(first.len(), 1);
+        // The session asks something else: a new stall, judged again.
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which zone?")],
+        );
+        run(&mut sup, &state).await;
+        let now = open(&state);
+        assert_eq!(now.len(), 1, "{now:?}");
+        assert_ne!(now[0].id, first[0].id);
+        assert_eq!(
+            a(&state)
+                .store()
+                .item(first[0].id)
+                .unwrap()
+                .unwrap()
+                .resolution,
+            Some(Resolution::ResolvedWithoutYou)
+        );
+        assert_eq!(a(&state).brief().needs_you, 1);
+    }
+
+    #[tokio::test]
+    async fn a_done_session_ending_on_an_offer_at_shadow_still_needs_you() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        report_default(&state, vec![done("s1", "o/shop")]);
+        let _f = fake(
+            &state,
+            "m1",
+            answers(OFFERED, low_risk(StallKind::Offer, "Yes, add it.")),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let items = open(&state);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (items[0].kind, items[0].stall),
+            (ItemKind::WouldReply, StallKind::Offer)
+        );
+        // Fleet state shows no stall, but the offer it would have answered still waits.
+        assert_eq!(a(&state).brief().needs_you, 1);
+        run(&mut sup, &state).await;
+        assert_eq!(a(&state).brief().needs_you, 1);
+    }
+
+    #[tokio::test]
+    async fn loose_ends_at_watch_are_to_check_unless_they_ask_something() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        let with_pr = |id: &str| {
+            let mut s = done(id, "o/shop");
+            s.prs = vec![crate::fleet::proto::PrInfo {
+                number: 7,
+                state: "open".into(),
+                ..Default::default()
+            }];
+            s
+        };
+        report_default(&state, vec![with_pr("s1"), with_pr("s2")]);
+        let _f = fake(&state, "m1", |c| match c {
+            Command::Peek { session_id, .. } if session_id == "s1" => {
+                peeked(&["The PR is up for review."])
+            }
+            Command::Peek { .. } => peeked(&[
+                "Which branch name do you want for the follow-up? The PR is up for review.",
+            ]),
+            _ => ok(),
+        });
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let items = open(&state);
+        assert_eq!(items.len(), 2, "{items:?}");
+        let of = |sid: &str| items.iter().find(|i| i.session_id == sid).unwrap();
+        assert_eq!(of("s1").stall, StallKind::LooseEnds);
+        assert!(of("s1").to_check, "a PR ready for review is not a question");
+        assert!(!of("s2").to_check, "one that asks something is");
+        assert_eq!(a(&state).brief().needs_you, 1);
     }
 
     #[tokio::test]
@@ -2804,6 +2928,8 @@ mod tests {
             state: "open".into(),
             ..Default::default()
         }];
+        // Listed under To check, not Needs you
+        // ([`loose_ends_at_watch_are_to_check_unless_they_ask_something`]).
         let loose = listed_at_watch(pr, the_peek(&["PR opened."])).await;
         assert_eq!(loose, (Some(StallKind::LooseEnds), 1));
         // Done, with only its transcript to go on: offer, waiting, silent end.
@@ -3329,6 +3455,7 @@ mod tests {
             outcome: Some(outcome),
             safe_would_send: Some(true),
             owner_always_ask: Some(false),
+            to_check: false,
         }
     }
 

@@ -316,8 +316,9 @@ struct SessionLevels {
     max_level: Level,
 }
 
-/// Open items split the way the loop counts them: held and would-hold items, and a would-reply
-/// while its session still waits, need the owner; other would-replies and guesses are to check.
+/// Open items split the way the loop counts them: one item per session needs the owner, its
+/// newest that waits ([`Item::waits`]: held and would-hold items, and its open would-reply);
+/// loose ends that ask nothing, guesses not yet kept and any older waiting item are to check.
 /// Sent replies are listed under `handled` (since `since`, default the last day).
 async fn overview(
     State(state): State<Shared>,
@@ -332,21 +333,25 @@ async fn overview(
         Ok((st.paused()?, st.open_items()?, st.handled_since(since)?))
     })
     .await?;
-    let stalled: HashSet<String> = snap
-        .sessions
-        .iter()
-        .filter(|s| stall::suspect(s).is_some())
-        .map(|s| s.info.session_id.clone())
-        .collect();
     let mut needs_you = Vec::new();
     let mut to_check = Vec::new();
+    // Newest first: a session's first waiting item is the one that needs the owner.
+    let mut waiting: HashSet<String> = HashSet::new();
     for i in open.into_iter().filter(|i| kept(&filter, &i.profile)) {
         let i = with_text(&a, i);
+        if i.waits() {
+            if waiting.insert(i.session_id.clone()) {
+                needs_you.push(i);
+            } else {
+                to_check.push(i);
+            }
+            continue;
+        }
         match i.kind {
-            ItemKind::Held | ItemKind::WouldHold => needs_you.push(i),
-            ItemKind::WouldReply if stalled.contains(&i.session_id) => needs_you.push(i),
-            ItemKind::WouldReply | ItemKind::Guessed => to_check.push(i),
+            // A guess the owner kept is reviewed.
+            ItemKind::Guessed if i.outcome == Some(Outcome::Kept) => {}
             ItemKind::Handled => {}
+            _ => to_check.push(i),
         }
     }
     let handled = handled
@@ -1731,6 +1736,7 @@ mod tests {
             outcome: None,
             safe_would_send: None,
             owner_always_ask: None,
+            to_check: false,
         }
     }
 
@@ -2074,12 +2080,15 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["enabled"], true);
         assert_eq!(v["paused"], false);
+        // One item per session needs you: its newest (the loop closes the older ones; any it
+        // has not closed yet are listed to check). A would-reply waits whether or not fleet
+        // state shows the session stalled: the loop closes it once the session moves on.
         let mut needs = ids(&v["needs_you"]);
         needs.sort();
-        assert_eq!(needs, vec![held, would_hold, waiting_would]);
+        assert_eq!(needs, vec![waiting_would, later_would]);
         let mut check = ids(&v["to_check"]);
         check.sort();
-        assert_eq!(check, vec![later_would, guessed]);
+        assert_eq!(check, vec![held, would_hold, guessed]);
         let mut sent = ids(&v["handled"]);
         sent.sort();
         assert_eq!(sent, vec![guessed, handled]);
@@ -2090,6 +2099,28 @@ mod tests {
         // The item carries its text.
         let first = &v["needs_you"].as_array().unwrap()[0];
         assert_eq!(first["question"], "Which region?");
+        // Loose ends filed to check, and a guess the owner kept, are not in Needs you; the
+        // kept guess has left To check too.
+        let loose = insert(
+            &state,
+            &Item {
+                to_check: true,
+                stall: StallKind::LooseEnds,
+                ..item("default", "s3", ItemKind::Held, None, true)
+            },
+        );
+        a(&state)
+            .store()
+            .set_outcome(guessed, Outcome::Kept)
+            .unwrap();
+        let (_, v) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        let mut needs = ids(&v["needs_you"]);
+        needs.sort();
+        assert_eq!(needs, vec![waiting_would, later_would]);
+        let mut check = ids(&v["to_check"]);
+        check.sort();
+        assert_eq!(check, vec![held, would_hold, loose]);
+        assert!(stored(&state, loose).to_check);
         // `since` leaves out older sends.
         let (_, v) = send(
             &state,

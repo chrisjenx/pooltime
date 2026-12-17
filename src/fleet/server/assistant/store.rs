@@ -109,6 +109,23 @@ pub struct Item {
     /// always-ask type. `None`: not known (no compare, or an older agent).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_always_ask: Option<bool>,
+    /// A held or would-hold item that is for the owner to look at when they have a minute, not
+    /// a question waiting on them (loose ends that ask nothing, such as a PR up for review).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub to_check: bool,
+}
+
+impl Item {
+    /// Whether this open item waits on the owner (Needs you), as opposed to being there to
+    /// check. A would-reply waits while it is open: the loop closes it once its session moves
+    /// on from the stall it was made for.
+    pub fn waits(&self) -> bool {
+        match self.kind {
+            ItemKind::Held | ItemKind::WouldHold => !self.to_check,
+            ItemKind::WouldReply => true,
+            ItemKind::Handled | ItemKind::Guessed => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -175,7 +192,7 @@ pub struct AssistantStore {
 const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project, name, level, \
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
-    safe_would_send, owner_always_ask";
+    safe_would_send, owner_always_ask, to_check";
 
 /// The enum as its snake_case string.
 fn enc<T: Serialize>(v: &T) -> anyhow::Result<String> {
@@ -247,6 +264,7 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
         outcome: col_opt(row, 25)?,
         safe_would_send: row.get(26)?,
         owner_always_ask: row.get(27)?,
+        to_check: row.get(28)?,
     })
 }
 
@@ -395,6 +413,7 @@ impl AssistantStore {
         for (col, decl) in [
             ("safe_would_send", "INTEGER"),
             ("owner_always_ask", "INTEGER"),
+            ("to_check", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -444,7 +463,7 @@ impl AssistantStore {
         conn.execute(
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -475,6 +494,7 @@ impl AssistantStore {
                 item.outcome.as_ref().map(enc).transpose()?,
                 item.safe_would_send,
                 item.owner_always_ask,
+                item.to_check,
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -1022,6 +1042,7 @@ mod tests {
             outcome: None,
             safe_would_send: None,
             owner_always_ask: None,
+            to_check: false,
         }
     }
 

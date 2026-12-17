@@ -2198,6 +2198,7 @@ mod tests {
             outcome: Some(Outcome::Undone),
             safe_would_send: None,
             owner_always_ask: None,
+            to_check: false,
         }
     }
 
