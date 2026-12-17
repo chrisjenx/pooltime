@@ -575,11 +575,13 @@ impl Supervisor {
         }
     }
 
-    /// Once a day: a level suggestion per (profile, project) from 14 days of figures, logged
-    /// once ever, and pruning past the retention.
+    /// Once a day: a level suggestion per (profile, project) from the figures since its level
+    /// was set (at most 14 days), logged when it is news ([`levels::is_news`]: new, or with
+    /// materially more behind it than when last said or dismissed), and pruning past the
+    /// retention.
     async fn daily(&self, survey: &Survey) {
         let now = now_ms();
-        let mut projects: BTreeMap<(String, String), (ProfilePolicy, Level)> = BTreeMap::new();
+        let mut projects: BTreeMap<(String, String), (ProfilePolicy, Level, u64)> = BTreeMap::new();
         for r in &survey.rows {
             let project = &r.session.info.project;
             if project.is_empty() {
@@ -590,27 +592,34 @@ impl Supervisor {
                 let level = survey
                     .lookup
                     .project_level(&r.policy.profile, project, &r.policy);
-                (r.policy.clone(), level)
+                let set_at = survey.lookup.project_set_at(&r.policy.profile, project);
+                (r.policy.clone(), level, set_at)
             });
         }
         let before = now.saturating_sub(ms(self.a.cfg.retention));
         let done = db(&self.a, move |st| {
             let mut said = 0;
-            for ((profile, project), (policy, level)) in projects {
-                let since = now.saturating_sub(SUGGEST_DAYS * DAY_MS);
-                let figures = st.figures(&profile, &project, since)?;
+            for ((profile, project), (policy, level, set_at)) in projects {
+                let figures = st.figures(&profile, &project, figures_since(set_at, now))?;
                 let Some(suggestion) = levels::suggest(level, &figures) else {
                     continue;
                 };
-                let (verb, to) = match suggestion {
+                let to = match suggestion {
                     Suggestion::Raise(to) if to > policy.max_level => continue,
-                    Suggestion::Raise(to) => ("raise", to),
-                    Suggestion::Lower(to) => ("lower", to),
+                    Suggestion::Raise(to) | Suggestion::Lower(to) => to,
                 };
-                let key = format!("suggest/{profile}/{project}/{verb}/{}", to.as_str());
-                if !st.mark_once(&key)? {
+                let key = levels::note_key(&profile, &project);
+                let prev: Option<levels::Noted> =
+                    st.note(&key)?.and_then(|v| serde_json::from_str(&v).ok());
+                if !levels::is_news(prev.as_ref(), suggestion, &figures) {
                     continue;
                 }
+                let noted = levels::Noted {
+                    suggestion,
+                    basis: levels::basis(suggestion, &figures),
+                    dismissed: false,
+                };
+                st.set_note(&key, &serde_json::to_string(&noted)?)?;
                 st.log(&ActivityEntry {
                     at: now,
                     profile,
@@ -638,6 +647,12 @@ impl Supervisor {
             Err(e) => tracing::warn!(error = %e, "assistant: daily review failed"),
         }
     }
+}
+
+/// Where a project's figures start: 14 days back, or when its level was last set if that is
+/// later, so a suggestion rests only on decisions made at the level it is about.
+pub(crate) fn figures_since(set_at: u64, now: u64) -> u64 {
+    now.saturating_sub(SUGGEST_DAYS * DAY_MS).max(set_at)
 }
 
 /// The stalls only a finished session's transcript shows ([`stall::confirm`]).
@@ -1017,6 +1032,8 @@ struct Draft {
     confidence: Option<crate::fleet::proto::Confidence>,
     always_ask: bool,
     decision_key: Option<String>,
+    /// A would-reply: whether `safe` would have sent it too.
+    safe_would_send: Option<bool>,
 }
 
 impl Recorder<'_> {
@@ -1034,6 +1051,7 @@ impl Recorder<'_> {
             confidence: None,
             always_ask: self.stall == StallKind::Permission,
             decision_key: None,
+            safe_would_send: None,
         }
     }
 
@@ -1067,6 +1085,7 @@ impl Recorder<'_> {
             confidence: Some(v.confidence),
             always_ask: v.ask_type.always_ask() || self.stall == StallKind::Permission,
             decision_key: Some(v.decision_key.clone()),
+            safe_would_send: (kind == ItemKind::WouldReply).then(|| act::safe_would_send(v, care)),
             ..self.plain(level, care, "")
         })
         .await;
@@ -1305,6 +1324,8 @@ impl Recorder<'_> {
             resolution: None,
             owner_text: None,
             outcome: None,
+            safe_would_send: d.safe_would_send,
+            owner_always_ask: None,
         };
         let text = (!store_text).then(|| ItemText {
             name: item.name.clone(),
@@ -1855,6 +1876,8 @@ mod tests {
         assert_eq!(items[0].kind, ItemKind::WouldReply);
         assert_eq!(items[0].level, Level::Shadow);
         assert_eq!(items[0].reply.as_deref(), Some("Use region B."));
+        // A plain question with no rule behind it: safe would not have sent it.
+        assert_eq!(items[0].safe_would_send, Some(false));
         // The session still waits on the owner: it counts in Needs you.
         assert_eq!(a(&state).brief().needs_you, 1);
     }
@@ -3304,11 +3327,13 @@ mod tests {
             resolution: Some(Resolution::Answered),
             owner_text: None,
             outcome: Some(outcome),
+            safe_would_send: Some(true),
+            owner_always_ask: Some(false),
         }
     }
 
     #[tokio::test]
-    async fn level_suggestion_is_logged_once() {
+    async fn level_suggestion_is_logged_once_until_its_figures_grow() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet_in(d.path(), on());
         level(&state, "default", "o/homelab", Level::Shadow, Care::Normal);
@@ -3346,6 +3371,59 @@ mod tests {
         // A later day (a new loop) says nothing new.
         run(&mut Supervisor::new(a(&state).clone()), &state).await;
         assert_eq!(suggestions(&state).len(), 1);
+        // Fifteen more decisions behind it: said again.
+        for _ in 0..15 {
+            a(&state)
+                .store()
+                .insert_item(&matched_item("default", "o/homelab", Outcome::Matched))
+                .unwrap();
+        }
+        run(&mut Supervisor::new(a(&state).clone()), &state).await;
+        assert_eq!(suggestions(&state).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn figures_from_before_the_level_was_set_suggest_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        for _ in 0..15 {
+            a(&state)
+                .store()
+                .insert_item(&Item {
+                    created_at: now_ms() - 60_000,
+                    ..matched_item("default", "o/homelab", Outcome::Matched)
+                })
+                .unwrap();
+        }
+        // Set to shadow after those decisions were made (say, lowered from safe and back).
+        a(&state)
+            .store()
+            .set(
+                &Scope::Project {
+                    profile: "default".into(),
+                    project: "o/homelab".into(),
+                },
+                &Setting {
+                    level: Some(Level::Shadow),
+                    care: Some(Care::Normal),
+                    set_at: now_ms() - 1000,
+                },
+            )
+            .unwrap();
+        report_default(
+            &state,
+            vec![session(
+                "s1",
+                "default",
+                "o/homelab",
+                SessionState::Working,
+                None,
+            )],
+        );
+        let _f = fake(&state, "m1", answers(&[], ok()));
+        run(&mut Supervisor::new(a(&state).clone()), &state).await;
+        let act = a(&state).store().activity(50, None, None).unwrap();
+        assert!(act.iter().all(|e| e.kind != "suggestion"), "{act:?}");
     }
 
     #[tokio::test]

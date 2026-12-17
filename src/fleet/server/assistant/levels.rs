@@ -1,11 +1,12 @@
 //! Which level and care a session runs at, and when the track record suggests changing it.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{Care, Level, ProfilePolicy};
 use crate::fleet::server::assistant::store::{Figures, Setting};
 
-/// Shadow decisions (or kept sends) needed before a raise is suggested.
+/// Shadow decisions (or kept sends) needed before a raise is suggested; also how much more of
+/// them a dismissed raise needs before it is suggested again.
 const MIN_SAMPLE: u32 = 15;
 /// Share of shadow decisions that must match the owner's, in percent.
 const MIN_MATCH_PERCENT: u32 = 90;
@@ -35,34 +36,93 @@ pub fn resolve(
 }
 
 /// A change of level the track record argues for. Serialized as `{"raise": "safe"}`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Suggestion {
     Raise(Level),
     Lower(Level),
 }
 
-/// At most one suggestion from the figures of the last 14 days (the caller passes them).
-/// Lowering beats raising. The caller drops a raise above the profile's `max_level`.
+/// At most one suggestion from the figures the caller passes: those of the last 14 days, and
+/// only since the project's level was last set (figures from another level never argue for or
+/// against this one). Lowering beats raising, and an undo or a wrong send blocks any raise. The
+/// caller drops a raise above the profile's `max_level`.
+///
+/// - `shadow` to `safe`: at least 15 would-replies that `safe` would have sent too, at least 90 %
+///   of them matched by an owner answer known not to be of an always-ask type, and none differed
+///   where the owner's answer was of an always-ask type.
+/// - `safe` to `autopilot`: at least 15 sent replies the owner confirmed ("kept"); replies
+///   nobody reviewed never count.
 pub fn suggest(level: Level, f: &Figures) -> Option<Suggestion> {
+    let clean = f.undone + f.wrong == 0;
     match level {
         Level::Off | Level::Watch => None,
         Level::Shadow => {
-            let total = f.shadow_matched + f.shadow_differed;
-            (total >= MIN_SAMPLE
-                && f.shadow_matched * 100 >= MIN_MATCH_PERCENT * total
+            let total = f.safe_matched + f.safe_differed;
+            (clean
+                && total >= MIN_SAMPLE
+                && f.safe_matched * 100 >= MIN_MATCH_PERCENT * total
                 && f.differed_always_ask == 0)
                 .then_some(Suggestion::Raise(Level::Safe))
         }
         Level::Safe => {
-            if f.undone + f.wrong > 0 {
+            if !clean {
                 Some(Suggestion::Lower(Level::Shadow))
             } else {
                 (f.kept >= MIN_SAMPLE).then_some(Suggestion::Raise(Level::Autopilot))
             }
         }
-        Level::Autopilot => (f.undone + f.wrong > 0).then_some(Suggestion::Lower(Level::Safe)),
+        Level::Autopilot => (!clean).then_some(Suggestion::Lower(Level::Safe)),
     }
+}
+
+/// What was last said (or dismissed) of a project's suggestion, kept per profile and project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Noted {
+    pub suggestion: Suggestion,
+    /// The figure it rested on then ([`basis`]).
+    pub basis: u32,
+    #[serde(default)]
+    pub dismissed: bool,
+}
+
+/// The figure a suggestion rests on: the decisions counted for a raise, the undone and wrong
+/// sends for a lowering.
+pub fn basis(s: Suggestion, f: &Figures) -> u32 {
+    match s {
+        Suggestion::Raise(Level::Safe) => f.safe_matched + f.safe_differed,
+        Suggestion::Raise(_) => f.kept,
+        Suggestion::Lower(_) => f.undone + f.wrong,
+    }
+}
+
+/// Whether `s` is worth saying (again) after `prev`: a different suggestion, or the same one
+/// with materially more behind it (15 more decisions for a raise, one more undo or wrong send
+/// for a lowering).
+pub fn is_news(prev: Option<&Noted>, s: Suggestion, f: &Figures) -> bool {
+    let Some(prev) = prev else { return true };
+    if prev.suggestion != s {
+        return true;
+    }
+    let step = match s {
+        Suggestion::Raise(_) => MIN_SAMPLE,
+        Suggestion::Lower(_) => 1,
+    };
+    basis(s, f) >= prev.basis.saturating_add(step)
+}
+
+/// The suggestion a view should show: `s`, unless the owner dismissed it and nothing material
+/// changed since.
+pub fn shown(prev: Option<&Noted>, s: Suggestion, f: &Figures) -> bool {
+    match prev {
+        Some(p) if p.dismissed => is_news(Some(p), s, f),
+        _ => true,
+    }
+}
+
+/// The key a project's [`Noted`] is kept under.
+pub fn note_key(profile: &str, project: &str) -> String {
+    format!("suggestion/{profile}\u{1f}{project}")
 }
 
 #[cfg(test)]
@@ -80,6 +140,8 @@ mod tests {
     }
     fn figs(matched: u32, differed: u32, differed_always_ask: u32) -> Figures {
         Figures {
+            safe_matched: matched,
+            safe_differed: differed,
             shadow_matched: matched,
             shadow_differed: differed,
             differed_always_ask,
@@ -189,6 +251,84 @@ mod tests {
         assert_eq!(suggest(Level::Shadow, &figs(18, 1, 1)), None);
     }
     #[test]
+    fn the_raise_to_safe_counts_only_what_safe_would_have_sent() {
+        // 20 matched in all, but only 10 that safe would have sent: not enough.
+        let f = Figures {
+            shadow_matched: 20,
+            safe_matched: 10,
+            ..Default::default()
+        };
+        assert_eq!(suggest(Level::Shadow, &f), None);
+        // Matches outside the subset do not dilute it either: 15 of 15 that safe would send.
+        let f = Figures {
+            shadow_matched: 15,
+            shadow_differed: 10,
+            safe_matched: 15,
+            ..Default::default()
+        };
+        assert_eq!(
+            suggest(Level::Shadow, &f),
+            Some(Suggestion::Raise(Level::Safe))
+        );
+    }
+    #[test]
+    fn a_differed_always_ask_answer_blocks_the_raise() {
+        assert_eq!(suggest(Level::Shadow, &figs(40, 0, 1)), None);
+    }
+    #[test]
+    fn unreviewed_sends_never_suggest_autopilot() {
+        let f = Figures {
+            sent: 40,
+            unreviewed: 40,
+            ..Default::default()
+        };
+        assert_eq!(suggest(Level::Safe, &f), None);
+        let f = Figures {
+            sent: 40,
+            kept: 14,
+            unreviewed: 26,
+            ..Default::default()
+        };
+        assert_eq!(suggest(Level::Safe, &f), None);
+    }
+    #[test]
+    fn a_suggestion_is_news_again_only_when_its_figures_grow() {
+        let raise = Suggestion::Raise(Level::Safe);
+        let f = figs(15, 0, 0);
+        assert!(is_news(None, raise, &f));
+        let noted = Noted {
+            suggestion: raise,
+            basis: basis(raise, &f),
+            dismissed: true,
+        };
+        assert!(!is_news(Some(&noted), raise, &figs(29, 0, 0)));
+        assert!(!shown(Some(&noted), raise, &figs(29, 0, 0)));
+        assert!(is_news(Some(&noted), raise, &figs(30, 0, 0)));
+        assert!(shown(Some(&noted), raise, &figs(30, 0, 0)));
+        // A different suggestion is news at once.
+        let lower = Suggestion::Lower(Level::Shadow);
+        assert!(is_news(Some(&noted), lower, &f));
+        // Not dismissed: always shown, though not logged again.
+        let said = Noted {
+            dismissed: false,
+            ..noted
+        };
+        assert!(shown(Some(&said), raise, &f) && !is_news(Some(&said), raise, &f));
+        // A lowering is news again with one more undo or wrong send.
+        let bad = Figures {
+            undone: 1,
+            ..Default::default()
+        };
+        let noted = Noted {
+            suggestion: lower,
+            basis: basis(lower, &bad),
+            dismissed: true,
+        };
+        assert!(!shown(Some(&noted), lower, &bad));
+        let worse = Figures { wrong: 1, ..bad };
+        assert!(shown(Some(&noted), lower, &worse));
+    }
+    #[test]
     fn safe_suggests_autopilot_after_15_kept_none_undone_or_wrong() {
         let kept = |kept, undone, wrong| Figures {
             sent: 20,
@@ -240,15 +380,18 @@ mod tests {
             ),
             Some(Suggestion::Lower(Level::Shadow))
         );
-        // Shadow has nothing to lower to: a wrong send does not stop its own raise.
+        // Shadow has nothing to lower to, but an undo or a wrong send in its window still
+        // blocks its raise.
         let f = Figures {
             wrong: 1,
             ..figs(20, 0, 0)
         };
-        assert_eq!(
-            suggest(Level::Shadow, &f),
-            Some(Suggestion::Raise(Level::Safe))
-        );
+        assert_eq!(suggest(Level::Shadow, &f), None);
+        let f = Figures {
+            undone: 1,
+            ..figs(20, 0, 0)
+        };
+        assert_eq!(suggest(Level::Shadow, &f), None);
     }
     #[test]
     fn watch_and_off_suggest_nothing() {

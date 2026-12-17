@@ -30,7 +30,7 @@ use crate::config::{Care, Level, ProfilePolicy};
 use crate::fleet::proto::{Command, FleetSession, ReportAnswer, Snapshot};
 use crate::fleet::server::assistant::budget::{Allowance, BudgetView};
 use crate::fleet::server::assistant::levels::{self, Suggestion};
-use crate::fleet::server::assistant::run::{own_question, JUDGE_SLACK, SUGGEST_DAYS};
+use crate::fleet::server::assistant::run::{figures_since, own_question, JUDGE_SLACK};
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
     ActivityEntry, AssistantStore, Figures, Item, ItemKind, Outcome, Resolution, Scope, Setting,
@@ -53,8 +53,13 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/fleet/v1/assistant/items/{id}/answer", post(answer))
         .route("/fleet/v1/assistant/items/{id}/undo", post(undo))
         .route("/fleet/v1/assistant/items/{id}/wrong", post(wrong))
+        .route("/fleet/v1/assistant/items/{id}/confirm", post(confirm))
         .route("/fleet/v1/assistant/items/{id}/dismiss", post(dismiss))
         .route("/fleet/v1/assistant/projects", get(projects))
+        .route(
+            "/fleet/v1/assistant/projects/suggestion/dismiss",
+            post(dismiss_suggestion),
+        )
         .route("/fleet/v1/assistant/settings", put(put_settings))
         .route("/fleet/v1/assistant/pause", post(pause))
         .route("/fleet/v1/assistant/activity", get(activity))
@@ -590,27 +595,7 @@ async fn deliver_answer(
     // while it is in flight. A failed send only holds the assistant back for a while.
     a.owner_replied(&item.session_id, now_ms());
     send_reply(&state, &machine, &item.session_id, text.clone()).await?;
-    let now = now_ms();
-    let entry = owner_entry(&item, "answered", format!("You answered: {text}"), now);
-    let owner_text = text.clone();
-    let resolved = db(&a, move |st| {
-        let mut resolved = st.resolve_open(id, Resolution::Answered, now)?;
-        if !resolved
-            && st
-                .item(id)?
-                .is_some_and(|i| i.resolution == Some(Resolution::ResolvedWithoutYou))
-        {
-            // The sweep saw the session move on (our reply) and closed it first.
-            st.resolve(id, Resolution::Answered, now)?;
-            resolved = true;
-        }
-        if resolved {
-            st.set_owner_text(id, &owner_text)?;
-            st.log(&entry)?;
-        }
-        Ok(resolved)
-    })
-    .await?;
+    let resolved = record_answer(&a, &item, &text).await?;
     tracing::info!(item = id, resolved, "assistant: owner answered");
     changed(&state, &a);
     let compares = matches!(
@@ -632,6 +617,118 @@ async fn deliver_answer(
         ));
     }
     load(&a, id).await
+}
+
+/// Resolve `item` as answered with the owner's `text` (first wins, but an answer beats a sweep
+/// that closed it as resolved without you), keep the text where the profile allows, and log it.
+/// Returns whether it was resolved now.
+async fn record_answer(a: &Arc<Assistant>, item: &Item, text: &str) -> Result<bool, ApiError> {
+    let id = item.id;
+    let now = now_ms();
+    let entry = owner_entry(item, "answered", format!("You answered: {text}"), now);
+    let owner_text = text.to_string();
+    db(a, move |st| {
+        let mut resolved = st.resolve_open(id, Resolution::Answered, now)?;
+        if !resolved
+            && st
+                .item(id)?
+                .is_some_and(|i| i.resolution == Some(Resolution::ResolvedWithoutYou))
+        {
+            // The sweep saw the session move on (our reply) and closed it first.
+            st.resolve(id, Resolution::Answered, now)?;
+            resolved = true;
+        }
+        if resolved {
+            st.set_owner_text(id, &owner_text)?;
+            st.log(&entry)?;
+        }
+        Ok(resolved)
+    })
+    .await
+}
+
+// ---- the owner's reply through the generic reply route ----
+
+/// A would-reply the owner is about to answer through the generic reply route (a view's
+/// reply, the phone app): the session still stands at its stall. Its text (in memory only for a
+/// profile that keeps none) goes to the compare.
+pub(super) struct PendingAnswer {
+    item: Item,
+    policy: ProfilePolicy,
+}
+
+/// Before the owner's reply to `session_id` goes out: the session's open would-reply, when the
+/// session still stands at its stall (its fingerprint, from a quiet peek of its own machine).
+/// `None` when there is none, the session is `off` (never read), or the peek fails or shows it
+/// has moved on. Only called with a reply on its way, so a session without a would-reply costs
+/// one store read.
+pub(super) async fn before_owner_reply(
+    state: &Shared,
+    a: &Arc<Assistant>,
+    session_id: &str,
+) -> Option<PendingAnswer> {
+    let sid = session_id.to_string();
+    let open = db(a, move |st| st.open_items_for_session(&sid))
+        .await
+        .ok()?;
+    let item = open.into_iter().find(|i| i.kind == ItemKind::WouldReply)?;
+    let snap = state.snapshot();
+    let s = snap
+        .sessions
+        .iter()
+        .find(|s| s.info.session_id == session_id)?
+        .clone();
+    let (a2, s2, snap2) = (a.clone(), s.clone(), snap.clone());
+    let (level, _) = tokio::task::spawn_blocking(move || a2.setting_for(&s2, &snap2))
+        .await
+        .ok()?;
+    if level == Level::Off {
+        return None;
+    }
+    let policy = a.policy_for(&s, &snap);
+    let (s, peek) = peek_session(state, session_id).await?;
+    if stall::fingerprint_for(&s, &peek, item.stall) != item.fingerprint {
+        tracing::debug!(
+            item = item.id,
+            "assistant: owner reply after the session moved on"
+        );
+        return None;
+    }
+    let mut item = with_text(a, item);
+    if item.question.as_deref().is_none_or(|q| q.trim().is_empty()) {
+        // In memory only: a profile that keeps no text after a restart.
+        item.question = own_question(&s, &peek, item.stall);
+    }
+    Some(PendingAnswer { item, policy })
+}
+
+/// The owner's reply went out: resolve the would-reply as answered and compare the two in the
+/// background, as an answer from the Assistant card does.
+pub(super) fn after_owner_reply(
+    state: &Shared,
+    a: &Arc<Assistant>,
+    pending: PendingAnswer,
+    text: String,
+) {
+    let (state, a) = (state.clone(), a.clone());
+    tokio::spawn(async move {
+        let PendingAnswer { item, policy } = pending;
+        let Ok(resolved) = record_answer(&a, &item, &text).await else {
+            return;
+        };
+        tracing::info!(
+            item = item.id,
+            resolved,
+            "assistant: owner replied to a would-reply"
+        );
+        changed(&state, &a);
+        if let (true, Some(would)) = (
+            resolved,
+            item.reply.clone().filter(|r| !r.trim().is_empty()),
+        ) {
+            compare(state, a, item, policy, text, would).await;
+        }
+    });
 }
 
 /// Whether the owner's answer matches what the assistant would have said, recorded as the item's
@@ -680,25 +777,28 @@ async fn compare(
         // Never queued, so never run: the run goes back to the budget.
         a.budgets().lock().await.for_profile(&policy).refund(now);
     }
-    let outcome = match result {
+    let verdict = match result {
         Ok(r) if r.ok => r.compare.map(|c| {
-            if c.matched {
+            let outcome = if c.matched {
                 Outcome::Matched
             } else {
                 Outcome::Differed
-            }
+            };
+            // Not given (an older agent): not known, and never counted toward a raise.
+            (outcome, c.owner_ask_type.map(|t| t.always_ask()))
         }),
         _ => None,
     };
-    let Some(outcome) = outcome else {
+    let Some((outcome, always_ask)) = verdict else {
         tracing::info!(item = id, "assistant: compare gave no verdict");
         return;
     };
-    match db(&a, move |st| st.set_outcome(id, outcome)).await {
-        Ok(()) => {
+    match db(&a, move |st| st.set_compared(id, outcome, always_ask)).await {
+        Ok(true) => {
             tracing::info!(item = id, outcome = ?outcome, "assistant: compared");
             changed(&state, &a);
         }
+        Ok(false) => tracing::info!(item = id, "assistant: compare kept the owner's verdict"),
         Err(_) => tracing::warn!(item = id, "assistant: compare outcome not stored"),
     }
 }
@@ -782,9 +882,24 @@ struct WrongRequest {
     text: Option<String>,
 }
 
+/// A reply the assistant sent, or one it would have sent (shadow): what confirm and wrong apply
+/// to.
+fn reviewable(item: &Item) -> Result<(), ApiError> {
+    if item.kind == ItemKind::WouldReply {
+        return Ok(());
+    }
+    sent(item).map_err(|_| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "only a reply the assistant sent or would have sent can be confirmed or called wrong",
+        )
+    })
+}
+
 /// The owner says the assistant's reply was wrong: outcome `Wrong`; `409` once it is undone (the
-/// outcome stays `Undone`). Their text, when given, is kept and logged only for a profile that
-/// stores text.
+/// outcome stays `Undone`). For a would-reply (shadow) it is the owner's own verdict that it
+/// differed, with no model run. Their text, when given, is kept and logged only for a profile
+/// that stores text.
 async fn wrong(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -799,17 +914,28 @@ async fn wrong(
         json_body(&body, r#"{"text": "what was wrong (optional)"}"#)?
     };
     let item = load(&a, id).await?;
-    sent(&item)?;
+    reviewable(&item)?;
     undone_already(&item)?;
+    let would = item.kind == ItemKind::WouldReply;
     let text = req.text.filter(|t| !t.trim().is_empty());
+    let said = if would {
+        "That would have been wrong"
+    } else {
+        "That was wrong"
+    };
     let line = match &text {
-        Some(t) => format!("That was wrong: {t}"),
-        None => "That was wrong".into(),
+        Some(t) => format!("{said}: {t}"),
+        None => said.into(),
     };
     let entry = owner_entry(&item, "wrong", line, now_ms());
     let keep = item.text_stored;
     db(&a, move |st| {
-        st.set_outcome(id, Outcome::Wrong)?;
+        if would {
+            // Whether the owner's answer would have been an always-ask type is not known.
+            st.set_judged_by_owner(id, Outcome::Differed, None)?;
+        } else {
+            st.set_outcome(id, Outcome::Wrong)?;
+        }
         if let (true, Some(t)) = (keep, &text) {
             st.set_owner_text(id, t)?;
         }
@@ -817,6 +943,41 @@ async fn wrong(
     })
     .await?;
     tracing::info!(item = id, "assistant: owner called a reply wrong");
+    changed(&state, &a);
+    Ok(Json(load(&a, id).await?))
+}
+
+/// The owner confirms the assistant's reply: a sent one is `Kept` (only a confirmed reply counts
+/// as kept toward `autopilot`); a would-reply (shadow) is `Matched`, the owner's own verdict with
+/// no model run, which also says the decision was the assistant's to make (not of an always-ask
+/// type). `409` for an undone reply or any other kind.
+async fn confirm(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<Json<Item>, ApiError> {
+    let a = view(&state, &headers)?;
+    let id = item_id(&raw)?;
+    let item = load(&a, id).await?;
+    reviewable(&item)?;
+    undone_already(&item)?;
+    let would = item.kind == ItemKind::WouldReply;
+    let line = if would {
+        "You said I would have been right"
+    } else {
+        "You kept my reply"
+    };
+    let entry = owner_entry(&item, "confirmed", line.into(), now_ms());
+    db(&a, move |st| {
+        if would {
+            st.set_judged_by_owner(id, Outcome::Matched, Some(false))?;
+        } else {
+            st.set_outcome(id, Outcome::Kept)?;
+        }
+        st.log(&entry)
+    })
+    .await?;
+    tracing::info!(item = id, "assistant: owner confirmed a reply");
     changed(&state, &a);
     Ok(Json(load(&a, id).await?))
 }
@@ -925,7 +1086,7 @@ fn project_views(
                 .or_insert_with(|| (profile_policy(a, snap, profile), 0));
         }
     }
-    let since = now_ms().saturating_sub(SUGGEST_DAYS * DAY_MS);
+    let now = now_ms();
     seen.into_iter()
         .filter(|((profile, _), _)| kept(filter, profile))
         .map(|((profile, project), (policy, sessions))| {
@@ -934,9 +1095,10 @@ fn project_views(
                 project: project.clone(),
             });
             let (level, care) = levels::resolve(None, setting, &policy, false);
-            let figures = a.store().figures(&profile, &project, since)?;
-            let suggestion = levels::suggest(level, &figures)
-                .filter(|s| !matches!(s, Suggestion::Raise(to) if *to > policy.max_level));
+            let (figures, suggestion) =
+                project_suggestion(a.store(), &profile, &project, setting, &policy, now)?;
+            let noted = noted(a.store(), &profile, &project)?;
+            let suggestion = suggestion.filter(|s| levels::shown(noted.as_ref(), *s, &figures));
             Ok(ProjectView {
                 profile,
                 project,
@@ -951,6 +1113,104 @@ fn project_views(
             })
         })
         .collect()
+}
+
+/// The project's figures since its level was set (at most 14 days), and the suggestion they
+/// argue for within the profile's cap.
+fn project_suggestion(
+    st: &AssistantStore,
+    profile: &str,
+    project: &str,
+    setting: Option<&Setting>,
+    policy: &ProfilePolicy,
+    now: u64,
+) -> anyhow::Result<(Figures, Option<Suggestion>)> {
+    let (level, _) = levels::resolve(None, setting, policy, false);
+    let since = figures_since(setting.map_or(0, |s| s.set_at), now);
+    let figures = st.figures(profile, project, since)?;
+    let suggestion = levels::suggest(level, &figures)
+        .filter(|s| !matches!(s, Suggestion::Raise(to) if *to > policy.max_level));
+    Ok((figures, suggestion))
+}
+
+/// What was last said or dismissed of the project's suggestion.
+fn noted(
+    st: &AssistantStore,
+    profile: &str,
+    project: &str,
+) -> anyhow::Result<Option<levels::Noted>> {
+    Ok(st
+        .note(&levels::note_key(profile, project))?
+        .and_then(|v| serde_json::from_str(&v).ok()))
+}
+
+// ---- POST /fleet/v1/assistant/projects/suggestion/dismiss ----
+
+#[derive(Deserialize)]
+struct DismissSuggestion {
+    #[serde(default)]
+    profile: Option<String>,
+    project: String,
+}
+
+/// The owner dismisses a project's level suggestion: it is not shown or logged again until its
+/// figures change materially ([`levels::is_news`]). `409` when there is none to dismiss.
+async fn dismiss_suggestion(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let a = view(&state, &headers)?;
+    let req: DismissSuggestion =
+        json_body(&body, r#"{"profile": "default", "project": "o/repo"}"#)?;
+    not_blank(&req.project, "a project")?;
+    let profile = req
+        .profile
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| "default".into());
+    let policy = profile_policy(&a, &state.snapshot(), &profile);
+    let (pr, pj) = (profile.clone(), req.project.clone());
+    let store_text = policy.store_text;
+    let dismissed = db(&a, move |st| {
+        let scope = Scope::Project {
+            profile: pr.clone(),
+            project: pj.clone(),
+        };
+        let setting = st.setting(&scope)?;
+        let (figures, suggestion) =
+            project_suggestion(st, &pr, &pj, setting.as_ref(), &policy, now_ms())?;
+        let Some(suggestion) = suggestion else {
+            return Ok(None);
+        };
+        let note = levels::Noted {
+            suggestion,
+            basis: levels::basis(suggestion, &figures),
+            dismissed: true,
+        };
+        st.set_note(&levels::note_key(&pr, &pj), &serde_json::to_string(&note)?)?;
+        st.log(&ActivityEntry {
+            at: now_ms(),
+            profile: pr,
+            session_id: None,
+            project: Some(pj.clone()),
+            kind: "suggestion_dismissed".into(),
+            text: format!("{pj}: you dismissed the suggestion"),
+            item_id: None,
+            by_owner: true,
+            text_stored: store_text,
+        })?;
+        Ok(Some(suggestion))
+    })
+    .await?;
+    let Some(suggestion) = dismissed else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "that project has no level suggestion",
+        ));
+    };
+    tracing::info!(profile = %profile, "assistant: owner dismissed a level suggestion");
+    changed(&state, &a);
+    Ok(Json(json!({ "dismissed": suggestion })))
 }
 
 // ---- PUT /fleet/v1/assistant/settings ----
@@ -1241,7 +1501,7 @@ mod tests {
 
     use crate::config::{AssistantCfg, Care, Level, ProfileCfg};
     use crate::fleet::proto::{
-        capability, Command, CommandResult, CompareVerdict, MachineReport, ProfileInfo,
+        capability, AskType, Command, CommandResult, CompareVerdict, MachineReport, ProfileInfo,
         SessionInfo, SessionState, StallKind, PROTOCOL_VERSION, VERSION_HEADER,
     };
     use crate::fleet::server::assistant::store::{
@@ -1469,6 +1729,8 @@ mod tests {
             resolution: None,
             owner_text: None,
             outcome: None,
+            safe_would_send: None,
+            owner_always_ask: None,
         }
     }
 
@@ -1593,6 +1855,7 @@ mod tests {
             compare: Some(CompareVerdict {
                 matched,
                 reason: "same region".into(),
+                owner_ask_type: Some(AskType::None),
             }),
             ..CommandResult::default()
         }
@@ -3396,5 +3659,380 @@ mod tests {
         assert_eq!(stored(&state, id).resolution, None);
         assert!(!a(&state).store().paused().unwrap());
         assert!(a(&state).store().settings().unwrap().is_empty());
+    }
+    // ---- the owner's reply through the generic route, confirm, suggestions ----
+
+    /// Peeks show [`the_peek`], replies succeed, compares say `matched` with `ask`, the rest
+    /// succeed.
+    fn agent_asking(
+        matched: bool,
+        ask: Option<AskType>,
+    ) -> impl Fn(&Command) -> CommandResult + Send + Sync + 'static {
+        move |c| match c {
+            Command::Peek { .. } => peeked(the_peek()),
+            Command::Compare { .. } => CommandResult {
+                ok: true,
+                compare: Some(CompareVerdict {
+                    matched,
+                    reason: "same region".into(),
+                    owner_ask_type: ask,
+                }),
+                ..CommandResult::default()
+            },
+            _ => ok(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_generic_reply_to_a_shadow_session_resolves_and_compares_its_would_reply() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        let f = fake(&state, "m1", agent_asking(true, Some(AskType::None)));
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(
+            &state,
+            "POST",
+            "/fleet/v1/sessions/s1/reply",
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        until("the compare's outcome", || {
+            stored(&state, id).outcome == Some(Outcome::Matched)
+        })
+        .await;
+        let it = stored(&state, id);
+        assert_eq!(it.resolution, Some(Resolution::Answered));
+        assert_eq!(it.owner_text.as_deref(), Some("use B"));
+        assert_eq!(it.owner_always_ask, Some(false));
+        assert_eq!(f.replies(), vec![("s1".to_string(), "use B".to_string())]);
+        match &f.compares()[..] {
+            [Command::Compare {
+                session_id,
+                question,
+                owner_text,
+                would_text,
+                ..
+            }] => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(question, "Which region?");
+                assert_eq!(owner_text, "use B");
+                assert_eq!(would_text, "Region B");
+            }
+            other => panic!("expected one compare, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_generic_reply_after_the_session_moved_on_compares_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        // Made for an earlier stall: the session has said more since.
+        let earlier = Peek {
+            said: vec!["Which zone?".into()],
+            ..the_peek()
+        };
+        let id = insert_for(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+            &earlier,
+        );
+        let f = fake(&state, "m1", agent_asking(true, Some(AskType::None)));
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            "/fleet/v1/sessions/s1/reply",
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(f.compares().is_empty());
+        let it = stored(&state, id);
+        assert_eq!((it.resolution, it.outcome), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_generic_reply_to_a_no_store_session_compares_with_no_text_on_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), work_raised(Level::Shadow));
+        report(
+            &state,
+            "m1",
+            vec![profile("claude-work", false)],
+            vec![blocked("w1", "claude-work", "o/homelab")],
+        );
+        // As after a restart: the item's text is in neither the db nor memory.
+        let id = insert(
+            &state,
+            &item(
+                "claude-work",
+                "w1",
+                ItemKind::WouldReply,
+                Some("UNIQUE-WOULD"),
+                false,
+            ),
+        );
+        // Its in-memory text, as the loop keeps it.
+        a(&state).keep_text(
+            id,
+            ItemText {
+                reply: Some("UNIQUE-WOULD".into()),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+        );
+        let f = fake(&state, "m1", agent_asking(false, Some(AskType::Money)));
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            "/fleet/v1/sessions/w1/reply",
+            &view,
+            Some(json!({"text": "UNIQUE-OWNER-REPLY"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        until("the compare's outcome", || {
+            stored(&state, id).outcome == Some(Outcome::Differed)
+        })
+        .await;
+        let it = stored(&state, id);
+        assert_eq!(it.resolution, Some(Resolution::Answered));
+        assert_eq!(it.owner_text, None);
+        // The compare said the owner's answer was about money: it blocks a raise.
+        assert_eq!(it.owner_always_ask, Some(true));
+        match &f.compares()[..] {
+            [Command::Compare {
+                question,
+                owner_text,
+                would_text,
+                ..
+            }] => {
+                // The question came live from the session: used, never stored.
+                assert_eq!(question, "Which region?");
+                assert_eq!(owner_text, "UNIQUE-OWNER-REPLY");
+                assert_eq!(would_text, "UNIQUE-WOULD");
+            }
+            other => panic!("expected one compare, got {other:?}"),
+        }
+        let figures = a(&state)
+            .store()
+            .figures("claude-work", "o/homelab", 0)
+            .unwrap();
+        assert_eq!(figures.differed_always_ask, 1);
+        drop(state);
+        assert_nowhere(d.path(), "UNIQUE");
+    }
+
+    #[tokio::test]
+    async fn a_compare_from_an_older_agent_leaves_the_ask_type_unknown() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        let _f = fake(&state, "m1", agent_asking(true, None));
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        until("the compare's outcome", || {
+            stored(&state, id).outcome == Some(Outcome::Matched)
+        })
+        .await;
+        assert_eq!(stored(&state, id).owner_always_ask, None);
+    }
+
+    #[tokio::test]
+    async fn confirm_keeps_a_sent_reply_and_matches_a_would_reply_by_hand() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![working("s1", "default", "o/homelab")]);
+        let sent = insert(
+            &state,
+            &Item {
+                level: Level::Safe,
+                ..item("default", "s1", ItemKind::Handled, Some("go"), true)
+            },
+        );
+        let would = insert(
+            &state,
+            &item("default", "s1", ItemKind::WouldReply, Some("B"), true),
+        );
+        let held = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let post = |path: String| {
+            let (state, view) = (state.clone(), view.clone());
+            async move { send(&state, "POST", &path, &view, None).await }
+        };
+        let (status, v) = post(format!("/fleet/v1/assistant/items/{sent}/confirm")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["outcome"], "kept");
+        let (status, v) = post(format!("/fleet/v1/assistant/items/{would}/confirm")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let it = stored(&state, would);
+        assert_eq!(it.outcome, Some(Outcome::Matched));
+        assert_eq!(it.owner_always_ask, Some(false));
+        assert_eq!(it.resolution, None, "still open: the session still waits");
+        // A held item is neither.
+        let (status, _) = post(format!("/fleet/v1/assistant/items/{held}/confirm")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        // No model ran for any of it.
+        assert!(f.compares().is_empty());
+        let figures = a(&state)
+            .store()
+            .figures("default", "o/homelab", 0)
+            .unwrap();
+        assert_eq!((figures.kept, figures.unreviewed), (1, 0));
+        assert_eq!(figures.shadow_matched, 1);
+        // An undone reply cannot be confirmed.
+        a(&state)
+            .store()
+            .resolve(sent, Resolution::Undone, now_ms())
+            .unwrap();
+        let (status, _) = post(format!("/fleet/v1/assistant/items/{sent}/confirm")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn wrong_on_a_would_reply_is_the_owners_differed() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item("default", "s1", ItemKind::WouldReply, Some("B"), true),
+        );
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/wrong"),
+            &view,
+            Some(json!({"text": "A is cheaper"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let it = stored(&state, id);
+        assert_eq!(it.outcome, Some(Outcome::Differed));
+        assert_eq!(it.owner_always_ask, None);
+        assert_eq!(it.owner_text.as_deref(), Some("A is cheaper"));
+        assert!(f.compares().is_empty() && f.replies().is_empty());
+        // A later compare (an answer) does not overwrite the owner's own verdict.
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        until("the compare", || !f.compares().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(stored(&state, id).outcome, Some(Outcome::Differed));
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_suggestion_stays_hidden_until_its_figures_grow() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![working("s1", "default", "o/homelab")]);
+        set_project(&state, "default", "o/homelab", Level::Shadow, Care::Normal);
+        let matched = |n: usize| {
+            for k in 0..n {
+                a(&state)
+                    .store()
+                    .insert_item(&Item {
+                        outcome: Some(Outcome::Matched),
+                        owner_always_ask: Some(false),
+                        safe_would_send: Some(true),
+                        fingerprint: format!("m{k}-{}", now_ms()),
+                        ..item("default", "old", ItemKind::WouldReply, Some("B"), true)
+                    })
+                    .unwrap();
+            }
+        };
+        let view = token(&state, Role::View, "phone");
+        let suggestion = || {
+            let (state, view) = (state.clone(), view.clone());
+            async move {
+                let (_, v) = send(&state, "GET", "/fleet/v1/assistant/projects", &view, None).await;
+                v.as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p["project"] == "o/homelab")
+                    .unwrap()["suggestion"]
+                    .clone()
+            }
+        };
+        let dismiss = || {
+            let (state, view) = (state.clone(), view.clone());
+            async move {
+                send(
+                    &state,
+                    "POST",
+                    "/fleet/v1/assistant/projects/suggestion/dismiss",
+                    &view,
+                    Some(json!({"profile": "default", "project": "o/homelab"})),
+                )
+                .await
+            }
+        };
+        // Nothing to dismiss yet.
+        assert_eq!(dismiss().await.0, StatusCode::CONFLICT);
+        matched(15);
+        assert_eq!(suggestion().await, json!({"raise": "safe"}));
+        let (status, v) = dismiss().await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(suggestion().await, Value::Null);
+        // A few more decisions are not news.
+        matched(5);
+        assert_eq!(suggestion().await, Value::Null);
+        // Fifteen more than when it was dismissed are.
+        matched(10);
+        assert_eq!(suggestion().await, json!({"raise": "safe"}));
+        let log = a(&state).store().activity(10, None, None).unwrap();
+        assert!(log
+            .iter()
+            .any(|e| e.kind == "suggestion_dismissed" && e.by_owner));
     }
 }

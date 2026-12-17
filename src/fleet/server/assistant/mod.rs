@@ -151,6 +151,15 @@ impl Lookup {
         };
         levels::resolve(None, self.settings.get(&scope), policy, false).0
     }
+
+    /// When the project's own setting was last changed (0 when it has none).
+    pub(crate) fn project_set_at(&self, profile: &str, project: &str) -> u64 {
+        let scope = Scope::Project {
+            profile: profile.to_string(),
+            project: project.to_string(),
+        };
+        self.settings.get(&scope).map_or(0, |s| s.set_at)
+    }
 }
 
 fn session_scope(s: &FleetSession) -> Scope {

@@ -67,6 +67,13 @@ pub fn decide(v: &JudgeVerdict, level: Level, care: Care) -> (Action, ItemKind) 
     )
 }
 
+/// Whether `safe`, at `care`, would have sent this verdict's reply. A shadow would-reply records
+/// it, so the figure behind a raise to `safe` counts only what `safe` would really have sent
+/// (shadow itself files by the autopilot rules).
+pub fn safe_would_send(v: &JudgeVerdict, care: Care) -> bool {
+    matches!(decide(v, Level::Safe, care).0, Action::Send { .. })
+}
+
 /// A hold, filed as `WouldHold` at shadow and `Held` elsewhere.
 fn held(reason: &str, level: Level) -> (Action, ItemKind) {
     let kind = if level == Level::Shadow {
@@ -613,6 +620,33 @@ mod tests {
             .1,
             ItemKind::WouldHold
         );
+    }
+
+    #[test]
+    fn safe_would_send_follows_the_safe_rules_at_the_same_care() {
+        let n = AskType::None;
+        // An offer, high confidence, private and reversible: safe sends it.
+        assert!(safe_would_send(
+            &v(Reply, High, n, Offer, true, true, false),
+            Care::Normal
+        ));
+        // A question autopilot would answer at normal care: safe would not.
+        let q = v(Reply, High, n, Question, false, false, false);
+        assert_eq!(
+            decide(&q, Level::Shadow, Care::Normal).1,
+            ItemKind::WouldReply
+        );
+        assert!(!safe_would_send(&q, Care::Normal));
+        // A guess: never at safe.
+        assert!(!safe_would_send(
+            &v(Reply, Medium, n, Offer, true, true, false),
+            Care::Relaxed
+        ));
+        // A hard limit: never.
+        assert!(!safe_would_send(
+            &v(Reply, High, Money, Offer, true, true, true),
+            Care::Relaxed
+        ));
     }
 
     #[test]

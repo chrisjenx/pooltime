@@ -2196,6 +2196,8 @@ mod tests {
             resolution: Some(Resolution::Undone),
             owner_text: None,
             outcome: Some(Outcome::Undone),
+            safe_would_send: None,
+            owner_always_ask: None,
         }
     }
 
