@@ -192,6 +192,30 @@ class FileViewerMediaTest {
     }
 
     @Test
+    fun aFileTheAgentFoundElsewhereShowsAndLinksFromWhereItIs() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val asked = mutableListOf<String?>()
+        val vm = viewer("/Users/me/wt/compare.html", scheduler = testScheduler) { req ->
+            asked += req.url.parameters["path"]
+            if (asked.size == 1) {
+                respond("<p>hi</p>", HttpStatusCode.OK, headersOf(FleetApi.FILE_PATH_HEADER, "%2FUsers%2Fme%2Fout%2Fmy%20cmp%2Fcompare.html"))
+            } else {
+                respond("x", HttpStatusCode.OK)
+            }
+        }
+        assertEquals("/Users/me/wt/compare.html", vm.shownPath.value)
+        val u = assertIs<FileUi.Loaded>(vm.settled())
+        assertEquals(FileKind.Html, u.kind)
+        assertEquals("/Users/me/out/my cmp/compare.html", vm.shownPath.value)
+        // A relative link goes from where the file really is.
+        assertEquals("/Users/me/out/my cmp/other.html", vm.linkTarget("other.html"))
+        // Without the header (older servers) the path is the one asked for.
+        val plain = viewer("/Users/me/wt/notes.md", scheduler = testScheduler) { respond("# hi", HttpStatusCode.OK) }
+        assertIs<FileUi.Loaded>(plain.settled())
+        assertEquals("/Users/me/wt/notes.md", plain.shownPath.value)
+    }
+
+    @Test
     fun aVideoPlaysFromACopyThatGoesWithItsPlayer() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val files = FakeMediaFiles()

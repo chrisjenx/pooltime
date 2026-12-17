@@ -1291,7 +1291,7 @@ async fn handle(
             let shared = super::files::share_hidden(cfg);
             let machine = cfg.machine.clone();
             let path = path.clone();
-            let bytes = tokio::task::spawn_blocking(move || {
+            let found = tokio::task::spawn_blocking(move || {
                 let home = crate::config::home_dir();
                 roots.extend(super::files::session_roots(
                     folders.iter().map(String::as_str),
@@ -1315,14 +1315,26 @@ async fn handle(
                     shared: &shared,
                     machine: &machine,
                 });
-                super::files::read_for(&roots, &path, session.as_ref())
+                // A path in the session's folder that isn't there may be one the session
+                // wrote elsewhere (see `files::read_located`).
+                let lookup = super::files::Lookup {
+                    folders: &session_folders,
+                    transcript: transcript.as_deref(),
+                };
+                super::files::read_located(
+                    &roots,
+                    &path,
+                    session.as_ref(),
+                    with_session.then_some(&lookup),
+                )
             })
             .await?
             .map_err(anyhow::Error::msg)?;
             use base64::Engine;
             Ok(CommandResult {
                 ok: true,
-                data: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                data: Some(base64::engine::general_purpose::STANDARD.encode(found.bytes)),
+                path: found.at.map(|p| p.to_string_lossy().into_owned()),
                 ..Default::default()
             })
         }

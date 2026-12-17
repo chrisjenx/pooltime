@@ -324,6 +324,10 @@ async fn command_result(
     }
 }
 
+/// On a file's answer, the file the agent really read when it is not the one asked for:
+/// absolute, percent-encoded.
+pub const FILE_PATH_HEADER: &str = "x-pooltime-path";
+
 #[derive(Deserialize)]
 struct FileQuery {
     path: String,
@@ -357,7 +361,14 @@ async fn file(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(result.data.unwrap_or_default())
         .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "the agent sent a broken file"))?;
-    Ok(([("content-type", "application/octet-stream")], bytes).into_response())
+    let mut resp = ([("content-type", "application/octet-stream")], bytes).into_response();
+    // The file really read, when the agent found it elsewhere than asked (percent-encoded).
+    if let Some(at) = result.path.filter(|p| !p.is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(&crate::cli::client::seg(&at)) {
+            resp.headers_mut().insert(FILE_PATH_HEADER, v);
+        }
+    }
+    Ok(resp)
 }
 
 async fn sessions(
