@@ -156,6 +156,7 @@ impl Source for FleetSource {
             attach: false,
             images: &[],
             client_ref: None,
+            profile: None,
         };
         let (machine, r) = self
             .client

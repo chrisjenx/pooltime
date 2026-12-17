@@ -73,6 +73,7 @@ import dev.pooltime.ui.screens.transcript.TranscriptList
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
+import dev.pooltime.core.sessions.profileLabelOf
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.compose.LifecycleStartEffect
@@ -264,7 +265,7 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                                 // Compact while typing (D52): one line, a lower bar, no banner.
                                 if (s != null && !typing) {
                                     Text(
-                                        stateLabel(s) + " · " + s.machine + " · " + tilde(startDir(s)),
+                                        listOfNotNull(stateLabel(s), s.machine, profileLabelOf(s, emptyList()), tilde(startDir(s))).joinToString(" · "),
                                         style = MaterialTheme.typography.labelMedium,
                                         color = stateColor(s),
                                         maxLines = 1,
@@ -486,6 +487,7 @@ private fun SessionInfo(s: FleetSession, ui: SessionDetailUi) {
     SectionLabel("Details")
     Gap(6)
     Detail("Machine", s.machine + (ui.machine?.let { if (it.online) "" else " (offline)" } ?: ""))
+    profileLabelOf(s, emptyList())?.let { Detail("Claude profile", it) }
     Detail("Folder", tilde(startDir(s)))
     if (s.cwd != startDir(s)) Detail("Runs in", tilde(s.cwd))
     s.worktreeBranch?.let { Detail("Branch", it) }

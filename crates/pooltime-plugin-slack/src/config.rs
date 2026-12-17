@@ -45,7 +45,7 @@ pub struct Settings {
     /// least one of the owner's devices: no card then (until escalation).
     pub defer_to_app: bool,
     /// A session the app was told about and that still waits this long after it began gets
-    /// its card in Slack once; `None` = never.
+    /// its card in Slack once; `None` = never (the default).
     pub escalate_after: Option<Duration>,
 }
 
@@ -201,7 +201,7 @@ impl Settings {
                 .trim_end_matches('/')
                 .to_string(),
             defer_to_app,
-            escalate_after: optional_duration(cfg, "escalate_after", Duration::from_secs(15 * 60))?,
+            escalate_after: optional_duration(cfg, "escalate_after", Duration::ZERO)?,
         })
     }
 }
@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(s.models, ["opus", "sonnet", "haiku"]);
         assert_eq!(s.slack_api_url, "https://slack.com/api");
         assert!(s.defer_to_app);
-        assert_eq!(s.escalate_after, Some(Duration::from_secs(900)));
+        assert_eq!(s.escalate_after, None, "off unless set");
     }
 
     #[test]

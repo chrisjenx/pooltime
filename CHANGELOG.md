@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Phone app: a slash command or skill you ran (`/deploy ticket-1`) shows as its command chip, not as
+  the `<command-message>`/`<command-name>`/`<command-args>` tags Claude Code now records for it as
+  typed by you; anything else you type still shows verbatim. A local command's output loses its
+  terminal colour codes (`[2mCompacted …[22m`).
 - Rewind: the safety ref could miss a file edited in the same second it was last staged, at the
   same size, on Linux (the temporary index lost the real one's modified time, so git trusted its
   stale cache). The copy keeps that time now, and git re-reads such files as it would for the
@@ -53,6 +57,23 @@
   (sharing, plugin installs, join). See [docs/fleet.md](docs/fleet.md#profiles).
 - `agent join` records the fleet's inference gateway (`gateway_url`) so a profile using it counts
   as pooled.
+- Push notifications (with `include_names`) and Slack cards name the session's profile ("Work ·
+  fix-login needs your input") when the fleet's sessions span more than one profile. Generic push
+  wording never names it.
+
+- `pooltime view` follows the Claude Code profile it is started in: `CLAUDE_CONFIG_DIR` picks the
+  profile shown (unset: all), `--profile ID` and `--all-profiles` override it, and `p` switches.
+  The header names the profile, counts follow it, sessions from older agents show under every
+  profile, new sessions start in it (on machines that serve profiles, through a server that
+  forwards it), opening a session uses its own attach command, and the pool line shows only for a
+  pooled (or unknown) profile. `pooltime view --json` honours the same filter. See
+  [docs/fleet.md](docs/fleet.md#profiles-in-the-view).
+
+### Changed
+
+- Slack (Claude Jobs): `escalate_after` is now off by default. When the pooltime app gets the
+  push, Slack leaves the waiting session to it; set `escalate_after = "15m"` to get the card
+  anyway after that long.
 
 ## 1.13.1 - 2026-12-14
 
