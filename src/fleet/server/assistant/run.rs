@@ -3731,4 +3731,42 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1800)).await;
         assert_eq!(fcm.events(), [ev("needs_input", "s-safe")], "exactly one");
     }
+
+    /// `events = ["held"]`: there is no generic needs-input push, so the deadline passing leaves
+    /// nothing to send, and the hold that comes later is the one push.
+    #[tokio::test]
+    async fn held_only_events_still_push_the_held_item_once() {
+        use crate::config::PushEvent;
+        let fcm = fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let ids = [SAFE];
+        let cfg = AssistantCfg {
+            owner_quiet: Duration::from_millis(1500),
+            ..on()
+        };
+        let (state, mut sup) = pushing_fleet_with(d.path(), &fcm, cfg, &ids, |s| {
+            s.push.events = vec![PushEvent::Held];
+        })
+        .await;
+        a(&state).set_claim_slack(Duration::from_millis(300));
+        let f = fake(&state, "m1", holds());
+        a(&state).owner_replied("s-safe", now_ms());
+        block(&state, &ids);
+        run(&mut sup, &state).await;
+        // Past the deadline, no judge yet: nothing to send.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(fcm.events().is_empty(), "{:?}", fcm.events());
+        assert!(f.judges().is_empty());
+        assert_ne!(a(&state).push_claim("s-safe"), Some(Claim::Pushed));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        fcm.wait_for(1).await;
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert_eq!(
+            fcm.events(),
+            [ev("held", "s-safe")],
+            "exactly one push, the held one"
+        );
+    }
 }

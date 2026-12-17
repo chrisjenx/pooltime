@@ -363,13 +363,13 @@ struct Stashed {
     transition: Transition,
     /// Unix ms it was held back: only a claim that ended after this owns it.
     taken_ms: u64,
-    /// When it was held back; it is forgotten after [`watch::FORGET_AFTER`].
-    born: Instant,
     /// When its wait for a claim to settle began: when it was taken, or when its session came
     /// back after being gone.
     settle_from: Instant,
-    /// Its session was missing from the last snapshot (its machine went offline, say).
-    absent: bool,
+    /// Since when its session has been missing from the snapshots (its machine went offline,
+    /// say): the entry is forgotten [`watch::FORGET_AFTER`] after that, as the detector forgets
+    /// the session.
+    absent_since: Option<Instant>,
 }
 
 /// Hold `t` back, or give it back when the stash is full (it is then sent at once).
@@ -387,18 +387,45 @@ fn stash_put(
         Stashed {
             transition: t,
             taken_ms,
-            born: now,
             settle_from: now,
-            absent: false,
+            absent_since: None,
         },
     );
     None
 }
 
+/// This tick's transitions, as far as `events` says they go at all: what goes now, and the
+/// sessions whose generic push goes now because the stash had no room (the assistant is told,
+/// so a held item for them does not push again). A generic needs-input push the assistant
+/// claims is stashed; one `events` leaves out is neither stashed nor sent, so a held item is
+/// still the push for it.
+fn intake(
+    all: Vec<Transition>,
+    events: &[PushEvent],
+    defers: impl Fn(&str) -> bool,
+    stash: &mut HashMap<String, Stashed>,
+    taken_ms: u64,
+    now: Instant,
+) -> (Vec<Transition>, Vec<String>) {
+    let wanted = all
+        .into_iter()
+        .filter(|t| events.contains(&t.event))
+        .collect();
+    let (mut go, claimed) = held_back(wanted, defers);
+    let mut crowded = Vec::new();
+    for t in claimed {
+        if let Some(t) = stash_put(stash, t, taken_ms, now) {
+            crowded.push(t.session_id.clone());
+            go.push(t);
+        }
+    }
+    (go, crowded)
+}
+
 /// Settle the stash against what the assistant says now: the pushes due now, late because the
 /// assistant let go while the session still needs input. A session missing from the snapshot
-/// keeps its entry (its machine may come back), for [`watch::FORGET_AFTER`], and is settled
-/// afresh when it returns; one that no longer needs input loses it.
+/// keeps its entry (its machine may come back) for [`watch::FORGET_AFTER`] from when it went
+/// missing, and is settled afresh when it returns; one that no longer needs input loses it.
 fn release_stash(
     stash: &mut HashMap<String, Stashed>,
     snap: &Snapshot,
@@ -407,18 +434,14 @@ fn release_stash(
 ) -> Vec<Transition> {
     let mut due = Vec::new();
     stash.retain(|id, s| {
-        if now.saturating_duration_since(s.born) >= watch::FORGET_AFTER {
-            return false;
-        }
         let Some(session) = snap.sessions.iter().find(|x| x.info.session_id == *id) else {
-            s.absent = true;
-            return true;
+            let since = *s.absent_since.get_or_insert(now);
+            return now.saturating_duration_since(since) < watch::FORGET_AFTER;
         };
         if !watch::needs_input(session) {
             return false;
         }
-        if s.absent {
-            s.absent = false;
+        if s.absent_since.take().is_some() {
             s.settle_from = now;
         }
         match fate(id, s.taken_ms, now.saturating_duration_since(s.settle_from)) {
@@ -461,17 +484,17 @@ pub fn spawn(state: &Arc<FleetState>) {
                 };
                 let snap = state.snapshot();
                 let now = Instant::now();
-                let (mut transitions, claimed) =
-                    held_back(detector.next(&snap, now), |id| claims(&state, id));
-                for t in claimed {
-                    let session = t.session_id.clone();
-                    if let Some(t) = stash_put(&mut stash, t, now_ms(), now) {
-                        // No room to hold it: it goes now, and the assistant is told, so a
-                        // held item for it does not push again.
-                        if let Some(a) = state.assistant.as_ref() {
-                            a.note_pushed(&session);
-                        }
-                        transitions.push(t);
+                let (mut transitions, crowded) = intake(
+                    detector.next(&snap, now),
+                    &cfg.events,
+                    |id| claims(&state, id),
+                    &mut stash,
+                    now_ms(),
+                    now,
+                );
+                if let Some(a) = state.assistant.as_ref() {
+                    for id in &crowded {
+                        a.note_pushed(id);
                     }
                 }
                 // What the assistant let go of while the session still needs input goes now,
@@ -485,7 +508,6 @@ pub fn spawn(state: &Arc<FleetState>) {
                     )),
                     None => stash.clear(),
                 }
-                transitions.retain(|t| cfg.events.contains(&t.event));
                 if !transitions.is_empty() {
                     let mut sender = sender.lock().await;
                     let Sender {
@@ -1106,9 +1128,13 @@ mod tests {
         );
         assert_eq!(due.len(), 1);
         assert!(stash.is_empty());
-        // Gone for longer than the fleet remembers a session: forgotten.
+        // Gone for as long as the fleet remembers a session (counted from when it went, not from
+        // when the push was held back): forgotten.
         let mut stash = stashed(&["s1"], t0);
+        release_stash(&mut stash, &gone, t0, never);
         let long = t0 + watch::FORGET_AFTER;
+        assert!(release_stash(&mut stash, &gone, long - Duration::from_secs(1), never).is_empty());
+        assert_eq!(stash.len(), 1);
         assert!(release_stash(&mut stash, &gone, long, never).is_empty());
         assert!(stash.is_empty());
         // Back and no longer needing input: forgotten too.
@@ -1138,5 +1164,97 @@ mod tests {
         // A session already in it is replaced, not refused.
         assert!(stash_put(&mut stash, t("s0"), 2, now).is_none());
         assert_eq!(stash["s0"].taken_ms, 2);
+    }
+    #[test]
+    fn a_session_back_just_before_the_detector_forgets_it_still_gets_its_push() {
+        let blocked = snap_of(vec![info(
+            "s1",
+            SessionState::Blocked,
+            "claude-work",
+            "Work",
+        )]);
+        let gone = snap_of(vec![]);
+        // Held back at t0, long before the machine went quiet.
+        let t0 = Instant::now();
+        let mut stash = stashed(&["s1"], t0);
+        let vanished = t0 + watch::FORGET_AFTER - Duration::from_secs(60);
+        let never = |_: &str, _: u64, _: Duration| -> Fate { panic!("missing") };
+        assert!(release_stash(&mut stash, &gone, vanished, never).is_empty());
+        // Back a second before FORGET_AFTER since it went, still blocked: delivered once.
+        let back = vanished + watch::FORGET_AFTER - Duration::from_secs(1);
+        let due = release_stash(&mut stash, &blocked, back, |_, _, _| Fate::Deliver);
+        assert_eq!(due.len(), 1);
+        assert!(stash.is_empty());
+        assert!(release_stash(&mut stash, &blocked, back, |_, _, _| Fate::Deliver).is_empty());
+    }
+
+    #[test]
+    fn what_events_leaves_out_is_neither_stashed_nor_sent() {
+        let now = Instant::now();
+        let needs = |id: &str| Transition {
+            session_id: id.to_string(),
+            ..transition(PushEvent::NeedsInput, "fix-login")
+        };
+        let finished = Transition {
+            session_id: "s9".into(),
+            ..transition(PushEvent::Finished, "fix-login")
+        };
+        let all = || vec![needs("s1"), needs("s2"), finished.clone()];
+        let claims_all = |_: &str| true;
+        // Held only: no generic needs-input push exists to stash, mark pushed or send.
+        let mut stash = HashMap::new();
+        let (go, crowded) = intake(all(), &[PushEvent::Held], claims_all, &mut stash, 7, now);
+        assert!((go.is_empty() && crowded.is_empty()) && stash.is_empty());
+        // Needs-input only: claimed ones are stashed, Finished is left out.
+        let (go, crowded) = intake(
+            all(),
+            &[PushEvent::NeedsInput],
+            claims_all,
+            &mut stash,
+            7,
+            now,
+        );
+        assert!(go.is_empty() && crowded.is_empty());
+        assert_eq!(stash.len(), 2);
+        // Default events: the same, and Finished goes now.
+        let mut stash = HashMap::new();
+        let both = [PushEvent::NeedsInput, PushEvent::Finished];
+        let (go, _) = intake(all(), &both, |id| id == "s1", &mut stash, 7, now);
+        assert_eq!(go, [needs("s2"), finished.clone()]);
+        assert_eq!(stash.keys().collect::<Vec<_>>(), ["s1"]);
+    }
+
+    #[test]
+    fn a_full_stash_names_only_the_pushes_it_sends() {
+        let now = Instant::now();
+        let needs = |id: &str| Transition {
+            session_id: id.to_string(),
+            ..transition(PushEvent::NeedsInput, "fix-login")
+        };
+        let mut stash = HashMap::new();
+        for i in 0..STASH_MAX {
+            assert!(stash_put(&mut stash, needs(&format!("s{i}")), 1, now).is_none());
+        }
+        // Held only: the crowded stash is irrelevant, nothing is sent or marked.
+        let (go, crowded) = intake(
+            vec![needs("late")],
+            &[PushEvent::Held],
+            |_| true,
+            &mut stash,
+            2,
+            now,
+        );
+        assert!(go.is_empty() && crowded.is_empty());
+        // Needs-input on: it is sent at once, and named so the assistant marks it pushed.
+        let (go, crowded) = intake(
+            vec![needs("late")],
+            &[PushEvent::NeedsInput],
+            |_| true,
+            &mut stash,
+            2,
+            now,
+        );
+        assert_eq!(go, [needs("late")]);
+        assert_eq!(crowded, ["late"]);
     }
 }
