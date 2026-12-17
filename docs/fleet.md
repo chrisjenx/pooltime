@@ -80,7 +80,7 @@ directly, so the server need not be running:
 pooltime server add-machine mini-1
 pooltime server add-view laptop
 pooltime server add-view me-admin --admin
-pooltime server tokens            # every token and pending join code
+pooltime server tokens            # live tokens and pending join codes (--all: revoked too)
 pooltime server revoke mini-1     # takes its tokens away at once; --role machine|view|admin for one
 pooltime server push-test phone   # a test push to the view's phones (see Push notifications)
 ```
@@ -139,7 +139,7 @@ files (see [Shared Claude files](#shared-claude-files)).
 | Flag | Meaning |
 |---|---|
 | `--repo NAME=PATH` | a repo sessions can start in (repeatable; replaces the list). Only these repos are cleaned up automatically |
-| `--repo-root DIR` | a folder whose git repos (each child with a `.git`) are offered too (repeatable; replaces the list) |
+| `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos are cleaned up automatically |
 | `--ssh [USER@]HOST` | how a view on another machine reaches this one to open a session. Without it, other machines can list this machine's sessions but not open them |
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
 | `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script |
