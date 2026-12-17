@@ -594,12 +594,17 @@ view run uses a new random token in its links. Sessions on the view's own machin
 paths as they are.
 
 **Files a session names.** A view that says which session it opens a file from
-(`GET /fleet/v1/files/{machine}?path=PATH&session=ID`; the phone app does, the desktop view does
-not yet) may also open the files that session's transcript, or one of its subagents' transcripts,
-names, wherever the session put them:
+(`GET /fleet/v1/files/{machine}?path=PATH&session=ID`; the phone app does, and so does
+`pooltime view` for the links in a session it shows) may also open the files that session's
+transcript, or one of its subagents' transcripts, names, wherever the session put them:
 
 - the `file_path`, `notebook_path` or `path` of a tool call (Write, Edit, MultiEdit, Read,
   NotebookEdit, …) and the file a tool answered with;
+- a path in the input of a tool call the app shows as text with links, read as free text: an
+  `AskUserQuestion`'s questions, headers and options (labels, descriptions, previews), an
+  `ExitPlanMode` plan, a subagent's prompt, a Bash command, an MCP or other tool's arguments
+  (every tool but Write, Edit, MultiEdit, NotebookEdit, Read, TodoWrite, WebFetch and WebSearch,
+  whose content is not linked; at most 256 strings per call);
 - a path in the text of a user or assistant message or of a tool result: absolute, `~/…`,
   `file://…`, or relative (resolved against the folder the session was in when it wrote it, and
   against the session's folder, as the app resolves it).
@@ -633,6 +638,27 @@ a rewound turn named still opens. A file the session never named answers `PATH i
 referenced by this session and not under this machine's repos, temp folders or session job
 folders`; a named one in a place that is never sent answers `PATH is referenced by this session
 but not under …`, with the reason. Without `session` (older apps and servers) nothing changes.
+
+**A name the session wrote elsewhere.** The app links a bare file name in a message
+(`profile-compare.html` in a code span) by joining it to the session's folder, but the session may
+have written the file somewhere else (a tool's own folder, say). When a request with `session`
+asks for a path in the session's folder (or a relative one) and nothing is there, the agent looks
+for where the session meant:
+
+1. the newest absolute or `~/…` path in the last 4 MiB of the session's transcript that ends with
+   the asked-for path (whole names: `compare/p.html` matches `~/x/compare/p.html`, not
+   `~/x/mycompare/p.html`) and is a file, opened under every rule above (roots, the files a session
+   names, `share_hidden`, credentials). If such a file exists but is refused, that refusal is the
+   answer (with how to share its hidden folder, when that's why);
+2. otherwise, when the session's folder is in a git repo, the one tracked file (`git ls-files`)
+   whose path ends with it; two or more answer `no file named NAME in FOLDER or mentioned in this
+   session; N files in its repo end with NAME, which is ambiguous (a/NAME, b/NAME)`.
+
+A file in the session's folder always wins. The answer names the file really read: the agent's
+result carries it in `path`, the server sends it in an `x-pooltime-path` header (percent-encoded),
+the app's file viewer shows it in its title and subtitle and resolves the page's relative links
+from it, and `pooltime view` redirects its link there. With nothing found the answer is `no file
+named NAME in FOLDER or mentioned in this session`.
 
 **Shared hidden folders.** Some tools keep their work files (mocks, compare pages, reports) in a
 hidden folder in your home, such as `~/.mytool`. List it in `share_hidden` (`agent.toml`:

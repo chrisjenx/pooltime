@@ -18,24 +18,39 @@ const ST: &[u8] = b"\x1b\\";
 const PATH_STARTS: &[&str] = &["/Users/", "/home/", "/tmp/", "/private/", "/var/", "/opt/"];
 
 /// Serve fetched files on `127.0.0.1` until the runtime ends. Returns the links' base,
-/// `http://127.0.0.1:<port>/<token>`; a link is `<base>/<machine><absolute path>`.
+/// `http://127.0.0.1:<port>/<token>`; a link is `<base>/<machine>/<session><absolute path>`
+/// ([`base`]), the session being the one shown (`-` for none), whose transcript's references the
+/// agent opens too.
 pub async fn serve(client: Client) -> std::io::Result<String> {
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
     let port = listener.local_addr()?.port();
     let token = crate::util::random_hex(16);
     let app = Router::new()
-        .route(&format!("/{token}/{{machine}}/{{*path}}"), get(fetch))
-        .with_state(client);
+        .route(
+            &format!("/{token}/{{machine}}/{{session}}/{{*path}}"),
+            get(fetch),
+        )
+        .with_state((client, token.clone()));
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
     Ok(format!("http://127.0.0.1:{port}/{token}"))
 }
 
+/// The links' base for `session` on `machine` ([`serve`]'s base given).
+pub fn base(served: &str, machine: &str, session: &str) -> String {
+    let session = if session.is_empty() { "-" } else { session };
+    format!(
+        "{served}/{}/{}",
+        crate::cli::client::seg(machine),
+        crate::cli::client::seg(session)
+    )
+}
+
 async fn fetch(
-    State(client): State<Client>,
+    State((client, token)): State<(Client, String)>,
     headers: HeaderMap,
-    Path((machine, path)): Path<(String, String)>,
+    Path((machine, session, path)): Path<(String, String, String)>,
 ) -> Response {
     // A page served under another name (DNS rebinding) cannot read these.
     let host = headers
@@ -46,8 +61,23 @@ async fn fetch(
         return StatusCode::FORBIDDEN.into_response();
     }
     let path = format!("/{path}");
-    match client.file(&machine, &path).await {
-        Ok(bytes) => (file_headers(content_type(&path, &bytes)), bytes).into_response(),
+    let sid = Some(session.as_str()).filter(|s| *s != "-");
+    match client.file(&machine, &path, sid).await {
+        // Found elsewhere (a name the session wrote in another folder): shown from where it is,
+        // so a page's relative links resolve there.
+        Ok((_, Some(at))) if at != path && at.starts_with('/') => {
+            let to = format!(
+                "/{token}/{}/{}{}",
+                crate::cli::client::seg(&machine),
+                crate::cli::client::seg(&session),
+                String::from_utf8_lossy(&encode(at.as_bytes()))
+            );
+            match HeaderValue::from_str(&to) {
+                Ok(v) => (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, v)]).into_response(),
+                Err(_) => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        Ok((bytes, _)) => (file_headers(content_type(&path, &bytes)), bytes).into_response(),
         Err(e) => (
             StatusCode::NOT_FOUND,
             file_headers("text/plain; charset=utf-8"),
@@ -263,6 +293,18 @@ mod tests {
 
     fn link(uri: &str, text: &str) -> String {
         format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\")
+    }
+
+    #[test]
+    fn a_links_base_names_the_machine_and_the_session() {
+        assert_eq!(
+            base("http://127.0.0.1:9/t", "mini 1", "s-1"),
+            "http://127.0.0.1:9/t/mini%201/s-1"
+        );
+        assert_eq!(
+            base("http://127.0.0.1:9/t", "mini", ""),
+            "http://127.0.0.1:9/t/mini/-"
+        );
     }
 
     #[test]

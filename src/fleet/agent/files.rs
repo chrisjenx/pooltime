@@ -452,6 +452,208 @@ fn read_in(roots: &[PathBuf], path: &str, home: Option<&Path>) -> Result<Vec<u8>
     read_with(roots, path, home, None)
 }
 
+/// Where else a session's view may mean by a path in the session's folder that isn't there (see
+/// [`read_located`]).
+pub struct Lookup<'a> {
+    /// The session's folders (`~/…` meaning home; relative ones are left out), its working folder
+    /// first.
+    pub folders: &'a [String],
+    /// Its transcript, when found.
+    pub transcript: Option<&'a Path>,
+}
+
+/// What [`read_located`] read: the content, and the file really read when it is not the one
+/// asked for (absolute).
+#[derive(Debug)]
+pub struct Located {
+    pub bytes: Vec<u8>,
+    pub at: Option<PathBuf>,
+}
+
+/// Most tracked files of a repo looked at for a file by name.
+const MAX_TRACKED: usize = 200_000;
+
+/// [`read_for`], and when a session's view asks for a path in the session's folder (relative,
+/// or absolute under one of [`Lookup::folders`]) that isn't there, where the session must have
+/// meant: a link in a message (`profile-compare.html` in a code span) is joined to the session's
+/// folder, while the file may be wherever a tool wrote it.
+/// 1. The newest absolute or `~/…` path the end of the transcript names
+///    ([`crate::fleet::claude::refs::mentions_ending`]) that ends with the relative path and is a
+///    file, opened under the same rules as any read (roots, session grants, `share_hidden`,
+///    sensitive files). When one such file exists but is refused, that refusal is the answer.
+/// 2. Otherwise the one file git tracks in the folder's repo whose path ends with it; two or more
+///    are ambiguous and open none.
+///
+/// [`Located::at`] says which file was read then (and for a relative path, where it is).
+pub fn read_located(
+    roots: &[PathBuf],
+    path: &str,
+    session: Option<&SessionFiles>,
+    lookup: Option<&Lookup>,
+) -> Result<Located, String> {
+    read_located_in(
+        roots,
+        path,
+        crate::config::home_dir().as_deref(),
+        session,
+        lookup,
+    )
+}
+
+fn read_located_in(
+    roots: &[PathBuf],
+    path: &str,
+    home: Option<&Path>,
+    session: Option<&SessionFiles>,
+    lookup: Option<&Lookup>,
+) -> Result<Located, String> {
+    let as_is = || read_with(roots, path, home, session).map(|bytes| Located { bytes, at: None });
+    let (Some(lookup), Some(_)) = (lookup, session) else {
+        return as_is();
+    };
+    let folders: Vec<PathBuf> = lookup
+        .folders
+        .iter()
+        .map(|f| expand_tilde(f, home))
+        .filter(|f| f.is_absolute() && f.parent().is_some())
+        .map(|f| crate::fleet::claude::refs::fold(&f))
+        .collect();
+    let Some((asked, rel, folder)) = in_folder(&expand_tilde(path, home), &folders) else {
+        return as_is();
+    };
+    let relative = !Path::new(path).is_absolute() && !path.starts_with('~');
+    if asked.symlink_metadata().is_ok() {
+        if !relative {
+            return as_is();
+        }
+        let bytes = read_with(roots, &asked.to_string_lossy(), home, session)?;
+        return Ok(Located {
+            bytes,
+            at: Some(asked),
+        });
+    }
+    let rel_s = rel.to_string_lossy().into_owned();
+    let open = |p: &Path| {
+        read_with(roots, &p.to_string_lossy(), home, session).map(|bytes| Located {
+            bytes,
+            at: Some(p.to_path_buf()),
+        })
+    };
+    // 1. Where the session's transcript says such a file is, newest first.
+    if let Some(t) = lookup.transcript {
+        let mut refused = None;
+        for cand in crate::fleet::claude::refs::mentions_ending(t, &rel_s, home) {
+            if !cand.is_file() {
+                continue;
+            }
+            match open(&cand) {
+                Ok(found) => return Ok(found),
+                Err(e) => {
+                    refused.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(e) = refused {
+            return Err(e);
+        }
+    }
+    let missing = format!(
+        "no file named {rel_s} in {} or mentioned in this session",
+        folder.display()
+    );
+    // 2. The one file of that name git tracks in the folder's repo.
+    let Some(top) = git_toplevel(&folder) else {
+        return Err(missing);
+    };
+    let mut hits: Vec<PathBuf> = git_tracked(&top)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| Path::new(f).ends_with(&rel))
+        .map(|f| top.join(f))
+        .filter(|p| p.is_file())
+        .collect();
+    hits.dedup();
+    match hits.as_slice() {
+        [] => Err(missing),
+        [one] => open(one),
+        many => {
+            let shown: Vec<String> = many
+                .iter()
+                .take(3)
+                .map(|p| {
+                    p.strip_prefix(&top)
+                        .unwrap_or(p)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            Err(format!(
+                "{missing}; {} files in its repo end with {rel_s}, which is ambiguous ({}{})",
+                many.len(),
+                shown.join(", "),
+                if many.len() > shown.len() {
+                    ", …"
+                } else {
+                    ""
+                }
+            ))
+        }
+    }
+}
+
+/// `given` as (the path asked for, that path relative to the folder, the folder) when it is a
+/// relative path (in the first of `folders` that has it, else the first) or an absolute one in
+/// one of `folders`; the relative part must be plain names (no `..`).
+fn in_folder(given: &Path, folders: &[PathBuf]) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let names = |r: &Path| {
+        r.components().next().is_some() && r.components().all(|c| matches!(c, Component::Normal(_)))
+    };
+    if given.is_relative() {
+        let rel: PathBuf = given
+            .components()
+            .filter(|c| *c != Component::CurDir)
+            .collect();
+        if !names(&rel) {
+            return None;
+        }
+        let folder = folders
+            .iter()
+            .find(|f| f.join(&rel).symlink_metadata().is_ok())
+            .or_else(|| folders.first())?;
+        return Some((folder.join(&rel), rel, folder.clone()));
+    }
+    if given.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    let folded = crate::fleet::claude::refs::fold(given);
+    folders.iter().find_map(|f| {
+        let rel = folded.strip_prefix(f).ok()?;
+        names(rel).then(|| (folded.clone(), rel.to_path_buf(), f.clone()))
+    })
+}
+
+/// The files git tracks in the work tree `top` (relative to it), at most [`MAX_TRACKED`].
+fn git_tracked(top: &Path) -> Option<Vec<String>> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(top)
+        .args(["ls-files", "-z"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        out.stdout
+            .split(|&b| b == 0)
+            .filter(|f| !f.is_empty())
+            .take(MAX_TRACKED)
+            .map(|f| String::from_utf8_lossy(f).into_owned())
+            .collect()
+    })
+}
+
 /// Where a session's reference may open a file: strictly inside `home`, through no hidden folder
 /// (nor a hidden file) at any depth, under a first folder that is not `Library`, and in none of
 /// `protected`, nor `/dev`, `/proc` or `/sys`. A first folder in `shared` (resolved, directly in
@@ -2603,5 +2805,195 @@ mod tests {
             every_tree,
         );
         assert!(got.is_empty());
+    }
+
+    /// A session working in the git work tree `~/git/wt` (tracked: `docs/only.md`,
+    /// `docs/x/notes.md`, `docs/y/notes.md`) whose transcript's `texts` say where it wrote files.
+    struct Elsewhere {
+        _d: tempfile::TempDir,
+        home: PathBuf,
+        wt: PathBuf,
+        transcript: PathBuf,
+    }
+
+    impl Elsewhere {
+        fn new(texts: &[&str]) -> Elsewhere {
+            let d = tempfile::tempdir().unwrap();
+            let home = d.path().join("home");
+            let wt = home.join("git/wt");
+            for f in ["docs/only.md", "docs/x/notes.md", "docs/y/notes.md"] {
+                let p = wt.join(f);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, f).unwrap();
+            }
+            assert!(git(&wt, &["init", "-q"]));
+            assert!(git(&wt, &["add", "."]));
+            let transcript = home.join(".claude/projects/p/s.jsonl");
+            std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            let body: String = texts
+                .iter()
+                .map(|t| {
+                    let t = t
+                        .replace("<home>", &s(&home))
+                        .replace("<tmp>", &s(d.path()));
+                    format!(
+                        "{}\n",
+                        serde_json::json!({
+                            "type": "user", "cwd": s(&wt),
+                            "message": {"content": [{"type": "tool_result",
+                                "content": t}]}
+                        })
+                    )
+                })
+                .collect();
+            std::fs::write(&transcript, body).unwrap();
+            Elsewhere {
+                _d: d,
+                home,
+                wt,
+                transcript,
+            }
+        }
+
+        /// Put `content` at `rel` (`<home>/…` or `<tmp>/…`).
+        fn put(&self, rel: &str, content: &str) -> PathBuf {
+            let p = PathBuf::from(
+                rel.replace("<home>", &s(&self.home))
+                    .replace("<tmp>", &s(self._d.path())),
+            );
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, content).unwrap();
+            p
+        }
+
+        /// Read `path` as a view of this session would, the work tree a root, sharing `shared`.
+        fn read(&self, path: &str, shared: &[&str]) -> Result<Located, String> {
+            let folders = [s(&self.wt)];
+            let refs = crate::fleet::claude::refs::SessionRefs::of(
+                &self.transcript,
+                &folders,
+                Some(&self.home),
+            );
+            let protected = [self.home.join(".claude")];
+            let shared: Vec<PathBuf> = shared
+                .iter()
+                .map(|d| expand_tilde(d, Some(&self.home)))
+                .collect();
+            let session = SessionFiles {
+                refs: &refs,
+                protected: &protected,
+                shared: &shared,
+                machine: "mach-a",
+            };
+            let lookup = Lookup {
+                folders: &folders,
+                transcript: Some(&self.transcript),
+            };
+            read_located_in(
+                std::slice::from_ref(&self.wt),
+                path,
+                Some(&self.home),
+                Some(&session),
+                Some(&lookup),
+            )
+        }
+    }
+
+    const PAGE: &str = "<home>/.mytool/stacks/st-1/tickets/tk-1/compare/profile-compare.html";
+
+    #[test]
+    fn a_missing_name_in_the_folder_opens_where_the_transcript_says_it_is() {
+        let t = Elsewhere::new(&[&format!("Wrote {PAGE}"), "done"]);
+        let page = t.put(PAGE, "the page");
+        let asked = s(&t.wt.join("profile-compare.html"));
+        let got = t.read(&asked, &["~/.mytool"]).unwrap();
+        assert_eq!(got.bytes, b"the page");
+        assert_eq!(got.at.as_deref(), Some(page.as_path()));
+        // Asked for by its relative path too, and named as `~/…`.
+        let t = Elsewhere::new(&[
+            "open ~/.mytool/stacks/st-1/tickets/tk-1/compare/profile-compare.html",
+        ]);
+        let page = t.put(PAGE, "the page");
+        let got = t
+            .read("compare/profile-compare.html", &["~/.mytool"])
+            .unwrap();
+        assert_eq!(got.at.as_deref(), Some(page.as_path()));
+        // The hidden folder not shared: refused, saying how to share it.
+        let err = t.read("profile-compare.html", &[]).unwrap_err();
+        assert!(err.contains("--share-hidden ~/.mytool"), "{err}");
+    }
+
+    #[test]
+    fn the_newest_mention_wins() {
+        let t = Elsewhere::new(&[
+            "first <home>/out/a/report.html",
+            "then <home>/out/b/report.html",
+            "and a different <home>/out/c/report.md",
+        ]);
+        t.put("<home>/out/a/report.html", "old");
+        let b = t.put("<home>/out/b/report.html", "new");
+        let got = t.read(&s(&t.wt.join("report.html")), &[]).unwrap();
+        assert_eq!((got.bytes.as_slice(), got.at), (&b"new"[..], Some(b)));
+    }
+
+    #[test]
+    fn a_mention_outside_what_may_be_read_is_refused() {
+        // Outside home, and a credentials file in a shared folder.
+        let t = Elsewhere::new(&["<tmp>/outside/report.html", "<home>/.mytool/.env"]);
+        t.put("<tmp>/outside/report.html", "x");
+        t.put("<home>/.mytool/.env", "SECRET=1");
+        let err = t.read(&s(&t.wt.join("report.html")), &[]).unwrap_err();
+        assert!(
+            err.contains("is referenced by this session but not under"),
+            "{err}"
+        );
+        let err = t.read(&s(&t.wt.join(".env")), &["~/.mytool"]).unwrap_err();
+        assert!(err.starts_with("refused: sensitive file"), "{err}");
+    }
+
+    #[test]
+    fn a_file_in_the_folder_wins_over_mentions() {
+        let t = Elsewhere::new(&[&format!("Wrote {PAGE}")]);
+        t.put(PAGE, "elsewhere");
+        let here = t.put(&s(&t.wt.join("profile-compare.html")), "here");
+        let got = t.read(&s(&here), &["~/.mytool"]).unwrap();
+        assert_eq!((got.bytes.as_slice(), got.at), (&b"here"[..], None));
+        // A relative path says where it is.
+        let got = t.read("profile-compare.html", &["~/.mytool"]).unwrap();
+        assert_eq!(got.at, Some(here));
+    }
+
+    #[test]
+    fn a_unique_tracked_file_opens_and_two_are_ambiguous() {
+        let t = Elsewhere::new(&[]);
+        let got = t.read(&s(&t.wt.join("only.md")), &[]).unwrap();
+        assert_eq!(got.bytes, b"docs/only.md");
+        let real = t.wt.canonicalize().unwrap().join("docs/only.md");
+        assert_eq!(got.at, Some(real));
+        let err = t.read(&s(&t.wt.join("notes.md")), &[]).unwrap_err();
+        assert!(
+            err.contains("2 files in its repo end with notes.md, which is ambiguous"),
+            "{err}"
+        );
+        assert!(err.contains("docs/x/notes.md, docs/y/notes.md"), "{err}");
+    }
+
+    #[test]
+    fn nothing_anywhere_says_so() {
+        let t = Elsewhere::new(&["<home>/out/a/other.html"]);
+        let err = t.read(&s(&t.wt.join("nope.html")), &[]).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "no file named nope.html in {} or mentioned in this session",
+                t.wt.display()
+            )
+        );
+        // Without a session, or for a path outside its folder, the error is as before.
+        let err = read_located_in(&[], &s(&t.wt.join("nope.html")), Some(&t.home), None, None)
+            .unwrap_err();
+        assert!(err.starts_with("no file at"), "{err}");
+        let err = t.read(&s(&t.home.join("out/nope.html")), &[]).unwrap_err();
+        assert!(err.starts_with("no file at"), "{err}");
     }
 }

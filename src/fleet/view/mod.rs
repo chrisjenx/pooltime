@@ -1032,7 +1032,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         .links
         .as_ref()
         .filter(|_| !local)
-        .map(|base| format!("{base}/{}", m.name));
+        .map(|base| links::base(base, &m.name, &s.info.session_id));
     relay::debug_log(&format!(
         "open {} on {} local={local}",
         s.info.job_id, m.name
