@@ -438,6 +438,9 @@ pub enum PushEvent {
     NeedsInput,
     /// A working session ended done or failed.
     Finished,
+    /// A session still needs input some minutes after it first asked (sent only to devices whose
+    /// notification settings ask for reminders; not an `events` entry: it follows `needs_input`).
+    Reminder,
 }
 
 impl PushEvent {
@@ -445,6 +448,7 @@ impl PushEvent {
         match self {
             PushEvent::NeedsInput => "needs_input",
             PushEvent::Finished => "finished",
+            PushEvent::Reminder => "reminder",
         }
     }
 }

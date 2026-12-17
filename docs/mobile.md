@@ -300,7 +300,7 @@ stops following it and a button jumps back to the latest.
 ## Pool and notifications
 
 The Pool tab is fetched when you open it and on pull to refresh (the pool does not push its
-status). With **Notify when a session waits for you** on (Settings), a session that starts asking a
+status). With **Notifications** on (Settings), a session that starts asking a
 question is announced without getting in the way: while the app is in the foreground (any screen,
 split screen too) there is no system notification, only a haptic tick and a short "… needs you"
 banner with Open (nothing for the session on screen). The live list only runs while the app is
@@ -308,6 +308,24 @@ open, so notifications on a closed app or a locked phone come from remote push
 ([push.md](push.md)): the fleet server notifies the phone, a push that arrives while the app is
 open is not shown, and coming back to the app clears the notifications of sessions that no longer
 wait. Settings shows whether push is registered.
+
+**Settings > Notifications** (under the main Notifications switch) chooses what reaches the phone,
+and the fleet server keeps the choice with the phone's push registration, so it only sends that:
+
+- **Needs you** (a question or an approval) and **Finished** on or off. Finished is quiet: no
+  sound, no banner, in the notification shade only.
+- **Reminders**: while a session still waits, a reminder every Off / 5 / 10 / 15 (default) / 30 /
+  60 minutes, at most three per wait; answering stops them. The server sends them, so they come
+  with the app closed. They remind of what Needs you announces, so the row is off while Needs you
+  is.
+- **Sound & priority…** opens the system's notification settings for the app, where each category
+  (Needs you, Reminders, Finished, System) is its own channel (Android) with its own sound,
+  vibration and importance.
+
+Notifications stack per category: the app's own under a summary ("3 sessions need you") on
+Android, and in one thread per category on iOS. A session's newer notification still replaces its
+older one. A fleet server from before these settings ignores them and keeps sending everything to
+the Needs you channel.
 
 | Pool (iOS) | Accounts (iOS) | Pool (Android) | A session starts waiting (Android) | The notification |
 |---|---|---|---|---|

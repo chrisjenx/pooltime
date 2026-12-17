@@ -20,6 +20,9 @@ sealed interface Route {
 
     @Serializable data object Settings : Route
 
+    /** Settings > Notifications. */
+    @Serializable data object NotificationSettings : Route
+
     @Serializable data object Chats : Route
 
     @Serializable data class Chat(val id: String) : Route

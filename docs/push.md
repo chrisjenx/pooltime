@@ -107,7 +107,7 @@ broken service account is logged once and the server runs on without pushes.
 
 ## 6. Register the phone and test
 
-1. In the app: **Settings > Notify when a session waits for you** on. The line under it says
+1. In the app: **Settings > Notifications** on. The line under it says
    "Pushed by your fleet server" once the phone's token is registered (it registers on every start,
    when Firebase rotates the token, and unregisters when you turn notifications off or leave the
    fleet).
@@ -120,6 +120,11 @@ broken service account is logged once and the server runs on without pushes.
 
 3. Lock the phone and let a session ask a question: the lock screen shows "A session needs your
    input"; tapping it opens that session.
+4. **Settings > Notifications** chooses what reaches this phone: Needs you, Finished and
+   Reminders (and how often: off, 5, 10, 15, 30 or 60 minutes, at most three per wait). The
+   server keeps these with the phone's registration and sends only what it asked for. "Sound &
+   priority…" opens the system settings of the app's notification categories (Needs you,
+   Reminders, Finished, System), where each one's importance and sound can be changed.
 
 Troubleshooting:
 
@@ -137,7 +142,9 @@ Troubleshooting:
 | A burst of sessions waited but fewer pushes came | while FCM asks the server to back off (429/5xx) pushes are dropped, not queued |
 
 What a push contains: the title "pooltime", the body "A session needs your input" / "A session
-finished" (or the session name with `include_names`), and data `{session, event, url}`. With
+finished" / "A session still needs your input" (or the session name with `include_names`), and
+data `{session, event, url, group}`; `group` is the category (see [fleet.md, Push
+notifications](fleet.md#push-notifications)). With
 `include_names`, when the fleet's sessions span more than one Claude Code profile
 ([fleet.md](fleet.md#profiles)), the body starts with the session's profile ("Work · fix-login
 needs your input"); generic wording never names it. Never transcript, question or file text.

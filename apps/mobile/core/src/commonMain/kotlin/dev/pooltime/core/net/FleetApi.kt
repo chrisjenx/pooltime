@@ -389,14 +389,38 @@ class FleetApi(
         decode(checked(resp).bodyAsText(), dev.pooltime.core.push.PushConfig.serializer())
     }
 
-    /** Register this device's push token for this view (stored even while push is off on the server). */
-    suspend fun pushRegister(token: String, platform: String): Unit = call {
+    /**
+     * Register this device's push token for this view (stored even while push is off on the server),
+     * with what it wants to be notified of. True when the server kept [prefs]: it echoes them back;
+     * a server from before notification settings ignores them and answers without.
+     */
+    suspend fun pushRegister(token: String, platform: String, prefs: dev.pooltime.core.repo.NotificationPrefs? = null): Boolean = call {
         val body = kotlinx.serialization.json.buildJsonObject {
             put("token", kotlinx.serialization.json.JsonPrimitive(token))
             put("platform", kotlinx.serialization.json.JsonPrimitive(platform))
+            prefs?.let { put("prefs", FleetJson.encodeToJsonElement(dev.pooltime.core.repo.NotificationPrefs.serializer(), it)) }
         }.toString()
         val resp = http.request {
             fleet(HttpMethod.Post, "/push/register")
+            timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
+            contentType(ContentType.Application.Json)
+            setBody(body)
+        }
+        val text = checked(resp).bodyAsText()
+        val echoed = runCatching {
+            (FleetJson.parseToJsonElement(text) as? JsonObject)?.get("prefs")
+        }.getOrNull()
+        echoed != null && echoed !is kotlinx.serialization.json.JsonNull
+    }
+
+    /** `POST /fleet/v1/push/prefs`: this device's notification settings; 404 when the server has no such device. */
+    suspend fun pushPrefs(token: String, prefs: dev.pooltime.core.repo.NotificationPrefs): Unit = call {
+        val body = kotlinx.serialization.json.buildJsonObject {
+            put("token", kotlinx.serialization.json.JsonPrimitive(token))
+            put("prefs", FleetJson.encodeToJsonElement(dev.pooltime.core.repo.NotificationPrefs.serializer(), prefs))
+        }.toString()
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/push/prefs")
             timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
             contentType(ContentType.Application.Json)
             setBody(body)
