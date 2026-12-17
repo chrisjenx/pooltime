@@ -285,6 +285,9 @@ pub enum ActivityKind {
     /// Claude Code says working, but nothing runs, nothing is scheduled and the transcript is
     /// quiet.
     Idle,
+    /// Claude Code says working, but its turn keeps failing to reach the model API (it is
+    /// retrying, with no output for a while). Clears once output resumes.
+    Stalled,
     #[serde(other)]
     Unknown,
 }

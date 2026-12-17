@@ -399,6 +399,7 @@ agent reads more than that state and reports an `activity` with each session:
 | background | no turn, but `inFlight` names work: `local_agent` (subagents), `local_bash` (background shells), `mcp_task`, monitors, or a kind this build does not know | Working, spinner; the text says what it waits on (`waiting on 2 subagents`) |
 | scheduled | nothing runs; the only pending task is a wake-up (`session_cron`) | Scheduled, `↻`, below Completed; the text names the schedule of the session's latest cron that was created and not cancelled (`next wake-up daily 08:17`) |
 | idle | Claude Code says working, nothing runs or is scheduled and the transcript has been quiet 90 s, or the process exited (`not running`) | Idle, dim `◦`, below Completed |
+| stalled | a turn runs but keeps failing to reach the model API: two or more retry entries (`system` `api_error`, or an `isApiErrorMessage` reply) and no model output for 60 s, the latest under 5 minutes old. Clears when output resumes | Working; the text says `can't reach the model API, retrying` (or `model API rate limited, retrying`) |
 
 A session waiting for an answer (blocked, or working with Claude Code's status `waiting` or
 tempo `blocked`) lists under Needs input whatever else is pending, the same rule as the "needs
