@@ -17,8 +17,10 @@
 //!   after it cannot take the push back.
 //!
 //! A claim belongs to one stall. A session that is seen not stalled in a pass and then stalls
-//! again gets a fresh claim whatever its stall key; a stash is owned by a claim only if that
-//! claim ended after the stash was taken.
+//! again gets a fresh claim whatever its stall key. A stash is owned by a claim that ended after
+//! the stash was taken, or by one that [`View::covers`] the wait the push path stashed it for:
+//! the assistant may see a stall, and even answer it, before the push path first sees the
+//! session wait, and that late push is still the claim's to decide.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
@@ -59,6 +61,18 @@ pub struct View {
     pub ended: u64,
     /// The stall was seen cleared since this claim began: whatever it says is about an older one.
     pub gap: bool,
+    /// Unix ms the pass that began it read the fleet (and found the stall), at or before it read.
+    pub began: u64,
+}
+
+impl View {
+    /// Whether this claim is about the wait the push path saw begin after it last saw the
+    /// session not waiting at `clear_ms` (stamped at or after that read): the pass that began
+    /// the claim read the fleet later, so it found this same wait, and no pass saw the stall
+    /// clear since.
+    pub fn covers(&self, clear_ms: u64) -> bool {
+        !self.gap && self.began > clear_ms
+    }
 }
 
 struct Entry {
@@ -71,16 +85,19 @@ struct Entry {
     ended: u64,
     /// A pass saw the session not stalled after this claim began.
     gap: bool,
+    /// Unix ms the pass that began it read the fleet.
+    began: u64,
 }
 
 impl Entry {
-    fn fresh(key: Option<String>, deadline: u64) -> Entry {
+    fn fresh(key: Option<String>, began: u64, deadline: u64) -> Entry {
         Entry {
             key,
             state: Claim::Active,
             deadline,
             ended: 0,
             gap: false,
+            began,
         }
     }
 
@@ -91,6 +108,7 @@ impl Entry {
             deadline: 0,
             ended: now,
             gap: false,
+            began: now,
         }
     }
 }
@@ -112,11 +130,13 @@ impl Claims {
                     claim: Claim::Released,
                     ended: e.deadline,
                     gap: e.gap,
+                    began: e.began,
                 },
                 s => View {
                     claim: s,
                     ended: e.ended,
                     gap: e.gap,
+                    began: e.began,
                 },
             }
         })
@@ -181,15 +201,17 @@ impl Claims {
         }
     }
 
-    /// One pass: `claimable` sessions (resolved level `safe` or above, not driving, a stall
-    /// suspected, an agent that can peek) with their stall key are claimed, `stalled` are the
-    /// sessions with a suspected stall, and `extend(sid)` says how long a judge in flight may
-    /// still run. An active claim of anything else ends released; claims that ended and whose
-    /// stall is gone are forgotten after [`SETTLE`].
+    /// One pass, which read the fleet at `seen` (Unix ms, taken before the read): `claimable`
+    /// sessions (resolved level `safe` or above, not driving, a stall suspected, an agent that
+    /// can peek) with their stall key are claimed, `stalled` are the sessions with a suspected
+    /// stall, and `extend(sid)` says how long a judge in flight may still run. An active claim of
+    /// anything else ends released; claims that ended and whose stall is gone are forgotten after
+    /// [`SETTLE`].
     pub(super) fn sync(
         &mut self,
         claimable: &HashMap<String, String>,
         stalled: &HashSet<String>,
+        seen: u64,
         now: u64,
         window: Duration,
         extend: impl Fn(&str) -> Option<u64>,
@@ -209,7 +231,7 @@ impl Claims {
             }
         }
         for (sid, key) in claimable {
-            let fresh = || Entry::fresh(Some(key.clone()), now.saturating_add(window));
+            let fresh = || Entry::fresh(Some(key.clone()), seen, now.saturating_add(window));
             match self.by_session.get_mut(sid) {
                 None => {
                     self.by_session.insert(sid.clone(), fresh());
@@ -262,19 +284,19 @@ mod tests {
     fn a_claim_starts_at_first_suspicion_and_ends_at_its_deadline() {
         let mut c = Claims::default();
         assert_eq!(claim(&c, "s1", 0), None);
-        c.sync(&one("s1", "k"), &stalled("s1"), 100, WINDOW, NO);
+        c.sync(&one("s1", "k"), &stalled("s1"), 100, 100, WINDOW, NO);
         assert_eq!(claim(&c, "s1", 100), Some(Claim::Active));
         assert_eq!(claim(&c, "s1", 1099), Some(Claim::Active));
         assert_eq!(claim(&c, "s1", 1100), Some(Claim::Released));
         // Passes after the deadline do not claim the same stall again.
-        c.sync(&one("s1", "k"), &stalled("s1"), 1200, WINDOW, NO);
+        c.sync(&one("s1", "k"), &stalled("s1"), 1200, 1200, WINDOW, NO);
         assert_eq!(claim(&c, "s1", 1200), Some(Claim::Released));
     }
 
     #[test]
     fn a_judge_in_flight_keeps_the_claim_past_its_deadline_for_as_long_as_it_may_run() {
         let mut c = Claims::default();
-        c.sync(&one("s1", "k"), &stalled("s1"), 0, WINDOW, NO);
+        c.sync(&one("s1", "k"), &stalled("s1"), 0, 0, WINDOW, NO);
         assert_eq!(
             c.state("s1", 1500, Some(1000)).unwrap().claim,
             Claim::Active
@@ -284,7 +306,7 @@ mod tests {
             Claim::Released
         );
         // A pass inside the extension does not release it either.
-        c.sync(&one("s1", "k"), &stalled("s1"), 1500, WINDOW, |_| {
+        c.sync(&one("s1", "k"), &stalled("s1"), 1500, 1500, WINDOW, |_| {
             Some(1000)
         });
         assert_eq!(
@@ -292,43 +314,71 @@ mod tests {
             Claim::Active
         );
         // Without the judge, the same pass releases it.
-        c.sync(&one("s1", "k"), &stalled("s1"), 1600, WINDOW, NO);
+        c.sync(&one("s1", "k"), &stalled("s1"), 1600, 1600, WINDOW, NO);
         assert_eq!(claim(&c, "s1", 1600), Some(Claim::Released));
     }
 
     #[test]
     fn a_stall_seen_cleared_and_back_is_claimed_afresh_whatever_its_key() {
         let mut c = Claims::default();
-        c.sync(&one("s1", "k"), &stalled("s1"), 0, WINDOW, NO);
+        c.sync(&one("s1", "k"), &stalled("s1"), 0, 0, WINDOW, NO);
         c.replied("s1", 10);
         assert_eq!(claim(&c, "s1", 20), Some(Claim::Replied));
         // Same key, no pass saw it clear: still the same stall.
-        c.sync(&one("s1", "k"), &stalled("s1"), 30, WINDOW, NO);
+        c.sync(&one("s1", "k"), &stalled("s1"), 30, 30, WINDOW, NO);
         assert_eq!(claim(&c, "s1", 30), Some(Claim::Replied));
         // A pass saw the session not stalled; then it stalls again with the same key.
-        c.sync(&HashMap::new(), &HashSet::new(), 40, WINDOW, NO);
+        c.sync(&HashMap::new(), &HashSet::new(), 40, 40, WINDOW, NO);
         assert!(c.state("s1", 40, None).unwrap().gap);
-        c.sync(&one("s1", "k"), &stalled("s1"), 50, WINDOW, NO);
+        c.sync(&one("s1", "k"), &stalled("s1"), 50, 50, WINDOW, NO);
         let v = c.state("s1", 50, None).unwrap();
         assert_eq!((v.claim, v.gap), (Claim::Active, false));
     }
 
     #[test]
+    fn a_claim_covers_a_wait_the_push_path_saw_begin_before_the_pass_that_began_it() {
+        let mut c = Claims::default();
+        // The push path last saw the session not waiting at 100. The pass that began the claim
+        // read the fleet at 120 and synced at 130; the assistant replied at 140, before the push
+        // path looked again.
+        c.sync(&one("s1", "k"), &stalled("s1"), 120, 130, WINDOW, NO);
+        c.replied("s1", 140);
+        let v = c.state("s1", 150, None).unwrap();
+        assert_eq!((v.claim, v.began), (Claim::Replied, 120));
+        assert!(v.covers(100), "the same wait, which the push path saw late");
+        assert!(
+            !v.covers(120),
+            "not waiting as the pass read: maybe a newer wait"
+        );
+        assert!(!v.covers(145), "not waiting after the reply: a new wait");
+        // A pass saw the stall clear since: it covers nothing.
+        c.sync(&HashMap::new(), &HashSet::new(), 160, 160, WINDOW, NO);
+        assert!(!c.state("s1", 160, None).unwrap().covers(100));
+    }
+
+    #[test]
     fn a_changed_key_keeps_the_deadline_of_an_active_claim() {
         let mut c = Claims::default();
-        c.sync(&one("s1", "checks 1/3"), &stalled("s1"), 0, WINDOW, NO);
+        c.sync(&one("s1", "checks 1/3"), &stalled("s1"), 0, 0, WINDOW, NO);
         // CI updates move the key; the deadline stays where the first suspicion put it.
         for (t, key) in [
             (400, "checks 2/3"),
             (800, "checks 3/3"),
             (950, "checks 4/3"),
         ] {
-            c.sync(&one("s1", key), &stalled("s1"), t, WINDOW, NO);
+            c.sync(&one("s1", key), &stalled("s1"), t, t, WINDOW, NO);
             assert_eq!(claim(&c, "s1", t), Some(Claim::Active));
         }
         assert_eq!(claim(&c, "s1", 999), Some(Claim::Active));
         assert_eq!(claim(&c, "s1", 1000), Some(Claim::Released));
-        c.sync(&one("s1", "checks 5/3"), &stalled("s1"), 1001, WINDOW, NO);
+        c.sync(
+            &one("s1", "checks 5/3"),
+            &stalled("s1"),
+            1001,
+            1001,
+            WINDOW,
+            NO,
+        );
         assert_eq!(
             claim(&c, "s1", 1001),
             Some(Claim::Released),
@@ -339,9 +389,9 @@ mod tests {
     #[test]
     fn a_claim_ends_released_when_the_session_stops_being_claimable() {
         let mut c = Claims::default();
-        c.sync(&one("s1", "k"), &stalled("s1"), 0, WINDOW, NO);
+        c.sync(&one("s1", "k"), &stalled("s1"), 0, 0, WINDOW, NO);
         // Level lowered, paused or driving: no longer claimable, stall still there.
-        c.sync(&HashMap::new(), &stalled("s1"), 10, WINDOW, NO);
+        c.sync(&HashMap::new(), &stalled("s1"), 10, 10, WINDOW, NO);
         let v = c.state("s1", 10, None).unwrap();
         assert_eq!((v.claim, v.ended, v.gap), (Claim::Released, 10, false));
     }
@@ -349,7 +399,7 @@ mod tests {
     #[test]
     fn pushed_is_terminal_and_a_held_item_after_it_does_not_push() {
         let mut c = Claims::default();
-        c.sync(&one("s1", "k"), &stalled("s1"), 0, WINDOW, NO);
+        c.sync(&one("s1", "k"), &stalled("s1"), 0, 0, WINDOW, NO);
         c.released("s1", "k", 5);
         c.pushed("s1", 6);
         assert_eq!(claim(&c, "s1", 7), Some(Claim::Pushed));
@@ -358,12 +408,12 @@ mod tests {
         c.released("s1", "k", 9);
         assert_eq!(claim(&c, "s1", 10), Some(Claim::Pushed), "never downgraded");
         // A key move with the stall still there keeps it pushed.
-        c.sync(&one("s1", "k2"), &stalled("s1"), 11, WINDOW, NO);
+        c.sync(&one("s1", "k2"), &stalled("s1"), 11, 11, WINDOW, NO);
         assert_eq!(claim(&c, "s1", 11), Some(Claim::Pushed));
         // A pushed claim made with no claim before it (no pass had looked) blocks too.
         c.pushed("s2", 1);
         assert!(!c.held("s2", 2));
-        c.sync(&one("s2", "k"), &stalled("s2"), 3, WINDOW, NO);
+        c.sync(&one("s2", "k"), &stalled("s2"), 3, 3, WINDOW, NO);
         assert_eq!(claim(&c, "s2", 3), Some(Claim::Pushed), "adopts the stall");
     }
 
@@ -372,7 +422,7 @@ mod tests {
         let mut c = Claims::default();
         assert!(c.held("s1", 5));
         assert_eq!(claim(&c, "s1", 5), Some(Claim::Held));
-        c.sync(&one("s1", "k"), &stalled("s1"), 6, WINDOW, NO);
+        c.sync(&one("s1", "k"), &stalled("s1"), 6, 6, WINDOW, NO);
         assert_eq!(
             claim(&c, "s1", 6),
             Some(Claim::Held),
@@ -381,7 +431,7 @@ mod tests {
         c.released("s2", "k", 5);
         assert_eq!(claim(&c, "s2", 5), None, "a release makes no claim");
         let mut c = Claims::default();
-        c.sync(&one("s1", "k2"), &stalled("s1"), 0, WINDOW, NO);
+        c.sync(&one("s1", "k2"), &stalled("s1"), 0, 0, WINDOW, NO);
         c.released("s1", "k1", 1);
         assert_eq!(claim(&c, "s1", 1), Some(Claim::Active));
         c.released("s1", "k2", 2);
@@ -394,18 +444,26 @@ mod tests {
     #[test]
     fn ended_claims_are_forgotten_after_the_stall_clears() {
         let mut c = Claims::default();
-        c.sync(&one("s1", "k"), &stalled("s1"), 0, WINDOW, NO);
+        c.sync(&one("s1", "k"), &stalled("s1"), 0, 0, WINDOW, NO);
         c.replied("s1", 10);
         let settle = SETTLE.as_millis() as u64;
         c.sync(
             &HashMap::new(),
             &HashSet::new(),
             10 + settle - 1,
+            10 + settle - 1,
             WINDOW,
             NO,
         );
         assert_eq!(c.len(), 1);
-        c.sync(&HashMap::new(), &HashSet::new(), 10 + settle, WINDOW, NO);
+        c.sync(
+            &HashMap::new(),
+            &HashSet::new(),
+            10 + settle,
+            10 + settle,
+            WINDOW,
+            NO,
+        );
         assert_eq!(c.len(), 0);
     }
 }
