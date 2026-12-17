@@ -234,6 +234,8 @@ async fn report_loop(
         custom_probe: cfg.custom_probe.clone(),
     };
     let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
+    // The assistant's status line clause, from the answers to the reports.
+    let mut status_cache = super::status_cache::Writer::new(state_dir(cfg));
     let mut last: Option<Sent> = None;
     let mut backoff = Backoff::new();
     let mut failing = false;
@@ -287,7 +289,14 @@ async fn report_loop(
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
                     match post_report(link, &report).await {
-                        Ok(()) => {
+                        Ok(assistant) => {
+                            // Never fails or delays the loop: a write that fails is tried again
+                            // with the next answer.
+                            if let Err(e) = status_cache
+                                .apply(assistant.as_ref(), time::OffsetDateTime::now_utc())
+                            {
+                                tracing::debug!("assistant status cache: {e:#}");
+                            }
                             if failing {
                                 tracing::info!("server reachable again");
                             }
@@ -605,15 +614,27 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
     }
 }
 
-async fn post_report(link: &Link, report: &MachineReport) -> anyhow::Result<()> {
-    link.send(
-        reqwest::Method::POST,
-        "/fleet/v1/report",
-        Some(report),
-        CALL_TIMEOUT,
-    )
-    .await
-    .map(drop)
+/// Post the report. The answer's assistant summary, when the server sends one (an older server,
+/// or the assistant being off, answers without a body, and a body that is not a summary counts as
+/// that too).
+async fn post_report(
+    link: &Link,
+    report: &MachineReport,
+) -> anyhow::Result<Option<crate::fleet::proto::MachineAssistant>> {
+    let resp = link
+        .send(
+            reqwest::Method::POST,
+            "/fleet/v1/report",
+            Some(report),
+            CALL_TIMEOUT,
+        )
+        .await?;
+    if resp.status() == reqwest::StatusCode::NO_CONTENT {
+        return Ok(None);
+    }
+    // The report itself went through: a body that cannot be read is only "no summary".
+    let body = resp.bytes().await.unwrap_or_default();
+    Ok(super::status_cache::decode_answer(&body))
 }
 
 async fn command_loop(
