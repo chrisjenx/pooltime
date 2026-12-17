@@ -71,6 +71,8 @@ kotlin {
             implementation(libs.roborazzi.compose)
             implementation(libs.androidx.compose.ui.test.junit4)
             implementation(libs.androidx.compose.ui.test.manifest)
+            // An in-memory database for the drafts behind the new-session form.
+            implementation(libs.sqldelight.jvm)
         }
         androidMain.dependencies {
             implementation(libs.androidx.activity.compose)

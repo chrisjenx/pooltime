@@ -218,6 +218,34 @@ pub fn pinned_client(pem: &str) -> anyhow::Result<reqwest::Client> {
         .context("build client")
 }
 
+/// The TLS settings of [`client_for`] for a connection made without reqwest (a port tunnel's
+/// websocket): only the pinned certificate at `cert`, or the system trust store, with the host
+/// name checked either way. Speaks HTTP/1.1 only (websockets upgrade from it).
+pub fn rustls_client_for(trust: Trust, cert: &Path) -> anyhow::Result<Arc<ClientConfig>> {
+    let builder =
+        ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions()?;
+    let mut cfg = match trust {
+        Trust::Pinned => {
+            let pem = std::fs::read_to_string(cert)
+                .with_context(|| format!("read {}", cert.display()))?;
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(cert_der(&pem)?)
+                .context("pinned certificate not usable as a trust anchor")?;
+            builder.with_root_certificates(roots).with_no_client_auth()
+        }
+        Trust::System => {
+            use rustls_platform_verifier::BuilderVerifierExt;
+            builder
+                .with_platform_verifier()
+                .context("system trust store")?
+                .with_no_client_auth()
+        }
+    };
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
 /// Accepts any certificate; only `fetch_server_cert` uses it, to read the certificate it will
 /// then compare with the pinned fingerprint. Nothing is sent over that connection.
 #[derive(Debug)]

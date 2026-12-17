@@ -145,6 +145,7 @@ files (see [Shared Claude files](#shared-claude-files)).
 | `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
+| `--share-hidden DIR` | a hidden folder directly in your home, e.g. `~/.mytool`, whose files a session's references open as if it weren't hidden (repeatable; replaces the list; `""` clears it). See [Files a session names](#files-from-remote-sessions). Credentials and settings folders are refused |
 
 `pooltime agent run` runs in the foreground. It reports every 2 seconds when something changed,
 takes commands from the server, and never exits on server errors (it retries with backoff). To run it
@@ -566,7 +567,7 @@ session it reports right now, and under the git work tree (its top level, per `g
 --show-toplevel`) of each session still running (working or blocked; finished ones count only
 through a configured repo), up to 25 MiB. Such a work tree must be strictly inside your home
 under a first folder that is neither hidden (`.ssh`, `.config`, `.claude*`, …) nor `Library`, or
-inside a configured repo or repo root; it is never your home (a home that is itself a git repo
+in a shared hidden folder (`share_hidden`, below), or inside a configured repo or repo root; it is never your home (a home that is itself a git repo
 makes no root), `/`, a folder above home, `/dev`, `/proc` or `/sys`, or in or holding the Claude
 config dir, `~/.pooltime` (and `POOLTIME_HOME`), `~/.codex` or the agent's own folder. A folder
 outside a git work tree makes no root. A path starting `~/` means that machine's home. Symlinks
@@ -629,6 +630,20 @@ a rewound turn named still opens. A file the session never named answers `PATH i
 referenced by this session and not under this machine's repos, temp folders or session job
 folders`; a named one in a place that is never sent answers `PATH is referenced by this session
 but not under …`, with the reason. Without `session` (older apps and servers) nothing changes.
+
+**Shared hidden folders.** Some tools keep their work files (mocks, compare pages, reports) in a
+hidden folder in your home, such as `~/.mytool`. List it in `share_hidden` (`agent.toml`:
+`share_hidden = ["~/.mytool"]`, or `pooltime agent set --share-hidden ~/.mytool`, repeatable,
+`""` clears it) and that folder counts as not hidden for both rules above: the files a session
+names in it open, and a session's work tree in it is a root. Only a folder directly in your home
+can be listed, checked after links are resolved (home itself, anything above or outside it, and a
+link pointing elsewhere are refused). `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`,
+`.config`, `.local`, `.pooltime`, `.codex` and every `.claude*` are never shared: `agent set`
+refuses them and an agent ignores them, with a warning when it starts. Inside a shared folder
+every other rule holds: credentials are still refused, and a named file in a hidden folder below
+it (`~/.mytool/.cache/…`, `~/.mytool/.git/config`) still is. A named file refused because it is in
+a hidden folder that could be shared says how, ending ``…; to open files in ~/.mytool, run
+`pooltime agent set --share-hidden ~/.mytool` on MACHINE``. A running agent picks the list up when it restarts.
 
 ## Session transcripts
 

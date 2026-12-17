@@ -2803,7 +2803,7 @@ mod tests {
         assert!(f.commands().is_empty());
         let snap = state.snapshot();
         assert!(snap.assistant.is_none());
-        assert_eq!(snap.server_capabilities, ["profiles"]);
+        assert_eq!(snap.server_capabilities, ["profiles", "tunnel"]);
         let json: serde_json::Value = serde_json::from_str(&state.snapshot_json()).unwrap();
         assert!(json.get("assistant").is_none());
         assert!(!d.path().join("assistant").exists());

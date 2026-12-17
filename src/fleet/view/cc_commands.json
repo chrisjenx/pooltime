@@ -1,5 +1,5 @@
 {
-  "claude_code": "2.1.347",
+  "claude_code": "2.1.350",
   "commands": [
     {
       "name": "add-dir",
@@ -105,16 +105,6 @@
       "name": "deep-research",
       "kind": "skill",
       "description": "Deep research: fan-out web searches, verified claims, a cited summary"
-    },
-    {
-      "name": "design",
-      "kind": "skill",
-      "description": "Grant or revoke Claude agent access to your Design projects"
-    },
-    {
-      "name": "design-login",
-      "kind": "command",
-      "description": "Authorize design-system access for /design-sync with your claude.ai account"
     },
     {
       "name": "design-sync",

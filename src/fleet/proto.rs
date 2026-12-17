@@ -44,6 +44,41 @@ pub mod capability {
     /// Answers [`super::Command::Judge`] and [`super::Command::Compare`]: a read-only model run
     /// over one session's stall.
     pub const JUDGE: &str = "judge";
+    /// Opens tunnels to the loopback ports its sessions listen on ([`super::Command::OpenTunnel`]);
+    /// its sessions list [`super::SessionInfo::ports`].
+    pub const TUNNEL: &str = "tunnel";
+    /// Also opens tunnels to ports no session owns, when a view asks for one explicitly
+    /// (`[tunnel] any_port = true` in its `agent.toml`).
+    pub const TUNNEL_ANY_PORT: &str = "tunnel_any_port";
+}
+
+/// A TCP port a session's processes listen on, reachable on the machine's loopback.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortInfo {
+    pub port: u16,
+    /// The listening executable's base name (`node`).
+    pub process: String,
+}
+
+/// `POST /fleet/v1/tunnels`: a view asks for one tunnel (one TCP connection) to `port` on
+/// `machine`. Without `any_port` the port must be listed on one of the machine's sessions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TunnelRequest {
+    pub machine: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub any_port: bool,
+}
+
+/// The answer to a [`TunnelRequest`]: connect `/fleet/v1/tunnels/{id}/view` within
+/// `expires_in` seconds. The id is single-use.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TunnelGrant {
+    pub id: String,
+    pub expires_in: u64,
 }
 
 /// An image pasted into a prompt or reply, sent with it. `[Image #id]` in the text refers to it;
@@ -311,6 +346,13 @@ pub struct SessionInfo {
     /// The command a view runs to attach to this session, in its own profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attach_cmd: Option<String>,
+    /// Loopback ports the session's processes listen on (agents with [`capability::TUNNEL`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<PortInfo>,
+    /// The session's Claude Code process, when running: the agent matches listeners against
+    /// it. Not sent.
+    #[serde(skip)]
+    pub pid: Option<u32>,
     /// Fields from a newer agent this build doesn't know; kept so a server passes them through.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -347,6 +389,8 @@ impl Default for SessionInfo {
             profile: None,
             profile_label: None,
             attach_cmd: None,
+            ports: Vec::new(),
+            pid: None,
             extra: serde_json::Map::new(),
         }
     }
@@ -448,6 +492,8 @@ pub mod server_capability {
     /// Runs the assistant: `judge`/`compare` commands, [`Snapshot::assistant`] and a
     /// [`ReportAnswer`] body on `POST report`.
     pub const ASSISTANT: &str = "assistant";
+    /// Pairs port tunnels (`/fleet/v1/tunnels`).
+    pub const TUNNEL: &str = "tunnel";
 }
 
 /// What stopped a session, as the assistant's peek classifies it.
@@ -734,6 +780,15 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u32>,
     },
+    /// Connect to `127.0.0.1:<port>` (then `[::1]`) and, once connected, dial
+    /// `/fleet/v1/tunnels/{id}/agent` and pipe bytes both ways. Refused unless a session here
+    /// owns `port`, or `any_port` is asked for and the agent's config allows it.
+    OpenTunnel {
+        id: String,
+        port: u16,
+        #[serde(default)]
+        any_port: bool,
+    },
     #[serde(other)]
     Unsupported,
 }
@@ -768,6 +823,7 @@ impl Command {
             Command::ListFiles { .. } => Some(capability::LIST_FILES),
             Command::Rewind { .. } | Command::RewindPoints { .. } => Some(capability::REWIND),
             Command::Judge { .. } | Command::Compare { .. } => Some(capability::JUDGE),
+            Command::OpenTunnel { .. } => Some(capability::TUNNEL),
             Command::Unsupported => None,
         }
     }
@@ -1593,6 +1649,80 @@ mod tests {
         let v = serde_json::to_value(&with).unwrap();
         assert_eq!(v["profiles"][0]["id"], "claude-work");
         assert_eq!(serde_json::from_value::<MachineReport>(v).unwrap(), with);
+    }
+
+    #[test]
+    fn ports_omitted_when_empty_and_round_trip() {
+        let s = SessionInfo {
+            session_id: "s".into(),
+            ..Default::default()
+        };
+        assert!(serde_json::to_value(&s).unwrap().get("ports").is_none());
+        let s = SessionInfo {
+            ports: vec![PortInfo {
+                port: 5173,
+                process: "node".into(),
+            }],
+            ..s
+        };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["ports"], json!([{"port": 5173, "process": "node"}]));
+        assert_eq!(serde_json::from_value::<SessionInfo>(v).unwrap(), s);
+        // The pid the agent matches listeners against is its own business.
+        let s = SessionInfo { pid: Some(42), ..s };
+        assert!(serde_json::to_value(&s).unwrap().get("pid").is_none());
+        let grant = TunnelGrant {
+            id: "ab".repeat(16),
+            expires_in: 30,
+        };
+        let v = serde_json::to_value(&grant).unwrap();
+        assert_eq!(serde_json::from_value::<TunnelGrant>(v).unwrap(), grant);
+        let req: TunnelRequest =
+            serde_json::from_value(json!({"machine": "m", "port": 5173})).unwrap();
+        assert_eq!(req.session_id, None);
+        assert!(!req.any_port);
+    }
+
+    #[test]
+    fn open_tunnel_requires_tunnel_capability() {
+        assert_eq!(capability::TUNNEL, "tunnel");
+        assert_eq!(capability::TUNNEL_ANY_PORT, "tunnel_any_port");
+        assert_eq!(server_capability::TUNNEL, "tunnel");
+        let cmd = Command::OpenTunnel {
+            id: "t1".into(),
+            port: 5173,
+            any_port: false,
+        };
+        assert_eq!(cmd.capability(), Some("tunnel"));
+        let v = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(v["kind"], "open_tunnel");
+        assert_eq!(v["port"], 5173);
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
+        // Asking for any port still only needs `tunnel`: the agent decides with its own config.
+        let any = Command::OpenTunnel {
+            id: "t2".into(),
+            port: 9,
+            any_port: true,
+        };
+        assert_eq!(any.capability(), Some("tunnel"));
+        let old: Command =
+            serde_json::from_value(json!({"kind": "open_tunnel", "id": "t", "port": 1})).unwrap();
+        assert!(matches!(
+            old,
+            Command::OpenTunnel {
+                any_port: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn old_session_json_has_no_ports() {
+        let s: SessionInfo =
+            serde_json::from_value(json!({"session_id": "s", "state": "working"})).unwrap();
+        assert!(s.ports.is_empty());
+        assert_eq!(s.pid, None);
+        assert!(s.extra.is_empty());
     }
 
     #[test]

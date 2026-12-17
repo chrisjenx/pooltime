@@ -71,6 +71,21 @@ import dev.pooltime.core.sessions.summary
 import dev.pooltime.core.sessions.tilde
 import dev.pooltime.core.util.nowMs
 import dev.pooltime.core.vm.SessionsUi
+import dev.pooltime.core.sessions.ProfileFilter
+import dev.pooltime.core.sessions.profileLabelOf
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.RadioButton
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import dev.pooltime.core.vm.SessionsViewModel
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.ui.platform.LocalDensity
@@ -106,6 +121,7 @@ fun SessionsScreen(
     val snackbar = remember { SnackbarHostState() }
     val haptics = rememberHaptics()
     var searching by remember { mutableStateOf(false) }
+    var profileSheet by remember { mutableStateOf(false) }
     // Ages tick without a new snapshot.
     var now by remember { mutableStateOf(nowMs()) }
     LaunchedEffect(Unit) {
@@ -124,7 +140,19 @@ fun SessionsScreen(
         topBar = {
             Column {
                 TopAppBar(
-                    title = { BarTitle("Sessions", linkText(ui)) },
+                    title = {
+                        // The profile chip sits beside the title; the title gives way (ellipsis) first.
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f, fill = false)) { BarTitle("Sessions", linkText(ui)) }
+                            if (ui.showSwitcher) {
+                                Spacer(Modifier.width(Spacing.s))
+                                ProfileChip(filterLabel(ui)) {
+                                    haptics.tap()
+                                    profileSheet = true
+                                }
+                            }
+                        }
+                    },
                     actions = {
                         IconButton(onClick = { searching = !searching }) { Icon(Icons.Default.Search, "Search") }
                         IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") }
@@ -147,6 +175,13 @@ fun SessionsScreen(
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { pad ->
+        if (profileSheet && ui.showSwitcher) {
+            ProfileSheet(ui, onPick = {
+                haptics.tap()
+                vm.setFilter(it)
+                profileSheet = false
+            }, onDismiss = { profileSheet = false })
+        }
         // The list scrolls under the navigation bar; its last row stays clear of it and of the FAB.
         Column(Modifier.scaffoldTopAndSides(pad).fillMaxSize()) {
             if (searching) {
@@ -190,6 +225,65 @@ fun SessionsScreen(
             }
         }
     }
+}
+
+/** Test tags: the profile chip in the title, a row's profile tag, a profile in the sheet. */
+const val PROFILE_CHIP = "profile-chip"
+const val PROFILE_TAG = "profile-tag"
+fun profileOptionTag(id: String?) = "profile-option:${id ?: "all"}"
+
+/** The chip's word: short, so the title keeps its room. */
+private fun filterLabel(ui: SessionsUi): String = when (val f = ui.filter) {
+    ProfileFilter.All -> "All"
+    is ProfileFilter.Only -> ui.profiles.firstOrNull { it.id == f.id }?.label ?: f.id
+}
+
+private fun countsLine(needYou: Int, working: Int) = "$needYou need you · $working working"
+
+@Composable
+private fun ProfileChip(label: String, onClick: () -> Unit) {
+    AssistChip(
+        onClick = onClick,
+        label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        trailingIcon = { Icon(Icons.Default.ArrowDropDown, "Switch profile", Modifier.size(AssistChipDefaults.IconSize)) },
+        modifier = Modifier.testTag(PROFILE_CHIP),
+    )
+}
+
+/** All, then each profile with what its list would show; the current one is checked. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ProfileSheet(ui: SessionsUi, onPick: (ProfileFilter) -> Unit, onDismiss: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(Modifier.selectableGroup().navigationBarsPadding().padding(bottom = Spacing.l)) {
+            Text(
+                "Claude profile",
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.padding(horizontal = Spacing.edge, vertical = Spacing.s),
+            )
+            // Every profile's sessions, each counted once (the badge's number).
+            ProfileSheetRow(
+                "All profiles",
+                countsLine(ui.allCounts.blocked, ui.allCounts.working),
+                ui.filter == ProfileFilter.All,
+                profileOptionTag(null),
+            ) { onPick(ProfileFilter.All) }
+            for (p in ui.profiles) ProfileSheetRow(p.label, countsLine(p.needYou, p.working), ui.filter == ProfileFilter.Only(p.id), profileOptionTag(p.id)) {
+                onPick(ProfileFilter.Only(p.id))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProfileSheetRow(label: String, counts: String?, selected: Boolean, tag: String, onClick: () -> Unit) {
+    ListItem(
+        headlineContent = { Text(label, fontWeight = if (selected) FontWeight.SemiBold else null) },
+        supportingContent = counts?.let { { Text(it) } },
+        leadingContent = { RadioButton(selected = selected, onClick = null) },
+        colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
+        modifier = Modifier.testTag(tag).selectable(selected = selected, role = Role.RadioButton, onClick = onClick),
+    )
 }
 
 private fun linkText(ui: SessionsUi): String = when (ui.link) {
@@ -260,7 +354,8 @@ private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: 
                     // Reorders (when the list thaws) animate, so a row is seen moving rather than swapped.
                     Box(Modifier.animateItem()) {
                         SwipeActions(s, onPin = vm::togglePin, onStop = vm::stop) {
-                            SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, onOpen, vm)
+                            val tag = if (ui.tagRows) profileLabelOf(s, ui.profiles) else null
+                            SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm)
                         }
                     }
                 }
@@ -273,7 +368,7 @@ private val Icons.AutoMirroredKeyboardArrowRight get() = Icons.Default.KeyboardA
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected: Boolean, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel) {
+private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected: Boolean, profileTag: String?, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel) {
     var menu by remember { mutableStateOf(false) }
     val haptics = rememberHaptics()
     Column {
@@ -326,6 +421,7 @@ private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
+                        if (profileTag != null) Pill(profileTag, MaterialTheme.colorScheme.onSurfaceVariant, Modifier.testTag(PROFILE_TAG))
                         val prs = prsOf(s)
                         if (prs.size == 1) Pill("#${prs[0].number}", prColor(prs[0]))
                         if (prs.size > 1) Pill("${prs.size} PRs", prColor(prs[0]))

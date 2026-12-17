@@ -218,6 +218,11 @@ fn entry(
         profile: None,
         profile_label: None,
         attach_cmd: None,
+        ports: Vec::new(),
+        pid: obj
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok()),
         extra: serde_json::Map::new(),
     };
     Some((info, transcript))

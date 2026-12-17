@@ -43,6 +43,12 @@ pub struct AgentConfig {
     /// Only `repos` are ever cleaned up automatically.
     #[serde(default)]
     pub repo_roots: Vec<String>,
+    /// Hidden folders directly in home (`~` allowed, e.g. `~/.mytool`) whose files a session's
+    /// references open, and where a session's work tree can be a root, as if they weren't
+    /// hidden. Credentials and settings folders (`.ssh`, `.config`, `.claude*`, …) never are:
+    /// they are ignored, with a warning when the agent starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub share_hidden: Vec<PathBuf>,
     #[serde(default)]
     pub custom_probe: Option<Vec<String>>,
     #[serde(default = "default_max_sessions")]
@@ -61,6 +67,9 @@ pub struct AgentConfig {
     /// Display names by profile id, over the derived ones ("claude-work" → "Work").
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profile_labels: BTreeMap<String, String>,
+    /// Port tunnels to this machine's loopback dev servers.
+    #[serde(default, skip_serializing_if = "TunnelConfig::is_default")]
+    pub tunnel: TunnelConfig,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
@@ -123,6 +132,31 @@ impl RewindConfig {
     }
 }
 
+/// `[tunnel]`: opening this machine's loopback ports in a view's browser (`docs/fleet.md`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TunnelConfig {
+    /// Report the ports sessions listen on and open tunnels to them.
+    pub enabled: bool,
+    /// Also open ports no session owns, when a view asks for one by number.
+    pub any_port: bool,
+}
+
+impl Default for TunnelConfig {
+    fn default() -> Self {
+        TunnelConfig {
+            enabled: true,
+            any_port: false,
+        }
+    }
+}
+
+impl TunnelConfig {
+    fn is_default(&self) -> bool {
+        *self == TunnelConfig::default()
+    }
+}
+
 /// A directory whose oldest top-level entries are deleted while it is over `max_gb`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CacheConfig {
@@ -170,6 +204,7 @@ impl AgentConfig {
             ssh: None,
             repos: BTreeMap::new(),
             repo_roots: Vec::new(),
+            share_hidden: Vec::new(),
             custom_probe: None,
             max_sessions: default_max_sessions(),
             auto_update: default_auto_update(),
@@ -177,6 +212,7 @@ impl AgentConfig {
             share: Default::default(),
             rewind: RewindConfig::default(),
             profile_labels: BTreeMap::new(),
+            tunnel: TunnelConfig::default(),
             report_every: default_report_every(),
         }
     }
@@ -371,6 +407,7 @@ mod tests {
         c.ssh = Some("me@mini".into());
         c.repos.insert("app".into(), "/r/app".into());
         c.custom_probe = Some(vec!["probe".into(), "-q".into()]);
+        c.share_hidden = vec!["~/.mytool".into(), "/home/u/.other".into()];
         c.cleanup.worktree_idle_hours = 48;
         c.cleanup.caches.push(CacheConfig {
             path: "/c/cache".into(),
@@ -442,6 +479,20 @@ mod tests {
         let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
         assert!(text.contains(r#"trust = "system""#), "{text}");
         assert_eq!(AgentConfig::load(dir.path()).unwrap().trust, Trust::System);
+    }
+
+    #[test]
+    fn tunnel_defaults_on_without_any_port_and_stays_out_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        assert!(c.tunnel.enabled && !c.tunnel.any_port);
+        c.save(dir.path()).unwrap();
+        let path = AgentConfig::path(dir.path());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("tunnel"), "{text}");
+        std::fs::write(&path, format!("{text}\n[tunnel]\nany_port = true\n")).unwrap();
+        let t = AgentConfig::load(dir.path()).unwrap().tunnel;
+        assert!(t.enabled && t.any_port);
     }
 
     #[test]
@@ -529,7 +580,12 @@ mod tests {
         // Saving it again adds none of the new keys.
         c.save(dir.path()).unwrap();
         let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
-        for k in ["claude_profiles", "profile_labels", "gateway_url"] {
+        for k in [
+            "claude_profiles",
+            "profile_labels",
+            "gateway_url",
+            "share_hidden",
+        ] {
             assert!(!text.contains(k), "{k} in {text}");
         }
         // And a new one round-trips.

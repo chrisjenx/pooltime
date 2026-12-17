@@ -4,6 +4,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.repo.Link
+import dev.pooltime.core.repo.ProfileFilterStore
+import dev.pooltime.core.sessions.ProfileCount
+import dev.pooltime.core.sessions.ProfileFilter
+import dev.pooltime.core.sessions.effectiveFilter
+import dev.pooltime.core.sessions.profileCounts
+import dev.pooltime.core.sessions.showsSwitcher
 import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.sessions.Counts
 import dev.pooltime.core.sessions.Filter
@@ -21,13 +27,17 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class SessionsUi(
     val sections: List<Section> = emptyList(),
+    /** The counts of the sessions shown (the profile filter's). */
     val counts: Counts = Counts(),
+    /** The counts of every profile's sessions, for the switcher's All. */
+    val allCounts: Counts = Counts(),
     val link: Link = Link.Idle,
     /** Whether any snapshot arrived yet (to tell "loading" from "no sessions"). */
     val loaded: Boolean = false,
@@ -41,6 +51,14 @@ data class SessionsUi(
     val cached: Boolean = false,
     /** Unix ms of the snapshot shown (for measuring push-to-screen latency). */
     val updatedAt: Long? = null,
+    /** The fleet's Claude Code profiles with their counts, for the switcher. */
+    val profiles: List<ProfileCount> = emptyList(),
+    /** The profile shown (All when the remembered one is gone or there is only one). */
+    val filter: ProfileFilter = ProfileFilter.All,
+    /** The profile chip is offered: more than one profile. */
+    val showSwitcher: Boolean = false,
+    /** Rows carry a profile tag: All, with more than one profile. */
+    val tagRows: Boolean = false,
 )
 
 private data class ListPrefs(
@@ -50,7 +68,10 @@ private data class ListPrefs(
     val refreshing: Boolean = false,
 )
 
-class SessionsViewModel(private val repo: SessionsRepository) : ViewModel() {
+/** What the user changes, applied at once even while the list is frozen: grouping, search, folds, profile. */
+private data class ListKey(val mode: ViewMode, val query: String, val collapsed: Set<String>, val filter: ProfileFilter)
+
+class SessionsViewModel(private val repo: SessionsRepository, private val profileFilter: ProfileFilterStore) : ViewModel() {
     private val prefs = MutableStateFlow(ListPrefs())
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
 
@@ -61,20 +82,24 @@ class SessionsViewModel(private val repo: SessionsRepository) : ViewModel() {
     private val holding = MutableStateFlow(false)
     private var thaw: Job? = null
     private var shown: List<Section> = emptyList()
-    private var shownFor: Triple<ViewMode, String, Set<String>>? = null
+    private var shownFor: ListKey? = null
 
-    val ui: StateFlow<SessionsUi> = combine(repo.state, prefs, holding) { s, p, hold ->
-        val snap = s.snapshot
+    val ui: StateFlow<SessionsUi> = combine(repo.state, prefs, holding, profileFilter.filter) { s, p, hold, chosen ->
+        val all = s.snapshot
+        val profiles = all?.let(::profileCounts).orEmpty()
+        val filter = effectiveFilter(chosen, profiles)
+        val snap = all?.let { it.copy(sessions = it.sessions.filter(filter::matches)) }
         val fresh = snap?.let { sections(it, Filter.parse(p.query), p.mode) }.orEmpty()
         // Rows never move under the finger: frozen, the shown layout stays and only row data updates.
-        // A change the user made (grouping, search) always applies at once.
-        val key = Triple(p.mode, p.query, p.collapsed)
+        // A change the user made (grouping, search, profile) always applies at once.
+        val key = ListKey(p.mode, p.query, p.collapsed, filter)
         val secs = freeze(shown, fresh, frozen = hold && key == shownFor)
         shown = secs
         shownFor = key
         SessionsUi(
             sections = secs,
             counts = snap?.let(::counts) ?: Counts(),
+            allCounts = all?.let(::counts) ?: Counts(),
             link = s.link,
             loaded = snap != null,
             mode = p.mode,
@@ -85,8 +110,19 @@ class SessionsViewModel(private val repo: SessionsRepository) : ViewModel() {
             machinesTotal = snap?.machines?.size ?: 0,
             cached = s.cached,
             updatedAt = s.updatedAt,
+            profiles = profiles,
+            filter = filter,
+            showSwitcher = showsSwitcher(profiles),
+            tagRows = filter == ProfileFilter.All && showsSwitcher(profiles),
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionsUi())
+
+    /** The Sessions tab's badge: sessions waiting for you in every profile, whatever the filter. */
+    val needYouBadge: StateFlow<Int> = repo.state.map { st -> st.snapshot?.let(::counts)?.blocked ?: 0 }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
+    /** Show [f]'s sessions; remembered for this fleet. */
+    fun setFilter(f: ProfileFilter) = profileFilter.set(f)
 
     init {
         repo.start()

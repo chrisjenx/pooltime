@@ -185,6 +185,27 @@ data class FleetSession(
     @SerialName("worktree_branch") val worktreeBranch: String? = null,
     val degraded: Boolean = false,
     val activity: Activity? = null,
+    /** The Claude Code profile (settings dir id: `claude-work`, `default`); null from older agents. */
+    val profile: String? = null,
+    /** The profile's display name ("Work"). */
+    @SerialName("profile_label") val profileLabel: String? = null,
+    /** The command that attaches to this session in its own profile. */
+    @SerialName("attach_cmd") val attachCmd: String? = null,
+)
+
+/** One Claude Code profile (settings dir) a machine's agent serves (`proto::ProfileInfo`). */
+@Serializable
+data class ProfileInfo(
+    val id: String = "",
+    val label: String = "",
+    /** New sessions start here when a dispatch names no profile. */
+    val default: Boolean = false,
+    /** Its settings point Claude Code at a pooltime endpoint. */
+    val pooled: Boolean = false,
+    /** The configured folder isn't there. */
+    val missing: Boolean = false,
+    @SerialName("claude_version") val claudeVersion: String? = null,
+    val commands: List<CommandInfo> = emptyList(),
 )
 
 @Serializable
@@ -201,12 +222,16 @@ data class MachineInfo(
     val capabilities: List<String> = emptyList(),
     val resources: Resources = Resources(),
     @SerialName("pooltime_version") val pooltimeVersion: String? = null,
+    /** The profiles its agent serves, the default first; empty from older agents and servers. */
+    val profiles: List<ProfileInfo> = emptyList(),
 )
 
 @Serializable
 data class Snapshot(
     val machines: List<MachineInfo> = emptyList(),
     val sessions: List<FleetSession> = emptyList(),
+    /** What the server itself understands ([Capability.PROFILES]); empty from older servers. */
+    @SerialName("server_capabilities") val serverCapabilities: List<String> = emptyList(),
 )
 
 /** An image sent with a new session's prompt or a reply; `[Image #id]` in the text refers to it. */
@@ -242,4 +267,7 @@ object Capability {
     const val REPLY = "reply"
     const val IMAGES = "images"
     const val REWIND = "rewind"
+
+    /** Serves several Claude Code profiles: sessions carry one, a dispatch can name one. */
+    const val PROFILES = "profiles"
 }

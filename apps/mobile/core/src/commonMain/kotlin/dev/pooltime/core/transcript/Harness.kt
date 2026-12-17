@@ -43,6 +43,16 @@ private val TAG_RE = Regex(
     """<(task-notification|system-reminder|command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat|agent-message|teammate-message)(\s[^>]*)?>([\s\S]*?)</\1>""",
 )
 private val ATTR_RE = Regex("""([\w-]+)\s*=\s*"([^"]*)"""")
+/** Exactly a command's `<command-message>`, `<command-name>` and `<command-args>`, in any order. */
+private val COMMAND_BLOCK_RE = Regex(
+    """(?:\s*<(command-message|command-name|command-args)>[^<]*</\1>){3}\s*""",
+)
+
+/** Terminal escape sequences (colours, cursor moves) a local command printed. */
+private val ANSI_RE = Regex("""\u001B(?:\[[0-?]*[ -/]*[@-~]|][^\u0007\u001B]*(?:\u0007|\u001B\\)|[@-Z\\-_])""")
+
+private fun plainOutput(s: String): String = s.replace(ANSI_RE, "").trim()
+
 private val INTERRUPTED_RE = Regex("""^\[Request interrupted by user[^\]]*]\s*$""")
 
 private fun inner(xml: String, tag: String): String? =
@@ -80,7 +90,13 @@ fun parseUserText(text: String, author: Author = Author.Harness): List<UserPart>
     Author.Person -> {
         val t = text.trim()
         val single = t.startsWith("<system-reminder>") && t.endsWith("</system-reminder>") && t.indexOf("<system-reminder>", 1) < 0
-        if (single) parseHarness(t, dropPreamble = false) else listOf(UserPart.Plain(text))
+        when {
+            single -> parseHarness(t, dropPreamble = false)
+            // A slash command or skill the person ran, as Claude Code writes it: only the
+            // command's three tags, nothing typed around them.
+            COMMAND_BLOCK_RE.matches(t) -> parseHarness(t, dropPreamble = false)
+            else -> listOf(UserPart.Plain(text))
+        }
     }
     Author.Unknown -> parseHarness(text, dropPreamble = false).let { parts ->
         if (parts.any { it is UserPart.Plain }) listOf(UserPart.Plain(text)) else parts
@@ -113,8 +129,8 @@ private fun parseHarness(text: String, dropPreamble: Boolean): List<UserPart> {
             "command-name" -> command = body.trim()
             "command-message" -> if (command == null) command = body.trim()
             "command-args" -> args = body.trim()
-            "local-command-stdout" -> if (body.isNotBlank()) parts += UserPart.CommandOutput(body.trim(), error = false)
-            "local-command-stderr" -> if (body.isNotBlank()) parts += UserPart.CommandOutput(body.trim(), error = true)
+            "local-command-stdout" -> plainOutput(body).let { if (it.isNotEmpty()) parts += UserPart.CommandOutput(it, error = false) }
+            "local-command-stderr" -> plainOutput(body).let { if (it.isNotEmpty()) parts += UserPart.CommandOutput(it, error = true) }
             "local-command-caveat" -> {}
             else -> {
                 val attrs = ATTR_RE.findAll(m.groupValues[2]).associate { it.groupValues[1] to it.groupValues[2] }

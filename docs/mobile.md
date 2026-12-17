@@ -94,6 +94,22 @@ folder, its PRs and its age sit on the lines under it. A session's Claude Code c
 a solid bar down the row's leading edge and beside its name in the session's header, in shades that
 stay visible on both themes. Swipe a session row right to pin or unpin it, left to stop it.
 
+### Claude profiles
+
+When the fleet's agents serve more than one Claude Code profile (see
+[fleet.md](fleet.md#profiles)), the Sessions title gets a profile chip ("Personal ▾"). It opens a
+sheet: **All profiles**, then each profile with "N need you · M working". The list, and the counts
+above it, show the chosen profile; the choice is remembered per fleet. In All, each row carries a
+small profile tag. The chip and tags are hidden when the fleet has one profile or none. Sessions
+from older agents carry no profile: they show under every filter and count in every profile. The
+Sessions tab's badge counts the sessions waiting in every profile, whatever the filter.
+
+New session has a **Claude profile** picker. It defaults to the chosen profile, or with All to the
+machine's default. It shows only when the server and the machine's agent both serve profiles; an
+older server would drop the choice, so the app never sends one there. With the machine left on
+Automatic, a profile only one machine serves sends the session to that machine. A session's header
+shows its profile beside its machine ("laptop · Work").
+
 ### Linked files
 
 A path in a session (markdown, a tool call, command output, a question) is a link: absolute,
