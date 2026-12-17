@@ -850,6 +850,47 @@ async fn set_takes_claude_as_one_string_and_keeps_later_flags() {
     assert_eq!(cfg.custom_probe, Some(vec!["echo".into(), "1".into()]));
 }
 
+#[tokio::test]
+async fn set_project_color_saves_colors_and_refuses_an_unknown_one() {
+    let server = Server::new();
+    let home = tempfile::tempdir().unwrap();
+    let fleet = home.path().join("fleet");
+    agent::join(&fleet, &server.code(Role::Machine, "mini"))
+        .await
+        .unwrap();
+    let set = |args: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        c.stdin(std::process::Stdio::null())
+            .env("POOLTIME_HOME", home.path())
+            .args(["agent", "set"])
+            .args(args);
+        procs::output(&mut c)
+    };
+    let out = set(&[
+        "--project-color",
+        "/x/example-app=green",
+        "--project-color",
+        "/x/b=cyan",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let cfg = AgentConfig::load(&fleet).unwrap();
+    assert_eq!(
+        cfg.colors.get("/x/example-app").map(String::as_str),
+        Some("green")
+    );
+    assert_eq!(cfg.colors.len(), 2);
+    let out = set(&["--project-color", "/x/example-app=mauve"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("mauve"),
+        "{out:?}"
+    );
+    assert_eq!(AgentConfig::load(&fleet).unwrap().colors.len(), 2);
+    let out = set(&["--project-color", ""]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(AgentConfig::load(&fleet).unwrap().colors.is_empty());
+}
+
 #[test]
 fn setup_writes_env_keeping_other_settings_and_never_prints_the_token() {
     let dir = tempfile::tempdir().unwrap();

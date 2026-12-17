@@ -2,6 +2,7 @@
 //! commands the server sends.
 
 pub mod cleanup;
+pub mod colors;
 pub mod config;
 pub mod files;
 pub mod images;

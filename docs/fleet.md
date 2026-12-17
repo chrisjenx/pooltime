@@ -146,6 +146,7 @@ files (see [Shared Claude files](#shared-claude-files)).
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
 | `--share-hidden DIR` | a hidden folder directly in your home, e.g. `~/.mytool`, whose files a session's references open as if it weren't hidden (repeatable; replaces the list; `""` clears it). See [Files a session names](#files-from-remote-sessions). Credentials and settings folders are refused |
+| `--project-color DIR=COLOR` | the colour new sessions in a folder, or anywhere under it, get: red, blue, green, yellow, purple, orange, pink or cyan (repeatable; replaces the list; `""` clears it). See [Default colours by folder](#default-colours-by-folder) |
 
 `pooltime agent run` runs in the foreground. It reports every 2 seconds when something changed,
 takes commands from the server, and never exits on server errors (it retries with backoff). To run it
@@ -545,6 +546,35 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
 
 `Ctrl+O` sets a machine for every new session until you change it; an `@machine` in the prompt wins
 over it. The session is selected in the list once its machine reports it.
+
+### Default colours by folder
+
+Claude Code colours a session with `/color NAME`, and agent view tints its name with it. The agent can
+give every session in a project folder a colour of its own, without anyone typing `/color`:
+
+```sh
+pooltime agent set --project-color ~/git/example-app=green --project-color ~/git/example-tool=blue
+```
+
+That is `[colors]` in `agent.toml` (folders `~`-expanded and resolved):
+
+```toml
+[colors]
+"/Users/me/git/example-app" = "green"
+"/Users/me/git/example-tool" = "blue"
+```
+
+- A session matches when its working folder or project folder is the folder or anywhere under it,
+  so git worktrees inside the repo (`.claude/worktrees/x`) match too. Folders are compared whole:
+  `example-app-2` is not under `example-app`. The deepest matching folder wins.
+- The colour is set once, the first time the agent sees a session without one, in every profile the
+  agent serves (each in its own settings folder). It is stored where `/color` stores it (`color` in
+  the session's `jobs/<id>/state.json`), so agent view, the session's prompt bar and pooltime's own
+  views all show it.
+- A colour a session already has is never replaced, and a session whose colour you reset
+  (`/color default`) is not coloured again: the agent remembers which sessions it has handled in
+  `fleet/session-colors.json` (the newest 5,000).
+- A running agent picks up changed folders when it restarts.
 
 ### Quick reply, pins, order, removal
 
@@ -1395,9 +1425,12 @@ A running agent picks the setting up within a few seconds.
 
 Repos without a GitHub origin take no part in memory or repo-file sharing.
 
-**Kept per machine:** `env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY`
-and `apiKeyHelper` never go into the share; each machine keeps its own values in its
-`settings.json`.
+**Kept per machine:** credentials and endpoints (`env.ANTHROPIC_BASE_URL`,
+`env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY`, `env.ANTHROPIC_CUSTOM_HEADERS`,
+`env.CLAUDE_CODE_OAUTH_TOKEN`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
+`otelHeadersHelper`) never go into the share; each machine keeps its own values in its
+`settings.json`. `[share] machine_keys` in `agent.toml` adds more keys to that list; it can never
+remove these.
 
 **Home paths:** in shared copies the home directory (`/Users/me`, `/home/me`) is replaced by a
 marker and filled back in on each machine, so paths fit every machine.
