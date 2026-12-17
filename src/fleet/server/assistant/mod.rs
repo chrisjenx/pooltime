@@ -2,4 +2,5 @@
 //! levels, loop and routes.
 
 pub mod levels;
+pub mod stall;
 pub mod store;
