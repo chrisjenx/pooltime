@@ -804,6 +804,99 @@ registered, with the same configuration, and prints what happened (`sent 2, drop
 unregistered token`). It says so when pushes are disabled, the service account is missing, or
 VIEW has no registered devices (register in the app under Settings > Notifications).
 
+## Assistant (`[fleet.assistant]`)
+
+The fleet server can supervise background sessions that stall: notice them, judge what to do, and (only
+where you allow it) answer. It is off by default. With `enabled = false` the server, agents, pushes, views and
+the status line behave exactly as before.
+
+```toml
+[fleet.assistant]
+enabled = true
+default_level = "watch"
+default_care = "normal"
+
+# One table per Claude Code profile that needs its own policy.
+[fleet.assistant.profiles.claude-work]
+max_level = "shadow"
+default_care = "strict"
+store_text = false
+daily_judge_cap = 30
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | run the assistant |
+| `default_level` | `"watch"` | level of every project and session that has no setting of its own |
+| `default_care` | `"normal"` | care of every project and session that has no setting of its own |
+| `grace` | `"90s"` | how long a stall lasts before the assistant looks at it |
+| `owner_quiet` | `"10m"` | how long you must have been quiet in a session before the assistant replies in it |
+| `allowance` | `0.15` | share of the pool's 7-day usage the assistant may spend (pooled profile) |
+| `daily_judge_cap` | `100` | judge and compare runs per profile per day |
+| `routine_model` | `"sonnet"` | model for routine stalls; care `strict` uses the profile's default model instead |
+| `judge_timeout` | `"10m"` | longest a judge run may take |
+| `buried_scan_every` | `"5m"` | how often it rescans for stalls buried under later output |
+| `retention` | `"30d"` | how long decisions and stored session text are kept |
+| `profiles.NAME` | (none) | per-profile policy, below |
+
+### Levels
+
+A level is how much the assistant may do. Order: `off < watch < shadow < safe < autopilot`.
+
+| Level | Notices stalls | Judges them | Sends | Use |
+|---|---|---|---|---|
+| `off` | no (fleet state only; no transcript text read or stored) | no | no | other people's or work profiles |
+| `watch` | yes, lists them with the session's own question | no | no | the default: free, no model runs |
+| `shadow` | yes | yes, and shows "I would have said ..." beside each item | no | gathering data before trusting it |
+| `safe` | yes | yes | only low-risk steps; the rest is held with its suggested answer ready | first real use |
+| `autopilot` | yes | yes | everything the acting rules allow | trusted projects |
+
+Low-risk steps (what `safe` may send): continue with the session's own recommended next step when it is
+reversible and private; finish loose ends on its own branch; "continue" after a silent end; answer a question
+only when a standing rule answers it word for word. Never at `safe`: merges to a shared branch, releases,
+deploys, anything that leaves the machine or the repo.
+
+A session's level is its own setting, else its project's, else `default_level`; then capped by its profile's
+`max_level`. The global Pause caps everything at `shadow`.
+
+### Care
+
+Care is how sure the assistant must be, whatever the level.
+
+| Care | Sends at | Merges / releases | Learning | Drift check |
+|---|---|---|---|---|
+| `strict` | high confidence only; guesses are always held | held unless a rule scoped to this project allows it | proposes a rule for you to accept; never adopts one alone | after 15 min or 2 turns off plan |
+| `normal` | high; medium if reversible and private | per the rules | adopts after 3 consistent answers | after 30 min or 3 turns |
+| `relaxed` | high; medium if reversible | per the rules | adopts after 3 consistent answers | after 60 min |
+
+Care also picks the judge model: `strict` uses the profile's default (strongest) model, `normal` and
+`relaxed` use `routine_model`. Hard limits (money, going public, contacting people, secrets, destructive
+actions, physical or console steps, risky deploys) are held at every level and care.
+
+### Profiles are separate tenants
+
+Each Claude Code profile is treated on its own. Judge runs happen in the session's own profile, with only that
+profile's memory and rules; rules, budget, items, activity and figures are kept per profile, and a decision
+never reads another profile's data. A work profile runs on its own account, not the pool.
+
+| Key (`[fleet.assistant.profiles.NAME]`) | Default | Meaning |
+|---|---|---|
+| `max_level` | `"autopilot"` for the pooled profile (and an older agent that reports none), `"off"` for every other profile | the highest level any project or session of the profile may have |
+| `default_level` | the top-level `default_level` | level of the profile's projects and sessions without a setting |
+| `default_care` | the top-level `default_care` | likewise for care |
+| `store_text` | `true` for the pooled profile, `false` for every other profile | keep session-derived text in `fleet.db`. Off: it holds none for the profile |
+| `daily_judge_cap` | the top-level `daily_judge_cap` | judge and compare runs per day for the profile |
+| `routine_model` | the top-level `routine_model` | model for routine stalls in the profile |
+
+So a profile that does not use the pool stays at `off` until its `max_level` is raised here, and keeps no
+session text unless `store_text = true`.
+
+### What the config does not hold
+
+The config only sets defaults and per-profile policy. The level and care of an individual project or session
+are set from the view (`l` on a project or session), the app or the `pooltime view` command line, stored on
+the fleet server and logged in Activity.
+
 ## Targeting and grouping
 
 A project is identified by its GitHub `owner/repo` (from `git remote get-url origin`), plus the

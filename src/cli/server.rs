@@ -315,6 +315,7 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
             advertise: args.advertise,
             inference_url: None,
             push: push_cfg(paths),
+            ..FleetCfg::default()
         },
     )?;
     let addr = hosted.addr;
