@@ -33,7 +33,7 @@ type Shared = Arc<FleetState>;
 pub struct ApiError(StatusCode, String);
 
 impl ApiError {
-    fn new(status: StatusCode, message: impl Into<String>) -> ApiError {
+    pub(super) fn new(status: StatusCode, message: impl Into<String>) -> ApiError {
         ApiError(status, message.into())
     }
 }
@@ -95,6 +95,9 @@ pub fn router(state: Shared) -> Router {
             post(transcript::push)
                 .layer(axum::extract::DefaultBodyLimit::max(transcript::PUSH_LIMIT)),
         )
+        .route("/fleet/v1/tunnels", post(super::tunnel::create))
+        .route("/fleet/v1/tunnels/{id}/view", get(super::tunnel::view))
+        .route("/fleet/v1/tunnels/{id}/agent", get(super::tunnel::agent))
         .route("/fleet/v1/push", get(push_get))
         .route("/fleet/v1/push/register", post(push_register))
         .route("/fleet/v1/push/unregister", post(push_unregister))
@@ -127,7 +130,11 @@ async fn version_gate(req: Request, next: Next) -> Response {
     resp
 }
 
-fn authorize(state: &FleetState, headers: &HeaderMap, needed: Role) -> Result<Principal, ApiError> {
+pub(super) fn authorize(
+    state: &FleetState,
+    headers: &HeaderMap,
+    needed: Role,
+) -> Result<Principal, ApiError> {
     let principal = bearer_of(headers)
         .and_then(|t| state.auth.verify(t))
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "missing or invalid token"))?;

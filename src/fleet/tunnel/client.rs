@@ -1,0 +1,109 @@
+//! Dialing a tunnel websocket on the fleet server, with the same trust (pinned certificate or
+//! system store) and token as the rest of the agent's calls.
+
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context};
+use rustls::pki_types::ServerName;
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::WebSocketStream;
+
+use crate::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
+use crate::fleet::tls::{self, Trust};
+
+pub type Ws = WebSocketStream<TlsStream<TcpStream>>;
+
+/// The largest frame either way (the server allows as much).
+pub const FRAME_LIMIT: usize = 1 << 20;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Dials websockets on one fleet server.
+#[derive(Clone)]
+pub struct Dialer {
+    tls: Arc<rustls::ClientConfig>,
+    host: String,
+    port: u16,
+    token: String,
+}
+
+impl Dialer {
+    /// For the server at `server` (`https://host[:port]`), trusted as `trust` says (the pinned
+    /// certificate at `cert`), sending `token`.
+    pub fn new(server: &str, trust: Trust, cert: &Path, token: &str) -> anyhow::Result<Dialer> {
+        let url = reqwest::Url::parse(server).context("invalid server URL")?;
+        if url.scheme() != "https" {
+            bail!("fleet server URL must be https");
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| anyhow!("server URL has no host"))?
+            .to_owned();
+        Ok(Dialer {
+            tls: tls::rustls_client_for(trust, cert)?,
+            port: url.port_or_known_default().unwrap_or(443),
+            host,
+            token: token.to_owned(),
+        })
+    }
+
+    /// Open the websocket at `path` (`/fleet/v1/tunnels/<id>/agent`).
+    pub async fn dial(&self, path: &str) -> anyhow::Result<Ws> {
+        let bare = self.host.trim_matches(['[', ']']);
+        let name = match bare.parse::<IpAddr>() {
+            Ok(ip) => ServerName::IpAddress(ip.into()),
+            Err(_) => ServerName::try_from(bare.to_owned()).context("bad server host")?,
+        };
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((bare, self.port)))
+            .await
+            .map_err(|_| anyhow!("connecting to the fleet server timed out"))?
+            .context("connect to the fleet server")?;
+        let _ = tcp.set_nodelay(true);
+        let stream = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            TlsConnector::from(self.tls.clone()).connect(name, tcp),
+        )
+        .await
+        .map_err(|_| anyhow!("TLS handshake timed out"))?
+        .context("TLS handshake")?;
+        let mut req = format!("wss://{}:{}{path}", self.host, self.port)
+            .into_client_request()
+            .context("websocket request")?;
+        let h = req.headers_mut();
+        h.insert(
+            "authorization",
+            format!("Bearer {}", self.token)
+                .parse()
+                .context("token is not a valid header")?,
+        );
+        h.insert(VERSION_HEADER, PROTOCOL_VERSION.into());
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(FRAME_LIMIT))
+            .max_frame_size(Some(FRAME_LIMIT));
+        let handshake = tokio_tungstenite::client_async_with_config(req, stream, Some(config));
+        match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
+            Err(_) => bail!("websocket handshake timed out"),
+            Ok(Ok((ws, _))) => Ok(ws),
+            Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
+                let body = resp
+                    .body()
+                    .as_deref()
+                    .map(String::from_utf8_lossy)
+                    .unwrap_or_default();
+                let msg = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| body.into_owned());
+                bail!("server answered {}: {msg}", resp.status())
+            }
+            Ok(Err(e)) => Err(e).context("websocket handshake"),
+        }
+    }
+}

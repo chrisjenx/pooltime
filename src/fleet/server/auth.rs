@@ -62,6 +62,14 @@ pub struct Principal {
     pub name: String,
 }
 
+impl Principal {
+    /// One of this process's own tokens ([`FleetAuth::issue_internal`]), not a joined machine
+    /// or view.
+    pub fn is_internal(&self) -> bool {
+        self.name.contains(':')
+    }
+}
+
 /// What a join code string carries: where the server is, how to trust it, and the one-time
 /// secret. Pinned codes (`ptj1.`) carry the certificate's fingerprint and no `trust`; system-trust
 /// codes (`ptj2.`) carry `trust: "system"` and no fingerprint.

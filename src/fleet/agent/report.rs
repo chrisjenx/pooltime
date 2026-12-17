@@ -31,25 +31,7 @@ pub fn build(
         cc_version,
         ssh: cfg.ssh.clone(),
         claude_cmd: Some(cfg.attach_cmd()),
-        capabilities: [
-            capability::DISPATCH,
-            capability::STOP,
-            capability::REMOVE,
-            capability::PIN,
-            capability::RENAME,
-            capability::ORDER,
-            capability::REPLY,
-            capability::FILES,
-            capability::IMAGES,
-            capability::PEEK,
-            capability::MODEL,
-            capability::TRANSCRIPT,
-            capability::LIST_FILES,
-            capability::REWIND,
-            capability::PROFILES,
-        ]
-        .map(String::from)
-        .to_vec(),
+        capabilities: capabilities(cfg),
         repos: cfg
             .all_repos()
             .iter()
@@ -67,6 +49,36 @@ pub fn build(
         max_sessions: Some(cfg.max_sessions),
         profiles: Vec::new(),
     }
+}
+
+/// The command kinds this agent runs; tunnels as its `[tunnel]` allows.
+fn capabilities(cfg: &AgentConfig) -> Vec<String> {
+    let mut caps: Vec<String> = [
+        capability::DISPATCH,
+        capability::STOP,
+        capability::REMOVE,
+        capability::PIN,
+        capability::RENAME,
+        capability::ORDER,
+        capability::REPLY,
+        capability::FILES,
+        capability::IMAGES,
+        capability::PEEK,
+        capability::MODEL,
+        capability::TRANSCRIPT,
+        capability::LIST_FILES,
+        capability::REWIND,
+        capability::PROFILES,
+    ]
+    .map(String::from)
+    .to_vec();
+    if cfg.tunnel.enabled {
+        caps.push(capability::TUNNEL.into());
+        if cfg.tunnel.any_port {
+            caps.push(capability::TUNNEL_ANY_PORT.into());
+        }
+    }
+    caps
 }
 
 /// The profiles part of a report: each profile (the default first), and the machine-level
@@ -159,6 +171,29 @@ mod tests {
         c
     }
 
+    #[test]
+    fn disabled_tunnel_config_advertises_nothing() {
+        let has = |c: &AgentConfig, cap: &str| {
+            build(
+                c,
+                &id(),
+                None,
+                Load::default(),
+                vec![],
+                Resources::default(),
+            )
+            .capabilities
+            .iter()
+            .any(|x| x == cap)
+        };
+        let mut c = cfg();
+        assert!(has(&c, "tunnel") && !has(&c, "tunnel_any_port"));
+        c.tunnel.any_port = true;
+        assert!(has(&c, "tunnel") && has(&c, "tunnel_any_port"));
+        c.tunnel.enabled = false;
+        assert!(!has(&c, "tunnel") && !has(&c, "tunnel_any_port"));
+    }
+
     fn id() -> Identity {
         Identity {
             host: "h".into(),
@@ -199,7 +234,8 @@ mod tests {
                 "transcript",
                 "list_files",
                 "rewind",
-                "profiles"
+                "profiles",
+                "tunnel"
             ]
         );
         assert_eq!(r.protocol, PROTOCOL_VERSION);
