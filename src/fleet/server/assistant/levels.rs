@@ -49,8 +49,8 @@ pub enum Suggestion {
 /// caller drops a raise above the profile's `max_level`.
 ///
 /// - `shadow` to `safe`: at least 15 would-replies that `safe` would have sent too, at least 90 %
-///   of them matched by an owner answer known not to be of an always-ask type, and none differed
-///   where the owner's answer was of an always-ask type.
+///   of them matched by an owner answer known not to be of an always-ask type, and none (matched
+///   or not) where the owner's answer was of an always-ask type.
 /// - `safe` to `autopilot`: at least 15 sent replies the owner confirmed ("kept"); replies
 ///   nobody reviewed never count.
 pub fn suggest(level: Level, f: &Figures) -> Option<Suggestion> {
@@ -62,7 +62,8 @@ pub fn suggest(level: Level, f: &Figures) -> Option<Suggestion> {
             (clean
                 && total >= MIN_SAMPLE
                 && f.safe_matched * 100 >= MIN_MATCH_PERCENT * total
-                && f.differed_always_ask == 0)
+                && f.differed_always_ask == 0
+                && f.safe_always_ask == 0)
                 .then_some(Suggestion::Raise(Level::Safe))
         }
         Level::Safe => {
@@ -274,6 +275,15 @@ mod tests {
     #[test]
     fn a_differed_always_ask_answer_blocks_the_raise() {
         assert_eq!(suggest(Level::Shadow, &figs(40, 0, 1)), None);
+    }
+    #[test]
+    fn any_always_ask_answer_safe_would_have_sent_blocks_the_raise() {
+        // Matched or not: `safe` would have sent a reply to an always-ask question.
+        let f = Figures {
+            safe_always_ask: 1,
+            ..figs(40, 0, 0)
+        };
+        assert_eq!(suggest(Level::Shadow, &f), None);
     }
     #[test]
     fn unreviewed_sends_never_suggest_autopilot() {

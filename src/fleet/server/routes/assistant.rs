@@ -3865,13 +3865,16 @@ mod tests {
         // As after a restart: the item's text is in neither the db nor memory.
         let id = insert(
             &state,
-            &item(
-                "claude-work",
-                "w1",
-                ItemKind::WouldReply,
-                Some("UNIQUE-WOULD"),
-                false,
-            ),
+            &Item {
+                safe_would_send: Some(true),
+                ..item(
+                    "claude-work",
+                    "w1",
+                    ItemKind::WouldReply,
+                    Some("UNIQUE-WOULD"),
+                    false,
+                )
+            },
         );
         // Its in-memory text, as the loop keeps it.
         a(&state).keep_text(
@@ -3921,6 +3924,7 @@ mod tests {
             .figures("claude-work", "o/homelab", 0)
             .unwrap();
         assert_eq!(figures.differed_always_ask, 1);
+        assert_eq!(figures.safe_always_ask, 1);
         drop(state);
         assert_nowhere(d.path(), "UNIQUE");
     }

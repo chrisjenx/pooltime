@@ -166,7 +166,8 @@ pub struct Figures {
     /// Would-replies the owner's answer matched, or the owner confirmed by hand.
     pub shadow_matched: u32,
     pub shadow_differed: u32,
-    /// Differed would-replies whose owner answer was of an always-ask type.
+    /// Differed would-replies `safe` would have sent too, whose owner answer was of an
+    /// always-ask type.
     pub differed_always_ask: u32,
     pub sent: u32,
     /// Sent replies the owner confirmed.
@@ -180,6 +181,9 @@ pub struct Figures {
     pub safe_matched: u32,
     /// ... and differed (whatever the owner's answer was).
     pub safe_differed: u32,
+    /// Would-replies `safe` would have sent too, whose owner answer was of an always-ask type,
+    /// matched or not: any one blocks the raise to `safe`.
+    pub safe_always_ask: u32,
 }
 
 /// The assistant's tables in `fleet.db`, behind one connection. Cheap to clone.
@@ -939,7 +943,7 @@ impl AssistantStore {
                  COALESCE(SUM(kind = 'would_reply' AND outcome = 'matched'), 0),
                  COALESCE(SUM(kind = 'would_reply' AND outcome = 'differed'), 0),
                  COALESCE(SUM(kind = 'would_reply' AND outcome = 'differed'
-                     AND owner_always_ask = 1), 0),
+                     AND safe_would_send = 1 AND owner_always_ask = 1), 0),
                  COALESCE(SUM(kind IN ('handled', 'guessed')), 0),
                  COALESCE(SUM(kind IN ('handled', 'guessed') AND outcome = 'kept'), 0),
                  COALESCE(SUM(outcome = 'undone'), 0),
@@ -948,7 +952,9 @@ impl AssistantStore {
                  COALESCE(SUM(kind = 'would_reply' AND safe_would_send = 1
                      AND outcome = 'matched' AND owner_always_ask = 0), 0),
                  COALESCE(SUM(kind = 'would_reply' AND safe_would_send = 1
-                     AND outcome = 'differed'), 0)
+                     AND outcome = 'differed'), 0),
+                 COALESCE(SUM(kind = 'would_reply' AND safe_would_send = 1
+                     AND owner_always_ask = 1), 0)
              FROM assistant_items WHERE profile = ?1 AND project = ?2 AND created_at >= ?3",
             params![profile, project, since_ms as i64],
             |r| {
@@ -963,6 +969,7 @@ impl AssistantStore {
                     unreviewed: n(r.get(7)?),
                     safe_matched: n(r.get(8)?),
                     safe_differed: n(r.get(9)?),
+                    safe_always_ask: n(r.get(10)?),
                 })
             },
         )?)
@@ -1659,6 +1666,8 @@ mod tests {
             // A differed item with no ask type known counts as differed, not always-ask.
             shadow("d2", Differed, None, Some(true)),
             shadow("d3", Differed, Some(false), None),
+            // An always-ask answer outside the raise-to-safe subset counts toward neither.
+            shadow("d4", Differed, Some(true), Some(false)),
         ] {
             s.insert_item(&item).unwrap();
         }
@@ -1693,10 +1702,12 @@ mod tests {
             shop,
             Figures {
                 shadow_matched: 4,
-                shadow_differed: 3,
+                shadow_differed: 4,
                 differed_always_ask: 1,
                 safe_matched: 1,
                 safe_differed: 2,
+                // m2 and d1: matched or not, an always-ask answer `safe` would have sent.
+                safe_always_ask: 2,
                 ..Figures::default()
             }
         );

@@ -1056,7 +1056,7 @@ What the Assistant mode suggests:
 
 | From | To | When |
 |---|---|---|
-| `shadow` | `safe` | at least 15 shadow replies that `safe` itself would have sent (at the project's care, keyword screen included), at least 90 % of them matched by an answer known not to be an always-ask type (money, going public, contacting people, ...), none differed where your answer was of an always-ask type, and nothing undone or marked wrong |
+| `shadow` | `safe` | at least 15 shadow replies that `safe` itself would have sent (at the project's care, keyword screen included), at least 90 % of them matched by an answer known not to be an always-ask type (money, going public, contacting people, ...), none at all (matched or not) where your answer was of an always-ask type, and nothing undone or marked wrong |
 | `safe` | `autopilot` | at least 15 sent replies you kept, and nothing undone or marked wrong; unreviewed replies never count |
 | `safe` / `autopilot` | one level down | any reply undone or marked wrong |
 
