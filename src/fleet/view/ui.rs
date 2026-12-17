@@ -464,7 +464,7 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
             .prompt(width)
             .or_else(|| app.assistant.card_hint())
             .unwrap_or_else(|| {
-                "enter card · r reply · t take over · o open · l level · c care · x dismiss · u undo · P pause all · ? help"
+                "enter card · r reply · t take over · o open · l level · c care · x dismiss · k keep · u undo · P pause all · ? help"
                     .into()
             });
     }

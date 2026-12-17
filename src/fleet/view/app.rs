@@ -129,6 +129,13 @@ pub enum Action {
         on: bool,
     },
     AssistantDismiss(i64),
+    /// Keep a sent reply, or call a would-reply right.
+    AssistantConfirm(i64),
+    /// Dismiss a project's level suggestion.
+    AssistantDismissSuggestion {
+        profile: String,
+        project: String,
+    },
     AssistantUndo(i64),
     AssistantWrong {
         id: i64,

@@ -940,9 +940,9 @@ daily_judge_cap = 30
 | `default_level` | `"watch"` | level of every project and session that has no setting of its own |
 | `default_care` | `"normal"` | care of every project and session that has no setting of its own |
 | `grace` | `"90s"` | how long a stall lasts before the assistant looks at it |
-| `owner_quiet` | `"10m"` | how long you must have been quiet in a session before the assistant replies in it |
+| `owner_quiet` | `"10m"` | how long you must have been quiet in a session before the assistant replies in it (its own replies are not you typing) |
 | `allowance` | `0.15` | share of the pool's 7-day usage the assistant may spend (pooled profile) |
-| `daily_judge_cap` | `100` | judge and compare runs per profile per day |
+| `daily_judge_cap` | `100` | judge and compare runs per profile per day (UTC; the count survives a server restart). A stall that comes while the budget is used up is held for you with "couldn't judge", and judged once the budget returns |
 | `routine_model` | `"sonnet"` | model for routine stalls; care `strict` uses the profile's default model instead |
 | `judge_timeout` | `"10m"` | longest a judge run may take |
 | `buried_scan_every` | `"5m"` | how often it rescans for stalls buried under later output |
@@ -963,7 +963,7 @@ one project at a time:
 2. When those suggestions look right, raise it to `safe`: low-risk steps go out on their own, the rest
    is held for you with its suggested answer ready.
 3. Projects with a good track record go to `autopilot` (the Assistant mode suggests "move to
-   autopilot?" when the figures argue for it).
+   autopilot?" when the figures argue for it; see [Figures and suggestions](#figures-and-suggestions)).
 
 Give a customer-facing project care `strict`, infrastructure and hobby projects `relaxed`. Agents
 need no change beyond being up to date: an agent that answers the assistant's judge runs reports the
@@ -986,6 +986,17 @@ reversible and private; finish loose ends on its own branch; "continue" after a 
 only when a standing rule answers it word for word. Never at `safe`: merges to a shared branch, releases,
 deploys, anything that leaves the machine or the repo.
 
+On top of the judge's own answer, a fixed **keyword screen** reads the session's question, the
+judge's question and the reply. If any of them has one of these words (whole words, any case,
+simple endings such as "merged" or "keys"), the reply is held with the reason "keyword screen:
+WORD": merge, release, tag, deploy, publish, public, force-push, push --force, delete, drop,
+rm -rf, purge, migrate, pay, purchase, invoice, price, email, message, slack, tweet, post,
+secret, token, password, credential, key. At `safe` it always holds, whatever the rules say. At
+`autopilot` it holds too, unless the care is `relaxed` and the judge cited one of your standing
+rules for the reply; `shadow` files what autopilot would have done. It over-holds on purpose (a
+"commit message" is held): a held item only means you are asked. Like the hard limits it is code,
+not rules.
+
 A session's level is its own setting, else its project's, else `default_level`; then capped by its profile's
 `max_level`. The global Pause caps everything at `shadow`.
 
@@ -1005,6 +1016,51 @@ phase; for now, care sets only how sure the assistant must be and which model ju
 Care also picks the judge model: `strict` uses the profile's default (strongest) model, `normal` and
 `relaxed` use `routine_model`. Hard limits (money, going public, contacting people, secrets, destructive
 actions, physical or console steps, risky deploys) are held at every level and care.
+
+### Needs you and To check
+
+**Needs you** counts sessions, not items: a session waiting on you is one, however many times
+it was looked at. Each session has at most one open item about its stall, the newest; a new
+stall replaces what was held or would have been said for the earlier one. A shadow "I would
+have said ..." item needs you while the session still stands at that stall, whether fleet state
+shows it stalled or it finished on an offer; it closes by itself ("resolved without you") once
+the session moves on: it goes back to work, finishes with nothing left of that stall, or stalls
+again on something else.
+
+**To check** lists what is for when you have a minute: loose ends that ask nothing (a finished
+session with a PR up for review), guesses the assistant sent that you have not kept yet, and any
+older item of a session that is not its newest. Loose ends whose text does ask you something
+still need you. Nothing in To check pushes a notification.
+
+### Figures and suggestions
+
+Each project's track record is counted per profile, over the last 14 days but only since the
+project's level or care was last set (figures from another setting never argue for this one):
+
+- **Shadow**: whether each "I would have said ..." matched what you then said. It is compared
+  when you answer from the item (`enter`/`r` in the view) and also when you reply to the
+  session any other way through the fleet (the session view's reply, the phone app) while the
+  session still stands at that stall: the same compare, on the session's own machine and
+  profile, within the budget; for a profile that keeps no text, the text is used in memory
+  only. You can also mark a shadow reply right or wrong yourself with `k` / `w` (no model
+  run); a compare never overrides your own mark. A compare also says what kind of decision
+  your answer made; a newer agent always says it.
+- **Sent** (at `safe` and `autopilot`): **kept** only when you confirm it (`k`), **undone**
+  (`u`), **marked wrong** (`w`), or else **unreviewed**. Leaving a reply alone no longer counts
+  as keeping it.
+
+What the Assistant mode suggests:
+
+| From | To | When |
+|---|---|---|
+| `shadow` | `safe` | at least 15 shadow replies that `safe` itself would have sent (at the project's care, keyword screen included), at least 90 % of them matched by an answer known not to be an always-ask type (money, going public, contacting people, ...), none differed where your answer was of an always-ask type, and nothing undone or marked wrong |
+| `safe` | `autopilot` | at least 15 sent replies you kept, and nothing undone or marked wrong; unreviewed replies never count |
+| `safe` / `autopilot` | one level down | any reply undone or marked wrong |
+
+A suggestion is logged in the activity feed once. `x` on its project dismisses it (or `POST
+/fleet/v1/assistant/projects/suggestion/dismiss`): it is shown and logged again only when its
+figures change materially (15 more decisions for a raise, one more undo or wrong reply for a
+lowering).
 
 ### Profiles are separate tenants
 
@@ -1049,7 +1105,8 @@ than one is shown, and `p` still switches the profile. Bare letters are commands
 | `t` | take the session over, or hand it back |
 | `l` / `L` | step the level of the project (of the item's project), or with `L` of the item's own session: off, watch, shadow, safe, autopilot, then off again. It steps from the level you stored (a level above the profile's cap is shown capped, "autopilot (capped at safe)") and wraps at the cap |
 | `c` | step the care of the project: strict, normal, relaxed |
-| `x` / `u` / `w` | dismiss an item / undo a reply it sent / say "that was wrong" (with an optional note) |
+| `x` / `u` / `w` | dismiss an item (on a project: its level suggestion) / undo a reply it sent / say "that was wrong" (with an optional note), also of a shadow reply |
+| `k` | keep a reply it sent (only kept replies count toward `autopilot`), or say a shadow reply would have been right |
 | `enter` on the Handled line | open or close the handled items |
 | `enter` on an item | open its card (below) |
 | `P` | pause or resume the assistant (nothing is sent while paused) |
@@ -1062,7 +1119,8 @@ question with its numbered suggested answers; "If you don't answer" and "Why it 
 would have said" for a shadow reply; and the session's last few activity lines with the ask marked `▸`. The
 bottom input is its reply line. `1`-`9` fill the line with that answer without sending it, `enter` sends
 what is on it (a 409 asks `y`/`n`/`esc` as in the list), `o` opens the session, `t` takes it over or hands it
-back, and `u` / `w` appear for a reply the assistant sent at `safe` or `autopilot`. `r` starts a reply that
+back, `k` / `u` / `w` appear for a reply the assistant sent at `safe` or `autopilot`, and `k` / `w`
+for a shadow reply. `r` starts a reply that
 begins with a command key. `esc` clears a typed reply first, and the next `esc` goes back to the list with
 the cursor where it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card on a short terminal (the reply line stays put). If the server refuses a reply, the words come back on the line. A profile that keeps no text shows "(text isn't kept for this profile)" in place of
 what it doesn't have (the live question, when the session still shows it).

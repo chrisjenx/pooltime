@@ -593,6 +593,31 @@ impl Client {
         .await
     }
 
+    /// `POST /assistant/items/{id}/confirm`: keep a sent reply, or call a would-reply right.
+    pub async fn assistant_confirm(&self, id: i64) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            &format!("/assistant/items/{id}/confirm"),
+            None,
+        )
+        .await
+    }
+
+    /// `POST /assistant/projects/suggestion/dismiss`: hide a project's level suggestion until
+    /// its figures change.
+    pub async fn assistant_dismiss_suggestion(
+        &self,
+        profile: &str,
+        project: &str,
+    ) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            "/assistant/projects/suggestion/dismiss",
+            Some(json!({ "profile": profile, "project": project })),
+        )
+        .await
+    }
+
     pub async fn assistant_dismiss(&self, id: i64) -> anyhow::Result<Value> {
         self.assistant_write(
             reqwest::Method::POST,

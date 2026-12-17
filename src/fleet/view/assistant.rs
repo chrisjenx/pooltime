@@ -20,7 +20,8 @@ use super::ui::{AMBER, DARK_GREY, GREY, LAVENDER};
 use crate::config::{Care, Level};
 use crate::fleet::proto::{server_capability, FleetSession, Snapshot};
 
-/// A reply or "that was wrong" is only for a reply the assistant sent.
+/// Undo is only for a reply the assistant sent ("that was wrong" and `k` also for a
+/// would-reply).
 const SENT_KINDS: [&str; 2] = ["handled", "guessed"];
 /// A session the assistant answered this recently says so in the list.
 const ANSWERED_FOR: Duration = Duration::from_secs(10 * 60);
@@ -168,9 +169,12 @@ pub struct Figures {
     pub shadow_matched: u32,
     pub shadow_differed: u32,
     pub sent: u32,
+    /// Sent replies the owner confirmed (a newer server; an older one counted any left alone).
     pub kept: u32,
     pub undone: u32,
     pub wrong: u32,
+    /// Sent replies nobody has reviewed yet (a newer server).
+    pub unreviewed: u32,
 }
 
 /// A change of level the track record argues for: `{"raise": "safe"}` or `{"lower": "shadow"}`.
@@ -470,8 +474,13 @@ impl State {
             }
             .into(),
         );
-        if item.as_ref().is_some_and(sent_and_open) {
-            keys.push("u undo".into());
+        if let Some(i) = item.as_ref().filter(|i| reviewable(i)) {
+            if sent_and_open(i) {
+                keys.push("k keep".into());
+                keys.push("u undo".into());
+            } else {
+                keys.push("k right".into());
+            }
             keys.push("w wrong".into());
         }
         keys.push("esc back".into());
@@ -485,6 +494,12 @@ fn sent_and_open(i: &AItem) -> bool {
     SENT_KINDS.contains(&i.kind.as_str())
         && i.level.sends()
         && i.resolution.as_deref() != Some("undone")
+}
+
+/// A reply the assistant sent and that is not undone, or an open would-reply: `k` confirms it
+/// (kept, or "would have been right") and `w` calls it wrong.
+fn reviewable(i: &AItem) -> bool {
+    sent_and_open(i) || (i.kind == "would_reply" && i.resolution.is_none())
 }
 
 /// What happens if the owner leaves the item alone, by the kind of stall (fixed words: the
@@ -644,6 +659,9 @@ pub fn figures_text(p: &ProjectRow) -> String {
     if f.sent > 0 {
         parts.push(format!("{} sent", f.sent));
         parts.push(format!("{} kept", f.kept));
+        if f.unreviewed > 0 {
+            parts.push(format!("{} unreviewed", f.unreviewed));
+        }
     }
     if f.undone > 0 {
         parts.push(format!("{} undone", f.undone));
@@ -820,6 +838,13 @@ impl App {
     fn assistant_item_at_cursor(&self) -> Option<&AItem> {
         match self.assistant_rows().into_iter().nth(self.assistant.idx)? {
             Row::Item(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    fn assistant_project_at_cursor(&self) -> Option<&ProjectRow> {
+        match self.assistant_rows().into_iter().nth(self.assistant.idx)? {
+            Row::Project(p) => Some(p),
             _ => None,
         }
     }
@@ -1180,13 +1205,15 @@ impl App {
             KeyCode::Char('o') => return self.assistant_open(now),
             KeyCode::Char('r') => self.assistant_start(true, now),
             KeyCode::Char('w') => self.assistant_start(false, now),
-            KeyCode::Char('t' | 'l' | 'L' | 'c' | 'x' | 'u') if self.assistant_guarded(now) => {}
+            KeyCode::Char('t' | 'l' | 'L' | 'c' | 'x' | 'u' | 'k')
+                if self.assistant_guarded(now) => {}
             KeyCode::Char('t') => return self.assistant_drive(now),
             KeyCode::Char('l') => return self.assistant_level(false, now),
             KeyCode::Char('L') => return self.assistant_level(true, now),
             KeyCode::Char('c') => return self.assistant_care(now),
             KeyCode::Char('x') => return self.assistant_resolve(Resolve::Dismiss, now),
             KeyCode::Char('u') => return self.assistant_resolve(Resolve::Undo, now),
+            KeyCode::Char('k') => return self.assistant_resolve(Resolve::Confirm, now),
             _ => {}
         }
         Action::None
@@ -1333,7 +1360,8 @@ impl App {
             'o' => Some(self.open_session(&i.session_id, now)),
             't' => Some(self.drive_session(&i.session_id)),
             'u' if sent_and_open(&i) => Some(Action::AssistantUndo(i.id)),
-            'w' if sent_and_open(&i) => {
+            'k' if reviewable(&i) => Some(Action::AssistantConfirm(i.id)),
+            'w' if reviewable(&i) => {
                 self.assistant.compose = Some(Compose::Wrong {
                     id: i.id,
                     label: item_label(&i),
@@ -1406,7 +1434,7 @@ impl App {
             return;
         };
         let (id, label) = (i.id, format!("{} · {}", i.project, i.name));
-        if !reply && !SENT_KINDS.contains(&i.kind.as_str()) {
+        if !reply && !SENT_KINDS.contains(&i.kind.as_str()) && i.kind != "would_reply" {
             self.set_status("nothing was sent for this item", true, now);
             return;
         }
@@ -1578,6 +1606,17 @@ impl App {
     }
 
     fn assistant_resolve(&mut self, what: Resolve, now: Instant) -> Action {
+        if let (Resolve::Dismiss, Some(p)) = (&what, self.assistant_project_at_cursor()) {
+            // `x` on a project: its level suggestion, until its figures change.
+            if p.suggestion.is_none() {
+                self.set_status("no suggestion to dismiss here", true, now);
+                return Action::None;
+            }
+            return Action::AssistantDismissSuggestion {
+                profile: p.profile.clone(),
+                project: p.project.clone(),
+            };
+        }
         let Some(i) = self.assistant_item_at_cursor() else {
             self.set_status("pick an item first", true, now);
             return Action::None;
@@ -1588,6 +1627,11 @@ impl App {
             Resolve::Undo if SENT_KINDS.contains(&i.kind.as_str()) => Action::AssistantUndo(id),
             Resolve::Undo => {
                 self.set_status("nothing was sent for this item", true, now);
+                Action::None
+            }
+            Resolve::Confirm if reviewable(i) => Action::AssistantConfirm(id),
+            Resolve::Confirm => {
+                self.set_status("only a reply sent or one it would have sent", true, now);
                 Action::None
             }
         }
@@ -1944,6 +1988,7 @@ impl App {
 enum Resolve {
     Dismiss,
     Undo,
+    Confirm,
 }
 
 /// The suggested answers as `1  text`, as many to a row as fit `width`; one too long for a row
@@ -2014,12 +2059,12 @@ pub fn help_cells() -> [&'static str; 16] {
         "r to reply",
         "t to take over / hand back",
         "o to open the session",
-        "x to dismiss",
+        "x to dismiss (or a suggestion)",
         "l to change the level",
         "L to set the session's level",
         "c to change the care",
         "u to undo a sent reply",
-        "w to say it was wrong",
+        "k / w: right or wrong",
         "P to pause / resume all",
         "p to switch profiles",
         "enter to open an item",
