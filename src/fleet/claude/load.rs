@@ -58,7 +58,46 @@ async fn platform_load() -> Load {
             .and_then(|(vm, total)| parse_vm_stat(vm, total)),
         swap_used_mb,
         custom: None,
+        mem_pressure: macos_pressure_level().map(macos_pressure),
     }
+}
+
+/// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warn, 4 critical.
+#[cfg(target_os = "macos")]
+fn macos_pressure_level() -> Option<i32> {
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated; `value`/`len` describe a writable c_int.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            (&mut value as *mut libc::c_int).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0).then_some(value)
+}
+
+/// macOS' memory pressure level is warn (2) or critical (4).
+pub fn macos_pressure(level: i32) -> bool {
+    level >= 2
+}
+
+/// `/proc/pressure/memory`'s `some avg10` (the share of the last 10 s some task stalled on
+/// memory) over this is pressure.
+pub const PSI_SOME_AVG10_PRESSURE: f64 = 10.0;
+
+/// `/proc/pressure/memory` → under pressure (`some avg10` over [`PSI_SOME_AVG10_PRESSURE`]).
+pub fn parse_psi_memory(s: &str) -> Option<bool> {
+    let some = s.lines().find_map(|l| l.strip_prefix("some "))?;
+    let avg10: f64 = some
+        .split_whitespace()
+        .find_map(|kv| kv.strip_prefix("avg10="))?
+        .parse()
+        .ok()?;
+    Some(avg10 > PSI_SOME_AVG10_PRESSURE)
 }
 
 /// `hw.ncpu`; read once.
@@ -102,6 +141,9 @@ async fn platform_load() -> Load {
         mem_free: mem.map(|m| m.0),
         swap_used_mb: mem.map(|m| m.1),
         custom: None,
+        mem_pressure: std::fs::read_to_string("/proc/pressure/memory")
+            .ok()
+            .and_then(|s| parse_psi_memory(&s)),
     }
 }
 
@@ -255,6 +297,19 @@ mod tests {
         assert_eq!(parse_meminfo("MemFree: 1 kB"), None);
         let (_, swap) = parse_meminfo("MemTotal: 100 kB\nMemAvailable: 50 kB").unwrap();
         assert_eq!(swap, 0.0);
+    }
+
+    #[test]
+    fn memory_pressure() {
+        assert!(!macos_pressure(1));
+        assert!(macos_pressure(2) && macos_pressure(4));
+        let calm = "some avg10=0.00 avg60=0.10 avg300=0.00 total=123\n\
+                    full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+        assert_eq!(parse_psi_memory(calm), Some(false));
+        let tight = "some avg10=23.51 avg60=8.00 avg300=1.00 total=99\nfull avg10=9.00 avg60=0 avg300=0 total=1\n";
+        assert_eq!(parse_psi_memory(tight), Some(true));
+        assert_eq!(parse_psi_memory("some avg10=10.00 avg60=0"), Some(false));
+        assert_eq!(parse_psi_memory("garbage"), None);
     }
 
     #[test]

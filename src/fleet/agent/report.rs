@@ -23,6 +23,7 @@ pub fn build(
     sessions: Vec<SessionInfo>,
     resources: Resources,
 ) -> MachineReport {
+    let capacity = cfg.capacity_for(load_cores(), resources.mem_total_bytes);
     MachineReport {
         protocol: PROTOCOL_VERSION,
         machine: cfg.machine.clone(),
@@ -46,9 +47,20 @@ pub fn build(
         sessions,
         resources,
         pooltime_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-        max_sessions: Some(cfg.max_sessions),
+        // Older servers read `max_sessions` as the capacity.
+        max_sessions: Some(capacity),
         profiles: Vec::new(),
+        role: Some(cfg.role),
+        capacity: Some(capacity),
     }
+}
+
+/// This machine's cores (the load is sampled only when a report is sent, so its `cores` may
+/// still be zero when the report is built).
+fn load_cores() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(0)
 }
 
 /// The command kinds this agent runs; tunnels and uploads as its `[tunnel]` and `[uploads]` allow.
@@ -116,6 +128,8 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         pooltime_version,
         max_sessions,
         profiles,
+        role,
+        capacity,
     } = a;
     *protocol == b.protocol
         && *machine == b.machine
@@ -130,6 +144,8 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *pooltime_version == b.pooltime_version
         && *max_sessions == b.max_sessions
         && *profiles == b.profiles
+        && *role == b.role
+        && *capacity == b.capacity
         && same_worktrees_and_cleanups(resources, &b.resources)
 }
 

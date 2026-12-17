@@ -51,8 +51,17 @@ pub struct AgentConfig {
     pub share_hidden: Vec<PathBuf>,
     #[serde(default)]
     pub custom_probe: Option<Vec<String>>,
+    /// The old capacity setting: the default 8 (written into every `agent.toml`) counts as
+    /// unset; any other value is an explicit capacity ([`AgentConfig::capacity_for`]).
     #[serde(default = "default_max_sessions")]
     pub max_sessions: u32,
+    /// `heavy` (the default: a desktop or mini) or `light` (a laptop: placement keeps heavy
+    /// projects off it while a heavy machine has room).
+    #[serde(default, skip_serializing_if = "is_heavy")]
+    pub role: crate::fleet::proto::MachineRole,
+    /// Project weight units this machine carries; unset derives it from the hardware.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<u32>,
     /// Install new pooltime releases on its own and restart onto them.
     #[serde(default = "default_auto_update")]
     pub auto_update: bool,
@@ -194,8 +203,34 @@ fn default_claude() -> Vec<String> {
     vec!["claude".into()]
 }
 
+/// `max_sessions` when nobody set it.
+pub const DEFAULT_MAX_SESSIONS: u32 = 8;
+
 fn default_max_sessions() -> u32 {
-    8
+    DEFAULT_MAX_SESSIONS
+}
+
+fn is_heavy(r: &crate::fleet::proto::MachineRole) -> bool {
+    *r == crate::fleet::proto::MachineRole::Heavy
+}
+
+/// Capacity from the hardware: `min(cores / 1.5, memory GiB / 5)`, halved on a `light`
+/// machine, at least 1. `None` when the cores are unknown.
+pub fn derived_capacity(
+    cores: u32,
+    mem_bytes: Option<u64>,
+    role: crate::fleet::proto::MachineRole,
+) -> Option<u32> {
+    if cores == 0 {
+        return None;
+    }
+    let by_cpu = f64::from(cores) / 1.5;
+    let by_mem = mem_bytes.map_or(f64::INFINITY, |b| b as f64 / f64::from(1u32 << 30) / 5.0);
+    let mut cap = by_cpu.min(by_mem).floor();
+    if role == crate::fleet::proto::MachineRole::Light {
+        cap = (cap / 2.0).floor();
+    }
+    Some((cap as u32).max(1))
 }
 
 fn default_auto_update() -> bool {
@@ -233,6 +268,8 @@ impl AgentConfig {
             share_hidden: Vec::new(),
             custom_probe: None,
             max_sessions: default_max_sessions(),
+            role: Default::default(),
+            capacity: None,
             auto_update: default_auto_update(),
             cleanup: CleanupConfig::default(),
             share: Default::default(),
@@ -243,6 +280,19 @@ impl AgentConfig {
             colors: BTreeMap::new(),
             report_every: default_report_every(),
         }
+    }
+
+    /// The capacity this machine reports: `capacity` when set, else a `max_sessions` other than
+    /// the default 8, else [`derived_capacity`] (else the default 8). Explicit values are never
+    /// halved for the `light` role.
+    pub fn capacity_for(&self, cores: u32, mem_bytes: Option<u64>) -> u32 {
+        if let Some(c) = self.capacity {
+            return c.max(1);
+        }
+        if self.max_sessions != DEFAULT_MAX_SESSIONS {
+            return self.max_sessions.max(1);
+        }
+        derived_capacity(cores, mem_bytes, self.role).unwrap_or(DEFAULT_MAX_SESSIONS)
     }
 
     /// How the agent runs Claude Code: the configured command, with `CLAUDE_CONFIG_DIR` set when
@@ -667,5 +717,69 @@ mod tests {
             attach_cmd_with(&["claude".into()], Path::new("/p/.claude-b"), path),
             format!("env CLAUDE_CONFIG_DIR=/p/.claude-b {}", abs.display())
         );
+    }
+
+    #[test]
+    fn capacity_derives_from_hardware_and_halves_only_derived_light() {
+        use crate::fleet::proto::MachineRole;
+        const GIB: u64 = 1 << 30;
+        // An 18-core 64 GB mini: min(12, 12.8) = 12.
+        assert_eq!(
+            derived_capacity(18, Some(64 * GIB), MachineRole::Heavy),
+            Some(12)
+        );
+        // A 16-core 128 GB laptop: 10, halved for the light role.
+        assert_eq!(
+            derived_capacity(16, Some(128 * GIB), MachineRole::Heavy),
+            Some(10)
+        );
+        assert_eq!(
+            derived_capacity(16, Some(128 * GIB), MachineRole::Light),
+            Some(5)
+        );
+        // Memory bound, never below 1, unknown cores unknown.
+        assert_eq!(
+            derived_capacity(32, Some(16 * GIB), MachineRole::Heavy),
+            Some(3)
+        );
+        assert_eq!(derived_capacity(1, Some(GIB), MachineRole::Light), Some(1));
+        assert_eq!(derived_capacity(0, Some(GIB), MachineRole::Heavy), None);
+
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        c.role = MachineRole::Light;
+        assert_eq!(c.capacity_for(16, Some(128 * GIB)), 5, "default 8 is unset");
+        c.max_sessions = 6;
+        assert_eq!(
+            c.capacity_for(16, Some(128 * GIB)),
+            6,
+            "an explicit max is kept, not halved"
+        );
+        c.capacity = Some(7);
+        assert_eq!(
+            c.capacity_for(16, Some(128 * GIB)),
+            7,
+            "--capacity wins, not halved"
+        );
+        c.capacity = None;
+        c.max_sessions = DEFAULT_MAX_SESSIONS;
+        assert_eq!(c.capacity_for(0, None), 8, "nothing known: the old default");
+    }
+
+    #[test]
+    fn role_and_capacity_stay_out_of_the_file_until_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        c.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
+        assert!(
+            !text.contains("role") && !text.contains("capacity"),
+            "{text}"
+        );
+        c.role = crate::fleet::proto::MachineRole::Light;
+        c.capacity = Some(4);
+        c.save(dir.path()).unwrap();
+        let back = AgentConfig::load(dir.path()).unwrap();
+        assert_eq!(back.role, crate::fleet::proto::MachineRole::Light);
+        assert_eq!(back.capacity, Some(4));
     }
 }
