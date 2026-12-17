@@ -632,6 +632,7 @@ impl App {
             // The server turned the assistant off: the mode goes with it.
             self.mode = ViewMode::State;
             self.assistant.reset();
+            self.assistant.leave();
         }
         self.keep_starting(Instant::now());
         self.apply_pending(Instant::now());
@@ -1047,6 +1048,9 @@ impl App {
     fn editing(&mut self) -> &mut Input {
         if let Some((_, name)) = &mut self.renaming {
             name
+        } else if self.mode == ViewMode::Assistant {
+            // A reply typed in the Assistant mode has its own buffer: the prompt's draft stays.
+            &mut self.assistant.draft
         } else if self.peek {
             &mut self.reply
         } else if self.finding {
@@ -1137,12 +1141,17 @@ impl App {
                 };
                 Action::None
             }
-            MouseEventKind::ScrollDown => {
-                self.step(1);
-                Action::None
-            }
-            MouseEventKind::ScrollUp => {
-                self.step(-1);
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let delta = if kind == MouseEventKind::ScrollDown {
+                    1
+                } else {
+                    -1
+                };
+                if self.mode == ViewMode::Assistant {
+                    self.assistant_step(delta);
+                } else {
+                    self.step(delta);
+                }
                 Action::None
             }
             MouseEventKind::Down(MouseButton::Left) => match at {
@@ -1905,6 +1914,13 @@ impl App {
             ViewMode::Machines if self.assistant_on() => ViewMode::Assistant,
             ViewMode::Machines | ViewMode::Assistant => ViewMode::State,
         };
+        if self.mode == ViewMode::Assistant {
+            // Its keys are commands: a find left open would take the typing.
+            self.finding = false;
+            self.filter_text.clear();
+        } else {
+            self.assistant.leave();
+        }
         self.peek = false;
         self.renaming = None;
         self.fix_selection();

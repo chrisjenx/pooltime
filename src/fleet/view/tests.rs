@@ -1679,7 +1679,11 @@ mod assistant {
         for c in "use region B".chars() {
             ch(&mut a, c);
         }
-        assert_eq!(a.input.text, "use region B");
+        assert_eq!(a.assistant.draft.text, "use region B");
+        assert!(
+            a.input.is_empty(),
+            "the list prompt is not the reply's buffer"
+        );
         assert_eq!(
             press(&mut a, KeyCode::Enter),
             Action::AssistantAnswer {
@@ -1702,6 +1706,7 @@ mod assistant {
     #[test]
     fn a_409_asks_before_sending_anyway_and_never_forces_silently() {
         let mut a = mode_app();
+        let now = Instant::now();
         ch(&mut a, 'r');
         for c in "go ahead".chars() {
             ch(&mut a, c);
@@ -1716,18 +1721,20 @@ mod assistant {
         )
         .expect("this 409 can be forced");
         assert_eq!(why, "the session has moved on");
-        a.assistant_conflict(id, text.clone(), why);
-        let foot = screen(&a, 120, 30);
+        a.assistant_conflict(id, text.clone(), why, now);
+        let foot = screen(&a, 140, 30);
         assert!(
-            foot.contains("the session has moved on — enter to send anyway, esc to cancel"),
+            foot.contains(
+                "shop-app · checkout-v2: the session has moved on — y to send anyway, n or esc to cancel"
+            ),
             "{foot}"
         );
-        // Nothing but enter sends, and other keys are ignored meanwhile.
-        assert_eq!(ch(&mut a, 'y'), Action::None);
+        // Only `y` sends. Enter (meant for something else) and other keys do not.
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
         assert_eq!(ch(&mut a, 'P'), Action::None);
         assert!(a.assistant.confirming());
         assert_eq!(
-            press(&mut a, KeyCode::Enter),
+            ch(&mut a, 'y'),
             Action::AssistantAnswer {
                 id,
                 text: "go ahead".into(),
@@ -1735,16 +1742,319 @@ mod assistant {
             }
         );
         assert!(!a.assistant.confirming());
-        // Esc declines.
-        a.assistant_conflict(id, "go ahead".into(), "couldn't check the session".into());
-        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
-        assert!(!a.assistant.confirming());
-        assert_eq!(a.mode, ViewMode::Assistant);
+        // `n` and Esc decline.
+        for decline in [KeyCode::Char('n'), KeyCode::Esc] {
+            a.assistant_conflict(
+                id,
+                "go ahead".into(),
+                "couldn't check the session".into(),
+                now,
+            );
+            assert!(a.assistant.confirming());
+            assert_eq!(press(&mut a, decline), Action::None);
+            assert!(!a.assistant.confirming());
+            assert_eq!(a.mode, ViewMode::Assistant);
+        }
         // A 409 that is not about the check (already resolved) can't be forced.
         assert_eq!(
             crate::fleet::view::assistant::force_reason("that item is already resolved"),
             None
         );
+    }
+
+    #[test]
+    fn a_late_409_never_lets_an_enter_meant_for_another_reply_force_the_first() {
+        let mut a = mode_app();
+        let now = Instant::now();
+        // Reply B is being typed when A's 409 lands.
+        ch(&mut a, 'r');
+        for c in "answer B".chars() {
+            ch(&mut a, c);
+        }
+        a.assistant_conflict(1, "answer A".into(), "the session has moved on".into(), now);
+        assert!(!a.assistant.confirming(), "no confirm over a draft");
+        let status = a.status_now(now).expect("said so");
+        assert!(
+            status.error && status.text.contains("shop-app · checkout-v2"),
+            "{}",
+            status.text
+        );
+        assert!(status
+            .text
+            .contains("Answer it again from the Assistant mode"));
+        assert_eq!(a.assistant.draft.text, "answer B", "B's draft is intact");
+        // Enter sends B, as typed, not A.
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "answer B".into(),
+                force: false
+            }
+        );
+        // A pending question is never replaced by a second one: the first is kept.
+        a.assistant_conflict(1, "first".into(), "the session has moved on".into(), now);
+        a.assistant_conflict(2, "second".into(), "couldn't check".into(), now);
+        assert!(a.status_now(now).is_some_and(|s| s.error));
+        assert_eq!(
+            ch(&mut a, 'y'),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "first".into(),
+                force: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_409_outside_the_mode_is_an_error_and_leaves_no_question_behind() {
+        let mut a = mode_app();
+        let now = Instant::now();
+        ctrl_s(&mut a);
+        assert_eq!(a.mode, ViewMode::State);
+        a.assistant_conflict(1, "answer A".into(), "the session has moved on".into(), now);
+        assert!(!a.assistant.confirming());
+        assert!(a
+            .status_now(now)
+            .is_some_and(|s| s.error && s.text.contains("shop-app")));
+        // Into the mode: Enter forces nothing.
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        assert_eq!(a.mode, ViewMode::Assistant);
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(ch(&mut a, 'y'), Action::None);
+        // A question open when the mode is left is gone on return.
+        a.assistant_conflict(1, "x".into(), "the session has moved on".into(), now);
+        assert!(a.assistant.confirming());
+        ctrl_s(&mut a);
+        assert!(!a.assistant.confirming());
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+    }
+
+    #[test]
+    fn replies_have_their_own_buffer_and_the_list_prompt_draft_survives() {
+        let mut a = on_app();
+        let now = Instant::now();
+        for c in "fix the docs".chars() {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
+        }
+        // Something in the prompt's yank slot, too.
+        a.handle_key(
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            now,
+        );
+        for c in "docs".chars() {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
+        }
+        let before = a.input.clone();
+        let load_data = |a: &mut App| {
+            let ov = overview(
+                vec![item(
+                    1,
+                    "laptop-SSE:RVRoutes",
+                    "shop-app",
+                    "checkout-v2",
+                    "held",
+                    "Q?",
+                )],
+                vec![],
+                vec![],
+            );
+            load(a, ov, vec![]);
+        };
+        load_data(&mut a);
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        ch(&mut a, 'r');
+        for c in "my reply".chars() {
+            ch(&mut a, c);
+        }
+        assert_eq!(a.input, before, "typing the reply left the draft alone");
+        press(&mut a, KeyCode::Esc);
+        // Sending and cancelling a note ("w") leave it alone too.
+        ch(&mut a, 'r');
+        ch(&mut a, 'x');
+        assert!(matches!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer { .. }
+        ));
+        assert_eq!(a.input, before);
+        ctrl_s(&mut a);
+        assert_eq!(a.mode, ViewMode::State);
+        assert_eq!(
+            a.input, before,
+            "the draft, cursor and yank slot are as typed"
+        );
+        assert_eq!(a.input.text, "fix the docs");
+    }
+
+    #[test]
+    fn a_find_left_open_does_not_swallow_the_replies_typing() {
+        let mut a = mode_app();
+        ctrl_s(&mut a); // State
+        a.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            Instant::now(),
+        );
+        assert!(a.finding);
+        for c in "abc".chars() {
+            ch(&mut a, c);
+        }
+        assert_eq!(a.filter_text.text, "abc");
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        assert_eq!(a.mode, ViewMode::Assistant);
+        assert!(
+            !a.finding && a.filter_text.is_empty(),
+            "entering clears the find"
+        );
+        ch(&mut a, 'r');
+        for c in "use region B".chars() {
+            ch(&mut a, c);
+        }
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "use region B".into(),
+                force: false
+            }
+        );
+    }
+
+    #[test]
+    fn keys_that_act_wait_when_the_row_under_the_cursor_vanishes() {
+        let mut a = mode_app();
+        let t0 = Instant::now();
+        let key_at = |a: &mut App, c: char, at: Instant| {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), at)
+        };
+        // Item 1 is under the cursor; it is resolved elsewhere and item 2 takes its place.
+        let ov = overview(
+            vec![],
+            vec![item(
+                2,
+                "laptop-api refactor",
+                "shop-site",
+                "seo-fixes",
+                "would_reply",
+                "C?",
+            )],
+            vec![],
+        );
+        load(&mut a, ov, vec![]);
+        for c in ['x', 'u', 't', 'l', 'c'] {
+            assert_eq!(key_at(&mut a, c, t0), Action::None, "{c} is held back");
+        }
+        assert!(a.status_now(t0).is_some());
+        // A moment later it acts, on what is there now.
+        let later = t0 + std::time::Duration::from_secs(3);
+        assert_eq!(key_at(&mut a, 'x', later), Action::AssistantDismiss(2));
+        // Moving the cursor yourself ends the wait at once.
+        let ov = overview(vec![], vec![], vec![]);
+        load(&mut a, ov, vec![]);
+        let ov = overview(
+            vec![item(
+                3,
+                "laptop-api refactor",
+                "shop-site",
+                "seo-fixes",
+                "held",
+                "D?",
+            )],
+            vec![],
+            vec![],
+        );
+        load(&mut a, ov, vec![]);
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Up);
+        assert_eq!(
+            key_at(&mut a, 'x', Instant::now()),
+            Action::AssistantDismiss(3)
+        );
+    }
+
+    #[test]
+    fn shift_l_is_refused_while_paused() {
+        let mut a = mode_app();
+        with_brief(&mut a, |b| {
+            b.paused = true;
+            b.levels = BTreeMap::from([("laptop-SSE:RVRoutes".to_owned(), Level::Shadow)]);
+        });
+        assert_eq!(ch(&mut a, 'L'), Action::None);
+        let st = a.status_now(Instant::now()).expect("said why");
+        assert!(st.error && st.text.contains("paused"), "{}", st.text);
+        // The project's level is not pause-capped: `l` still works.
+        assert!(matches!(ch(&mut a, 'l'), Action::AssistantSetting { .. }));
+    }
+
+    #[test]
+    fn the_mouse_wheel_moves_the_assistant_cursor() {
+        use crossterm::event::MouseEventKind;
+        let mut a = mode_app();
+        let sel_before = a.selected.clone();
+        let now = Instant::now();
+        a.handle_mouse(
+            MouseEventKind::ScrollDown,
+            super::super::app::Pointer::Nothing,
+            now,
+        );
+        assert_eq!(
+            ch(&mut a, 'x'),
+            Action::AssistantDismiss(2),
+            "the cursor moved to item 2"
+        );
+        a.handle_mouse(
+            MouseEventKind::ScrollUp,
+            super::super::app::Pointer::Nothing,
+            now,
+        );
+        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(1));
+        assert_eq!(
+            a.selected, sel_before,
+            "the hidden list's cursor did not move"
+        );
+    }
+
+    #[test]
+    fn the_fetch_reaches_back_ten_minutes_but_handled_counts_from_since() {
+        let mut a = on_app();
+        let real = crate::util::now_ms();
+        // A "since" long ago is asked for as it is.
+        a.assistant.since = real - 3_600_000;
+        let req = a.assistant_wanted(Instant::now()).unwrap();
+        assert_eq!(req.since, real - 3_600_000);
+        // A recent one is pulled back to about ten minutes ago.
+        let mut a = on_app();
+        a.assistant.since = real;
+        let req = a.assistant_wanted(Instant::now()).unwrap();
+        assert!(
+            req.since <= real - 600_000 + 5_000 && req.since + 5_000 >= real - 600_000,
+            "{}",
+            req.since
+        );
+        // The header counts only what was handled since `since`.
+        let mut early = item(10, "laptop-api refactor", "shop-app", "x", "handled", "q");
+        early["created_at"] = json!(NOW - 20 * 60_000);
+        let mut late = item(11, "laptop-api refactor", "shop-app", "x", "handled", "q");
+        late["created_at"] = json!(NOW - 2 * 60_000);
+        a.assistant.since = NOW - 10 * 60_000;
+        load(&mut a, overview(vec![], vec![], vec![early, late]), vec![]);
+        with_brief(&mut a, |b| b.needs_you = 0);
+        assert!(
+            third_line(&a).contains(" · 1 handled since "),
+            "{}",
+            third_line(&a)
+        );
+        // ... while the 20-minute-old answer still counts for "answered Nm ago" (not for being
+        // old: 10 minutes is the window), and the 2-minute-old one does.
+        assert!(screen(&a, 120, 30).contains("answered 2m ago"));
     }
 
     #[test]

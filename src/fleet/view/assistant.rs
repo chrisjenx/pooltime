@@ -14,6 +14,7 @@ use ratatui::text::{Line, Span};
 use serde::Deserialize;
 
 use super::app::{Action, App};
+use super::input::Input;
 use super::model::{age, counts_for, pad, truncate, ProfileFilter, ViewMode};
 use super::ui::{AMBER, DARK_GREY, GREY, LAVENDER};
 use crate::config::{Care, Level};
@@ -27,6 +28,10 @@ const ANSWERED_FOR: Duration = Duration::from_secs(10 * 60);
 /// elsewhere, where it is not.
 const RETRY_SHOWN: Duration = Duration::from_secs(5);
 const RETRY_QUIET: Duration = Duration::from_secs(30);
+/// After the row under the cursor vanished and the cursor landed on a neighbour, keys that act
+/// at once ignore this long (unless the cursor is moved), so a key meant for the old row never
+/// lands on the new one.
+const DISPLACED_FOR: Duration = Duration::from_millis(1500);
 const LEVEL_WIDTH: usize = 9;
 const CARE_WIDTH: usize = 7;
 const AGE_WIDTH: usize = 4;
@@ -177,6 +182,8 @@ enum Compose {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Confirm {
     id: i64,
+    /// "project · session", so the prompt says which answer it is.
+    label: String,
     text: String,
     reason: String,
 }
@@ -197,7 +204,12 @@ pub struct State {
     idx: usize,
     handled_open: bool,
     compose: Option<Compose>,
+    /// What is typed for a reply or a "wrong" note: its own, so the list's prompt draft (and
+    /// its yank slot) are never touched.
+    pub draft: Input,
     confirm: Option<Confirm>,
+    /// Until when keys that act at once are ignored ([`DISPLACED_FOR`]).
+    guard_until: Option<Instant>,
     /// Sessions the owner took over, as the server last said.
     driving: HashSet<String>,
 }
@@ -212,7 +224,15 @@ impl State {
         };
     }
 
-    /// A confirmation to send anyway is waiting for enter or esc.
+    /// Leaving the mode: nothing typed or asked carries over.
+    pub fn leave(&mut self) {
+        self.compose = None;
+        self.confirm = None;
+        self.draft.clear();
+        self.guard_until = None;
+    }
+
+    /// A confirmation to send anyway is waiting for `y` or `n`.
     pub fn confirming(&self) -> bool {
         self.confirm.is_some()
     }
@@ -221,8 +241,8 @@ impl State {
     pub fn prompt(&self) -> Option<String> {
         if let Some(c) = &self.confirm {
             return Some(format!(
-                "{} — enter to send anyway, esc to cancel",
-                c.reason
+                "{}: {} — y to send anyway, n or esc to cancel",
+                c.label, c.reason
             ));
         }
         match &self.compose {
@@ -410,6 +430,16 @@ impl App {
             .filter(|i| self.assistant_visible(&i.session_id, &i.profile))
     }
 
+    /// The handled items since [`State::since`] (the fetch reaches further back).
+    fn assistant_handled(&self) -> impl Iterator<Item = &AItem> {
+        let since = self.assistant.since;
+        self.assistant
+            .overview
+            .iter()
+            .flat_map(|ov| self.assistant_items(&ov.handled))
+            .filter(move |i| i.created_at >= since)
+    }
+
     fn assistant_projects(&self) -> impl Iterator<Item = &ProjectRow> {
         self.assistant
             .projects
@@ -426,9 +456,7 @@ impl App {
         }
         rows.push(Row::Handled);
         if self.assistant.handled_open {
-            if let Some(ov) = &self.assistant.overview {
-                rows.extend(self.assistant_items(&ov.handled).map(Row::Item));
-            }
+            rows.extend(self.assistant_handled().map(Row::Item));
         }
         rows.extend(self.assistant_projects().map(Row::Project));
         rows
@@ -439,21 +467,30 @@ impl App {
     pub(super) fn assistant_fix(&mut self) {
         let keys: Vec<Sel> = self.assistant_rows().iter().map(Row::key).collect();
         let st = &mut self.assistant;
-        let at = st
+        let found = st
             .sel
             .as_ref()
-            .and_then(|s| keys.iter().position(|k| k == s))
-            .unwrap_or_else(|| st.idx.min(keys.len().saturating_sub(1)));
+            .and_then(|s| keys.iter().position(|k| k == s));
+        if found.is_none() && st.sel.is_some() {
+            // The row the cursor was on is gone and it lands on another.
+            st.guard_until = Some(Instant::now() + DISPLACED_FOR);
+        }
+        let at = found.unwrap_or_else(|| st.idx.min(keys.len().saturating_sub(1)));
         st.idx = at;
         st.sel = keys.get(at).cloned();
     }
 
-    fn assistant_step(&mut self, delta: isize) {
+    pub(super) fn assistant_step(&mut self, delta: isize) {
         let n = self.assistant_rows().len();
         let st = &mut self.assistant;
         st.idx = (st.idx as isize + delta).clamp(0, n as isize - 1) as usize;
         st.sel = None;
+        st.guard_until = None;
         self.assistant_fix();
+    }
+
+    fn assistant_paused(&self) -> bool {
+        self.snap.assistant.as_ref().is_some_and(|b| b.paused)
     }
 
     fn assistant_item_at_cursor(&self) -> Option<&AItem> {
@@ -517,7 +554,11 @@ impl App {
             version,
             profile,
             projects,
-            since: st.since,
+            // Far enough back to know what was answered in the last 10 minutes ("answered 2m
+            // ago"), whatever "handled since" counts from.
+            since: st
+                .since
+                .min(crate::util::now_ms().saturating_sub(ANSWERED_FOR.as_millis() as u64)),
         })
     }
 
@@ -543,9 +584,37 @@ impl App {
         }
     }
 
-    /// The server refused an answer in a way `force` gets past: ask before sending anyway.
-    pub fn assistant_conflict(&mut self, id: i64, text: String, reason: String) {
-        self.assistant.confirm = Some(Confirm { id, text, reason });
+    /// The server refused an answer in a way `force` gets past. The reply arrives late, so it
+    /// only asks (`y` sends anyway) when the owner is in the mode with nothing being typed and
+    /// no earlier question open; otherwise it is an error naming the item, and the owner
+    /// answers again from the mode.
+    pub fn assistant_conflict(&mut self, id: i64, text: String, reason: String, now: Instant) {
+        let label = self.assistant_label(id);
+        let st = &self.assistant;
+        if self.mode != ViewMode::Assistant || st.composing() || st.confirming() {
+            self.set_status(
+                format!("{label}: {reason}. Answer it again from the Assistant mode (ctrl+s)"),
+                true,
+                now,
+            );
+            return;
+        }
+        self.assistant.confirm = Some(Confirm {
+            id,
+            label,
+            text,
+            reason,
+        });
+    }
+
+    /// "project · session" of item `id`, as far as the fetched lists know it.
+    fn assistant_label(&self, id: i64) -> String {
+        self.assistant
+            .overview
+            .iter()
+            .flat_map(|ov| ov.needs_you.iter().chain(&ov.to_check).chain(&ov.handled))
+            .find(|i| i.id == id)
+            .map_or_else(|| "that item".to_owned(), item_label)
     }
 
     /// The server said whether the owner now drives a session.
@@ -581,11 +650,7 @@ impl App {
 
     /// (needing you, handled since), under the profile filter.
     fn assistant_counts(&self) -> (usize, usize) {
-        let handled = self
-            .assistant
-            .overview
-            .as_ref()
-            .map_or(0, |ov| self.assistant_items(&ov.handled).count());
+        let handled = self.assistant_handled().count();
         let needs = match (&self.profile, &self.snap.assistant) {
             (ProfileFilter::All, Some(b)) => b.needs_you as usize,
             _ => self
@@ -639,8 +704,9 @@ impl App {
     /// prompt); the input line only takes text while a reply or a "wrong" note is typed.
     pub(super) fn assistant_key(&mut self, key: KeyEvent, now: Instant) -> Action {
         if let Some(c) = self.assistant.confirm.clone() {
+            // Only `y` sends: an Enter meant for something else never does.
             return match key.code {
-                KeyCode::Enter => {
+                KeyCode::Char('y' | 'Y') => {
                     self.assistant.confirm = None;
                     Action::AssistantAnswer {
                         id: c.id,
@@ -648,7 +714,12 @@ impl App {
                         force: true,
                     }
                 }
-                KeyCode::Esc => {
+                KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    // Leaving the mode drops the question.
+                    self.switch_view();
+                    Action::None
+                }
+                KeyCode::Esc | KeyCode::Char('n' | 'N') => {
                     self.assistant.confirm = None;
                     self.set_status("not sent", false, now);
                     Action::None
@@ -675,6 +746,7 @@ impl App {
             KeyCode::Esc if self.help => self.help = false,
             KeyCode::Esc => {
                 self.mode = ViewMode::State;
+                self.assistant.leave();
                 self.fix_selection();
             }
             KeyCode::Char('?') => self.help = !self.help,
@@ -696,12 +768,12 @@ impl App {
             }
             KeyCode::Char('p') if !shift => self.cycle_profile(),
             KeyCode::Char('P' | 'p') => {
-                let paused = self.snap.assistant.as_ref().is_some_and(|b| b.paused);
-                return Action::AssistantPause(!paused);
+                return Action::AssistantPause(!self.assistant_paused());
             }
             KeyCode::Char('o') => return self.assistant_open(now),
             KeyCode::Char('r') => self.assistant_start(true, now),
             KeyCode::Char('w') => self.assistant_start(false, now),
+            KeyCode::Char('t' | 'l' | 'L' | 'c' | 'x' | 'u') if self.assistant_guarded(now) => {}
             KeyCode::Char('t') => return self.assistant_drive(now),
             KeyCode::Char('l') => return self.assistant_level(false, now),
             KeyCode::Char('L') => return self.assistant_level(true, now),
@@ -711,6 +783,15 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+
+    /// Whether keys that act at once are ignored now (see [`DISPLACED_FOR`]); says so when so.
+    fn assistant_guarded(&mut self, now: Instant) -> bool {
+        let guarded = self.assistant.guard_until.is_some_and(|t| now < t);
+        if guarded {
+            self.set_status("the list just changed: move or press again", false, now);
+        }
+        guarded
     }
 
     fn compose_key(&mut self, key: KeyEvent, now: Instant) -> Action {
@@ -723,11 +804,11 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.assistant.compose = None;
-                self.input.clear();
+                self.assistant.draft.clear();
                 Action::None
             }
             KeyCode::Enter => {
-                let text = self.input.text.trim().to_owned();
+                let text = self.assistant.draft.text.trim().to_owned();
                 let Some(compose) = self.assistant.compose.clone() else {
                     return Action::None;
                 };
@@ -738,7 +819,7 @@ impl App {
                     }
                     Compose::Reply { id, .. } => {
                         self.assistant.compose = None;
-                        self.input.clear();
+                        self.assistant.draft.clear();
                         Action::AssistantAnswer {
                             id,
                             text,
@@ -747,7 +828,7 @@ impl App {
                     }
                     Compose::Wrong { id, .. } => {
                         self.assistant.compose = None;
-                        self.input.clear();
+                        self.assistant.draft.clear();
                         Action::AssistantWrong {
                             id,
                             text: Some(text).filter(|t| !t.is_empty()),
@@ -770,7 +851,7 @@ impl App {
             self.set_status("nothing was sent for this item", true, now);
             return;
         }
-        self.input.clear();
+        self.assistant.draft.clear();
         self.assistant.compose = Some(if reply {
             Compose::Reply { id, label }
         } else {
@@ -814,6 +895,14 @@ impl App {
     fn assistant_level(&mut self, session: bool, now: Instant) -> Action {
         let rows = self.assistant_rows();
         let (scope, current) = match rows.into_iter().nth(self.assistant.idx) {
+            Some(Row::Item(_)) if session && self.assistant_paused() => {
+                self.set_status(
+                    "paused: levels are capped at shadow, so a session's level can't be set; resume first",
+                    true,
+                    now,
+                );
+                return Action::None;
+            }
             Some(Row::Item(i)) if session => (
                 Scope::Session(i.session_id.clone()),
                 self.assistant_level_of(i),
@@ -968,7 +1057,7 @@ impl App {
         let check_list: Vec<&AItem> = self.assistant_items(&ov.to_check).collect();
         let shown: Vec<&AItem> = needs_list.iter().chain(&check_list).copied().collect();
         let handled_list: Vec<&AItem> = if self.assistant.handled_open {
-            self.assistant_items(&ov.handled).collect()
+            self.assistant_handled().collect()
         } else {
             Vec::new()
         };
@@ -1045,7 +1134,7 @@ impl App {
                 format!(
                     "Handled since {}  {} {open}",
                     clock(self.assistant.since),
-                    self.assistant_items(&ov.handled).count()
+                    self.assistant_handled().count()
                 ),
                 grey,
             ),

@@ -885,7 +885,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::Assistant(Ok(fetched)) => app.assistant_loaded(fetched),
             Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
             Msg::AssistantConflict { id, text, reason } => {
-                app.assistant_conflict(id, text, reason);
+                app.assistant_conflict(id, text, reason, now);
             }
             Msg::AssistantDriving { session_id, on } => {
                 app.assistant_driving(&session_id, on);

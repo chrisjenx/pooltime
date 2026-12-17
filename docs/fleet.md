@@ -926,7 +926,7 @@ than one is shown, and `p` still switches the profile. Bare letters are commands
 
 | Key | Does |
 |---|---|
-| `r` | reply in your own words (type in the input line, `enter` sends). If the session has moved on, or could not be checked, the view says so and asks: `enter` sends anyway, `esc` cancels |
+| `r` | reply in your own words (type in the input line, `enter` sends). If the session has moved on, or could not be checked, the view says so and asks: `y` sends anyway, `n` or `esc` cancels (Enter never does) |
 | `o` | open the session |
 | `t` | take the session over, or hand it back |
 | `l` / `L` | step the level of the project (of the item's project), or with `L` of the item's own session: off, watch, shadow, safe, autopilot |

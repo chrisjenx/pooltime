@@ -716,6 +716,8 @@ fn reply_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
 fn input_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
     let (prefix, input) = if app.finding {
         ("⌕ ", &app.filter_text)
+    } else if app.mode == ViewMode::Assistant {
+        ("❯ ", &app.assistant.draft)
     } else {
         ("❯ ", &app.input)
     };
