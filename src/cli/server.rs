@@ -343,8 +343,10 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
             inference_url: None,
             push: file.push,
             assistant: file.assistant,
+            weights: file.weights,
         },
-    )?;
+    )?
+    .with_config(paths);
     let addr = hosted.addr;
     let listener = tokio::net::TcpListener::bind(addr)
         .await

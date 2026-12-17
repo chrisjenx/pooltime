@@ -704,6 +704,7 @@ fn started_msg(
                 .map(|info| FleetSession {
                     machine: m.to_owned(),
                     info,
+                    placement: None,
                 }),
             job_id,
             attach,

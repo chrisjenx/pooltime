@@ -489,6 +489,7 @@ mod tests {
                 needs: needs.map(str::to_string),
                 ..SessionInfo::default()
             },
+            placement: None,
         }
     }
 

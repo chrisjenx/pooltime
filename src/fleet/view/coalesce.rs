@@ -178,6 +178,7 @@ mod tests {
                 order: Some(order),
                 ..Default::default()
             },
+            placement: None,
         }
     }
 

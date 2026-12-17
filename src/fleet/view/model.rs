@@ -1196,6 +1196,7 @@ mod tests {
                 started_at: Some(started),
                 ..Default::default()
             },
+            placement: None,
         }
     }
 
@@ -1796,6 +1797,8 @@ mod tests {
             resources: Default::default(),
             pooltime_version: None,
             profiles: vec![],
+            capacity: None,
+            role: None,
         };
         let mut s = snap(vec![]);
         s.machines = vec![

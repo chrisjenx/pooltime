@@ -431,6 +431,9 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Result<Respo
 struct CommandOutcome {
     machine: String,
     result: CommandResult,
+    /// A dispatch's placement: why the server picked `machine`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement: Option<crate::fleet::proto::Placement>,
 }
 
 /// Queue `command` for `machine` and wait for the agent's answer.
@@ -450,7 +453,11 @@ async fn run_command_for(
     wait: Duration,
 ) -> Result<Json<CommandOutcome>, ApiError> {
     match state.call(&machine, command, wait).await {
-        Ok(result) => Ok(Json(CommandOutcome { machine, result })),
+        Ok(result) => Ok(Json(CommandOutcome {
+            machine,
+            result,
+            placement: None,
+        })),
         Err(CallError::Enqueue(e)) => Err(e.into()),
         Err(CallError::Timeout) => Err(ApiError::new(
             StatusCode::GATEWAY_TIMEOUT,
@@ -500,7 +507,8 @@ async fn dispatch(
             return Err(bad(format!("invalid client_ref {r:?}")));
         }
     }
-    let (machine, repo) = {
+    state.refresh_weights();
+    let (placed, repo) = {
         let mut reg = state.registry();
         let profile = req.profile.as_deref().is_some_and(|p| !p.trim().is_empty());
         let needs = if profile {
@@ -514,9 +522,11 @@ async fn dispatch(
         } else {
             capability::IMAGES
         };
-        let machine = reg.place(&req.repo, req.machine.as_deref(), needs, Instant::now())?;
-        let repo = reg.repo_name(&machine, &req.repo).unwrap_or(req.repo);
-        (machine, repo)
+        let placed = reg.place(&req.repo, req.machine.as_deref(), needs, Instant::now())?;
+        let repo = reg
+            .repo_name(&placed.machine, &req.repo)
+            .unwrap_or(req.repo);
+        (placed, repo)
     };
     let command = Command::Dispatch {
         repo,
@@ -529,7 +539,39 @@ async fn dispatch(
         client_ref: req.client_ref,
         profile: req.profile.filter(|p| !p.trim().is_empty()),
     };
-    run_command(&state, machine, command).await
+    if let Some(w) = &placed.warning {
+        tracing::warn!(machine = %placed.machine, "placement: {w}");
+    }
+    let machine = placed.machine.clone();
+    match state
+        .call(&machine, command, state.settings.command_wait)
+        .await
+    {
+        Ok(result) => {
+            if result.ok {
+                let id = result
+                    .session
+                    .as_ref()
+                    .map(|s| s.session_id.clone())
+                    .or_else(|| result.session_id.clone())
+                    .unwrap_or_default();
+                state
+                    .registry()
+                    .note_placement(&id, placed.clone(), Instant::now());
+                state.bump();
+            }
+            Ok(Json(CommandOutcome {
+                machine,
+                result,
+                placement: Some(placed),
+            }))
+        }
+        Err(CallError::Enqueue(e)) => Err(e.into()),
+        Err(CallError::Timeout) => Err(ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            format!("machine {machine} did not answer in time"),
+        )),
+    }
 }
 
 #[derive(Deserialize)]

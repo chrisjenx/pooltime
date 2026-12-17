@@ -35,6 +35,8 @@ fn machine(name: &str, host: &str, online: bool) -> MachineInfo {
         resources: Default::default(),
         pooltime_version: None,
         profiles: vec![],
+        capacity: None,
+        role: None,
     }
 }
 
@@ -58,6 +60,7 @@ fn sess(machine: &str, name: &str, state: SessionState, ago_s: u64, text: &str) 
             detail,
             ..Default::default()
         },
+        placement: None,
     }
 }
 

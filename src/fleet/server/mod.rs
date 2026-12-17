@@ -10,6 +10,7 @@ pub mod routes;
 pub mod transcripts;
 pub mod tunnel;
 pub mod uploads;
+pub mod weights;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -54,6 +55,11 @@ pub struct Settings {
     pub assistant_dir: Option<PathBuf>,
     /// Uploads from views to sessions' machines; `None` takes none.
     pub uploads: Option<uploads::UploadSettings>,
+    /// `[fleet.weights]` as the server started.
+    pub weights: placement::Weights,
+    /// The pool's paths, whose `config.toml` holds `[fleet.weights]` (re-read when it changes,
+    /// written by an Apply). `None`: the weights above, fixed.
+    pub config: Option<crate::config::Paths>,
 }
 
 /// Default [`Settings::sse_keepalive`].
@@ -70,6 +76,8 @@ impl Default for Settings {
             assistant: AssistantCfg::default(),
             assistant_dir: None,
             uploads: None,
+            weights: placement::Weights::new(),
+            config: None,
         }
     }
 }
@@ -93,6 +101,8 @@ pub struct FleetState {
     pub assistant: Option<Arc<Assistant>>,
     /// [`FleetState::snapshot_json`] with the assistant's brief.
     assistant_json: Mutex<Option<BriefedJson>>,
+    /// `[fleet.weights]`, re-read when `config.toml` changes.
+    weights_file: Mutex<weights::WeightsFile>,
 }
 
 /// A snapshot's JSON with the assistant's brief: the registry's JSON it was made from, the
@@ -158,6 +168,11 @@ impl FleetState {
                 }
             });
         let mut registry = Registry::new(settings.stale_after);
+        registry.set_weights(settings.weights.clone());
+        let weights_file = weights::WeightsFile::new(
+            settings.config.as_ref().map(|p| p.config.clone()),
+            settings.weights.clone(),
+        );
         if uploads.is_some() {
             registry.advertise(crate::fleet::proto::server_capability::UPLOADS);
         }
@@ -173,7 +188,18 @@ impl FleetState {
             changed: watch::channel(0).0,
             transcripts: Default::default(),
             tunnels: Default::default(),
+            weights_file: Mutex::new(weights_file),
         })
+    }
+
+    /// Bring the registry's project weights up to date with `config.toml`.
+    pub fn refresh_weights(&self) {
+        let mut f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, changed) = f.current();
+        if changed {
+            tracing::info!(projects = w.len(), "fleet weights reloaded");
+            self.registry().set_weights(w.clone());
+        }
     }
 
     /// Start sending push notifications for session changes, when `[fleet.push]` is on and its
@@ -391,10 +417,18 @@ impl Hosted {
                 uploads: Some(uploads::UploadSettings::under(uploads::dir_under(
                     fleet_dir,
                 ))),
+                weights: crate::config::weight_map(&cfg.weights),
                 ..Settings::default()
             },
             pool: Arc::default(),
         })
+    }
+
+    /// Read `[fleet.weights]` again from `paths`' `config.toml` whenever it changes, and write
+    /// Applies there.
+    pub fn with_config(mut self, paths: &crate::config::Paths) -> Hosted {
+        self.settings.config = Some(paths.clone());
+        self
     }
 
     /// The port the server under `fleet_dir` was last opened on, for join codes' default URL.

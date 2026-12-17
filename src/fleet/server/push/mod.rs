@@ -976,6 +976,7 @@ mod tests {
                         profile: p.map(str::to_owned),
                         ..SessionInfo::default()
                     },
+                    placement: None,
                 })
                 .collect(),
         }
@@ -1354,6 +1355,7 @@ mod tests {
                 .map(|info| FleetSession {
                     machine: "mini-1".into(),
                     info,
+                    placement: None,
                 })
                 .collect(),
         }

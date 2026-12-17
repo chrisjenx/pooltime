@@ -82,6 +82,7 @@ fn session(machine: &str, n: u32, name: &str, cwd: &str, state: SessionState) ->
             created_at: Some(T - u64::from(n) * 7 * MIN - 2_000),
             ..SessionInfo::default()
         },
+        placement: None,
     }
 }
 
@@ -104,6 +105,7 @@ fn snapshot() -> Snapshot {
             mem_free: Some(0.42),
             swap_used_mb: Some(0.0),
             custom: None,
+            mem_pressure: None,
         },
         capabilities: [
             capability::DISPATCH,
@@ -165,6 +167,8 @@ fn snapshot() -> Snapshot {
                 commands: Vec::new(),
             },
         ],
+        capacity: None,
+        role: None,
     };
     let mini2 = MachineInfo {
         name: "mini-2".into(),

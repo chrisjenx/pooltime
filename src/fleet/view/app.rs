@@ -2070,6 +2070,7 @@ impl App {
                 created_at: Some(now_ms()),
                 ..Default::default()
             },
+            placement: None,
         };
         self.snap.sessions.push(row.clone());
         self.starting.push(Starting {
@@ -2228,6 +2229,8 @@ mod tests {
             resources: Default::default(),
             pooltime_version: None,
             profiles: vec![],
+            capacity: None,
+            role: None,
         }
     }
 
@@ -2242,6 +2245,7 @@ mod tests {
                 started_at: Some(started),
                 ..Default::default()
             },
+            placement: None,
         }
     }
 
