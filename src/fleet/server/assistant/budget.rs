@@ -1,0 +1,636 @@
+//! What the assistant may spend on judge and compare runs.
+//!
+//! Every profile has a daily cap on runs. The pooled profile also has an allowance: a share of
+//! the pool's 7-day usage the assistant's own runs (the pool attributes them to the project named
+//! [`WORK_DIR_NAME`]) may use, and it pauses while the pool's capacity is low. A profile on its
+//! own account has the cap only: pool figures are never applied to it.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{header, HeaderValue, Method, Request};
+use serde::Serialize;
+use serde_json::Value;
+use time::{Date, OffsetDateTime, UtcOffset};
+use tower::ServiceExt;
+
+use crate::config::{AssistantCfg, ProfilePolicy};
+use crate::fleet::agent::judge::WORK_DIR_NAME;
+use crate::fleet::server::Pool;
+use crate::fleet::view::pool::summarize;
+
+/// How often the pool is asked for its figures.
+const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
+/// The largest pool answer read.
+const MAX_BODY: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Allowance {
+    Ok,
+    /// Judge and compare runs are skipped. `why` is fixed text, never session text.
+    Paused {
+        why: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BudgetView {
+    pub profile: String,
+    /// The assistant's share of the pool's 7-day usage, 0..1; `None` until read, and always
+    /// for a profile that is not on the pool.
+    pub used_share: Option<f64>,
+    pub allowance: f64,
+    pub runs_today: u32,
+    pub cap: u32,
+    /// `ok` or `paused`.
+    pub state: String,
+}
+
+/// Whether a refresh is due at `now`, given when the last one was tried.
+fn due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= REFRESH_EVERY)
+}
+
+fn utc_day(t: OffsetDateTime) -> Date {
+    t.to_offset(UtcOffset::UTC).date()
+}
+
+/// What one read of the pool's management API gave; a part that failed is `None`.
+#[derive(Default)]
+struct Reading {
+    projects: Option<Value>,
+    status: Option<Value>,
+    burn: Option<Value>,
+}
+
+/// `GET path` on the pool's management API, in process; the body when it answered with success.
+async fn get(pool: &Pool, path: &str) -> Option<Value> {
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header(header::HOST, HeaderValue::from_str(&pool.host).ok()?)
+        .header(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", pool.mgmt_key)).ok()?,
+        )
+        .body(Body::empty())
+        .ok()?;
+    let resp = pool.router.clone().oneshot(req).await.ok()?;
+    if !resp.status().is_success() {
+        tracing::debug!(
+            path,
+            status = resp.status().as_u16(),
+            "assistant budget: pool read failed"
+        );
+        return None;
+    }
+    let bytes = axum::body::to_bytes(resp.into_body(), MAX_BODY)
+        .await
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+impl Reading {
+    async fn of(pool: &Pool) -> Reading {
+        Reading {
+            projects: get(pool, "/api/v1/analytics/projects?range=7d").await,
+            status: get(pool, "/api/v1/status").await,
+            // As `pooltime view` reads it; without it the runway is left out.
+            burn: get(pool, "/api/v1/analytics/burn?weeks=1").await,
+        }
+    }
+}
+
+/// One profile's budget.
+#[derive(Clone, Debug)]
+pub struct Budget {
+    allowance: f64,
+    cap: u32,
+    used_share: Option<f64>,
+    tight: bool,
+    day: Option<Date>,
+    runs: u32,
+    last_refresh: Option<Instant>,
+}
+
+impl Budget {
+    pub fn new(allowance: f64, cap: u32) -> Budget {
+        Budget {
+            allowance,
+            cap,
+            used_share: None,
+            tight: false,
+            day: None,
+            runs: 0,
+            last_refresh: None,
+        }
+    }
+
+    /// Take the assistant's share from an analytics `projects` answer. A document with no
+    /// `projects` array leaves the last value; one without the assistant's line means 0.
+    pub fn from_projects(&mut self, doc: &Value) {
+        let Some(lines) = doc["projects"].as_array() else {
+            return;
+        };
+        self.used_share = Some(
+            lines
+                .iter()
+                .find(|l| l["project"].as_str() == Some(WORK_DIR_NAME))
+                .and_then(|l| l["share"].as_f64())
+                .unwrap_or(0.0),
+        );
+    }
+
+    /// Whether the pool's capacity is low (the runway check of `pooltime view`'s pool line).
+    pub fn from_burn_tight(&mut self, tight: bool) {
+        self.tight = tight;
+    }
+
+    /// A judge or compare run happened at `now`.
+    pub fn ran(&mut self, now: OffsetDateTime) {
+        let today = utc_day(now);
+        if self.day != Some(today) {
+            self.day = Some(today);
+            self.runs = 0;
+        }
+        self.runs += 1;
+    }
+
+    fn runs_on(&self, now: OffsetDateTime) -> u32 {
+        if self.day == Some(utc_day(now)) {
+            self.runs
+        } else {
+            0
+        }
+    }
+
+    /// Whether a judge or compare run may start at `now`.
+    pub fn check(&self, now: OffsetDateTime) -> Allowance {
+        let why = if self.used_share.is_some_and(|s| s > self.allowance) {
+            "over the pool allowance"
+        } else if self.tight {
+            "pool capacity is low"
+        } else if self.runs_on(now) >= self.cap {
+            "daily run cap reached"
+        } else {
+            return Allowance::Ok;
+        };
+        Allowance::Paused { why: why.into() }
+    }
+
+    pub fn view(&self, profile: &str, now: OffsetDateTime) -> BudgetView {
+        BudgetView {
+            profile: profile.to_string(),
+            used_share: self.used_share,
+            allowance: self.allowance,
+            runs_today: self.runs_on(now),
+            cap: self.cap,
+            state: match self.check(now) {
+                Allowance::Ok => "ok",
+                Allowance::Paused { .. } => "paused",
+            }
+            .into(),
+        }
+    }
+
+    /// Read the pool's figures, at most every five minutes. A part that fails to read keeps its
+    /// last value; with no pool (a fleet server outside one) this does nothing.
+    pub async fn refresh(&mut self, pool: Option<&Pool>) {
+        self.refresh_at(Instant::now(), pool).await;
+    }
+
+    async fn refresh_at(&mut self, now: Instant, pool: Option<&Pool>) {
+        let Some(pool) = pool else { return };
+        if !due(self.last_refresh, now) {
+            return;
+        }
+        self.last_refresh = Some(now);
+        self.apply(&Reading::of(pool).await);
+    }
+
+    fn apply(&mut self, r: &Reading) {
+        if let Some(doc) = &r.projects {
+            self.from_projects(doc);
+        }
+        if let Some(status) = &r.status {
+            let tight = summarize(status, r.burn.as_ref(), OffsetDateTime::now_utc())
+                .map(|p| p.low())
+                .unwrap_or(false);
+            self.from_burn_tight(tight);
+        }
+    }
+}
+
+struct Slot {
+    pooled: bool,
+    budget: Budget,
+}
+
+/// One [`Budget`] per profile.
+pub struct Budgets {
+    allowance: f64,
+    slots: BTreeMap<String, Slot>,
+    last_refresh: Option<Instant>,
+}
+
+impl Budgets {
+    pub fn new(cfg: &AssistantCfg) -> Budgets {
+        Budgets {
+            allowance: cfg.allowance,
+            slots: BTreeMap::new(),
+            last_refresh: None,
+        }
+    }
+
+    /// The budget of `policy`'s profile, made on first use from the config's allowance and the
+    /// policy's cap.
+    pub fn for_profile(&mut self, policy: &ProfilePolicy) -> &mut Budget {
+        let allowance = self.allowance;
+        let slot = self
+            .slots
+            .entry(policy.profile.clone())
+            .or_insert_with(|| Slot {
+                pooled: policy.pooled,
+                budget: Budget::new(allowance, policy.daily_judge_cap),
+            });
+        slot.pooled = policy.pooled;
+        slot.budget.cap = policy.daily_judge_cap;
+        &mut slot.budget
+    }
+
+    pub fn views(&self, now: OffsetDateTime) -> Vec<BudgetView> {
+        self.slots
+            .iter()
+            .map(|(profile, s)| s.budget.view(profile, now))
+            .collect()
+    }
+
+    /// Read the pool's figures (once, at most every five minutes) and give them to the pooled
+    /// profiles' budgets only; the others run on their own accounts and keep the cap alone.
+    pub async fn refresh(&mut self, pool: Option<&Pool>) {
+        self.refresh_at(Instant::now(), pool).await;
+    }
+
+    async fn refresh_at(&mut self, now: Instant, pool: Option<&Pool>) {
+        let Some(pool) = pool else { return };
+        if !self.slots.values().any(|s| s.pooled) || !due(self.last_refresh, now) {
+            return;
+        }
+        self.last_refresh = Some(now);
+        let reading = Reading::of(pool).await;
+        for s in self.slots.values_mut().filter(|s| s.pooled) {
+            s.budget.apply(&reading);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AssistantCfg, ProfilePolicy};
+    use crate::fleet::agent::judge::WORK_DIR_NAME;
+    use crate::fleet::server::Pool;
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use time::macros::datetime;
+    use time::OffsetDateTime;
+
+    fn now() -> OffsetDateTime {
+        datetime!(2026-12-16 10:00 UTC)
+    }
+
+    fn projects(share: f64) -> Value {
+        json!({"projects": [
+            {"project": "shop-app", "share": 0.5},
+            {"project": WORK_DIR_NAME, "share": share},
+            {"project": "homelab", "share": 0.1},
+        ]})
+    }
+
+    fn policy(profile: &str, pooled: bool) -> ProfilePolicy {
+        AssistantCfg::default().policy(Some(profile), pooled)
+    }
+
+    fn paused(a: &Allowance) -> bool {
+        matches!(a, Allowance::Paused { .. })
+    }
+
+    #[test]
+    fn under_allowance_is_ok() {
+        let mut b = Budget::new(0.15, 100);
+        b.from_projects(&projects(0.10));
+        assert_eq!(b.check(now()), Allowance::Ok);
+    }
+
+    #[test]
+    fn over_allowance_pauses() {
+        let mut b = Budget::new(0.15, 100);
+        b.from_projects(&projects(0.16));
+        assert!(paused(&b.check(now())));
+    }
+
+    #[test]
+    fn equal_to_allowance_is_ok() {
+        let mut b = Budget::new(0.15, 100);
+        b.from_projects(&projects(0.15));
+        assert_eq!(b.check(now()), Allowance::Ok);
+    }
+
+    #[test]
+    fn tight_pool_pauses() {
+        let mut b = Budget::new(0.15, 100);
+        b.from_burn_tight(true);
+        assert!(paused(&b.check(now())));
+        b.from_burn_tight(false);
+        assert_eq!(b.check(now()), Allowance::Ok);
+    }
+
+    #[test]
+    fn daily_cap_applies_and_resets() {
+        let mut b = Budget::new(0.15, 2);
+        b.ran(now());
+        b.ran(now());
+        assert!(paused(&b.check(now())));
+        assert_eq!(b.check(now() + time::Duration::days(1)), Allowance::Ok);
+    }
+
+    #[test]
+    fn a_run_on_a_new_day_restarts_the_count() {
+        let mut b = Budget::new(0.15, 3);
+        b.ran(now());
+        b.ran(now());
+        let tomorrow = now() + time::Duration::days(1);
+        b.ran(tomorrow);
+        assert_eq!(b.view("acct-a", tomorrow).runs_today, 1);
+        assert_eq!(b.view("acct-a", now()).runs_today, 0);
+    }
+
+    #[test]
+    fn the_day_is_utc() {
+        let mut b = Budget::new(0.15, 1);
+        b.ran(datetime!(2026-12-16 23:30 -5));
+        // 23:30 at -05:00 is already 04:30 UTC on the 17th.
+        assert!(paused(&b.check(datetime!(2026-12-17 01:00 UTC))));
+        assert_eq!(b.check(datetime!(2026-12-18 00:00 UTC)), Allowance::Ok);
+    }
+
+    #[test]
+    fn why_names_the_reason_and_nothing_else() {
+        let why = |a: Allowance| match a {
+            Allowance::Paused { why } => why,
+            Allowance::Ok => panic!("expected paused"),
+        };
+        let mut over = Budget::new(0.15, 100);
+        over.from_projects(&projects(0.4));
+        assert_eq!(why(over.check(now())), "over the pool allowance");
+        let mut tight = Budget::new(0.15, 100);
+        tight.from_burn_tight(true);
+        assert_eq!(why(tight.check(now())), "pool capacity is low");
+        let mut capped = Budget::new(0.15, 1);
+        capped.ran(now());
+        assert_eq!(why(capped.check(now())), "daily run cap reached");
+    }
+
+    #[test]
+    fn project_line_is_found_by_name() {
+        let mut b = Budget::new(0.15, 100);
+        b.from_projects(&projects(0.2));
+        assert_eq!(b.view("acct-a", now()).used_share, Some(0.2));
+    }
+
+    #[test]
+    fn no_project_line_means_zero() {
+        let mut b = Budget::new(0.15, 100);
+        b.from_projects(&projects(0.4));
+        b.from_projects(&json!({"projects": [{"project": "shop-app", "share": 0.9}]}));
+        assert_eq!(b.view("acct-a", now()).used_share, Some(0.0));
+        assert_eq!(b.check(now()), Allowance::Ok);
+    }
+
+    #[test]
+    fn an_unparseable_doc_keeps_the_last_values() {
+        let mut b = Budget::new(0.15, 100);
+        b.from_projects(&projects(0.3));
+        b.from_projects(&json!({"error": "nope"}));
+        b.from_projects(&json!({"projects": "not a list"}));
+        assert_eq!(b.view("acct-a", now()).used_share, Some(0.3));
+        assert!(paused(&b.check(now())));
+    }
+
+    #[test]
+    fn a_fresh_budget_has_no_figure_and_is_ok() {
+        let b = Budget::new(0.15, 100);
+        let v = b.view("acct-a", now());
+        assert_eq!((v.used_share, v.runs_today, v.cap), (None, 0, 100));
+        assert_eq!(v.state, "ok");
+        assert_eq!(b.check(now()), Allowance::Ok);
+    }
+
+    #[test]
+    fn view_reports_paused_and_serializes() {
+        let mut b = Budget::new(0.15, 100);
+        b.from_projects(&projects(0.2));
+        let v = serde_json::to_value(b.view("acct-a", now())).unwrap();
+        assert_eq!(v["profile"], "acct-a");
+        assert_eq!(v["state"], "paused");
+        assert_eq!(v["allowance"], 0.15);
+        assert_eq!(v["cap"], 100);
+    }
+
+    #[test]
+    fn profiles_have_separate_budgets() {
+        let cfg = AssistantCfg::default();
+        let mut budgets = Budgets::new(&cfg);
+        let pooled = policy("acct-a", true);
+        let own = policy("claude-work", false);
+        // The pooled profile is over its share of the pool.
+        budgets.for_profile(&pooled).from_projects(&projects(0.4));
+        budgets.for_profile(&pooled).from_burn_tight(true);
+        assert!(paused(&budgets.for_profile(&pooled).check(now())));
+        // The profile on its own account is not affected, and its runs don't count toward the pooled cap.
+        for _ in 0..3 {
+            budgets.for_profile(&own).ran(now());
+        }
+        assert_eq!(budgets.for_profile(&own).check(now()), Allowance::Ok);
+        assert_eq!(
+            budgets
+                .for_profile(&pooled)
+                .view("acct-a", now())
+                .runs_today,
+            0
+        );
+        let views = budgets.views(now());
+        assert_eq!(views.len(), 2);
+        let own_view = views.iter().find(|v| v.profile == "claude-work").unwrap();
+        assert_eq!(own_view.used_share, None);
+        assert_eq!(own_view.runs_today, 3);
+        assert_eq!(own_view.state, "ok");
+    }
+
+    #[test]
+    fn new_budgets_take_the_config_allowance_and_the_profiles_cap() {
+        let cfg = AssistantCfg {
+            allowance: 0.25,
+            ..AssistantCfg::default()
+        };
+        let mut budgets = Budgets::new(&cfg);
+        let mut p = policy("claude-work", false);
+        p.daily_judge_cap = 7;
+        let v = budgets.for_profile(&p).view("claude-work", now());
+        assert_eq!((v.allowance, v.cap), (0.25, 7));
+    }
+
+    #[test]
+    fn the_refresh_waits_five_minutes() {
+        let t = Instant::now();
+        assert!(due(None, t));
+        assert!(!due(Some(t), t + Duration::from_secs(299)));
+        assert!(due(Some(t), t + Duration::from_secs(300)));
+    }
+
+    /// A pool whose management API answers from fixed documents, counting the requests it gets.
+    fn pool(
+        projects: Option<Value>,
+        status: Option<Value>,
+        burn: Option<Value>,
+    ) -> (Pool, Arc<AtomicUsize>) {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::get;
+        use axum::{Json, Router};
+        let hits = Arc::new(AtomicUsize::new(0));
+        fn serve(
+            hits: &Arc<AtomicUsize>,
+            doc: Option<Value>,
+        ) -> impl Fn(HeaderMap) -> std::future::Ready<Result<Json<Value>, StatusCode>> + Clone
+        {
+            let hits = hits.clone();
+            move |h: HeaderMap| {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let authed = h.get("authorization").and_then(|v| v.to_str().ok())
+                    == Some("Bearer mgmt-test-key")
+                    && h.get("host").and_then(|v| v.to_str().ok()) == Some("pool.test");
+                std::future::ready(match (authed, doc.clone()) {
+                    (true, Some(d)) => Ok(Json(d)),
+                    (false, _) => Err(StatusCode::UNAUTHORIZED),
+                    (_, None) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+                })
+            }
+        }
+        let router = Router::new()
+            .route("/api/v1/analytics/projects", get(serve(&hits, projects)))
+            .route("/api/v1/status", get(serve(&hits, status)))
+            .route("/api/v1/analytics/burn", get(serve(&hits, burn)));
+        (
+            Pool {
+                router,
+                mgmt_key: "mgmt-test-key".into(),
+                host: "pool.test".into(),
+            },
+            hits,
+        )
+    }
+
+    fn healthy() -> Value {
+        json!({"accounts": [{"status": "ready"}]})
+    }
+    fn exhausted() -> Value {
+        json!({"accounts": [{"status": "rate_limited"}]})
+    }
+
+    #[tokio::test]
+    async fn refresh_reads_the_pool_and_throttles() {
+        let (pool, hits) = pool(Some(projects(0.3)), Some(healthy()), Some(json!({})));
+        let mut b = Budget::new(0.15, 100);
+        let t = Instant::now();
+        b.refresh_at(t, Some(&pool)).await;
+        assert_eq!(b.view("acct-a", now()).used_share, Some(0.3));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        b.refresh_at(t + Duration::from_secs(60), Some(&pool)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "inside the 5 minutes");
+        b.refresh_at(t + Duration::from_secs(301), Some(&pool))
+            .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn refresh_without_a_pool_does_nothing() {
+        let mut b = Budget::new(0.15, 100);
+        b.refresh(None).await;
+        assert_eq!(b.view("acct-a", now()).used_share, None);
+        assert_eq!(b.check(now()), Allowance::Ok);
+    }
+
+    #[tokio::test]
+    async fn refresh_failures_keep_the_last_values() {
+        let (good, _) = pool(Some(projects(0.3)), Some(exhausted()), Some(json!({})));
+        let mut b = Budget::new(0.15, 100);
+        let t = Instant::now();
+        b.refresh_at(t, Some(&good)).await;
+        assert_eq!(b.view("acct-a", now()).used_share, Some(0.3));
+        assert!(paused(&b.check(now())));
+        // Every route now fails: the figures stay.
+        let (bad, _) = pool(None, None, None);
+        b.refresh_at(t + Duration::from_secs(400), Some(&bad)).await;
+        assert_eq!(b.view("acct-a", now()).used_share, Some(0.3));
+        assert!(paused(&b.check(now())));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_key_changes_nothing() {
+        let (mut p, _) = pool(Some(projects(0.3)), Some(exhausted()), None);
+        p.mgmt_key = "other".into();
+        let mut b = Budget::new(0.15, 100);
+        b.refresh_at(Instant::now(), Some(&p)).await;
+        assert_eq!(b.view("acct-a", now()).used_share, None);
+        assert_eq!(b.check(now()), Allowance::Ok);
+    }
+
+    #[tokio::test]
+    async fn a_failed_burn_still_gives_tightness_from_the_status() {
+        let (p, _) = pool(Some(projects(0.0)), Some(exhausted()), None);
+        let mut b = Budget::new(0.15, 100);
+        b.refresh_at(Instant::now(), Some(&p)).await;
+        assert_eq!(
+            b.check(now()),
+            Allowance::Paused {
+                why: "pool capacity is low".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn only_pooled_budgets_get_pool_figures() {
+        let (p, hits) = pool(Some(projects(0.4)), Some(exhausted()), Some(json!({})));
+        let cfg = AssistantCfg::default();
+        let mut budgets = Budgets::new(&cfg);
+        let a = policy("acct-a", true);
+        let b2 = policy("acct-b", true);
+        let own = policy("claude-work", false);
+        budgets.for_profile(&a);
+        budgets.for_profile(&b2);
+        budgets.for_profile(&own);
+        budgets.refresh(Some(&p)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "one read for all budgets");
+        let views = budgets.views(now());
+        for v in &views {
+            if v.profile == "claude-work" {
+                assert_eq!((v.used_share, v.state.as_str()), (None, "ok"));
+            } else {
+                assert_eq!((v.used_share, v.state.as_str()), (Some(0.4), "paused"));
+            }
+        }
+        assert_eq!(budgets.for_profile(&own).check(now()), Allowance::Ok);
+    }
+
+    #[tokio::test]
+    async fn budgets_without_a_pool_do_nothing() {
+        let cfg = AssistantCfg::default();
+        let mut budgets = Budgets::new(&cfg);
+        budgets.for_profile(&policy("acct-a", true));
+        budgets.refresh(None).await;
+        assert_eq!(budgets.views(now())[0].used_share, None);
+    }
+}
