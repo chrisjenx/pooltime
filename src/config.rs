@@ -639,6 +639,9 @@ pub enum PushEvent {
     NeedsInput,
     /// A working session ended done or failed.
     Finished,
+    /// The assistant holds an item for the owner (a session at `safe` or `autopilot`). Not in
+    /// the default list: with it off, a held item still pushes when `needs_input` is on.
+    Held,
 }
 
 impl PushEvent {
@@ -646,6 +649,7 @@ impl PushEvent {
         match self {
             PushEvent::NeedsInput => "needs_input",
             PushEvent::Finished => "finished",
+            PushEvent::Held => "held",
         }
     }
 }
@@ -1118,6 +1122,13 @@ mod tests {
         let d = PushCfg::default();
         assert!(!d.enabled && !d.include_names);
         assert_eq!(d.events, [PushEvent::NeedsInput, PushEvent::Finished]);
+        assert!(
+            !d.events.contains(&PushEvent::Held),
+            "held is opt-in by name"
+        );
+        assert_eq!(PushEvent::Held.as_str(), "held");
+        let held: Config = toml::from_str("[fleet.push]\nevents = [\"held\"]\n").unwrap();
+        assert_eq!(held.fleet.push.events, [PushEvent::Held]);
         assert_eq!(d.min_interval, SECS(60));
         let saved = toml::to_string(&Config::default()).unwrap();
         assert!(!saved.contains("push"), "{saved}");

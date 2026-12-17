@@ -27,6 +27,7 @@ use crate::config::{Care, Level, ProfilePolicy};
 use crate::fleet::proto::{
     capability, Command, FleetSession, JudgeVerdict, SessionState, StallKind,
 };
+use crate::fleet::server::push::{self, watch::display_name};
 use crate::fleet::server::registry::EnqueueError;
 use crate::fleet::server::{CallError, FleetState, Settings};
 use crate::util::now_ms;
@@ -1238,6 +1239,9 @@ impl Recorder<'_> {
         });
         let (label, line) = activity_of(&item);
         let (kind, level) = (item.kind, item.level);
+        // A new held item at `safe` or above is the push that needs the owner (the generic one
+        // was deferred); a watch or shadow item never is.
+        let pushes = kind == ItemKind::Held && level.sends();
         let stored = db(self.a, move |st| {
             // A new stall of this session replaces what was held for its earlier one.
             for old in st.open_items_for_session(&item.session_id)? {
@@ -1277,6 +1281,10 @@ impl Recorder<'_> {
                 );
                 self.a.changed();
                 self.state.bump();
+                if pushes {
+                    // Once: it is tied to the item just created.
+                    push::held(self.state, self.job.sid(), &display_name(&self.job.session)).await;
+                }
             }
             Err(e) => tracing::warn!(error = %e, "assistant: item not stored"),
         }
@@ -3165,5 +3173,162 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(open(&state).len(), 1);
+    }
+
+    /// A fleet with pushes going to `fake`, one phone registered, and the machine `m1` reporting
+    /// `ids` working. Its push watcher has taken its baseline.
+    async fn pushing_fleet(
+        dir: &Path,
+        fake: &crate::fleet::server::push::fake::FakeFcm,
+        ids: &[(&str, &str)],
+    ) -> Arc<FleetState> {
+        let push = fake.cfg(dir);
+        let state = fleet_with(dir, on(), |s| s.push = push);
+        crate::fleet::server::push::fake::register_phone(&state.auth);
+        let working: Vec<SessionInfo> = ids
+            .iter()
+            .map(|(id, project)| session(id, "default", project, SessionState::Working, None))
+            .collect();
+        report_default(&state, working);
+        state.start_push();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        state
+    }
+
+    fn block(state: &FleetState, ids: &[(&str, &str)]) {
+        let blocked: Vec<SessionInfo> = ids
+            .iter()
+            .map(|(id, project)| blocked(id, "default", project, "Which region?"))
+            .collect();
+        report_default(state, blocked);
+        state.bump();
+    }
+
+    fn holds() -> impl Fn(&Command) -> CommandResult + Send + Sync + 'static {
+        answers(
+            REGION,
+            judged(verdict(Verdict::Hold, Confidence::High, None)),
+        )
+    }
+
+    #[tokio::test]
+    async fn safe_session_held_pushes_once_watch_and_shadow_push_as_today() {
+        let fcm = crate::fleet::server::push::fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let ids = [
+            ("s-safe", "o/shop"),
+            ("s-watch", "o/blog"),
+            ("s-shadow", "o/ops"),
+        ];
+        let state = pushing_fleet(d.path(), &fcm, &ids).await;
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        level(&state, "default", "o/ops", Level::Shadow, Care::Normal);
+        let _f = fake(&state, "m1", holds());
+
+        // The safe session is being judged when all three block: its generic push is deferred.
+        a(&state).set_judging("s-safe", Some(Level::Safe));
+        block(&state, &ids);
+        fcm.wait_for(2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut now = fcm.events();
+        now.sort();
+        assert_eq!(
+            now,
+            [
+                ("needs_input".to_string(), "s-shadow".to_string()),
+                ("needs_input".to_string(), "s-watch".to_string()),
+            ],
+            "watch and shadow push as today; the safe session's generic push waits"
+        );
+
+        // The judge holds it: one held push for the safe session, and the loop's repeats add none.
+        a(&state).set_judging("s-safe", None);
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        fcm.wait_for(3).await;
+        run(&mut sup, &state).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let sent = fcm.messages();
+        assert_eq!(sent.len(), 3, "{:?}", fcm.events());
+        let held: Vec<_> = sent
+            .iter()
+            .filter(|m| m["data"]["event"] == "held")
+            .collect();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0]["data"]["session"], "s-safe");
+        assert_eq!(held[0]["notification"]["body"], "A session needs you");
+        assert!(
+            !sent
+                .iter()
+                .any(|m| m["data"]["event"] == "needs_input" && m["data"]["session"] == "s-safe"),
+            "no generic push for the safe session"
+        );
+        // Watch listed its item and shadow would have held: neither is a held push.
+        let kinds: BTreeMap<_, _> = open(&state)
+            .into_iter()
+            .map(|i| (i.session_id, (i.kind, i.level)))
+            .collect();
+        assert_eq!(kinds["s-safe"], (ItemKind::Held, Level::Safe));
+        assert_eq!(kinds["s-watch"], (ItemKind::Held, Level::Watch));
+        assert_eq!(kinds["s-shadow"], (ItemKind::WouldHold, Level::Shadow));
+    }
+
+    #[tokio::test]
+    async fn held_push_carries_the_name_only_and_never_the_question_or_reason() {
+        let fcm = crate::fleet::server::push::fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = {
+            let mut push = fcm.cfg(d.path());
+            push.include_names = true;
+            let state = fleet_with(d.path(), on(), |s| s.push = push);
+            crate::fleet::server::push::fake::register_phone(&state.auth);
+            state
+        };
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s-safe", "default", "o/shop", "Which region?")],
+        );
+        let _f = fake(&state, "m1", holds());
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        fcm.wait_for(1).await;
+        let m = &fcm.messages()[0];
+        assert_eq!(m["notification"]["body"], "s-safe work needs you");
+        let text = m.to_string();
+        for secret in ["region", "owner picked", "Region"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_the_assistant_answers_pushes_nothing() {
+        let fcm = crate::fleet::server::push::fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let ids = [("s-auto", "o/shop")];
+        let state = pushing_fleet(d.path(), &fcm, &ids).await;
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(
+                    Verdict::Reply,
+                    Confidence::High,
+                    Some("Use region B."),
+                )),
+            ),
+        );
+        a(&state).set_judging("s-auto", Some(Level::Autopilot));
+        block(&state, &ids);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        a(&state).set_judging("s-auto", None);
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(f.replies().len(), 1);
+        assert_eq!(open(&state)[0].kind, ItemKind::Handled);
+        assert!(fcm.events().is_empty(), "{:?}", fcm.events());
     }
 }

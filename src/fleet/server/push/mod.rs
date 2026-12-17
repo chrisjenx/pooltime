@@ -6,6 +6,9 @@
 pub mod fcm;
 pub mod watch;
 
+#[cfg(test)]
+pub(crate) mod fake;
+
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -42,18 +45,29 @@ const NAME_MAX: usize = 60;
 /// the sender.
 pub struct Push {
     pub cfg: PushCfg,
-    fcm: Option<Arc<Fcm>>,
+    /// The one sender, shared by the transition watcher ([`spawn`]) and [`held`], so the rate
+    /// limits and backoff cover every push.
+    sender: Option<tokio::sync::Mutex<Sender>>,
+}
+
+/// The rate limiter and dispatcher all pushes go through.
+struct Sender {
+    limiter: Limiter,
+    dispatcher: Dispatcher,
 }
 
 impl Push {
     /// Off when `cfg` says so; with one clear warning (and off) when the service account is
     /// missing or broken, so the fleet server runs on without pushes.
     pub fn from_cfg(cfg: &PushCfg) -> Push {
-        let fcm = if cfg.enabled {
+        let sender = if cfg.enabled {
             match load(cfg) {
                 Ok(f) => {
                     tracing::info!(events = cfg.events.len(), "fleet push notifications on");
-                    Some(Arc::new(f))
+                    Some(tokio::sync::Mutex::new(Sender {
+                        limiter: Limiter::new(cfg.min_interval),
+                        dispatcher: Dispatcher::new(Arc::new(f)),
+                    }))
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -68,12 +82,12 @@ impl Push {
         };
         Push {
             cfg: cfg.clone(),
-            fcm,
+            sender,
         }
     }
 
     pub fn active(&self) -> bool {
-        self.fcm.is_some()
+        self.sender.is_some()
     }
 }
 
@@ -97,7 +111,7 @@ pub fn load(cfg: &PushCfg) -> anyhow::Result<Fcm> {
 pub struct Notice {
     pub title: String,
     pub body: String,
-    /// `data.event`: `needs_input`, `finished` or `test`.
+    /// `data.event`: `needs_input`, `finished`, `held` or `test`.
     pub event: String,
     pub session: Option<String>,
 }
@@ -113,13 +127,15 @@ pub fn profile_count(snap: &Snapshot) -> usize {
 }
 
 impl Notice {
-    /// The notice for `t`: generic wording unless `include_names`, never transcript text. With
+    /// The notice for `t`: generic wording unless `include_names`, never transcript text (the
+    /// session's name is the only text of a session it carries). With
     /// names, and when the fleet's sessions span `profiles` ≥ 2 profiles, the body starts with
     /// the session's profile label ("Work · …").
     pub fn of(t: &Transition, include_names: bool, profiles: usize) -> Notice {
         let body = match (include_names, t.event) {
             (false, PushEvent::NeedsInput) => "A session needs your input".to_string(),
             (false, PushEvent::Finished) => "A session finished".to_string(),
+            (false, PushEvent::Held) => "A session needs you".to_string(),
             (true, event) => {
                 let mut name: String = t.name.chars().take(NAME_MAX).collect();
                 if t.name.chars().count() > NAME_MAX {
@@ -129,6 +145,7 @@ impl Notice {
                 let text = match event {
                     PushEvent::NeedsInput => format!("{name} needs your input"),
                     PushEvent::Finished => format!("{name} finished"),
+                    PushEvent::Held => format!("{name} needs you"),
                 };
                 match t.profile_label.as_deref().filter(|_| profiles >= 2) {
                     Some(label) => format!("{label} · {text}"),
@@ -316,36 +333,61 @@ pub async fn send_test(cfg: &PushCfg, auth: &FleetAuth, name: &str) -> anyhow::R
     Ok(tally)
 }
 
+/// What the assistant claims: `transitions` less the generic "needs input" ones of sessions it
+/// is about to answer (`defers`), which push once as a held item if it comes to that.
+pub fn deferred(transitions: Vec<Transition>, defers: impl Fn(&str) -> bool) -> Vec<Transition> {
+    transitions
+        .into_iter()
+        .filter(|t| !(t.event == PushEvent::NeedsInput && defers(&t.session_id)))
+        .collect()
+}
+
+/// The assistant (when on) is answering this session itself, so a generic push would be early.
+fn claims(state: &FleetState, session_id: &str) -> bool {
+    state
+        .assistant
+        .as_ref()
+        .is_some_and(|a| a.defers_push(session_id))
+}
+
 /// Watch `state`'s sessions and push their transitions, while `state` lives. Nothing when pushes
 /// are off.
 pub fn spawn(state: &Arc<FleetState>) {
-    let Some(fcm) = state.push.fcm.clone() else {
+    if !state.push.active() {
         return;
-    };
+    }
     let weak: Weak<FleetState> = Arc::downgrade(state);
     let mut changed = state.changed.subscribe();
     let cfg = state.push.cfg.clone();
     tokio::spawn(async move {
         let mut detector = Detector::default();
-        let mut limiter = Limiter::new(cfg.min_interval);
-        let mut dispatcher = Dispatcher::new(fcm);
         loop {
             {
                 let Some(state) = weak.upgrade() else { return };
+                let Some(sender) = state.push.sender.as_ref() else {
+                    return;
+                };
                 let snap = state.snapshot();
-                let transitions: Vec<Transition> = detector
-                    .next(&snap, Instant::now())
+                let transitions: Vec<Transition> =
+                    deferred(detector.next(&snap, Instant::now()), |id| {
+                        claims(&state, id)
+                    })
                     .into_iter()
                     .filter(|t| cfg.events.contains(&t.event))
                     .collect();
                 if !transitions.is_empty() {
+                    let mut sender = sender.lock().await;
+                    let Sender {
+                        limiter,
+                        dispatcher,
+                    } = &mut *sender;
                     let tally = deliver(
                         &state.auth,
                         &cfg,
                         &transitions,
                         profile_count(&snap),
-                        &mut limiter,
-                        &mut dispatcher,
+                        limiter,
+                        dispatcher,
                     )
                     .await;
                     tracing::info!(
@@ -366,6 +408,58 @@ pub fn spawn(state: &Arc<FleetState>) {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     });
+}
+
+/// The assistant holds an item for the owner: one "needs you" push for session `session_id`,
+/// called `name`. The caller sends it once per new item, for sessions at `safe` or above only.
+/// It goes out when `events` has `needs_input` (the generic push the assistant took over) or
+/// `held`; through the same limiter and sender as every push. Carries the session's name and
+/// profile label (as [`Notice::of`] says) and nothing the session said.
+pub async fn held(state: &FleetState, session_id: &str, name: &str) {
+    let cfg = &state.push.cfg;
+    let Some(sender) = state.push.sender.as_ref() else {
+        return;
+    };
+    if !cfg
+        .events
+        .iter()
+        .any(|e| matches!(e, PushEvent::NeedsInput | PushEvent::Held))
+    {
+        return;
+    }
+    let snap = state.snapshot();
+    let profile_label = snap
+        .sessions
+        .iter()
+        .find(|s| s.info.session_id == session_id)
+        .and_then(watch::profile_label_of);
+    let transition = Transition {
+        session_id: session_id.to_string(),
+        name: name.to_string(),
+        event: PushEvent::Held,
+        profile_label,
+    };
+    let mut sender = sender.lock().await;
+    let Sender {
+        limiter,
+        dispatcher,
+    } = &mut *sender;
+    let tally = deliver(
+        &state.auth,
+        cfg,
+        &[transition],
+        profile_count(&snap),
+        limiter,
+        dispatcher,
+    )
+    .await;
+    tracing::info!(
+        sent = tally.sent,
+        dropped = tally.dropped,
+        failed = tally.failed,
+        skipped = tally.skipped,
+        "fleet push: held item"
+    );
 }
 
 async fn deliver(
@@ -411,6 +505,7 @@ async fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::server::auth::FleetAuth;
 
     fn transition(event: PushEvent, name: &str) -> Transition {
         Transition {
@@ -556,5 +651,225 @@ mod tests {
             ..PushCfg::default()
         })
         .active());
+    }
+
+    #[test]
+    fn held_notice_wording() {
+        let f = |names| Notice::of(&transition(PushEvent::Held, "fix-login"), names, 1);
+        assert_eq!(f(false).body, "A session needs you");
+        assert_eq!(f(true).body, "fix-login needs you");
+        assert_eq!(f(true).event, "held");
+        assert_eq!(f(false).title, "pooltime");
+        // The name is cut like the generic ones.
+        let long = "n".repeat(80);
+        let body = Notice::of(&transition(PushEvent::Held, &long), true, 1).body;
+        assert_eq!(body.chars().count(), NAME_MAX + " needs you".len());
+        assert!(body.contains('…'));
+    }
+
+    #[test]
+    fn held_notice_follows_the_profile_label_rule() {
+        let t = labelled(PushEvent::Held, "fix-login", "Work");
+        assert_eq!(Notice::of(&t, true, 2).body, "Work · fix-login needs you");
+        assert_eq!(Notice::of(&t, true, 1).body, "fix-login needs you");
+        assert_eq!(Notice::of(&t, true, 0).body, "fix-login needs you");
+        // The generic text never names the profile.
+        assert_eq!(Notice::of(&t, false, 2).body, "A session needs you");
+        // No label (an old agent): no prefix.
+        let t = transition(PushEvent::Held, "fix-login");
+        assert_eq!(Notice::of(&t, true, 2).body, "fix-login needs you");
+    }
+
+    #[test]
+    fn generic_needs_input_is_deferred_only_for_claimed_sessions() {
+        let t = |id: &str, event| Transition {
+            session_id: id.into(),
+            ..transition(event, "fix-login")
+        };
+        let all = vec![
+            t("s1", PushEvent::NeedsInput),
+            t("s2", PushEvent::NeedsInput),
+            t("s1", PushEvent::Finished),
+        ];
+        assert_eq!(
+            deferred(all.clone(), |id| id == "s1"),
+            [t("s2", PushEvent::NeedsInput), t("s1", PushEvent::Finished)]
+        );
+        assert_eq!(deferred(all.clone(), |_| false), all);
+        assert!(deferred(vec![t("s1", PushEvent::NeedsInput)], |_| true).is_empty());
+    }
+
+    #[test]
+    fn held_is_an_event_of_its_own() {
+        assert_eq!(PushEvent::Held.as_str(), "held");
+        assert!(!PushCfg::default().events.contains(&PushEvent::Held));
+    }
+
+    use crate::config::AssistantCfg;
+    use crate::fleet::proto::{MachineReport, SessionInfo, SessionState};
+    use crate::fleet::server::Settings;
+
+    fn report(state: &FleetState, sessions: Vec<SessionInfo>) {
+        state.registry().report(
+            "mini-1",
+            MachineReport {
+                machine: "mini-1".into(),
+                sessions,
+                ..MachineReport::default()
+            },
+            Instant::now(),
+        );
+        state.bump();
+    }
+
+    fn info(id: &str, state: SessionState, profile: &str, label: &str) -> SessionInfo {
+        SessionInfo {
+            session_id: id.into(),
+            name: "fix-login".into(),
+            state,
+            profile: Some(profile.into()),
+            profile_label: Some(label.into()),
+            ..SessionInfo::default()
+        }
+    }
+
+    /// A fleet whose push goes to `fake`, one phone registered, assistant as `assistant`.
+    fn fleet(
+        dir: &std::path::Path,
+        fake: &fake::FakeFcm,
+        assistant: bool,
+        change: impl FnOnce(&mut PushCfg),
+    ) -> Arc<FleetState> {
+        let auth = FleetAuth::open(&dir.join("fleet.db")).unwrap();
+        fake::register_phone(&auth);
+        let mut push = fake.cfg(dir);
+        change(&mut push);
+        let settings = Settings {
+            push,
+            assistant: AssistantCfg {
+                enabled: assistant,
+                ..AssistantCfg::default()
+            },
+            assistant_dir: assistant.then(|| dir.join("assistant")),
+            ..Settings::default()
+        };
+        FleetState::new(auth, settings)
+    }
+
+    #[tokio::test]
+    async fn held_pushes_with_the_session_name_and_profile_label() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), &fake, true, |p| p.include_names = true);
+        report(
+            &state,
+            vec![
+                info("s1", SessionState::Blocked, "claude-work", "Work"),
+                info("s2", SessionState::Working, "claude-personal", "Personal"),
+            ],
+        );
+        held(&state, "s1", "fix-login").await;
+        fake.wait_for(1).await;
+        let m = &fake.messages()[0];
+        assert_eq!(m["token"], "live-token");
+        assert_eq!(m["notification"]["title"], "pooltime");
+        assert_eq!(m["notification"]["body"], "Work · fix-login needs you");
+        assert_eq!(m["data"]["event"], "held");
+        assert_eq!(m["data"]["session"], "s1");
+        assert_eq!(m["data"]["url"], "pooltime://session/s1");
+
+        // One profile: no prefix. Names off: generic text.
+        let d2 = tempfile::tempdir().unwrap();
+        let fake2 = fake::fake_fcm().await;
+        let state = fleet(d2.path(), &fake2, true, |_| {});
+        report(
+            &state,
+            vec![info("s1", SessionState::Blocked, "claude-work", "Work")],
+        );
+        held(&state, "s1", "fix-login").await;
+        fake2.wait_for(1).await;
+        assert_eq!(
+            fake2.messages()[0]["notification"]["body"],
+            "A session needs you"
+        );
+    }
+
+    #[tokio::test]
+    async fn held_pushes_when_needs_input_or_held_is_on() {
+        use PushEvent::{Finished, Held, NeedsInput};
+        for (events, expect) in [
+            (vec![NeedsInput, Finished], 1),
+            (vec![Held], 1),
+            (vec![NeedsInput, Held], 1),
+            (vec![Finished], 0),
+            (vec![], 0),
+        ] {
+            let fake = fake::fake_fcm().await;
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), &fake, true, |p| p.events = events.clone());
+            report(
+                &state,
+                vec![info("s1", SessionState::Blocked, "claude-work", "Work")],
+            );
+            held(&state, "s1", "fix-login").await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(fake.messages().len(), expect, "{events:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn held_is_silent_with_push_off() {
+        let d = tempfile::tempdir().unwrap();
+        let auth = FleetAuth::open(&d.path().join("fleet.db")).unwrap();
+        let state = FleetState::new(auth, Settings::default());
+        assert!(!state.push.active());
+        held(&state, "s1", "fix-login").await; // returns, sends nothing, does not panic
+    }
+
+    #[tokio::test]
+    async fn assistant_off_pushes_exactly_as_before() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), &fake, false, |_| {});
+        assert!(state.assistant.is_none());
+        assert!(
+            !claims(&state, "s0"),
+            "nothing is claimed with the assistant off"
+        );
+        report(
+            &state,
+            vec![
+                info("s0", SessionState::Working, "claude-work", "Work"),
+                info("s1", SessionState::Working, "claude-work", "Work"),
+            ],
+        );
+        state.start_push();
+        tokio::time::sleep(Duration::from_millis(400)).await; // the baseline
+        report(
+            &state,
+            vec![
+                info("s0", SessionState::Blocked, "claude-work", "Work"),
+                info("s1", SessionState::Done, "claude-work", "Work"),
+            ],
+        );
+        fake.wait_for(2).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut sent = fake.messages();
+        sent.sort_by_key(|m| m["data"]["session"].as_str().unwrap().to_string());
+        assert_eq!(sent.len(), 2, "{:?}", fake.events());
+        assert_eq!(
+            sent[0],
+            json!({
+                "token": "live-token",
+                "notification": {"title": "pooltime", "body": "A session needs your input"},
+                "data": {"event": "needs_input", "session": "s0", "url": "pooltime://session/s0"},
+                "android": {"priority": "high", "collapse_key": "s0",
+                            "notification": {"channel_id": "waiting", "tag": "s0"}},
+                "apns": {"headers": {"apns-collapse-id": "s0"},
+                         "payload": {"aps": {"sound": "default", "thread-id": "s0"}}},
+            })
+        );
+        assert_eq!(sent[1]["data"]["event"], "finished");
+        assert_eq!(sent[1]["notification"]["body"], "A session finished");
     }
 }
