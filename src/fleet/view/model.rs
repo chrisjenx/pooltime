@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::fleet::proto::{
-    ActivityKind, CommandInfo, FleetSession, PrInfo, SessionInfo, SessionState, SessionStatus,
-    Snapshot,
+    ActivityKind, CommandInfo, FleetSession, MachineInfo, PrInfo, SessionInfo, SessionState,
+    SessionStatus, Snapshot,
 };
 
 const NAME_WORDS: usize = 5;
@@ -1051,14 +1051,24 @@ fn builtin_commands() -> &'static [CommandInfo] {
     })
 }
 
-/// `/` completions for a new session on `machine` (any online one when unset) in `repo`: that
-/// repo's commands and skills, the machine's own, then Claude Code's. Names starting with
-/// `prefix` come first, then those containing it, then those holding its letters in order within
-/// twice its length (the earliest and tightest such match first).
+/// The commands and skills a session in `profile` on `m` can use: that profile's list, else
+/// (no profile, or an agent from before profiles) the machine's default one.
+pub fn profile_commands<'a>(m: &'a MachineInfo, profile: Option<&str>) -> &'a [CommandInfo] {
+    profile
+        .and_then(|id| m.profiles.iter().find(|p| p.id == id))
+        .map_or(&m.resources.commands, |p| &p.commands)
+}
+
+/// `/` completions for a new session on `machine` (any online one when unset) in `repo` and
+/// `profile` (the machine's default when unset): that repo's commands and skills, the profile's
+/// own, then Claude Code's. Names starting with `prefix` come first, then those containing it,
+/// then those holding its letters in order within twice its length (the earliest and tightest
+/// such match first).
 pub fn command_suggestions(
     snap: &Snapshot,
     machine: Option<&str>,
     repo: Option<&str>,
+    profile: Option<&str>,
     prefix: &str,
 ) -> Vec<Suggestion> {
     let machines = snap
@@ -1076,10 +1086,14 @@ pub fn command_suggestions(
                         .any(|r| r.name == name && r.project.as_deref() == Some(t))
             })
         };
-        all.extend(m.resources.commands.iter().filter(|c| match &c.repo {
-            Some(r) => is_target(r),
-            None => true,
-        }));
+        all.extend(
+            profile_commands(m, profile)
+                .iter()
+                .filter(|c| match &c.repo {
+                    Some(r) => is_target(r),
+                    None => true,
+                }),
+        );
     }
     all.sort_by_key(|c| c.repo.is_none());
     all.extend(builtin_commands());
