@@ -3,9 +3,10 @@
 //! stall fingerprints and the figures behind its track record. Plus `decisions.md`, a text-free
 //! line per decision and setting change.
 //!
-//! Text from a session is stored only for items with `text_stored` set (the profile's
-//! `store_text`): for any other item those columns are never written, so the database holds none
-//! (and with `secure_delete` on, pruned text is overwritten, not left in free pages).
+//! Text from a session is stored only for items and activity entries with `text_stored` set (the
+//! profile's `store_text`): for any other item those columns are never written, and an activity
+//! entry keeps only a fixed summary, so the database holds none (and with `secure_delete` on,
+//! pruned text is overwritten, not left in free pages).
 
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
@@ -75,8 +76,8 @@ pub struct Item {
     /// Assigned by [`AssistantStore::insert_item`]; ignored on insert.
     pub id: i64,
     pub profile: String,
-    /// Keep the session's text in the db. Off: `question`, `steps`, `suggested_answers`, `reply`,
-    /// `reason`, `precedent` and `owner_text` are never stored.
+    /// Keep the session's text in the db. Off: `name`, `decision_key`, `question`, `steps`,
+    /// `suggested_answers`, `reply`, `reason`, `precedent` and `owner_text` are never stored.
     pub text_stored: bool,
     pub session_id: String,
     pub machine: String,
@@ -111,10 +112,14 @@ pub struct ActivityEntry {
     pub session_id: Option<String>,
     pub project: Option<String>,
     pub kind: String,
-    /// Replaced by a fixed summary when `item_id` names an item whose text is not stored.
+    /// Free text of the entry. Replaced by a fixed, text-free summary when `text_stored` is false
+    /// or `item_id` names an item whose text is not stored.
     pub text: String,
     pub item_id: Option<i64>,
     pub by_owner: bool,
+    /// Whether `text` may be kept (the profile's `store_text`). Off: only a fixed summary is
+    /// written, whether or not the entry names an item.
+    pub text_stored: bool,
 }
 
 /// What a setting applies to. Projects are per profile; a session id is unique on its own.
@@ -202,7 +207,7 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
         session_id: row.get(3)?,
         machine: row.get(4)?,
         project: row.get(5)?,
-        name: row.get(6)?,
+        name: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
         level: col(row, 7)?,
         care: col(row, 8)?,
         kind: col(row, 9)?,
@@ -308,7 +313,7 @@ impl AssistantStore {
                  session_id TEXT NOT NULL,
                  machine TEXT NOT NULL,
                  project TEXT NOT NULL,
-                 name TEXT NOT NULL,
+                 name TEXT,
                  level TEXT NOT NULL,
                  care TEXT NOT NULL,
                  kind TEXT NOT NULL,
@@ -341,7 +346,8 @@ impl AssistantStore {
                  kind TEXT NOT NULL,
                  text TEXT NOT NULL,
                  item_id INTEGER,
-                 by_owner INTEGER NOT NULL
+                 by_owner INTEGER NOT NULL,
+                 text_stored INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS assistant_activity_at ON assistant_activity (at);
              CREATE TABLE IF NOT EXISTS assistant_settings (
@@ -420,7 +426,7 @@ impl AssistantStore {
                 item.session_id,
                 item.machine,
                 item.project,
-                item.name,
+                keep.then(|| item.name.clone()),
                 enc(&item.level)?,
                 enc(&item.care)?,
                 enc(&item.kind)?,
@@ -433,7 +439,7 @@ impl AssistantStore {
                 text(&item.precedent),
                 item.confidence.as_ref().map(enc).transpose()?,
                 item.always_ask,
-                item.decision_key,
+                text(&item.decision_key),
                 item.fingerprint,
                 item.created_at as i64,
                 item.resolved_at.map(|v| v as i64),
@@ -460,14 +466,26 @@ impl AssistantStore {
         Ok(id)
     }
 
-    /// Held items still waiting for the owner, newest first.
+    /// Every unresolved item of any kind, newest first; callers split by kind (held and would-hold
+    /// for the owner, would-reply and guessed to check, any for a stall-clears sweep).
     pub fn open_items(&self) -> anyhow::Result<Vec<Item>> {
         let conn = self.conn();
         let mut st = conn.prepare(&format!(
-            "SELECT {ITEM_COLS} FROM assistant_items WHERE kind = 'held' AND resolution IS NULL \
+            "SELECT {ITEM_COLS} FROM assistant_items WHERE resolution IS NULL \
              ORDER BY created_at DESC, id DESC"
         ))?;
         let rows = st.query_map([], item_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// [`Self::open_items`] of session `sid`.
+    pub fn open_items_for_session(&self, sid: &str) -> anyhow::Result<Vec<Item>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT {ITEM_COLS} FROM assistant_items WHERE resolution IS NULL AND session_id = ?1 \
+             ORDER BY created_at DESC, id DESC"
+        ))?;
+        let rows = st.query_map([sid], item_from_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -487,16 +505,44 @@ impl AssistantStore {
         get_item(&self.conn(), id)
     }
 
-    /// Record how item `id` ended, at `at`. An item that is gone (pruned) is left alone.
+    /// Record how item `id` ended, at `at`, replacing an earlier resolution. `Undone` also sets
+    /// the outcome to `Undone` in the same statement, so the two never disagree. An item that is
+    /// gone (pruned) is left alone.
     pub fn resolve(&self, id: i64, r: Resolution, at: u64) -> anyhow::Result<()> {
         let conn = self.conn();
-        let Some(item) = get_item(&conn, id)? else {
-            return Ok(());
+        self.resolve_where(&conn, id, r, at, "")?;
+        Ok(())
+    }
+
+    /// [`Self::resolve`] only when the item is still unresolved; returns whether it changed. For
+    /// a sweep that must not overwrite an owner's answer it raced.
+    pub fn resolve_open(&self, id: i64, r: Resolution, at: u64) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        self.resolve_where(&conn, id, r, at, " AND resolution IS NULL")
+    }
+
+    fn resolve_where(
+        &self,
+        conn: &Connection,
+        id: i64,
+        r: Resolution,
+        at: u64,
+        and: &str,
+    ) -> anyhow::Result<bool> {
+        let Some(item) = get_item(conn, id)? else {
+            return Ok(false);
         };
-        conn.execute(
-            "UPDATE assistant_items SET resolution = ?2, resolved_at = ?3 WHERE id = ?1",
+        let changed = conn.execute(
+            &format!(
+                "UPDATE assistant_items SET resolution = ?2, resolved_at = ?3, \
+                 outcome = CASE WHEN ?2 = 'undone' THEN 'undone' ELSE outcome END \
+                 WHERE id = ?1{and}"
+            ),
             params![id, enc(&r)?, at as i64],
         )?;
+        if changed == 0 {
+            return Ok(false);
+        }
         self.append_decision(
             at,
             &format!(
@@ -507,7 +553,7 @@ impl AssistantStore {
                 enc(&r)?,
             ),
         );
-        Ok(())
+        Ok(true)
     }
 
     /// What the owner said about item `id`. A no-op for an item whose text is not stored.
@@ -529,20 +575,23 @@ impl AssistantStore {
 
     // ---- activity ----
 
-    /// Append to the activity feed. When `e.item_id` names an item whose text is not stored, the
-    /// text becomes a fixed summary of the item ("held: question", "sent reply").
+    /// Append to the activity feed. The text is replaced by a fixed summary when the entry names
+    /// an item whose text is not stored ("held: question", "sent reply"), and by the entry's
+    /// `kind` label when `text_stored` is false and there is no such item.
     pub fn log(&self, e: &ActivityEntry) -> anyhow::Result<()> {
         let conn = self.conn();
-        let text = match e.item_id {
-            Some(id) => get_item(&conn, id)?
-                .filter(|i| !i.text_stored)
-                .map(|i| summary(i.kind, i.stall)),
+        let item = match e.item_id {
+            Some(id) => get_item(&conn, id)?,
             None => None,
-        }
-        .unwrap_or_else(|| e.text.clone());
+        };
+        let text = match item {
+            Some(i) if !i.text_stored => summary(i.kind, i.stall),
+            _ if !e.text_stored => e.kind.clone(),
+            _ => e.text.clone(),
+        };
         conn.execute(
             "INSERT INTO assistant_activity (at, profile, session_id, project, kind, text, \
-             item_id, by_owner) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             item_id, by_owner, text_stored) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 e.at as i64,
                 e.profile,
@@ -551,25 +600,27 @@ impl AssistantStore {
                 e.kind,
                 text,
                 e.item_id,
-                e.by_owner
+                e.by_owner,
+                e.text_stored
             ],
         )?;
         Ok(())
     }
 
-    /// The newest `limit` entries, newest first; only `session`'s when given.
+    /// The newest `limit` entries, newest first; only `session`'s and `profile`'s when given.
     pub fn activity(
         &self,
         limit: usize,
         session: Option<&str>,
+        profile: Option<&str>,
     ) -> anyhow::Result<Vec<ActivityEntry>> {
         let conn = self.conn();
         let mut st = conn.prepare(
-            "SELECT at, profile, session_id, project, kind, text, item_id, by_owner \
+            "SELECT at, profile, session_id, project, kind, text, item_id, by_owner, text_stored \
              FROM assistant_activity WHERE (?1 IS NULL OR session_id = ?1) \
-             ORDER BY at DESC, id DESC LIMIT ?2",
+             AND (?2 IS NULL OR profile = ?2) ORDER BY at DESC, id DESC LIMIT ?3",
         )?;
-        let rows = st.query_map(params![session, limit as i64], |r| {
+        let rows = st.query_map(params![session, profile, limit as i64], |r| {
             Ok(ActivityEntry {
                 at: r.get::<_, i64>(0)? as u64,
                 profile: r.get(1)?,
@@ -579,6 +630,7 @@ impl AssistantStore {
                 text: r.get(5)?,
                 item_id: r.get(6)?,
                 by_owner: r.get(7)?,
+                text_stored: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -891,6 +943,7 @@ mod tests {
             text: format!("note {at}"),
             item_id: None,
             by_owner: false,
+            text_stored: true,
         }
     }
 
@@ -937,21 +990,148 @@ mod tests {
     }
 
     #[test]
-    fn only_held_unresolved_items_are_open() {
+    fn every_kind_is_open_until_resolved() {
         let (s, _d) = store();
-        s.insert_item(&Item {
-            kind: ItemKind::WouldHold,
-            ..held("s1", "a")
-        })
-        .unwrap();
-        s.insert_item(&Item {
+        let kinds = [
+            ItemKind::Held,
+            ItemKind::WouldHold,
+            ItemKind::WouldReply,
+            ItemKind::Guessed,
+        ];
+        let ids: Vec<i64> = kinds
+            .iter()
+            .enumerate()
+            .map(|(n, kind)| {
+                s.insert_item(&Item {
+                    kind: *kind,
+                    session_id: if n % 2 == 0 { "s1".into() } else { "s2".into() },
+                    ..held("s", &format!("fp{n}"))
+                })
+                .unwrap()
+            })
+            .collect();
+        let open_ids = || -> Vec<i64> { s.open_items().unwrap().iter().map(|i| i.id).collect() };
+        assert_eq!(open_ids().len(), 4);
+        let for_s1: Vec<i64> = s
+            .open_items_for_session("s1")
+            .unwrap()
+            .iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(for_s1, vec![ids[2], ids[0]]);
+        assert!(s.open_items_for_session("nobody").unwrap().is_empty());
+        for id in &ids {
+            s.resolve(*id, Resolution::ResolvedWithoutYou, 5).unwrap();
+        }
+        assert!(open_ids().is_empty());
+        assert!(s.open_items_for_session("s1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolve_open_never_overwrites_an_earlier_resolution() {
+        let (s, d) = store();
+        let id = s.insert_item(&held("s1", "a")).unwrap();
+        s.resolve(id, Resolution::Answered, 2).unwrap();
+        assert!(!s
+            .resolve_open(id, Resolution::ResolvedWithoutYou, 3)
+            .unwrap());
+        let item = s.item(id).unwrap().unwrap();
+        assert_eq!(item.resolution, Some(Resolution::Answered));
+        assert_eq!(item.resolved_at, Some(2));
+        // On an open item it resolves, once.
+        let open = s.insert_item(&held("s1", "b")).unwrap();
+        assert!(s
+            .resolve_open(open, Resolution::ResolvedWithoutYou, 4)
+            .unwrap());
+        assert!(!s.resolve_open(open, Resolution::Dismissed, 5).unwrap());
+        assert_eq!(
+            s.item(open).unwrap().unwrap().resolution,
+            Some(Resolution::ResolvedWithoutYou)
+        );
+        assert!(!s
+            .resolve_open(open + 100, Resolution::Dismissed, 6)
+            .unwrap());
+        // Only the two real resolutions are in the decision log.
+        assert_eq!(
+            decisions(&d)
+                .lines()
+                .filter(|l| l.contains(" resolve "))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn resolving_undone_records_the_undone_outcome() {
+        let (s, _d) = store();
+        let day = 24 * 3600 * 1000;
+        let sent = |fp: &str| Item {
             kind: ItemKind::Handled,
-            ..held("s2", "b")
-        })
-        .unwrap();
-        let open = s.insert_item(&held("s3", "c")).unwrap();
-        let ids: Vec<i64> = s.open_items().unwrap().iter().map(|i| i.id).collect();
-        assert_eq!(ids, vec![open]);
+            created_at: 1000,
+            ..held("s1", fp)
+        };
+        let undone = s.insert_item(&sent("u")).unwrap();
+        let kept = s.insert_item(&sent("k")).unwrap();
+        s.resolve(undone, Resolution::Undone, 2000).unwrap();
+        assert_eq!(
+            s.item(undone).unwrap().unwrap().outcome,
+            Some(Outcome::Undone)
+        );
+        // Other resolutions leave the outcome alone.
+        s.resolve(kept, Resolution::Dismissed, 2000).unwrap();
+        assert_eq!(s.item(kept).unwrap().unwrap().outcome, None);
+        let f = s
+            .figures_at("default", "o/shop-app", 0, 1000 + 2 * day)
+            .unwrap();
+        assert_eq!((f.sent, f.undone, f.kept), (2, 1, 1));
+        // Through resolve_open too.
+        let again = s.insert_item(&sent("u2")).unwrap();
+        assert!(s.resolve_open(again, Resolution::Undone, 2000).unwrap());
+        assert_eq!(
+            s.item(again).unwrap().unwrap().outcome,
+            Some(Outcome::Undone)
+        );
+    }
+
+    #[test]
+    fn resolved_without_you_counts_by_kind() {
+        let (s, _d) = store();
+        let day = 24 * 3600 * 1000;
+        let now = 1000 + 2 * day;
+        // A sent item resolved without the owner is still sent, and kept once a day has passed.
+        let sent = s
+            .insert_item(&Item {
+                kind: ItemKind::Handled,
+                created_at: 1000,
+                ..held("s1", "sent")
+            })
+            .unwrap();
+        s.resolve(sent, Resolution::ResolvedWithoutYou, 2000)
+            .unwrap();
+        let f = s.figures_at("default", "o/shop-app", 0, now).unwrap();
+        assert_eq!(
+            f,
+            Figures {
+                sent: 1,
+                kept: 1,
+                ..Figures::default()
+            }
+        );
+        // A non-sent item resolved without the owner adds nothing to any figure.
+        for (n, kind) in [ItemKind::WouldHold, ItemKind::Held]
+            .into_iter()
+            .enumerate()
+        {
+            let id = s
+                .insert_item(&Item {
+                    kind,
+                    created_at: 1000,
+                    ..held("s2", &format!("other{n}"))
+                })
+                .unwrap();
+            s.resolve(id, Resolution::ResolvedWithoutYou, 2000).unwrap();
+        }
+        assert_eq!(s.figures_at("default", "o/shop-app", 0, now).unwrap(), f);
     }
 
     #[test]
@@ -1003,13 +1183,60 @@ mod tests {
             ..entry(4, None)
         })
         .unwrap();
-        let all = s.activity(10, None).unwrap();
+        let all = s.activity(10, None, None).unwrap();
         assert_eq!(all.iter().map(|e| e.at).collect::<Vec<_>>(), [4, 3, 2, 1]);
         assert!(all[0].by_owner && all[0].item_id == Some(7) && all[0].session_id.is_none());
-        assert_eq!(s.activity(2, None).unwrap().len(), 2);
-        let s1 = s.activity(10, Some("s1")).unwrap();
+        assert_eq!(s.activity(2, None, None).unwrap().len(), 2);
+        let s1 = s.activity(10, Some("s1"), None).unwrap();
         assert_eq!(s1.iter().map(|e| e.at).collect::<Vec<_>>(), [3, 1]);
         assert_eq!(s1[0], entry(3, Some("s1")));
+    }
+
+    #[test]
+    fn activity_filters_by_profile() {
+        let (s, _d) = store();
+        s.log(&entry(1, Some("s1"))).unwrap();
+        s.log(&ActivityEntry {
+            profile: "claude-work".into(),
+            ..entry(2, Some("s2"))
+        })
+        .unwrap();
+        s.log(&ActivityEntry {
+            profile: "claude-work".into(),
+            ..entry(3, Some("s1"))
+        })
+        .unwrap();
+        let at = |v: Vec<ActivityEntry>| v.iter().map(|e| e.at).collect::<Vec<_>>();
+        assert_eq!(
+            at(s.activity(10, None, Some("claude-work")).unwrap()),
+            [3, 2]
+        );
+        assert_eq!(at(s.activity(10, None, Some("default")).unwrap()), [1]);
+        assert_eq!(
+            at(s.activity(10, Some("s1"), Some("claude-work")).unwrap()),
+            [3]
+        );
+        assert!(s.activity(10, None, Some("nobody")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unlinked_no_store_entry_keeps_no_text() {
+        let (s, d) = store();
+        s.log(&ActivityEntry {
+            profile: "claude-work".into(),
+            text: "UNIQUE-UNLINKED-TEXT".into(),
+            text_stored: false,
+            ..entry(1, Some("w1"))
+        })
+        .unwrap();
+        let got = s.activity(10, None, None).unwrap();
+        assert_eq!(got[0].text, "peek");
+        assert!(!got[0].text_stored);
+        drop(s);
+        let bytes = std::fs::read(d.path().join("fleet.db")).unwrap();
+        assert!(!bytes
+            .windows(b"UNIQUE-UNLINKED".len())
+            .any(|w| w == b"UNIQUE-UNLINKED"));
     }
 
     #[test]
@@ -1037,7 +1264,7 @@ mod tests {
             })
             .unwrap();
         }
-        let got = s.activity(10, None).unwrap();
+        let got = s.activity(10, None, None).unwrap();
         let text_of = |id| {
             got.iter()
                 .find(|e| e.item_id == Some(id))
@@ -1269,6 +1496,8 @@ mod tests {
                 steps: vec!["UNIQUE-WORK-STEP".into()],
                 suggested_answers: vec!["UNIQUE-WORK-ANSWER".into()],
                 owner_text: Some("UNIQUE-WORK-OWNER-INSERT".into()),
+                name: "UNIQUE-WORK-NAME".into(),
+                decision_key: Some("UNIQUE-WORK-KEY".into()),
                 ..held("w1", "fpw")
             })
             .unwrap();
@@ -1287,6 +1516,7 @@ mod tests {
         );
         assert!(item.steps.is_empty() && item.suggested_answers.is_empty());
         assert_eq!(item.reason, "");
+        assert_eq!((item.name.as_str(), item.decision_key), ("", None));
         drop(s);
         let mut files = vec![d.path().join("fleet.db")];
         for suffix in ["-wal", "-journal"] {
@@ -1426,7 +1656,7 @@ mod tests {
         let items = s.open_items().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].fingerprint, "new");
-        let act = s.activity(10, None).unwrap();
+        let act = s.activity(10, None, None).unwrap();
         assert_eq!(act.len(), 1);
         assert_eq!(act[0].at, 1000);
         assert_eq!(s.settings().unwrap().len(), 1);
