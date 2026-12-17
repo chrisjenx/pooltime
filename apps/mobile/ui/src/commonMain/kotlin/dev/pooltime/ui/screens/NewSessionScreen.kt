@@ -105,6 +105,17 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit, vm: NewSe
                     ui.machines.filter { it.online && it.canDispatch }.map { it.name to it.name },
                 onPick = vm::setMachine,
             )
+            // Only where the server and the machine's agent take a profile, and there is a choice.
+            if (ui.profiles.size > 1) {
+                Gap(12)
+                fun label(o: dev.pooltime.core.sessions.ProfileOption) = if (o.default) "${o.label} (default)" else o.label
+                Picker(
+                    label = "Claude profile",
+                    value = ui.profiles.firstOrNull { it.id == ui.profile }?.let(::label) ?: "Default",
+                    options = ui.profiles.map { label(it) to it.id },
+                    onPick = vm::setProfile,
+                )
+            }
             Gap(12)
             OutlinedTextField(
                 value = ui.name,

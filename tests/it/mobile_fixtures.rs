@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use pooltime::fleet::proto::{
     capability, Activity, ActivityKind, CommandInfo, CommandResult, FleetSession, Load,
-    MachineInfo, PrBadge, PrInfo, Repo, Resources, SessionInfo, SessionState, SessionStatus,
-    Snapshot, WorktreeInfo,
+    MachineInfo, PrBadge, PrInfo, ProfileInfo, Repo, Resources, SessionInfo, SessionState,
+    SessionStatus, Snapshot, WorktreeInfo,
 };
 use pooltime::fleet::server::auth::{JoinCode, Role};
 use serde::Serialize;
@@ -115,6 +115,7 @@ fn snapshot() -> Snapshot {
             capability::REPLY,
             capability::FILES,
             capability::IMAGES,
+            capability::PROFILES,
         ]
         .map(String::from)
         .to_vec(),
@@ -144,7 +145,26 @@ fn snapshot() -> Snapshot {
             share: None,
         },
         pooltime_version: Some("1.4.0".into()),
-        profiles: vec![],
+        profiles: vec![
+            ProfileInfo {
+                id: "claude-personal".into(),
+                label: "Personal".into(),
+                default: true,
+                pooled: true,
+                missing: false,
+                claude_version: Some("2.1.0".into()),
+                commands: vec![command("standup", "command", "Summarize yesterday", None)],
+            },
+            ProfileInfo {
+                id: "claude-work".into(),
+                label: "Work".into(),
+                default: false,
+                pooled: false,
+                missing: false,
+                claude_version: Some("2.1.0".into()),
+                commands: Vec::new(),
+            },
+        ],
     };
     let mini2 = MachineInfo {
         name: "mini-2".into(),
@@ -177,6 +197,11 @@ fn snapshot() -> Snapshot {
         label: "working".into(),
         ..Activity::default()
     });
+    // Sessions of an agent serving profiles carry theirs; the rest are from older agents.
+    working.info.profile = Some("claude-personal".into());
+    working.info.profile_label = Some("Personal".into());
+    working.info.attach_cmd =
+        Some("env CLAUDE_CONFIG_DIR=/Users/me/.claude-personal claude --resume".into());
 
     let mut blocked = session(
         "mini-1",
@@ -188,6 +213,8 @@ fn snapshot() -> Snapshot {
     blocked.info.status = Some(SessionStatus::Waiting);
     blocked.info.waiting_for = Some("input".into());
     blocked.info.needs = Some("Drop the legacy users table? (y/n)".into());
+    blocked.info.profile = Some("claude-work".into());
+    blocked.info.profile_label = Some("Work".into());
 
     let mut done = session("mini-1", 3, "add dark mode", app, SessionState::Done);
     done.info.status = Some(SessionStatus::Idle);

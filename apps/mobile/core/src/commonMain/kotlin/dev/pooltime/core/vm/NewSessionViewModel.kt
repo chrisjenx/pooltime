@@ -4,7 +4,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.repo.ProfileFilterStore
 import dev.pooltime.core.repo.SessionsRepository
+import dev.pooltime.core.sessions.ProfileOption
+import dev.pooltime.core.sessions.dispatchTarget
+import dev.pooltime.core.sessions.profileOptions
 import dev.pooltime.core.drafts.Draft
 import dev.pooltime.core.drafts.DraftImage
 import dev.pooltime.core.drafts.DraftKeys
@@ -39,13 +43,23 @@ data class NewSessionUi(
     val images: List<PastedImage> = emptyList(),
     val repos: List<RepoChoice> = emptyList(),
     val machines: List<MachineChoice> = emptyList(),
+    /** A profile picked in the form; null follows the list's filter. */
+    val pickedProfile: String? = null,
+    /** The profiles the session can start in; the picker shows when there are two or more. */
+    val profiles: List<ProfileOption> = emptyList(),
+    /** The profile it will start in (the pick, else the filter's, else the machine's default). */
+    val profile: String? = null,
     val sending: Boolean = false,
     val error: String? = null,
 ) {
     val canSend: Boolean get() = prompt.isNotBlank() && !sending
 }
 
-class NewSessionViewModel(private val repo: SessionsRepository, private val drafts: DraftStore) : ViewModel() {
+class NewSessionViewModel(
+    private val repo: SessionsRepository,
+    private val drafts: DraftStore,
+    private val profileFilter: ProfileFilterStore,
+) : ViewModel() {
     private val local = MutableStateFlow(
         drafts.load(DraftKeys.NEW_SESSION).let { d -> NewSessionUi(prompt = d.text, images = d.images.map { PastedImage(it.id, it.type, it.data) }) },
     )
@@ -63,11 +77,16 @@ class NewSessionViewModel(private val repo: SessionsRepository, private val draf
     /** The started session's machine, once the server placed it. */
     val started: SharedFlow<String> = _started
 
-    val ui: StateFlow<NewSessionUi> = combine(repo.state, local) { s, l ->
+    val ui: StateFlow<NewSessionUi> = combine(repo.state, local, profileFilter.filter) { s, l, filter ->
         val snap = s.snapshot
+        val options = snap?.let { profileOptions(it, l.machine) }.orEmpty()
+        val target = snap?.let { dispatchTarget(it, l.machine, filter, l.pickedProfile) }
         l.copy(
             repos = snap?.let { repoChoices(it, l.machine) }.orEmpty(),
             machines = snap?.machines?.map { MachineChoice(it.name, it.online, Capability.DISPATCH in it.capabilities) }.orEmpty(),
+            profiles = options,
+            // Nothing named: the agent starts it in its default.
+            profile = target?.profile ?: options.firstOrNull { it.default }?.id ?: options.firstOrNull()?.id,
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, NewSessionUi())
 
@@ -79,6 +98,7 @@ class NewSessionViewModel(private val repo: SessionsRepository, private val draf
     fun setSubdir(t: String) = local.update { it.copy(subdir = t) }
     fun setMachine(m: String?) = local.update { it.copy(machine = m, error = null) }
     fun setName(t: String) = local.update { it.copy(name = t) }
+    fun setProfile(id: String?) = local.update { it.copy(pickedProfile = id, error = null) }
 
     fun addImage(ext: String, base64: String) {
         local.update {
@@ -103,10 +123,19 @@ class NewSessionViewModel(private val repo: SessionsRepository, private val draf
         val subdir = req.subdir ?: l.subdir.trim().trim('/').ifEmpty { null }
         if (req.prompt.isBlank()) return Result.failure(IllegalStateException("write a prompt"))
         val name = l.name.trim().ifEmpty { req.name() }
-        return Result.success(Resolved(repoName, subdir, req.machine ?: l.machine, name, req.prompt))
+        val target = dispatchTarget(snap, req.machine ?: l.machine, profileFilter.current(), l.pickedProfile)
+        return Result.success(Resolved(repoName, subdir, target.machine, name, req.prompt, target.profile))
     }
 
-    data class Resolved(val repo: String, val subdir: String?, val machine: String?, val name: String, val prompt: String)
+    data class Resolved(
+        val repo: String,
+        val subdir: String?,
+        val machine: String?,
+        val name: String,
+        val prompt: String,
+        /** Named only where the server and the machine's agent both take a profile. */
+        val profile: String? = null,
+    )
 
     fun start() {
         if (!local.value.canSend) return
@@ -117,7 +146,7 @@ class NewSessionViewModel(private val repo: SessionsRepository, private val draf
         local.update { it.copy(sending = true, error = null) }
         viewModelScope.launch {
             try {
-                val out = repo.dispatch(r.repo, r.name, r.prompt, r.machine, r.subdir, local.value.images)
+                val out = repo.dispatch(r.repo, r.name, r.prompt, r.machine, r.subdir, local.value.images, r.profile)
                 local.value = NewSessionUi()
                 drafts.clear(DraftKeys.NEW_SESSION)
                 _started.tryEmit(out.machine)
