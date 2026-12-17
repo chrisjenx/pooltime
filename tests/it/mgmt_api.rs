@@ -868,9 +868,14 @@ mod mgmt {
             expiry_warn: time::Duration::days(3),
         };
         let v = build_status(&inputs, now);
-        insta::assert_snapshot!(serde_json::to_string_pretty(&v).unwrap());
+        // The version changes every release (release-please bumps the Cargo manifests only), so the
+        // snapshot holds a placeholder and the real value is checked against the crate below.
+        let mut shown = v.clone();
+        shown["version"] = json!("[version]");
+        insta::assert_snapshot!(serde_json::to_string_pretty(&shown).unwrap());
 
         // The headline numbers, independent of the snapshot file.
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(v["pool"]["accounts"], 4);
         assert_eq!(v["pool"]["available"], 1);
         assert_eq!(v["pool"]["seven_day_left_total"].as_f64(), Some(0.73));
