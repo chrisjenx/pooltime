@@ -69,6 +69,7 @@ fn capabilities(cfg: &AgentConfig) -> Vec<String> {
         capability::LIST_FILES,
         capability::REWIND,
         capability::PROFILES,
+        capability::JUDGE,
     ]
     .map(String::from)
     .to_vec();
@@ -238,6 +239,7 @@ mod tests {
                 "list_files",
                 "rewind",
                 "profiles",
+                "judge",
                 "tunnel",
                 "uploads"
             ]

@@ -1,0 +1,3400 @@
+//! `/fleet/v1/assistant/*`: what views and the app read and do with the supervising assistant:
+//! its items (needs you, to check, handled), the owner's answers, undo, "that was wrong" and
+//! dismiss, per-project and per-session settings, the global pause, the activity feed and
+//! sessions the owner drives; plus the report answer agents get. All `Role::View`, and all `404`
+//! while the assistant is off.
+//!
+//! Every profile is a tenant of its own: a compare runs only on the machine holding the session
+//! (its agent routes it to the session's profile), never elsewhere, and text from a profile that
+//! keeps none (`store_text` off) is never written to `fleet.db`: such items carry their in-memory
+//! text when the server has it, or the question is fetched live and only returned. Logs carry
+//! ids, kinds and outcomes, never session or owner text.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use bytes::Bytes;
+use pooltime_plugin::Peek;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
+use time::OffsetDateTime;
+
+use super::{authorize, json_body, not_blank, ApiError, Shared};
+use crate::config::{Care, Level, ProfilePolicy};
+use crate::fleet::proto::{Command, FleetSession, ReportAnswer, Snapshot};
+use crate::fleet::server::assistant::budget::{Allowance, BudgetView};
+use crate::fleet::server::assistant::levels::{self, Suggestion};
+use crate::fleet::server::assistant::run::{own_question, JUDGE_SLACK, SUGGEST_DAYS};
+use crate::fleet::server::assistant::stall;
+use crate::fleet::server::assistant::store::{
+    ActivityEntry, AssistantStore, Figures, Item, ItemKind, Outcome, Resolution, Scope, Setting,
+};
+use crate::fleet::server::assistant::{Assistant, Lookup};
+use crate::fleet::server::auth::Role;
+use crate::fleet::server::registry::EnqueueError;
+use crate::fleet::server::CallError;
+use crate::util::now_ms;
+
+const DAY_MS: u64 = 24 * 3600 * 1000;
+/// Activity entries listed when the view gives no `limit`, and the most it may ask for.
+const ACTIVITY_DEFAULT: usize = 50;
+const ACTIVITY_MAX: usize = 500;
+
+pub(super) fn routes() -> Router<Shared> {
+    Router::new()
+        .route("/fleet/v1/assistant", get(overview))
+        .route("/fleet/v1/assistant/items/{id}", get(item_get))
+        .route("/fleet/v1/assistant/items/{id}/answer", post(answer))
+        .route("/fleet/v1/assistant/items/{id}/undo", post(undo))
+        .route("/fleet/v1/assistant/items/{id}/wrong", post(wrong))
+        .route("/fleet/v1/assistant/items/{id}/dismiss", post(dismiss))
+        .route("/fleet/v1/assistant/projects", get(projects))
+        .route("/fleet/v1/assistant/settings", put(put_settings))
+        .route("/fleet/v1/assistant/pause", post(pause))
+        .route("/fleet/v1/assistant/activity", get(activity))
+        .route(
+            "/fleet/v1/assistant/sessions/{session_id}/driving",
+            post(driving),
+        )
+}
+
+/// The answer to `machine`'s report: the level and care of its own sessions, the pause, and
+/// needs-you counts of the profiles it serves.
+pub(super) async fn report_answer(
+    state: &Shared,
+    a: &Arc<Assistant>,
+    machine: String,
+) -> Result<ReportAnswer, ApiError> {
+    let snap = state.snapshot();
+    let a = a.clone();
+    let summary = tokio::task::spawn_blocking(move || a.machine_summary(&machine, &snap))
+        .await
+        .map_err(|_| store_failed())?;
+    Ok(ReportAnswer {
+        assistant: Some(summary),
+    })
+}
+
+// ---- shared helpers ----
+
+/// The caller holds a view token and the assistant is on.
+fn view(state: &Shared, headers: &HeaderMap) -> Result<Arc<Assistant>, ApiError> {
+    authorize(state, headers, Role::View)?;
+    state
+        .assistant
+        .clone()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the assistant is off"))
+}
+
+fn store_failed() -> ApiError {
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the assistant's store failed",
+    )
+}
+
+/// Run `f` on the store off the async threads.
+async fn db<T: Send + 'static>(
+    a: &Assistant,
+    f: impl FnOnce(&AssistantStore) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    let store = a.store().clone();
+    match tokio::task::spawn_blocking(move || f(&store)).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "assistant route: store failed");
+            Err(store_failed())
+        }
+        Err(_) => Err(store_failed()),
+    }
+}
+
+fn item_id(raw: &str) -> Result<i64, ApiError> {
+    raw.parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "the item id must be a number"))
+}
+
+/// The item with its in-memory text when its profile keeps none in the db.
+fn with_text(a: &Assistant, mut item: Item) -> Item {
+    if item.text_stored {
+        return item;
+    }
+    if let Some(t) = a.item_text(item.id) {
+        item.name = t.name;
+        item.question = t.question;
+        item.steps = t.steps;
+        item.suggested_answers = t.suggested_answers;
+        item.reply = t.reply;
+        item.reason = t.reason;
+        item.precedent = t.precedent;
+        item.decision_key = t.decision_key;
+    }
+    item
+}
+
+async fn load(a: &Arc<Assistant>, id: i64) -> Result<Item, ApiError> {
+    let item = db(a, move |st| st.item(id))
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such item"))?;
+    Ok(with_text(a, item))
+}
+
+/// A `profile=` filter; blank means none.
+fn filter_of(profile: Option<String>) -> Option<String> {
+    profile.filter(|p| !p.trim().is_empty())
+}
+
+fn kept(filter: &Option<String>, profile: &str) -> bool {
+    filter.as_deref().is_none_or(|f| f == profile)
+}
+
+/// The policy of `profile` when no session of it is at hand: pooled when a machine says so.
+fn profile_policy(a: &Assistant, snap: &Snapshot, profile: &str) -> ProfilePolicy {
+    let listed: Vec<bool> = snap
+        .machines
+        .iter()
+        .flat_map(|m| &m.profiles)
+        .filter(|p| p.id == profile)
+        .map(|p| p.pooled)
+        .collect();
+    if listed.is_empty() && profile == "default" {
+        // As `policy_for` treats a session of an agent that names no profile.
+        return a.cfg().policy(None, false);
+    }
+    a.cfg().policy(Some(profile), listed.contains(&true))
+}
+
+/// The online machine holding `session_id` and the session's policy.
+fn holder(
+    state: &Shared,
+    a: &Assistant,
+    session_id: &str,
+) -> Result<(String, ProfilePolicy, String), ApiError> {
+    let snap = state.snapshot();
+    let s = snap
+        .sessions
+        .iter()
+        .find(|s| s.info.session_id == session_id)
+        .ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, "no online machine has that session")
+        })?;
+    Ok((
+        s.machine.clone(),
+        a.policy_for(s, &snap),
+        s.info.project.clone(),
+    ))
+}
+
+/// Send the owner's `text` to the session. Errors are fixed text: the agent's own is not passed
+/// on.
+async fn send_reply(
+    state: &Shared,
+    machine: &str,
+    session_id: &str,
+    text: String,
+) -> Result<(), ApiError> {
+    let command = Command::Reply {
+        session_id: session_id.to_string(),
+        text,
+        images: Vec::new(),
+    };
+    match state
+        .call(machine, command, state.settings.command_wait)
+        .await
+    {
+        Ok(r) if r.ok => Ok(()),
+        Ok(_) => Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "the session did not take the reply",
+        )),
+        Err(CallError::Timeout) => Err(ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "the machine did not answer: the reply may not have been delivered",
+        )),
+        Err(CallError::Enqueue(EnqueueError::Offline(_))) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the session's machine is offline",
+        )),
+        Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the session's machine cannot take replies",
+        )),
+    }
+}
+
+/// An owner action that sends a reply for an item, held so a second one (another device) waits
+/// its turn instead of sending twice.
+struct Claim {
+    a: Arc<Assistant>,
+    id: i64,
+}
+
+impl Claim {
+    fn take(a: &Arc<Assistant>, id: i64) -> Result<Claim, ApiError> {
+        if a.claim(id) {
+            Ok(Claim { a: a.clone(), id })
+        } else {
+            Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "another action on that item is under way",
+            ))
+        }
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.a.release(self.id);
+    }
+}
+
+/// An owner's activity entry about `item`.
+fn owner_entry(item: &Item, kind: &str, text: String, at: u64) -> ActivityEntry {
+    ActivityEntry {
+        at,
+        profile: item.profile.clone(),
+        session_id: Some(item.session_id.clone()),
+        project: Some(item.project.clone()),
+        kind: kind.into(),
+        text,
+        item_id: Some(item.id),
+        by_owner: true,
+        text_stored: item.text_stored,
+    }
+}
+
+/// Views refetch, and the loop looks again.
+fn changed(state: &Shared, a: &Assistant) {
+    a.bump();
+    state.bump();
+}
+
+// ---- GET /fleet/v1/assistant ----
+
+#[derive(Deserialize)]
+struct OverviewQuery {
+    since: Option<u64>,
+    profile: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Overview {
+    enabled: bool,
+    paused: bool,
+    needs_you: Vec<Item>,
+    to_check: Vec<Item>,
+    handled: Vec<Item>,
+    judging: Vec<String>,
+    budgets: Vec<BudgetView>,
+    rules_paths: BTreeMap<String, PathBuf>,
+    /// Each online session's level now, its own setting and its profile's cap, so a view shows
+    /// and steps the right one.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    sessions: BTreeMap<String, SessionLevels>,
+}
+
+/// A session's level in effect, its own stored level (absent when it inherits) and the cap of
+/// its profile.
+#[derive(Serialize)]
+struct SessionLevels {
+    level: Level,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stored: Option<Level>,
+    max_level: Level,
+}
+
+/// Open items split the way the loop counts them: held and would-hold items, and a would-reply
+/// while its session still waits, need the owner; other would-replies and guesses are to check.
+/// Sent replies are listed under `handled` (since `since`, default the last day).
+async fn overview(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<OverviewQuery>,
+) -> Result<Json<Overview>, ApiError> {
+    let a = view(&state, &headers)?;
+    let filter = filter_of(q.profile);
+    let since = q.since.unwrap_or_else(|| now_ms().saturating_sub(DAY_MS));
+    let snap = state.snapshot();
+    let (paused, open, handled) = db(&a, move |st| {
+        Ok((st.paused()?, st.open_items()?, st.handled_since(since)?))
+    })
+    .await?;
+    let stalled: HashSet<String> = snap
+        .sessions
+        .iter()
+        .filter(|s| stall::suspect(s).is_some())
+        .map(|s| s.info.session_id.clone())
+        .collect();
+    let mut needs_you = Vec::new();
+    let mut to_check = Vec::new();
+    for i in open.into_iter().filter(|i| kept(&filter, &i.profile)) {
+        let i = with_text(&a, i);
+        match i.kind {
+            ItemKind::Held | ItemKind::WouldHold => needs_you.push(i),
+            ItemKind::WouldReply if stalled.contains(&i.session_id) => needs_you.push(i),
+            ItemKind::WouldReply | ItemKind::Guessed => to_check.push(i),
+            ItemKind::Handled => {}
+        }
+    }
+    let handled = handled
+        .into_iter()
+        .filter(|i| kept(&filter, &i.profile))
+        .map(|i| with_text(&a, i))
+        .collect();
+    let profile_of: HashMap<String, String> = snap
+        .sessions
+        .iter()
+        .map(|s| (s.info.session_id.clone(), a.policy_for(s, &snap).profile))
+        .collect();
+    let judging = a
+        .brief()
+        .judging
+        .into_iter()
+        .filter(|sid| filter.is_none() || profile_of.get(sid) == filter.as_ref())
+        .collect();
+    let budgets: Vec<BudgetView> = a
+        .budgets()
+        .lock()
+        .await
+        .views(OffsetDateTime::now_utc())
+        .into_iter()
+        .filter(|b| kept(&filter, &b.profile))
+        .collect();
+    let mut profiles: BTreeSet<String> = snap
+        .machines
+        .iter()
+        .flat_map(|m| m.profiles.iter().map(|p| p.id.clone()))
+        .collect();
+    profiles.extend(profile_of.into_values());
+    profiles.extend(budgets.iter().map(|b| b.profile.clone()));
+    let rules_paths = profiles
+        .into_iter()
+        .filter(|p| kept(&filter, p))
+        .filter_map(|p| a.rules_path(&p).map(|path| (p, path)))
+        .collect();
+    let (a2, f2) = (a.clone(), filter.clone());
+    let sessions = tokio::task::spawn_blocking(move || session_levels(&a2, &snap, &f2))
+        .await
+        .map_err(|_| store_failed())?
+        .map_err(|e| {
+            tracing::warn!(error = %e, "assistant route: store failed");
+            store_failed()
+        })?;
+    Ok(Json(Overview {
+        enabled: true,
+        paused,
+        needs_you,
+        to_check,
+        handled,
+        judging,
+        budgets,
+        rules_paths,
+        sessions,
+    }))
+}
+
+/// Blocking: every online session of the filter's profiles with its levels.
+fn session_levels(
+    a: &Assistant,
+    snap: &Snapshot,
+    filter: &Option<String>,
+) -> anyhow::Result<BTreeMap<String, SessionLevels>> {
+    let lookup = Lookup::all(a.store())?;
+    let mut out = BTreeMap::new();
+    for s in &snap.sessions {
+        let policy = a.policy_for(s, snap);
+        if !kept(filter, &policy.profile) {
+            continue;
+        }
+        let stored = a
+            .store()
+            .setting(&Scope::Session(s.info.session_id.clone()))?
+            .and_then(|v| v.level);
+        out.insert(
+            s.info.session_id.clone(),
+            SessionLevels {
+                level: lookup.resolve(s, &policy).0,
+                stored,
+                max_level: policy.max_level,
+            },
+        );
+    }
+    Ok(out)
+}
+
+// ---- GET /fleet/v1/assistant/items/{id} ----
+
+/// The item. An open one whose profile keeps no text, and whose text the server no longer has
+/// in memory, gets its question fetched live with a peek: returned, never stored.
+async fn item_get(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<Json<Item>, ApiError> {
+    let a = view(&state, &headers)?;
+    let id = item_id(&raw)?;
+    let mut item = load(&a, id).await?;
+    if !item.text_stored && a.item_text(id).is_none() && item.resolution.is_none() {
+        item.question = live_question(&state, &a, &item).await;
+    }
+    Ok(Json(item))
+}
+
+/// The online session `session_id` and a quiet peek of it; `None` when it is not online or the
+/// peek fails.
+async fn peek_session(state: &Shared, session_id: &str) -> Option<(FleetSession, Peek)> {
+    let s = state
+        .snapshot()
+        .sessions
+        .into_iter()
+        .find(|s| s.info.session_id == session_id)?;
+    let command = Command::Peek {
+        session_id: session_id.to_string(),
+        tools: None,
+    };
+    match state
+        .call_quietly(&s.machine, command, state.settings.command_wait)
+        .await
+    {
+        Ok(r) if r.ok => r.peek.map(|p| (s, p)),
+        _ => None,
+    }
+}
+
+/// The session's own question now, from a quiet peek of its machine. None when the session is
+/// not online, is `off` (never read), the peek fails, or the session has moved on from the
+/// item's stall (its question now is not this item's).
+async fn live_question(state: &Shared, a: &Arc<Assistant>, item: &Item) -> Option<String> {
+    let snap = state.snapshot();
+    let s = snap
+        .sessions
+        .iter()
+        .find(|s| s.info.session_id == item.session_id)?
+        .clone();
+    let a2 = a.clone();
+    let (level, _) = tokio::task::spawn_blocking(move || a2.setting_for(&s, &snap))
+        .await
+        .ok()?;
+    if level == Level::Off {
+        return None;
+    }
+    let Some((s, peek)) = peek_session(state, &item.session_id).await else {
+        tracing::debug!(item = item.id, "assistant: live question unavailable");
+        return None;
+    };
+    if stall::fingerprint_for(&s, &peek, item.stall) != item.fingerprint {
+        tracing::debug!(
+            item = item.id,
+            "assistant: session moved on; no live question"
+        );
+        return None;
+    }
+    own_question(&s, &peek, item.stall)
+}
+
+// ---- POST /fleet/v1/assistant/items/{id}/answer ----
+
+#[derive(Deserialize)]
+struct AnswerRequest {
+    text: String,
+    /// Send even though the session has moved on from the item's stall.
+    #[serde(default)]
+    force: bool,
+}
+
+/// Send the owner's own words to the session, then resolve the item `Answered` (first wins).
+/// Only while the session still stands at the item's stall (its fingerprint), unless `force`.
+/// When the item has a reply the assistant would have sent or suggested, a compare runs in the
+/// background and records whether the two matched. A failed send leaves the item open.
+async fn answer(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+    body: Bytes,
+) -> Result<Json<Item>, ApiError> {
+    let a = view(&state, &headers)?;
+    let id = item_id(&raw)?;
+    let req: AnswerRequest = json_body(&body, r#"{"text": "your answer"}"#)?;
+    not_blank(&req.text, "an answer")?;
+    let claim = Claim::take(&a, id)?;
+    let item = load(&a, id).await?;
+    if item.resolution.is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "that item is already resolved",
+        ));
+    }
+    let (machine, policy, _) = holder(&state, &a, &item.session_id)?;
+    if !req.force {
+        let fresh = peek_session(&state, &item.session_id)
+            .await
+            .map(|(s, p)| stall::fingerprint_for(&s, &p, item.stall) == item.fingerprint);
+        match fresh {
+            Some(true) => {}
+            Some(false) => {
+                tracing::info!(item = id, "assistant: answer refused, session moved on");
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "the session has moved on: send with \"force\": true to answer anyway",
+                ));
+            }
+            None => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "couldn't check the session before sending: send with \"force\": true \
+                     to answer anyway",
+                ))
+            }
+        }
+    }
+    // Its own task, so a view that disconnects mid-send can't leave a delivered reply
+    // unrecorded. The claim goes with it.
+    let task = tokio::spawn(deliver_answer(
+        state.clone(),
+        a.clone(),
+        item,
+        machine,
+        policy,
+        req.text,
+        claim,
+    ));
+    match task.await {
+        Ok(r) => r.map(Json),
+        Err(_) => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the answer failed",
+        )),
+    }
+}
+
+/// Send the answer and record it; the compare starts in the background.
+async fn deliver_answer(
+    state: Shared,
+    a: Arc<Assistant>,
+    item: Item,
+    machine: String,
+    policy: ProfilePolicy,
+    text: String,
+    _claim: Claim,
+) -> Result<Item, ApiError> {
+    let id = item.id;
+    // Marked before sending, so the loop's check before its own send sees the owner's reply
+    // while it is in flight. A failed send only holds the assistant back for a while.
+    a.owner_replied(&item.session_id, now_ms());
+    send_reply(&state, &machine, &item.session_id, text.clone()).await?;
+    let now = now_ms();
+    let entry = owner_entry(&item, "answered", format!("You answered: {text}"), now);
+    let owner_text = text.clone();
+    let resolved = db(&a, move |st| {
+        let mut resolved = st.resolve_open(id, Resolution::Answered, now)?;
+        if !resolved
+            && st
+                .item(id)?
+                .is_some_and(|i| i.resolution == Some(Resolution::ResolvedWithoutYou))
+        {
+            // The sweep saw the session move on (our reply) and closed it first.
+            st.resolve(id, Resolution::Answered, now)?;
+            resolved = true;
+        }
+        if resolved {
+            st.set_owner_text(id, &owner_text)?;
+            st.log(&entry)?;
+        }
+        Ok(resolved)
+    })
+    .await?;
+    tracing::info!(item = id, resolved, "assistant: owner answered");
+    changed(&state, &a);
+    let compares = matches!(
+        item.kind,
+        ItemKind::WouldReply | ItemKind::Held | ItemKind::WouldHold
+    );
+    if let (true, true, Some(would)) = (
+        resolved,
+        compares,
+        item.reply.clone().filter(|r| !r.trim().is_empty()),
+    ) {
+        tokio::spawn(compare(
+            state.clone(),
+            a.clone(),
+            item.clone(),
+            policy,
+            text,
+            would,
+        ));
+    }
+    load(&a, id).await
+}
+
+/// Whether the owner's answer matches what the assistant would have said, recorded as the item's
+/// outcome. Runs only on the machine holding the session, whose agent runs it in the session's
+/// own profile; skipped (no outcome) when the item has no question, when that machine is
+/// offline or can't judge, or when the profile's budget is paused.
+async fn compare(
+    state: Shared,
+    a: Arc<Assistant>,
+    item: Item,
+    policy: ProfilePolicy,
+    owner_text: String,
+    would_text: String,
+) {
+    let id = item.id;
+    // A no-store item after a restart has no question left: nothing to weigh the answers by.
+    let Some(question) = item.question.clone().filter(|q| !q.trim().is_empty()) else {
+        tracing::info!(item = id, "assistant: compare skipped, no question");
+        return;
+    };
+    let Some(machine) = state.registry().holder(&item.session_id, Instant::now()) else {
+        tracing::info!(item = id, "assistant: compare skipped, session offline");
+        return;
+    };
+    let now = OffsetDateTime::now_utc();
+    {
+        let mut budgets = a.budgets().lock().await;
+        let budget = budgets.for_profile(&policy);
+        if let Allowance::Paused { why } = budget.check(now) {
+            tracing::info!(item = id, why = %why, "assistant: compare skipped");
+            return;
+        }
+        budget.ran(now);
+    }
+    let timeout = a.cfg().judge_timeout;
+    let command = Command::Compare {
+        session_id: item.session_id.clone(),
+        question,
+        owner_text,
+        would_text,
+        model: policy.model_for(item.care).map(str::to_owned),
+        timeout_secs: Some(u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX)),
+    };
+    let result = state.call(&machine, command, timeout + JUDGE_SLACK).await;
+    if let Err(CallError::Enqueue(_)) = &result {
+        // Never queued, so never run: the run goes back to the budget.
+        a.budgets().lock().await.for_profile(&policy).refund(now);
+    }
+    let outcome = match result {
+        Ok(r) if r.ok => r.compare.map(|c| {
+            if c.matched {
+                Outcome::Matched
+            } else {
+                Outcome::Differed
+            }
+        }),
+        _ => None,
+    };
+    let Some(outcome) = outcome else {
+        tracing::info!(item = id, "assistant: compare gave no verdict");
+        return;
+    };
+    match db(&a, move |st| st.set_outcome(id, outcome)).await {
+        Ok(()) => {
+            tracing::info!(item = id, outcome = ?outcome, "assistant: compared");
+            changed(&state, &a);
+        }
+        Err(_) => tracing::warn!(item = id, "assistant: compare outcome not stored"),
+    }
+}
+
+// ---- undo, wrong, dismiss ----
+
+/// A reply the assistant sent (handled or guessed): what undo and wrong apply to.
+fn sent(item: &Item) -> Result<(), ApiError> {
+    if matches!(item.kind, ItemKind::Handled | ItemKind::Guessed) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "only a reply the assistant sent can be undone or called wrong",
+        ))
+    }
+}
+
+/// What the session is asked when the owner undoes the assistant's reply. It quotes the reply
+/// only when its text is known.
+fn undo_text(reply: Option<&str>) -> String {
+    const ASK: &str = "Please undo the last step you took on my behalf";
+    const THEN: &str = "Revert what it asked for, then wait for me.";
+    match reply.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => {
+            format!("{ASK}: my assistant answered \"{r}\" for me, and I don't want that. {THEN}")
+        }
+        None => format!("{ASK}: my assistant answered for me, and I don't want that. {THEN}"),
+    }
+}
+
+/// `409` for a reply undone already: a second undo would revert the session's own revert, and
+/// "wrong" must not hide that it was undone.
+fn undone_already(item: &Item) -> Result<(), ApiError> {
+    if item.outcome == Some(Outcome::Undone) || item.resolution == Some(Resolution::Undone) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "that reply is undone already",
+        ));
+    }
+    Ok(())
+}
+
+/// Ask the session to revert what the item's reply asked for; outcome and resolution `Undone`
+/// (whatever its resolution was, unless undone already). A failed send changes nothing.
+async fn undo(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<Json<Item>, ApiError> {
+    let a = view(&state, &headers)?;
+    let id = item_id(&raw)?;
+    let _claim = Claim::take(&a, id)?;
+    let item = load(&a, id).await?;
+    sent(&item)?;
+    undone_already(&item)?;
+    let (machine, _, _) = holder(&state, &a, &item.session_id)?;
+    a.owner_replied(&item.session_id, now_ms());
+    send_reply(
+        &state,
+        &machine,
+        &item.session_id,
+        undo_text(item.reply.as_deref()),
+    )
+    .await?;
+    let now = now_ms();
+    let entry = owner_entry(&item, "undone", "You undid my reply".into(), now);
+    db(&a, move |st| {
+        st.resolve(id, Resolution::Undone, now)?;
+        st.log(&entry)
+    })
+    .await?;
+    tracing::info!(item = id, "assistant: owner undid a reply");
+    changed(&state, &a);
+    Ok(Json(load(&a, id).await?))
+}
+
+#[derive(Deserialize, Default)]
+struct WrongRequest {
+    #[serde(default)]
+    text: Option<String>,
+}
+
+/// The owner says the assistant's reply was wrong: outcome `Wrong`; `409` once it is undone (the
+/// outcome stays `Undone`). Their text, when given, is kept and logged only for a profile that
+/// stores text.
+async fn wrong(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+    body: Bytes,
+) -> Result<Json<Item>, ApiError> {
+    let a = view(&state, &headers)?;
+    let id = item_id(&raw)?;
+    let req: WrongRequest = if body.is_empty() {
+        WrongRequest::default()
+    } else {
+        json_body(&body, r#"{"text": "what was wrong (optional)"}"#)?
+    };
+    let item = load(&a, id).await?;
+    sent(&item)?;
+    undone_already(&item)?;
+    let text = req.text.filter(|t| !t.trim().is_empty());
+    let line = match &text {
+        Some(t) => format!("That was wrong: {t}"),
+        None => "That was wrong".into(),
+    };
+    let entry = owner_entry(&item, "wrong", line, now_ms());
+    let keep = item.text_stored;
+    db(&a, move |st| {
+        st.set_outcome(id, Outcome::Wrong)?;
+        if let (true, Some(t)) = (keep, &text) {
+            st.set_owner_text(id, t)?;
+        }
+        st.log(&entry)
+    })
+    .await?;
+    tracing::info!(item = id, "assistant: owner called a reply wrong");
+    changed(&state, &a);
+    Ok(Json(load(&a, id).await?))
+}
+
+/// Resolve the item `Dismissed`; `409` when it was resolved already (first wins).
+async fn dismiss(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<Json<Item>, ApiError> {
+    let a = view(&state, &headers)?;
+    let id = item_id(&raw)?;
+    let item = load(&a, id).await?;
+    let now = now_ms();
+    let entry = owner_entry(&item, "dismissed", "You dismissed this".into(), now);
+    let dismissed = db(&a, move |st| {
+        let done = st.resolve_open(id, Resolution::Dismissed, now)?;
+        if done {
+            st.log(&entry)?;
+        }
+        Ok(done)
+    })
+    .await?;
+    if !dismissed {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "that item is already resolved",
+        ));
+    }
+    tracing::info!(item = id, "assistant: owner dismissed an item");
+    changed(&state, &a);
+    Ok(Json(load(&a, id).await?))
+}
+
+// ---- GET /fleet/v1/assistant/projects ----
+
+#[derive(Deserialize)]
+struct ProfileQuery {
+    profile: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ProjectView {
+    profile: String,
+    project: String,
+    /// The project's own level (capped by the profile's `max_level`, not by the pause) and
+    /// care.
+    level: Level,
+    care: Care,
+    /// The project has a level of its own (not the profile's default).
+    explicit: bool,
+    /// That level of its own as stored, which may be above the cap; absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stored_level: Option<Level>,
+    /// The profile's cap.
+    max_level: Level,
+    /// The track record over the last 14 days.
+    figures: Figures,
+    suggestion: Option<Suggestion>,
+    /// Its sessions online now.
+    sessions: u32,
+}
+
+/// Every project with a session online or a setting, per profile.
+async fn projects(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<ProfileQuery>,
+) -> Result<Json<Vec<ProjectView>>, ApiError> {
+    let a = view(&state, &headers)?;
+    let filter = filter_of(q.profile);
+    let snap = state.snapshot();
+    let a2 = a.clone();
+    let out = tokio::task::spawn_blocking(move || project_views(&a2, &snap, &filter))
+        .await
+        .map_err(|_| store_failed())?;
+    match out {
+        Ok(v) => Ok(Json(v)),
+        Err(e) => {
+            tracing::warn!(error = %e, "assistant route: store failed");
+            Err(store_failed())
+        }
+    }
+}
+
+/// Blocking: reads the settings and figures.
+fn project_views(
+    a: &Assistant,
+    snap: &Snapshot,
+    filter: &Option<String>,
+) -> anyhow::Result<Vec<ProjectView>> {
+    let mut seen: BTreeMap<(String, String), (ProfilePolicy, u32)> = BTreeMap::new();
+    for s in &snap.sessions {
+        if s.info.project.is_empty() {
+            continue;
+        }
+        let policy = a.policy_for(s, snap);
+        seen.entry((policy.profile.clone(), s.info.project.clone()))
+            .or_insert((policy, 0))
+            .1 += 1;
+    }
+    let settings: HashMap<Scope, Setting> = a.store().settings()?.into_iter().collect();
+    for scope in settings.keys() {
+        if let Scope::Project { profile, project } = scope {
+            seen.entry((profile.clone(), project.clone()))
+                .or_insert_with(|| (profile_policy(a, snap, profile), 0));
+        }
+    }
+    let since = now_ms().saturating_sub(SUGGEST_DAYS * DAY_MS);
+    seen.into_iter()
+        .filter(|((profile, _), _)| kept(filter, profile))
+        .map(|((profile, project), (policy, sessions))| {
+            let setting = settings.get(&Scope::Project {
+                profile: profile.clone(),
+                project: project.clone(),
+            });
+            let (level, care) = levels::resolve(None, setting, &policy, false);
+            let figures = a.store().figures(&profile, &project, since)?;
+            let suggestion = levels::suggest(level, &figures)
+                .filter(|s| !matches!(s, Suggestion::Raise(to) if *to > policy.max_level));
+            Ok(ProjectView {
+                profile,
+                project,
+                level,
+                care,
+                explicit: setting.is_some_and(|s| s.level.is_some()),
+                stored_level: setting.and_then(|s| s.level),
+                max_level: policy.max_level,
+                figures,
+                suggestion,
+                sessions,
+            })
+        })
+        .collect()
+}
+
+// ---- PUT /fleet/v1/assistant/settings ----
+
+/// A field that may be absent (unchanged), `null` (cleared) or a value.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+struct SettingsRequest {
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    level: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    care: Option<Option<String>>,
+}
+
+#[derive(Serialize)]
+struct SettingView {
+    level: Option<Level>,
+    care: Option<Care>,
+    /// The level in effect now (for a project, its sessions without one of their own): the
+    /// stored one, or the default, under the profile's cap and, for a session, the pause.
+    effective: Level,
+    max_level: Level,
+}
+
+fn parse<T: serde::de::DeserializeOwned>(
+    v: Option<Option<String>>,
+    what: &str,
+    names: &str,
+) -> Result<Option<Option<T>>, ApiError> {
+    match v {
+        None => Ok(None),
+        Some(None) => Ok(Some(None)),
+        Some(Some(s)) => serde_json::from_value(Value::String(s.clone()))
+            .map(|t| Some(Some(t)))
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown {what} {s:?}: use {names}"),
+                )
+            }),
+    }
+}
+
+/// Set (or with `null`, clear) the level and care of a project (`profile` + `project`; profile
+/// `default` when absent) or of a session. A level above the profile's `max_level` is stored as
+/// asked and capped when resolved.
+async fn put_settings(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<SettingView>, ApiError> {
+    let a = view(&state, &headers)?;
+    let shape = r#"{"profile": "default", "project": "o/repo", "level": "safe", "care": "normal"}"#;
+    let req: SettingsRequest = json_body(&body, shape)?;
+    let level: Option<Option<Level>> = parse(
+        req.level,
+        "level",
+        "off, watch, shadow, safe, autopilot or null",
+    )?;
+    let care: Option<Option<Care>> = parse(req.care, "care", "strict, normal, relaxed or null")?;
+    if level.is_none() && care.is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "nothing to set: give a level or a care",
+        ));
+    }
+    let nonblank = |s: &String| !s.trim().is_empty();
+    let snap = state.snapshot();
+    let (scope, profile, project, session_id, policy, session) = match (
+        req.project.filter(nonblank),
+        req.session_id.filter(nonblank),
+    ) {
+        (Some(project), None) => {
+            let profile = req
+                .profile
+                .filter(nonblank)
+                .unwrap_or_else(|| "default".into());
+            let policy = profile_policy(&a, &snap, &profile);
+            let scope = Scope::Project {
+                profile: profile.clone(),
+                project: project.clone(),
+            };
+            (scope, profile, project, None, policy, None)
+        }
+        (None, Some(sid)) => {
+            let s = snap
+                .sessions
+                .iter()
+                .find(|s| s.info.session_id == sid)
+                .ok_or_else(|| {
+                    ApiError::new(StatusCode::NOT_FOUND, "no online machine has that session")
+                })?;
+            let policy = a.policy_for(s, &snap);
+            let project = s.info.project.clone();
+            (
+                Scope::Session(sid.clone()),
+                policy.profile.clone(),
+                project,
+                Some(sid),
+                policy,
+                Some(s.clone()),
+            )
+        }
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "this needs a project or a session_id (not both)",
+            ))
+        }
+    };
+    let now = now_ms();
+    let kind = if session_id.is_some() {
+        "session"
+    } else {
+        "project"
+    };
+    let name = |v: Option<&'static str>| v.unwrap_or("default");
+    let profile_log = profile.clone();
+    let store_text = policy.store_text;
+    let max_level = policy.max_level;
+    let stored = db(&a, move |st| {
+        let old = st.setting(&scope)?;
+        let new = Setting {
+            level: level.unwrap_or(old.and_then(|o| o.level)),
+            care: care.unwrap_or(old.and_then(|o| o.care)),
+            set_at: now,
+        };
+        st.set(&scope, &new)?;
+        let target = session_id.as_deref().unwrap_or(&project);
+        st.log(&ActivityEntry {
+            at: now,
+            profile,
+            session_id: session_id.clone(),
+            project: Some(project.clone()),
+            kind: "setting".into(),
+            text: format!(
+                "{target}: level {}, care {}",
+                name(new.level.map(Level::as_str)),
+                name(new.care.map(Care::as_str)),
+            ),
+            item_id: None,
+            by_owner: true,
+            text_stored: store_text,
+        })?;
+        Ok(new)
+    })
+    .await?;
+    tracing::info!(
+        scope = kind,
+        profile = %profile_log,
+        level = stored.level.map(Level::as_str),
+        care = stored.care.map(Care::as_str),
+        "assistant: setting changed"
+    );
+    changed(&state, &a);
+    let effective = match session {
+        // As the loop resolves it: its own setting, else its project's, the cap, the pause.
+        Some(s) => {
+            let (a2, snap2) = (a.clone(), snap.clone());
+            tokio::task::spawn_blocking(move || a2.setting_for(&s, &snap2).0)
+                .await
+                .map_err(|_| store_failed())?
+        }
+        None => levels::resolve(None, Some(&stored), &policy, false).0,
+    };
+    Ok(Json(SettingView {
+        level: stored.level,
+        care: stored.care,
+        effective,
+        max_level,
+    }))
+}
+
+// ---- pause, activity, driving ----
+
+#[derive(Deserialize)]
+struct PauseRequest {
+    paused: bool,
+}
+
+/// The global pause: every level capped at `shadow` while on.
+async fn pause(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let a = view(&state, &headers)?;
+    let req: PauseRequest = json_body(&body, r#"{"paused": true}"#)?;
+    let paused = req.paused;
+    db(&a, move |st| st.set_paused(paused)).await?;
+    a.note_paused(paused);
+    tracing::info!(paused, "assistant: pause changed");
+    changed(&state, &a);
+    Ok(Json(json!({ "paused": paused })))
+}
+
+#[derive(Deserialize)]
+struct ActivityQuery {
+    limit: Option<usize>,
+    session: Option<String>,
+    profile: Option<String>,
+}
+
+/// The newest activity entries, newest first; only a session's or a profile's when asked.
+async fn activity(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<ActivityQuery>,
+) -> Result<Json<Vec<ActivityEntry>>, ApiError> {
+    let a = view(&state, &headers)?;
+    let limit = q.limit.unwrap_or(ACTIVITY_DEFAULT).clamp(1, ACTIVITY_MAX);
+    let session = q.session.filter(|s| !s.trim().is_empty());
+    let profile = filter_of(q.profile);
+    let entries = db(&a, move |st| {
+        st.activity(limit, session.as_deref(), profile.as_deref())
+    })
+    .await?;
+    Ok(Json(entries))
+}
+
+#[derive(Deserialize)]
+struct DrivingRequest {
+    driving: bool,
+}
+
+/// The owner takes a session over (the assistant leaves it alone) or hands it back.
+async fn driving(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let a = view(&state, &headers)?;
+    let req: DrivingRequest = json_body(&body, r#"{"driving": true}"#)?;
+    let (_, policy, project) = holder(&state, &a, &session_id)?;
+    let on = req.driving;
+    let sid = session_id.clone();
+    let now = now_ms();
+    let entry = ActivityEntry {
+        at: now,
+        profile: policy.profile,
+        session_id: Some(session_id.clone()),
+        project: Some(project),
+        kind: "driving".into(),
+        text: if on {
+            "You took this session over".into()
+        } else {
+            "You handed this session back".into()
+        },
+        item_id: None,
+        by_owner: true,
+        text_stored: policy.store_text,
+    };
+    let now_on = db(&a, move |st| {
+        st.set_driving(&sid, on)?;
+        st.log(&entry)?;
+        st.driving(&sid)
+    })
+    .await?;
+    tracing::info!(session = %session_id, driving = now_on, "assistant: driving changed");
+    changed(&state, &a);
+    Ok(Json(json!({ "driving": now_on })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path as FsPath;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use pooltime_plugin::{OpenQuestion, Peek, Question};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    use crate::config::{AssistantCfg, Care, Level, ProfileCfg};
+    use crate::fleet::proto::{
+        capability, Command, CommandResult, CompareVerdict, MachineReport, ProfileInfo,
+        SessionInfo, SessionState, StallKind, PROTOCOL_VERSION, VERSION_HEADER,
+    };
+    use crate::fleet::server::assistant::store::{
+        Item, ItemKind, Outcome, Resolution, Scope, Setting,
+    };
+    use crate::fleet::server::assistant::ItemText;
+    use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
+    use crate::fleet::server::{FleetState, Settings};
+    use crate::util::now_ms;
+
+    const ALL: &[&str] = &[
+        capability::PEEK,
+        capability::REPLY,
+        capability::JUDGE,
+        capability::STOP,
+    ];
+
+    fn on() -> AssistantCfg {
+        AssistantCfg {
+            enabled: true,
+            ..AssistantCfg::default()
+        }
+    }
+
+    /// `on()` with the work profile's cap raised to `max`.
+    fn work_raised(max: Level) -> AssistantCfg {
+        let mut cfg = on();
+        cfg.profiles.insert(
+            "claude-work".into(),
+            ProfileCfg {
+                max_level: Some(max),
+                ..ProfileCfg::default()
+            },
+        );
+        cfg
+    }
+
+    fn fleet_with(
+        dir: &FsPath,
+        cfg: AssistantCfg,
+        change: impl FnOnce(&mut Settings),
+    ) -> Arc<FleetState> {
+        let auth = FleetAuth::open(&dir.join("fleet.db")).unwrap();
+        let mut settings = Settings {
+            stale_after: Duration::from_secs(3600),
+            assistant: cfg,
+            assistant_dir: Some(dir.join("assistant")),
+            ..Settings::default()
+        };
+        change(&mut settings);
+        FleetState::new(auth, settings)
+    }
+
+    fn fleet(dir: &FsPath, cfg: AssistantCfg) -> Arc<FleetState> {
+        fleet_with(dir, cfg, |_| {})
+    }
+
+    fn a(state: &FleetState) -> &Arc<Assistant> {
+        state.assistant.as_ref().expect("assistant on")
+    }
+
+    /// A token of `role` for `name`, through a join code as a real client gets one.
+    fn token(state: &FleetState, role: Role, name: &str) -> String {
+        let code = state
+            .auth
+            .create_join_code(
+                role,
+                name,
+                JOIN_TTL,
+                "https://fleet.example",
+                CodeTrust::System,
+            )
+            .unwrap();
+        let code = JoinCode::decode(&code).unwrap().code;
+        state.auth.redeem(&code).unwrap().0
+    }
+
+    /// One request through the whole router; the status and the JSON body (`Null` when empty).
+    async fn send(
+        state: &Arc<FleetState>,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .header("authorization", format!("Bearer {token}"));
+        let body = match body {
+            Some(v) => {
+                b = b.header("content-type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let resp = crate::fleet::server::router(state.clone())
+            .oneshot(b.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+        };
+        (status, v)
+    }
+
+    fn profile(id: &str, pooled: bool) -> ProfileInfo {
+        ProfileInfo {
+            id: id.into(),
+            label: id.into(),
+            default: id == "default",
+            pooled,
+            ..ProfileInfo::default()
+        }
+    }
+
+    fn session(
+        id: &str,
+        profile: &str,
+        project: &str,
+        state: SessionState,
+        needs: Option<&str>,
+    ) -> SessionInfo {
+        SessionInfo {
+            session_id: id.into(),
+            name: format!("{id} work"),
+            project: project.into(),
+            state,
+            needs: needs.map(Into::into),
+            profile: Some(profile.into()),
+            ..SessionInfo::default()
+        }
+    }
+
+    fn blocked(id: &str, profile: &str, project: &str) -> SessionInfo {
+        session(
+            id,
+            profile,
+            project,
+            SessionState::Blocked,
+            Some("Which region?"),
+        )
+    }
+
+    fn working(id: &str, profile: &str, project: &str) -> SessionInfo {
+        session(id, profile, project, SessionState::Working, None)
+    }
+
+    fn machine_report(
+        machine: &str,
+        caps: &[&str],
+        profiles: Vec<ProfileInfo>,
+        sessions: Vec<SessionInfo>,
+    ) -> MachineReport {
+        MachineReport {
+            machine: machine.into(),
+            capabilities: caps.iter().map(|c| c.to_string()).collect(),
+            profiles,
+            sessions,
+            ..MachineReport::default()
+        }
+    }
+
+    fn report_at(
+        state: &FleetState,
+        machine: &str,
+        profiles: Vec<ProfileInfo>,
+        sessions: Vec<SessionInfo>,
+        at: Instant,
+    ) {
+        state.registry().report(
+            machine,
+            machine_report(machine, ALL, profiles, sessions),
+            at,
+        );
+    }
+
+    fn report(
+        state: &FleetState,
+        machine: &str,
+        profiles: Vec<ProfileInfo>,
+        sessions: Vec<SessionInfo>,
+    ) {
+        report_at(state, machine, profiles, sessions, Instant::now());
+    }
+
+    /// Machine `m1` with the pooled `default` profile and `sessions`.
+    fn report_default(state: &FleetState, sessions: Vec<SessionInfo>) {
+        report(state, "m1", vec![profile("default", true)], sessions);
+    }
+
+    fn item(profile: &str, sid: &str, kind: ItemKind, reply: Option<&str>, stored: bool) -> Item {
+        Item {
+            id: 0,
+            profile: profile.into(),
+            text_stored: stored,
+            session_id: sid.into(),
+            machine: "m1".into(),
+            project: "o/homelab".into(),
+            name: "fix login".into(),
+            level: Level::Shadow,
+            care: Care::Normal,
+            kind,
+            stall: StallKind::Question,
+            question: Some("Which region?".into()),
+            steps: vec![],
+            suggested_answers: vec!["Region A".into(), "Region B".into()],
+            reply: reply.map(Into::into),
+            reason: "the owner picked B last time".into(),
+            precedent: None,
+            confidence: None,
+            always_ask: false,
+            decision_key: None,
+            fingerprint: format!("fp-{sid}-{kind:?}-{}", reply.unwrap_or("-")),
+            created_at: now_ms(),
+            resolved_at: None,
+            resolution: None,
+            owner_text: None,
+            outcome: None,
+        }
+    }
+
+    /// What the fake agents' peeks show by default: the stall the items below were made for.
+    fn the_peek() -> Peek {
+        Peek {
+            said: vec!["Which region?".into()],
+            transcript: true,
+            ..Peek::default()
+        }
+    }
+
+    fn peeked(peek: Peek) -> CommandResult {
+        CommandResult {
+            ok: true,
+            peek: Some(peek),
+            ..CommandResult::default()
+        }
+    }
+
+    /// Store `item`, fingerprinted as its session stands under `peek` (when the session is
+    /// online), as the loop would have.
+    fn insert_for(state: &FleetState, item: &Item, peek: &Peek) -> i64 {
+        let mut item = item.clone();
+        if let Some(s) = state
+            .snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.info.session_id == item.session_id)
+        {
+            item.fingerprint = stall::fingerprint_for(s, peek, item.stall);
+        }
+        a(state).store().insert_item(&item).unwrap()
+    }
+
+    /// [`insert_for`] at [`the_peek`].
+    fn insert(state: &FleetState, item: &Item) -> i64 {
+        insert_for(state, item, &the_peek())
+    }
+
+    fn stored(state: &FleetState, id: i64) -> Item {
+        a(state).store().item(id).unwrap().unwrap()
+    }
+
+    /// A machine's agent: takes its queued commands, logs them and answers from `answer`.
+    struct Fake {
+        log: Arc<Mutex<Vec<Command>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl Fake {
+        fn commands(&self) -> Vec<Command> {
+            self.log.lock().unwrap().clone()
+        }
+        fn replies(&self) -> Vec<(String, String)> {
+            self.commands()
+                .into_iter()
+                .filter_map(|c| match c {
+                    Command::Reply {
+                        session_id, text, ..
+                    } => Some((session_id, text)),
+                    _ => None,
+                })
+                .collect()
+        }
+        fn compares(&self) -> Vec<Command> {
+            self.commands()
+                .into_iter()
+                .filter(|c| matches!(c, Command::Compare { .. }))
+                .collect()
+        }
+        fn peeks(&self) -> usize {
+            self.commands()
+                .iter()
+                .filter(|c| matches!(c, Command::Peek { .. }))
+                .count()
+        }
+    }
+
+    /// An answer the fake never sends: the command times out.
+    const SILENT: &str = "(the fake stays silent)";
+
+    fn fake(
+        state: &Arc<FleetState>,
+        machine: &str,
+        answer: impl Fn(&Command) -> CommandResult + Send + Sync + 'static,
+    ) -> Fake {
+        let log: Arc<Mutex<Vec<Command>>> = Arc::default();
+        let (st, m, l) = (state.clone(), machine.to_string(), log.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let cmds = st.registry().take_commands(&m);
+                for q in cmds {
+                    l.lock().unwrap().push(q.command.clone());
+                    let r = answer(&q.command);
+                    if r.error.as_deref() != Some(SILENT) {
+                        st.registry().complete(&m, &q.id, r, Instant::now());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        Fake { log, task }
+    }
+
+    fn ok() -> CommandResult {
+        CommandResult {
+            ok: true,
+            ..CommandResult::default()
+        }
+    }
+
+    fn compared(matched: bool) -> CommandResult {
+        CommandResult {
+            ok: true,
+            compare: Some(CompareVerdict {
+                matched,
+                reason: "same region".into(),
+            }),
+            ..CommandResult::default()
+        }
+    }
+
+    /// Peeks show [`the_peek`], replies succeed, compares say `matched`, the rest succeed.
+    fn agent(matched: bool) -> impl Fn(&Command) -> CommandResult + Send + Sync + 'static {
+        move |c| match c {
+            Command::Peek { .. } => peeked(the_peek()),
+            Command::Compare { .. } => compared(matched),
+            _ => ok(),
+        }
+    }
+
+    /// Wait (up to 5 s) for `cond`.
+    async fn until(what: &str, cond: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// No stored file under `dir` holds `needle`.
+    fn assert_nowhere(dir: &FsPath, needle: &str) {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(p) = stack.pop() {
+            if p.is_dir() {
+                for e in std::fs::read_dir(&p).unwrap() {
+                    stack.push(e.unwrap().path());
+                }
+            } else {
+                let bytes = std::fs::read(&p).unwrap();
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                    "{needle} found in {}",
+                    p.display()
+                );
+            }
+        }
+    }
+
+    fn ids(v: &Value) -> Vec<i64> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_i64().unwrap())
+            .collect()
+    }
+
+    fn set_project(state: &FleetState, profile: &str, project: &str, l: Level, c: Care) {
+        a(state)
+            .store()
+            .set(
+                &Scope::Project {
+                    profile: profile.into(),
+                    project: project.into(),
+                },
+                &Setting {
+                    level: Some(l),
+                    care: Some(c),
+                    set_at: 1,
+                },
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn off_answers_404_and_report_stays_204() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), AssistantCfg::default());
+        assert!(state.assistant.is_none());
+        let view = token(&state, Role::View, "phone");
+        let calls: [(&str, &str, Option<Value>); 11] = [
+            ("GET", "/fleet/v1/assistant", None),
+            ("GET", "/fleet/v1/assistant/items/1", None),
+            (
+                "POST",
+                "/fleet/v1/assistant/items/1/answer",
+                Some(json!({"text": "B"})),
+            ),
+            ("POST", "/fleet/v1/assistant/items/1/undo", None),
+            ("POST", "/fleet/v1/assistant/items/1/wrong", None),
+            ("POST", "/fleet/v1/assistant/items/1/dismiss", None),
+            ("GET", "/fleet/v1/assistant/projects", None),
+            (
+                "PUT",
+                "/fleet/v1/assistant/settings",
+                Some(json!({"project": "o/homelab", "level": "safe"})),
+            ),
+            (
+                "POST",
+                "/fleet/v1/assistant/pause",
+                Some(json!({"paused": true})),
+            ),
+            ("GET", "/fleet/v1/assistant/activity", None),
+            (
+                "POST",
+                "/fleet/v1/assistant/sessions/s1/driving",
+                Some(json!({"driving": true})),
+            ),
+        ];
+        for (method, path, body) in calls {
+            let (status, v) = send(&state, method, path, &view, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert_eq!(v["error"], "the assistant is off", "{method} {path}");
+        }
+        let m = token(&state, Role::Machine, "m1");
+        let r = machine_report("m1", ALL, vec![profile("default", true)], vec![]);
+        let (status, v) = send(
+            &state,
+            "POST",
+            "/fleet/v1/report",
+            &m,
+            Some(serde_json::to_value(&r).unwrap()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(v, Value::Null, "no body, exactly as before");
+        assert!(!d.path().join("assistant").exists());
+    }
+
+    #[tokio::test]
+    async fn report_answer_lists_this_machines_settings() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        set_project(&state, "default", "o/homelab", Level::Shadow, Care::Strict);
+        // Another machine's session in the same project: not this machine's business.
+        report(
+            &state,
+            "m2",
+            vec![profile("default", true)],
+            vec![working("s2", "default", "o/homelab")],
+        );
+        let m = token(&state, Role::Machine, "m1");
+        let r = machine_report(
+            "m1",
+            ALL,
+            vec![profile("default", true)],
+            vec![working("s1", "default", "o/homelab")],
+        );
+        let (status, v) = send(
+            &state,
+            "POST",
+            "/fleet/v1/report",
+            &m,
+            Some(serde_json::to_value(&r).unwrap()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            v,
+            json!({"assistant": {
+                "needs_you": {"default": 0},
+                "paused": false,
+                "sessions": {"s1": {"level": "shadow", "care": "strict"}}
+            }})
+        );
+    }
+
+    #[tokio::test]
+    async fn lists_needs_you_to_check_and_handled() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        // s1 waits for an answer; s2 has moved on.
+        report_default(
+            &state,
+            vec![
+                blocked("s1", "default", "o/homelab"),
+                working("s2", "default", "o/homelab"),
+            ],
+        );
+        let held = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let would_hold = insert(
+            &state,
+            &item("default", "s2", ItemKind::WouldHold, None, true),
+        );
+        let waiting_would = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        let later_would = insert(
+            &state,
+            &item(
+                "default",
+                "s2",
+                ItemKind::WouldReply,
+                Some("Region A"),
+                true,
+            ),
+        );
+        let guessed = insert(
+            &state,
+            &item("default", "s2", ItemKind::Guessed, Some("Use A"), true),
+        );
+        let handled = insert(
+            &state,
+            &item("default", "s2", ItemKind::Handled, Some("Merged"), true),
+        );
+        let gone = insert(
+            &state,
+            &item("default", "s1", ItemKind::Held, Some("x"), true),
+        );
+        a(&state)
+            .store()
+            .resolve(gone, Resolution::Dismissed, now_ms())
+            .unwrap();
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["paused"], false);
+        let mut needs = ids(&v["needs_you"]);
+        needs.sort();
+        assert_eq!(needs, vec![held, would_hold, waiting_would]);
+        let mut check = ids(&v["to_check"]);
+        check.sort();
+        assert_eq!(check, vec![later_would, guessed]);
+        let mut sent = ids(&v["handled"]);
+        sent.sort();
+        assert_eq!(sent, vec![guessed, handled]);
+        assert_eq!(v["judging"], json!([]));
+        assert!(v["budgets"].is_array());
+        let rules = v["rules_paths"]["default"].as_str().unwrap();
+        assert!(rules.ends_with("assistant/rules/default.md"), "{rules}");
+        // The item carries its text.
+        let first = &v["needs_you"].as_array().unwrap()[0];
+        assert_eq!(first["question"], "Which region?");
+        // `since` leaves out older sends.
+        let (_, v) = send(
+            &state,
+            "GET",
+            &format!("/fleet/v1/assistant?since={}", now_ms() + 60_000),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(v["handled"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn settings_put_then_projects_shows_it() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(
+            &state,
+            vec![
+                working("s1", "default", "o/homelab"),
+                working("s2", "default", "o/homelab"),
+                working("s3", "default", "o/shop-app"),
+            ],
+        );
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(
+            &state,
+            "PUT",
+            "/fleet/v1/assistant/settings",
+            &view,
+            Some(json!({"project": "o/homelab", "level": "safe", "care": "relaxed"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let (status, v) = send(&state, "GET", "/fleet/v1/assistant/projects", &view, None).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let projects = v.as_array().unwrap();
+        assert_eq!(projects.len(), 2, "{v}");
+        let homelab = projects
+            .iter()
+            .find(|p| p["project"] == "o/homelab")
+            .unwrap();
+        assert_eq!(homelab["profile"], "default");
+        assert_eq!(homelab["level"], "safe");
+        assert_eq!(homelab["care"], "relaxed");
+        assert_eq!(homelab["explicit"], true);
+        assert_eq!(homelab["sessions"], 2);
+        assert_eq!(homelab["figures"]["sent"], 0);
+        assert_eq!(homelab["suggestion"], Value::Null);
+        let shop = projects
+            .iter()
+            .find(|p| p["project"] == "o/shop-app")
+            .unwrap();
+        assert_eq!(shop["level"], "watch");
+        assert_eq!(shop["care"], "normal");
+        assert_eq!(shop["explicit"], false);
+        assert_eq!(shop["sessions"], 1);
+        // Logged, by the owner.
+        let log = a(&state).store().activity(10, None, None).unwrap();
+        assert!(log.iter().any(|e| e.kind == "setting" && e.by_owner));
+        // Clearing the level goes back to the default; the care stays.
+        let (status, _) = send(
+            &state,
+            "PUT",
+            "/fleet/v1/assistant/settings",
+            &view,
+            Some(json!({"project": "o/homelab", "level": null})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, v) = send(&state, "GET", "/fleet/v1/assistant/projects", &view, None).await;
+        let homelab = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["project"] == "o/homelab")
+            .unwrap()
+            .clone();
+        assert_eq!(homelab["level"], "watch");
+        assert_eq!(homelab["explicit"], false);
+        assert_eq!(homelab["care"], "relaxed");
+        // A session override.
+        let (status, _) = send(
+            &state,
+            "PUT",
+            "/fleet/v1/assistant/settings",
+            &view,
+            Some(json!({"session_id": "s3", "level": "shadow"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            a(&state)
+                .store()
+                .setting(&Scope::Session("s3".into()))
+                .unwrap()
+                .unwrap()
+                .level,
+            Some(Level::Shadow)
+        );
+        // A project only in settings is listed too, under its profile.
+        let (status, _) = send(
+            &state,
+            "PUT",
+            "/fleet/v1/assistant/settings",
+            &view,
+            Some(json!({"profile": "default", "project": "o/idle", "care": "strict"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, v) = send(&state, "GET", "/fleet/v1/assistant/projects", &view, None).await;
+        let idle = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["project"] == "o/idle")
+            .unwrap()
+            .clone();
+        assert_eq!(idle["sessions"], 0);
+        assert_eq!(idle["care"], "strict");
+    }
+
+    #[tokio::test]
+    async fn level_above_the_profile_cap_is_stored_but_shown_capped() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), work_raised(Level::Shadow));
+        report(
+            &state,
+            "m1",
+            vec![profile("claude-work", false)],
+            vec![working("w1", "claude-work", "o/work-app")],
+        );
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "PUT",
+            "/fleet/v1/assistant/settings",
+            &view,
+            Some(json!({"profile": "claude-work", "project": "o/work-app", "level": "autopilot"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let scope = Scope::Project {
+            profile: "claude-work".into(),
+            project: "o/work-app".into(),
+        };
+        let s = a(&state).store().setting(&scope).unwrap().unwrap();
+        assert_eq!(s.level, Some(Level::Autopilot));
+        let (_, v) = send(&state, "GET", "/fleet/v1/assistant/projects", &view, None).await;
+        assert_eq!(v[0]["level"], "shadow");
+        assert_eq!(v[0]["explicit"], true);
+        // What was stored and the cap ride along, so a view steps from the stored level.
+        assert_eq!(v[0]["stored_level"], "autopilot");
+        assert_eq!(v[0]["max_level"], "shadow");
+    }
+
+    #[tokio::test]
+    async fn the_setting_answer_says_the_level_in_effect() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), work_raised(Level::Safe));
+        report(
+            &state,
+            "m1",
+            vec![profile("claude-work", false)],
+            vec![working("w1", "claude-work", "o/work-app")],
+        );
+        let view = token(&state, Role::View, "phone");
+        let put = |body: Value| {
+            send(
+                &state,
+                "PUT",
+                "/fleet/v1/assistant/settings",
+                &view,
+                Some(body),
+            )
+        };
+        let (status, v) =
+            put(json!({"profile": "claude-work", "project": "o/work-app", "level": "autopilot"}))
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&v["level"], &v["effective"], &v["max_level"]),
+            (&json!("autopilot"), &json!("safe"), &json!("safe"))
+        );
+        // A session override, and the pause, as the session resolves now.
+        a(&state).store().set_paused(true).unwrap();
+        let (_, v) = put(json!({"session_id": "w1", "level": "safe"})).await;
+        assert_eq!(
+            (&v["level"], &v["effective"], &v["max_level"]),
+            (&json!("safe"), &json!("shadow"), &json!("safe"))
+        );
+        // Cleared: the default, and what that comes to.
+        let (_, v) = put(json!({"session_id": "w1", "level": null})).await;
+        assert_eq!(
+            (&v["level"], &v["effective"]),
+            (&Value::Null, &json!("shadow"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_overview_carries_each_online_sessions_levels() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(
+            &state,
+            vec![
+                working("s1", "default", "o/homelab"),
+                working("s2", "default", "o/homelab"),
+            ],
+        );
+        let set = |scope: Scope, level: Level| {
+            a(&state)
+                .store()
+                .set(
+                    &scope,
+                    &Setting {
+                        level: Some(level),
+                        care: None,
+                        set_at: 1,
+                    },
+                )
+                .unwrap()
+        };
+        set(
+            Scope::Project {
+                profile: "default".into(),
+                project: "o/homelab".into(),
+            },
+            Level::Safe,
+        );
+        set(Scope::Session("s2".into()), Level::Watch);
+        let view = token(&state, Role::View, "phone");
+        let (_, v) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        assert_eq!(
+            v["sessions"],
+            json!({
+                "s1": {"level": "safe", "max_level": "autopilot"},
+                "s2": {"level": "watch", "stored": "watch", "max_level": "autopilot"},
+            })
+        );
+        // Filtered by profile like the rest.
+        let (_, v) = send(
+            &state,
+            "GET",
+            "/fleet/v1/assistant?profile=claude-work",
+            &view,
+            None,
+        )
+        .await;
+        assert!(v.get("sessions").is_none(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn bad_level_is_400() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![working("s1", "default", "o/homelab")]);
+        let view = token(&state, Role::View, "phone");
+        for body in [
+            json!({"project": "o/homelab", "level": "turbo"}),
+            json!({"project": "o/homelab", "care": "wild"}),
+            json!({"level": "safe"}),
+            json!({"project": "o/homelab", "session_id": "s1", "level": "safe"}),
+            json!({"project": "o/homelab"}),
+            json!({"project": "o/homelab", "level": 3}),
+        ] {
+            let (status, _) = send(
+                &state,
+                "PUT",
+                "/fleet/v1/assistant/settings",
+                &view,
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+        assert!(a(&state).store().settings().unwrap().is_empty());
+        // A session no machine has is unknown.
+        let (status, _) = send(
+            &state,
+            "PUT",
+            "/fleet/v1/assistant/settings",
+            &view,
+            Some(json!({"session_id": "nope", "level": "safe"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn pause_caps_and_resumes() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        set_project(&state, "default", "o/homelab", Level::Safe, Care::Normal);
+        report_default(&state, vec![working("s1", "default", "o/homelab")]);
+        let view = token(&state, Role::View, "phone");
+        let before = a(&state).brief().version;
+        let (status, v) = send(
+            &state,
+            "POST",
+            "/fleet/v1/assistant/pause",
+            &view,
+            Some(json!({"paused": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["paused"], true);
+        assert!(a(&state).store().paused().unwrap());
+        assert!(a(&state).brief().paused);
+        assert!(a(&state).brief().version > before);
+        assert!(state.snapshot().assistant.unwrap().paused);
+        // Agents hear the session capped at shadow.
+        let snap = state.snapshot();
+        let sum = a(&state).machine_summary("m1", &snap);
+        assert!(sum.paused);
+        assert_eq!(sum.sessions["s1"].level, Level::Shadow);
+        // The project's own level is unchanged.
+        let (_, v) = send(&state, "GET", "/fleet/v1/assistant/projects", &view, None).await;
+        assert_eq!(v[0]["level"], "safe");
+        let (_, v) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        assert_eq!(v["paused"], true);
+        let (status, _) = send(
+            &state,
+            "POST",
+            "/fleet/v1/assistant/pause",
+            &view,
+            Some(json!({"paused": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!a(&state).store().paused().unwrap());
+        assert!(!a(&state).brief().paused);
+        let snap = state.snapshot();
+        assert_eq!(
+            a(&state).machine_summary("m1", &snap).sessions["s1"].level,
+            Level::Safe
+        );
+        let (status, _) = send(
+            &state,
+            "POST",
+            "/fleet/v1/assistant/pause",
+            &view,
+            Some(json!({"pause": "yes"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn answer_sends_owner_text_resolves_and_compares() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["resolution"], "answered");
+        assert_eq!(f.replies(), vec![("s1".to_string(), "use B".to_string())]);
+        assert!(a(&state).owner_replied_at("s1").is_some());
+        let it = stored(&state, id);
+        assert_eq!(it.resolution, Some(Resolution::Answered));
+        assert_eq!(it.owner_text.as_deref(), Some("use B"));
+        until("the compare's outcome", || {
+            stored(&state, id).outcome == Some(Outcome::Matched)
+        })
+        .await;
+        match &f.compares()[..] {
+            [Command::Compare {
+                session_id,
+                question,
+                owner_text,
+                would_text,
+                model,
+                timeout_secs,
+            }] => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(question, "Which region?");
+                assert_eq!(owner_text, "use B");
+                assert_eq!(would_text, "Region B");
+                assert_eq!(model.as_deref(), Some("sonnet"));
+                assert_eq!(*timeout_secs, Some(600));
+            }
+            other => panic!("expected one compare, got {other:?}"),
+        }
+        let budgets = a(&state)
+            .budgets()
+            .lock()
+            .await
+            .views(time::OffsetDateTime::now_utc());
+        assert_eq!(budgets.len(), 1);
+        assert_eq!(budgets[0].runs_today, 1, "the compare counts");
+        let log = a(&state).store().activity(10, Some("s1"), None).unwrap();
+        assert!(log
+            .iter()
+            .any(|e| e.by_owner && e.item_id == Some(id) && e.text.contains("use B")));
+    }
+
+    #[tokio::test]
+    async fn answer_that_differs_records_differed() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        let _f = fake(&state, "m1", agent(false));
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "use A"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        until("the compare's outcome", || {
+            stored(&state, id).outcome == Some(Outcome::Differed)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn answer_without_would_reply_does_not_compare() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.replies().len(), 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(f.compares().is_empty());
+        let it = stored(&state, id);
+        assert_eq!(it.resolution, Some(Resolution::Answered));
+        assert_eq!(it.outcome, None);
+    }
+
+    #[tokio::test]
+    async fn compare_is_skipped_without_a_question() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &Item {
+                question: None,
+                ..item(
+                    "default",
+                    "s1",
+                    ItemKind::WouldReply,
+                    Some("Region B"),
+                    true,
+                )
+            },
+        );
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.replies().len(), 1);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            f.compares().is_empty(),
+            "nothing to compare the answers against"
+        );
+        assert_eq!(stored(&state, id).outcome, None);
+        // Not a run spent from the budget either.
+        let runs = a(&state)
+            .budgets()
+            .lock()
+            .await
+            .views(OffsetDateTime::now_utc());
+        assert!(runs.iter().all(|b| b.runs_today == 0), "{runs:?}");
+    }
+
+    #[tokio::test]
+    async fn paused_budget_stores_no_outcome() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = AssistantCfg {
+            daily_judge_cap: 0,
+            ..on()
+        };
+        let state = fleet(d.path(), cfg);
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.replies().len(), 1);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(f.compares().is_empty());
+        let it = stored(&state, id);
+        assert_eq!(it.resolution, Some(Resolution::Answered));
+        assert_eq!(it.outcome, None);
+    }
+
+    #[tokio::test]
+    async fn compare_is_skipped_when_the_sessions_machine_goes_offline() {
+        let d = tempfile::tempdir().unwrap();
+        let stale = Duration::from_secs(30);
+        let state = fleet_with(d.path(), on(), |s| s.stale_after = stale);
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        // Another machine that can judge, with a session of its own.
+        report(
+            &state,
+            "m2",
+            vec![profile("default", true)],
+            vec![working("s2", "default", "o/homelab")],
+        );
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        // m1 takes the reply, then drops off.
+        let st = state.clone();
+        let m1 = fake(&state, "m1", move |c| {
+            if let Command::Reply { .. } = c {
+                let long_ago = Instant::now().checked_sub(stale + Duration::from_secs(1));
+                report_at(
+                    &st,
+                    "m1",
+                    vec![profile("default", true)],
+                    vec![blocked("s1", "default", "o/homelab")],
+                    long_ago.expect("monotonic clock past the stale window"),
+                );
+            }
+            agent(true)(c)
+        });
+        let m2 = fake(&state, "m2", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(m1.replies().len(), 1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(m1.compares().is_empty());
+        assert!(m2.commands().is_empty(), "no other machine is used");
+        let it = stored(&state, id);
+        assert_eq!(it.resolution, Some(Resolution::Answered));
+        assert_eq!(it.outcome, None);
+        let budgets = a(&state)
+            .budgets()
+            .lock()
+            .await
+            .views(time::OffsetDateTime::now_utc());
+        assert!(budgets.iter().all(|b| b.runs_today == 0));
+    }
+
+    #[tokio::test]
+    async fn reply_failure_leaves_the_item_open() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_with(d.path(), on(), |s| {
+            s.command_wait = Duration::from_millis(150)
+        });
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        let view = token(&state, Role::View, "phone");
+        let path = format!("/fleet/v1/assistant/items/{id}/answer");
+        // The agent refuses.
+        let f = fake(&state, "m1", |c| match c {
+            Command::Peek { .. } => peeked(the_peek()),
+            _ => CommandResult::err("tmux gone"),
+        });
+        let (status, v) = send(&state, "POST", &path, &view, Some(json!({"text": "use B"}))).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!v["error"].as_str().unwrap().contains("tmux"), "fixed text");
+        drop(f);
+        // The agent never answers.
+        let f = fake(&state, "m1", |c| match c {
+            Command::Peek { .. } => peeked(the_peek()),
+            _ => CommandResult::err(SILENT),
+        });
+        let (status, v) = send(&state, "POST", &path, &view, Some(json!({"text": "use B"}))).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("may not have been delivered"),
+            "{v}"
+        );
+        drop(f);
+        // No online machine has the session.
+        report_default(&state, vec![]);
+        let (status, _) = send(&state, "POST", &path, &view, Some(json!({"text": "use B"}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let it = stored(&state, id);
+        assert_eq!(it.resolution, None, "still open");
+        assert_eq!(it.owner_text, None);
+        // The attempts were marked before sending (provisional: it only delays the assistant).
+        assert!(a(&state).owner_replied_at("s1").is_some());
+    }
+
+    #[tokio::test]
+    async fn no_store_item_text_is_fetched_live_and_not_kept() {
+        const MARKER: &str = "MARKER-QX7 table";
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), work_raised(Level::Watch));
+        report(
+            &state,
+            "m1",
+            vec![profile("claude-work", false)],
+            vec![session(
+                "w1",
+                "claude-work",
+                "o/work-app",
+                SessionState::Blocked,
+                None,
+            )],
+        );
+        let mut it = item("claude-work", "w1", ItemKind::Held, None, false);
+        it.project = "o/work-app".into();
+        let marker_peek = Peek {
+            question: Some(OpenQuestion {
+                tool_use_id: "t1".into(),
+                questions: vec![Question {
+                    question: format!("Drop the {MARKER}?"),
+                    ..Question::default()
+                }],
+            }),
+            transcript: true,
+            ..Peek::default()
+        };
+        let id = insert_for(&state, &it, &marker_peek);
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(marker_peek.clone()),
+            _ => ok(),
+        });
+        let view = token(&state, Role::View, "phone");
+        // Lists carry no text the server doesn't have.
+        let (_, v) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        assert_eq!(v["needs_you"][0]["id"], id);
+        assert_eq!(v["needs_you"][0]["question"], Value::Null);
+        assert_eq!(f.peeks(), 0);
+        let (status, v) = send(
+            &state,
+            "GET",
+            &format!("/fleet/v1/assistant/items/{id}"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["question"], format!("Drop the {MARKER}?"));
+        assert_eq!(f.peeks(), 1);
+        assert_eq!(stored(&state, id).question, None);
+        assert!(
+            a(&state).item_text(id).is_none(),
+            "not kept in memory either"
+        );
+        drop(f);
+        drop(state);
+        assert_nowhere(d.path(), MARKER);
+    }
+
+    #[tokio::test]
+    async fn no_store_item_carries_its_in_memory_text() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), work_raised(Level::Shadow));
+        report(
+            &state,
+            "m1",
+            vec![profile("claude-work", false)],
+            vec![blocked("w1", "claude-work", "o/work-app")],
+        );
+        let id = insert(
+            &state,
+            &item(
+                "claude-work",
+                "w1",
+                ItemKind::WouldReply,
+                Some("MEM-R"),
+                false,
+            ),
+        );
+        a(&state).keep_text(
+            id,
+            ItemText {
+                name: "fix login".into(),
+                question: Some("MEM-Q?".into()),
+                reply: Some("MEM-R".into()),
+                reason: "MEM-WHY".into(),
+                created_at: now_ms(),
+                ..ItemText::default()
+            },
+        );
+        let f = fake(&state, "m1", |_| ok());
+        let view = token(&state, Role::View, "phone");
+        let (_, v) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        assert_eq!(v["needs_you"][0]["question"], "MEM-Q?");
+        assert_eq!(v["needs_you"][0]["reply"], "MEM-R");
+        let (_, v) = send(
+            &state,
+            "GET",
+            &format!("/fleet/v1/assistant/items/{id}"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(v["question"], "MEM-Q?");
+        assert_eq!(v["reason"], "MEM-WHY");
+        assert_eq!(f.peeks(), 0, "no live fetch when the server has the text");
+    }
+
+    #[tokio::test]
+    async fn profile_query_limits_lists_and_budgets() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), work_raised(Level::Shadow));
+        report(
+            &state,
+            "m1",
+            vec![profile("default", true), profile("claude-work", false)],
+            vec![
+                blocked("s1", "default", "o/homelab"),
+                blocked("w1", "claude-work", "o/work-app"),
+            ],
+        );
+        let mine = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let mut w = item("claude-work", "w1", ItemKind::Held, None, false);
+        w.project = "o/work-app".into();
+        let work = insert(&state, &w);
+        {
+            let snap = state.snapshot();
+            let mut b = a(&state).budgets().lock().await;
+            for s in &snap.sessions {
+                b.for_profile(&a(&state).policy_for(s, &snap));
+            }
+        }
+        a(&state)
+            .store()
+            .log(&crate::fleet::server::assistant::store::ActivityEntry {
+                at: now_ms(),
+                profile: "claude-work".into(),
+                session_id: Some("w1".into()),
+                project: Some("o/work-app".into()),
+                kind: "held".into(),
+                text: String::new(),
+                item_id: Some(work),
+                by_owner: false,
+                text_stored: false,
+            })
+            .unwrap();
+        let view = token(&state, Role::View, "phone");
+        let (_, all) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        assert_eq!(all["needs_you"].as_array().unwrap().len(), 2);
+        assert_eq!(all["budgets"].as_array().unwrap().len(), 2);
+        let (status, v) = send(
+            &state,
+            "GET",
+            "/fleet/v1/assistant?profile=claude-work",
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids(&v["needs_you"]), vec![work]);
+        let budgets = v["budgets"].as_array().unwrap();
+        assert_eq!(budgets.len(), 1);
+        assert_eq!(budgets[0]["profile"], "claude-work");
+        let paths = v["rules_paths"].as_object().unwrap();
+        assert_eq!(paths.keys().collect::<Vec<_>>(), vec!["claude-work"]);
+        let (_, v) = send(
+            &state,
+            "GET",
+            "/fleet/v1/assistant?profile=default",
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(ids(&v["needs_you"]), vec![mine]);
+        let (_, v) = send(
+            &state,
+            "GET",
+            "/fleet/v1/assistant/projects?profile=claude-work",
+            &view,
+            None,
+        )
+        .await;
+        let projects = v.as_array().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0]["project"], "o/work-app");
+        let (_, v) = send(
+            &state,
+            "GET",
+            "/fleet/v1/assistant/activity?profile=default",
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(v, json!([]));
+        let (_, v) = send(
+            &state,
+            "GET",
+            "/fleet/v1/assistant/activity?profile=claude-work&limit=5",
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(v[0]["session_id"], "w1");
+    }
+
+    #[tokio::test]
+    async fn blank_answer_is_400() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let path = format!("/fleet/v1/assistant/items/{id}/answer");
+        for body in [json!({"text": "   "}), json!({"txt": "B"})] {
+            let (status, _) = send(&state, "POST", &path, &view, Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let (status, _) = send(
+            &state,
+            "POST",
+            "/fleet/v1/assistant/items/abc/answer",
+            &view,
+            Some(json!({"text": "B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a non-numeric id");
+        let (status, _) = send(&state, "GET", "/fleet/v1/assistant/items/abc", &view, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = send(
+            &state,
+            "POST",
+            "/fleet/v1/assistant/items/999/answer",
+            &view,
+            Some(json!({"text": "B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "an unknown id");
+        let (status, _) = send(&state, "GET", "/fleet/v1/assistant/items/999", &view, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(f.replies().is_empty());
+        assert_eq!(stored(&state, id).resolution, None);
+    }
+
+    #[tokio::test]
+    async fn answer_to_resolved_item_is_409() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/dismiss"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(stored(&state, id).resolution, Some(Resolution::Dismissed));
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(f.replies().is_empty(), "nothing sent");
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/dismiss"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "first wins");
+        assert_eq!(stored(&state, id).resolution, Some(Resolution::Dismissed));
+        // An answered item can't be dismissed either.
+        let other = insert(
+            &state,
+            &item("default", "s1", ItemKind::Held, Some("x"), true),
+        );
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{other}/answer"),
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{other}/dismiss"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stored(&state, other).resolution, Some(Resolution::Answered));
+        let (status, _) = send(
+            &state,
+            "POST",
+            "/fleet/v1/assistant/items/999/dismiss",
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn undo_and_wrong_set_outcomes() {
+        const SECRET: &str = "SECRET-W9 not that";
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), work_raised(Level::Safe));
+        report(
+            &state,
+            "m1",
+            vec![profile("default", true), profile("claude-work", false)],
+            vec![
+                working("s1", "default", "o/homelab"),
+                working("w1", "claude-work", "o/work-app"),
+            ],
+        );
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        // Undo quotes a reply whose text is known.
+        let sent = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::Handled,
+                Some("Merge PR 12"),
+                true,
+            ),
+        );
+        let (status, v) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{sent}/undo"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let replies = f.replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].0, "s1");
+        assert!(replies[0]
+            .1
+            .starts_with("Please undo the last step you took on my behalf"));
+        assert!(replies[0].1.contains("\"Merge PR 12\""), "{}", replies[0].1);
+        let it = stored(&state, sent);
+        assert_eq!(it.resolution, Some(Resolution::Undone));
+        assert_eq!(it.outcome, Some(Outcome::Undone));
+        assert!(a(&state).owner_replied_at("s1").is_some());
+        // Undo applies whatever the resolution; a sent item already answered still undoes.
+        let answered = insert(
+            &state,
+            &item("default", "s1", ItemKind::Guessed, Some("Use A"), true),
+        );
+        a(&state)
+            .store()
+            .resolve(answered, Resolution::Answered, now_ms())
+            .unwrap();
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{answered}/undo"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            stored(&state, answered).resolution,
+            Some(Resolution::Undone)
+        );
+        // A reply never sent can't be undone or called wrong.
+        let held = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        for action in ["undo", "wrong"] {
+            let (status, _) = send(
+                &state,
+                "POST",
+                &format!("/fleet/v1/assistant/items/{held}/{action}"),
+                &view,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{action}");
+        }
+        assert_eq!(f.replies().len(), 2);
+        // Wrong, with the owner's text kept for a profile that stores text.
+        let guessed = insert(
+            &state,
+            &item("default", "s1", ItemKind::Guessed, Some("Use B"), true),
+        );
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{guessed}/wrong"),
+            &view,
+            Some(json!({"text": "we use region A"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let it = stored(&state, guessed);
+        assert_eq!(it.outcome, Some(Outcome::Wrong));
+        assert_eq!(it.owner_text.as_deref(), Some("we use region A"));
+        let log = a(&state).store().activity(20, Some("s1"), None).unwrap();
+        assert!(log
+            .iter()
+            .any(|e| e.kind == "wrong" && e.by_owner && e.text.contains("we use region A")));
+        // Wrong with no text.
+        let bare = insert(
+            &state,
+            &item("default", "s1", ItemKind::Handled, Some("Use C"), true),
+        );
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{bare}/wrong"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stored(&state, bare).outcome, Some(Outcome::Wrong));
+        // A no-store profile: wrong keeps no owner text; undo without known text is generic.
+        let mut w = item("claude-work", "w1", ItemKind::Handled, None, false);
+        w.project = "o/work-app".into();
+        let work = insert(&state, &w);
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{work}/wrong"),
+            &view,
+            Some(json!({"text": SECRET})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stored(&state, work).outcome, Some(Outcome::Wrong));
+        assert_eq!(stored(&state, work).owner_text, None);
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{work}/undo"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let replies = f.replies();
+        let (sid, text) = replies.last().unwrap();
+        assert_eq!(sid, "w1");
+        assert!(text.starts_with("Please undo the last step you took on my behalf"));
+        assert!(!text.contains('"'), "nothing quoted: {text}");
+        assert_eq!(stored(&state, work).outcome, Some(Outcome::Undone));
+        drop(f);
+        drop(state);
+        assert_nowhere(d.path(), SECRET);
+    }
+
+    #[tokio::test]
+    async fn driving_toggle_round_trips() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![working("s1", "default", "o/homelab")]);
+        let view = token(&state, Role::View, "phone");
+        let path = "/fleet/v1/assistant/sessions/s1/driving";
+        let before = a(&state).brief().version;
+        let (status, v) = send(&state, "POST", path, &view, Some(json!({"driving": true}))).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["driving"], true);
+        assert!(a(&state).store().driving("s1").unwrap());
+        assert!(a(&state).brief().version > before);
+        let (status, v) = send(&state, "POST", path, &view, Some(json!({"driving": false}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["driving"], false);
+        assert!(!a(&state).store().driving("s1").unwrap());
+        let log = a(&state).store().activity(10, Some("s1"), None).unwrap();
+        assert_eq!(log.iter().filter(|e| e.kind == "driving").count(), 2);
+        let (status, _) = send(&state, "POST", path, &view, Some(json!({"on": 1}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = send(
+            &state,
+            "POST",
+            "/fleet/v1/assistant/sessions/nope/driving",
+            &view,
+            Some(json!({"driving": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn view_reply_counts_as_owner_reply() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(
+            &state,
+            vec![
+                blocked("s1", "default", "o/homelab"),
+                blocked("s2", "default", "o/homelab"),
+                blocked("s3", "default", "o/homelab"),
+            ],
+        );
+        let _f = fake(&state, "m1", |c| match c {
+            Command::Reply { session_id, .. } if session_id == "s2" => {
+                CommandResult::err("session gone")
+            }
+            _ => ok(),
+        });
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            "/fleet/v1/sessions/s1/reply",
+            &view,
+            Some(json!({"text": "go ahead"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let at = a(&state).owner_replied_at("s1").expect("noted");
+        assert!(now_ms().saturating_sub(at) < 60_000);
+        // Marked before sending: a reply the agent then refused still counts (for a while).
+        let (status, _) = send(
+            &state,
+            "POST",
+            "/fleet/v1/sessions/s2/reply",
+            &view,
+            Some(json!({"text": "go ahead"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(a(&state).owner_replied_at("s2").is_some());
+        // Other actions are not replies.
+        let (status, _) = send(&state, "POST", "/fleet/v1/sessions/s3/stop", &view, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(a(&state).owner_replied_at("s3").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_view_reply_is_noted_before_it_is_sent() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        // The agent looks at the mark while the reply is in flight.
+        let st = state.clone();
+        let seen = Arc::new(Mutex::new(None));
+        let seen2 = seen.clone();
+        let _f = fake(&state, "m1", move |c| {
+            if let Command::Reply { .. } = c {
+                *seen2.lock().unwrap() = Some(a(&st).owner_replied_at("s1").is_some());
+            }
+            ok()
+        });
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            "/fleet/v1/sessions/s1/reply",
+            &view,
+            Some(json!({"text": "go ahead"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(*seen.lock().unwrap(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn undo_then_wrong_then_undo_sends_one_undo() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![working("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::Handled,
+                Some("Merge PR 12"),
+                true,
+            ),
+        );
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let path = |action: &str| format!("/fleet/v1/assistant/items/{id}/{action}");
+        let (status, _) = send(&state, "POST", &path("undo"), &view, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(
+            &state,
+            "POST",
+            &path("wrong"),
+            &view,
+            Some(json!({"text": "and wrong"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "wrong never hides an undo");
+        let (status, _) = send(&state, "POST", &path("undo"), &view, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(f.replies().len(), 1, "one undo reply only");
+        let it = stored(&state, id);
+        assert_eq!(it.outcome, Some(Outcome::Undone));
+        assert_eq!(it.resolution, Some(Resolution::Undone));
+        // An undo resolution alone (outcome changed under it) still refuses a second undo.
+        let other = insert(
+            &state,
+            &item("default", "s1", ItemKind::Guessed, Some("Use A"), true),
+        );
+        a(&state)
+            .store()
+            .resolve(other, Resolution::Undone, now_ms())
+            .unwrap();
+        a(&state)
+            .store()
+            .set_outcome(other, Outcome::Wrong)
+            .unwrap();
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{other}/undo"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(f.replies().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn answer_to_a_session_that_moved_on_is_refused_unless_forced() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        // The session has said more since the item was made.
+        let f = fake(&state, "m1", |c| match c {
+            Command::Peek { .. } => peeked(Peek {
+                said: vec!["Which region?".into(), "Also, which bucket?".into()],
+                transcript: true,
+                ..Peek::default()
+            }),
+            Command::Compare { .. } => compared(true),
+            _ => ok(),
+        });
+        let view = token(&state, Role::View, "phone");
+        let path = format!("/fleet/v1/assistant/items/{id}/answer");
+        let (status, v) = send(&state, "POST", &path, &view, Some(json!({"text": "use B"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(v["error"].as_str().unwrap().contains("moved on"), "{v}");
+        assert!(f.replies().is_empty(), "nothing sent");
+        assert_eq!(stored(&state, id).resolution, None);
+        let (status, _) = send(
+            &state,
+            "POST",
+            &path,
+            &view,
+            Some(json!({"text": "use B", "force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.replies(), vec![("s1".to_string(), "use B".to_string())]);
+        assert_eq!(stored(&state, id).resolution, Some(Resolution::Answered));
+    }
+
+    #[tokio::test]
+    async fn answer_refused_when_the_session_cant_be_checked() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let f = fake(&state, "m1", |c| match c {
+            Command::Peek { .. } => CommandResult::err("no transcript"),
+            _ => ok(),
+        });
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(f.replies().is_empty());
+        assert_eq!(stored(&state, id).resolution, None);
+    }
+
+    #[tokio::test]
+    async fn live_question_is_hidden_when_the_session_moved_on() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), work_raised(Level::Watch));
+        report(
+            &state,
+            "m1",
+            vec![profile("claude-work", false)],
+            vec![blocked("w1", "claude-work", "o/work-app")],
+        );
+        let mut it = item("claude-work", "w1", ItemKind::Held, None, false);
+        it.project = "o/work-app".into();
+        let id = insert(&state, &it);
+        // Now a different question is open.
+        let f = fake(&state, "m1", |c| match c {
+            Command::Peek { .. } => peeked(Peek {
+                said: vec!["Should I delete the cache?".into()],
+                question: Some(OpenQuestion {
+                    tool_use_id: "t2".into(),
+                    questions: vec![Question {
+                        question: "Should I delete the cache?".into(),
+                        ..Question::default()
+                    }],
+                }),
+                transcript: true,
+                ..Peek::default()
+            }),
+            _ => ok(),
+        });
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(
+            &state,
+            "GET",
+            &format!("/fleet/v1/assistant/items/{id}"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.peeks(), 1);
+        assert_eq!(v["question"], Value::Null, "{v}");
+    }
+
+    #[tokio::test]
+    async fn live_question_is_not_fetched_for_a_session_at_off() {
+        let d = tempfile::tempdir().unwrap();
+        // The work profile stays capped at off.
+        let state = fleet(d.path(), on());
+        report(
+            &state,
+            "m1",
+            vec![profile("claude-work", false)],
+            vec![blocked("w1", "claude-work", "o/work-app")],
+        );
+        let mut it = item("claude-work", "w1", ItemKind::Held, None, false);
+        it.project = "o/work-app".into();
+        let id = insert(&state, &it);
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(
+            &state,
+            "GET",
+            &format!("/fleet/v1/assistant/items/{id}"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["question"], Value::Null);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(f.peeks(), 0, "an off session is never read");
+    }
+
+    #[tokio::test]
+    async fn two_answers_at_once_send_one_reply() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let path = format!("/fleet/v1/assistant/items/{id}/answer");
+        let (one, two) = tokio::join!(
+            send(&state, "POST", &path, &view, Some(json!({"text": "use A"}))),
+            send(&state, "POST", &path, &view, Some(json!({"text": "use B"}))),
+        );
+        let mut statuses = [one.0, two.0];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+        assert_eq!(f.replies().len(), 1, "exactly one reply");
+        assert_eq!(stored(&state, id).resolution, Some(Resolution::Answered));
+    }
+
+    #[tokio::test]
+    async fn answer_is_recorded_even_if_the_view_goes_away() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        // An agent that answers peeks at once and keeps the reply's id to answer later.
+        let reply_id: Arc<Mutex<Option<String>>> = Arc::default();
+        let (st, slot) = (state.clone(), reply_id.clone());
+        let agent_task = tokio::spawn(async move {
+            loop {
+                // Taken first: the registry lock must not be held while answering.
+                let cmds = st.registry().take_commands("m1");
+                for q in cmds {
+                    match q.command {
+                        Command::Peek { .. } => {
+                            st.registry()
+                                .complete("m1", &q.id, peeked(the_peek()), Instant::now());
+                        }
+                        Command::Reply { .. } => *slot.lock().unwrap() = Some(q.id),
+                        _ => {}
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        let view = token(&state, Role::View, "phone");
+        let path = format!("/fleet/v1/assistant/items/{id}/answer");
+        let req = send(&state, "POST", &path, &view, Some(json!({"text": "use B"})));
+        // The view hangs up once the reply is on its way (the request future is dropped).
+        tokio::select! {
+            _ = req => panic!("the reply was never answered"),
+            _ = until("the reply to go out", || reply_id.lock().unwrap().is_some()) => {}
+        }
+        let rid = reply_id.lock().unwrap().clone().unwrap();
+        assert!(
+            state.registry().complete("m1", &rid, ok(), Instant::now()),
+            "the send is still waiting for its answer"
+        );
+        until("the answer to be recorded", || {
+            stored(&state, id).resolution == Some(Resolution::Answered)
+        })
+        .await;
+        agent_task.abort();
+    }
+
+    #[tokio::test]
+    async fn machine_token_is_refused_on_view_routes() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let m = token(&state, Role::Machine, "m1");
+        let item_path = format!("/fleet/v1/assistant/items/{id}");
+        let calls: Vec<(&str, String, Option<Value>)> = vec![
+            ("GET", "/fleet/v1/assistant".into(), None),
+            ("GET", item_path.clone(), None),
+            (
+                "POST",
+                format!("{item_path}/answer"),
+                Some(json!({"text": "B"})),
+            ),
+            ("POST", format!("{item_path}/undo"), None),
+            ("POST", format!("{item_path}/wrong"), None),
+            ("POST", format!("{item_path}/dismiss"), None),
+            ("GET", "/fleet/v1/assistant/projects".into(), None),
+            (
+                "PUT",
+                "/fleet/v1/assistant/settings".into(),
+                Some(json!({"project": "o/homelab", "level": "safe"})),
+            ),
+            (
+                "POST",
+                "/fleet/v1/assistant/pause".into(),
+                Some(json!({"paused": true})),
+            ),
+            ("GET", "/fleet/v1/assistant/activity".into(), None),
+            (
+                "POST",
+                "/fleet/v1/assistant/sessions/s1/driving".into(),
+                Some(json!({"driving": true})),
+            ),
+        ];
+        for (method, path, body) in calls {
+            let (status, _) = send(&state, method, &path, &m, body.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+            let (status, _) = send(&state, method, &path, "ptf_nonsense", body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+        assert_eq!(stored(&state, id).resolution, None);
+        assert!(!a(&state).store().paused().unwrap());
+        assert!(a(&state).store().settings().unwrap().is_empty());
+    }
+}

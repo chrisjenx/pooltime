@@ -19,13 +19,14 @@ use serde_json::json;
 use super::auth::{Platform, Principal, Role};
 use super::placement::PlacementError;
 use super::push::{PushConfigView, PushPrefs};
-use super::FleetState;
+use super::{CallError, FleetState};
 use crate::fleet::proto::{
     capability, Command, CommandPoll, CommandResult, MachineReport, PastedImage, Snapshot,
     ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::server::auth::{bearer_of, FleetClient};
 
+mod assistant;
 mod transcript;
 mod uploads;
 
@@ -132,6 +133,7 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/push/prefs", post(push_prefs))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
+        .merge(assistant::routes())
         .layer(middleware::from_fn(version_gate))
         .with_state(state)
 }
@@ -223,11 +225,14 @@ async fn join(
     }))
 }
 
+/// Record a machine's report. With the assistant off the answer is `204` as ever; with it on,
+/// `200` with a [`ReportAnswer`](crate::fleet::proto::ReportAnswer): the level and care of this
+/// machine's own sessions only (an older agent ignores the body).
 async fn report(
     State(state): State<Shared>,
     headers: HeaderMap,
     Json(report): Json<MachineReport>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let p = authorize(&state, &headers, Role::Machine)?;
     if report.machine != p.name {
         return Err(ApiError::new(
@@ -240,7 +245,17 @@ async fn report(
     }
     state.registry().report(&p.name, report, Instant::now());
     state.bump();
-    Ok(StatusCode::NO_CONTENT)
+    // The report is recorded either way: an answer that can't be made is a plain 204.
+    match &state.assistant {
+        Some(a) => match assistant::report_answer(&state, a, p.name).await {
+            Ok(answer) => Ok(Json(answer).into_response()),
+            Err(_) => {
+                tracing::warn!("assistant: report answer could not be made; sent none");
+                Ok(StatusCode::NO_CONTENT.into_response())
+            }
+        },
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
 }
 
 /// An agent's long poll. One that sends `ack` gets acked delivery (see the registry); one that
@@ -407,26 +422,6 @@ struct CommandOutcome {
     result: CommandResult,
 }
 
-/// Drops a pending command (and its queued copy) unless disarmed by a delivered result.
-struct CancelOnDrop<'a> {
-    state: &'a FleetState,
-    id: Option<String>,
-}
-
-impl CancelOnDrop<'_> {
-    fn disarm(mut self) {
-        self.id = None;
-    }
-}
-
-impl Drop for CancelOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            self.state.registry().cancel(&id);
-        }
-    }
-}
-
 /// Queue `command` for `machine` and wait for the agent's answer.
 async fn run_command(
     state: &FleetState,
@@ -436,46 +431,20 @@ async fn run_command(
     run_command_for(state, machine, command, state.settings.command_wait).await
 }
 
-/// [`run_command`], waiting up to `wait` for the answer.
+/// [`run_command`], waiting up to `wait` for the answer ([`FleetState::call`]).
 async fn run_command_for(
     state: &FleetState,
     machine: String,
     command: Command,
     wait: Duration,
 ) -> Result<Json<CommandOutcome>, ApiError> {
-    // Reads (transcript pages, the 20 s transcript lease renewals, file lists) change nothing a
-    // view shows, so they do not wake every `/events` stream.
-    let reads = matches!(
-        command,
-        Command::Transcript { .. }
-            | Command::TranscriptWatch { .. }
-            | Command::ListFiles { .. }
-            | Command::RewindPoints { .. }
-            | Command::Rewind { dry_run: true, .. }
-    );
-    let (id, rx) = state
-        .registry()
-        .enqueue(&machine, command, Instant::now())?;
-    if !reads {
-        state.bump();
-    }
-    // Cancels on timeout and also when the caller disconnects and this future is dropped.
-    let guard = CancelOnDrop {
-        state,
-        id: Some(id),
-    };
-    match tokio::time::timeout(wait, rx).await {
-        Ok(Ok(result)) => {
-            guard.disarm();
-            Ok(Json(CommandOutcome { machine, result }))
-        }
-        _ => {
-            drop(guard);
-            Err(ApiError::new(
-                StatusCode::GATEWAY_TIMEOUT,
-                format!("machine {machine} did not answer in time"),
-            ))
-        }
+    match state.call(&machine, command, wait).await {
+        Ok(result) => Ok(Json(CommandOutcome { machine, result })),
+        Err(CallError::Enqueue(e)) => Err(e.into()),
+        Err(CallError::Timeout) => Err(ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            format!("machine {machine} did not answer in time"),
+        )),
     }
 }
 
@@ -706,6 +675,12 @@ async fn session_action(
             .max(crate::fleet::claude::rewind::ANSWER_WAIT),
         _ => state.settings.command_wait,
     };
+    if let (Command::Reply { .. }, Some(a)) = (&command, &state.assistant) {
+        // The owner answers from a view: the assistant keeps quiet in this session for a while.
+        // Marked before sending, so the assistant's own check before a send sees a reply still
+        // in flight; a failed send only holds it back for a while.
+        a.owner_replied(&session_id, crate::util::now_ms());
+    }
     run_command_for(&state, machine, command, wait).await
 }
 

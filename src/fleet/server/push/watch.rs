@@ -20,7 +20,7 @@ pub struct Transition {
 
 /// A session that has vanished (its machine went offline, say) is remembered this long, so it
 /// coming back unchanged is no news.
-const FORGET_AFTER: Duration = Duration::from_secs(3600);
+pub(crate) const FORGET_AFTER: Duration = Duration::from_secs(3600);
 
 /// Waiting for an answer: blocked, or working with Claude Code's status `waiting`. Mirrors the
 /// phone app's `WaitingWatcher` (which looks at `blocked`).
@@ -153,16 +153,21 @@ fn transition(s: &FleetSession, event: PushEvent) -> Transition {
         session_id: s.info.session_id.clone(),
         name: display_name(s),
         event,
-        profile_label: s
-            .info
-            .profile_label
-            .clone()
-            .filter(|l| !l.trim().is_empty())
-            .or_else(|| s.info.profile.clone()),
+        profile_label: profile_label_of(s),
     }
 }
 
-fn display_name(s: &FleetSession) -> String {
+/// The session's profile label ("Work"), else its profile id; `None` from an old agent.
+pub(crate) fn profile_label_of(s: &FleetSession) -> Option<String> {
+    s.info
+        .profile_label
+        .clone()
+        .filter(|l| !l.trim().is_empty())
+        .or_else(|| s.info.profile.clone())
+}
+
+/// What a push calls the session: its name, else project, else the start of its id.
+pub(crate) fn display_name(s: &FleetSession) -> String {
     [&s.info.name, &s.info.project]
         .into_iter()
         .map(|n| n.trim())

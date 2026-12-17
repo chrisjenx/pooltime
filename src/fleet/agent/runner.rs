@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 
 use super::cleanup::{self, Tracker};
 use super::config::AgentConfig;
+use super::judge;
 use super::ledger::{Claim, Ledger};
 use super::profiles::ProfileSet;
 use super::report::{self, Identity, Sent};
@@ -233,6 +234,8 @@ async fn report_loop(
         custom_probe: cfg.custom_probe.clone(),
     };
     let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
+    // The assistant's status line clause, from the answers to the reports.
+    let mut status_cache = super::status_cache::Writer::new(state_dir(cfg));
     let mut last: Option<Sent> = None;
     let mut backoff = Backoff::new();
     let mut failing = false;
@@ -286,7 +289,14 @@ async fn report_loop(
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
                     match post_report(link, &report).await {
-                        Ok(()) => {
+                        Ok(assistant) => {
+                            // Never fails or delays the loop: a write that fails is tried again
+                            // with the next answer.
+                            if let Err(e) = status_cache
+                                .apply(assistant.as_ref(), time::OffsetDateTime::now_utc())
+                            {
+                                tracing::debug!("assistant status cache: {e:#}");
+                            }
                             if failing {
                                 tracing::info!("server reachable again");
                             }
@@ -604,15 +614,27 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
     }
 }
 
-async fn post_report(link: &Link, report: &MachineReport) -> anyhow::Result<()> {
-    link.send(
-        reqwest::Method::POST,
-        "/fleet/v1/report",
-        Some(report),
-        CALL_TIMEOUT,
-    )
-    .await
-    .map(drop)
+/// Post the report. The answer's assistant summary, when the server sends one (an older server,
+/// or the assistant being off, answers without a body, and a body that is not a summary counts as
+/// that too).
+async fn post_report(
+    link: &Link,
+    report: &MachineReport,
+) -> anyhow::Result<Option<crate::fleet::proto::MachineAssistant>> {
+    let resp = link
+        .send(
+            reqwest::Method::POST,
+            "/fleet/v1/report",
+            Some(report),
+            CALL_TIMEOUT,
+        )
+        .await?;
+    if resp.status() == reqwest::StatusCode::NO_CONTENT {
+        return Ok(None);
+    }
+    // The report itself went through: a body that cannot be read is only "no summary".
+    let body = resp.bytes().await.unwrap_or_default();
+    Ok(super::status_cache::decode_answer(&body))
 }
 
 async fn command_loop(
@@ -675,6 +697,9 @@ async fn command_loop(
 
 /// Concurrent transcript pages and file listings on this machine.
 static HEAVY_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// Concurrent judge and compare runs on this machine.
+static JUDGE_RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// How long a file read reuses the session list and a session's transcript path: an HTML page's
 /// assets come in a burst, and each would otherwise run `claude agents --json --all`.
@@ -884,6 +909,11 @@ async fn run_command(
         | Command::RewindPoints { .. }
         | Command::Rewind { dry_run: true, .. }) => {
             let _permit = HEAVY_READS.acquire().await;
+            handle(cfg, profiles, command).await
+        }
+        // Model runs take minutes: their own few at a time, so they never hold up the reads.
+        command @ (Command::Judge { .. } | Command::Compare { .. }) => {
+            let _permit = JUDGE_RUNS.acquire().await;
             handle(cfg, profiles, command).await
         }
         command => handle(cfg, profiles, command).await,
@@ -1374,6 +1404,65 @@ async fn handle(
                 ..Default::default()
             })
         }
+        Command::Judge {
+            session_id,
+            stall,
+            rules,
+            care,
+            model,
+            timeout_secs,
+        } => {
+            let input = judge::gather(cli, session_id, *stall, *care, rules).await?;
+            // The session's folder is read only when it is not the home folder or a folder
+            // holding (or inside) a profile's or this agent's own.
+            let guard = judge::Guard::new(
+                crate::config::home_dir(),
+                crate::config::Paths::resolve().home,
+                std::iter::once(state_dir(cfg))
+                    .chain(profiles.all().iter().map(|p| p.dir.clone()))
+                    .chain(std::iter::once(cli.resolved_config_dir())),
+            );
+            let verdict = judge::judge(
+                cli,
+                &judge::work_dir(&state_dir(cfg)),
+                input,
+                model.as_deref(),
+                judge::run_timeout(*timeout_secs),
+                &guard,
+            )
+            .await?;
+            Ok(CommandResult {
+                ok: true,
+                session_id: Some(session_id.clone()),
+                judge: Some(verdict),
+                ..Default::default()
+            })
+        }
+        Command::Compare {
+            session_id,
+            question,
+            owner_text,
+            would_text,
+            model,
+            timeout_secs,
+        } => {
+            let verdict = judge::compare(
+                cli,
+                &judge::work_dir(&state_dir(cfg)),
+                question,
+                owner_text,
+                would_text,
+                model.as_deref(),
+                judge::run_timeout(*timeout_secs),
+            )
+            .await?;
+            Ok(CommandResult {
+                ok: true,
+                session_id: Some(session_id.clone()),
+                compare: Some(verdict),
+                ..Default::default()
+            })
+        }
         // Opened by `run_command` before it gets here.
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
         Command::FetchUpload { .. } => bail!("uploads are fetched in run_command"),
@@ -1397,6 +1486,8 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Transcript { session_id, .. }
         | Command::TranscriptWatch { session_id, .. }
         | Command::Rewind { session_id, .. }
+        | Command::Judge { session_id, .. }
+        | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id }
         | Command::FetchUpload { session_id, .. } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
@@ -1418,6 +1509,8 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::ListFiles { .. }
             | Command::RewindPoints { .. }
             | Command::Rewind { dry_run: true, .. }
+            | Command::Judge { .. }
+            | Command::Compare { .. }
             | Command::OpenTunnel { .. }
             | Command::FetchUpload { .. }
             | Command::Unsupported
@@ -1441,6 +1534,8 @@ fn kind_of(command: &Command) -> &'static str {
         Command::ListFiles { .. } => "list_files",
         Command::Rewind { .. } => "rewind",
         Command::RewindPoints { .. } => "rewind_points",
+        Command::Judge { .. } => "judge",
+        Command::Compare { .. } => "compare",
         Command::OpenTunnel { .. } => "open_tunnel",
         Command::FetchUpload { .. } => "fetch_upload",
         Command::Unsupported => "unsupported",
@@ -1478,6 +1573,8 @@ fn target_of(command: &Command) -> &str {
         | Command::Transcript { session_id, .. }
         | Command::TranscriptWatch { session_id, .. }
         | Command::Rewind { session_id, .. }
+        | Command::Judge { session_id, .. }
+        | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id } => session_id,
         Command::OpenTunnel { .. } => "tunnel",
         Command::Unsupported => "",
@@ -1817,6 +1914,103 @@ esac
                 .iter()
                 .any(|v| v["op"] == "reply" && v["short"] == "bbbb2222"));
             assert!(t.requests(0).iter().all(|v| v["short"] == "aaaa1111"));
+        }
+
+        const VERDICT: &str = r#"{"structured_output":{"stall":"offer","verdict":"reply",
+            "ask_type":"none","reply":"Yes, go ahead.","reason":"own recommendation",
+            "confidence":"high","decision_key":"offer/next-step"}}"#;
+
+        fn judge_cmd(sid: &str) -> Command {
+            Command::Judge {
+                session_id: sid.into(),
+                stall: crate::fleet::proto::StallKind::Offer,
+                rules: "NEVER ASK: next steps".into(),
+                care: crate::config::Care::Normal,
+                model: Some("sonnet".into()),
+                timeout_secs: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn judge_runs_in_the_sessions_own_profile_only() {
+            let t = two();
+            let slug = crate::fleet::agent::share::project_dir_name(&t.repo);
+            for i in 0..2 {
+                std::fs::write(t.f.dir(i).join("judge-out.json"), VERDICT).unwrap();
+                std::fs::create_dir_all(t.f.dir(i).join("projects").join(&slug).join("memory"))
+                    .unwrap();
+            }
+            let r = handle(&t.cfg, &t.set, &judge_cmd(SB)).await.unwrap();
+            assert!(r.ok, "{:?}", r.error);
+            assert_eq!(r.session_id.as_deref(), Some(SB));
+            let v = r.judge.expect("a verdict");
+            assert_eq!(v.verdict, crate::fleet::proto::Verdict::Reply);
+            let runs = |i: usize| -> Vec<_> {
+                let dir = t.f.dir(i).to_string_lossy().into_owned();
+                t.f.calls()
+                    .into_iter()
+                    .filter(|c| c.dir == dir && c.args.starts_with("-p "))
+                    .collect()
+            };
+            assert!(runs(0).is_empty(), "A's profile ran nothing");
+            let b = runs(1);
+            assert_eq!(b.len(), 1, "{b:?}");
+            assert!(b[0].cwd.ends_with("/pooltime-assistant"), "{}", b[0].cwd);
+            assert!(b[0].args.contains("--tools Read,Grep,Glob"));
+            assert!(b[0].args.contains("--model sonnet"));
+            let own = t.f.dir(1).to_string_lossy().into_owned();
+            let other = t.f.dir(0).to_string_lossy().into_owned();
+            assert!(b[0].args.contains(&format!("--add-dir {own}/projects")));
+            assert!(!b[0].args.contains(&other), "A's memory is never named");
+        }
+
+        #[tokio::test]
+        async fn judge_of_an_unknown_session_fails_and_runs_nothing() {
+            let t = two();
+            for i in 0..2 {
+                std::fs::write(t.f.dir(i).join("judge-out.json"), VERDICT).unwrap();
+            }
+            let e = handle(
+                &t.cfg,
+                &t.set,
+                &judge_cmd("cccc3333-0000-0000-0000-00000000000c"),
+            )
+            .await
+            .unwrap_err();
+            assert!(e.to_string().contains("unknown session"), "{e:#}");
+            let c = Command::Compare {
+                session_id: "cccc3333-0000-0000-0000-00000000000c".into(),
+                question: "q".into(),
+                owner_text: "a".into(),
+                would_text: "b".into(),
+                model: None,
+                timeout_secs: None,
+            };
+            assert!(handle(&t.cfg, &t.set, &c).await.is_err());
+            assert!(t.f.calls().iter().all(|c| !c.args.starts_with("-p ")));
+        }
+
+        #[tokio::test]
+        async fn compare_answers_from_the_sessions_profile() {
+            let t = two();
+            std::fs::write(
+                t.f.dir(0).join("judge-out.json"),
+                r#"{"structured_output":{"matched":false,"reason":"different region"}}"#,
+            )
+            .unwrap();
+            let c = Command::Compare {
+                session_id: SA.into(),
+                question: "Which region?".into(),
+                owner_text: "use B".into(),
+                would_text: "use A".into(),
+                model: None,
+                timeout_secs: None,
+            };
+            let r = handle(&t.cfg, &t.set, &c).await.unwrap();
+            let v = r.compare.expect("a verdict");
+            assert!(!v.matched);
+            assert!(t.calls_in(1).iter().all(|c| !c.starts_with("-p ")));
+            assert!(t.calls_in(0).iter().any(|c| c.starts_with("-p ")));
         }
 
         #[tokio::test]

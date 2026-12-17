@@ -1,6 +1,7 @@
 //! The fleet view: a terminal copy of Claude Code's agent view over every machine's sessions.
 
 pub mod app;
+pub mod assistant;
 pub mod client;
 pub mod clipboard;
 pub mod coalesce;
@@ -77,6 +78,28 @@ enum Msg {
         session_id: String,
         query: String,
         files: Vec<String>,
+    },
+    /// The assistant's data, or why it could not be fetched.
+    Assistant(Result<assistant::Fetched, String>),
+    /// The server refused this answer for good: the words go back where they were typed.
+    AssistantRestore {
+        id: i64,
+        text: String,
+    },
+    /// What an open item card asked for.
+    AssistantCard(assistant::CardFetched),
+    /// A level change did not go through: nothing was stored, so no step is pending on `scope`.
+    AssistantLevelFailed(assistant::Scope),
+    /// The server wants the owner's say before sending this answer anyway.
+    AssistantConflict {
+        id: i64,
+        text: String,
+        reason: String,
+    },
+    /// The server's word on whether the owner now drives a session.
+    AssistantDriving {
+        session_id: String,
+        on: bool,
     },
     /// The answer to the start `client_ref`: the new session, none when it did not start.
     Started {
@@ -186,6 +209,9 @@ pub async fn run(
     app.links = links::serve(client.clone()).await.ok();
     let state = ViewState::load(fleet_dir);
     app.place = state.place;
+    app.assistant.since = state
+        .assistant_seen
+        .unwrap_or_else(|| now_ms().saturating_sub(ASSISTANT_SINCE));
     app.here = std::env::current_dir()
         .ok()
         .and_then(|d| crate::fleet::claude::prs::project_at(&d));
@@ -199,15 +225,27 @@ pub async fn run(
     if let Some(t) = pool_task {
         t.abort();
     }
-    ViewState { place: res? }.save(fleet_dir);
+    let (place, seen) = res?;
+    ViewState {
+        place,
+        assistant_seen: seen.or(state.assistant_seen),
+    }
+    .save(fleet_dir);
     Ok(())
 }
 
-/// What the view remembers between runs (`view-state.json`): where new sessions go.
+/// What the view remembers between runs (`view-state.json`): where new sessions go, and when
+/// the assistant was last looked at.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct ViewState {
     place: Option<String>,
+    /// When the view last ran with the assistant on: what its "handled since" counts from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assistant_seen: Option<u64>,
 }
+
+/// How far back "handled since" looks the first time (ms).
+const ASSISTANT_SINCE: u64 = 24 * 3600 * 1000;
 
 impl ViewState {
     fn path(fleet_dir: &Path) -> std::path::PathBuf {
@@ -290,7 +328,7 @@ fn ui_loop(
     rt: tokio::runtime::Handle,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<(Option<String>, Option<u64>)> {
     let (_screen, mut term) = Screen::enter()?;
     let start = Instant::now();
     let mut places = coalesce::Coalescer::default();
@@ -348,6 +386,23 @@ fn ui_loop(
             });
         }
 
+        if let Some(req) = app.assistant_wanted(now) {
+            let (c, tx) = (client.clone(), tx.clone());
+            rt.spawn(async move {
+                let got = fetch_assistant(&c, req)
+                    .await
+                    .map_err(|e| format!("could not read the assistant: {e:#}"));
+                let _ = tx.send(Msg::Assistant(got));
+            });
+        }
+
+        if let Some(req) = app.assistant_card_wanted() {
+            let (c, tx) = (client.clone(), tx.clone());
+            rt.spawn(async move {
+                let _ = tx.send(Msg::AssistantCard(fetch_card(&c, req).await));
+            });
+        }
+
         let mut attach = app.take_pending_attach(now);
         match action {
             Action::None => {}
@@ -364,7 +419,7 @@ fn ui_loop(
                         futures_util::future::join_all(sends),
                     ));
                 }
-                return Ok(app.place);
+                return Ok((app.place, app.assistant.seen.then(now_ms)));
             }
             Action::Attach(s) => attach = Some(s),
             Action::Dispatch {
@@ -433,6 +488,106 @@ fn ui_loop(
                 let sent = format!("sent to {}", s.info.name);
                 spawn_change(&rt, &tx, s, "reply", Some(sent), async move {
                     c.reply(&id, &text, &clipboard::load(&images)?).await
+                });
+            }
+            Action::AssistantAnswer { id, text, force } => {
+                let (c, tx) = (client.clone(), tx.clone());
+                rt.spawn(async move {
+                    let msgs = match c.assistant_answer(id, &text, force).await {
+                        Ok(_) => vec![Msg::Done {
+                            text: "answer sent".into(),
+                            error: false,
+                            open: None,
+                        }],
+                        Err(e) => answer_failed(id, text, force, &e),
+                    };
+                    for msg in msgs {
+                        let _ = tx.send(msg);
+                    }
+                });
+            }
+            Action::AssistantSetting { scope, level, care } => {
+                let (c, tx) = (client.clone(), tx.clone());
+                rt.spawn(async move {
+                    let set = c
+                        .assistant_set(
+                            &scope,
+                            level.map_or(client::Field::Keep, client::Field::Set),
+                            care.map_or(client::Field::Keep, client::Field::Set),
+                        )
+                        .await;
+                    let name = match &scope {
+                        assistant::Scope::Project { project, .. } => project.as_str(),
+                        assistant::Scope::Session(_) => "session",
+                    };
+                    let msg = match set {
+                        Ok(v) => Msg::Done {
+                            text: assistant::setting_words(name, &v),
+                            error: false,
+                            open: None,
+                        },
+                        Err(e) => {
+                            // Nothing was stored: the level sent must not be stepped from.
+                            if level.is_some() {
+                                let _ = tx.send(Msg::AssistantLevelFailed(scope));
+                            }
+                            Msg::Done {
+                                text: format!("could not change the setting: {e:#}"),
+                                error: true,
+                                open: None,
+                            }
+                        }
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
+            Action::AssistantPause(paused) => {
+                let c = client.clone();
+                spawn_assistant(&rt, &tx, "pause or resume", move || async move {
+                    c.assistant_pause(paused).await?;
+                    Ok(if paused {
+                        "paused: nothing is sent".to_owned()
+                    } else {
+                        "resumed".to_owned()
+                    })
+                });
+            }
+            Action::AssistantDriving { session_id, on } => {
+                let (c, tx) = (client.clone(), tx.clone());
+                rt.spawn(async move {
+                    let msg = match c.assistant_driving(&session_id, on).await {
+                        Ok(v) => Msg::AssistantDriving {
+                            on: v["driving"].as_bool().unwrap_or(on),
+                            session_id,
+                        },
+                        Err(e) => Msg::Done {
+                            text: format!("could not take over or hand back: {e:#}"),
+                            error: true,
+                            open: None,
+                        },
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
+            Action::AssistantDismiss(id) => {
+                let c = client.clone();
+                spawn_assistant(&rt, &tx, "dismiss", move || async move {
+                    c.assistant_dismiss(id).await?;
+                    Ok("dismissed".to_owned())
+                });
+            }
+            Action::AssistantUndo(id) => {
+                let c = client.clone();
+                spawn_assistant(&rt, &tx, "undo", move || async move {
+                    c.assistant_undo(id).await?;
+                    Ok("undone".to_owned())
+                });
+            }
+            Action::AssistantWrong { id, text } => {
+                let c = client.clone();
+                spawn_assistant(&rt, &tx, "mark it wrong", move || async move {
+                    c.assistant_wrong(id, text.as_deref()).await?;
+                    Ok("marked wrong".to_owned())
                 });
             }
             Action::OpenUrl(url) => {
@@ -606,6 +761,122 @@ fn spawn_change(
     });
 }
 
+/// Read what Assistant mode and the list header need: the overview, and the projects when
+/// asked for.
+async fn fetch_assistant(
+    c: &Client,
+    req: assistant::Request,
+) -> anyhow::Result<assistant::Fetched> {
+    let profile = req.profile.as_deref();
+    let (overview, projects) =
+        tokio::try_join!(c.assistant_overview(Some(req.since), profile), async {
+            match req.projects {
+                true => c.assistant_projects(profile).await.map(Some),
+                false => Ok(None),
+            }
+        })?;
+    Ok(assistant::Fetched {
+        version: req.version,
+        profile: req.profile,
+        overview: serde_json::from_value(overview).context("decode the assistant's overview")?,
+        projects: projects
+            .map(serde_json::from_value)
+            .transpose()
+            .context("decode the assistant's projects")?,
+    })
+}
+
+/// What the item card shows beyond the lists: the item as the server has it now and its
+/// session's latest activity. Either failing leaves the card with what the lists gave it.
+async fn fetch_card(c: &Client, req: assistant::CardRequest) -> assistant::CardFetched {
+    let (item, recent) = tokio::join!(
+        c.assistant_item(req.id),
+        c.assistant_activity(
+            Some(assistant::CARD_RECENT_FETCH),
+            Some(&req.session_id),
+            req.profile.as_deref()
+        )
+    );
+    assistant::CardFetched {
+        id: req.id,
+        item: item.ok().and_then(|v| serde_json::from_value(v).ok()),
+        recent: recent
+            .ok()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
+    }
+}
+
+/// What an answer the server refused becomes: a question for the owner when `force` would get
+/// past the refusal (a 409 saying the session moved on, or could not be checked), else the
+/// server's own words as an error. Asked once: an answer sent with `force` is never asked again.
+fn answer_refused(id: i64, text: String, force: bool, e: &anyhow::Error) -> Msg {
+    let refused = e.downcast_ref::<crate::fleet::retry::Refused>();
+    let reason = refused
+        .filter(|r| !force && r.status == reqwest::StatusCode::CONFLICT)
+        .and_then(|r| assistant::force_reason(&r.message));
+    // The server may still be delivering it (a reply waits on the session's machine): not
+    // "could not send".
+    let timed_out = e.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
+    });
+    match reason {
+        Some(reason) => Msg::AssistantConflict { id, text, reason },
+        None if timed_out => Msg::Done {
+            text: "the answer may still be delivered: the server did not answer in time; check \
+                   the session before answering again"
+                .into(),
+            error: true,
+            open: None,
+        },
+        None => Msg::Done {
+            text: format!("could not send the answer: {e:#}"),
+            error: true,
+            open: None,
+        },
+    }
+}
+
+/// What an answer that did not go through becomes: [`answer_refused`], and, when that is an
+/// error rather than a question, the words put back on the line they were typed on.
+fn answer_failed(id: i64, text: String, force: bool, e: &anyhow::Error) -> Vec<Msg> {
+    let msg = answer_refused(id, text.clone(), force, e);
+    match msg {
+        Msg::Done { .. } => vec![msg, Msg::AssistantRestore { id, text }],
+        _ => vec![msg],
+    }
+}
+
+/// Run an assistant action; its answer is `ok` (shown) or an error that says what could not be
+/// done and why, in the server's words.
+fn spawn_assistant<F, Fut>(
+    rt: &tokio::runtime::Handle,
+    tx: &Sender<Msg>,
+    what: &'static str,
+    call: F,
+) where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<String>> + Send + 'static,
+{
+    let tx = tx.clone();
+    rt.spawn(async move {
+        let msg = match call().await {
+            Ok(text) => Msg::Done {
+                text,
+                error: false,
+                open: None,
+            },
+            Err(e) => Msg::Done {
+                text: format!("could not {what}: {e:#}"),
+                error: true,
+                open: None,
+            },
+        };
+        let _ = tx.send(msg);
+    });
+}
+
 /// Make each PR number on screen an OSC 8 hyperlink by writing it again over itself (ratatui
 /// has no hyperlinks of its own); the cursor is left where the frame put it.
 fn paint_links(links: &[ui::Link]) -> io::Result<()> {
@@ -686,6 +957,23 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
                 query,
                 files,
             } => app.files_answered(session_id, query, files),
+            Msg::Assistant(Ok(fetched)) => app.assistant_loaded(fetched),
+            Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
+            Msg::AssistantCard(fetched) => app.assistant_card_loaded(fetched),
+            Msg::AssistantLevelFailed(scope) => app.assistant_level_failed(&scope),
+            Msg::AssistantRestore { id, text } => app.assistant_restore(id, text),
+            Msg::AssistantConflict { id, text, reason } => {
+                app.assistant_conflict(id, text, reason, now);
+            }
+            Msg::AssistantDriving { session_id, on } => {
+                app.assistant_driving(&session_id, on);
+                let text = if on {
+                    "you have the session: the assistant leaves it alone"
+                } else {
+                    "handed the session back to the assistant"
+                };
+                app.set_status(text, false, now);
+            }
             Msg::Started {
                 client_ref,
                 text,

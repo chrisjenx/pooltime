@@ -222,13 +222,13 @@ impl Fake {
     }
 }
 
-struct Agent {
+pub(crate) struct Agent {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Agent {
-    async fn stop(mut self) {
+    pub(crate) async fn stop(mut self) {
         self.stop.take().unwrap().send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), self.task)
             .await
@@ -258,8 +258,12 @@ async fn join_and_configure(
 }
 
 fn spawn_agent(cfg: AgentConfig, fake: &Fake) -> Agent {
+    spawn_agent_with(cfg, fake.cli())
+}
+
+/// Run the agent for `cfg` with `cli` as its Claude Code, until [`Agent::stop`].
+pub(crate) fn spawn_agent_with(cfg: AgentConfig, cli: ClaudeCli) -> Agent {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let cli = fake.cli();
     let task = tokio::spawn(async move {
         agent::run(cfg, cli, async {
             let _ = rx.await;

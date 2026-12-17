@@ -311,6 +311,7 @@ impl Registry {
             machines,
             sessions: self.sessions(now),
             server_capabilities: self.server_capabilities.clone(),
+            assistant: None,
         }
     }
 

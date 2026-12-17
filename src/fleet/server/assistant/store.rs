@@ -1,0 +1,1721 @@
+//! The assistant's server-side persistence in `fleet.db`: items (what it held, handled or would
+//! have done), the activity feed, per-project and per-session settings, driving and pause flags,
+//! stall fingerprints and the figures behind its track record. Plus `decisions.md`, a text-free
+//! line per decision and setting change.
+//!
+//! Text from a session is stored only for items and activity entries with `text_stored` set (the
+//! profile's `store_text`): for any other item those columns are never written, and an activity
+//! entry keeps only a fixed summary, so the database holds none (and with `secure_delete` on,
+//! pruned text is overwritten, not left in free pages).
+
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use anyhow::Context;
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::config::{Care, Level};
+use crate::fleet::proto::{Confidence, StallKind};
+use crate::util::now_ms;
+
+const DAY_MS: u64 = 24 * 3600 * 1000;
+/// Longest reason copied into a `decisions.md` line.
+const REASON_MAX: usize = 160;
+/// Longest id, profile or project copied into a `decisions.md` line.
+const TOKEN_MAX: usize = 128;
+
+/// What an item is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    /// Waiting for the owner's answer.
+    Held,
+    /// A reply the assistant sent on a clear case.
+    Handled,
+    /// A reply the assistant sent on a guess.
+    Guessed,
+    /// Shadow level: the reply it would have sent.
+    WouldReply,
+    /// Shadow level: it would have held this for the owner.
+    WouldHold,
+}
+
+/// How an item ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolution {
+    Answered,
+    ResolvedWithoutYou,
+    Undone,
+    Dismissed,
+}
+
+/// How a decision turned out, once known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// Shadow: the owner then said what the assistant would have.
+    Matched,
+    /// Shadow: the owner said something else.
+    Differed,
+    /// A sent reply the owner left alone.
+    Kept,
+    /// A sent reply the owner undid.
+    Undone,
+    /// A sent reply the owner called wrong.
+    Wrong,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Item {
+    /// Assigned by [`AssistantStore::insert_item`]; ignored on insert.
+    pub id: i64,
+    pub profile: String,
+    /// Keep the session's text in the db. Off: `name`, `decision_key`, `question`, `steps`,
+    /// `suggested_answers`, `reply`, `reason`, `precedent` and `owner_text` are never stored.
+    pub text_stored: bool,
+    pub session_id: String,
+    pub machine: String,
+    pub project: String,
+    pub name: String,
+    pub level: Level,
+    pub care: Care,
+    pub kind: ItemKind,
+    pub stall: StallKind,
+    pub question: Option<String>,
+    pub steps: Vec<String>,
+    pub suggested_answers: Vec<String>,
+    /// What was sent, or would have been.
+    pub reply: Option<String>,
+    pub reason: String,
+    pub precedent: Option<String>,
+    pub confidence: Option<Confidence>,
+    pub always_ask: bool,
+    pub decision_key: Option<String>,
+    pub fingerprint: String,
+    pub created_at: u64,
+    pub resolved_at: Option<u64>,
+    pub resolution: Option<Resolution>,
+    pub owner_text: Option<String>,
+    pub outcome: Option<Outcome>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ActivityEntry {
+    pub at: u64,
+    pub profile: String,
+    pub session_id: Option<String>,
+    pub project: Option<String>,
+    pub kind: String,
+    /// Free text of the entry. Replaced by a fixed, text-free summary when `text_stored` is false
+    /// or `item_id` names an item whose text is not stored.
+    pub text: String,
+    pub item_id: Option<i64>,
+    pub by_owner: bool,
+    /// Whether `text` may be kept (the profile's `store_text`). Off: only a fixed summary is
+    /// written, whether or not the entry names an item.
+    pub text_stored: bool,
+}
+
+/// What a setting applies to. Projects are per profile; a session id is unique on its own.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Scope {
+    Project { profile: String, project: String },
+    Session(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Setting {
+    pub level: Option<Level>,
+    pub care: Option<Care>,
+    pub set_at: u64,
+}
+
+/// The track record of a project over a window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Figures {
+    pub shadow_matched: u32,
+    pub shadow_differed: u32,
+    pub differed_always_ask: u32,
+    pub sent: u32,
+    pub kept: u32,
+    pub undone: u32,
+    pub wrong: u32,
+}
+
+/// The assistant's tables in `fleet.db`, behind one connection. Cheap to clone.
+#[derive(Clone)]
+pub struct AssistantStore {
+    conn: Arc<Mutex<Connection>>,
+    dir: Arc<PathBuf>,
+}
+
+const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project, name, level, \
+    care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
+    always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome";
+
+/// The enum as its snake_case string.
+fn enc<T: Serialize>(v: &T) -> anyhow::Result<String> {
+    match serde_json::to_value(v)? {
+        serde_json::Value::String(s) => Ok(s),
+        other => anyhow::bail!("not a plain enum: {other}"),
+    }
+}
+
+fn dec<T: DeserializeOwned>(s: &str) -> anyhow::Result<T> {
+    Ok(serde_json::from_value(serde_json::Value::String(
+        s.to_owned(),
+    ))?)
+}
+
+fn conversion(
+    idx: usize,
+    e: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, e.into())
+}
+
+fn col<T: DeserializeOwned>(row: &Row<'_>, idx: usize) -> rusqlite::Result<T> {
+    let s: String = row.get(idx)?;
+    dec(&s).map_err(|e| conversion(idx, e))
+}
+
+fn col_opt<T: DeserializeOwned>(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<T>> {
+    match row.get::<_, Option<String>>(idx)? {
+        Some(s) => dec(&s).map(Some).map_err(|e| conversion(idx, e)),
+        None => Ok(None),
+    }
+}
+
+fn col_vec(row: &Row<'_>, idx: usize) -> rusqlite::Result<Vec<String>> {
+    match row.get::<_, Option<String>>(idx)? {
+        Some(s) => serde_json::from_str(&s).map_err(|e| conversion(idx, e)),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
+    Ok(Item {
+        id: row.get(0)?,
+        profile: row.get(1)?,
+        text_stored: row.get(2)?,
+        session_id: row.get(3)?,
+        machine: row.get(4)?,
+        project: row.get(5)?,
+        name: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+        level: col(row, 7)?,
+        care: col(row, 8)?,
+        kind: col(row, 9)?,
+        stall: col(row, 10)?,
+        question: row.get(11)?,
+        steps: col_vec(row, 12)?,
+        suggested_answers: col_vec(row, 13)?,
+        reply: row.get(14)?,
+        reason: row.get::<_, Option<String>>(15)?.unwrap_or_default(),
+        precedent: row.get(16)?,
+        confidence: col_opt(row, 17)?,
+        always_ask: row.get(18)?,
+        decision_key: row.get(19)?,
+        fingerprint: row.get(20)?,
+        created_at: row.get::<_, i64>(21)? as u64,
+        resolved_at: row.get::<_, Option<i64>>(22)?.map(|v| v as u64),
+        resolution: col_opt(row, 23)?,
+        owner_text: row.get(24)?,
+        outcome: col_opt(row, 25)?,
+    })
+}
+
+fn get_item(conn: &Connection, id: i64) -> anyhow::Result<Option<Item>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {ITEM_COLS} FROM assistant_items WHERE id = ?1"),
+            [id],
+            item_from_row,
+        )
+        .optional()?)
+}
+
+/// `s` as one `decisions.md` word: no whitespace or control characters, bounded.
+fn token(s: &str) -> String {
+    s.chars()
+        .take(TOKEN_MAX)
+        .map(|c| {
+            if c.is_whitespace() || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// `s` on one line, bounded.
+fn one_line(s: &str) -> String {
+    let flat: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    flat.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(REASON_MAX)
+        .collect()
+}
+
+fn opt_str<T: Serialize>(v: &Option<T>) -> String {
+    v.as_ref()
+        .and_then(|v| enc(v).ok())
+        .unwrap_or_else(|| "-".into())
+}
+
+/// The fixed summary shown in place of the text of an item that is not stored.
+fn summary(kind: ItemKind, stall: StallKind) -> String {
+    let stall = enc(&stall).unwrap_or_default();
+    match kind {
+        ItemKind::Held => format!("held: {stall}"),
+        ItemKind::Handled | ItemKind::Guessed => "sent reply".into(),
+        ItemKind::WouldReply => "would reply".into(),
+        ItemKind::WouldHold => format!("would hold: {stall}"),
+    }
+}
+
+impl AssistantStore {
+    /// Open (creating when absent) the assistant's tables in the fleet database `db`, shared with
+    /// [`FleetAuth`](crate::fleet::server::auth::FleetAuth); `dir` is where `decisions.md` goes.
+    pub fn open(db: &Path, dir: &Path) -> anyhow::Result<Self> {
+        if let Some(parent) = db.parent() {
+            crate::fsutil::create_private_dir(parent)
+                .with_context(|| format!("create {}", parent.display()))?;
+        }
+        crate::fsutil::create_private_dir(dir)
+            .with_context(|| format!("create {}", dir.display()))?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(db)
+            .with_context(|| format!("create {}", db.display()))?;
+        let conn = Connection::open(db).with_context(|| format!("open {}", db.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        // Deleted text is overwritten, not left in free pages.
+        conn.pragma_update(None, "secure_delete", true)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS assistant_items (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 profile TEXT NOT NULL,
+                 text_stored INTEGER NOT NULL,
+                 session_id TEXT NOT NULL,
+                 machine TEXT NOT NULL,
+                 project TEXT NOT NULL,
+                 name TEXT,
+                 level TEXT NOT NULL,
+                 care TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 stall TEXT NOT NULL,
+                 question TEXT,
+                 steps TEXT,
+                 suggested_answers TEXT,
+                 reply TEXT,
+                 reason TEXT,
+                 precedent TEXT,
+                 confidence TEXT,
+                 always_ask INTEGER NOT NULL,
+                 decision_key TEXT,
+                 fingerprint TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 resolved_at INTEGER,
+                 resolution TEXT,
+                 owner_text TEXT,
+                 outcome TEXT
+             );
+             CREATE INDEX IF NOT EXISTS assistant_items_project
+                 ON assistant_items (profile, project, created_at);
+             CREATE INDEX IF NOT EXISTS assistant_items_created ON assistant_items (created_at);
+             CREATE TABLE IF NOT EXISTS assistant_activity (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 at INTEGER NOT NULL,
+                 profile TEXT NOT NULL,
+                 session_id TEXT,
+                 project TEXT,
+                 kind TEXT NOT NULL,
+                 text TEXT NOT NULL,
+                 item_id INTEGER,
+                 by_owner INTEGER NOT NULL,
+                 text_stored INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS assistant_activity_at ON assistant_activity (at);
+             CREATE TABLE IF NOT EXISTS assistant_settings (
+                 scope TEXT NOT NULL,
+                 profile TEXT NOT NULL,
+                 key TEXT NOT NULL,
+                 level TEXT,
+                 care TEXT,
+                 set_at INTEGER NOT NULL,
+                 PRIMARY KEY (scope, profile, key)
+             );
+             CREATE TABLE IF NOT EXISTS assistant_driving (
+                 session_id TEXT PRIMARY KEY
+             );
+             CREATE TABLE IF NOT EXISTS assistant_seen (
+                 fingerprint TEXT PRIMARY KEY,
+                 at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS assistant_kv (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );",
+        )?;
+        Ok(AssistantStore {
+            conn: Arc::new(Mutex::new(conn)),
+            dir: Arc::new(dir.to_path_buf()),
+        })
+    }
+
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn decisions_path(&self) -> PathBuf {
+        self.dir.join("decisions.md")
+    }
+
+    /// Append one line to `decisions.md`. The database is the record of truth, so a failure here
+    /// is logged (no content) and not returned. Callers hold the connection lock, which also
+    /// serializes this with [`Self::prune`]'s rewrite.
+    fn append_decision(&self, at: u64, line: &str) {
+        let write = || -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(self.decisions_path())?;
+            writeln!(f, "{at} {line}")
+        };
+        if let Err(e) = write() {
+            tracing::warn!(error = %e, "assistant decision log write failed");
+        }
+    }
+
+    // ---- items ----
+
+    /// Store `item` (its `id` is ignored) and return the new id.
+    pub fn insert_item(&self, item: &Item) -> anyhow::Result<i64> {
+        let keep = item.text_stored;
+        let text = |v: &Option<String>| v.clone().filter(|_| keep);
+        let json = |v: &Vec<String>| -> anyhow::Result<Option<String>> {
+            keep.then(|| serde_json::to_string(v))
+                .transpose()
+                .map_err(Into::into)
+        };
+        let conn = self.conn();
+        conn.execute(
+            &format!(
+                "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ITEM_COLS
+            ),
+            params![
+                item.profile,
+                keep,
+                item.session_id,
+                item.machine,
+                item.project,
+                keep.then(|| item.name.clone()),
+                enc(&item.level)?,
+                enc(&item.care)?,
+                enc(&item.kind)?,
+                enc(&item.stall)?,
+                text(&item.question),
+                json(&item.steps)?,
+                json(&item.suggested_answers)?,
+                text(&item.reply),
+                keep.then(|| item.reason.clone()),
+                text(&item.precedent),
+                item.confidence.as_ref().map(enc).transpose()?,
+                item.always_ask,
+                text(&item.decision_key),
+                item.fingerprint,
+                item.created_at as i64,
+                item.resolved_at.map(|v| v as i64),
+                item.resolution.as_ref().map(enc).transpose()?,
+                text(&item.owner_text),
+                item.outcome.as_ref().map(enc).transpose()?,
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        let mut line = format!(
+            "item {id} profile={} session={} project={} kind={} stall={} level={} care={}",
+            token(&item.profile),
+            token(&item.session_id),
+            token(&item.project),
+            enc(&item.kind)?,
+            enc(&item.stall)?,
+            enc(&item.level)?,
+            enc(&item.care)?,
+        );
+        if keep && !item.reason.trim().is_empty() {
+            line.push_str(&format!(" reason={}", one_line(&item.reason)));
+        }
+        self.append_decision(item.created_at, &line);
+        Ok(id)
+    }
+
+    /// Every unresolved item of any kind, newest first; callers split by kind (held and would-hold
+    /// for the owner, would-reply and guessed to check, any for a stall-clears sweep).
+    pub fn open_items(&self) -> anyhow::Result<Vec<Item>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT {ITEM_COLS} FROM assistant_items WHERE resolution IS NULL \
+             ORDER BY created_at DESC, id DESC"
+        ))?;
+        let rows = st.query_map([], item_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// [`Self::open_items`] of session `sid`.
+    pub fn open_items_for_session(&self, sid: &str) -> anyhow::Result<Vec<Item>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT {ITEM_COLS} FROM assistant_items WHERE resolution IS NULL AND session_id = ?1 \
+             ORDER BY created_at DESC, id DESC"
+        ))?;
+        let rows = st.query_map([sid], item_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Replies the assistant sent (handled or guessed) created at or after `since_ms`, newest
+    /// first.
+    pub fn handled_since(&self, since_ms: u64) -> anyhow::Result<Vec<Item>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT {ITEM_COLS} FROM assistant_items WHERE kind IN ('handled', 'guessed') \
+             AND created_at >= ?1 ORDER BY created_at DESC, id DESC"
+        ))?;
+        let rows = st.query_map([since_ms as i64], item_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn item(&self, id: i64) -> anyhow::Result<Option<Item>> {
+        get_item(&self.conn(), id)
+    }
+
+    /// Record how item `id` ended, at `at`, replacing an earlier resolution. `Undone` also sets
+    /// the outcome to `Undone` in the same statement, so the two never disagree. An item that is
+    /// gone (pruned) is left alone.
+    pub fn resolve(&self, id: i64, r: Resolution, at: u64) -> anyhow::Result<()> {
+        let conn = self.conn();
+        self.resolve_where(&conn, id, r, at, "")?;
+        Ok(())
+    }
+
+    /// [`Self::resolve`] only when the item is still unresolved; returns whether it changed. For
+    /// a sweep that must not overwrite an owner's answer it raced.
+    pub fn resolve_open(&self, id: i64, r: Resolution, at: u64) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        self.resolve_where(&conn, id, r, at, " AND resolution IS NULL")
+    }
+
+    fn resolve_where(
+        &self,
+        conn: &Connection,
+        id: i64,
+        r: Resolution,
+        at: u64,
+        and: &str,
+    ) -> anyhow::Result<bool> {
+        let Some(item) = get_item(conn, id)? else {
+            return Ok(false);
+        };
+        let changed = conn.execute(
+            &format!(
+                "UPDATE assistant_items SET resolution = ?2, resolved_at = ?3, \
+                 outcome = CASE WHEN ?2 = 'undone' THEN 'undone' ELSE outcome END \
+                 WHERE id = ?1{and}"
+            ),
+            params![id, enc(&r)?, at as i64],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        self.append_decision(
+            at,
+            &format!(
+                "resolve {id} profile={} session={} project={} resolution={}",
+                token(&item.profile),
+                token(&item.session_id),
+                token(&item.project),
+                enc(&r)?,
+            ),
+        );
+        Ok(true)
+    }
+
+    /// What the owner said about item `id`. A no-op for an item whose text is not stored.
+    pub fn set_owner_text(&self, id: i64, text: &str) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE assistant_items SET owner_text = ?2 WHERE id = ?1 AND text_stored = 1",
+            params![id, text],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_outcome(&self, id: i64, o: Outcome) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE assistant_items SET outcome = ?2 WHERE id = ?1",
+            params![id, enc(&o)?],
+        )?;
+        Ok(())
+    }
+
+    // ---- activity ----
+
+    /// Append to the activity feed. The text is replaced by a fixed summary when the entry names
+    /// an item whose text is not stored ("held: question", "sent reply"), and by the entry's
+    /// `kind` label when `text_stored` is false and there is no such item.
+    pub fn log(&self, e: &ActivityEntry) -> anyhow::Result<()> {
+        let conn = self.conn();
+        let item = match e.item_id {
+            Some(id) => get_item(&conn, id)?,
+            None => None,
+        };
+        let text = match item {
+            Some(i) if !i.text_stored => summary(i.kind, i.stall),
+            _ if !e.text_stored => e.kind.clone(),
+            _ => e.text.clone(),
+        };
+        conn.execute(
+            "INSERT INTO assistant_activity (at, profile, session_id, project, kind, text, \
+             item_id, by_owner, text_stored) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                e.at as i64,
+                e.profile,
+                e.session_id,
+                e.project,
+                e.kind,
+                text,
+                e.item_id,
+                e.by_owner,
+                e.text_stored
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The newest `limit` entries, newest first; only `session`'s and `profile`'s when given.
+    pub fn activity(
+        &self,
+        limit: usize,
+        session: Option<&str>,
+        profile: Option<&str>,
+    ) -> anyhow::Result<Vec<ActivityEntry>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT at, profile, session_id, project, kind, text, item_id, by_owner, text_stored \
+             FROM assistant_activity WHERE (?1 IS NULL OR session_id = ?1) \
+             AND (?2 IS NULL OR profile = ?2) ORDER BY at DESC, id DESC LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![session, profile, limit as i64], |r| {
+            Ok(ActivityEntry {
+                at: r.get::<_, i64>(0)? as u64,
+                profile: r.get(1)?,
+                session_id: r.get(2)?,
+                project: r.get(3)?,
+                kind: r.get(4)?,
+                text: r.get(5)?,
+                item_id: r.get(6)?,
+                by_owner: r.get(7)?,
+                text_stored: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    // ---- settings ----
+
+    /// Replace the setting of `scope`.
+    pub fn set(&self, scope: &Scope, s: &Setting) -> anyhow::Result<()> {
+        let (kind, profile, key) = scope_cols(scope);
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO assistant_settings (scope, profile, key, level, care, set_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                kind,
+                profile,
+                key,
+                s.level.as_ref().map(enc).transpose()?,
+                s.care.as_ref().map(enc).transpose()?,
+                s.set_at as i64
+            ],
+        )?;
+        let target = match scope {
+            Scope::Project { profile, project } => {
+                format!(
+                    "project profile={} project={}",
+                    token(profile),
+                    token(project)
+                )
+            }
+            Scope::Session(id) => format!("session session={}", token(id)),
+        };
+        self.append_decision(
+            s.set_at,
+            &format!(
+                "set {target} level={} care={}",
+                opt_str(&s.level),
+                opt_str(&s.care)
+            ),
+        );
+        Ok(())
+    }
+
+    pub fn setting(&self, scope: &Scope) -> anyhow::Result<Option<Setting>> {
+        let (kind, profile, key) = scope_cols(scope);
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT level, care, set_at FROM assistant_settings \
+                 WHERE scope = ?1 AND profile = ?2 AND key = ?3",
+                params![kind, profile, key],
+                setting_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Every setting, oldest first.
+    pub fn settings(&self) -> anyhow::Result<Vec<(Scope, Setting)>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT level, care, set_at, scope, profile, key FROM assistant_settings \
+             ORDER BY set_at, scope, profile, key",
+        )?;
+        let rows = st.query_map([], |r| {
+            let setting = setting_from_row(r)?;
+            let scope = match r.get::<_, String>(3)?.as_str() {
+                "session" => Scope::Session(r.get(5)?),
+                _ => Scope::Project {
+                    profile: r.get(4)?,
+                    project: r.get(5)?,
+                },
+            };
+            Ok((scope, setting))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    // ---- driving, pause ----
+
+    /// Mark session `sid` as one the owner has handed to the assistant (or take it back).
+    pub fn set_driving(&self, sid: &str, on: bool) -> anyhow::Result<()> {
+        let conn = self.conn();
+        if on {
+            conn.execute(
+                "INSERT OR IGNORE INTO assistant_driving (session_id) VALUES (?1)",
+                [sid],
+            )?;
+        } else {
+            conn.execute("DELETE FROM assistant_driving WHERE session_id = ?1", [sid])?;
+        }
+        Ok(())
+    }
+
+    pub fn driving(&self, sid: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT 1 FROM assistant_driving WHERE session_id = ?1",
+                [sid],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// The global pause: caps every level at `shadow`.
+    pub fn set_paused(&self, on: bool) -> anyhow::Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO assistant_kv (key, value) VALUES ('paused', ?1)",
+            [if on { "1" } else { "0" }],
+        )?;
+        Ok(())
+    }
+
+    pub fn paused(&self) -> anyhow::Result<bool> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT value FROM assistant_kv WHERE key = 'paused'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some_and(|v| v == "1"))
+    }
+
+    /// Note `key` as done; true only the first time. For what is said once (a level suggestion).
+    pub fn mark_once(&self, key: &str) -> anyhow::Result<bool> {
+        let added = self.conn().execute(
+            "INSERT OR IGNORE INTO assistant_kv (key, value) VALUES (?1, '1')",
+            [format!("once/{key}")],
+        )?;
+        Ok(added == 1)
+    }
+
+    // ---- fingerprints ----
+
+    /// Whether the stall with this fingerprint was already looked at.
+    pub fn seen(&self, fp: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT 1 FROM assistant_seen WHERE fingerprint = ?1",
+                [fp],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn mark_seen(&self, fp: &str, at: u64) -> anyhow::Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO assistant_seen (fingerprint, at) VALUES (?1, ?2)",
+            params![fp, at as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_seen(&self, fp: &str) -> anyhow::Result<()> {
+        self.conn()
+            .execute("DELETE FROM assistant_seen WHERE fingerprint = ?1", [fp])?;
+        Ok(())
+    }
+
+    // ---- figures, prune ----
+
+    /// The track record of `project` under `profile` for items created at or after `since_ms`.
+    pub fn figures(&self, profile: &str, project: &str, since_ms: u64) -> anyhow::Result<Figures> {
+        self.figures_at(profile, project, since_ms, now_ms())
+    }
+
+    /// [`Self::figures`] as of `now_ms` (a sent reply with no outcome counts as kept once it is
+    /// more than 24 h old).
+    fn figures_at(
+        &self,
+        profile: &str,
+        project: &str,
+        since_ms: u64,
+        now_ms: u64,
+    ) -> anyhow::Result<Figures> {
+        let kept_before = now_ms.saturating_sub(DAY_MS);
+        let n = |v: i64| u32::try_from(v).unwrap_or(u32::MAX);
+        Ok(self.conn().query_row(
+            "SELECT
+                 COALESCE(SUM(outcome = 'matched'), 0),
+                 COALESCE(SUM(outcome = 'differed'), 0),
+                 COALESCE(SUM(outcome = 'differed' AND always_ask = 1), 0),
+                 COALESCE(SUM(kind IN ('handled', 'guessed')), 0),
+                 COALESCE(SUM(kind IN ('handled', 'guessed')
+                     AND (outcome = 'kept' OR (outcome IS NULL AND created_at < ?4))), 0),
+                 COALESCE(SUM(outcome = 'undone'), 0),
+                 COALESCE(SUM(outcome = 'wrong'), 0)
+             FROM assistant_items WHERE profile = ?1 AND project = ?2 AND created_at >= ?3",
+            params![profile, project, since_ms as i64, kept_before as i64],
+            |r| {
+                Ok(Figures {
+                    shadow_matched: n(r.get(0)?),
+                    shadow_differed: n(r.get(1)?),
+                    differed_always_ask: n(r.get(2)?),
+                    sent: n(r.get(3)?),
+                    kept: n(r.get(4)?),
+                    undone: n(r.get(5)?),
+                    wrong: n(r.get(6)?),
+                })
+            },
+        )?)
+    }
+
+    /// Drop items and activity created before `before_ms`, the fingerprints marked before it, and
+    /// the lines of `decisions.md` older than it. Settings stay. Returns how many items and
+    /// activity entries went.
+    pub fn prune(&self, before_ms: u64) -> anyhow::Result<usize> {
+        let conn = self.conn();
+        let before = before_ms as i64;
+        let items = conn.execute(
+            "DELETE FROM assistant_items WHERE created_at < ?1",
+            [before],
+        )?;
+        let activity = conn.execute("DELETE FROM assistant_activity WHERE at < ?1", [before])?;
+        conn.execute("DELETE FROM assistant_seen WHERE at < ?1", [before])?;
+        if let Err(e) = self.prune_decisions(before_ms) {
+            tracing::warn!(error = %e, "assistant decision log prune failed");
+        }
+        Ok(items + activity)
+    }
+
+    fn prune_decisions(&self, before_ms: u64) -> anyhow::Result<()> {
+        let path = self.decisions_path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut kept = String::new();
+        for line in text.lines() {
+            let old = line
+                .split(' ')
+                .next()
+                .and_then(|t| t.parse::<u64>().ok())
+                .is_some_and(|at| at < before_ms);
+            if !old {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        }
+        if kept != text {
+            crate::fsutil::atomic_write(&path, kept.as_bytes(), 0o600)?;
+        }
+        Ok(())
+    }
+}
+
+fn scope_cols(scope: &Scope) -> (&'static str, &str, &str) {
+    match scope {
+        Scope::Project { profile, project } => ("project", profile, project),
+        Scope::Session(id) => ("session", "", id),
+    }
+}
+
+fn setting_from_row(r: &Row<'_>) -> rusqlite::Result<Setting> {
+    Ok(Setting {
+        level: col_opt(r, 0)?,
+        care: col_opt(r, 1)?,
+        set_at: r.get::<_, i64>(2)? as u64,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::server::auth::FleetAuth;
+
+    fn store() -> (AssistantStore, tempfile::TempDir) {
+        let d = tempfile::tempdir().unwrap();
+        let s =
+            AssistantStore::open(&d.path().join("fleet.db"), &d.path().join("assistant")).unwrap();
+        (s, d)
+    }
+
+    fn held(session: &str, fp: &str) -> Item {
+        Item {
+            id: 0,
+            profile: "default".into(),
+            text_stored: true,
+            session_id: session.into(),
+            machine: "laptop".into(),
+            project: "o/shop-app".into(),
+            name: "shop work".into(),
+            level: Level::Shadow,
+            care: Care::Normal,
+            kind: ItemKind::Held,
+            stall: StallKind::Question,
+            question: Some("Use postgres or sqlite?".into()),
+            steps: vec!["step one".into()],
+            suggested_answers: vec!["postgres".into(), "sqlite".into()],
+            reply: None,
+            reason: "needs a product call".into(),
+            precedent: Some("chose sqlite last time".into()),
+            confidence: Some(Confidence::Medium),
+            always_ask: false,
+            decision_key: Some("db-choice".into()),
+            fingerprint: fp.into(),
+            created_at: 1,
+            resolved_at: None,
+            resolution: None,
+            owner_text: None,
+            outcome: None,
+        }
+    }
+
+    fn entry(at: u64, session: Option<&str>) -> ActivityEntry {
+        ActivityEntry {
+            at,
+            profile: "default".into(),
+            session_id: session.map(Into::into),
+            project: Some("o/shop-app".into()),
+            kind: "peek".into(),
+            text: format!("note {at}"),
+            item_id: None,
+            by_owner: false,
+            text_stored: true,
+        }
+    }
+
+    fn decisions(d: &tempfile::TempDir) -> String {
+        std::fs::read_to_string(d.path().join("assistant/decisions.md")).unwrap()
+    }
+
+    #[test]
+    fn mark_once_is_true_only_the_first_time() {
+        let (s, _d) = store();
+        assert!(s.mark_once("suggest/default/o/a/raise/safe").unwrap());
+        assert!(!s.mark_once("suggest/default/o/a/raise/safe").unwrap());
+        assert!(s.mark_once("suggest/default/o/a/lower/shadow").unwrap());
+        // Its own namespace: a key named like the pause flag leaves the pause alone.
+        assert!(s.mark_once("paused").unwrap());
+        assert!(!s.paused().unwrap());
+    }
+
+    #[test]
+    fn held_items_are_open_until_resolved() {
+        let (s, _d) = store();
+        let id = s.insert_item(&held("s1", "fp1")).unwrap();
+        assert_eq!(s.open_items().unwrap().len(), 1);
+        s.resolve(id, Resolution::Answered, 2).unwrap();
+        assert!(s.open_items().unwrap().is_empty());
+        let item = s.item(id).unwrap().unwrap();
+        assert_eq!(item.resolution, Some(Resolution::Answered));
+        assert_eq!(item.resolved_at, Some(2));
+        assert_eq!(item.id, id);
+        assert!(s.item(id + 100).unwrap().is_none());
+    }
+
+    #[test]
+    fn items_round_trip_every_field() {
+        let (s, _d) = store();
+        let want = Item {
+            reply: Some("go with postgres".into()),
+            confidence: Some(Confidence::High),
+            always_ask: true,
+            kind: ItemKind::WouldReply,
+            outcome: Some(Outcome::Differed),
+            ..held("s1", "fp1")
+        };
+        let id = s.insert_item(&want).unwrap();
+        s.set_owner_text(id, "sqlite please").unwrap();
+        let got = s.item(id).unwrap().unwrap();
+        assert_eq!(
+            got,
+            Item {
+                id,
+                owner_text: Some("sqlite please".into()),
+                ..want
+            }
+        );
+    }
+
+    #[test]
+    fn every_kind_is_open_until_resolved() {
+        let (s, _d) = store();
+        let kinds = [
+            ItemKind::Held,
+            ItemKind::WouldHold,
+            ItemKind::WouldReply,
+            ItemKind::Guessed,
+        ];
+        let ids: Vec<i64> = kinds
+            .iter()
+            .enumerate()
+            .map(|(n, kind)| {
+                s.insert_item(&Item {
+                    kind: *kind,
+                    session_id: if n % 2 == 0 { "s1".into() } else { "s2".into() },
+                    ..held("s", &format!("fp{n}"))
+                })
+                .unwrap()
+            })
+            .collect();
+        let open_ids = || -> Vec<i64> { s.open_items().unwrap().iter().map(|i| i.id).collect() };
+        assert_eq!(open_ids().len(), 4);
+        let for_s1: Vec<i64> = s
+            .open_items_for_session("s1")
+            .unwrap()
+            .iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(for_s1, vec![ids[2], ids[0]]);
+        assert!(s.open_items_for_session("nobody").unwrap().is_empty());
+        for id in &ids {
+            s.resolve(*id, Resolution::ResolvedWithoutYou, 5).unwrap();
+        }
+        assert!(open_ids().is_empty());
+        assert!(s.open_items_for_session("s1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolve_open_never_overwrites_an_earlier_resolution() {
+        let (s, d) = store();
+        let id = s.insert_item(&held("s1", "a")).unwrap();
+        s.resolve(id, Resolution::Answered, 2).unwrap();
+        assert!(!s
+            .resolve_open(id, Resolution::ResolvedWithoutYou, 3)
+            .unwrap());
+        let item = s.item(id).unwrap().unwrap();
+        assert_eq!(item.resolution, Some(Resolution::Answered));
+        assert_eq!(item.resolved_at, Some(2));
+        // On an open item it resolves, once.
+        let open = s.insert_item(&held("s1", "b")).unwrap();
+        assert!(s
+            .resolve_open(open, Resolution::ResolvedWithoutYou, 4)
+            .unwrap());
+        assert!(!s.resolve_open(open, Resolution::Dismissed, 5).unwrap());
+        assert_eq!(
+            s.item(open).unwrap().unwrap().resolution,
+            Some(Resolution::ResolvedWithoutYou)
+        );
+        assert!(!s
+            .resolve_open(open + 100, Resolution::Dismissed, 6)
+            .unwrap());
+        // Only the two real resolutions are in the decision log.
+        assert_eq!(
+            decisions(&d)
+                .lines()
+                .filter(|l| l.contains(" resolve "))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn resolving_undone_records_the_undone_outcome() {
+        let (s, _d) = store();
+        let day = 24 * 3600 * 1000;
+        let sent = |fp: &str| Item {
+            kind: ItemKind::Handled,
+            created_at: 1000,
+            ..held("s1", fp)
+        };
+        let undone = s.insert_item(&sent("u")).unwrap();
+        let kept = s.insert_item(&sent("k")).unwrap();
+        s.resolve(undone, Resolution::Undone, 2000).unwrap();
+        assert_eq!(
+            s.item(undone).unwrap().unwrap().outcome,
+            Some(Outcome::Undone)
+        );
+        // Other resolutions leave the outcome alone.
+        s.resolve(kept, Resolution::Dismissed, 2000).unwrap();
+        assert_eq!(s.item(kept).unwrap().unwrap().outcome, None);
+        let f = s
+            .figures_at("default", "o/shop-app", 0, 1000 + 2 * day)
+            .unwrap();
+        assert_eq!((f.sent, f.undone, f.kept), (2, 1, 1));
+        // Through resolve_open too.
+        let again = s.insert_item(&sent("u2")).unwrap();
+        assert!(s.resolve_open(again, Resolution::Undone, 2000).unwrap());
+        assert_eq!(
+            s.item(again).unwrap().unwrap().outcome,
+            Some(Outcome::Undone)
+        );
+    }
+
+    #[test]
+    fn resolved_without_you_counts_by_kind() {
+        let (s, _d) = store();
+        let day = 24 * 3600 * 1000;
+        let now = 1000 + 2 * day;
+        // A sent item resolved without the owner is still sent, and kept once a day has passed.
+        let sent = s
+            .insert_item(&Item {
+                kind: ItemKind::Handled,
+                created_at: 1000,
+                ..held("s1", "sent")
+            })
+            .unwrap();
+        s.resolve(sent, Resolution::ResolvedWithoutYou, 2000)
+            .unwrap();
+        let f = s.figures_at("default", "o/shop-app", 0, now).unwrap();
+        assert_eq!(
+            f,
+            Figures {
+                sent: 1,
+                kept: 1,
+                ..Figures::default()
+            }
+        );
+        // A non-sent item resolved without the owner adds nothing to any figure.
+        for (n, kind) in [ItemKind::WouldHold, ItemKind::Held]
+            .into_iter()
+            .enumerate()
+        {
+            let id = s
+                .insert_item(&Item {
+                    kind,
+                    created_at: 1000,
+                    ..held("s2", &format!("other{n}"))
+                })
+                .unwrap();
+            s.resolve(id, Resolution::ResolvedWithoutYou, 2000).unwrap();
+        }
+        assert_eq!(s.figures_at("default", "o/shop-app", 0, now).unwrap(), f);
+    }
+
+    #[test]
+    fn handled_items_list_by_time() {
+        let (s, _d) = store();
+        s.insert_item(&Item {
+            kind: ItemKind::Handled,
+            created_at: 10,
+            ..held("s1", "a")
+        })
+        .unwrap();
+        s.insert_item(&Item {
+            kind: ItemKind::Handled,
+            created_at: 30,
+            ..held("s2", "b")
+        })
+        .unwrap();
+        s.insert_item(&Item {
+            kind: ItemKind::Held,
+            created_at: 40,
+            ..held("s3", "c")
+        })
+        .unwrap();
+        let got = s.handled_since(20).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].session_id, "s2");
+    }
+
+    #[test]
+    fn owner_text_and_outcome_are_recorded() {
+        let (s, _d) = store();
+        let id = s.insert_item(&held("s1", "a")).unwrap();
+        s.set_owner_text(id, "owner said this").unwrap();
+        s.set_outcome(id, Outcome::Matched).unwrap();
+        let item = s.item(id).unwrap().unwrap();
+        assert_eq!(item.owner_text.as_deref(), Some("owner said this"));
+        assert_eq!(item.outcome, Some(Outcome::Matched));
+    }
+
+    #[test]
+    fn activity_lists_newest_first_and_filters_by_session() {
+        let (s, _d) = store();
+        s.log(&entry(1, Some("s1"))).unwrap();
+        s.log(&entry(2, Some("s2"))).unwrap();
+        s.log(&entry(3, Some("s1"))).unwrap();
+        s.log(&ActivityEntry {
+            by_owner: true,
+            item_id: Some(7),
+            ..entry(4, None)
+        })
+        .unwrap();
+        let all = s.activity(10, None, None).unwrap();
+        assert_eq!(all.iter().map(|e| e.at).collect::<Vec<_>>(), [4, 3, 2, 1]);
+        assert!(all[0].by_owner && all[0].item_id == Some(7) && all[0].session_id.is_none());
+        assert_eq!(s.activity(2, None, None).unwrap().len(), 2);
+        let s1 = s.activity(10, Some("s1"), None).unwrap();
+        assert_eq!(s1.iter().map(|e| e.at).collect::<Vec<_>>(), [3, 1]);
+        assert_eq!(s1[0], entry(3, Some("s1")));
+    }
+
+    #[test]
+    fn activity_filters_by_profile() {
+        let (s, _d) = store();
+        s.log(&entry(1, Some("s1"))).unwrap();
+        s.log(&ActivityEntry {
+            profile: "claude-work".into(),
+            ..entry(2, Some("s2"))
+        })
+        .unwrap();
+        s.log(&ActivityEntry {
+            profile: "claude-work".into(),
+            ..entry(3, Some("s1"))
+        })
+        .unwrap();
+        let at = |v: Vec<ActivityEntry>| v.iter().map(|e| e.at).collect::<Vec<_>>();
+        assert_eq!(
+            at(s.activity(10, None, Some("claude-work")).unwrap()),
+            [3, 2]
+        );
+        assert_eq!(at(s.activity(10, None, Some("default")).unwrap()), [1]);
+        assert_eq!(
+            at(s.activity(10, Some("s1"), Some("claude-work")).unwrap()),
+            [3]
+        );
+        assert!(s.activity(10, None, Some("nobody")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unlinked_no_store_entry_keeps_no_text() {
+        let (s, d) = store();
+        s.log(&ActivityEntry {
+            profile: "claude-work".into(),
+            text: "UNIQUE-UNLINKED-TEXT".into(),
+            text_stored: false,
+            ..entry(1, Some("w1"))
+        })
+        .unwrap();
+        let got = s.activity(10, None, None).unwrap();
+        assert_eq!(got[0].text, "peek");
+        assert!(!got[0].text_stored);
+        drop(s);
+        let bytes = std::fs::read(d.path().join("fleet.db")).unwrap();
+        assert!(!bytes
+            .windows(b"UNIQUE-UNLINKED".len())
+            .any(|w| w == b"UNIQUE-UNLINKED"));
+    }
+
+    #[test]
+    fn activity_of_a_no_store_item_is_text_free() {
+        let (s, _d) = store();
+        let held_id = s
+            .insert_item(&Item {
+                text_stored: false,
+                ..held("w1", "a")
+            })
+            .unwrap();
+        let sent_id = s
+            .insert_item(&Item {
+                text_stored: false,
+                kind: ItemKind::Handled,
+                ..held("w1", "b")
+            })
+            .unwrap();
+        let kept_id = s.insert_item(&held("w2", "c")).unwrap();
+        for id in [held_id, sent_id, kept_id] {
+            s.log(&ActivityEntry {
+                text: "SECRET-SESSION-TEXT".into(),
+                item_id: Some(id),
+                ..entry(5, Some("w1"))
+            })
+            .unwrap();
+        }
+        let got = s.activity(10, None, None).unwrap();
+        let text_of = |id| {
+            got.iter()
+                .find(|e| e.item_id == Some(id))
+                .unwrap()
+                .text
+                .clone()
+        };
+        assert_eq!(text_of(held_id), "held: question");
+        assert_eq!(text_of(sent_id), "sent reply");
+        assert_eq!(text_of(kept_id), "SECRET-SESSION-TEXT");
+    }
+
+    #[test]
+    fn settings_round_trip_per_scope() {
+        let (s, _d) = store();
+        let shop = Scope::Project {
+            profile: "default".into(),
+            project: "o/shop-app".into(),
+        };
+        s.set(
+            &shop,
+            &Setting {
+                level: Some(Level::Shadow),
+                care: Some(Care::Strict),
+                set_at: 1,
+            },
+        )
+        .unwrap();
+        s.set(
+            &Scope::Session("s1".into()),
+            &Setting {
+                level: Some(Level::Watch),
+                care: None,
+                set_at: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(s.setting(&shop).unwrap().unwrap().care, Some(Care::Strict));
+        assert_eq!(
+            s.setting(&Scope::Session("s1".into()))
+                .unwrap()
+                .unwrap()
+                .level,
+            Some(Level::Watch)
+        );
+        assert!(s
+            .setting(&Scope::Project {
+                profile: "claude-work".into(),
+                project: "o/shop-app".into()
+            })
+            .unwrap()
+            .is_none());
+        assert_eq!(s.settings().unwrap().len(), 2);
+        // Setting again replaces the row.
+        s.set(
+            &shop,
+            &Setting {
+                level: Some(Level::Safe),
+                care: None,
+                set_at: 3,
+            },
+        )
+        .unwrap();
+        let again = s.setting(&shop).unwrap().unwrap();
+        assert_eq!(
+            (again.level, again.care, again.set_at),
+            (Some(Level::Safe), None, 3)
+        );
+        assert_eq!(s.settings().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn settings_and_figures_are_per_profile() {
+        let (s, _d) = store();
+        let scope = |p: &str| Scope::Project {
+            profile: p.into(),
+            project: "o/app".into(),
+        };
+        s.set(
+            &scope("default"),
+            &Setting {
+                level: Some(Level::Autopilot),
+                care: None,
+                set_at: 1,
+            },
+        )
+        .unwrap();
+        s.set(
+            &scope("claude-work"),
+            &Setting {
+                level: Some(Level::Off),
+                care: Some(Care::Strict),
+                set_at: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s.setting(&scope("default")).unwrap().unwrap().level,
+            Some(Level::Autopilot)
+        );
+        let work = s.setting(&scope("claude-work")).unwrap().unwrap();
+        assert_eq!(
+            (work.level, work.care),
+            (Some(Level::Off), Some(Care::Strict))
+        );
+        let listed = s.settings().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|(sc, _)| *sc == scope("claude-work")));
+
+        let item = |profile: &str, fp: &str, outcome| Item {
+            profile: profile.into(),
+            project: "o/app".into(),
+            kind: ItemKind::WouldReply,
+            outcome: Some(outcome),
+            ..held("s", fp)
+        };
+        s.insert_item(&item("default", "a", Outcome::Matched))
+            .unwrap();
+        s.insert_item(&item("default", "b", Outcome::Matched))
+            .unwrap();
+        s.insert_item(&item("claude-work", "c", Outcome::Differed))
+            .unwrap();
+        let d = s.figures("default", "o/app", 0).unwrap();
+        let w = s.figures("claude-work", "o/app", 0).unwrap();
+        assert_eq!((d.shadow_matched, d.shadow_differed), (2, 0));
+        assert_eq!((w.shadow_matched, w.shadow_differed), (0, 1));
+    }
+
+    #[test]
+    fn figures_count_outcomes_per_project() {
+        let (s, _d) = store();
+        let day = 24 * 3600 * 1000;
+        let now = 100 * day;
+        let shadow = |fp: &str, outcome, always_ask| Item {
+            project: "o/shop-app".into(),
+            kind: ItemKind::WouldReply,
+            outcome: Some(outcome),
+            always_ask,
+            created_at: now - 1000,
+            ..held("s1", fp)
+        };
+        s.insert_item(&shadow("m1", Outcome::Matched, false))
+            .unwrap();
+        s.insert_item(&shadow("m2", Outcome::Matched, true))
+            .unwrap();
+        s.insert_item(&shadow("d1", Outcome::Differed, true))
+            .unwrap();
+        // A differed item without always_ask counts as differed only.
+        s.insert_item(&shadow("d2", Outcome::Differed, false))
+            .unwrap();
+        // homelab: 3 sent, 1 undone, 1 wrong, 1 kept
+        let sent = |fp: &str, kind, outcome| Item {
+            project: "o/homelab".into(),
+            kind,
+            outcome: Some(outcome),
+            created_at: now - 1000,
+            ..held("s2", fp)
+        };
+        s.insert_item(&sent("h1", ItemKind::Handled, Outcome::Undone))
+            .unwrap();
+        s.insert_item(&sent("h2", ItemKind::Guessed, Outcome::Wrong))
+            .unwrap();
+        s.insert_item(&sent("h3", ItemKind::Handled, Outcome::Kept))
+            .unwrap();
+        // Items resolved without the owner count nowhere.
+        let gone = s.insert_item(&held("s3", "g1")).unwrap();
+        s.resolve(gone, Resolution::ResolvedWithoutYou, now)
+            .unwrap();
+        let shop = s.figures_at("default", "o/shop-app", 0, now).unwrap();
+        assert_eq!(
+            shop,
+            Figures {
+                shadow_matched: 2,
+                shadow_differed: 2,
+                differed_always_ask: 1,
+                ..Figures::default()
+            }
+        );
+        let lab = s.figures_at("default", "o/homelab", 0, now).unwrap();
+        assert_eq!(
+            lab,
+            Figures {
+                sent: 3,
+                kept: 1,
+                undone: 1,
+                wrong: 1,
+                ..Figures::default()
+            }
+        );
+        assert_eq!(
+            s.figures_at("default", "o/none", 0, now).unwrap(),
+            Figures::default()
+        );
+    }
+
+    #[test]
+    fn a_sent_item_with_no_outcome_is_kept_after_a_day() {
+        let (s, _d) = store();
+        let day = 24 * 3600 * 1000;
+        let mk = |fp: &str, created_at| Item {
+            kind: ItemKind::Handled,
+            created_at,
+            ..held("s1", fp)
+        };
+        s.insert_item(&mk("old", 1000)).unwrap();
+        s.insert_item(&mk("fresh", 1000 + day)).unwrap();
+        let f = s
+            .figures_at("default", "o/shop-app", 0, 1000 + day + 10)
+            .unwrap();
+        assert_eq!((f.sent, f.kept), (2, 1));
+        // `since` limits the window.
+        let f = s
+            .figures_at("default", "o/shop-app", 1000 + 1, 1000 + day + 10)
+            .unwrap();
+        assert_eq!((f.sent, f.kept), (1, 0));
+    }
+
+    #[test]
+    fn no_store_items_leave_no_text_in_the_db() {
+        let (s, d) = store();
+        let id = s
+            .insert_item(&Item {
+                profile: "claude-work".into(),
+                text_stored: false,
+                question: Some("UNIQUE-WORK-TEXT?".into()),
+                reply: Some("UNIQUE-WORK-REPLY".into()),
+                reason: "UNIQUE-WORK-REASON".into(),
+                precedent: Some("UNIQUE-WORK-PRECEDENT".into()),
+                steps: vec!["UNIQUE-WORK-STEP".into()],
+                suggested_answers: vec!["UNIQUE-WORK-ANSWER".into()],
+                owner_text: Some("UNIQUE-WORK-OWNER-INSERT".into()),
+                name: "UNIQUE-WORK-NAME".into(),
+                decision_key: Some("UNIQUE-WORK-KEY".into()),
+                ..held("w1", "fpw")
+            })
+            .unwrap();
+        s.set_owner_text(id, "UNIQUE-OWNER-TEXT").unwrap();
+        s.log(&ActivityEntry {
+            item_id: Some(id),
+            text: "UNIQUE-ACTIVITY-TEXT".into(),
+            ..entry(3, Some("w1"))
+        })
+        .unwrap();
+        let item = s.item(id).unwrap().unwrap();
+        assert!(!item.text_stored);
+        assert_eq!(
+            (item.question, item.reply, item.precedent, item.owner_text),
+            (None, None, None, None)
+        );
+        assert!(item.steps.is_empty() && item.suggested_answers.is_empty());
+        assert_eq!(item.reason, "");
+        assert_eq!((item.name.as_str(), item.decision_key), ("", None));
+        drop(s);
+        let mut files = vec![d.path().join("fleet.db")];
+        for suffix in ["-wal", "-journal"] {
+            files.push(d.path().join(format!("fleet.db{suffix}")));
+        }
+        files.push(d.path().join("assistant/decisions.md"));
+        for f in files.iter().filter(|f| f.exists()) {
+            let bytes = std::fs::read(f).unwrap();
+            assert!(
+                !bytes.windows(b"UNIQUE".len()).any(|w| w == b"UNIQUE"),
+                "text stored in {}",
+                f.display()
+            );
+        }
+        // The ids are still there.
+        assert!(decisions(&d).contains("w1"));
+    }
+
+    #[test]
+    fn fingerprints_survive_reopen() {
+        let d = tempfile::tempdir().unwrap();
+        let open = || {
+            AssistantStore::open(&d.path().join("fleet.db"), &d.path().join("assistant")).unwrap()
+        };
+        open().mark_seen("fp", 1).unwrap();
+        let s = open();
+        assert!(s.seen("fp").unwrap() && !s.seen("other").unwrap());
+        s.forget_seen("fp").unwrap();
+        assert!(!s.seen("fp").unwrap());
+    }
+
+    #[test]
+    fn pause_and_driving_toggle_and_persist() {
+        let d = tempfile::tempdir().unwrap();
+        let open = || {
+            AssistantStore::open(&d.path().join("fleet.db"), &d.path().join("assistant")).unwrap()
+        };
+        let s = open();
+        assert!(!s.paused().unwrap() && !s.driving("s1").unwrap());
+        s.set_paused(true).unwrap();
+        s.set_driving("s1", true).unwrap();
+        s.set_driving("s1", true).unwrap();
+        drop(s);
+        let s = open();
+        assert!(s.paused().unwrap() && s.driving("s1").unwrap());
+        assert!(!s.driving("s2").unwrap());
+        s.set_paused(false).unwrap();
+        s.set_driving("s1", false).unwrap();
+        assert!(!s.paused().unwrap() && !s.driving("s1").unwrap());
+    }
+
+    #[test]
+    fn decisions_md_gets_a_line_per_decision_and_setting() {
+        let (s, d) = store();
+        let id = s
+            .insert_item(&Item {
+                question: Some("RULES-TEXT-QUESTION".into()),
+                precedent: Some("RULES-TEXT-PRECEDENT".into()),
+                ..held("s1", "fp1")
+            })
+            .unwrap();
+        s.resolve(id, Resolution::Dismissed, 2).unwrap();
+        s.set(
+            &Scope::Project {
+                profile: "default".into(),
+                project: "o/shop-app".into(),
+            },
+            &Setting {
+                level: Some(Level::Safe),
+                care: None,
+                set_at: 3,
+            },
+        )
+        .unwrap();
+        s.set(
+            &Scope::Session("s9".into()),
+            &Setting {
+                level: Some(Level::Off),
+                care: Some(Care::Strict),
+                set_at: 4,
+            },
+        )
+        .unwrap();
+        let text = decisions(&d);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert!(lines[0].contains("item") && lines[0].contains("s1") && lines[0].contains("held"));
+        assert!(lines[0].contains("o/shop-app") && lines[0].contains(&id.to_string()));
+        assert!(lines[0].contains("needs a product call"));
+        assert!(lines[1].contains("resolve") && lines[1].contains("dismissed"));
+        assert!(lines[2].contains("o/shop-app") && lines[2].contains("safe"));
+        assert!(lines[3].contains("s9") && lines[3].contains("off") && lines[3].contains("strict"));
+        assert!(!text.contains("RULES-TEXT") && !text.contains("postgres"));
+    }
+
+    #[test]
+    fn decisions_md_lines_stay_on_one_line_and_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (s, d) = store();
+        s.insert_item(&Item {
+            reason: "line one\nline two\r\n- injected".into(),
+            project: "o/shop\napp".into(),
+            ..held("s1", "fp1")
+        })
+        .unwrap();
+        assert_eq!(decisions(&d).lines().count(), 1);
+        let mode =
+            |p: std::path::PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(d.path().join("assistant/decisions.md")), 0o600);
+        assert_eq!(mode(d.path().join("assistant")), 0o700);
+        assert_eq!(mode(d.path().join("fleet.db")), 0o600);
+    }
+
+    #[test]
+    fn prune_drops_old_text_keeps_new_and_settings() {
+        let (s, d) = store();
+        for (at, fp) in [(10, "old"), (1000, "new")] {
+            s.insert_item(&Item {
+                created_at: at,
+                ..held("s1", fp)
+            })
+            .unwrap();
+            s.log(&entry(at, Some("s1"))).unwrap();
+        }
+        s.mark_seen("old", 10).unwrap();
+        s.mark_seen("new", 1000).unwrap();
+        s.set(
+            &Scope::Session("s1".into()),
+            &Setting {
+                level: Some(Level::Watch),
+                care: None,
+                set_at: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(s.prune(500).unwrap(), 2);
+        let items = s.open_items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].fingerprint, "new");
+        let act = s.activity(10, None, None).unwrap();
+        assert_eq!(act.len(), 1);
+        assert_eq!(act[0].at, 1000);
+        assert_eq!(s.settings().unwrap().len(), 1);
+        assert!(!s.seen("old").unwrap() && s.seen("new").unwrap());
+        // The decision log drops the lines before the cutoff; the setting's line (set_at 5)
+        // goes with them, the new item's stays.
+        let text = decisions(&d);
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.starts_with("1000 "));
+        // Appending still works after the rewrite.
+        s.insert_item(&held("s2", "later")).unwrap();
+        assert_eq!(decisions(&d).lines().count(), 2);
+    }
+
+    #[test]
+    fn shares_fleet_db_with_auth() {
+        use crate::fleet::server::auth::{CodeTrust, Role};
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("fleet.db");
+        let auth = FleetAuth::open(&db).unwrap();
+        let s = AssistantStore::open(&db, &d.path().join("assistant")).unwrap();
+        let id = s.insert_item(&held("s1", "fp1")).unwrap();
+        s.mark_seen("fp1", 1).unwrap();
+        // Both keep working on the one file.
+        let code = auth
+            .create_join_code(
+                Role::View,
+                "laptop",
+                std::time::Duration::from_secs(60),
+                "https://example.test",
+                CodeTrust::System,
+            )
+            .unwrap();
+        assert!(!code.is_empty());
+        assert_eq!(s.open_items().unwrap().len(), 1);
+        drop((auth, s));
+        let auth = FleetAuth::open(&db).unwrap();
+        let s = AssistantStore::open(&db, &d.path().join("assistant")).unwrap();
+        assert!(auth.list().unwrap().is_empty());
+        assert!(s.item(id).unwrap().is_some() && s.seen("fp1").unwrap());
+    }
+}

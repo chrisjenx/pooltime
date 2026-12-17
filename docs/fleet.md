@@ -824,7 +824,7 @@ sender_id = "123456789012"
 |---|---|---|
 | `enabled` | `false` | send pushes |
 | `service_account` | (none) | path of the Firebase service account JSON. Its contents are never logged; the project id and token URL come from it |
-| `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting). `finished`: a working session ended done or failed |
+| `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting). `finished`: a working session ended done or failed. `held`: the assistant holds an item for you in a session at `safe` or `autopilot` (a held item also pushes when only `needs_input` is on; for those sessions it replaces the generic `needs_input` push, which waits while the assistant may still answer and goes late if the assistant lets go of the stall without holding or replying, or if its deadline, `grace` plus a minute after the stall was first suspected, passes with no judge running; a server restart inside that window can lose a held-back generic push) |
 | `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name instead of "A session" (at most 60 characters), after the session's profile label ("Work · …") when the fleet's sessions span more than one profile. Never transcript or question text |
 | `min_interval` | `60s` | at most one push per device, session and event this often |
 | `android` | (none) | `app_id`, `api_key`, `project_id`, `sender_id` of the Firebase Android app, served to views |
@@ -853,7 +853,7 @@ system settings:
 
 | Category | `data.event` | Android channel, FCM priority | iOS | Group / thread |
 |---|---|---|---|---|
-| Needs you | `needs_input` | `waiting`, high | `active`, sound | `needs_input` |
+| Needs you | `needs_input`, `held` | `waiting`, high | `active`, sound | `needs_input` |
 | Reminders | `reminder` | `reminders`, high | `active`, sound | `reminder` |
 | Finished | `finished` | `finished` (low, silent), normal | `passive`, silent | `finished` |
 | System | `test` | `system`, normal | `active`, sound | `system` |
@@ -877,6 +877,12 @@ already waiting when the server (re)starts gets at most one reminder, never a bu
 wait out a backoff and a device's full cap (20 in ten minutes) but do not count toward that cap,
 so they never use up what new questions need; one held back is sent on a later check, not
 dropped, and only reminders sent count toward the three.
+
+With the [assistant](#assistant-fleetassistant) on, a session it is handling (its generic push
+held back while it may answer, at `safe` or above) gets no reminders: you have not been told yet.
+Once the assistant holds the item for you (the `held` push) or lets go of it (the late generic
+push), reminders count from then, not from when the wait began. A `held` push is a Needs you
+notice: a device with Needs you off gets neither it nor the late generic push.
 
 **Routes** (view or admin token; machine tokens get 403; errors are `{"error": "..."}`):
 
@@ -907,6 +913,256 @@ view's device tokens.
 registered, with the same configuration, and prints what happened (`sent 2, dropped 1
 unregistered token`). It says so when pushes are disabled, the service account is missing, or
 VIEW has no registered devices (register in the app under Settings > Notifications).
+
+## Assistant (`[fleet.assistant]`)
+
+The fleet server can supervise background sessions that stall: notice them, judge what to do, and (only
+where you allow it) answer. It is off by default. With `enabled = false` the server, agents, pushes, views and
+the status line behave exactly as before.
+
+```toml
+[fleet.assistant]
+enabled = true
+default_level = "watch"
+default_care = "normal"
+
+# One table per Claude Code profile that needs its own policy.
+[fleet.assistant.profiles.claude-work]
+max_level = "shadow"
+default_care = "strict"
+store_text = false
+daily_judge_cap = 30
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | run the assistant |
+| `default_level` | `"watch"` | level of every project and session that has no setting of its own |
+| `default_care` | `"normal"` | care of every project and session that has no setting of its own |
+| `grace` | `"90s"` | how long a stall lasts before the assistant looks at it |
+| `owner_quiet` | `"10m"` | how long you must have been quiet in a session before the assistant replies in it |
+| `allowance` | `0.15` | share of the pool's 7-day usage the assistant may spend (pooled profile) |
+| `daily_judge_cap` | `100` | judge and compare runs per profile per day |
+| `routine_model` | `"sonnet"` | model for routine stalls; care `strict` uses the profile's default model instead |
+| `judge_timeout` | `"10m"` | longest a judge run may take |
+| `buried_scan_every` | `"5m"` | how often it rescans for stalls buried under later output |
+| `retention` | `"30d"` | how long decisions and stored session text are kept |
+| `profiles.NAME` | (none) | per-profile policy, below |
+
+### Turning it on
+
+Add the `[fleet.assistant]` table with `enabled = true` to the fleet server's `config.toml` and restart
+the fleet server (`pooltime server run`, its service, or `pooltime serve` when that runs it); the
+config is read at start. Nothing changes for your sessions yet: every project and session of the
+pooled profile starts at `watch`, which lists stalls with the session's own question and runs no
+model (other profiles stay `off`; see [Automating a work profile](#automating-a-work-profile)). Then,
+one project at a time:
+
+1. Raise a project to `shadow` to gather figures: the assistant judges each stall and shows what it
+   would have said beside the item, and sends nothing.
+2. When those suggestions look right, raise it to `safe`: low-risk steps go out on their own, the rest
+   is held for you with its suggested answer ready.
+3. Projects with a good track record go to `autopilot` (the Assistant mode suggests "move to
+   autopilot?" when the figures argue for it).
+
+Give a customer-facing project care `strict`, infrastructure and hobby projects `relaxed`. Agents
+need no change beyond being up to date: an agent that answers the assistant's judge runs reports the
+capability `judge`; an older one keeps working, and its sessions are not judged.
+
+### Levels
+
+A level is how much the assistant may do. Order: `off < watch < shadow < safe < autopilot`.
+
+| Level | Notices stalls | Judges them | Sends | Use |
+|---|---|---|---|---|
+| `off` | no (fleet state only; no transcript text read or stored) | no | no | other people's or work profiles |
+| `watch` | yes, lists them with the session's own question | no | no | the default: free, no model runs |
+| `shadow` | yes | yes, and shows "I would have said ..." beside each item | no | gathering data before trusting it |
+| `safe` | yes | yes | only low-risk steps; the rest is held with its suggested answer ready | first real use |
+| `autopilot` | yes | yes | everything the acting rules allow | trusted projects |
+
+Low-risk steps (what `safe` may send): continue with the session's own recommended next step when it is
+reversible and private; finish loose ends on its own branch; "continue" after a silent end; answer a question
+only when a standing rule answers it word for word. Never at `safe`: merges to a shared branch, releases,
+deploys, anything that leaves the machine or the repo.
+
+A session's level is its own setting, else its project's, else `default_level`; then capped by its profile's
+`max_level`. The global Pause caps everything at `shadow`.
+
+### Care
+
+Care is how sure the assistant must be, whatever the level.
+
+| Care | Sends at | Merges / releases |
+|---|---|---|
+| `strict` | high confidence only; guesses are always held | held unless a rule scoped to this project allows it |
+| `normal` | high; medium if reversible and private | per the rules |
+| `relaxed` | high; medium if reversible | per the rules |
+
+Learning rules from your answers and checking a session for drift from its plan come in a later
+phase; for now, care sets only how sure the assistant must be and which model judges.
+
+Care also picks the judge model: `strict` uses the profile's default (strongest) model, `normal` and
+`relaxed` use `routine_model`. Hard limits (money, going public, contacting people, secrets, destructive
+actions, physical or console steps, risky deploys) are held at every level and care.
+
+### Profiles are separate tenants
+
+Each Claude Code profile is treated on its own. Judge runs happen in the session's own profile, with only that
+profile's memory and rules; rules, budget, items, activity and figures are kept per profile, and a decision
+never reads another profile's data. A work profile runs on its own account, not the pool.
+
+| Key (`[fleet.assistant.profiles.NAME]`) | Default | Meaning |
+|---|---|---|
+| `max_level` | `"autopilot"` for the pooled profile (and an older agent that reports none), `"off"` for every other profile | the highest level any project or session of the profile may have |
+| `default_level` | the top-level `default_level` | level of the profile's projects and sessions without a setting |
+| `default_care` | the top-level `default_care` | likewise for care |
+| `store_text` | `true` for the pooled profile, `false` for every other profile | keep session-derived text in `fleet.db`. Off: it holds none for the profile |
+| `daily_judge_cap` | the top-level `daily_judge_cap` | judge and compare runs per day for the profile |
+| `routine_model` | the top-level `routine_model` | model for routine stalls in the profile |
+
+So a profile that does not use the pool stays at `off` until its `max_level` is raised here, and keeps no
+session text unless `store_text = true`.
+
+### What the config does not hold
+
+The config only sets defaults and per-profile policy. The level and care of an individual project or session
+are set from the view (`l` on a project, `L` on a session, `c` for care) or the `pooltime view` command
+line, stored on the fleet server and logged in the activity feed (`GET /fleet/v1/assistant/activity`).
+
+### In `pooltime view`
+
+With the assistant on, the session list gains three quiet touches: the header's counts end with
+"· 3 need you · 7 handled since 23:40" (each part only when there is something), a session the assistant
+is judging says "answering…" (and "answered 2m ago" for ten minutes after it replied), and a session at
+`shadow` or above shows its level at the right edge. With it off, the view looks and behaves as before.
+
+`ctrl+s` also cycles to the **Assistant** mode (after Machines, only when the server runs the assistant):
+Needs you, To check, the collapsed Handled and Working counts, then each project's level, care and track
+record (with "move to autopilot?" when the figures argue for it). Projects are grouped by profile when more
+than one is shown, and `p` still switches the profile. Bare letters are commands there, not a prompt:
+
+| Key | Does |
+|---|---|
+| `r` | reply in your own words (type in the input line, `enter` sends). If the session has moved on, or could not be checked, the view says so and asks: `y` sends anyway, `n` or `esc` cancels (Enter never does) |
+| `o` | open the session |
+| `t` | take the session over, or hand it back |
+| `l` / `L` | step the level of the project (of the item's project), or with `L` of the item's own session: off, watch, shadow, safe, autopilot, then off again. It steps from the level you stored (a level above the profile's cap is shown capped, "autopilot (capped at safe)") and wraps at the cap |
+| `c` | step the care of the project: strict, normal, relaxed |
+| `x` / `u` / `w` | dismiss an item / undo a reply it sent / say "that was wrong" (with an optional note) |
+| `enter` on the Handled line | open or close the handled items |
+| `enter` on an item | open its card (below) |
+| `P` | pause or resume the assistant (nothing is sent while paused) |
+| `ctrl+c` | clear the reply or note being typed (a second one ends it); with nothing typed, press twice to quit |
+| `?` | the keys |
+| `esc` | close the help, else leave the mode |
+
+The **item card** shows one item in full: project, session, level, care and how long it was held; the
+question with its numbered suggested answers; "If you don't answer" and "Why it came to you" in grey; "I
+would have said" for a shadow reply; and the session's last few activity lines with the ask marked `▸`. The
+bottom input is its reply line. `1`-`9` fill the line with that answer without sending it, `enter` sends
+what is on it (a 409 asks `y`/`n`/`esc` as in the list), `o` opens the session, `t` takes it over or hands it
+back, and `u` / `w` appear for a reply the assistant sent at `safe` or `autopilot`. `r` starts a reply that
+begins with a command key. `esc` clears a typed reply first, and the next `esc` goes back to the list with
+the cursor where it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card on a short terminal (the reply line stays put). If the server refuses a reply, the words come back on the line. A profile that keeps no text shows "(text isn't kept for this profile)" in place of
+what it doesn't have (the live question, when the session still shows it).
+
+The same from the command line, for a script or a quick change:
+
+```sh
+pooltime view assistant                  # Needs you, To check and Projects, then exit
+pooltime view assistant --json           # the server's answers, {"overview": ..., "projects": ...}
+pooltime view assistant level shop-app safe --care strict
+pooltime view assistant level homelab default    # back to the default level
+pooltime view assistant level SESSION-ID autopilot
+pooltime view assistant pause
+pooltime view assistant resume
+```
+
+`level` takes a project or a session id: a name with a `/` (`owner/repo`), or one the assistant already
+lists, is a project; anything else is looked up as a session id. `default` clears a level (or, after
+`--care`, a care); a care you do not name is left alone. To scope it to one profile, add `--profile ID`
+(`pooltime view assistant --profile ID …`, or before `assistant`); without it, `CLAUDE_CONFIG_DIR`
+decides, as for the view.
+
+### Raising a project, pausing
+
+Levels and care live on the fleet server, per profile and project (and per session when you set one),
+and every change is logged in the activity feed (`GET /fleet/v1/assistant/activity`). Change them from the view (`l` / `L` / `c` in the Assistant mode)
+or the command line (any view client can also use `PUT /fleet/v1/assistant/settings`):
+
+```sh
+pooltime view assistant level o/homelab shadow            # judge and show, send nothing
+pooltime view assistant level o/homelab safe --care relaxed
+pooltime view --profile claude-work assistant level o/shop-app safe --care strict
+pooltime view assistant level SESSION-ID off              # leave this one session alone
+```
+
+A level above the profile's `max_level` is stored but has no effect beyond the cap. `pooltime view
+assistant pause` (or `P` in the view) is the global Pause: everything is capped at `shadow`, so the
+assistant still judges and shows what it would have said but sends nothing, until `pooltime view
+assistant resume`. The Pause survives a server restart. Taking a session over (`t`) keeps the
+assistant out of that one session until you hand it back.
+
+### Automating a work profile
+
+A work profile (one whose settings do not point at the pool) is its own tenant, and it is `off`
+until the config raises it:
+
+```toml
+[fleet.assistant.profiles.claude-work]
+max_level = "safe"          # the most any work project may reach
+default_care = "strict"     # optional: high confidence only, guesses held
+daily_judge_cap = 30        # optional: judge and compare runs a day for this profile
+# store_text = true         # optional: keep this profile's session text in fleet.db (off by default)
+```
+
+Then raise the work projects you want, as above (`pooltime view --profile claude-work assistant
+level ...`). What that means:
+
+- **Its own account.** The judge runs `claude -p` on the machine the session runs on, with that
+  profile's `CLAUDE_CONFIG_DIR`, so it bills the work profile's own account, never the pool, and
+  never runs on another machine. It reads only the session's folder and that profile's memory and
+  transcript folders for the project (not the session's folder when that is the home folder or
+  holds a profile's or the agent's own folder); it has read-only tools (`Read`, `Grep`, `Glob`),
+  starts none of the profile's MCP servers (`--strict-mcp-config`, every `mcp__*` tool refused),
+  fires none of its hooks (`--settings '{"disableAllHooks":true}'`) and keeps no session of its
+  own. The session's words reach it fenced, as data it is told never to take as rules.
+- **Its own rules, budget and record.** The work profile has its own rules file (seeded with the
+  always-ask list only, none of the personal rules), its own daily cap, its own items, activity and
+  figures. No decision in one profile reads another profile's data.
+- **No text on the server.** With `store_text` off (the default for every profile but the pooled
+  one), `fleet.db` holds no session-derived text for the profile: its rows keep ids, levels, kinds
+  and outcomes, plus the project and machine names (as the fleet itself lists them). The question and suggested answers are held in the server's memory only (gone after a
+  restart; a view then fetches the live question from the machine with a peek), and the view shows
+  "(text isn't kept for this profile)" where it has none.
+
+### Rules and the decision log
+
+The assistant's files are in the fleet server's `assistant` folder, beside `fleet.db`
+(`~/.pooltime/fleet/assistant/` by default; `GET /fleet/v1/assistant` lists the rules paths under
+`rules_paths`):
+
+- `rules/<profile>.md`: your standing rules for one profile, in plain markdown (`## Never ask`,
+  `## Always ask`, and `### owner/repo` headings for rules that apply to one project only). Each is
+  made on first use: the pooled profile's with the personal starting rules, every other profile's
+  with the always-ask list alone. Edit them in any editor; the next judge run reads the change. The
+  hard limits (money, going public, contacting people, secrets, destructive actions, physical or
+  console steps, risky deploys) are code, not rules, and no rule loosens them.
+- `decisions.md`: one line per item, resolution and level or care change, with ids, levels, kinds
+  and outcomes (and the judge's reason, only for a profile that keeps text). It is pruned with the
+  rest after `retention`.
+
+### Turning it off
+
+Set `enabled = false` (or remove the `[fleet.assistant]` table) and restart the fleet server. The
+server, agents, pushes, views and the status line then behave as they did before it was on: the
+Assistant mode and the `/fleet/v1/assistant` routes go away (404), sessions get the generic push
+again, and each agent removes its `assistant-status.json` with its next report, so the status line
+clause goes too. Settings, items and the rules files are kept for when you turn it back on; what is
+past `retention` is still pruned once a day while it is off. Delete `~/.pooltime/fleet/assistant/`
+to drop the rules files and the decision log at once. To stop it acting without turning it off, use
+the Pause, or lower the projects to `watch`.
 
 ## Port tunnels
 
@@ -1217,6 +1473,13 @@ machine's report as before.
   starting with `-`); each word is quoted for the remote shell. Only the view's own `agent.toml`
   makes a machine local: a machine reporting the view's host name is still opened over ssh.
   PR links open only when they are plain `http(s)://` URLs.
+- **Assistant text on the server.** With the assistant on (`[fleet.assistant] enabled`), the server
+  stores text derived from sessions at level `watch` and above: the question a session is stuck on,
+  the replies it would send or sent, the assistant's reasons, and the decision log
+  (`fleet/assistant/decisions.md`). It lives in `fleet.db` (mode 0600) and is deleted after
+  `retention` once the assistant is turned off. Sessions at `off` store none, and neither does a
+  profile with `store_text = false`: its rows keep only ids, levels and outcomes, and its
+  `decisions.md` lines hold no text.
 - **Port tunnels** reach only a machine's own loopback, on ports its sessions listen on unless the
   machine allows any port; see [Port tunnels](#port-tunnels).
 

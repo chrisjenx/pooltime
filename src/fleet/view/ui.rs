@@ -79,7 +79,8 @@ fn counts_line(app: &App) -> String {
     if c.scheduled > 0 {
         parts.push(format!("{} scheduled", c.scheduled));
     }
-    parts.join(" · ")
+    // With the assistant on, a quiet clause: how many need the owner, how many it handled.
+    format!("{}{}", parts.join(" · "), app.assistant_clause())
 }
 
 /// The logo's width, before each header line's text.
@@ -189,6 +190,8 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     };
     let (text, text_style) = if st.armed {
         (ARMED.to_owned(), Style::new().fg(ROSE))
+    } else if let Some(note) = app.assistant_note(s, now_ms) {
+        (note, grey())
     } else if app.mode == ViewMode::Folder {
         (format!("{} · {}", state_label(&s.info), summary(s)), grey())
     } else {
@@ -223,6 +226,13 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         format!("  {:>w$}", age(now_ms, row_age(&s.info)), w = AGE_WIDTH),
         grey(),
     ));
+    if cols.level > 0 {
+        let level = app.assistant_row_level(s).map_or("", |l| l.as_str());
+        spans.push(Span::styled(
+            format!("  {level:>w$}", w = cols.level),
+            grey(),
+        ));
+    }
     Line::from(spans)
 }
 
@@ -249,6 +259,8 @@ struct Cols {
     summary: usize,
     machine: usize,
     pr: usize,
+    /// The assistant's level, right-aligned past the age; 0 unless some listed session has one.
+    level: usize,
 }
 
 fn columns(app: &App, entries: &[Entry], width: usize) -> Cols {
@@ -266,18 +278,25 @@ fn columns(app: &App, entries: &[Entry], width: usize) -> Cols {
         .min(width / 2);
     let machine = widest(&|s| machine_cell(app, s).chars().count()).unwrap_or(0);
     let pr = widest(&|s| pr_cell(&s.info.prs).chars().count()).unwrap_or(0);
+    let level = widest(&|s| {
+        app.assistant_row_level(s)
+            .map_or(0, |l| l.as_str().chars().count())
+    })
+    .unwrap_or(0);
     let fixed = 4
         + name
         + 2
         + if machine > 0 { machine + 2 } else { 0 }
         + if pr > 0 { pr + 2 } else { 0 }
         + 2
-        + AGE_WIDTH;
+        + AGE_WIDTH
+        + if level > 0 { level + 2 } else { 0 };
     Cols {
         name,
         summary: width.saturating_sub(fixed),
         machine,
         pr,
+        level,
     }
 }
 
@@ -438,7 +457,17 @@ fn rule(width: u16) -> Line<'static> {
 }
 
 /// The hint line under the input, as Claude Code words it for each state.
-fn footer_text(app: &App, now: Instant, head: Option<&Head>) -> String {
+fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> String {
+    if app.mode == ViewMode::Assistant {
+        return app
+            .assistant
+            .prompt(width)
+            .or_else(|| app.assistant.card_hint())
+            .unwrap_or_else(|| {
+                "enter card · r reply · t take over · o open · l level · c care · x dismiss · u undo · P pause all · ? help"
+                    .into()
+            });
+    }
     if !app.armed(now).is_empty() {
         return "ctrl+x to confirm".into();
     }
@@ -483,7 +512,7 @@ fn footer_text(app: &App, now: Instant, head: Option<&Head>) -> String {
     "enter to open · space to reply · ctrl+x to remove · ? for shortcuts".into()
 }
 
-fn footer(app: &App, now: Instant, head: Option<&Head>) -> Line<'static> {
+fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'static> {
     if let Some((name, machine)) = &app.opening {
         return Line::from(vec![
             Span::styled(
@@ -496,6 +525,12 @@ fn footer(app: &App, now: Instant, head: Option<&Head>) -> Line<'static> {
             ),
         ]);
     }
+    if app.mode == ViewMode::Assistant && app.assistant.confirming() {
+        return Line::styled(
+            format!("  {}", footer_text(app, now, width, head)),
+            Style::new().fg(AMBER),
+        );
+    }
     if let Some(st) = app.status_now(now) {
         let style = if st.error {
             Style::new().fg(RED)
@@ -507,11 +542,14 @@ fn footer(app: &App, now: Instant, head: Option<&Head>) -> Line<'static> {
     if !app.connected {
         return Line::styled("  reconnecting…", Style::new().fg(AMBER));
     }
-    Line::styled(format!("  {}", footer_text(app, now, head)), grey())
+    Line::styled(format!("  {}", footer_text(app, now, width, head)), grey())
 }
 
 /// Claude Code's shortcut table (3 rows of 4), our additions folded in where it has room.
 fn help_cells(app: &App) -> [&'static str; 16] {
+    if app.mode == ViewMode::Assistant {
+        return super::assistant::help_cells();
+    }
     let pin = match app.selected_session() {
         Some(s) if s.info.pinned => "ctrl+t to unpin",
         _ => "ctrl+t to pin",
@@ -682,18 +720,24 @@ fn reply_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
 fn input_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
     let (prefix, input) = if app.finding {
         ("⌕ ", &app.filter_text)
+    } else if app.mode == ViewMode::Assistant {
+        ("❯ ", &app.assistant.draft)
     } else {
         ("❯ ", &app.input)
     };
     if input.is_empty() {
+        let assistant_hint;
         let hint = if app.finding {
             "name or summary · s:state · n:name"
+        } else if app.mode == ViewMode::Assistant {
+            assistant_hint = app.assistant.placeholder();
+            assistant_hint.as_str()
         } else {
             PLACEHOLDER
         };
         let line = Line::from(vec![
             Span::styled(prefix, grey()),
-            Span::styled(hint, grey()),
+            Span::styled(hint.to_owned(), grey()),
         ]);
         return (vec![line], (0, 2));
     }
@@ -815,8 +859,8 @@ fn place_spans(app: &App, with_project: bool) -> Vec<Span<'static>> {
 
 /// The hint row, with where a new session runs on its right while the bottom input shows.
 fn hint_row(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'static> {
-    let mut line = footer(app, now, head);
-    if app.peek || app.opening.is_some() {
+    let mut line = footer(app, now, width, head);
+    if app.peek || app.opening.is_some() || app.mode == ViewMode::Assistant {
         return line;
     }
     let used = line.width();
@@ -1174,7 +1218,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         list: areas.list,
         ..Hit::default()
     };
-    let list = (app.mode != ViewMode::Machines).then(|| {
+    let list = (!matches!(app.mode, ViewMode::Machines | ViewMode::Assistant)).then(|| {
         let view = list_view(app, width, now, now_ms);
         let offset = scroll_offset(
             view.selected_line,
@@ -1280,6 +1324,21 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     // it when no name is being renamed on screen.
     let mut renaming_shown = false;
     match m.list {
+        None if app.mode == ViewMode::Assistant => {
+            let (lines, selected) = if app.assistant.card_open() {
+                (app.assistant_card_lines(width, now_ms), 0)
+            } else {
+                app.assistant_lines(width, now_ms)
+            };
+            let offset = if app.assistant.card_open() {
+                app.assistant
+                    .card_scroll()
+                    .min(lines.len().saturating_sub(a.list.height as usize))
+            } else {
+                scroll_offset(selected, lines.len(), a.list.height as usize)
+            };
+            frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), a.list);
+        }
         None => frame.render_widget(Paragraph::new(machine_lines(app, width, now_ms)), a.list),
         Some(list) => {
             frame.render_widget(

@@ -5,6 +5,7 @@
 //! to their floors (see [`Config::normalize`]). Durations are humantime strings
 //! in TOML (`"15m"`, `"2500ms"`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -415,6 +416,9 @@ pub struct FleetCfg {
     /// `[fleet.push]`: remote push notifications to the phone app (`docs/fleet.md`).
     #[serde(skip_serializing_if = "PushCfg::is_default")]
     pub push: PushCfg,
+    /// `[fleet.assistant]`: the supervising assistant (`docs/fleet.md`). Off by default.
+    #[serde(skip_serializing_if = "AssistantCfg::is_default")]
+    pub assistant: AssistantCfg,
 }
 
 impl Default for FleetCfg {
@@ -426,7 +430,216 @@ impl Default for FleetCfg {
             advertise: Vec::new(),
             inference_url: None,
             push: PushCfg::default(),
+            assistant: AssistantCfg::default(),
         }
+    }
+}
+
+/// How much the assistant may do in a project or session. Ordered: each level allows what the
+/// ones below it do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    /// Fleet state only: no transcript text read or stored, no judging, no sends.
+    Off,
+    /// Notices stalls and lists them; no model runs.
+    Watch,
+    /// Judges stalls and shows what it would have said; sends nothing.
+    Shadow,
+    /// Sends only low-risk steps; the rest is held.
+    Safe,
+    /// Sends everything the acting rules allow.
+    Autopilot,
+}
+
+impl Level {
+    /// Reads the session (a peek): `watch` and above.
+    pub fn peeks(self) -> bool {
+        self >= Level::Watch
+    }
+
+    /// Runs the judge: `shadow` and above.
+    pub fn judges(self) -> bool {
+        self >= Level::Shadow
+    }
+
+    /// May send a reply: `safe` and above.
+    pub fn sends(self) -> bool {
+        self >= Level::Safe
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Off => "off",
+            Level::Watch => "watch",
+            Level::Shadow => "shadow",
+            Level::Safe => "safe",
+            Level::Autopilot => "autopilot",
+        }
+    }
+}
+
+/// How sure the assistant must be before it acts, whatever the level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Care {
+    Strict,
+    Normal,
+    Relaxed,
+}
+
+impl Care {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Care::Strict => "strict",
+            Care::Normal => "normal",
+            Care::Relaxed => "relaxed",
+        }
+    }
+}
+
+/// `[fleet.assistant]`: defaults for the supervising assistant and the policy of each Claude
+/// Code profile. Per-project and per-session levels are not config; they live on the server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssistantCfg {
+    pub enabled: bool,
+    pub default_level: Level,
+    pub default_care: Care,
+    /// How long a stall must last before the assistant looks at it.
+    #[serde(with = "humantime_serde")]
+    pub grace: Duration,
+    /// How long the owner must have been quiet in a session before the assistant replies in it.
+    #[serde(with = "humantime_serde")]
+    pub owner_quiet: Duration,
+    /// Share of the pool's 7-day usage the assistant may spend (pooled profile).
+    pub allowance: f64,
+    /// Judge and compare runs per profile per day.
+    pub daily_judge_cap: u32,
+    /// Model for routine stalls (care `strict` uses the profile's default model instead).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routine_model: Option<String>,
+    #[serde(with = "humantime_serde")]
+    pub judge_timeout: Duration,
+    #[serde(with = "humantime_serde")]
+    pub buried_scan_every: Duration,
+    /// How long decisions and stored session text are kept.
+    #[serde(with = "humantime_serde")]
+    pub retention: Duration,
+    /// Per-profile policy, keyed by the profile id (`claude-work`).
+    pub profiles: BTreeMap<String, ProfileCfg>,
+}
+
+impl Default for AssistantCfg {
+    fn default() -> Self {
+        AssistantCfg {
+            enabled: false,
+            default_level: Level::Watch,
+            default_care: Care::Normal,
+            grace: SECS(90),
+            owner_quiet: SECS(600),
+            allowance: 0.15,
+            daily_judge_cap: 100,
+            routine_model: Some("sonnet".into()),
+            judge_timeout: SECS(600),
+            buried_scan_every: SECS(300),
+            retention: SECS(30 * 86400),
+            profiles: BTreeMap::new(),
+        }
+    }
+}
+
+/// `[fleet.assistant.profiles.NAME]`: overrides of the defaults for one Claude Code profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileCfg {
+    /// The highest level any project or session of this profile may have.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_level: Option<Level>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_level: Option<Level>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_care: Option<Care>,
+    /// Keep session-derived text in `fleet.db` for this profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_text: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_judge_cap: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routine_model: Option<String>,
+}
+
+/// One profile's resolved policy: its [`ProfileCfg`] over the [`AssistantCfg`] defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfilePolicy {
+    pub profile: String,
+    /// Whether the profile runs on the pool.
+    pub pooled: bool,
+    pub max_level: Level,
+    pub default_level: Level,
+    pub default_care: Care,
+    pub store_text: bool,
+    pub daily_judge_cap: u32,
+    pub routine_model: Option<String>,
+}
+
+impl ProfilePolicy {
+    /// The model a judge run at this care uses: `None` is the profile's own default model
+    /// (`strict`), else the routine model.
+    pub fn model_for(&self, care: Care) -> Option<&str> {
+        match care {
+            Care::Strict => None,
+            Care::Normal | Care::Relaxed => self.routine_model.as_deref(),
+        }
+    }
+}
+
+impl AssistantCfg {
+    /// The policy of `profile` (`None`: an older agent that reports no profile, which is
+    /// `default`). A pooled or unknown profile is open (`autopilot` cap, text stored); any other
+    /// profile is capped at `off` and stores no text until its config says otherwise.
+    pub fn policy(&self, profile: Option<&str>, pooled: bool) -> ProfilePolicy {
+        let name = profile.unwrap_or("default");
+        let own = self.profiles.get(name);
+        let open = pooled || profile.is_none();
+        ProfilePolicy {
+            profile: name.to_string(),
+            pooled,
+            max_level: own.and_then(|p| p.max_level).unwrap_or(if open {
+                Level::Autopilot
+            } else {
+                Level::Off
+            }),
+            default_level: own
+                .and_then(|p| p.default_level)
+                .unwrap_or(self.default_level),
+            default_care: own
+                .and_then(|p| p.default_care)
+                .unwrap_or(self.default_care),
+            store_text: own.and_then(|p| p.store_text).unwrap_or(open),
+            daily_judge_cap: own
+                .and_then(|p| p.daily_judge_cap)
+                .unwrap_or(self.daily_judge_cap),
+            routine_model: own
+                .and_then(|p| p.routine_model.clone())
+                .or_else(|| self.routine_model.clone()),
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == AssistantCfg::default()
+    }
+
+    /// Kept within what the assistant can use: `allowance` a share from 0 to 1 (a value that is
+    /// not a number spends nothing), `judge_timeout` from 30 s to 30 min (what an agent allows).
+    pub fn bounded(mut self) -> AssistantCfg {
+        self.allowance = if self.allowance.is_finite() {
+            self.allowance.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.judge_timeout = self.judge_timeout.clamp(SECS(30), SECS(1800));
+        self
     }
 }
 
@@ -438,6 +651,9 @@ pub enum PushEvent {
     NeedsInput,
     /// A working session ended done or failed.
     Finished,
+    /// The assistant holds an item for the owner (a session at `safe` or `autopilot`). Not in
+    /// the default list: with it off, a held item still pushes when `needs_input` is on.
+    Held,
     /// A session still needs input some minutes after it first asked (sent only to devices whose
     /// notification settings ask for reminders; not an `events` entry: it follows `needs_input`).
     Reminder,
@@ -448,6 +664,7 @@ impl PushEvent {
         match self {
             PushEvent::NeedsInput => "needs_input",
             PushEvent::Finished => "finished",
+            PushEvent::Held => "held",
             PushEvent::Reminder => "reminder",
         }
     }
@@ -640,6 +857,7 @@ impl Config {
             .anthropic
             .usage_fetch_timeout
             .max(Duration::from_millis(250));
+        self.fleet.assistant = std::mem::take(&mut self.fleet.assistant).bounded();
     }
 
     /// Atomically write `config.toml` with mode 0600.
@@ -921,9 +1139,151 @@ mod tests {
         let d = PushCfg::default();
         assert!(!d.enabled && !d.include_names);
         assert_eq!(d.events, [PushEvent::NeedsInput, PushEvent::Finished]);
+        assert!(
+            !d.events.contains(&PushEvent::Held),
+            "held is opt-in by name"
+        );
+        assert_eq!(PushEvent::Held.as_str(), "held");
+        let held: Config = toml::from_str("[fleet.push]\nevents = [\"held\"]\n").unwrap();
+        assert_eq!(held.fleet.push.events, [PushEvent::Held]);
         assert_eq!(d.min_interval, SECS(60));
         let saved = toml::to_string(&Config::default()).unwrap();
         assert!(!saved.contains("push"), "{saved}");
+    }
+
+    #[test]
+    fn assistant_defaults_off_and_watching() {
+        let c = AssistantCfg::default();
+        assert!(!c.enabled);
+        assert_eq!(
+            (c.default_level, c.default_care),
+            (Level::Watch, Care::Normal)
+        );
+        assert_eq!(c.grace, Duration::from_secs(90));
+        assert_eq!(c.owner_quiet, Duration::from_secs(600));
+        assert_eq!(c.allowance, 0.15);
+        assert_eq!(c.daily_judge_cap, 100);
+        assert_eq!(c.routine_model.as_deref(), Some("sonnet"));
+        assert_eq!(c.judge_timeout, Duration::from_secs(600));
+        assert_eq!(c.buried_scan_every, Duration::from_secs(300));
+        assert_eq!(c.retention, Duration::from_secs(30 * 86400));
+    }
+
+    #[test]
+    fn assistant_values_are_kept_in_bounds() {
+        let b = |allowance: f64, judge_timeout: u64| {
+            let c = AssistantCfg {
+                allowance,
+                judge_timeout: Duration::from_secs(judge_timeout),
+                ..AssistantCfg::default()
+            }
+            .bounded();
+            (c.allowance, c.judge_timeout.as_secs())
+        };
+        assert_eq!(b(0.15, 600), (0.15, 600));
+        assert_eq!(b(-1.0, 5), (0.0, 30));
+        assert_eq!(b(3.0, 100_000), (1.0, 1800));
+        assert_eq!(b(f64::NAN, 30), (0.0, 30));
+        assert_eq!(b(f64::INFINITY, 1800), (0.0, 1800));
+        // The runtime config is bounded on load.
+        let mut cfg = Config::default();
+        cfg.fleet.assistant.allowance = 2.0;
+        cfg.fleet.assistant.judge_timeout = Duration::ZERO;
+        cfg.normalize();
+        assert_eq!(cfg.fleet.assistant.allowance, 1.0);
+        assert_eq!(cfg.fleet.assistant.judge_timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn levels_are_ordered_and_say_what_they_allow() {
+        assert!(
+            Level::Off < Level::Watch
+                && Level::Watch < Level::Shadow
+                && Level::Shadow < Level::Safe
+                && Level::Safe < Level::Autopilot
+        );
+        assert!(!Level::Off.peeks() && Level::Watch.peeks());
+        assert!(!Level::Watch.judges() && Level::Shadow.judges());
+        assert!(!Level::Shadow.sends() && Level::Safe.sends() && Level::Autopilot.sends());
+        assert_eq!(Level::Autopilot.as_str(), "autopilot");
+        assert_eq!(Care::Relaxed.as_str(), "relaxed");
+    }
+
+    #[test]
+    fn assistant_parses_from_toml() {
+        let f: FleetCfg = toml::from_str(
+            r#"
+            [assistant]
+            enabled = true
+            default_level = "shadow"
+            default_care = "strict"
+            grace = "2m"
+            [assistant.profiles.claude-work]
+            max_level = "autopilot"
+            default_care = "strict"
+            daily_judge_cap = 300
+        "#,
+        )
+        .unwrap();
+        assert!(f.assistant.enabled);
+        assert_eq!(
+            (f.assistant.default_level, f.assistant.default_care),
+            (Level::Shadow, Care::Strict)
+        );
+        assert_eq!(f.assistant.grace, Duration::from_secs(120));
+        let w = f.assistant.policy(Some("claude-work"), false);
+        assert_eq!(
+            (w.max_level, w.default_care, w.daily_judge_cap),
+            (Level::Autopilot, Care::Strict, 300)
+        );
+        assert!(!w.store_text); // not set: off for a profile outside the pool
+    }
+
+    #[test]
+    fn profile_policy_defaults_pooled_open_others_off_and_private() {
+        let c = AssistantCfg::default();
+        let p = c.policy(Some("default"), true);
+        assert_eq!(
+            (
+                p.max_level,
+                p.default_level,
+                p.store_text,
+                p.daily_judge_cap
+            ),
+            (Level::Autopilot, Level::Watch, true, 100)
+        );
+        let w = c.policy(Some("claude-work"), false);
+        assert_eq!((w.max_level, w.store_text), (Level::Off, false));
+        assert_eq!(c.policy(None, true).profile, "default"); // older agent
+    }
+
+    #[test]
+    fn strict_care_uses_the_profile_default_model() {
+        let p = AssistantCfg::default().policy(Some("default"), true);
+        assert_eq!(p.model_for(Care::Strict), None);
+        assert_eq!(p.model_for(Care::Normal), Some("sonnet"));
+        assert_eq!(p.model_for(Care::Relaxed), Some("sonnet"));
+    }
+
+    #[test]
+    fn default_assistant_is_not_written() {
+        assert!(!toml::to_string(&FleetCfg::default())
+            .unwrap()
+            .contains("assistant"));
+        let saved = toml::to_string(&Config::default()).unwrap();
+        assert!(!saved.contains("assistant"), "{saved}");
+    }
+
+    #[test]
+    fn levels_and_care_serialize_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&Level::Autopilot).unwrap(),
+            "\"autopilot\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Care::Relaxed).unwrap(),
+            "\"relaxed\""
+        );
     }
 
     #[test]

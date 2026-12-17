@@ -1,6 +1,10 @@
 //! Wire types shared by the fleet server, agents and views (JSON, snake_case).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+use crate::config::{Care, Level};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -37,6 +41,9 @@ pub mod capability {
     /// Serves several Claude Code profiles: sessions carry [`super::SessionInfo::profile`] and
     /// [`super::Command::Dispatch`] takes a `profile`.
     pub const PROFILES: &str = "profiles";
+    /// Answers [`super::Command::Judge`] and [`super::Command::Compare`]: a read-only model run
+    /// over one session's stall.
+    pub const JUDGE: &str = "judge";
     /// Opens tunnels to the loopback ports its sessions listen on ([`super::Command::OpenTunnel`]);
     /// its sessions list [`super::SessionInfo::ports`].
     pub const TUNNEL: &str = "tunnel";
@@ -529,6 +536,9 @@ pub struct Snapshot {
     /// list it. Empty from older servers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub server_capabilities: Vec<String>,
+    /// The assistant's summary, when it is on ([`AssistantBrief`]). Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant: Option<AssistantBrief>,
 }
 
 /// Capability names a server lists in [`Snapshot::server_capabilities`].
@@ -536,10 +546,152 @@ pub mod server_capability {
     /// Forwards a dispatch's `profile` to the agent (an older server drops it, and the
     /// session would start in the machine's default profile).
     pub const PROFILES: &str = "profiles";
+    /// Runs the assistant: `judge`/`compare` commands, [`Snapshot::assistant`] and a
+    /// [`ReportAnswer`] body on `POST report`.
+    pub const ASSISTANT: &str = "assistant";
     /// Pairs port tunnels (`/fleet/v1/tunnels`).
     pub const TUNNEL: &str = "tunnel";
     /// Takes chunked uploads for a session's machine (`/fleet/v1/sessions/{id}/uploads`).
     pub const UPLOADS: &str = "uploads";
+}
+
+/// What stopped a session, as the assistant's peek classifies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StallKind {
+    Question,
+    Permission,
+    Offer,
+    LooseEnds,
+    SilentEnd,
+    Waiting,
+    BuriedAsk,
+}
+
+/// What the judge decided to do with a stall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// Send `reply` to the session.
+    Reply,
+    /// Ask the owner (`owner_question`).
+    Hold,
+    /// Nothing to do.
+    Leave,
+}
+
+/// The kind of decision that is always the owner's, at every level and care.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskType {
+    None,
+    Money,
+    Public,
+    Contact,
+    Direction,
+    Secrets,
+    Destructive,
+    Physical,
+    RiskyDeploy,
+}
+
+impl AskType {
+    /// Whether the owner must be asked: every type but `None`.
+    pub fn always_ask(self) -> bool {
+        self != AskType::None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Confidence {
+    High,
+    Medium,
+    Low,
+}
+
+/// [`Command::Judge`]'s answer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JudgeVerdict {
+    pub stall: StallKind,
+    pub verdict: Verdict,
+    pub ask_type: AskType,
+    #[serde(default)]
+    pub reply: Option<String>,
+    #[serde(default)]
+    pub owner_question: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub suggested_answers: Vec<String>,
+    pub reason: String,
+    #[serde(default)]
+    pub precedent: Option<String>,
+    /// A standing rule answers this word for word.
+    #[serde(default)]
+    pub rule_cited: bool,
+    pub confidence: Confidence,
+    pub decision_key: String,
+    #[serde(default)]
+    pub reversible: bool,
+    /// Stays on the machine and in the session's own branch: no shared-branch merge, release,
+    /// deploy, publish or message.
+    #[serde(default)]
+    pub private: bool,
+}
+
+/// [`Command::Compare`]'s answer: whether what the assistant would have said matches what the
+/// owner said.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompareVerdict {
+    pub matched: bool,
+    pub reason: String,
+}
+
+/// The assistant's summary in a [`Snapshot`], for views and the status line.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AssistantBrief {
+    /// Bumps when the assistant's state changes, so a view knows to refetch.
+    pub version: u64,
+    /// Stalls waiting on the owner.
+    pub needs_you: u32,
+    /// Session ids being judged now.
+    #[serde(default)]
+    pub judging: Vec<String>,
+    /// The global Pause is on.
+    #[serde(default)]
+    pub paused: bool,
+    /// Level per session id; only sessions at `shadow` or above.
+    #[serde(default)]
+    pub levels: BTreeMap<String, Level>,
+}
+
+/// One session's level and care.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSetting {
+    pub level: Level,
+    pub care: Care,
+}
+
+/// What the server tells a machine's agent in the body of `POST report`'s answer. Empty (`{}`)
+/// when the assistant is off; an older agent ignores the body.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReportAnswer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant: Option<MachineAssistant>,
+}
+
+/// The assistant's settings for one machine.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MachineAssistant {
+    /// Stalls waiting on the owner, per profile.
+    #[serde(default)]
+    pub needs_you: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub paused: bool,
+    /// This machine's sessions, by session id.
+    #[serde(default)]
+    pub sessions: BTreeMap<String, SessionSetting>,
 }
 
 /// A command for one agent. Unknown kinds decode to `Unsupported` so an older agent can answer
@@ -660,6 +812,33 @@ pub enum Command {
     RewindPoints {
         session_id: String,
     },
+    /// Judge a session's stall: a read-only model run in the session's own profile.
+    Judge {
+        session_id: String,
+        stall: StallKind,
+        /// The profile's standing rules, as text.
+        rules: String,
+        care: Care,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// How long the run may take, in seconds; the agent clamps it to 30..=1800 and uses 600
+        /// when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u32>,
+    },
+    /// Whether what the assistant would have said matches what the owner said.
+    Compare {
+        session_id: String,
+        question: String,
+        owner_text: String,
+        would_text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// How long the run may take, in seconds; the agent clamps it to 30..=1800 and uses 600
+        /// when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u32>,
+    },
     /// Connect to `127.0.0.1:<port>` (then `[::1]`) and, once connected, dial
     /// `/fleet/v1/tunnels/{id}/agent` and pipe bytes both ways. Refused unless a session here
     /// owns `port`, or `any_port` is asked for and the agent's config allows it.
@@ -712,6 +891,7 @@ impl Command {
             }
             Command::ListFiles { .. } => Some(capability::LIST_FILES),
             Command::Rewind { .. } | Command::RewindPoints { .. } => Some(capability::REWIND),
+            Command::Judge { .. } | Command::Compare { .. } => Some(capability::JUDGE),
             Command::OpenTunnel { .. } => Some(capability::TUNNEL),
             Command::FetchUpload { .. } => Some(capability::UPLOADS),
             Command::Unsupported => None,
@@ -782,6 +962,12 @@ pub struct CommandResult {
     /// agents leave it out; older servers drop it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionInfo>,
+    /// [`Command::Judge`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judge: Option<JudgeVerdict>,
+    /// [`Command::Compare`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compare: Option<CompareVerdict>,
     /// [`Command::FetchUpload`]'s answer: where the file is, relative to the session's folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -808,6 +994,161 @@ impl CommandResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn judge_and_compare_round_trip_and_need_judge() {
+        let j = Command::Judge {
+            session_id: "s1".into(),
+            stall: StallKind::Offer,
+            rules: "r".into(),
+            care: Care::Strict,
+            model: None,
+            timeout_secs: Some(900),
+        };
+        let c = Command::Compare {
+            session_id: "s1".into(),
+            question: "q".into(),
+            owner_text: "a".into(),
+            would_text: "b".into(),
+            model: None,
+            timeout_secs: None,
+        };
+        for cmd in [j, c] {
+            let v = serde_json::to_value(&cmd).unwrap();
+            assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
+            assert_eq!(cmd.capability(), Some(capability::JUDGE));
+        }
+        // The timeout is optional on the wire: left out when unset, and an older sender's
+        // command decodes without it.
+        let v = serde_json::to_value(Command::Compare {
+            session_id: "s1".into(),
+            question: "q".into(),
+            owner_text: "a".into(),
+            would_text: "b".into(),
+            model: None,
+            timeout_secs: None,
+        })
+        .unwrap();
+        assert!(v.get("timeout_secs").is_none());
+        let Command::Judge { timeout_secs, .. } = serde_json::from_value(json!({
+            "kind": "judge", "session_id": "s1", "stall": "offer", "rules": "", "care": "normal"
+        }))
+        .unwrap() else {
+            panic!("not a judge");
+        };
+        assert_eq!(timeout_secs, None);
+    }
+
+    #[test]
+    fn unknown_kinds_stay_unsupported() {
+        assert_eq!(
+            serde_json::from_value::<Command>(json!({"kind": "something_newer"})).unwrap(),
+            Command::Unsupported
+        );
+    }
+
+    #[test]
+    fn snapshot_without_assistant_serializes_as_before() {
+        assert!(serde_json::to_value(Snapshot::default())
+            .unwrap()
+            .get("assistant")
+            .is_none());
+    }
+
+    #[test]
+    fn only_none_ask_type_may_be_answered() {
+        assert!(!AskType::None.always_ask());
+        for t in [
+            AskType::Money,
+            AskType::Public,
+            AskType::Contact,
+            AskType::Direction,
+            AskType::Secrets,
+            AskType::Destructive,
+            AskType::Physical,
+            AskType::RiskyDeploy,
+        ] {
+            assert!(t.always_ask(), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn report_answer_without_assistant_is_empty_object() {
+        assert_eq!(
+            serde_json::to_string(&ReportAnswer::default()).unwrap(),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn command_result_without_judge_or_compare_serializes_as_before() {
+        let v = serde_json::to_value(CommandResult::default()).unwrap();
+        assert!(v.get("judge").is_none() && v.get("compare").is_none());
+    }
+
+    #[test]
+    fn judge_verdict_decodes_with_only_required_fields() {
+        let v: JudgeVerdict = serde_json::from_value(json!({
+            "stall": "loose_ends",
+            "verdict": "reply",
+            "ask_type": "none",
+            "reason": "owner always says yes",
+            "confidence": "high",
+            "decision_key": "k1"
+        }))
+        .unwrap();
+        assert_eq!(v.stall, StallKind::LooseEnds);
+        assert_eq!(v.ask_type, AskType::None);
+        assert!(v.reply.is_none() && v.steps.is_empty() && v.suggested_answers.is_empty());
+        assert!(!v.rule_cited && !v.reversible && !v.private);
+    }
+
+    #[test]
+    fn assistant_brief_round_trips_with_levels() {
+        let brief = AssistantBrief {
+            version: 3,
+            needs_you: 2,
+            judging: vec!["s1".into()],
+            paused: true,
+            levels: BTreeMap::from([("s1".to_string(), Level::Shadow)]),
+        };
+        let snap = Snapshot {
+            assistant: Some(brief.clone()),
+            ..Snapshot::default()
+        };
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(v["assistant"]["levels"]["s1"], "shadow");
+        assert_eq!(
+            serde_json::from_value::<Snapshot>(v).unwrap().assistant,
+            Some(brief)
+        );
+    }
+
+    #[test]
+    fn report_answer_carries_machine_assistant() {
+        let answer = ReportAnswer {
+            assistant: Some(MachineAssistant {
+                needs_you: BTreeMap::from([("claude-work".to_string(), 1)]),
+                paused: false,
+                sessions: BTreeMap::from([(
+                    "s1".to_string(),
+                    SessionSetting {
+                        level: Level::Safe,
+                        care: Care::Relaxed,
+                    },
+                )]),
+            }),
+        };
+        let v = serde_json::to_value(&answer).unwrap();
+        assert_eq!(v["assistant"]["sessions"]["s1"]["care"], "relaxed");
+        assert_eq!(serde_json::from_value::<ReportAnswer>(v).unwrap(), answer);
+    }
+
+    #[test]
+    fn assistant_capabilities_are_named() {
+        assert_eq!(capability::JUDGE, "judge");
+        assert_eq!(server_capability::ASSISTANT, "assistant");
+    }
 
     #[test]
     fn unknown_session_fields_pass_through_a_round_trip() {

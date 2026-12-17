@@ -750,6 +750,7 @@ fn profiled_fleet() -> Snapshot {
     Snapshot {
         machines: vec![laptop, machine("mini-1", "mini-1.local", true)],
         server_capabilities: vec![],
+        assistant: None,
         sessions: vec![
             in_profile(
                 sess(
@@ -1027,4 +1028,2402 @@ fn the_pool_line_shows_for_pooled_or_unknown_profiles() {
     snap.machines.push(other);
     a.set_snapshot(snap);
     assert!(a.pool_shown());
+}
+
+// ---- the assistant: list additions and Assistant mode ----
+
+mod assistant {
+    use std::collections::BTreeMap;
+
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::config::{Care, Level};
+    use crate::fleet::proto::AssistantBrief;
+    use crate::fleet::view::app::Action;
+    use crate::fleet::view::assistant::{CardFetched, Fetched, Overview, ProjectRow, Scope};
+    use crate::fleet::view::model::ViewMode;
+
+    fn press(a: &mut App, code: KeyCode) -> Action {
+        a.handle_key(KeyEvent::new(code, KeyModifiers::NONE), Instant::now())
+    }
+
+    fn ch(a: &mut App, c: char) -> Action {
+        let mods = if c.is_uppercase() {
+            KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::NONE
+        };
+        a.handle_key(KeyEvent::new(KeyCode::Char(c), mods), Instant::now())
+    }
+
+    fn ctrl_s(a: &mut App) {
+        a.handle_key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            Instant::now(),
+        );
+    }
+
+    fn brief(version: u64, needs_you: u32) -> AssistantBrief {
+        AssistantBrief {
+            version,
+            needs_you,
+            judging: vec![],
+            paused: false,
+            levels: BTreeMap::new(),
+        }
+    }
+
+    /// The fleet with the assistant on: a brief and the capability.
+    fn on_app() -> App {
+        let mut a = app();
+        let mut snap = a.snap.clone();
+        snap.server_capabilities = vec!["assistant".into()];
+        snap.assistant = Some(brief(1, 2));
+        a.set_snapshot(snap);
+        a
+    }
+
+    fn with_brief(a: &mut App, f: impl FnOnce(&mut AssistantBrief)) {
+        let mut snap = a.snap.clone();
+        f(snap.assistant.as_mut().unwrap());
+        a.set_snapshot(snap);
+    }
+
+    fn item(
+        id: i64,
+        session: &str,
+        project: &str,
+        name: &str,
+        kind: &str,
+        question: &str,
+    ) -> Value {
+        json!({
+            "id": id, "profile": "default", "text_stored": true, "session_id": session,
+            "machine": "laptop", "project": project, "name": name, "level": "shadow",
+            "care": "normal", "kind": kind, "stall": "question", "question": question,
+            "steps": [], "suggested_answers": [], "reply": null, "reason": "",
+            "precedent": null, "confidence": null, "always_ask": false, "decision_key": null,
+            "fingerprint": "f", "created_at": NOW - 12 * 60_000, "resolved_at": null,
+            "resolution": null, "owner_text": null, "outcome": null
+        })
+    }
+
+    fn overview(needs: Vec<Value>, check: Vec<Value>, handled: Vec<Value>) -> Overview {
+        serde_json::from_value(json!({
+            "enabled": true, "paused": false, "needs_you": needs, "to_check": check,
+            "handled": handled, "judging": [],
+            "budgets": [{"profile": "default", "used_share": 0.04, "allowance": 0.15,
+                         "runs_today": 3, "cap": 100, "state": "ok"}],
+            "rules_paths": {}
+        }))
+        .unwrap()
+    }
+
+    fn project(profile: &str, name: &str, level: &str, care: &str, figures: Value) -> ProjectRow {
+        serde_json::from_value(json!({
+            "profile": profile, "project": name, "level": level, "care": care,
+            "explicit": true, "figures": figures, "suggestion": null, "sessions": 1
+        }))
+        .unwrap()
+    }
+
+    fn figures(f: Value) -> Value {
+        let mut base = json!({
+            "shadow_matched": 0, "shadow_differed": 0, "differed_always_ask": 0,
+            "sent": 0, "kept": 0, "undone": 0, "wrong": 0
+        });
+        for (k, v) in f.as_object().unwrap() {
+            base[k] = v.clone();
+        }
+        base
+    }
+
+    fn load(a: &mut App, overview: Overview, projects: Vec<ProjectRow>) {
+        let version = a.snap.assistant.as_ref().map_or(0, |b| b.version);
+        a.assistant_loaded(Fetched {
+            version,
+            profile: a.profile.id().map(str::to_owned),
+            overview,
+            projects: Some(projects),
+        });
+    }
+
+    /// The Assistant mode with the sketches' kind of data.
+    fn mode_app() -> App {
+        let mut a = on_app();
+        let ov = overview(
+            vec![item(
+                1,
+                "laptop-SSE:RVRoutes",
+                "shop-app",
+                "checkout-v2",
+                "held",
+                "Deploy deletes 1,204 old orders: OK to run?",
+            )],
+            vec![item(
+                2,
+                "laptop-api refactor",
+                "shop-site",
+                "seo-fixes",
+                "would_reply",
+                "Fix the typos?",
+            )],
+            vec![],
+        );
+        let mut homelab = project(
+            "default",
+            "homelab",
+            "safe",
+            "relaxed",
+            figures(json!({"sent": 11, "kept": 11})),
+        );
+        homelab.suggestion = serde_json::from_value(json!({"raise": "autopilot"})).unwrap();
+        let shop = project(
+            "default",
+            "shop-app",
+            "shadow",
+            "strict",
+            figures(json!({"shadow_matched": 18, "shadow_differed": 2})),
+        );
+        load(&mut a, ov, vec![shop, homelab]);
+        ctrl_s(&mut a);
+        ctrl_s(&mut a);
+        ctrl_s(&mut a);
+        assert_eq!(a.mode, ViewMode::Assistant);
+        a
+    }
+
+    fn lines_of(a: &App, w: u16, h: u16) -> Vec<String> {
+        screen(a, w, h).lines().map(str::to_owned).collect()
+    }
+
+    fn row_with(lines: &[String], text: &str) -> usize {
+        lines
+            .iter()
+            .position(|l| l.contains(text))
+            .unwrap_or_else(|| panic!("{text:?} not on screen:\n{}", lines.join("\n")))
+    }
+
+    #[test]
+    fn assistant_mode_hidden_without_server_capability() {
+        let mut a = app();
+        let mut seen = vec![a.mode];
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+            seen.push(a.mode);
+        }
+        assert_eq!(
+            seen,
+            [
+                ViewMode::State,
+                ViewMode::Folder,
+                ViewMode::Machines,
+                ViewMode::State
+            ]
+        );
+        // A brief without the capability (or the capability without a brief) is still off.
+        let mut snap = a.snap.clone();
+        snap.assistant = Some(brief(1, 0));
+        a.set_snapshot(snap);
+        assert!(!a.assistant_on());
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        assert_eq!(a.mode, ViewMode::State);
+        let mut snap = a.snap.clone();
+        snap.assistant = None;
+        snap.server_capabilities = vec!["assistant".into()];
+        a.set_snapshot(snap);
+        assert!(!a.assistant_on());
+    }
+
+    #[test]
+    fn assistant_mode_offered_with_capability() {
+        let mut a = on_app();
+        assert!(a.assistant_on());
+        let mut seen = vec![a.mode];
+        for _ in 0..4 {
+            ctrl_s(&mut a);
+            seen.push(a.mode);
+        }
+        assert_eq!(
+            seen,
+            [
+                ViewMode::State,
+                ViewMode::Folder,
+                ViewMode::Machines,
+                ViewMode::Assistant,
+                ViewMode::State
+            ]
+        );
+    }
+
+    #[test]
+    fn the_server_turning_the_assistant_off_leaves_its_mode() {
+        let mut a = mode_app();
+        let mut snap = a.snap.clone();
+        snap.assistant = None;
+        snap.server_capabilities.clear();
+        a.set_snapshot(snap);
+        assert_eq!(a.mode, ViewMode::State);
+        assert!(a.assistant_wanted(Instant::now()).is_none());
+    }
+
+    fn third_line(a: &App) -> String {
+        lines_of(a, 140, 12)[3].clone()
+    }
+
+    #[test]
+    fn list_header_gains_need_you_clause_only_when_on_and_nonzero() {
+        let off = third_line(&app());
+        assert_eq!(
+            off.trim(),
+            "▝▝   ▝▝   1 awaiting input · 2 working · 8 completed"
+        );
+        // On, but nothing to say: the line is as before.
+        let mut a = on_app();
+        with_brief(&mut a, |b| b.needs_you = 0);
+        assert_eq!(third_line(&a), off);
+        // Needs-you alone.
+        with_brief(&mut a, |b| b.needs_you = 3);
+        assert_eq!(third_line(&a), format!("{off} · 3 need you"));
+        // With handled items: both parts, with the clock time of `since`.
+        a.assistant.since = NOW - 3600 * 1000;
+        let handled: Vec<Value> = (10..17)
+            .map(|i| item(i, "laptop-api refactor", "shop-app", "x", "handled", "q"))
+            .collect();
+        load(&mut a, overview(vec![], vec![], handled), vec![]);
+        let offset = crate::analytics::local_offset(
+            time::OffsetDateTime::from_unix_timestamp(((NOW - 3600 * 1000) / 1000) as i64).unwrap(),
+        );
+        let t = time::OffsetDateTime::from_unix_timestamp(((NOW - 3600 * 1000) / 1000) as i64)
+            .unwrap()
+            .to_offset(offset);
+        let clock = format!("{:02}:{:02}", t.hour(), t.minute());
+        assert_eq!(
+            third_line(&a),
+            format!("{off} · 3 need you · 7 handled since {clock}")
+        );
+        // Handled alone.
+        with_brief(&mut a, |b| b.needs_you = 0);
+        assert_eq!(third_line(&a), format!("{off} · 7 handled since {clock}"));
+    }
+
+    #[test]
+    fn judging_and_levels_show_on_rows_only_when_on() {
+        let mut a = on_app();
+        // s1 = "api refactor" (working), s2 = "mac studio speedup" (working), s3 = "old-0".
+        with_brief(&mut a, |b| {
+            b.judging = vec!["laptop-api refactor".into()];
+            b.levels = BTreeMap::from([("mini-1-mac studio speedup".to_owned(), Level::Safe)]);
+        });
+        let lines = lines_of(&a, 120, 30);
+        let s1 = &lines[row_with(&lines, "api refactor")];
+        assert!(s1.contains("answering…"), "{s1}");
+        assert!(!s1.contains("Running the backend tests"), "{s1}");
+        let s2 = &lines[row_with(&lines, "mac studio speedup")];
+        assert!(s2.contains("Writing ~/tmp/capture.py"), "{s2}");
+        assert!(s2.ends_with("safe"), "level at the right edge: {s2}");
+        let s3 = &lines[row_with(&lines, "old-0")];
+        assert!(!s3.contains("answering") && !s3.ends_with("safe"), "{s3}");
+        // The level is grey.
+        let buf = rendered(&a, 120, 30);
+        let (x, y) = find(&buf, "safe");
+        assert_eq!(buf[(x, y)].fg, Color::Rgb(0x99, 0x99, 0x99));
+
+        // Answered in the last 10 minutes says so; older ones don't.
+        let mut recent = item(
+            5,
+            "mini-1-Docs: tidy README",
+            "shop-app",
+            "d",
+            "handled",
+            "q",
+        );
+        recent["created_at"] = json!(NOW - 2 * 60_000);
+        let mut old = item(6, "laptop-flaky test hunt", "shop-app", "f", "handled", "q");
+        old["created_at"] = json!(NOW - 11 * 60_000);
+        load(&mut a, overview(vec![], vec![], vec![recent, old]), vec![]);
+        let lines = lines_of(&a, 120, 30);
+        let done = &lines[row_with(&lines, "Docs: tidy README")];
+        assert!(done.contains("answered 2m ago"), "{done}");
+        let flaky = &lines[row_with(&lines, "flaky test hunt")];
+        assert!(flaky.contains("Gave up after 3 reruns"), "{flaky}");
+    }
+
+    #[test]
+    fn with_no_brief_or_no_capability_the_list_renders_exactly_as_before() {
+        let plain = rendered(&app(), 120, 30);
+        // The existing list render, cell for cell, whatever the assistant data says.
+        let mut a = app();
+        let mut snap = a.snap.clone();
+        snap.assistant = Some(AssistantBrief {
+            levels: BTreeMap::from([("laptop-api refactor".to_owned(), Level::Autopilot)]),
+            judging: vec!["laptop-api refactor".into()],
+            ..brief(4, 5)
+        });
+        a.set_snapshot(snap);
+        assert_eq!(
+            rendered(&a, 120, 30),
+            plain,
+            "a brief without the capability"
+        );
+        let mut snap = a.snap.clone();
+        snap.assistant = None;
+        snap.server_capabilities = vec!["assistant".into()];
+        a.set_snapshot(snap);
+        assert_eq!(
+            rendered(&a, 120, 30),
+            plain,
+            "the capability without a brief"
+        );
+        assert!(
+            a.assistant_wanted(Instant::now()).is_none(),
+            "no request when off"
+        );
+        assert_eq!(screen(&app(), 120, 30), screen(&a, 120, 30));
+    }
+
+    #[test]
+    fn needs_you_first_then_to_check_then_projects() {
+        let a = mode_app();
+        let lines = lines_of(&a, 120, 30);
+        let needs = row_with(&lines, "Needs you");
+        let check = row_with(&lines, "To check");
+        let handled = row_with(&lines, "Handled since");
+        let projects = row_with(&lines, "Projects");
+        assert!(
+            needs < check && check < handled && handled < projects,
+            "{lines:#?}"
+        );
+        // One line per item: project · session, what it needs, level, age.
+        let held = &lines[row_with(&lines, "shop-app · checkout-v2")];
+        assert!(
+            held.contains("Deploy deletes 1,204 old orders: OK to run?")
+                && held.contains("shadow")
+                && held.trim_end().ends_with("12m"),
+            "{held}"
+        );
+        assert!(row_with(&lines, "shop-site · seo-fixes") > check);
+        assert!(row_with(&lines, "shop-site · seo-fixes") < handled);
+        // The header carries the counts and the budget.
+        let head = &lines[row_with(&lines, "Assistant ·")];
+        // With every profile shown the count is the server's own (the brief's).
+        assert!(head.contains("2 need you"), "{head}");
+        assert!(head.contains("budget 4% of 15% this week"), "{head}");
+        // Collapsed counts of handled and working sessions.
+        let counts = &lines[handled];
+        assert!(
+            counts.contains("Handled since") && counts.contains("0"),
+            "{counts}"
+        );
+        assert!(counts.contains("Working  2"), "{counts}");
+    }
+
+    #[test]
+    fn projects_show_level_care_figures_and_suggestion() {
+        let a = mode_app();
+        let lines = lines_of(&a, 120, 30);
+        let home = &lines[row_with(&lines, "homelab")];
+        assert!(home.contains("safe") && home.contains("relaxed"), "{home}");
+        assert!(
+            home.contains("11 sent · 11 kept · move to autopilot?"),
+            "{home}"
+        );
+        let shop = lines
+            .iter()
+            .find(|l| l.contains("shop-app ") && l.contains("strict"))
+            .expect("the shop-app project row");
+        assert!(shop.contains("18 of 20 matched · 2 differed"), "{shop}");
+    }
+
+    #[test]
+    fn l_cycles_project_level_and_c_cycles_care() {
+        let mut a = mode_app();
+        // On the first row, an item of project shop-app: l cycles that project's level (the
+        // resolved one, shadow) to safe.
+        let act = ch(&mut a, 'l');
+        assert_eq!(
+            act,
+            Action::AssistantSetting {
+                scope: Scope::Project {
+                    profile: "default".into(),
+                    project: "shop-app".into()
+                },
+                level: Some(Level::Safe),
+                care: None,
+            }
+        );
+        // Down past the handled line to the projects: shop-app (shadow, strict), then homelab
+        // (safe, relaxed).
+        for _ in 0..4 {
+            press(&mut a, KeyCode::Down);
+        }
+        let act = ch(&mut a, 'l');
+        assert_eq!(
+            act,
+            Action::AssistantSetting {
+                scope: Scope::Project {
+                    profile: "default".into(),
+                    project: "homelab".into()
+                },
+                level: Some(Level::Autopilot),
+                care: None,
+            }
+        );
+        let act = ch(&mut a, 'c');
+        assert_eq!(
+            act,
+            Action::AssistantSetting {
+                scope: Scope::Project {
+                    profile: "default".into(),
+                    project: "homelab".into()
+                },
+                level: None,
+                care: Some(Care::Strict),
+            }
+        );
+        // The cycle wraps from autopilot to off.
+        let mut b = mode_app();
+        for _ in 0..3 {
+            press(&mut b, KeyCode::Down);
+        }
+        let mut level = Level::Shadow;
+        let mut order = vec![];
+        for _ in 0..5 {
+            let Action::AssistantSetting {
+                level: Some(next), ..
+            } = ch(&mut b, 'l')
+            else {
+                panic!("l sets a level")
+            };
+            order.push(next);
+            // Pretend the server confirmed it.
+            let ov = b.assistant.overview.clone().unwrap();
+            load(
+                &mut b,
+                ov,
+                vec![
+                    project(
+                        "default",
+                        "shop-app",
+                        next.as_str(),
+                        "strict",
+                        figures(json!({})),
+                    ),
+                    project("default", "homelab", "safe", "relaxed", figures(json!({}))),
+                ],
+            );
+            level = next;
+        }
+        assert_eq!(
+            order,
+            [
+                Level::Safe,
+                Level::Autopilot,
+                Level::Off,
+                Level::Watch,
+                Level::Shadow
+            ]
+        );
+        assert_eq!(level, Level::Shadow);
+    }
+
+    #[test]
+    fn shift_l_sets_the_session_override_on_an_item() {
+        let mut a = mode_app();
+        with_brief(&mut a, |b| {
+            b.levels = BTreeMap::from([("laptop-SSE:RVRoutes".to_owned(), Level::Safe)]);
+        });
+        let act = ch(&mut a, 'L');
+        assert_eq!(
+            act,
+            Action::AssistantSetting {
+                scope: Scope::Session("laptop-SSE:RVRoutes".into()),
+                level: Some(Level::Autopilot),
+                care: None,
+            }
+        );
+        // On a project row there is no session to override.
+        for _ in 0..3 {
+            press(&mut a, KeyCode::Down);
+        }
+        assert_eq!(ch(&mut a, 'L'), Action::None);
+        assert!(a.status_now(Instant::now()).is_some_and(|s| s.error));
+    }
+
+    /// `project()` with what a newer server adds: the stored level and the profile's cap.
+    fn capped(name: &str, level: &str, stored: Option<&str>, max: &str) -> ProjectRow {
+        serde_json::from_value(json!({
+            "profile": "default", "project": name, "level": level, "care": "normal",
+            "explicit": stored.is_some(), "stored_level": stored, "max_level": max,
+            "figures": figures(json!({})), "suggestion": null, "sessions": 1
+        }))
+        .unwrap()
+    }
+
+    fn level_sent(a: &mut App, key: char) -> Option<Level> {
+        match ch(a, key) {
+            Action::AssistantSetting { level, .. } => level,
+            _ => None,
+        }
+    }
+
+    /// The Assistant mode on the shop-app item, its project as `row`.
+    fn on_item_with(row: ProjectRow) -> App {
+        let mut a = mode_app();
+        let ov = a.assistant.overview.clone().unwrap();
+        load(&mut a, ov, vec![row]);
+        a
+    }
+
+    #[test]
+    fn l_steps_from_the_stored_level_and_wraps_at_the_cap() {
+        // At the cap: the next step wraps to off, never past the cap.
+        let mut a = on_item_with(capped("shop-app", "safe", Some("safe"), "safe"));
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Off));
+        // Stored above the cap (shown capped): it steps from what is stored, so it can come down.
+        let mut a = on_item_with(capped("shop-app", "safe", Some("autopilot"), "safe"));
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Off));
+        // Nothing stored: from the level in effect.
+        let mut a = on_item_with(capped("shop-app", "watch", None, "autopilot"));
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Shadow));
+        // Capped at off: nothing to step through, and it says why.
+        let mut a = on_item_with(capped("shop-app", "off", Some("safe"), "off"));
+        assert_eq!(ch(&mut a, 'l'), Action::None);
+        let status = a.status_now(Instant::now()).unwrap();
+        assert!(
+            status.error && status.text.contains("max_level"),
+            "{}",
+            status.text
+        );
+        // A server that sends neither (older): as before, from the level shown.
+        let mut a = on_item_with(project(
+            "default",
+            "shop-app",
+            "shadow",
+            "strict",
+            figures(json!({})),
+        ));
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
+    }
+
+    #[test]
+    fn a_second_l_before_the_refetch_steps_from_the_level_just_sent() {
+        let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "autopilot"));
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Autopilot));
+        // The server's answer lands (a newer version): it counts from what it says again.
+        with_brief(&mut a, |b| b.version += 1);
+        let ov = a.assistant.overview.clone().unwrap();
+        load(
+            &mut a,
+            ov,
+            vec![capped("shop-app", "watch", Some("watch"), "autopilot")],
+        );
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Shadow));
+    }
+
+    #[test]
+    fn a_failed_level_change_leaves_no_pending_step() {
+        let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "autopilot"));
+        let scope = Scope::Project {
+            profile: "default".into(),
+            project: "shop-app".into(),
+        };
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
+        // The PUT failed: nothing was stored and no version will bump.
+        a.assistant_level_failed(&scope);
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
+        // Another scope's failure leaves this one's step alone.
+        a.assistant_level_failed(&Scope::Session("other".into()));
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Autopilot));
+    }
+
+    /// `mode_app()` with the overview's per-session levels set to `sessions`.
+    fn with_sessions(sessions: Value) -> App {
+        let mut a = mode_app();
+        let mut ov = a.assistant.overview.clone().unwrap();
+        ov.sessions = serde_json::from_value(sessions).unwrap();
+        let projects = a.assistant.projects.clone();
+        load(&mut a, ov, projects);
+        a
+    }
+
+    #[test]
+    fn a_session_below_shadow_shows_and_steps_from_its_own_level() {
+        // Its project is at shadow, the session itself at watch (not in the brief's levels).
+        let mut a = with_sessions(json!({
+            "laptop-SSE:RVRoutes": {"level": "watch", "stored": "watch", "max_level": "autopilot"}
+        }));
+        let lines = lines_of(&a, 120, 30);
+        let held = &lines[row_with(&lines, "shop-app · checkout-v2")];
+        assert!(held.contains("watch") && !held.contains("shadow"), "{held}");
+        assert_eq!(level_sent(&mut a, 'L'), Some(Level::Shadow));
+    }
+
+    #[test]
+    fn shift_l_steps_a_capped_session_from_its_stored_level() {
+        let mut a = with_sessions(json!({
+            "laptop-SSE:RVRoutes": {"level": "safe", "stored": "autopilot", "max_level": "safe"}
+        }));
+        assert_eq!(level_sent(&mut a, 'L'), Some(Level::Off));
+        let mut a = with_sessions(json!({
+            "laptop-SSE:RVRoutes": {"level": "shadow", "max_level": "autopilot"}
+        }));
+        assert_eq!(level_sent(&mut a, 'L'), Some(Level::Safe));
+    }
+
+    #[test]
+    fn the_setting_status_says_the_level_in_effect() {
+        use crate::fleet::view::assistant::setting_words;
+        let w = |v: Value| setting_words("shop-app", &v);
+        assert_eq!(
+            w(json!({"level": "autopilot", "care": null, "effective": "safe"})),
+            "shop-app: level autopilot (capped at safe), care default"
+        );
+        assert_eq!(
+            w(json!({"level": "safe", "care": "strict", "effective": "safe"})),
+            "shop-app: level safe, care strict"
+        );
+        assert_eq!(
+            w(json!({"level": null, "care": null, "effective": "watch"})),
+            "shop-app: level default (watch), care default"
+        );
+        // An older server says only what it stored.
+        assert_eq!(
+            w(json!({"level": "safe", "care": null})),
+            "shop-app: level safe, care default"
+        );
+    }
+
+    #[test]
+    fn shift_p_toggles_pause_and_banner_shows() {
+        let mut a = mode_app();
+        assert!(!screen(&a, 120, 30).contains("Paused"));
+        assert_eq!(ch(&mut a, 'P'), Action::AssistantPause(true));
+        with_brief(&mut a, |b| b.paused = true);
+        assert!(
+            screen(&a, 120, 30).contains("Paused: nothing is sent"),
+            "{}",
+            screen(&a, 120, 30)
+        );
+        assert_eq!(ch(&mut a, 'P'), Action::AssistantPause(false));
+    }
+
+    #[test]
+    fn p_still_cycles_profile_and_filters_items() {
+        let mut a = profiled_app(ProfileFilter::All);
+        let mut snap = a.snap.clone();
+        snap.server_capabilities.push("assistant".into());
+        snap.assistant = Some(brief(1, 2));
+        a.set_snapshot(snap);
+        let mut personal = item(
+            1,
+            "laptop-home-chores",
+            "home",
+            "home-chores",
+            "held",
+            "Pick one?",
+        );
+        personal["profile"] = json!("claude-personal");
+        let mut work = item(
+            2,
+            "laptop-work-ticket",
+            "work-app",
+            "work-ticket",
+            "held",
+            "Merge?",
+        );
+        work["profile"] = json!("claude-work");
+        let ov = overview(vec![personal, work], vec![], vec![]);
+        let projects = vec![
+            project(
+                "claude-personal",
+                "home",
+                "safe",
+                "normal",
+                figures(json!({})),
+            ),
+            project(
+                "claude-work",
+                "work-app",
+                "off",
+                "strict",
+                figures(json!({})),
+            ),
+        ];
+        load(&mut a, ov, projects);
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        assert_eq!(a.mode, ViewMode::Assistant);
+        let all = screen(&a, 120, 30);
+        assert!(all.contains("home · home-chores") && all.contains("work-app · work-ticket"));
+        // With two profiles shown, projects are grouped by profile.
+        assert!(all.contains("Personal") && all.contains("Work"), "{all}");
+        assert!(all.contains("2 need you"), "{all}");
+
+        assert_eq!(ch(&mut a, 'p'), Action::None);
+        assert_eq!(a.profile, only("claude-personal"));
+        let personal_only = screen(&a, 120, 30);
+        assert!(
+            personal_only.contains("home · home-chores"),
+            "{personal_only}"
+        );
+        assert!(!personal_only.contains("work-app"), "{personal_only}");
+        assert!(personal_only.contains("1 need you"), "{personal_only}");
+        // The next fetch asks the server for that profile only.
+        let req = a.assistant_wanted(Instant::now()).expect("a refetch");
+        assert_eq!(req.profile.as_deref(), Some("claude-personal"));
+        assert!(req.projects);
+
+        ch(&mut a, 'p');
+        assert_eq!(a.profile, only("claude-work"));
+        let work_only = screen(&a, 120, 30);
+        assert!(work_only.contains("work-app · work-ticket"), "{work_only}");
+        assert!(!work_only.contains("home-chores"), "{work_only}");
+        assert!(a.input.is_empty(), "p switched, it didn't type");
+    }
+
+    #[test]
+    fn list_mode_letters_still_type_a_prompt() {
+        let mut a = on_app();
+        for c in ['l', 'r', 'x', 'P', 'u'] {
+            assert_eq!(ch(&mut a, c), Action::None);
+        }
+        assert_eq!(
+            a.input.text, "lrxPu",
+            "in State mode the letters are a prompt"
+        );
+        // The same in the folder and machines lists.
+        for _ in 0..2 {
+            ctrl_s(&mut a);
+            ch(&mut a, 'l');
+        }
+        assert_eq!(a.input.text, "lrxPull");
+        assert!(a
+            .assistant_wanted(Instant::now())
+            .is_some_and(|r| !r.projects));
+    }
+
+    #[test]
+    fn bare_letters_in_assistant_mode_are_commands_not_a_prompt() {
+        let mut a = mode_app();
+        ch(&mut a, 'z');
+        ch(&mut a, 'q');
+        assert!(a.input.is_empty());
+    }
+
+    #[test]
+    fn r_sends_free_text_answer() {
+        let mut a = mode_app();
+        assert_eq!(ch(&mut a, 'r'), Action::None);
+        assert!(screen(&a, 120, 30).contains("reply to shop-app · checkout-v2"));
+        for c in "use region B".chars() {
+            ch(&mut a, c);
+        }
+        assert_eq!(a.assistant.draft.text, "use region B");
+        assert!(
+            a.input.is_empty(),
+            "the list prompt is not the reply's buffer"
+        );
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "use region B".into(),
+                force: false
+            }
+        );
+        assert!(a.input.is_empty());
+        // Esc cancels a reply; an empty one sends nothing.
+        ch(&mut a, 'r');
+        press(&mut a, KeyCode::Enter);
+        assert!(a.status_now(Instant::now()).is_some());
+        ch(&mut a, 'x');
+        press(&mut a, KeyCode::Esc);
+        assert!(a.input.is_empty());
+        assert_eq!(a.mode, ViewMode::Assistant, "esc only cancelled the reply");
+    }
+
+    #[test]
+    fn a_409_asks_before_sending_anyway_and_never_forces_silently() {
+        let mut a = mode_app();
+        let now = Instant::now();
+        ch(&mut a, 'r');
+        for c in "go ahead".chars() {
+            ch(&mut a, c);
+        }
+        let Action::AssistantAnswer { id, text, force } = press(&mut a, KeyCode::Enter) else {
+            panic!("a reply")
+        };
+        assert!(!force);
+        // The server said the session moved on.
+        let why = crate::fleet::view::assistant::force_reason(
+            "the session has moved on: send with \"force\": true to answer anyway",
+        )
+        .expect("this 409 can be forced");
+        assert_eq!(why, "the session has moved on");
+        a.assistant_conflict(id, text.clone(), why, now);
+        let foot = screen(&a, 140, 30);
+        assert!(
+            foot.contains(
+                "shop-app · checkout-v2: the session has moved on — y to send anyway, n or esc to cancel"
+            ),
+            "{foot}"
+        );
+        // Only `y` sends. Enter (meant for something else) and other keys do not.
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(ch(&mut a, 'P'), Action::None);
+        assert!(a.assistant.confirming());
+        assert_eq!(
+            ch(&mut a, 'y'),
+            Action::AssistantAnswer {
+                id,
+                text: "go ahead".into(),
+                force: true
+            }
+        );
+        assert!(!a.assistant.confirming());
+        // `n` and Esc decline.
+        for decline in [KeyCode::Char('n'), KeyCode::Esc] {
+            a.assistant_conflict(
+                id,
+                "go ahead".into(),
+                "couldn't check the session".into(),
+                now,
+            );
+            assert!(a.assistant.confirming());
+            assert_eq!(press(&mut a, decline), Action::None);
+            assert!(!a.assistant.confirming());
+            assert_eq!(a.mode, ViewMode::Assistant);
+        }
+        // A 409 that is not about the check (already resolved) can't be forced.
+        assert_eq!(
+            crate::fleet::view::assistant::force_reason("that item is already resolved"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_late_409_never_lets_an_enter_meant_for_another_reply_force_the_first() {
+        let mut a = mode_app();
+        let now = Instant::now();
+        // Reply B is being typed when A's 409 lands.
+        ch(&mut a, 'r');
+        for c in "answer B".chars() {
+            ch(&mut a, c);
+        }
+        a.assistant_conflict(1, "answer A".into(), "the session has moved on".into(), now);
+        assert!(!a.assistant.confirming(), "no confirm over a draft");
+        let status = a.status_now(now).expect("said so");
+        assert!(
+            status.error && status.text.contains("shop-app · checkout-v2"),
+            "{}",
+            status.text
+        );
+        assert!(status
+            .text
+            .contains("Answer it again from the Assistant mode"));
+        assert_eq!(a.assistant.draft.text, "answer B", "B's draft is intact");
+        // Enter sends B, as typed, not A.
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "answer B".into(),
+                force: false
+            }
+        );
+        // A pending question is never replaced by a second one: the first is kept.
+        a.assistant_conflict(1, "first".into(), "the session has moved on".into(), now);
+        a.assistant_conflict(2, "second".into(), "couldn't check".into(), now);
+        assert!(a.status_now(now).is_some_and(|s| s.error));
+        assert_eq!(
+            ch(&mut a, 'y'),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "first".into(),
+                force: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_409_outside_the_mode_is_an_error_and_leaves_no_question_behind() {
+        let mut a = mode_app();
+        let now = Instant::now();
+        ctrl_s(&mut a);
+        assert_eq!(a.mode, ViewMode::State);
+        a.assistant_conflict(1, "answer A".into(), "the session has moved on".into(), now);
+        assert!(!a.assistant.confirming());
+        assert!(a
+            .status_now(now)
+            .is_some_and(|s| s.error && s.text.contains("shop-app")));
+        // Into the mode: Enter forces nothing.
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        assert_eq!(a.mode, ViewMode::Assistant);
+        // (Enter on an item opens its card; esc comes back to the list.)
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(ch(&mut a, 'y'), Action::None);
+        // A question open when the mode is left is gone on return.
+        a.assistant_conflict(1, "x".into(), "the session has moved on".into(), now);
+        assert!(a.assistant.confirming());
+        ctrl_s(&mut a);
+        assert!(!a.assistant.confirming());
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+    }
+
+    #[test]
+    fn replies_have_their_own_buffer_and_the_list_prompt_draft_survives() {
+        let mut a = on_app();
+        let now = Instant::now();
+        for c in "fix the docs".chars() {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
+        }
+        // Something in the prompt's yank slot, too.
+        a.handle_key(
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            now,
+        );
+        for c in "docs".chars() {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
+        }
+        let before = a.input.clone();
+        let load_data = |a: &mut App| {
+            let ov = overview(
+                vec![item(
+                    1,
+                    "laptop-SSE:RVRoutes",
+                    "shop-app",
+                    "checkout-v2",
+                    "held",
+                    "Q?",
+                )],
+                vec![],
+                vec![],
+            );
+            load(a, ov, vec![]);
+        };
+        load_data(&mut a);
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        ch(&mut a, 'r');
+        for c in "my reply".chars() {
+            ch(&mut a, c);
+        }
+        assert_eq!(a.input, before, "typing the reply left the draft alone");
+        press(&mut a, KeyCode::Esc);
+        // Sending and cancelling a note ("w") leave it alone too.
+        ch(&mut a, 'r');
+        ch(&mut a, 'x');
+        assert!(matches!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer { .. }
+        ));
+        assert_eq!(a.input, before);
+        ctrl_s(&mut a);
+        assert_eq!(a.mode, ViewMode::State);
+        assert_eq!(
+            a.input, before,
+            "the draft, cursor and yank slot are as typed"
+        );
+        assert_eq!(a.input.text, "fix the docs");
+    }
+
+    fn ctrl_c(a: &mut App) -> Action {
+        a.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Instant::now(),
+        )
+    }
+
+    #[test]
+    fn ctrl_c_in_the_mode_clears_the_reply_not_the_hidden_list_draft() {
+        let mut a = on_app();
+        let now = Instant::now();
+        for c in "fix the docs".chars() {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
+        }
+        let before = a.input.clone();
+        let ov = overview(
+            vec![item(
+                1,
+                "laptop-SSE:RVRoutes",
+                "shop-app",
+                "checkout-v2",
+                "held",
+                "Q?",
+            )],
+            vec![],
+            vec![],
+        );
+        load(&mut a, ov, vec![]);
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        assert_eq!(a.mode, ViewMode::Assistant);
+        // A reply being typed from the list: the first ctrl+c clears it, the second ends it.
+        ch(&mut a, 'r');
+        for c in "my reply".chars() {
+            ch(&mut a, c);
+        }
+        assert_eq!(ctrl_c(&mut a), Action::None);
+        assert!(a.assistant.draft.is_empty());
+        assert!(
+            a.assistant.composing(),
+            "still replying, with the line cleared"
+        );
+        assert_eq!(a.input, before, "the list's draft is untouched");
+        assert_eq!(ctrl_c(&mut a), Action::None);
+        assert!(!a.assistant.composing());
+        assert_eq!(a.mode, ViewMode::Assistant);
+        // On a card: the typed reply goes first, then the writing ends, then nothing is left.
+        press(&mut a, KeyCode::Enter);
+        assert!(a.assistant.card_open());
+        ch(&mut a, 'r');
+        for c in "on the card".chars() {
+            ch(&mut a, c);
+        }
+        assert_eq!(ctrl_c(&mut a), Action::None);
+        assert!(a.assistant.draft.is_empty() && a.assistant.card_open());
+        assert_eq!(ctrl_c(&mut a), Action::None);
+        assert_eq!(a.input, before);
+        // Nothing typed: ctrl+c asks for a second press, which quits.
+        assert_eq!(ctrl_c(&mut a), Action::None);
+        assert_eq!(ctrl_c(&mut a), Action::Quit);
+        assert_eq!(a.input, before);
+    }
+
+    #[test]
+    fn ctrl_c_cancels_a_send_anyway_question() {
+        let mut a = mode_app();
+        a.assistant_conflict(
+            1,
+            "go".into(),
+            "the session has moved on".into(),
+            Instant::now(),
+        );
+        assert!(a.assistant.confirming());
+        assert_eq!(ctrl_c(&mut a), Action::None);
+        assert!(!a.assistant.confirming());
+    }
+
+    #[test]
+    fn a_find_left_open_does_not_swallow_the_replies_typing() {
+        let mut a = mode_app();
+        ctrl_s(&mut a); // State
+        a.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            Instant::now(),
+        );
+        assert!(a.finding);
+        for c in "abc".chars() {
+            ch(&mut a, c);
+        }
+        assert_eq!(a.filter_text.text, "abc");
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        assert_eq!(a.mode, ViewMode::Assistant);
+        assert!(
+            !a.finding && a.filter_text.is_empty(),
+            "entering clears the find"
+        );
+        ch(&mut a, 'r');
+        for c in "use region B".chars() {
+            ch(&mut a, c);
+        }
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "use region B".into(),
+                force: false
+            }
+        );
+    }
+
+    #[test]
+    fn keys_that_act_wait_when_the_row_under_the_cursor_vanishes() {
+        let mut a = mode_app();
+        let t0 = Instant::now();
+        let key_at = |a: &mut App, c: char, at: Instant| {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), at)
+        };
+        // Item 1 is under the cursor; it is resolved elsewhere and item 2 takes its place.
+        let ov = overview(
+            vec![],
+            vec![item(
+                2,
+                "laptop-api refactor",
+                "shop-site",
+                "seo-fixes",
+                "would_reply",
+                "C?",
+            )],
+            vec![],
+        );
+        load(&mut a, ov, vec![]);
+        for c in ['x', 'u', 't', 'l', 'c'] {
+            assert_eq!(key_at(&mut a, c, t0), Action::None, "{c} is held back");
+        }
+        assert!(a.status_now(t0).is_some());
+        // A moment later it acts, on what is there now.
+        let later = t0 + std::time::Duration::from_secs(3);
+        assert_eq!(key_at(&mut a, 'x', later), Action::AssistantDismiss(2));
+        // Moving the cursor yourself ends the wait at once.
+        let ov = overview(vec![], vec![], vec![]);
+        load(&mut a, ov, vec![]);
+        let ov = overview(
+            vec![item(
+                3,
+                "laptop-api refactor",
+                "shop-site",
+                "seo-fixes",
+                "held",
+                "D?",
+            )],
+            vec![],
+            vec![],
+        );
+        load(&mut a, ov, vec![]);
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Up);
+        assert_eq!(
+            key_at(&mut a, 'x', Instant::now()),
+            Action::AssistantDismiss(3)
+        );
+    }
+
+    #[test]
+    fn shift_l_is_refused_while_paused() {
+        let mut a = mode_app();
+        with_brief(&mut a, |b| {
+            b.paused = true;
+            b.levels = BTreeMap::from([("laptop-SSE:RVRoutes".to_owned(), Level::Shadow)]);
+        });
+        assert_eq!(ch(&mut a, 'L'), Action::None);
+        let st = a.status_now(Instant::now()).expect("said why");
+        assert!(st.error && st.text.contains("paused"), "{}", st.text);
+        // The project's level is not pause-capped: `l` still works.
+        assert!(matches!(ch(&mut a, 'l'), Action::AssistantSetting { .. }));
+    }
+
+    #[test]
+    fn the_mouse_wheel_moves_the_assistant_cursor() {
+        use crossterm::event::MouseEventKind;
+        let mut a = mode_app();
+        let sel_before = a.selected.clone();
+        let now = Instant::now();
+        a.handle_mouse(
+            MouseEventKind::ScrollDown,
+            super::super::app::Pointer::Nothing,
+            now,
+        );
+        assert_eq!(
+            ch(&mut a, 'x'),
+            Action::AssistantDismiss(2),
+            "the cursor moved to item 2"
+        );
+        a.handle_mouse(
+            MouseEventKind::ScrollUp,
+            super::super::app::Pointer::Nothing,
+            now,
+        );
+        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(1));
+        assert_eq!(
+            a.selected, sel_before,
+            "the hidden list's cursor did not move"
+        );
+    }
+
+    #[test]
+    fn the_fetch_reaches_back_ten_minutes_but_handled_counts_from_since() {
+        let mut a = on_app();
+        let real = crate::util::now_ms();
+        // A "since" long ago is asked for as it is.
+        a.assistant.since = real - 3_600_000;
+        let req = a.assistant_wanted(Instant::now()).unwrap();
+        assert_eq!(req.since, real - 3_600_000);
+        // A recent one is pulled back to about ten minutes ago.
+        let mut a = on_app();
+        a.assistant.since = real;
+        let req = a.assistant_wanted(Instant::now()).unwrap();
+        assert!(
+            req.since <= real - 600_000 + 5_000 && req.since + 5_000 >= real - 600_000,
+            "{}",
+            req.since
+        );
+        // The header counts only what was handled since `since`.
+        let mut early = item(10, "laptop-api refactor", "shop-app", "x", "handled", "q");
+        early["created_at"] = json!(NOW - 20 * 60_000);
+        let mut late = item(11, "laptop-api refactor", "shop-app", "x", "handled", "q");
+        late["created_at"] = json!(NOW - 2 * 60_000);
+        a.assistant.since = NOW - 10 * 60_000;
+        load(&mut a, overview(vec![], vec![], vec![early, late]), vec![]);
+        with_brief(&mut a, |b| b.needs_you = 0);
+        assert!(
+            third_line(&a).contains(" · 1 handled since "),
+            "{}",
+            third_line(&a)
+        );
+        // ... while the 20-minute-old answer still counts for "answered Nm ago" (not for being
+        // old: 10 minutes is the window), and the 2-minute-old one does.
+        assert!(screen(&a, 120, 30).contains("answered 2m ago"));
+    }
+
+    #[test]
+    fn x_dismisses_u_undoes_w_marks_wrong_t_takes_over_o_opens() {
+        let mut a = mode_app();
+        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(1));
+        // Take over, then hand back (the server answers with the state it holds).
+        assert_eq!(
+            ch(&mut a, 't'),
+            Action::AssistantDriving {
+                session_id: "laptop-SSE:RVRoutes".into(),
+                on: true
+            }
+        );
+        a.assistant_driving("laptop-SSE:RVRoutes", true);
+        assert_eq!(
+            ch(&mut a, 't'),
+            Action::AssistantDriving {
+                session_id: "laptop-SSE:RVRoutes".into(),
+                on: false
+            }
+        );
+        // Open the session: the existing attach.
+        let Action::Attach(s) = ch(&mut a, 'o') else {
+            panic!("o attaches")
+        };
+        assert_eq!(s.info.session_id, "laptop-SSE:RVRoutes");
+        // Undo and wrong need a sent reply: open the handled line first.
+        assert_eq!(ch(&mut a, 'u'), Action::None);
+        assert!(a.status_now(Instant::now()).is_some_and(|s| s.error));
+        let sent = item(
+            9,
+            "laptop-api refactor",
+            "shop-site",
+            "seo-fixes",
+            "handled",
+            "Fix?",
+        );
+        let ov = overview(vec![], vec![], vec![sent]);
+        load(&mut a, ov, vec![]);
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Down);
+        assert!(screen(&a, 120, 30).contains("shop-site · seo-fixes"));
+        assert_eq!(ch(&mut a, 'u'), Action::AssistantUndo(9));
+        assert_eq!(ch(&mut a, 'w'), Action::None);
+        for c in "it was the wrong page".chars() {
+            ch(&mut a, c);
+        }
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantWrong {
+                id: 9,
+                text: Some("it was the wrong page".into())
+            }
+        );
+        // The text is optional.
+        ch(&mut a, 'w');
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantWrong { id: 9, text: None }
+        );
+    }
+
+    #[test]
+    fn the_mode_asks_for_data_on_entry_and_again_when_the_version_changes() {
+        let mut a = on_app();
+        let now = Instant::now();
+        // In a list mode, only the overview (for the header's counts).
+        let req = a.assistant_wanted(now).expect("the first fetch");
+        assert!(!req.projects && req.profile.is_none() && req.version == 1);
+        assert!(a.assistant_wanted(now).is_none(), "one request at a time");
+        a.assistant_loaded(Fetched {
+            version: 1,
+            profile: None,
+            overview: overview(vec![], vec![], vec![]),
+            projects: None,
+        });
+        assert!(a.assistant_wanted(now).is_none(), "nothing changed");
+        // Entering the mode wants the projects too.
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        let req = a.assistant_wanted(now).expect("projects on entry");
+        assert!(req.projects);
+        a.assistant_loaded(Fetched {
+            version: 1,
+            profile: None,
+            overview: overview(vec![], vec![], vec![]),
+            projects: Some(vec![]),
+        });
+        assert!(a.assistant_wanted(now).is_none());
+        // A new version asks again.
+        with_brief(&mut a, |b| b.version = 2);
+        assert_eq!(a.assistant_wanted(now).map(|r| r.version), Some(2));
+        // A failure is shown and retried later, not in a loop.
+        a.assistant_failed("could not reach the server".into(), now);
+        assert!(a.assistant_wanted(now).is_none());
+        assert!(a.status_now(now).is_some_and(|s| s.error));
+        let later = now + std::time::Duration::from_secs(10);
+        assert!(a.assistant_wanted(later).is_some());
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_item_when_data_refreshes() {
+        let mut a = mode_app();
+        press(&mut a, KeyCode::Down);
+        // The second row is the to-check item; a refresh with a new item above keeps it.
+        let ov = overview(
+            vec![
+                item(
+                    7,
+                    "laptop-SSE:RVRoutes",
+                    "shop-app",
+                    "checkout-v2",
+                    "held",
+                    "A?",
+                ),
+                item(
+                    1,
+                    "laptop-SSE:RVRoutes",
+                    "shop-app",
+                    "checkout-v2",
+                    "held",
+                    "B?",
+                ),
+            ],
+            vec![item(
+                2,
+                "laptop-api refactor",
+                "shop-site",
+                "seo-fixes",
+                "would_reply",
+                "C?",
+            )],
+            vec![],
+        );
+        load(&mut a, ov, vec![]);
+        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(2));
+    }
+
+    fn refused(status: u16, message: &str) -> anyhow::Error {
+        crate::fleet::retry::Refused {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            retry_after: None,
+            message: message.into(),
+        }
+        .into()
+    }
+
+    #[test]
+    fn only_a_conflict_about_the_session_becomes_a_question() {
+        use super::super::{answer_refused, Msg};
+        let moved = "the session has moved on: send with \"force\": true to answer anyway";
+        let msg = answer_refused(4, "go".into(), false, &refused(409, moved));
+        assert!(
+            matches!(&msg, Msg::AssistantConflict { id: 4, text, reason }
+                if text == "go" && reason == "the session has moved on"),
+            "a 409 about the session asks first"
+        );
+        // Already forced: the refusal is shown, never asked again.
+        let msg = answer_refused(4, "go".into(), true, &refused(409, moved));
+        assert!(matches!(&msg, Msg::Done { error: true, text, .. } if text.contains("moved on")));
+        // Other refusals show the server's words as an error.
+        for e in [
+            refused(409, "that item is already resolved"),
+            refused(404, "no such item"),
+            anyhow::anyhow!("reach the fleet server"),
+        ] {
+            let msg = answer_refused(4, "go".into(), false, &e);
+            assert!(
+                matches!(&msg, Msg::Done { error: true, text, .. }
+                    if text.starts_with("could not send the answer: ")
+                        && text.contains(&format!("{e:#}"))),
+                "{e:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_timed_out_may_still_be_delivered() {
+        use super::super::{answer_refused, Msg};
+        use anyhow::Context;
+        // A server on this machine that takes the request and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let (_conn, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let e = reqwest::Client::new()
+            .post(format!("http://{addr}/fleet/v1/assistant/items/4/answer"))
+            .timeout(std::time::Duration::from_millis(200))
+            .send()
+            .await
+            .context("reach the fleet server")
+            .unwrap_err();
+        hold.abort();
+        let msg = answer_refused(4, "go".into(), false, &e);
+        assert!(
+            matches!(&msg, Msg::Done { error: true, text, .. }
+                if text.contains("may still be delivered") && !text.contains("could not send")),
+            "a timeout is not a failure to send"
+        );
+    }
+
+    #[test]
+    fn esc_leaves_the_mode_and_ctrl_s_goes_on() {
+        let mut a = mode_app();
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.mode, ViewMode::State);
+        let mut a = mode_app();
+        ctrl_s(&mut a);
+        assert_eq!(a.mode, ViewMode::State);
+    }
+
+    // ---- the item card ----
+
+    const ANSWERS: [&str; 3] = [
+        "Run it now",
+        "Hold until Monday",
+        "Deploy without the purge",
+    ];
+    const DEPLOY_Q: &str = "Deploy runs migration 0042, which deletes 1,204 orders older than 2 \
+                            years. OK to run it?";
+
+    /// An item as the server sends it, with `f` applied.
+    fn card_item(id: i64, kind: &str, f: impl FnOnce(&mut Value)) -> Value {
+        let mut v = item(
+            id,
+            "laptop-api refactor",
+            "shop-app",
+            "checkout-v2",
+            kind,
+            DEPLOY_Q,
+        );
+        v["suggested_answers"] = json!(ANSWERS);
+        v["reason"] = json!("deletes data (always asked)");
+        f(&mut v);
+        v
+    }
+
+    fn card_app_with(needs: Vec<Value>, check: Vec<Value>, handled: Vec<Value>) -> App {
+        let mut a = on_app();
+        load(&mut a, overview(needs, check, handled), vec![]);
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        assert_eq!(a.mode, ViewMode::Assistant);
+        a
+    }
+
+    /// The Assistant mode with one held item, its card open.
+    fn card_app() -> App {
+        let mut a = card_app_with(vec![card_item(1, "held", |_| {})], vec![], vec![]);
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        a
+    }
+
+    /// A card on a reply the assistant sent (the Handled row opened, the item under it).
+    fn sent_card(kind: &str, level: &str) -> App {
+        let item = card_item(5, kind, |v| {
+            v["level"] = json!(level);
+            v["reply"] = json!("Run it now");
+        });
+        let mut a = card_app_with(vec![], vec![], vec![item]);
+        press(&mut a, KeyCode::Enter); // opens Handled
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        a
+    }
+
+    fn type_text(a: &mut App, text: &str) {
+        for c in text.chars() {
+            ch(a, c);
+        }
+    }
+
+    fn fetched_item(v: Value) -> crate::fleet::view::assistant::AItem {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn card_shows_question_answers_and_why() {
+        let a = card_app();
+        let lines = lines_of(&a, 120, 34);
+        let head = &lines[row_with(&lines, "shop-app · checkout-v2")];
+        assert!(
+            head.contains("shadow · normal · held 12m"),
+            "level, care and how long it was held on the header: {head}"
+        );
+        assert!(lines.join("\n").contains("OK to run it?"));
+        let answers = &lines[row_with(&lines, "1  Run it now")];
+        assert!(
+            answers.contains("2  Hold until Monday")
+                && answers.contains("3  Deploy without the purge"),
+            "the answers sit on one row when they fit: {answers}"
+        );
+        let waits = row_with(&lines, "If you don't answer: the session waits");
+        let why = row_with(&lines, "Why it came to you: deletes data (always asked)");
+        assert!(waits < why);
+        assert!(
+            lines.join("\n").contains("❯"),
+            "the reply line is on screen"
+        );
+        // The list is not drawn behind the card.
+        assert!(!lines.join("\n").contains("Projects"));
+    }
+
+    #[test]
+    fn card_consequence_is_fixed_by_the_kind_of_stall() {
+        for (stall, want) in [
+            ("question", "the session waits"),
+            ("permission", "the session waits"),
+            ("offer", "nothing more happens"),
+            ("loose_ends", "the loose ends stay open"),
+        ] {
+            let item = card_item(1, "held", |v| v["stall"] = json!(stall));
+            let mut a = card_app_with(vec![item], vec![], vec![]);
+            press(&mut a, KeyCode::Enter);
+            let text = screen(&a, 120, 34);
+            assert!(
+                text.contains(&format!("If you don't answer: {want}")),
+                "{stall}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn card_shows_would_have_said_only_with_a_would_reply() {
+        let open = |kind: &str, reply: Value| {
+            let item = card_item(1, kind, |v| v["reply"] = reply);
+            let mut a = card_app_with(vec![item], vec![], vec![]);
+            press(&mut a, KeyCode::Enter);
+            screen(&a, 120, 34)
+        };
+        assert!(open("would_reply", json!("Deploy without the purge"))
+            .contains("I would have said: Deploy without the purge"));
+        assert!(open("would_hold", json!("Hold until Monday"))
+            .contains("I would have said: Hold until Monday"));
+        // A shadow item with no reply, and an item that only waits for you, say nothing of it.
+        assert!(!open("would_hold", Value::Null).contains("I would have said"));
+        assert!(!open("held", json!("never shown")).contains("I would have said"));
+    }
+
+    #[test]
+    fn number_key_fills_but_does_not_send() {
+        let mut a = card_app();
+        assert_eq!(ch(&mut a, '2'), Action::None);
+        assert_eq!(a.assistant.draft.text, "Hold until Monday");
+        assert!(a.input.is_empty(), "the list prompt is not the reply line");
+        assert!(screen(&a, 120, 34).contains("❯ Hold until Monday"));
+        // Another number swaps an unedited suggestion; a number with no answer is not a command.
+        assert_eq!(ch(&mut a, '3'), Action::None);
+        assert_eq!(a.assistant.draft.text, "Deploy without the purge");
+        // Only enter sends.
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "Deploy without the purge".into(),
+                force: false
+            }
+        );
+        assert!(a.assistant.draft.is_empty());
+    }
+
+    #[test]
+    fn a_number_with_no_such_answer_is_typed_and_r_starts_a_reply_with_a_command_key() {
+        let mut a = card_app();
+        type_text(&mut a, "7 days");
+        assert_eq!(a.assistant.draft.text, "7 days");
+        press(&mut a, KeyCode::Esc);
+        assert!(a.assistant.draft.is_empty());
+        // `o`, `t`, a digit with an answer: commands, unless `r` says "I'm writing".
+        assert_eq!(ch(&mut a, 'r'), Action::None);
+        type_text(&mut a, "ok, 2 it is");
+        assert_eq!(a.assistant.draft.text, "ok, 2 it is");
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "ok, 2 it is".into(),
+                force: false
+            }
+        );
+    }
+
+    #[test]
+    fn enter_sends_typed_text_over_suggestion() {
+        let mut a = card_app();
+        ch(&mut a, '1');
+        assert_eq!(a.assistant.draft.text, "Run it now");
+        // Typing after a suggestion edits it: what is on the line is what is sent.
+        type_text(&mut a, ", but not on Friday");
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "Run it now, but not on Friday".into(),
+                force: false
+            }
+        );
+        // An empty line sends nothing and says so.
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert!(a.status_now(Instant::now()).is_some_and(|s| s.error));
+    }
+
+    #[test]
+    fn esc_returns_to_the_list_with_selection_kept() {
+        let mut a = card_app_with(
+            vec![card_item(1, "held", |_| {})],
+            vec![item(
+                2,
+                "laptop-api refactor",
+                "shop-site",
+                "seo-fixes",
+                "would_reply",
+                "Fix the typos?",
+            )],
+            vec![],
+        );
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        assert!(screen(&a, 120, 34).contains("Fix the typos?"));
+        assert!(
+            !screen(&a, 120, 34).contains("Projects"),
+            "the card, not the list"
+        );
+        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
+        assert_eq!(
+            a.mode,
+            ViewMode::Assistant,
+            "esc leaves the card, not the mode"
+        );
+        let text = screen(&a, 120, 34);
+        assert!(
+            text.contains("Needs you") && text.contains("Projects"),
+            "{text}"
+        );
+        // The cursor is still on item 2.
+        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(2));
+    }
+
+    #[test]
+    fn a_typed_reply_survives_one_esc() {
+        let mut a = card_app();
+        type_text(&mut a, "hold it");
+        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
+        assert!(
+            a.assistant.draft.is_empty(),
+            "the first esc clears the line"
+        );
+        assert!(
+            screen(&a, 120, 34).contains("OK to run it?"),
+            "and the card stays open"
+        );
+        press(&mut a, KeyCode::Esc);
+        let text = screen(&a, 120, 34);
+        assert!(text.contains("Projects"), "the second esc leaves: {text}");
+        assert_eq!(a.mode, ViewMode::Assistant);
+    }
+
+    #[test]
+    fn narrow_terminal_wraps_question_and_keeps_reply_line() {
+        let mut a = card_app();
+        ch(&mut a, '2');
+        let lines = lines_of(&a, 60, 30);
+        assert!(lines.iter().all(|l| l.chars().count() <= 60));
+        let first = row_with(&lines, "Deploy runs migration");
+        assert!(
+            lines[first + 1].contains("years") || lines[first + 1].contains("orders"),
+            "the question wraps onto the next row: {lines:#?}"
+        );
+        let answers: Vec<&String> = lines
+            .iter()
+            .filter(|l| ANSWERS.iter().any(|ans| l.contains(ans)))
+            .collect();
+        assert!(
+            answers.len() >= 2,
+            "three answers need more rows at 60: {answers:?}"
+        );
+        // The reply line stays at the bottom: only its rule and the footer are under it.
+        let reply = row_with(&lines, "❯ Hold until Monday");
+        assert_eq!(reply, lines.len() - 3, "{lines:#?}");
+        assert!(lines
+            .iter()
+            .take(reply)
+            .any(|l| l.contains("If you don't answer")));
+    }
+
+    #[test]
+    fn a_no_store_item_says_its_text_is_not_kept() {
+        let item = card_item(1, "held", |v| {
+            v["text_stored"] = json!(false);
+            v["question"] = Value::Null;
+            v["suggested_answers"] = json!([]);
+            v["reason"] = json!("");
+            v["name"] = json!("");
+        });
+        let mut a = card_app_with(vec![item.clone()], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        let text = screen(&a, 120, 34);
+        assert!(
+            text.contains("(text isn't kept for this profile)"),
+            "{text}"
+        );
+        assert!(!text.contains("OK to run it?"));
+        assert!(
+            !text.contains("Why it came to you"),
+            "no reason to show when none is kept: {text}"
+        );
+        // GET items/{id} may bring the live question: it replaces the placeholder, and the
+        // answers typed still go to the same item.
+        let mut live = item;
+        live["question"] = json!("Which region should the deploy go to?");
+        a.assistant_card_loaded(CardFetched {
+            id: 1,
+            item: Some(fetched_item(live)),
+            recent: vec![],
+        });
+        let text = screen(&a, 120, 34);
+        assert!(
+            text.contains("Which region should the deploy go to?"),
+            "{text}"
+        );
+        assert!(!text.contains("text isn't kept"), "{text}");
+        // The session moved on: no live question, so the placeholder stays.
+        let mut a = card_app_with(
+            vec![card_item(1, "held", |v| {
+                v["text_stored"] = json!(false);
+                v["question"] = Value::Null;
+            })],
+            vec![],
+            vec![],
+        );
+        press(&mut a, KeyCode::Enter);
+        a.assistant_card_loaded(CardFetched {
+            id: 1,
+            item: None,
+            recent: vec![],
+        });
+        assert!(screen(&a, 120, 34).contains("(text isn't kept for this profile)"));
+    }
+
+    #[test]
+    fn a_stored_item_with_no_question_names_its_stall_not_a_missing_store() {
+        let item = card_item(1, "held", |v| {
+            v["question"] = Value::Null;
+            v["stall"] = json!("permission");
+        });
+        let mut a = card_app_with(vec![item], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        let text = screen(&a, 120, 34);
+        assert!(text.contains("Needs a permission"), "{text}");
+        assert!(!text.contains("Projects"), "the card, not the list: {text}");
+        assert!(!text.contains("text isn't kept"), "{text}");
+    }
+
+    #[test]
+    fn recent_shows_the_last_lines_with_the_ask_marked() {
+        use crate::fleet::view::assistant::Act;
+        let mut a = card_app();
+        let act = |at_min: u64, text: &str, item_id: Option<i64>, by_owner: bool| Act {
+            at: NOW - at_min * 60_000,
+            text: text.into(),
+            item_id,
+            by_owner,
+        };
+        // Newest first, as the route gives them; seven of them, five are shown.
+        let recent = vec![
+            act(
+                12,
+                "Held for you: Deploy runs migration 0042",
+                Some(1),
+                false,
+            ),
+            act(20, "You took this session over", None, true),
+            act(30, "Answered \"yes\"", Some(9), false),
+            act(40, "line four", None, false),
+            act(50, "line five", None, false),
+            act(60, "line six (cut)", None, false),
+            act(70, "line seven (cut)", None, false),
+        ];
+        a.assistant_card_loaded(CardFetched {
+            id: 1,
+            item: None,
+            recent,
+        });
+        let lines = lines_of(&a, 120, 34);
+        let recent_at = row_with(&lines, "Recent");
+        let ask = row_with(&lines, "▸");
+        assert!(ask > recent_at);
+        assert!(lines[ask].contains("Held for you: Deploy runs migration 0042"));
+        let text = lines.join("\n");
+        assert!(!text.contains("cut"), "only the last five: {text}");
+        let owner = &lines[row_with(&lines, "You took this session over")];
+        assert!(owner.contains("you"), "{owner}");
+        let session = &lines[row_with(&lines, "line five")];
+        assert!(session.contains("assistant"), "{session}");
+        // Oldest first, so the ask (the newest) is the last of them.
+        assert!(row_with(&lines, "line five") < row_with(&lines, "line four"));
+        assert!(row_with(&lines, "line four") < ask);
+        assert_eq!(text.matches('▸').count(), 1, "one ask is marked");
+    }
+
+    #[test]
+    fn o_opens_the_session_and_t_takes_it_over_from_the_card() {
+        let mut a = card_app();
+        let Action::Attach(s) = ch(&mut a, 'o') else {
+            panic!("o opens the session");
+        };
+        assert_eq!(s.info.session_id, "laptop-api refactor");
+        assert_eq!(
+            ch(&mut a, 't'),
+            Action::AssistantDriving {
+                session_id: "laptop-api refactor".into(),
+                on: true
+            }
+        );
+        a.assistant_driving("laptop-api refactor", true);
+        assert_eq!(
+            ch(&mut a, 't'),
+            Action::AssistantDriving {
+                session_id: "laptop-api refactor".into(),
+                on: false
+            }
+        );
+        // Typing a reply, o and t are text.
+        type_text(&mut a, "so");
+        assert_eq!(ch(&mut a, 't'), Action::None);
+        assert_eq!(a.assistant.draft.text, "sot");
+    }
+
+    #[test]
+    fn u_and_w_are_offered_only_for_a_reply_the_assistant_sent() {
+        // Sent, at a level that sends: both shown and working.
+        for (kind, level) in [("handled", "safe"), ("guessed", "autopilot")] {
+            let mut a = sent_card(kind, level);
+            let text = screen(&a, 140, 34);
+            assert!(
+                text.contains("u undo") && text.contains("w wrong"),
+                "{kind}: {text}"
+            );
+            assert_eq!(ch(&mut a, 'u'), Action::AssistantUndo(5), "{kind}");
+            assert_eq!(ch(&mut a, 'w'), Action::None);
+            assert!(
+                screen(&a, 140, 34).contains("what was wrong with shop-app · checkout-v2"),
+                "w asks what was wrong"
+            );
+            type_text(&mut a, "wrong region");
+            assert_eq!(
+                press(&mut a, KeyCode::Enter),
+                Action::AssistantWrong {
+                    id: 5,
+                    text: Some("wrong region".into())
+                }
+            );
+            assert!(
+                screen(&a, 140, 34).contains("OK to run it?"),
+                "still on the card"
+            );
+        }
+        // Not sent (a held item, a shadow reply) or not at a sending level: neither offered,
+        // and the letters are just text.
+        let mut held = card_app();
+        let mut shadow = card_app_with(
+            vec![card_item(1, "would_reply", |v| v["reply"] = json!("yes"))],
+            vec![],
+            vec![],
+        );
+        press(&mut shadow, KeyCode::Enter);
+        let mut shadow_level = sent_card("handled", "shadow");
+        for a in [&mut held, &mut shadow, &mut shadow_level] {
+            let text = screen(a, 140, 34);
+            assert!(
+                !text.contains("u undo") && !text.contains("w wrong"),
+                "{text}"
+            );
+            assert_eq!(ch(a, 'u'), Action::None);
+            assert_eq!(ch(a, 'w'), Action::None);
+            assert_eq!(a.assistant.draft.text, "uw", "typed, not run");
+        }
+    }
+
+    #[test]
+    fn a_409_on_the_card_asks_and_only_y_sends_anyway() {
+        let mut a = card_app();
+        let now = Instant::now();
+        ch(&mut a, '1');
+        let Action::AssistantAnswer { id, text, force } = press(&mut a, KeyCode::Enter) else {
+            panic!("enter sends");
+        };
+        assert!(!force);
+        a.assistant_conflict(id, text.clone(), "the session has moved on".into(), now);
+        assert!(a.assistant.confirming());
+        let screen_text = screen(&a, 140, 34);
+        assert!(
+            screen_text.contains("y to send anyway")
+                && screen_text.contains("the session has moved on"),
+            "{screen_text}"
+        );
+        assert!(screen_text.contains("OK to run it?"), "on the card");
+        // Enter never confirms; neither do other keys.
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(ch(&mut a, '2'), Action::None);
+        assert!(a.assistant.confirming());
+        assert_eq!(
+            ch(&mut a, 'y'),
+            Action::AssistantAnswer {
+                id: 1,
+                text,
+                force: true
+            }
+        );
+        assert!(!a.assistant.confirming());
+        // `n` and esc cancel, and the card stays open.
+        for key in [KeyCode::Char('n'), KeyCode::Esc] {
+            a.assistant_conflict(
+                1,
+                "Run it now".into(),
+                "the session has moved on".into(),
+                now,
+            );
+            assert!(a.assistant.confirming());
+            assert_eq!(press(&mut a, key), Action::None);
+            assert!(!a.assistant.confirming());
+            assert!(screen(&a, 140, 34).contains("OK to run it?"), "{key:?}");
+        }
+        // A reply being typed on the card is never taken over by a late question.
+        type_text(&mut a, "something else");
+        a.assistant_conflict(
+            1,
+            "Run it now".into(),
+            "the session has moved on".into(),
+            now,
+        );
+        assert!(!a.assistant.confirming());
+        assert_eq!(a.assistant.draft.text, "something else");
+        assert!(a
+            .status_now(now)
+            .is_some_and(|s| s.error && s.text.contains("the session has moved on")));
+    }
+
+    #[test]
+    fn the_cards_footer_lists_its_keys() {
+        let a = card_app();
+        let lines = lines_of(&a, 140, 34);
+        let foot = lines.last().unwrap();
+        assert!(
+            foot.contains("enter send")
+                && foot.contains("o open")
+                && foot.contains("t take over")
+                && foot.contains("esc back"),
+            "{foot}"
+        );
+        let hint = &lines[row_with(&lines, "❯")];
+        assert!(hint.contains("your answer, or 1-3"), "{hint}");
+    }
+
+    #[test]
+    fn up_and_down_move_within_a_multi_line_reply_in_the_mode() {
+        // `r` in the list, and the card's reply line: the arrows act on the reply, not on the
+        // list prompt (which is empty and untouched).
+        let mut list = mode_app();
+        ch(&mut list, 'r');
+        let mut card = card_app();
+        type_text(&mut card, "one");
+        for a in [&mut list, &mut card] {
+            a.assistant.draft.set("one\ntwo");
+            assert_eq!(a.assistant.draft.cursor, 7);
+            press(a, KeyCode::Up);
+            assert_eq!(a.assistant.draft.cursor, 3, "up went to the first line");
+            press(a, KeyCode::Down);
+            assert_eq!(a.assistant.draft.cursor, 7, "and down to the second");
+            assert!(a.input.is_empty() && a.input.cursor == 0);
+        }
+    }
+
+    #[test]
+    fn an_image_cannot_be_pasted_into_a_reply_in_the_mode() {
+        for mut a in [
+            {
+                let mut a = mode_app();
+                ch(&mut a, 'r');
+                a
+            },
+            card_app(),
+        ] {
+            type_text(&mut a, "see");
+            let (draft, input) = (a.assistant.draft.clone(), a.input.clone());
+            a.add_image(std::path::PathBuf::from("/tmp/shot.png"), Instant::now());
+            assert_eq!(a.assistant.draft, draft, "no [Image #n] in the reply");
+            assert_eq!(a.input, input, "none in the list prompt either");
+            let st = a.status_now(Instant::now()).expect("said why");
+            assert!(st.error && st.text.contains("image"), "{}", st.text);
+        }
+    }
+
+    #[test]
+    fn pasted_text_goes_into_the_cards_reply_line() {
+        let mut a = card_app();
+        a.paste("use region B", Instant::now());
+        assert_eq!(a.assistant.draft.text, "use region B");
+        assert!(a.input.is_empty());
+    }
+
+    #[test]
+    fn leaving_the_mode_closes_the_card_and_drops_its_reply() {
+        let mut a = card_app();
+        type_text(&mut a, "half a reply");
+        ctrl_s(&mut a);
+        assert_eq!(a.mode, ViewMode::State);
+        assert!(a.assistant.draft.is_empty());
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        let text = screen(&a, 120, 34);
+        assert!(
+            text.contains("Projects"),
+            "back on the list, not the card: {text}"
+        );
+    }
+
+    #[test]
+    fn the_card_asks_for_its_item_once() {
+        let mut a = card_app();
+        let req = a
+            .assistant_card_wanted()
+            .expect("a fetch for the open card");
+        assert_eq!(req.id, 1);
+        assert_eq!(req.session_id, "laptop-api refactor");
+        assert_eq!(req.profile.as_deref(), Some("default"));
+        assert!(a.assistant_card_wanted().is_none(), "once");
+        // Not for a card that is not open, and a late answer for another card is ignored.
+        press(&mut a, KeyCode::Esc);
+        assert!(a.assistant_card_wanted().is_none());
+        a.assistant_card_loaded(CardFetched {
+            id: 1,
+            item: None,
+            recent: vec![],
+        });
+        press(&mut a, KeyCode::Enter);
+        assert!(
+            a.assistant_card_wanted().is_some(),
+            "a fresh card fetches afresh"
+        );
+    }
+
+    #[test]
+    fn an_item_that_is_gone_says_so_and_esc_still_goes_back() {
+        let mut a = card_app();
+        load(&mut a, overview(vec![], vec![], vec![]), vec![]);
+        let text = screen(&a, 120, 34);
+        assert!(
+            text.contains("no longer open") || text.contains("moved on"),
+            "{text}"
+        );
+        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
+        assert!(screen(&a, 120, 34).contains("Projects"));
+    }
+
+    // ---- the card: fix round 1 ----
+
+    /// A card on a handled item the server has already resolved.
+    fn resolved_card() -> App {
+        let item = card_item(5, "handled", |v| {
+            v["level"] = json!("safe");
+            v["reply"] = json!("Run it now");
+            v["resolution"] = json!("answered");
+        });
+        let mut a = card_app_with(vec![], vec![], vec![item]);
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        a
+    }
+
+    #[test]
+    fn enter_on_a_resolved_item_keeps_the_reply_and_sends_nothing() {
+        let mut a = resolved_card();
+        assert!(screen(&a, 120, 34).contains("OK to run it?"), "on the card");
+        type_text(&mut a, "hello there");
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(
+            a.assistant.draft.text, "hello there",
+            "the words are still there"
+        );
+        let st = a.status_now(Instant::now()).expect("said why");
+        assert!(
+            st.error && st.text.contains("already resolved"),
+            "{}",
+            st.text
+        );
+    }
+
+    #[test]
+    fn enter_after_the_item_was_resolved_elsewhere_keeps_the_reply() {
+        let now = Instant::now();
+        // Resolved elsewhere and now listed as handled with its resolution.
+        let mut a = card_app();
+        type_text(&mut a, "use region B");
+        let done = card_item(1, "handled", |v| {
+            v["level"] = json!("safe");
+            v["resolution"] = json!("answered");
+        });
+        load(&mut a, overview(vec![], vec![], vec![done]), vec![]);
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(a.assistant.draft.text, "use region B");
+        assert!(a.status_now(now).is_some_and(|s| s.error));
+        // Or gone from the lists altogether.
+        let mut a = card_app();
+        type_text(&mut a, "use region B");
+        load(&mut a, overview(vec![], vec![], vec![]), vec![]);
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(a.assistant.draft.text, "use region B");
+        assert!(a.status_now(now).is_some_and(|s| s.error));
+    }
+
+    #[test]
+    fn a_refused_answer_puts_the_words_back() {
+        use super::super::{answer_failed, Msg};
+        // A refusal that is no question comes as the error and then the words.
+        let e = refused(409, "that item is already resolved");
+        let mut msgs = answer_failed(1, "Run it now".into(), false, &e);
+        assert!(matches!(
+            msgs.remove(0),
+            Msg::Done { error: true, text, .. } if text.contains("already resolved")
+        ));
+        let Msg::AssistantRestore { id, text } = msgs.remove(0) else {
+            panic!("the words come back");
+        };
+        assert_eq!((id, text.as_str()), (1, "Run it now"));
+        assert!(msgs.is_empty());
+        // A question keeps the words in the question instead.
+        let moved = "the session has moved on: send with \"force\": true to answer anyway";
+        let msgs = answer_failed(1, "Run it now".into(), false, &refused(409, moved));
+        assert!(matches!(msgs.as_slice(), [Msg::AssistantConflict { .. }]));
+
+        // On the card the words return to the reply line...
+        let mut a = card_app();
+        ch(&mut a, '1');
+        assert!(matches!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer { .. }
+        ));
+        assert!(a.assistant.draft.is_empty());
+        a.assistant_restore(1, "Run it now".into());
+        assert_eq!(a.assistant.draft.text, "Run it now");
+        assert!(screen(&a, 120, 34).contains("❯ Run it now"));
+        // ...unless something else is typed by then, or another card is open.
+        a.assistant_restore(1, "late".into());
+        assert_eq!(a.assistant.draft.text, "Run it now", "typed text wins");
+        let mut other = card_app();
+        other.assistant_restore(2, "not this card's".into());
+        assert!(other.assistant.draft.is_empty());
+
+        // From the list, the reply is back in its box.
+        let mut a = mode_app();
+        ch(&mut a, 'r');
+        type_text(&mut a, "use region B");
+        assert!(matches!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer { id: 1, .. }
+        ));
+        assert!(!a.assistant.composing() && a.assistant.draft.is_empty());
+        a.assistant_restore(1, "use region B".into());
+        assert!(a.assistant.composing());
+        assert_eq!(a.assistant.draft.text, "use region B");
+        assert!(screen(&a, 120, 30).contains("use region B"));
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "use region B".into(),
+                force: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_late_409_for_another_item_while_a_card_is_open_is_an_error_not_a_question() {
+        let mut a = card_app();
+        let now = Instant::now();
+        a.assistant_conflict(
+            2,
+            "elsewhere".into(),
+            "the session has moved on".into(),
+            now,
+        );
+        assert!(!a.assistant.confirming());
+        let st = a.status_now(now).expect("said so");
+        assert!(
+            st.error && st.text.contains("the session has moved on"),
+            "{}",
+            st.text
+        );
+        // For the card's own item it asks, and the question shows the words it would send.
+        a.assistant_conflict(
+            1,
+            "Run it now".into(),
+            "the session has moved on".into(),
+            now,
+        );
+        assert!(a.assistant.confirming());
+        let foot = lines_of(&a, 160, 34).pop().unwrap();
+        assert!(
+            foot.contains("\"Run it now\"") && foot.contains("y to send anyway"),
+            "{foot}"
+        );
+        // A long answer is cut to fit the line, the question still readable.
+        ch(&mut a, 'n');
+        let long = "x".repeat(300);
+        a.assistant_conflict(1, long, "the session has moved on".into(), now);
+        let foot = lines_of(&a, 160, 34).pop().unwrap();
+        assert!(
+            foot.contains('…') && foot.contains("y to send anyway"),
+            "{foot}"
+        );
+        assert!(foot.chars().count() <= 160);
+    }
+
+    /// The card opened on a short terminal, with a long history under it.
+    fn tall_card() -> App {
+        use crate::fleet::view::assistant::Act;
+        let mut a = card_app();
+        let recent = (0..5)
+            .map(|n| Act {
+                at: NOW - (n + 1) * 60_000,
+                text: format!("history line {n}"),
+                item_id: (n == 0).then_some(1),
+                by_owner: false,
+            })
+            .collect();
+        a.assistant_card_loaded(CardFetched {
+            id: 1,
+            item: None,
+            recent,
+        });
+        a.width = 60;
+        a.page = crate::fleet::view::ui::hit(
+            &a,
+            ratatui::layout::Rect::new(0, 0, 60, 17),
+            Instant::now(),
+            NOW,
+        )
+        .list_rows()
+        .saturating_sub(1)
+        .max(1);
+        a
+    }
+
+    #[test]
+    fn page_keys_scroll_the_card_and_the_reply_line_stays_put() {
+        let mut a = tall_card();
+        let top = lines_of(&a, 60, 17);
+        assert!(top.iter().any(|l| l.contains("shop-app · checkout-v2")));
+        assert!(
+            !top.iter().any(|l| l.contains("history line 0")),
+            "the end of the card doesn't fit: {top:#?}"
+        );
+        assert_eq!(press(&mut a, KeyCode::PageDown), Action::None);
+        let first = lines_of(&a, 60, 17);
+        assert!(!first.iter().any(|l| l.contains("shop-app · checkout-v2")));
+        // To the end: the ask is there, and it stops (more presses change nothing).
+        for _ in 0..6 {
+            press(&mut a, KeyCode::PageDown);
+        }
+        let end = lines_of(&a, 60, 17);
+        assert!(end
+            .iter()
+            .any(|l| l.contains("▸") && l.contains("history line 0")));
+        press(&mut a, KeyCode::PageDown);
+        assert_eq!(lines_of(&a, 60, 17), end);
+        // The reply line (and its rule and footer) are where they were.
+        assert_eq!(row_with(&end, "❯"), row_with(&top, "❯"));
+        assert_eq!(row_with(&end, "❯"), end.len() - 3);
+        // PageUp comes back to the top.
+        for _ in 0..7 {
+            press(&mut a, KeyCode::PageUp);
+        }
+        assert_eq!(lines_of(&a, 60, 17), top);
+        // A single row at a time with the arrows; a typed reply is untouched by it.
+        type_text(&mut a, "hold");
+        press(&mut a, KeyCode::Down);
+        assert_eq!(a.assistant.card_scroll(), 1);
+        press(&mut a, KeyCode::Up);
+        assert_eq!(a.assistant.card_scroll(), 0);
+        assert_eq!(a.assistant.draft.text, "hold");
+    }
+
+    #[test]
+    fn the_mouse_wheel_scrolls_the_card_not_the_list_under_it() {
+        use crossterm::event::MouseEventKind;
+        let mut a = tall_card();
+        let now = Instant::now();
+        let wheel = |a: &mut App, kind| {
+            a.handle_mouse(kind, crate::fleet::view::app::Pointer::Nothing, now);
+        };
+        wheel(&mut a, MouseEventKind::ScrollDown);
+        assert_eq!(a.assistant.card_scroll(), 1);
+        wheel(&mut a, MouseEventKind::ScrollDown);
+        assert_eq!(a.assistant.card_scroll(), 2);
+        wheel(&mut a, MouseEventKind::ScrollUp);
+        wheel(&mut a, MouseEventKind::ScrollUp);
+        wheel(&mut a, MouseEventKind::ScrollUp);
+        assert_eq!(a.assistant.card_scroll(), 0, "not below the top");
+        // Back on the list the cursor is where the card found it.
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(1));
+    }
+
+    #[test]
+    fn esc_after_r_with_an_empty_line_ends_the_writing_and_commands_work_again() {
+        let mut a = card_app();
+        ch(&mut a, 'r');
+        ch(&mut a, 'a');
+        press(&mut a, KeyCode::Backspace);
+        assert!(a.assistant.draft.is_empty());
+        // `o` is text while writing.
+        ch(&mut a, 'o');
+        assert_eq!(a.assistant.draft.text, "o");
+        press(&mut a, KeyCode::Backspace);
+        // The first esc ends the writing; the card stays.
+        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
+        assert!(screen(&a, 120, 34).contains("OK to run it?"));
+        assert!(matches!(ch(&mut a, 'o'), Action::Attach(_)));
+        // And the next leaves.
+        press(&mut a, KeyCode::Esc);
+        assert!(screen(&a, 120, 34).contains("Projects"));
+    }
+
+    #[test]
+    fn ctrl_v_on_the_card_asks_for_an_image_that_is_then_refused() {
+        let mut a = card_app();
+        type_text(&mut a, "see");
+        let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert_eq!(a.handle_key(ctrl_v, Instant::now()), Action::PasteImage);
+        a.add_image(std::path::PathBuf::from("/tmp/shot.png"), Instant::now());
+        assert_eq!(
+            a.assistant.draft.text, "see",
+            "no [Image #n] in the reply line"
+        );
+        assert!(a.input.is_empty());
+        let st = a.status_now(Instant::now()).expect("said why");
+        assert!(st.error && st.text.contains("image"), "{}", st.text);
+    }
 }
