@@ -3,5 +3,6 @@
 
 pub mod act;
 pub mod levels;
+pub mod rules;
 pub mod stall;
 pub mod store;
