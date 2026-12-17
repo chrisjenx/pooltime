@@ -10,7 +10,7 @@ pub mod run;
 pub mod stall;
 pub mod store;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -60,6 +60,8 @@ struct Shared {
     /// When the assistant last sent a reply to a session (Unix ms).
     sent: HashMap<String, u64>,
     texts: HashMap<i64, ItemText>,
+    /// Items an owner action is sending a reply for now ([`Assistant::claim`]).
+    acting: HashSet<i64>,
 }
 
 /// The supervising assistant's handle: its store, per-profile rules and budgets, and the summary
@@ -195,6 +197,39 @@ impl Assistant {
 
     pub fn store(&self) -> &AssistantStore {
         &self.store
+    }
+
+    /// Every profile's judge and compare budget, as the loop keeps it.
+    pub(crate) fn budgets(&self) -> &tokio::sync::Mutex<Budgets> {
+        &self.budgets
+    }
+
+    /// Where the profile's rules file is (or will be, once a judge run seeds it); `None` for a
+    /// profile id that can have none.
+    pub(crate) fn rules_path(&self, profile: &str) -> Option<PathBuf> {
+        self.rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .path_for(profile)
+    }
+
+    /// Mark item `id` as having an owner action under way; false when one already is.
+    pub(crate) fn claim(&self, id: i64) -> bool {
+        self.shared().acting.insert(id)
+    }
+
+    pub(crate) fn release(&self, id: i64) {
+        self.shared().acting.remove(&id);
+    }
+
+    /// The owner paused or resumed: the brief and agents' summaries say so at once, before the
+    /// loop's next pass.
+    pub(crate) fn note_paused(&self, paused: bool) {
+        let mut sh = self.shared();
+        if sh.paused != paused {
+            sh.paused = paused;
+            sh.version = sh.version.wrapping_add(1);
+        }
     }
 
     /// The policy of the session's profile, pooled when its machine says that profile runs on

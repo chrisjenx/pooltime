@@ -176,6 +176,13 @@ impl RulesSet {
         }
     }
 
+    /// Where the profile's rules file is, without reading or seeding it; `None` for an invalid
+    /// profile id.
+    pub fn path_for(&self, profile: &str) -> Option<PathBuf> {
+        check_profile(profile).ok()?;
+        Some(self.dir.join("rules").join(format!("{profile}.md")))
+    }
+
     /// The profile's rules, loaded (and seeded) on first use. Fails for an invalid profile id.
     pub fn for_profile(&mut self, policy: &ProfilePolicy) -> Result<&mut Rules> {
         match self.by_profile.entry(policy.profile.clone()) {

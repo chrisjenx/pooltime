@@ -1,5 +1,7 @@
 //! Which level and care a session runs at, and when the track record suggests changing it.
 
+use serde::Serialize;
+
 use crate::config::{Care, Level, ProfilePolicy};
 use crate::fleet::server::assistant::store::{Figures, Setting};
 
@@ -32,8 +34,9 @@ pub fn resolve(
     (level, care)
 }
 
-/// A change of level the track record argues for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A change of level the track record argues for. Serialized as `{"raise": "safe"}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Suggestion {
     Raise(Level),
     Lower(Level),

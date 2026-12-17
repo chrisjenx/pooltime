@@ -41,13 +41,13 @@ const RETRY: Duration = Duration::from_secs(30);
 const DAILY: Duration = Duration::from_secs(24 * 3600);
 const DAY_MS: u64 = 24 * 3600 * 1000;
 /// Level suggestions read this many days of figures.
-const SUGGEST_DAYS: u64 = 14;
+pub(crate) const SUGGEST_DAYS: u64 = 14;
 /// A judge run may take `judge_timeout`; the answer is awaited this much longer.
 #[cfg(not(test))]
-const JUDGE_SLACK: Duration = Duration::from_secs(30);
+pub(crate) const JUDGE_SLACK: Duration = Duration::from_secs(30);
 /// Short in tests, so a judge that never answers times out quickly.
 #[cfg(test)]
-const JUDGE_SLACK: Duration = Duration::from_millis(200);
+pub(crate) const JUDGE_SLACK: Duration = Duration::from_millis(200);
 /// The gate key of a working session (its buried-ask scans).
 const WORKING: &str = "working";
 
@@ -900,7 +900,7 @@ async fn judge<'a>(
 
 /// The session's own question: its `needs`, else its open question prompt, else the last
 /// question it put to the owner in its text.
-fn own_question(s: &FleetSession, peek: &Peek, stall: StallKind) -> Option<String> {
+pub(crate) fn own_question(s: &FleetSession, peek: &Peek, stall: StallKind) -> Option<String> {
     let buried = || stall::owner_questions(&peek.said).pop();
     if stall == StallKind::BuriedAsk {
         return buried();

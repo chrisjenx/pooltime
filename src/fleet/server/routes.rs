@@ -26,6 +26,7 @@ use crate::fleet::proto::{
 };
 use crate::server::auth::{bearer_of, FleetClient};
 
+mod assistant;
 mod transcript;
 
 type Shared = Arc<FleetState>;
@@ -100,6 +101,7 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/push/unregister", post(push_unregister))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
+        .merge(assistant::routes())
         .layer(middleware::from_fn(version_gate))
         .with_state(state)
 }
@@ -187,11 +189,14 @@ async fn join(
     }))
 }
 
+/// Record a machine's report. With the assistant off the answer is `204` as ever; with it on,
+/// `200` with a [`ReportAnswer`](crate::fleet::proto::ReportAnswer): the level and care of this
+/// machine's own sessions only (an older agent ignores the body).
 async fn report(
     State(state): State<Shared>,
     headers: HeaderMap,
     Json(report): Json<MachineReport>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let p = authorize(&state, &headers, Role::Machine)?;
     if report.machine != p.name {
         return Err(ApiError::new(
@@ -204,7 +209,10 @@ async fn report(
     }
     state.registry().report(&p.name, report, Instant::now());
     state.bump();
-    Ok(StatusCode::NO_CONTENT)
+    match &state.assistant {
+        Some(a) => Ok(Json(assistant::report_answer(&state, a, p.name).await?).into_response()),
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
 }
 
 /// An agent's long poll. One that sends `ack` gets acked delivery (see the registry); one that
@@ -624,7 +632,13 @@ async fn session_action(
             .max(crate::fleet::claude::rewind::ANSWER_WAIT),
         _ => state.settings.command_wait,
     };
-    run_command_for(&state, machine, command, wait).await
+    let reply = matches!(command, Command::Reply { .. });
+    let out = run_command_for(&state, machine, command, wait).await?;
+    if let (true, true, Some(a)) = (reply, out.result.ok, &state.assistant) {
+        // The owner answered from a view: the assistant keeps quiet in this session for a while.
+        a.owner_replied(&session_id, crate::util::now_ms());
+    }
+    Ok(out)
 }
 
 /// Calls an admin may make on the pool this server runs in: its status and usage, signing
