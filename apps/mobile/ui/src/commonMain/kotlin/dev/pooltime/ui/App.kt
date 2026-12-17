@@ -211,7 +211,8 @@ private fun Main() {
             FileViewerScreen(r.machine, r.path, r.session, onBack = ::back, onOpenFile = { go(Route.File(r.machine, it, r.session)) })
         }
         entry<Route.NewSession> { NewSessionScreen(onClose = ::back, onStarted = { back() }) }
-        entry<Route.Settings> { SettingsScreen(onBack = ::back) }
+        entry<Route.Settings> { SettingsScreen(onBack = ::back, onNotifications = { go(Route.NotificationSettings) }) }
+        entry<Route.NotificationSettings> { dev.pooltime.ui.screens.NotificationSettingsScreen(onBack = ::back) }
         entry<Route.Chats>(metadata = Panes.chats) {
             TabFrame(Tab.Chat, ::select, needsInput) {
                 ChatListScreen(selectedId = nav.openChatId, onOpen = { go(Route.Chat(it)) })

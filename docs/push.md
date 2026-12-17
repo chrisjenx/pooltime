@@ -107,7 +107,7 @@ broken service account is logged once and the server runs on without pushes.
 
 ## 6. Register the phone and test
 
-1. In the app: **Settings > Notify when a session waits for you** on. The line under it says
+1. In the app: **Settings > Notifications** on. The line under it says
    "Pushed by your fleet server" once the phone's token is registered (it registers on every start,
    when Firebase rotates the token, and unregisters when you turn notifications off or leave the
    fleet).
