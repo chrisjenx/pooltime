@@ -75,9 +75,9 @@ pub fn decode_answer(body: &[u8]) -> Option<MachineAssistant> {
     }
     match serde_json::from_slice::<ReportAnswer>(body) {
         Ok(answer) => answer.assistant,
-        Err(e) => {
-            // The error names a position, never body text.
-            tracing::debug!("report answer is not an assistant summary: {e}");
+        Err(_) => {
+            // Not the error itself: serde's can quote a piece of the body.
+            tracing::debug!("report answer not decodable");
             None
         }
     }

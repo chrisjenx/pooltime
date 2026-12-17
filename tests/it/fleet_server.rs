@@ -1853,9 +1853,10 @@ async fn a_file_request_carries_the_session_when_the_view_names_one() {
 // ---- The assistant end to end: a real fleet server running the assistant, a real agent, a fake
 // `claude` per profile and a fake FCM. ----
 
-/// A fake `claude`. It logs `config dir|cwd|args` per run (a `-p` run logs only `-p` and its
-/// `--add-dir` folders, never the prompt), lists `$CLAUDE_CONFIG_DIR/agents.json`, and answers
-/// `-p` with `$FAKE_DIR/verdict.json`. Named `claude` so one agent may serve several profiles.
+/// A fake `claude`. It logs `config dir|cwd|args` per run (a `-p` run logs only `-p`, its
+/// `--add-dir` folders, `--strict-mcp-config`, and its `--settings` and `--disallowedTools`
+/// values, never the prompt), lists `$CLAUDE_CONFIG_DIR/agents.json`, and answers `-p` with
+/// `$FAKE_DIR/verdict.json`. Named `claude` so one agent may serve several profiles.
 const ASSISTANT_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = "-p" ]; then
   line="${CLAUDE_CONFIG_DIR-<unset>}|$PWD|-p"
@@ -1863,6 +1864,9 @@ if [ "$1" = "-p" ]; then
   for a in "$@"; do
     [ "$a" = "--" ] && break
     [ "$prev" = "--add-dir" ] && line="$line|add-dir=$a"
+    [ "$prev" = "--settings" ] && line="$line|settings=$a"
+    [ "$prev" = "--disallowedTools" ] && line="$line|disallowed=$a"
+    [ "$a" = "--strict-mcp-config" ] && line="$line|strict-mcp-config"
     prev="$a"
   done
   printf '%s\n' "$line" >> "$FAKE_DIR/calls.log"
@@ -2192,6 +2196,21 @@ async fn assistant_answers_a_stuck_session_at_safe_end_to_end() {
     let runs = m.judge_runs();
     assert_eq!(runs.len(), 1, "one judge run");
     assert_eq!(runs[0].dir, personal);
+    // No MCP server or tool, and none of the profile's hooks.
+    let flags: Vec<&str> = runs[0].args.split('|').collect();
+    assert!(flags.contains(&"strict-mcp-config"), "{}", runs[0].args);
+    assert!(
+        flags.contains(&r#"settings={"disableAllHooks":true}"#),
+        "{}",
+        runs[0].args
+    );
+    assert!(
+        flags.iter().any(|f| f
+            .strip_prefix("disallowed=")
+            .is_some_and(|d| d.split(',').any(|t| t == "mcp__*"))),
+        "{}",
+        runs[0].args
+    );
 
     soon("one handled item", async || {
         let o = get_json(&f, "/fleet/v1/assistant", &view).await;
@@ -2213,8 +2232,9 @@ async fn assistant_answers_a_stuck_session_at_safe_end_to_end() {
     })
     .await;
 
-    // The generic push was held back for the assistant, which answered: the phone hears nothing.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The generic push was held back for the assistant, which answered: the phone hears nothing,
+    // not even a late one sent once the claim's settle time is up.
+    tokio::time::sleep(server::assistant::claims::SETTLE + Duration::from_secs(3)).await;
     assert_eq!(needs_input_pushes(&fcm), 0, "{:?}", fcm.fcm());
     assert!(fcm.fcm().is_empty(), "{:?}", fcm.fcm());
     agent.stop().await;
