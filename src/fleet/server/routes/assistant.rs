@@ -20,13 +20,14 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
+use pooltime_plugin::Peek;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
 use super::{authorize, json_body, not_blank, ApiError, Shared};
 use crate::config::{Care, Level, ProfilePolicy};
-use crate::fleet::proto::{Command, ReportAnswer, Snapshot};
+use crate::fleet::proto::{Command, FleetSession, ReportAnswer, Snapshot};
 use crate::fleet::server::assistant::budget::{Allowance, BudgetView};
 use crate::fleet::server::assistant::levels::{self, Suggestion};
 use crate::fleet::server::assistant::run::{own_question, JUDGE_SLACK, SUGGEST_DAYS};
@@ -395,8 +396,30 @@ async fn item_get(
     Ok(Json(item))
 }
 
+/// The online session `session_id` and a quiet peek of it; `None` when it is not online or the
+/// peek fails.
+async fn peek_session(state: &Shared, session_id: &str) -> Option<(FleetSession, Peek)> {
+    let s = state
+        .snapshot()
+        .sessions
+        .into_iter()
+        .find(|s| s.info.session_id == session_id)?;
+    let command = Command::Peek {
+        session_id: session_id.to_string(),
+        tools: None,
+    };
+    match state
+        .call_quietly(&s.machine, command, state.settings.command_wait)
+        .await
+    {
+        Ok(r) if r.ok => r.peek.map(|p| (s, p)),
+        _ => None,
+    }
+}
+
 /// The session's own question now, from a quiet peek of its machine. None when the session is
-/// not online, is `off` (never read), or the peek fails.
+/// not online, is `off` (never read), the peek fails, or the session has moved on from the
+/// item's stall (its question now is not this item's).
 async fn live_question(state: &Shared, a: &Arc<Assistant>, item: &Item) -> Option<String> {
     let snap = state.snapshot();
     let s = snap
@@ -404,27 +427,24 @@ async fn live_question(state: &Shared, a: &Arc<Assistant>, item: &Item) -> Optio
         .iter()
         .find(|s| s.info.session_id == item.session_id)?
         .clone();
-    let (a2, s2) = (a.clone(), s.clone());
-    let (level, _) = tokio::task::spawn_blocking(move || a2.setting_for(&s2, &snap))
+    let a2 = a.clone();
+    let (level, _) = tokio::task::spawn_blocking(move || a2.setting_for(&s, &snap))
         .await
         .ok()?;
     if level == Level::Off {
         return None;
     }
-    let command = Command::Peek {
-        session_id: item.session_id.clone(),
-        tools: None,
+    let Some((s, peek)) = peek_session(state, &item.session_id).await else {
+        tracing::debug!(item = item.id, "assistant: live question unavailable");
+        return None;
     };
-    let r = state
-        .call_quietly(&s.machine, command, state.settings.command_wait)
-        .await;
-    let peek = match r {
-        Ok(r) if r.ok => r.peek?,
-        _ => {
-            tracing::debug!(item = item.id, "assistant: live question unavailable");
-            return None;
-        }
-    };
+    if stall::fingerprint(&s, &peek) != item.fingerprint {
+        tracing::debug!(
+            item = item.id,
+            "assistant: session moved on; no live question"
+        );
+        return None;
+    }
     own_question(&s, &peek, item.stall)
 }
 
@@ -433,9 +453,13 @@ async fn live_question(state: &Shared, a: &Arc<Assistant>, item: &Item) -> Optio
 #[derive(Deserialize)]
 struct AnswerRequest {
     text: String,
+    /// Send even though the session has moved on from the item's stall.
+    #[serde(default)]
+    force: bool,
 }
 
 /// Send the owner's own words to the session, then resolve the item `Answered` (first wins).
+/// Only while the session still stands at the item's stall (its fingerprint), unless `force`.
 /// When the item has a reply the assistant would have sent or suggested, a compare runs in the
 /// background and records whether the two matched. A failed send leaves the item open.
 async fn answer(
@@ -448,7 +472,7 @@ async fn answer(
     let id = item_id(&raw)?;
     let req: AnswerRequest = json_body(&body, r#"{"text": "your answer"}"#)?;
     not_blank(&req.text, "an answer")?;
-    let _claim = Claim::take(&a, id)?;
+    let claim = Claim::take(&a, id)?;
     let item = load(&a, id).await?;
     if item.resolution.is_some() {
         return Err(ApiError::new(
@@ -457,16 +481,66 @@ async fn answer(
         ));
     }
     let (machine, policy, _) = holder(&state, &a, &item.session_id)?;
-    send_reply(&state, &machine, &item.session_id, req.text.clone()).await?;
+    if !req.force {
+        let fresh = peek_session(&state, &item.session_id)
+            .await
+            .map(|(s, p)| stall::fingerprint(&s, &p) == item.fingerprint);
+        match fresh {
+            Some(true) => {}
+            Some(false) => {
+                tracing::info!(item = id, "assistant: answer refused, session moved on");
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "the session has moved on: send with \"force\": true to answer anyway",
+                ));
+            }
+            None => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "couldn't check the session before sending: send with \"force\": true \
+                     to answer anyway",
+                ))
+            }
+        }
+    }
+    // Its own task, so a view that disconnects mid-send can't leave a delivered reply
+    // unrecorded. The claim goes with it.
+    let task = tokio::spawn(deliver_answer(
+        state.clone(),
+        a.clone(),
+        item,
+        machine,
+        policy,
+        req.text,
+        claim,
+    ));
+    match task.await {
+        Ok(r) => r.map(Json),
+        Err(_) => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the answer failed",
+        )),
+    }
+}
+
+/// Send the answer and record it; the compare starts in the background.
+async fn deliver_answer(
+    state: Shared,
+    a: Arc<Assistant>,
+    item: Item,
+    machine: String,
+    policy: ProfilePolicy,
+    text: String,
+    _claim: Claim,
+) -> Result<Item, ApiError> {
+    let id = item.id;
+    // Marked before sending, so the loop's check before its own send sees the owner's reply
+    // while it is in flight. A failed send only holds the assistant back for a while.
     a.owner_replied(&item.session_id, now_ms());
+    send_reply(&state, &machine, &item.session_id, text.clone()).await?;
     let now = now_ms();
-    let entry = owner_entry(
-        &item,
-        "answered",
-        format!("You answered: {}", req.text),
-        now,
-    );
-    let text = req.text.clone();
+    let entry = owner_entry(&item, "answered", format!("You answered: {text}"), now);
+    let owner_text = text.clone();
     let resolved = db(&a, move |st| {
         let mut resolved = st.resolve_open(id, Resolution::Answered, now)?;
         if !resolved
@@ -479,7 +553,7 @@ async fn answer(
             resolved = true;
         }
         if resolved {
-            st.set_owner_text(id, &text)?;
+            st.set_owner_text(id, &owner_text)?;
             st.log(&entry)?;
         }
         Ok(resolved)
@@ -501,11 +575,11 @@ async fn answer(
             a.clone(),
             item.clone(),
             policy,
-            req.text,
+            text,
             would,
         ));
     }
-    Ok(Json(load(&a, id).await?))
+    load(&a, id).await
 }
 
 /// Whether the owner's answer matches what the assistant would have said, recorded as the item's
@@ -599,8 +673,20 @@ fn undo_text(reply: Option<&str>) -> String {
     }
 }
 
+/// `409` for a reply undone already: a second undo would revert the session's own revert, and
+/// "wrong" must not hide that it was undone.
+fn undone_already(item: &Item) -> Result<(), ApiError> {
+    if item.outcome == Some(Outcome::Undone) || item.resolution == Some(Resolution::Undone) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "that reply is undone already",
+        ));
+    }
+    Ok(())
+}
+
 /// Ask the session to revert what the item's reply asked for; outcome and resolution `Undone`
-/// (whatever its resolution was). A failed send changes nothing.
+/// (whatever its resolution was, unless undone already). A failed send changes nothing.
 async fn undo(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -611,13 +697,9 @@ async fn undo(
     let _claim = Claim::take(&a, id)?;
     let item = load(&a, id).await?;
     sent(&item)?;
-    if item.outcome == Some(Outcome::Undone) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "that reply is undone already",
-        ));
-    }
+    undone_already(&item)?;
     let (machine, _, _) = holder(&state, &a, &item.session_id)?;
+    a.owner_replied(&item.session_id, now_ms());
     send_reply(
         &state,
         &machine,
@@ -625,7 +707,6 @@ async fn undo(
         undo_text(item.reply.as_deref()),
     )
     .await?;
-    a.owner_replied(&item.session_id, now_ms());
     let now = now_ms();
     let entry = owner_entry(&item, "undone", "You undid my reply".into(), now);
     db(&a, move |st| {
@@ -644,8 +725,9 @@ struct WrongRequest {
     text: Option<String>,
 }
 
-/// The owner says the assistant's reply was wrong: outcome `Wrong`. Their text, when given, is
-/// kept and logged only for a profile that stores text.
+/// The owner says the assistant's reply was wrong: outcome `Wrong`; `409` once it is undone (the
+/// outcome stays `Undone`). Their text, when given, is kept and logged only for a profile that
+/// stores text.
 async fn wrong(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -661,6 +743,7 @@ async fn wrong(
     };
     let item = load(&a, id).await?;
     sent(&item)?;
+    undone_already(&item)?;
     let text = req.text.filter(|t| !t.trim().is_empty());
     let line = match &text {
         Some(t) => format!("That was wrong: {t}"),
@@ -1306,8 +1389,41 @@ mod tests {
         }
     }
 
+    /// What the fake agents' peeks show by default: the stall the items below were made for.
+    fn the_peek() -> Peek {
+        Peek {
+            said: vec!["Which region?".into()],
+            transcript: true,
+            ..Peek::default()
+        }
+    }
+
+    fn peeked(peek: Peek) -> CommandResult {
+        CommandResult {
+            ok: true,
+            peek: Some(peek),
+            ..CommandResult::default()
+        }
+    }
+
+    /// Store `item`, fingerprinted as its session stands under `peek` (when the session is
+    /// online), as the loop would have.
+    fn insert_for(state: &FleetState, item: &Item, peek: &Peek) -> i64 {
+        let mut item = item.clone();
+        if let Some(s) = state
+            .snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.info.session_id == item.session_id)
+        {
+            item.fingerprint = stall::fingerprint(s, peek);
+        }
+        a(state).store().insert_item(&item).unwrap()
+    }
+
+    /// [`insert_for`] at [`the_peek`].
     fn insert(state: &FleetState, item: &Item) -> i64 {
-        a(state).store().insert_item(item).unwrap()
+        insert_for(state, item, &the_peek())
     }
 
     fn stored(state: &FleetState, id: i64) -> Item {
@@ -1399,9 +1515,10 @@ mod tests {
         }
     }
 
-    /// Replies succeed, compares say `matched`, the rest succeed.
+    /// Peeks show [`the_peek`], replies succeed, compares say `matched`, the rest succeed.
     fn agent(matched: bool) -> impl Fn(&Command) -> CommandResult + Send + Sync + 'static {
         move |c| match c {
+            Command::Peek { .. } => peeked(the_peek()),
             Command::Compare { .. } => compared(matched),
             _ => ok(),
         }
@@ -2122,13 +2239,19 @@ mod tests {
         let view = token(&state, Role::View, "phone");
         let path = format!("/fleet/v1/assistant/items/{id}/answer");
         // The agent refuses.
-        let f = fake(&state, "m1", |_| CommandResult::err("tmux gone"));
+        let f = fake(&state, "m1", |c| match c {
+            Command::Peek { .. } => peeked(the_peek()),
+            _ => CommandResult::err("tmux gone"),
+        });
         let (status, v) = send(&state, "POST", &path, &view, Some(json!({"text": "use B"}))).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert!(!v["error"].as_str().unwrap().contains("tmux"), "fixed text");
         drop(f);
         // The agent never answers.
-        let f = fake(&state, "m1", |_| CommandResult::err(SILENT));
+        let f = fake(&state, "m1", |c| match c {
+            Command::Peek { .. } => peeked(the_peek()),
+            _ => CommandResult::err(SILENT),
+        });
         let (status, v) = send(&state, "POST", &path, &view, Some(json!({"text": "use B"}))).await;
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
         assert!(
@@ -2146,7 +2269,8 @@ mod tests {
         let it = stored(&state, id);
         assert_eq!(it.resolution, None, "still open");
         assert_eq!(it.owner_text, None);
-        assert!(a(&state).owner_replied_at("s1").is_none());
+        // The attempts were marked before sending (provisional: it only delays the assistant).
+        assert!(a(&state).owner_replied_at("s1").is_some());
     }
 
     #[tokio::test]
@@ -2168,23 +2292,20 @@ mod tests {
         );
         let mut it = item("claude-work", "w1", ItemKind::Held, None, false);
         it.project = "o/work-app".into();
-        let id = insert(&state, &it);
-        let f = fake(&state, "m1", |c| match c {
-            Command::Peek { .. } => CommandResult {
-                ok: true,
-                peek: Some(Peek {
-                    question: Some(OpenQuestion {
-                        tool_use_id: "t1".into(),
-                        questions: vec![Question {
-                            question: format!("Drop the {MARKER}?"),
-                            ..Question::default()
-                        }],
-                    }),
-                    transcript: true,
-                    ..Peek::default()
-                }),
-                ..CommandResult::default()
-            },
+        let marker_peek = Peek {
+            question: Some(OpenQuestion {
+                tool_use_id: "t1".into(),
+                questions: vec![Question {
+                    question: format!("Drop the {MARKER}?"),
+                    ..Question::default()
+                }],
+            }),
+            transcript: true,
+            ..Peek::default()
+        };
+        let id = insert_for(&state, &it, &marker_peek);
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(marker_peek.clone()),
             _ => ok(),
         });
         let view = token(&state, Role::View, "phone");
@@ -2668,6 +2789,7 @@ mod tests {
             vec![
                 blocked("s1", "default", "o/homelab"),
                 blocked("s2", "default", "o/homelab"),
+                blocked("s3", "default", "o/homelab"),
             ],
         );
         let _f = fake(&state, "m1", |c| match c {
@@ -2688,7 +2810,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let at = a(&state).owner_replied_at("s1").expect("noted");
         assert!(now_ms().saturating_sub(at) < 60_000);
-        // A reply the agent refused is no reply.
+        // Marked before sending: a reply the agent then refused still counts (for a while).
         let (status, _) = send(
             &state,
             "POST",
@@ -2698,11 +2820,307 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert!(a(&state).owner_replied_at("s2").is_none());
+        assert!(a(&state).owner_replied_at("s2").is_some());
         // Other actions are not replies.
-        let (status, _) = send(&state, "POST", "/fleet/v1/sessions/s2/stop", &view, None).await;
+        let (status, _) = send(&state, "POST", "/fleet/v1/sessions/s3/stop", &view, None).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(a(&state).owner_replied_at("s2").is_none());
+        assert!(a(&state).owner_replied_at("s3").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_view_reply_is_noted_before_it_is_sent() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        // The agent looks at the mark while the reply is in flight.
+        let st = state.clone();
+        let seen = Arc::new(Mutex::new(None));
+        let seen2 = seen.clone();
+        let _f = fake(&state, "m1", move |c| {
+            if let Command::Reply { .. } = c {
+                *seen2.lock().unwrap() = Some(a(&st).owner_replied_at("s1").is_some());
+            }
+            ok()
+        });
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            "/fleet/v1/sessions/s1/reply",
+            &view,
+            Some(json!({"text": "go ahead"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(*seen.lock().unwrap(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn undo_then_wrong_then_undo_sends_one_undo() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![working("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::Handled,
+                Some("Merge PR 12"),
+                true,
+            ),
+        );
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let path = |action: &str| format!("/fleet/v1/assistant/items/{id}/{action}");
+        let (status, _) = send(&state, "POST", &path("undo"), &view, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(
+            &state,
+            "POST",
+            &path("wrong"),
+            &view,
+            Some(json!({"text": "and wrong"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "wrong never hides an undo");
+        let (status, _) = send(&state, "POST", &path("undo"), &view, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(f.replies().len(), 1, "one undo reply only");
+        let it = stored(&state, id);
+        assert_eq!(it.outcome, Some(Outcome::Undone));
+        assert_eq!(it.resolution, Some(Resolution::Undone));
+        // An undo resolution alone (outcome changed under it) still refuses a second undo.
+        let other = insert(
+            &state,
+            &item("default", "s1", ItemKind::Guessed, Some("Use A"), true),
+        );
+        a(&state)
+            .store()
+            .resolve(other, Resolution::Undone, now_ms())
+            .unwrap();
+        a(&state)
+            .store()
+            .set_outcome(other, Outcome::Wrong)
+            .unwrap();
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{other}/undo"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(f.replies().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn answer_to_a_session_that_moved_on_is_refused_unless_forced() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        // The session has said more since the item was made.
+        let f = fake(&state, "m1", |c| match c {
+            Command::Peek { .. } => peeked(Peek {
+                said: vec!["Which region?".into(), "Also, which bucket?".into()],
+                transcript: true,
+                ..Peek::default()
+            }),
+            Command::Compare { .. } => compared(true),
+            _ => ok(),
+        });
+        let view = token(&state, Role::View, "phone");
+        let path = format!("/fleet/v1/assistant/items/{id}/answer");
+        let (status, v) = send(&state, "POST", &path, &view, Some(json!({"text": "use B"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(v["error"].as_str().unwrap().contains("moved on"), "{v}");
+        assert!(f.replies().is_empty(), "nothing sent");
+        assert_eq!(stored(&state, id).resolution, None);
+        let (status, _) = send(
+            &state,
+            "POST",
+            &path,
+            &view,
+            Some(json!({"text": "use B", "force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.replies(), vec![("s1".to_string(), "use B".to_string())]);
+        assert_eq!(stored(&state, id).resolution, Some(Resolution::Answered));
+    }
+
+    #[tokio::test]
+    async fn answer_refused_when_the_session_cant_be_checked() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let f = fake(&state, "m1", |c| match c {
+            Command::Peek { .. } => CommandResult::err("no transcript"),
+            _ => ok(),
+        });
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "use B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(f.replies().is_empty());
+        assert_eq!(stored(&state, id).resolution, None);
+    }
+
+    #[tokio::test]
+    async fn live_question_is_hidden_when_the_session_moved_on() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), work_raised(Level::Watch));
+        report(
+            &state,
+            "m1",
+            vec![profile("claude-work", false)],
+            vec![blocked("w1", "claude-work", "o/work-app")],
+        );
+        let mut it = item("claude-work", "w1", ItemKind::Held, None, false);
+        it.project = "o/work-app".into();
+        let id = insert(&state, &it);
+        // Now a different question is open.
+        let f = fake(&state, "m1", |c| match c {
+            Command::Peek { .. } => peeked(Peek {
+                said: vec!["Should I delete the cache?".into()],
+                question: Some(OpenQuestion {
+                    tool_use_id: "t2".into(),
+                    questions: vec![Question {
+                        question: "Should I delete the cache?".into(),
+                        ..Question::default()
+                    }],
+                }),
+                transcript: true,
+                ..Peek::default()
+            }),
+            _ => ok(),
+        });
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(
+            &state,
+            "GET",
+            &format!("/fleet/v1/assistant/items/{id}"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.peeks(), 1);
+        assert_eq!(v["question"], Value::Null, "{v}");
+    }
+
+    #[tokio::test]
+    async fn live_question_is_not_fetched_for_a_session_at_off() {
+        let d = tempfile::tempdir().unwrap();
+        // The work profile stays capped at off.
+        let state = fleet(d.path(), on());
+        report(
+            &state,
+            "m1",
+            vec![profile("claude-work", false)],
+            vec![blocked("w1", "claude-work", "o/work-app")],
+        );
+        let mut it = item("claude-work", "w1", ItemKind::Held, None, false);
+        it.project = "o/work-app".into();
+        let id = insert(&state, &it);
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(
+            &state,
+            "GET",
+            &format!("/fleet/v1/assistant/items/{id}"),
+            &view,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["question"], Value::Null);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(f.peeks(), 0, "an off session is never read");
+    }
+
+    #[tokio::test]
+    async fn two_answers_at_once_send_one_reply() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let path = format!("/fleet/v1/assistant/items/{id}/answer");
+        let (one, two) = tokio::join!(
+            send(&state, "POST", &path, &view, Some(json!({"text": "use A"}))),
+            send(&state, "POST", &path, &view, Some(json!({"text": "use B"}))),
+        );
+        let mut statuses = [one.0, two.0];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+        assert_eq!(f.replies().len(), 1, "exactly one reply");
+        assert_eq!(stored(&state, id).resolution, Some(Resolution::Answered));
+    }
+
+    #[tokio::test]
+    async fn answer_is_recorded_even_if_the_view_goes_away() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        // An agent that answers peeks at once and keeps the reply's id to answer later.
+        let reply_id: Arc<Mutex<Option<String>>> = Arc::default();
+        let (st, slot) = (state.clone(), reply_id.clone());
+        let agent_task = tokio::spawn(async move {
+            loop {
+                // Taken first: the registry lock must not be held while answering.
+                let cmds = st.registry().take_commands("m1");
+                for q in cmds {
+                    match q.command {
+                        Command::Peek { .. } => {
+                            st.registry()
+                                .complete("m1", &q.id, peeked(the_peek()), Instant::now());
+                        }
+                        Command::Reply { .. } => *slot.lock().unwrap() = Some(q.id),
+                        _ => {}
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        let view = token(&state, Role::View, "phone");
+        let path = format!("/fleet/v1/assistant/items/{id}/answer");
+        let req = send(&state, "POST", &path, &view, Some(json!({"text": "use B"})));
+        // The view hangs up once the reply is on its way (the request future is dropped).
+        tokio::select! {
+            _ = req => panic!("the reply was never answered"),
+            _ = until("the reply to go out", || reply_id.lock().unwrap().is_some()) => {}
+        }
+        let rid = reply_id.lock().unwrap().clone().unwrap();
+        assert!(
+            state.registry().complete("m1", &rid, ok(), Instant::now()),
+            "the send is still waiting for its answer"
+        );
+        until("the answer to be recorded", || {
+            stored(&state, id).resolution == Some(Resolution::Answered)
+        })
+        .await;
+        agent_task.abort();
     }
 
     #[tokio::test]

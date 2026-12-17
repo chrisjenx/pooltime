@@ -209,8 +209,12 @@ async fn report(
     }
     state.registry().report(&p.name, report, Instant::now());
     state.bump();
+    // The report is recorded either way: an answer that can't be made is a plain 204.
     match &state.assistant {
-        Some(a) => Ok(Json(assistant::report_answer(&state, a, p.name).await?).into_response()),
+        Some(a) => match assistant::report_answer(&state, a, p.name).await {
+            Ok(answer) => Ok(Json(answer).into_response()),
+            Err(_) => Ok(StatusCode::NO_CONTENT.into_response()),
+        },
         None => Ok(StatusCode::NO_CONTENT.into_response()),
     }
 }
@@ -632,13 +636,13 @@ async fn session_action(
             .max(crate::fleet::claude::rewind::ANSWER_WAIT),
         _ => state.settings.command_wait,
     };
-    let reply = matches!(command, Command::Reply { .. });
-    let out = run_command_for(&state, machine, command, wait).await?;
-    if let (true, true, Some(a)) = (reply, out.result.ok, &state.assistant) {
-        // The owner answered from a view: the assistant keeps quiet in this session for a while.
+    if let (Command::Reply { .. }, Some(a)) = (&command, &state.assistant) {
+        // The owner answers from a view: the assistant keeps quiet in this session for a while.
+        // Marked before sending, so the assistant's own check before a send sees a reply still
+        // in flight; a failed send only holds it back for a while.
         a.owner_replied(&session_id, crate::util::now_ms());
     }
-    Ok(out)
+    run_command_for(&state, machine, command, wait).await
 }
 
 /// Calls an admin may make on the pool this server runs in: its status and usage, signing
