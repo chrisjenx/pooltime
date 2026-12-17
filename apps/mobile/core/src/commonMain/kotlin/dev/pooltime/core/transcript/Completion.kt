@@ -3,6 +3,8 @@ package dev.pooltime.core.transcript
 import dev.pooltime.core.generated.BUILTIN_COMMANDS_JSON
 import dev.pooltime.core.proto.CommandInfo
 import dev.pooltime.core.proto.FleetJson
+import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.proto.MachineInfo
 import kotlinx.serialization.Serializable
 
 /** The `/` or `@` word being typed at the cursor. */
@@ -47,8 +49,45 @@ private fun <T> ranked(items: List<T>, query: String, limit: Int, key: (T) -> St
     return (prefix + inside).take(limit)
 }
 
-/** `/` suggestions: the machine's own commands and skills first, then the built-ins. */
-fun slashSuggestions(query: String, machineCommands: List<CommandInfo>, builtins: List<CommandInfo> = builtinCommands, limit: Int = 40): List<Suggestion> {
+private fun under(dir: String, root: String): Boolean {
+    val r = root.trimEnd('/')
+    return r.isNotEmpty() && (dir == root || dir == r || dir.startsWith("$r/"))
+}
+
+/**
+ * The machine repo [session] runs in: the deepest repo folder holding its project folder or
+ * working folder, else the repo of the worktree it is in (worktrees can live outside the repo).
+ */
+fun sessionRepo(machine: MachineInfo, session: FleetSession): String? {
+    val dirs = listOf(session.projectDir, session.cwd).filter { it.isNotEmpty() }
+    for (dir in dirs) {
+        machine.repos.filter { under(dir, it.path) }.maxByOrNull { it.path.length }?.let { return it.name }
+    }
+    for (dir in dirs) {
+        machine.resources.worktrees.filter { under(dir, it.path) }.maxByOrNull { it.path.length }?.let { return it.repo }
+    }
+    return null
+}
+
+/**
+ * The commands and skills Claude Code offers in [session]: its profile's (the machine's default
+ * list when the agent predates profiles or the session names none), its repo's own first, and
+ * none of other repos'.
+ */
+fun sessionCommands(machine: MachineInfo?, session: FleetSession?): List<CommandInfo> {
+    if (machine == null) return emptyList()
+    val profile = session?.profile?.let { id -> machine.profiles.firstOrNull { it.id == id } }
+    val all = profile?.commands ?: machine.resources.commands
+    val repo = session?.let { sessionRepo(machine, it) }
+    val (own, shared) = all.filter { it.repo == null || it.repo == repo }.partition { it.repo != null }
+    return own + shared
+}
+
+/**
+ * `/` suggestions: the session's own commands and skills first, then the built-ins. All of them
+ * by default, as Claude Code's own menu scrolls through every one.
+ */
+fun slashSuggestions(query: String, machineCommands: List<CommandInfo>, builtins: List<CommandInfo> = builtinCommands, limit: Int = Int.MAX_VALUE): List<Suggestion> {
     val seen = HashSet<String>()
     val all = (machineCommands + builtins).filter { it.name.isNotBlank() && seen.add(it.name) }
     return ranked(all, query, limit) { it.name }.map {

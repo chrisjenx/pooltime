@@ -2,6 +2,9 @@
 //! read or named even outside the machine's repos (see `agent::files`):
 //! - `file_path`, `notebook_path` and `path` in a tool call's input (Write, Edit, MultiEdit, Read,
 //!   NotebookEdit, …) and `filePath`/`file_path` in what a tool answered (`toolUseResult`);
+//! - paths in the strings of the tool inputs the phone app shows as linked text (a question and
+//!   its options, a plan, a subagent's prompt, a command, an MCP call's arguments: every tool but
+//!   those shown as a file, a diff, a to-do list or a web address), as free text;
 //! - paths in the text of user and assistant messages and of tool results: absolute, `~/…`,
 //!   `file://…`, and relative ones (resolved against the folder the row was written in, and kept
 //!   as written to resolve against the session's folder when asked, as the phone app does).
@@ -136,102 +139,16 @@ impl Refs {
     }
 
     fn add_line(&mut self, line: &[u8], home: Option<&Path>) {
-        // Only conversation rows; snapshots, summaries and the like name nothing for a view.
-        if !(contains(line, b"\"user\"") || contains(line, b"\"assistant\"")) {
-            return;
-        }
-        let Ok(row) = serde_json::from_slice::<Value>(line) else {
-            return;
-        };
-        if !matches!(
-            row.get("type").and_then(Value::as_str),
-            Some("user" | "assistant")
-        ) {
-            return;
-        }
-        let cwd = row
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-            .filter(|c| c.is_absolute());
-        let at = Base {
-            cwd: cwd.as_deref(),
-            home,
-        };
-        if let Some(result) = row.get("toolUseResult").and_then(Value::as_object) {
-            for key in ["filePath", "file_path", "notebook_path"] {
-                if let Some(s) = result.get(key).and_then(Value::as_str) {
-                    self.add(s, &at, false);
-                }
-            }
-            if let Some(file) = result.get("file").and_then(Value::as_object) {
-                if let Some(s) = file.get("filePath").and_then(Value::as_str) {
-                    self.add(s, &at, false);
-                }
-            }
-        }
-        let Some(content) = row.get("message").and_then(|m| m.get("content")) else {
-            return;
-        };
-        match content {
-            Value::String(text) => self.add_text(text, &at),
-            Value::Array(blocks) => {
-                for b in blocks {
-                    self.add_block(b, &at);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn add_block(&mut self, b: &Value, at: &Base) {
-        match b.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                if let Some(t) = b.get("text").and_then(Value::as_str) {
-                    self.add_text(t, at);
-                }
-            }
-            Some("tool_use") => {
-                let Some(input) = b.get("input").and_then(Value::as_object) else {
-                    return;
-                };
-                for key in ["file_path", "notebook_path", "path"] {
-                    if let Some(s) = input.get(key).and_then(Value::as_str) {
-                        self.add(s, at, false);
-                    }
-                }
-            }
-            Some("tool_result") => match b.get("content") {
-                Some(Value::String(t)) => self.add_text(t, at),
-                Some(Value::Array(parts)) => {
-                    for p in parts {
-                        if p.get("type").and_then(Value::as_str) == Some("text") {
-                            if let Some(t) = p.get("text").and_then(Value::as_str) {
-                                self.add_text(t, at);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-
-    fn add_text(&mut self, text: &str, at: &Base) {
-        if !text.contains('/') && !text.contains('.') {
-            return;
-        }
-        for p in paths_in_text(text) {
-            if self.text_bytes >= MAX_TEXT_BYTES {
-                return;
-            }
-            self.add(&p, at, true);
-        }
+        each_ref(line, home, &mut |raw, at, from_text| {
+            self.add(raw, at, from_text)
+        });
     }
 
     /// Keep the reference `raw` (as written), resolved per `at`.
     fn add(&mut self, raw: &str, at: &Base, from_text: bool) {
+        if from_text && self.text_bytes >= MAX_TEXT_BYTES {
+            return;
+        }
         let r = clean(raw.trim());
         if r.is_empty() || r.len() > MAX_PATH || r.contains('\0') || self.bytes >= MAX_REF_BYTES {
             return;
@@ -278,6 +195,235 @@ impl Refs {
             self.text_bytes += self.bytes - before;
         }
     }
+}
+
+/// Each reference one transcript row makes, in the order it makes them: `f(raw, base,
+/// from_text)` with the reference as written, what it is resolved against, and whether it came
+/// from free text (not a tool's input or answer). Rows other than user and assistant ones name
+/// nothing.
+fn each_ref(line: &[u8], home: Option<&Path>, f: &mut dyn FnMut(&str, &Base, bool)) {
+    // Only conversation rows; snapshots, summaries and the like name nothing for a view.
+    if !(contains(line, b"\"user\"") || contains(line, b"\"assistant\"")) {
+        return;
+    }
+    let Ok(row) = serde_json::from_slice::<Value>(line) else {
+        return;
+    };
+    if !matches!(
+        row.get("type").and_then(Value::as_str),
+        Some("user" | "assistant")
+    ) {
+        return;
+    }
+    let cwd = row
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .filter(|c| c.is_absolute());
+    let at = Base {
+        cwd: cwd.as_deref(),
+        home,
+    };
+    if let Some(result) = row.get("toolUseResult").and_then(Value::as_object) {
+        for key in ["filePath", "file_path", "notebook_path"] {
+            if let Some(s) = result.get(key).and_then(Value::as_str) {
+                f(s, &at, false);
+            }
+        }
+        if let Some(file) = result.get("file").and_then(Value::as_object) {
+            if let Some(s) = file.get("filePath").and_then(Value::as_str) {
+                f(s, &at, false);
+            }
+        }
+    }
+    let Some(content) = row.get("message").and_then(|m| m.get("content")) else {
+        return;
+    };
+    match content {
+        Value::String(text) => each_text_ref(text, &at, f),
+        Value::Array(blocks) => {
+            for b in blocks {
+                each_block_ref(b, &at, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn each_block_ref(b: &Value, at: &Base, f: &mut dyn FnMut(&str, &Base, bool)) {
+    match b.get("type").and_then(Value::as_str) {
+        Some("text") => {
+            if let Some(t) = b.get("text").and_then(Value::as_str) {
+                each_text_ref(t, at, f);
+            }
+        }
+        Some("tool_use") => {
+            let Some(input) = b.get("input").and_then(Value::as_object) else {
+                return;
+            };
+            for key in ["file_path", "notebook_path", "path"] {
+                if let Some(s) = input.get(key).and_then(Value::as_str) {
+                    f(s, at, false);
+                }
+            }
+            // What the phone app shows of the input with tappable paths is free text here too:
+            // a question and its options, a plan, a subagent's prompt, a command, an MCP call's
+            // arguments.
+            if shown_as_text(b.get("name").and_then(Value::as_str).unwrap_or("")) {
+                let mut budget = MAX_INPUT_STRINGS;
+                each_string(input.values(), &mut budget, &mut |t| {
+                    each_text_ref(t, at, f)
+                });
+            }
+        }
+        Some("tool_result") => match b.get("content") {
+            Some(Value::String(t)) => each_text_ref(t, at, f),
+            Some(Value::Array(parts)) => {
+                for p in parts {
+                    if p.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(t) = p.get("text").and_then(Value::as_str) {
+                            each_text_ref(t, at, f);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// Whether the phone app shows the input of a call to tool `name` as text whose paths it links
+/// (all but those it shows as a file, a diff, a to-do list or a web address; their path keys
+/// still count).
+fn shown_as_text(name: &str) -> bool {
+    !matches!(
+        name,
+        "Write"
+            | "Edit"
+            | "MultiEdit"
+            | "NotebookEdit"
+            | "Read"
+            | "TodoWrite"
+            | "WebFetch"
+            | "WebSearch"
+    )
+}
+
+/// Most strings taken from one tool input.
+const MAX_INPUT_STRINGS: usize = 256;
+/// How deep a tool input is looked into.
+const MAX_INPUT_DEPTH: usize = 6;
+
+/// Each string in `values` and in the arrays and objects they hold (at most [`MAX_INPUT_DEPTH`]
+/// deep), while `budget` lasts.
+fn each_string<'v>(
+    values: impl Iterator<Item = &'v Value>,
+    budget: &mut usize,
+    f: &mut dyn FnMut(&str),
+) {
+    fn walk(v: &Value, depth: usize, budget: &mut usize, f: &mut dyn FnMut(&str)) {
+        if *budget == 0 {
+            return;
+        }
+        match v {
+            Value::String(t) => {
+                *budget -= 1;
+                f(t);
+            }
+            Value::Array(items) if depth < MAX_INPUT_DEPTH => {
+                for i in items {
+                    walk(i, depth + 1, budget, f);
+                }
+            }
+            Value::Object(map) if depth < MAX_INPUT_DEPTH => {
+                for i in map.values() {
+                    walk(i, depth + 1, budget, f);
+                }
+            }
+            _ => {}
+        }
+    }
+    for v in values {
+        walk(v, 1, budget, f);
+    }
+}
+
+fn each_text_ref(text: &str, at: &Base, f: &mut dyn FnMut(&str, &Base, bool)) {
+    if !text.contains('/') && !text.contains('.') {
+        return;
+    }
+    for p in paths_in_text(text) {
+        f(&p, at, true);
+    }
+}
+
+/// How much of a transcript's end [`mentions_ending`] reads.
+pub const MENTION_TAIL: u64 = 4 << 20;
+/// Most paths [`mentions_ending`] returns.
+const MAX_MENTIONS: usize = 16;
+
+/// The absolute (or `~/…`, expanded with `home`) paths the transcript at `path` names in its last
+/// [`MENTION_TAIL`] bytes that end with the relative path `rel` (whole components, so
+/// `b/c.md` matches `/a/b/c.md` but not `/a/xb/c.md`): newest first (the last row first, and in
+/// a row the last mention first), folded, each once, at most [`MAX_MENTIONS`]. Relative mentions
+/// are not taken: they are what is being looked for. Whether such a file exists or may be sent is
+/// the caller's call.
+pub fn mentions_ending(path: &Path, rel: &str, home: Option<&Path>) -> Vec<PathBuf> {
+    mentions_ending_in(path, rel, home, MENTION_TAIL)
+}
+
+fn mentions_ending_in(path: &Path, rel: &str, home: Option<&Path>, tail: u64) -> Vec<PathBuf> {
+    use std::io::Read;
+    let rel = Path::new(rel);
+    if rel.is_absolute() || rel.file_name().is_none() {
+        return Vec::new();
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    // From the byte before the tail, to tell whether its first row starts there.
+    let from = len.saturating_sub(tail).saturating_sub(1);
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(from)).is_err() || f.take(tail + 1).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    // A row cut by the start of the tail is not read; nor is an unfinished last one.
+    let mut lines: Vec<&[u8]> = buf.split(|&b| b == b'\n').collect();
+    lines.pop();
+    if from > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for line in lines.into_iter().rev() {
+        let mut row: Vec<PathBuf> = Vec::new();
+        each_ref(line, home, &mut |raw, at, _| {
+            let r = clean(raw.trim());
+            if r.is_empty() || r.len() > MAX_PATH || r.contains('\0') {
+                return;
+            }
+            let abs = if r.starts_with('/') {
+                fold(Path::new(&r))
+            } else if let (Some(rest), Some(h)) = (r.strip_prefix("~/"), at.home) {
+                fold(&h.join(rest))
+            } else {
+                return;
+            };
+            if abs.ends_with(rel) && abs != rel {
+                row.push(abs);
+            }
+        });
+        for abs in row.into_iter().rev() {
+            if !out.contains(&abs) {
+                out.push(abs);
+                if out.len() >= MAX_MENTIONS {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// What a row's relative and `~/` references are resolved against.
@@ -674,6 +820,130 @@ mod tests {
         assert_eq!(
             r.pages_in(Path::new("/Users/me/mocks/proj-1/x"), &[]),
             [PathBuf::from("/Users/me/mocks/proj-1/x/x.html")]
+        );
+    }
+
+    fn tool_row(name: &str, input: Value) -> String {
+        row(serde_json::json!({
+            "type": "assistant", "uuid": "a1", "cwd": "/Users/me/proj",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": name, "input": input}
+            ]}
+        }))
+    }
+
+    #[test]
+    fn paths_in_questions_plans_and_other_shown_inputs_are_named() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("s.jsonl");
+        let mut body = tool_row(
+            "AskUserQuestion",
+            serde_json::json!({"questions": [{
+                "question": "Which look?", "header": "Look", "multiSelect": false,
+                "options": [
+                    {"label": "A", "description": "See /Users/me/some-mocks/x-compare/stills.html"},
+                    {"label": "B", "description": "Plain", "preview": "~/some-mocks/b.png"}
+                ]
+            }]}),
+        );
+        body += &tool_row(
+            "ExitPlanMode",
+            serde_json::json!({"plan": "1. Edit `/Users/me/proj/src/main.rs`\n2. Done"}),
+        );
+        body += &tool_row(
+            "Task",
+            serde_json::json!({"description": "d", "prompt": "Read /Users/me/specs/brief.md"}),
+        );
+        body += &tool_row(
+            "Bash",
+            serde_json::json!({"command": "open /Users/me/out/report.pdf"}),
+        );
+        body += &tool_row(
+            "mcp__tool__render",
+            serde_json::json!({"args": {"target": "/Users/me/out/chart.svg"}}),
+        );
+        // A file's content and a to-do list are not shown with links.
+        body += &tool_row(
+            "Write",
+            serde_json::json!({"file_path": "/Users/me/proj/a.md",
+                "content": "links to /Users/me/hidden/in-content.md"}),
+        );
+        body += &tool_row(
+            "TodoWrite",
+            serde_json::json!({"todos": [{"content": "fix /Users/me/todo/item.md"}]}),
+        );
+        std::fs::write(&t, body).unwrap();
+        let r = open(&t, Some(Path::new("/Users/me"))).unwrap();
+        let r = r.lock().unwrap();
+        for p in [
+            "/Users/me/some-mocks/x-compare/stills.html",
+            "/Users/me/some-mocks/b.png",
+            "/Users/me/proj/src/main.rs",
+            "/Users/me/specs/brief.md",
+            "/Users/me/out/report.pdf",
+            "/Users/me/out/chart.svg",
+            "/Users/me/proj/a.md",
+        ] {
+            assert!(r.names(Path::new(p), &[]), "{p}");
+        }
+        for p in ["/Users/me/hidden/in-content.md", "/Users/me/todo/item.md"] {
+            assert!(!r.names(Path::new(p), &[]), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_big_written_file_does_not_eat_the_text_budget() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("s.jsonl");
+        // More paths in a Write's content than the whole free-text budget holds.
+        let content: String = (0..(MAX_TEXT_BYTES / 20 + 10))
+            .map(|i| format!("/Users/me/gen/f{i:07}.md\n"))
+            .collect();
+        let mut body = tool_row(
+            "Write",
+            serde_json::json!({"file_path": "/Users/me/gen/index.md", "content": content}),
+        );
+        body += &tool_row(
+            "AskUserQuestion",
+            serde_json::json!({"questions": [{"question": "Ok?", "options": [
+                {"label": "Yes", "description": "see /Users/me/later/after.html"}]}]}),
+        );
+        std::fs::write(&t, body).unwrap();
+        let r = open(&t, Some(Path::new("/Users/me"))).unwrap();
+        let r = r.lock().unwrap();
+        assert!(r.names(Path::new("/Users/me/later/after.html"), &[]));
+        assert!(!r.names(Path::new("/Users/me/gen/f0000001.md"), &[]));
+        assert!(r.bytes() < 1024, "{}", r.bytes());
+    }
+
+    #[test]
+    fn mentions_ending_a_name_come_newest_first_from_the_tail() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("s.jsonl");
+        let mut body = text_row("assistant", "/Users/me/proj", "old /Users/me/a/out/p.html");
+        body += &text_row(
+            "user",
+            "/Users/me/proj",
+            "both /Users/me/b/out/p.html then ~/c/out/p.html, not /Users/me/d/xout/p.html or out/p.html",
+        );
+        std::fs::write(&t, &body).unwrap();
+        let home = Some(Path::new("/Users/me"));
+        let got = mentions_ending(&t, "out/p.html", home);
+        let want: Vec<PathBuf> = [
+            "/Users/me/c/out/p.html",
+            "/Users/me/b/out/p.html",
+            "/Users/me/a/out/p.html",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        assert_eq!(got, want);
+        // Only the tail is read; a row cut by its start is not.
+        let tail = (body.len() - body.find('\n').unwrap() - 1) as u64;
+        assert_eq!(mentions_ending_in(&t, "out/p.html", home, tail), want[..2]);
+        assert_eq!(
+            mentions_ending_in(&t, "out/p.html", home, tail - 1),
+            Vec::<PathBuf>::new()
         );
     }
 

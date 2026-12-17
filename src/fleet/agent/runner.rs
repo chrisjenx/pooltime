@@ -236,6 +236,7 @@ async fn report_loop(
     let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
     // The assistant's status line clause, from the answers to the reports.
     let mut status_cache = super::status_cache::Writer::new(state_dir(cfg));
+    let mut painter = super::colors::Painter::new(&cfg.colors, &state_dir(cfg));
     let mut last: Option<Sent> = None;
     let mut backoff = Backoff::new();
     let mut failing = false;
@@ -259,8 +260,14 @@ async fn report_loop(
             .map(|(id, (v, _))| (id.clone(), v.clone()))
             .collect();
         let cc_version = by_id.get(&profiles.default().id).cloned().flatten();
-        let listing = profiles.list().await;
+        let mut listing = profiles.list().await;
         let listed = profiles.all().len() - listing.missing.len();
+        // Default colours by folder, each session in its own profile's folder.
+        painter.apply(
+            &mut listing.sessions,
+            |id| id.and_then(|id| profiles.get(id)).map(|p| p.dir.clone()),
+            crate::util::now_ms(),
+        );
         // Nothing listed at all (every profile failed with nothing to fall back on): like a
         // failed listing before profiles, nothing is reported.
         let none = listed > 0 && listing.failed.len() == listed && listing.sessions.is_empty();
@@ -1291,7 +1298,7 @@ async fn handle(
             let shared = super::files::share_hidden(cfg);
             let machine = cfg.machine.clone();
             let path = path.clone();
-            let bytes = tokio::task::spawn_blocking(move || {
+            let found = tokio::task::spawn_blocking(move || {
                 let home = crate::config::home_dir();
                 roots.extend(super::files::session_roots(
                     folders.iter().map(String::as_str),
@@ -1315,14 +1322,26 @@ async fn handle(
                     shared: &shared,
                     machine: &machine,
                 });
-                super::files::read_for(&roots, &path, session.as_ref())
+                // A path in the session's folder that isn't there may be one the session
+                // wrote elsewhere (see `files::read_located`).
+                let lookup = super::files::Lookup {
+                    folders: &session_folders,
+                    transcript: transcript.as_deref(),
+                };
+                super::files::read_located(
+                    &roots,
+                    &path,
+                    session.as_ref(),
+                    with_session.then_some(&lookup),
+                )
             })
             .await?
             .map_err(anyhow::Error::msg)?;
             use base64::Engine;
             Ok(CommandResult {
                 ok: true,
-                data: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                data: Some(base64::engine::general_purpose::STANDARD.encode(found.bytes)),
+                path: found.at.map(|p| p.to_string_lossy().into_owned()),
                 ..Default::default()
             })
         }

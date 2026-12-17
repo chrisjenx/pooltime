@@ -94,15 +94,17 @@ import kotlin.io.encoding.Base64
 fun FileViewerScreen(machine: String, path: String, session: String, onBack: () -> Unit, onOpenFile: (String) -> Unit) {
     val vm: FileViewerViewModel = koinViewModel(key = "$machine:$path:$session") { parametersOf(machine, path, session) }
     val ui by vm.ui.collectAsStateWithLifecycle()
+    // Where the file really is: the agent may find a name the session wrote in another folder.
+    val shown by vm.shownPath.collectAsStateWithLifecycle()
     val scripts by vm.scripts.collectAsStateWithLifecycle()
     val uri = LocalUriHandler.current
     val handoff = rememberFileHandoff()
     // A link inside the file: a web link to the browser, a file next to it (or anywhere on the
     // machine) to this viewer.
-    val open: (String) -> Unit = remember(path) {
+    val open: (String) -> Unit = remember(shown) {
         { t ->
             when {
-                t.startsWith(FILE_LINK) -> resolveFilePath(t.removePrefix(FILE_LINK), path.substringBeforeLast('/'))?.let(onOpenFile)
+                t.startsWith(FILE_LINK) -> resolveFilePath(t.removePrefix(FILE_LINK), shown.substringBeforeLast('/'))?.let(onOpenFile)
                 webLink(t) != null -> runCatching { uri.openUri(webLink(t)!!) }
                 t.startsWith("/") || t.startsWith("~/") -> onOpenFile(t)
                 else -> vm.linkTarget(t)?.let(onOpenFile)
@@ -133,7 +135,7 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { BarTitle(basename(path), "$machine · $path") },
+                title = { BarTitle(basename(shown), "$machine · $shown") },
                 expandedHeight = barHeight(),
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } },
                 actions = {
@@ -141,12 +143,12 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
                         TextButton(onClick = { source = !source }) { Text(if (source) "Page" else "Source") }
                     }
                     if (loaded != null) {
-                        IconButton(onClick = { handoff(basename(path), loaded.bytes, mimeOf(path), false) }) { Icon(Icons.Default.Share, "Share") }
+                        IconButton(onClick = { handoff(basename(shown), loaded.bytes, mimeOf(shown), false) }) { Icon(Icons.Default.Share, "Share") }
                         IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
                         DropdownMenu(menu, { menu = false }) {
                             DropdownMenuItem(text = { Text("Open with…") }, onClick = {
                                 menu = false
-                                handoff(basename(path), loaded.bytes, mimeOf(path), true)
+                                handoff(basename(shown), loaded.bytes, mimeOf(shown), true)
                             })
                             if (kind == FileKind.Html) {
                                 DropdownMenuItem(
@@ -182,15 +184,15 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
                 is FileUi.Failed -> CenteredMessage("Couldn't open the file", u.message, "Try again", vm::load)
                 is FileUi.TooBig -> TooBigFile(u, machine)
                 is FileUi.Loaded -> when {
-                    (u.kind == FileKind.Html || u.kind == FileKind.Svg) && source -> TextFile(u, path, links, bottom)
-                    u.kind == FileKind.Image -> ImageFile(u, path, bottom) { handoff(basename(path), u.bytes, mimeOf(path), true) }
+                    (u.kind == FileKind.Html || u.kind == FileKind.Svg) && source -> TextFile(u, shown, links, bottom)
+                    u.kind == FileKind.Image -> ImageFile(u, shown, bottom) { handoff(basename(shown), u.bytes, mimeOf(shown), true) }
                     u.kind == FileKind.Video || u.kind == FileKind.Audio -> MediaFileView(u, vm, bottom) {
-                        handoff(basename(path), u.bytes, mimeOf(path), true)
+                        handoff(basename(shown), u.bytes, mimeOf(shown), true)
                     }
                     u.kind == FileKind.Svg -> HtmlView(
                         "<body style=\"margin:0\"><img style=\"width:100%;height:auto\" src=\"data:image/svg+xml;base64,${Base64.encode(u.bytes)}\"></body>",
                         Modifier.fillMaxSize().padding(bottom = bottom),
-                        path,
+                        shown,
                     )
                     u.kind == FileKind.Pdf -> PdfView(u.bytes, Modifier.fillMaxSize().padding(bottom = bottom))
                     u.kind == FileKind.Html -> Box(Modifier.fillMaxSize().padding(bottom = bottom)) {
@@ -203,7 +205,7 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
                                     modifier = Modifier.padding(horizontal = Spacing.m, vertical = Spacing.xs),
                                 )
                             }
-                            HtmlView(u.html ?: u.text, Modifier.fillMaxSize(), path, scripts) { l ->
+                            HtmlView(u.html ?: u.text, Modifier.fillMaxSize(), shown, scripts) { l ->
                                 // Another of the machine's files opens here; a web link in the browser,
                                 // after a look at the whole address when the page's scripts run (a
                                 // script can write what it read into a link).
@@ -223,15 +225,15 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
                     u.kind == FileKind.Markdown -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Spacing.l).padding(bottom = bottom)) {
                         MarkdownText(u.text, links)
                     }
-                    (u.kind == FileKind.Design || u.kind == FileKind.Binary) && asText -> TextFile(u, path, links, bottom)
+                    (u.kind == FileKind.Design || u.kind == FileKind.Binary) && asText -> TextFile(u, shown, links, bottom)
                     u.kind == FileKind.Design || u.kind == FileKind.Binary -> OtherFile(
-                        u, path, machine,
+                        u, shown, machine,
                         canText = remember(u) { looksLikeText(u.bytes) },
                         onText = { asText = true },
-                        onOpenWith = { handoff(basename(path), u.bytes, mimeOf(path), true) },
-                        onShare = { handoff(basename(path), u.bytes, mimeOf(path), false) },
+                        onOpenWith = { handoff(basename(shown), u.bytes, mimeOf(shown), true) },
+                        onShare = { handoff(basename(shown), u.bytes, mimeOf(shown), false) },
                     )
-                    else -> TextFile(u, path, links, bottom)
+                    else -> TextFile(u, shown, links, bottom)
                 }
             }
         }

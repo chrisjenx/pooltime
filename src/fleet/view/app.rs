@@ -1396,7 +1396,13 @@ impl App {
             Some(prefix) if self.only_targets_before(start) => {
                 let repo = self.target().map(|(r, _)| r);
                 let machine = self.placement();
-                command_suggestions(&self.snap, machine.as_deref(), repo.as_deref(), prefix)
+                command_suggestions(
+                    &self.snap,
+                    machine.as_deref(),
+                    repo.as_deref(),
+                    self.profile.id(),
+                    prefix,
+                )
             }
             _ => Vec::new(),
         }
@@ -1421,7 +1427,13 @@ impl App {
             // Claude Code runs a command only as the message's first word.
             Some(prefix) if self.reply.text.chars().take(start).all(char::is_whitespace) => {
                 let repo = session_repo(&self.snap, s);
-                command_suggestions(&self.snap, Some(&s.machine), repo.as_deref(), prefix)
+                command_suggestions(
+                    &self.snap,
+                    Some(&s.machine),
+                    repo.as_deref(),
+                    s.info.profile.as_deref(),
+                    prefix,
+                )
             }
             _ => Vec::new(),
         }
@@ -3051,6 +3063,40 @@ mod tests {
         type_text(&mut a, "now /c", now);
         assert!(a.suggestions().is_empty());
         assert_eq!(a.files_wanted(now), None);
+    }
+
+    /// A session in another profile than the machine's default offers that profile's
+    /// commands and skills, not the default's.
+    #[test]
+    fn slash_in_the_reply_uses_the_sessions_profile() {
+        use crate::fleet::proto::{CommandInfo, ProfileInfo};
+        let cmd = |name: &str| CommandInfo {
+            name: name.into(),
+            kind: "skill".into(),
+            description: String::new(),
+            repo: None,
+        };
+        let (mut a, now) = (peeking(), Instant::now());
+        let mut snap = a.snap.clone();
+        snap.machines[0].profiles = vec![
+            ProfileInfo {
+                id: "default".into(),
+                default: true,
+                commands: vec![cmd("tidy")],
+                ..Default::default()
+            },
+            ProfileInfo {
+                id: "work".into(),
+                commands: vec![cmd("work-only")],
+                ..Default::default()
+            },
+        ];
+        snap.sessions[0].info.profile = Some("work".into());
+        a.set_snapshot(snap);
+        type_text(&mut a, "/", now);
+        let s = texts(&a);
+        assert!(s.contains(&"/work-only".to_owned()), "{s:?}");
+        assert!(!s.contains(&"/tidy".to_owned()), "not the default's: {s:?}");
     }
 
     #[test]

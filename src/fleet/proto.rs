@@ -759,7 +759,9 @@ pub enum Command {
     },
     /// Send the file at `path` back (base64 in the result's `data`): only under the agent's
     /// repos, repo roots and temp dirs, plus what the transcript of `session_id` (when given)
-    /// names in the home folder. Older views send no session.
+    /// names in the home folder. Older views send no session. With a session, a path in its
+    /// folder that isn't there may open the file the session wrote elsewhere (the result's
+    /// `path` says which).
     ReadFile {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -973,6 +975,9 @@ pub struct CommandResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compare: Option<CompareVerdict>,
     /// [`Command::FetchUpload`]'s answer: where the file is, relative to the session's folder.
+    /// For [`Command::ReadFile`], the file really read when it is not the one asked for (a name
+    /// in the session's folder that the session wrote elsewhere), absolute. Older agents leave
+    /// it out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }
