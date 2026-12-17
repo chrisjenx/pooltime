@@ -379,6 +379,7 @@ impl App {
         let st = self.st();
         let sess = st.sessions.get(sid)?.clone();
         let peek = st.peeks.get(sid).cloned().unwrap_or_default();
+        let profiles = blocks::profile_count(st.sessions.values());
         let waited = st
             .cards
             .entry(sid)
@@ -392,6 +393,7 @@ impl App {
             &CardView {
                 links: &links,
                 waited_secs: waited,
+                profiles,
             },
         );
         let sig = signature(&sess, Some(&peek));
@@ -735,10 +737,12 @@ impl App {
         if changed {
             self.log(
                 "info",
-                if covers {
+                if !covers {
+                    "no app push reaches a device: cards post as usual"
+                } else if self.settings.escalate_after.is_some() {
                     "the pooltime app gets needs-input pushes: cards wait for escalation"
                 } else {
-                    "no app push reaches a device: cards post as usual"
+                    "the pooltime app gets needs-input pushes: no cards while it does"
                 },
             );
         }

@@ -9,9 +9,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventK
 use super::input::Input;
 use super::model::{
     command_suggestions, entries, file_suggestions, mention_suggestions, pick_repo, session_repo,
-    word_at, Entry, Filter, GroupKey, Head, NewSession, RowId, Suggestion, Targets, ViewMode,
+    word_at, Entry, Filter, GroupKey, Head, NewSession, ProfileFilter, RowId, Suggestion, Targets,
+    ViewMode,
 };
-use crate::fleet::proto::{capability, FleetSession, SessionInfo, Snapshot};
+use crate::fleet::proto::{capability, server_capability, FleetSession, SessionInfo, Snapshot};
 use crate::util::now_ms;
 
 const STATUS_SHOWN: Duration = Duration::from_secs(6);
@@ -89,6 +90,8 @@ pub enum Action {
         images: Vec<(u32, PathBuf)>,
         /// This start's id, which the new session's row carries back ([`App::started`]).
         client_ref: String,
+        /// The Claude Code profile to start it in; `None` is the machine's default.
+        profile: Option<String>,
     },
     Stop(FleetSession),
     Remove(Vec<FleetSession>),
@@ -170,6 +173,14 @@ impl Starting {
                 c.saturating_add(CLOCK_SKEW_MS) >= self.row.info.created_at.unwrap_or(0)
             })
     }
+}
+
+/// What a new session's placeholder row shows ([`App::show_starting`]).
+struct Placeholder {
+    name: String,
+    repo: String,
+    machine: Option<String>,
+    profile: Option<String>,
 }
 
 /// What the fleet answered for a started session ([`App::started`]).
@@ -302,6 +313,8 @@ pub struct App {
     /// The GitHub project (and folder in it) the view was started in: where new sessions go
     /// when the prompt names no repo.
     pub here: Option<(String, Option<String>)>,
+    /// Which Claude Code profile's sessions are shown, and where new sessions start (`p`).
+    pub profile: ProfileFilter,
     /// The highlighted completion under the prompt.
     pub sugg_index: usize,
     /// The word whose completions Esc dismissed (they come back once it changes).
@@ -364,6 +377,7 @@ impl App {
             links: None,
             place: None,
             here: None,
+            profile: ProfileFilter::All,
             sugg_index: 0,
             sugg_dismissed: None,
             sel_index: 0,
@@ -391,19 +405,141 @@ impl App {
         self.agent_machine.as_deref()
     }
 
-    /// Claude Code's version here: the local machine's report, else what `claude --version` said.
+    /// Claude Code's version here: the local machine's report (for the filter's profile when
+    /// it reports one), else what `claude --version` said.
     pub fn cc_version(&self) -> Option<&str> {
         let local = self.local_machine();
-        self.snap
+        let m = self
+            .snap
             .machines
             .iter()
-            .find(|m| Some(m.name.as_str()) == local)
-            .and_then(|m| m.cc_version.as_deref())
+            .find(|m| Some(m.name.as_str()) == local);
+        let profile = self.profile.id().and_then(|id| {
+            m?.profiles
+                .iter()
+                .find(|p| p.id == id)
+                .and_then(|p| p.claude_version.as_deref())
+        });
+        profile
+            .or(m.and_then(|m| m.cc_version.as_deref()))
             .or(self.local_cc.as_deref())
     }
 
     pub fn filter(&self) -> Filter {
-        Filter::parse(&self.filter_text.text)
+        Filter {
+            profile: self.profile.clone(),
+            ..Filter::parse(&self.filter_text.text)
+        }
+    }
+
+    /// Every profile the fleet knows (from its machines and its sessions) as (id, label), by
+    /// label; the filter's own profile too, even before the fleet lists it.
+    pub fn profiles(&self) -> Vec<(String, String)> {
+        let mut seen: Vec<(String, String)> = Vec::new();
+        let mut add = |id: &str, label: Option<&str>| {
+            if id.is_empty() {
+                return;
+            }
+            let label = label.map(str::trim).filter(|l| !l.is_empty());
+            match seen.iter_mut().find(|(i, _)| i == id) {
+                Some((_, l)) if l.is_empty() => *l = label.unwrap_or_default().to_owned(),
+                Some(_) => {}
+                None => seen.push((id.to_owned(), label.unwrap_or_default().to_owned())),
+            }
+        };
+        for p in self.snap.machines.iter().flat_map(|m| &m.profiles) {
+            add(&p.id, Some(&p.label));
+        }
+        for s in &self.snap.sessions {
+            if let Some(id) = &s.info.profile {
+                add(id, s.info.profile_label.as_deref());
+            }
+        }
+        if let Some(id) = self.profile.id() {
+            add(id, None);
+        }
+        for (id, label) in &mut seen {
+            if label.is_empty() {
+                *label =
+                    crate::fleet::agent::profiles::ProfileSet::label_for(id, &Default::default());
+            }
+        }
+        seen.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        seen
+    }
+
+    /// The display name of profile `id` ("Work").
+    pub fn profile_label(&self, id: &str) -> String {
+        self.profiles()
+            .into_iter()
+            .find(|(i, _)| i == id)
+            .map(|(_, l)| l)
+            .unwrap_or_else(|| id.to_owned())
+    }
+
+    /// `p`: all profiles → each profile → all profiles.
+    fn cycle_profile(&mut self) {
+        let all = self.profiles();
+        let next = match self.profile.id() {
+            None => all.first().map(|(id, _)| id.clone()),
+            Some(cur) => all
+                .iter()
+                .position(|(id, _)| id == cur)
+                .and_then(|i| all.get(i + 1))
+                .map(|(id, _)| id.clone()),
+        };
+        self.profile = next.map_or(ProfileFilter::All, ProfileFilter::Only);
+        self.fix_selection();
+    }
+
+    /// Whether the header shows the pool line: always for all profiles; for one, when some
+    /// machine reports it pooled, or when none reports it at all (unknown, as before profiles).
+    pub fn pool_shown(&self) -> bool {
+        let Some(id) = self.profile.id() else {
+            return true;
+        };
+        let mut reported = self
+            .snap
+            .machines
+            .iter()
+            .flat_map(|m| &m.profiles)
+            .filter(|p| p.id == id)
+            .peekable();
+        reported.peek().is_none() || reported.any(|p| p.pooled)
+    }
+
+    /// The fleet server forwards a dispatch's profile. Without it a profile is never sent: an
+    /// older server would drop it and start the session in the default profile.
+    pub fn server_profiles(&self) -> bool {
+        self.snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::PROFILES)
+    }
+
+    /// The profile a new session on `machine` (`None`: placed by the server) starts in: the
+    /// filter's, only when the server forwards it and the machine (or, placed by the server,
+    /// some online machine) takes a profile. `None` is the machine's default.
+    fn dispatch_profile(&self, machine: Option<&str>) -> Option<String> {
+        let id = self.profile.id().filter(|_| self.server_profiles())?;
+        let takes = |m: &&crate::fleet::proto::MachineInfo| {
+            m.capabilities.iter().any(|c| c == capability::PROFILES)
+        };
+        let ok = match machine {
+            Some(name) => self
+                .snap
+                .machines
+                .iter()
+                .filter(|m| m.name == name)
+                .any(|m| takes(&m)),
+            None => self
+                .snap
+                .machines
+                .iter()
+                .filter(|m| m.online)
+                .any(|m| takes(&m)),
+        };
+        ok.then(|| id.to_owned())
     }
 
     pub fn entries(&self) -> Vec<Entry> {
@@ -1453,6 +1589,10 @@ impl App {
                 self.help = !self.help;
                 Action::None
             }
+            KeyCode::Char('p') if !ctrl && !alt && self.input.is_empty() && !self.finding => {
+                self.cycle_profile();
+                Action::None
+            }
             _ => {
                 if matches!(key.code, KeyCode::Char(_)) && !ctrl && !alt {
                     self.help = false;
@@ -1778,7 +1918,14 @@ impl App {
                 let machine = req.machine.clone().or_else(|| self.place.clone());
                 let client_ref = format!("{}-{}", self.ref_prefix, self.next_ref);
                 self.next_ref += 1;
-                self.show_starting(&req.name(), &repo, machine.clone(), &client_ref, now);
+                let profile = self.dispatch_profile(machine.as_deref());
+                let row = Placeholder {
+                    name: req.name(),
+                    repo: repo.clone(),
+                    machine: machine.clone(),
+                    profile: profile.clone(),
+                };
+                self.show_starting(row, &client_ref, now);
                 let images = referenced(&req.prompt, std::mem::take(&mut self.input_images));
                 Action::Dispatch {
                     repo,
@@ -1789,6 +1936,7 @@ impl App {
                     attach,
                     images,
                     client_ref,
+                    profile,
                 }
             }
             Err(e) => {
@@ -1799,14 +1947,13 @@ impl App {
     }
 
     /// Put the new session in the list at once, selected, as Claude Code's agent view does.
-    fn show_starting(
-        &mut self,
-        name: &str,
-        repo: &str,
-        machine: Option<String>,
-        client_ref: &str,
-        now: Instant,
-    ) {
+    fn show_starting(&mut self, new: Placeholder, client_ref: &str, now: Instant) {
+        let Placeholder {
+            name,
+            repo,
+            machine,
+            profile,
+        } = new;
         let id = format!("{STARTING_ID}{client_ref}");
         let listed_before = self
             .snap
@@ -1819,8 +1966,9 @@ impl App {
             machine: machine.unwrap_or_default(),
             info: SessionInfo {
                 session_id: id.clone(),
-                name: name.into(),
-                project: repo.into(),
+                name,
+                project: repo,
+                profile,
                 state: crate::fleet::proto::SessionState::Working,
                 status: Some(crate::fleet::proto::SessionStatus::Busy),
                 detail: Some("starting…".into()),
@@ -3086,6 +3234,7 @@ mod tests {
                 attach: false,
                 images: vec![],
                 client_ref,
+                profile: None,
             }
         );
         assert!(a.input.is_empty());

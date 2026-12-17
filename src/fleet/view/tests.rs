@@ -710,3 +710,321 @@ fn sessions_doing_nothing_list_apart_from_working_and_say_why() {
     assert!(lines[at("Scheduled") + 1].starts_with("↻ nightly check"));
     assert!(lines[at("Scheduled") + 1].contains("next wake-up daily 08:17"));
 }
+
+// Claude Code profiles.
+
+use super::app::Action;
+use super::model::{filter_snapshot, profile_filter_in, ProfileFilter};
+use crate::fleet::proto::{capability, server_capability, ProfileInfo};
+
+fn only(id: &str) -> ProfileFilter {
+    ProfileFilter::Only(id.into())
+}
+
+fn in_profile(mut s: FleetSession, id: &str, label: &str) -> FleetSession {
+    s.info.profile = Some(id.into());
+    s.info.profile_label = Some(label.into());
+    s
+}
+
+/// Two machines; `laptop` serves the personal and work profiles, `mini-1` is an old agent
+/// whose sessions carry no profile.
+fn profiled_fleet() -> Snapshot {
+    let mut laptop = machine("laptop", "laptop.local", true);
+    laptop.capabilities = vec![capability::PROFILES.into()];
+    laptop.profiles = vec![
+        ProfileInfo {
+            id: "claude-personal".into(),
+            label: "Personal".into(),
+            default: true,
+            pooled: true,
+            ..ProfileInfo::default()
+        },
+        ProfileInfo {
+            id: "claude-work".into(),
+            label: "Work".into(),
+            pooled: false,
+            ..ProfileInfo::default()
+        },
+    ];
+    Snapshot {
+        machines: vec![laptop, machine("mini-1", "mini-1.local", true)],
+        server_capabilities: vec![],
+        sessions: vec![
+            in_profile(
+                sess(
+                    "laptop",
+                    "home-chores",
+                    SessionState::Blocked,
+                    60,
+                    "Pick one",
+                ),
+                "claude-personal",
+                "Personal",
+            ),
+            in_profile(
+                sess(
+                    "laptop",
+                    "work-ticket",
+                    SessionState::Working,
+                    120,
+                    "Testing",
+                ),
+                "claude-work",
+                "Work",
+            ),
+            sess("mini-1", "old-agent", SessionState::Working, 30, "Building"),
+        ],
+    }
+}
+
+/// The view behind a server that forwards a dispatch's profile.
+fn profiled_app(filter: ProfileFilter) -> App {
+    let mut a = App::new(Some("laptop".into()));
+    a.connected = true;
+    a.profile = filter;
+    let mut snap = profiled_fleet();
+    snap.server_capabilities = vec![server_capability::PROFILES.into()];
+    a.set_snapshot(snap);
+    a
+}
+
+fn shown(a: &App) -> Vec<String> {
+    let mut names: Vec<String> = a
+        .entries()
+        .into_iter()
+        .filter_map(|e| match e {
+            super::model::Entry::Session(i) => Some(a.snap.sessions[i].info.name.clone()),
+            _ => None,
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn env_dir_variants_resolve_to_the_same_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let dir = home.join(".claude-x");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(home.join("sub")).unwrap();
+    let link = tmp.path().join("linked");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    let f = |env: &str, cwd: &std::path::Path| {
+        profile_filter_in(Some(std::ffi::OsStr::new(env)), None, false, &home, cwd)
+    };
+    let abs = dir.to_string_lossy().into_owned();
+    for (env, cwd) in [
+        ("~/.claude-x/", tmp.path()),
+        ("~/.claude-x", tmp.path()),
+        (abs.as_str(), tmp.path()),
+        (&format!("{abs}/"), tmp.path()),
+        (".claude-x", home.as_path()),
+        ("./sub/../.claude-x/", home.as_path()),
+        ("linked", tmp.path()),
+        (&link.to_string_lossy(), home.as_path()),
+    ] {
+        assert_eq!(f(env, cwd), only("claude-x"), "{env} in {}", cwd.display());
+    }
+    // `~/.claude` is the default profile, however it is written.
+    for env in ["~/.claude", "~/.claude/", "./.claude"] {
+        assert_eq!(f(env, &home), only("default"), "{env}");
+    }
+    // A folder that isn't there (yet) still names its profile.
+    assert_eq!(f("~/.claude-gone/", tmp.path()), only("claude-gone"));
+    // Flags win over the environment.
+    let env = Some(std::ffi::OsStr::new("~/.claude-x"));
+    assert_eq!(
+        profile_filter_in(env, Some("claude-work"), false, &home, &home),
+        only("claude-work")
+    );
+    assert_eq!(
+        profile_filter_in(env, None, true, &home, &home),
+        ProfileFilter::All
+    );
+}
+
+#[test]
+fn unset_env_shows_all() {
+    let home = std::path::Path::new("/nonexistent/home");
+    assert_eq!(
+        profile_filter_in(None, None, false, home, home),
+        ProfileFilter::All
+    );
+    assert_eq!(
+        profile_filter_in(Some(std::ffi::OsStr::new("")), None, false, home, home),
+        ProfileFilter::All,
+        "an empty CLAUDE_CONFIG_DIR is unset"
+    );
+    let a = profiled_app(ProfileFilter::All);
+    assert_eq!(shown(&a), ["home-chores", "old-agent", "work-ticket"]);
+    assert!(screen(&a, 120, 20).contains("All profiles"));
+}
+
+#[test]
+fn p_cycles_all_then_each_profile() {
+    let mut a = profiled_app(ProfileFilter::All);
+    let now = Instant::now();
+    let p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
+    a.handle_key(p, now);
+    assert_eq!(a.profile, only("claude-personal"));
+    assert!(screen(&a, 120, 20).contains("Personal ▾"));
+    a.handle_key(p, now);
+    assert_eq!(a.profile, only("claude-work"));
+    assert!(screen(&a, 120, 20).contains("Work ▾"));
+    a.handle_key(p, now);
+    assert_eq!(a.profile, ProfileFilter::All);
+    assert!(a.input.is_empty(), "p switched, it didn't type");
+    // While typing a prompt, p is a letter.
+    a.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), now);
+    a.handle_key(p, now);
+    assert_eq!(
+        (a.input.text.as_str(), &a.profile),
+        ("ap", &ProfileFilter::All)
+    );
+    // A filter naming a profile the fleet doesn't list yet (from `CLAUDE_CONFIG_DIR`) is shown
+    // and cycles on from its place; once left, only the profiles the fleet knows remain.
+    let mut a = profiled_app(only("claude-new"));
+    assert!(screen(&a, 120, 20).contains("New ▾"));
+    for want in [
+        only("claude-personal"),
+        only("claude-work"),
+        ProfileFilter::All,
+        only("claude-personal"),
+    ] {
+        a.handle_key(p, now);
+        assert_eq!(a.profile, want);
+    }
+}
+
+#[test]
+fn profileless_sessions_show_in_every_filter() {
+    for (filter, want) in [
+        (
+            ProfileFilter::All,
+            vec!["home-chores", "old-agent", "work-ticket"],
+        ),
+        (only("claude-work"), vec!["old-agent", "work-ticket"]),
+        (only("claude-personal"), vec!["home-chores", "old-agent"]),
+        (only("claude-none"), vec!["old-agent"]),
+    ] {
+        let a = profiled_app(filter.clone());
+        assert_eq!(shown(&a), want, "{filter:?}");
+    }
+    // Counts follow the filter, the profile-less session included.
+    let work = screen(&profiled_app(only("claude-work")), 120, 20);
+    assert!(work.contains("0 awaiting input · 2 working"), "{work}");
+    // In All, rows name their profile; one without says `?`.
+    let all = screen(&profiled_app(ProfileFilter::All), 120, 20);
+    assert!(all.contains("laptop · Work"), "{all}");
+    assert!(all.contains("mini-1 · ?"), "{all}");
+    // A fleet of old agents only: no switcher, no tags, nothing breaks.
+    let mut a = App::new(Some("laptop".into()));
+    a.set_snapshot(fleet());
+    assert!(a.profiles().is_empty());
+    a.handle_key(
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+        Instant::now(),
+    );
+    assert_eq!(a.profile, ProfileFilter::All);
+    let old = screen(&a, 120, 30);
+    assert!(
+        !old.contains("All profiles") && !old.contains(" · ?"),
+        "{old}"
+    );
+}
+
+#[test]
+fn dispatch_carries_the_filters_profile() {
+    let now = Instant::now();
+    let start = |a: &mut App, text: &str| {
+        for c in text.chars() {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
+        }
+        match a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now) {
+            Action::Dispatch { profile, .. } => profile,
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut a = profiled_app(only("claude-work"));
+    assert_eq!(start(&mut a, "fix it @laptop"), Some("claude-work".into()));
+    // A machine without the `profiles` capability starts in its own default.
+    assert_eq!(start(&mut a, "fix it @mini-1"), None);
+    // Placed by the server: only profile-capable machines take it.
+    assert_eq!(start(&mut a, "fix it"), Some("claude-work".into()));
+    let mut a = profiled_app(ProfileFilter::All);
+    assert_eq!(
+        start(&mut a, "fix it @laptop"),
+        None,
+        "All: the machine's default"
+    );
+}
+
+#[test]
+fn an_old_server_never_gets_a_dispatch_profile() {
+    let now = Instant::now();
+    let mut a = profiled_app(only("claude-work"));
+    // A server that would drop `profile` and start the session in the default profile.
+    let mut snap = a.snap.clone();
+    snap.server_capabilities.clear();
+    a.set_snapshot(snap);
+    assert!(!a.server_profiles());
+    for c in "fix it @laptop".chars() {
+        a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
+    }
+    match a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now) {
+        Action::Dispatch { profile, .. } => assert_eq!(profile, None),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn attach_prefers_the_sessions_command() {
+    let snap = profiled_fleet();
+    let m = &snap.machines[0];
+    let mut s = snap.sessions[1].clone();
+    s.info.attach_cmd = Some("env CLAUDE_CONFIG_DIR=/p/.claude-work claude".into());
+    assert_eq!(
+        super::attach_claude(&s, m),
+        "env CLAUDE_CONFIG_DIR=/p/.claude-work claude"
+    );
+    // An old agent's session: the machine's command.
+    s.info.attach_cmd = None;
+    assert_eq!(super::attach_claude(&s, m), "claude");
+    s.info.attach_cmd = Some("  ".into());
+    assert_eq!(super::attach_claude(&s, m), "claude");
+    let mut bare = m.clone();
+    bare.claude_cmd = None;
+    assert_eq!(super::attach_claude(&s, &bare), "claude");
+}
+
+#[test]
+fn json_output_honours_the_filter() {
+    let names =
+        |s: &Snapshot| -> Vec<String> { s.sessions.iter().map(|s| s.info.name.clone()).collect() };
+    let snap = profiled_fleet();
+    assert_eq!(filter_snapshot(snap.clone(), &ProfileFilter::All), snap);
+    let work = filter_snapshot(snap.clone(), &only("claude-work"));
+    assert_eq!(names(&work), ["work-ticket", "old-agent"]);
+    assert_eq!(work.machines, snap.machines, "machines are all kept");
+}
+
+#[test]
+fn the_pool_line_shows_for_pooled_or_unknown_profiles() {
+    let pooled = |f: ProfileFilter| profiled_app(f).pool_shown();
+    assert!(pooled(ProfileFilter::All), "All: as today");
+    assert!(pooled(only("claude-personal")));
+    assert!(!pooled(only("claude-work")), "no machine pools it");
+    assert!(pooled(only("claude-unknown")), "unknown: as today");
+    // Pooled on any machine is enough.
+    let mut a = profiled_app(only("claude-work"));
+    let mut snap = a.snap.clone();
+    let mut other = snap.machines[0].clone();
+    other.name = "mini-2".into();
+    other.profiles[1].pooled = true;
+    snap.machines.push(other);
+    a.set_snapshot(snap);
+    assert!(a.pool_shown());
+}

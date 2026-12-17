@@ -1,6 +1,11 @@
 package dev.pooltime.ui
 
 import dev.pooltime.core.proto.Activity
+import dev.pooltime.core.proto.Capability
+import dev.pooltime.core.proto.ProfileInfo
+import dev.pooltime.core.proto.Repo
+import dev.pooltime.core.repo.ProfileFilterStore
+import kotlinx.coroutines.flow.MutableStateFlow
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.FleetSession
@@ -87,6 +92,37 @@ object FakeFleet {
         activity = activity?.let { Activity(kind = it, since = at) },
     )
 
+    /**
+     * A laptop serving two Claude Code profiles (Personal, the default, and Work) and an older
+     * agent whose sessions carry none.
+     */
+    fun profiles(now: Long = System.currentTimeMillis()): Snapshot {
+        val personal = ProfileInfo(id = "claude-personal", label = "Personal", default = true)
+        val work = ProfileInfo(id = "claude-work", label = "Work")
+        fun FleetSession.inProfile(p: ProfileInfo) = copy(profile = p.id, profileLabel = p.label)
+        return Snapshot(
+            serverCapabilities = listOf(Capability.PROFILES),
+            machines = listOf(
+                MachineInfo(
+                    name = "laptop",
+                    online = true,
+                    capabilities = listOf(Capability.DISPATCH, Capability.PROFILES),
+                    repos = listOf(Repo("app", "/home/user/src/app")),
+                    profiles = listOf(personal, work),
+                ),
+                MachineInfo(name = "old-box", online = true, capabilities = listOf(Capability.DISPATCH), repos = listOf(Repo("app", "/home/user/app"))),
+            ),
+            sessions = listOf(
+                session("b1", "Plan the trip: book the train and the hotel", "green", SessionState.Blocked, now - 3 * MIN, needs = "Book the 9:10 train? (y/n)").inProfile(personal),
+                session("b2", "Sort the photo library by year", "purple", SessionState.Working, now - 6 * MIN, status = SessionStatus.Busy, activity = ActivityKind.Active).inProfile(personal),
+                session("b3", "Pack list for the weekend", null, SessionState.Working, now - 20 * MIN, status = SessionStatus.Busy, activity = ActivityKind.Active).inProfile(personal),
+                session("c1", "Review the vendor contract and flag the risky clauses", "blue", SessionState.Blocked, now - 1 * MIN, needs = "Approve: read contracts/vendor.pdf").inProfile(work),
+                session("c2", "Draft the quarterly update", "orange", SessionState.Working, now - 12 * MIN, status = SessionStatus.Busy, activity = ActivityKind.Active).inProfile(work),
+                session("d1", "Old agent: nightly build", "red", SessionState.Blocked, now - 40 * MIN, needs = "Retry the flaky step?", machine = "old-box"),
+            ),
+        )
+    }
+
     fun snapshot(): Snapshot = Snapshot(
         machines = listOf(MachineInfo(name = "laptop", online = true), MachineInfo(name = "build-box", online = true)),
         sessions = sessions(),
@@ -99,6 +135,7 @@ object FakeFleet {
         single { prefs }
         single { SettingsRepository(prefs) }
         single { PaneWidthStore(prefs) }
+        single { ProfileFilterStore(prefs, MutableStateFlow(null)) }
         single {
             val cache = MemoryFileCache().apply { write("snapshot.json", FleetJson.encodeToString(Snapshot.serializer(), snapshot)) }
             val connection = ConnectionRepository(CredentialStore(store), FleetApiFactory { _, _, _ -> error("no network in tests") })

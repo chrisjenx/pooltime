@@ -215,8 +215,13 @@ pub struct Counts {
 }
 
 pub fn counts(snap: &Snapshot) -> Counts {
+    counts_for(snap, &ProfileFilter::All)
+}
+
+/// [`counts`] of the sessions `profile` shows.
+pub fn counts_for(snap: &Snapshot, profile: &ProfileFilter) -> Counts {
     let mut c = Counts::default();
-    for s in &snap.sessions {
+    for s in snap.sessions.iter().filter(|s| profile.matches(&s.info)) {
         match state_group(&s.info) {
             Group::NeedsInput => c.blocked += 1,
             Group::Working | Group::Pinned => c.working += 1,
@@ -228,13 +233,121 @@ pub fn counts(snap: &Snapshot) -> Counts {
     c
 }
 
+/// Which Claude Code profile's sessions the view shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ProfileFilter {
+    #[default]
+    All,
+    /// One profile id (`claude-work`, `default`).
+    Only(String),
+}
+
+impl ProfileFilter {
+    /// Sessions without a profile (from older agents) show under every filter.
+    pub fn matches(&self, info: &SessionInfo) -> bool {
+        match self {
+            ProfileFilter::All => true,
+            ProfileFilter::Only(id) => info.profile.as_deref().is_none_or(|p| p == id),
+        }
+    }
+
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            ProfileFilter::All => None,
+            ProfileFilter::Only(id) => Some(id),
+        }
+    }
+}
+
+/// The view's profile filter: `--profile ID`, else `--all-profiles`, else the profile of the
+/// `CLAUDE_CONFIG_DIR` the view was started with (unset or empty: all profiles).
+pub fn profile_filter(
+    env_dir: Option<&std::ffi::OsStr>,
+    flag: Option<&str>,
+    all: bool,
+    home: &std::path::Path,
+) -> ProfileFilter {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| home.to_path_buf());
+    profile_filter_in(env_dir, flag, all, home, &cwd)
+}
+
+/// [`profile_filter`], with relative paths taken from `cwd`.
+pub fn profile_filter_in(
+    env_dir: Option<&std::ffi::OsStr>,
+    flag: Option<&str>,
+    all: bool,
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+) -> ProfileFilter {
+    if let Some(id) = flag.map(str::trim).filter(|id| !id.is_empty()) {
+        return ProfileFilter::Only(id.to_owned());
+    }
+    if all {
+        return ProfileFilter::All;
+    }
+    match env_dir.filter(|d| !d.is_empty()) {
+        Some(dir) => ProfileFilter::Only(profile_id_of(dir, home, cwd)),
+        None => ProfileFilter::All,
+    }
+}
+
+/// The id of the profile in settings dir `dir` as the agent names it: `~` expanded, made
+/// absolute, symlinks resolved and a trailing `/` dropped, then
+/// [`crate::claude_code::Profile::from_dir`].
+pub fn profile_id_of(
+    dir: &std::ffi::OsStr,
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+) -> String {
+    let text = dir.to_string_lossy();
+    let path = if text == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = text.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        cwd.join(std::path::Path::new(dir))
+    };
+    let home = resolve(home);
+    crate::claude_code::Profile::from_dir(&resolve(&path), &home).id
+}
+
+/// `path` with symlinks resolved when it exists, else with `.` and `..` worked out by hand.
+fn resolve(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    if let Ok(p) = std::fs::canonicalize(path) {
+        return p;
+    }
+    let mut out = std::path::PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    // The nearest existing parent may itself be a symlink (`/tmp` on macOS).
+    match (out.parent().map(std::fs::canonicalize), out.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => out,
+    }
+}
+
+/// `snap` with only the sessions `profile` shows (`pooltime view --json`); machines all stay.
+pub fn filter_snapshot(mut snap: Snapshot, profile: &ProfileFilter) -> Snapshot {
+    snap.sessions.retain(|s| profile.matches(&s.info));
+    snap
+}
+
 /// Search terms from the find box: plain words match name or summary; `s:<state>` and `n:<text>`
-/// narrow by state and name.
+/// narrow by state and name. `profile` is the view's profile filter.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
     pub text: String,
     pub state: Option<String>,
     pub name: Option<String>,
+    pub profile: ProfileFilter,
 }
 
 impl Filter {
@@ -259,6 +372,9 @@ impl Filter {
     }
 
     pub fn matches(&self, s: &FleetSession) -> bool {
+        if !self.profile.matches(&s.info) {
+            return false;
+        }
         let name = s.info.name.to_lowercase();
         if let Some(n) = &self.name {
             if !name.contains(n) {
