@@ -1,32 +1,37 @@
 name: Release
 
-# Releasing is merging a PR that bumps `version` in Cargo.toml (plus its CHANGELOG entry).
+# Releases are cut by release-please (release-please-config.json, .release-please-manifest.json).
 #
-# plan     reads the version from Cargo.toml and decides whether this run releases:
-#          - push to main: release when the tag v<version> does not exist yet, otherwise do nothing
-#            (ordinary pushes finish after this one cheap job);
-#          - push of a tag vX.Y.Z (manual release): the tag must match Cargo.toml;
-#          - manual run (workflow_dispatch): builds the four targets as a check; with `publish` it
-#            releases like a push to main (only from main, only if the tag is new).
-# build    the four release binaries (tarballs, per-asset .sha256).
-# release  combines SHA256SUMS and runs `gh release create v<version> --target <sha>`, which also
-#          creates the tag. A tag pushed with GITHUB_TOKEN would not start another workflow, so
-#          building and releasing happen in this one run.
-# tap      updates Formula/pooltime.rb in chrisjenx/homebrew-tap (the source of truth for the
-#          formula) with packaging/homebrew/update-formula.sh. Needs the HOMEBREW_TAP_DEPLOY_KEY
-#          secret; without it the job warns and skips.
+# release-please  on every push to main, opens or updates the release PR ("chore: release X.Y.Z"):
+#                 it bumps the version in every workspace Cargo.toml and Cargo.lock and adds the
+#                 CHANGELOG.md section generated from the conventional commit titles since the last
+#                 release. Merging that PR makes the next run create the tag vX.Y.Z (at the merge
+#                 commit) and a *draft* GitHub release with those notes.
+# plan            decides whether this run builds and publishes:
+#                 - push to main: only when release-please just created a release;
+#                 - manual run (workflow_dispatch) without a tag: builds the four targets as a check;
+#                 - manual run with the tag of a release release-please created (e.g. vX.Y.Z):
+#                   builds that tag and uploads/publishes it, to recover a release whose build or
+#                   upload failed (re-running the failed jobs of the original run works too).
+# build           the four release binaries (tarballs, per-asset .sha256).
+# release         uploads the binaries and SHA256SUMS to the draft release, then publishes it, so
+#                 /releases/latest (install.sh) never points at a release without assets.
+#                 Tags and releases made with GITHUB_TOKEN start no other workflow, so building and
+#                 publishing happen in this one run.
+# tap             updates Formula/pooltime.rb in chrisjenx/homebrew-tap (the source of truth for the
+#                 formula) with packaging/homebrew/update-formula.sh. Needs the HOMEBREW_TAP_DEPLOY_KEY
+#                 secret; without it the job warns and skips.
 #
 # install.sh and packaging/homebrew/update-formula.sh consume exactly the asset names built here.
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
-      publish:
-        description: "Publish a release for the Cargo.toml version (main only; skipped if its tag exists)"
-        type: boolean
-        default: false
+      tag:
+        description: "Existing release tag to build and publish (e.g. v1.15.0); empty builds main as a check"
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -39,13 +44,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  release-please:
+    name: release-please
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.rp.outputs.release_created }}
+      tag_name: ${{ steps.rp.outputs.tag_name }}
+      version: ${{ steps.rp.outputs.version }}
+    steps:
+      - uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
+        id: rp
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
   plan:
     name: plan
+    needs: release-please
+    # Runs after release-please on a push, and on its own for a manual run (release-please skipped).
+    if: ${{ !cancelled() && (needs.release-please.result == 'success' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
       version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      ref: ${{ steps.plan.outputs.ref }}
       build: ${{ steps.plan.outputs.build }}
       publish: ${{ steps.plan.outputs.publish }}
     steps:
@@ -57,53 +86,49 @@ jobs:
         id: plan
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          TAG: ${{ github.ref_name }}
-          PUBLISH_INPUT: ${{ inputs.publish }}
+          RELEASE_CREATED: ${{ needs.release-please.outputs.release_created }}
+          RP_TAG: ${{ needs.release-please.outputs.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          version=$(cargo metadata --no-deps --format-version 1 --locked \
-            | jq -r '.packages[] | select(.name == "pooltime") | .version')
-          [[ -n "$version" ]] || { echo "::error::no pooltime version in Cargo.toml"; exit 1; }
-
-          tag_exists() {
-            local out
-            if out=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/v${version}" 2>&1); then
-              return 0
-            elif [[ "$out" == *"Not Found"* || "$out" == *"404"* ]]; then
-              return 1
-            fi
-            echo "::error::could not check for tag v${version}: ${out}"
-            exit 1
-          }
-
           build=false
           publish=false
-          if [[ "$EVENT" == "workflow_dispatch" && "$PUBLISH_INPUT" != "true" ]]; then
-            build=true
-            echo "::notice::manual run without publish: building the four targets only"
-          elif [[ "$EVENT" == "push" && "$REF" == refs/tags/* ]]; then
-            # Manual tag: it must be the Cargo.toml version.
-            if [[ "v${version}" != "${TAG}" ]]; then
-              echo "::error::tag ${TAG} does not match Cargo.toml version ${version}"
-              exit 1
+          tag=""
+          ref="$GITHUB_SHA"
+          if [[ "$EVENT" == "push" ]]; then
+            if [[ "$RELEASE_CREATED" == "true" ]]; then
+              tag="$RP_TAG"
+              build=true
+              publish=true
+              echo "::notice::release-please created ${tag}: building and publishing it"
+            else
+              echo "::notice::no release created by this push: nothing to build"
             fi
+          elif [[ -n "$INPUT_TAG" ]]; then
+            [[ "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag must look like vX.Y.Z, got ${INPUT_TAG}"; exit 1; }
+            tag="$INPUT_TAG"
             build=true
             publish=true
-          elif [[ "$REF" != "refs/heads/main" ]]; then
-            echo "::notice::not main: nothing to release from ${REF}"
-          elif tag_exists; then
-            echo "::notice::v${version} is already tagged: nothing to release"
+            echo "::notice::manual run: building and publishing ${tag}"
           else
-            echo "::notice::v${version} is not tagged yet: releasing ${GITHUB_SHA}"
             build=true
-            publish=true
+            echo "::notice::manual run without a tag: building the four targets only"
           fi
+
+          if [[ -n "$tag" ]]; then
+            version="${tag#v}"
+            ref="refs/tags/${tag}"
+          else
+            version=$(cargo metadata --no-deps --format-version 1 --locked \
+              | jq -r '.packages[] | select(.name == "pooltime") | .version')
+          fi
+          [[ -n "$version" ]] || { echo "::error::no pooltime version"; exit 1; }
 
           {
             echo "version=${version}"
+            echo "tag=${tag}"
+            echo "ref=${ref}"
             echo "build=${build}"
             echo "publish=${publish}"
           } >> "$GITHUB_OUTPUT"
@@ -111,7 +136,8 @@ jobs:
   build:
     name: build (${{ matrix.target }})
     needs: plan
-    if: needs.plan.outputs.build == 'true'
+    # !cancelled(): release-please is skipped on a manual run, and a skip upstream would skip this too.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -130,6 +156,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -194,7 +221,7 @@ jobs:
   release:
     name: publish release
     needs: [plan, build]
-    if: needs.plan.outputs.publish == 'true'
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.plan.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -213,29 +240,21 @@ jobs:
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
-      - name: Create the GitHub Release
+      # release-please created the tag and a draft release with the changelog section as its notes.
+      # Attach the assets first, then publish, so the release never appears without them.
+      - name: Upload the assets and publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
-          tag="v${VERSION}"
-          # A pushed tag already exists (and must be the one built). On main, creating the release
-          # creates the tag at the commit that was built.
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            target=(--verify-tag)
-          else
-            target=(--target "$GITHUB_SHA")
-          fi
-          gh release create "$tag" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "pooltime ${tag}" \
-            --generate-notes \
-            "${target[@]}"
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "pooltime ${TAG}" --draft=false
 
   tap:
     name: update Homebrew tap
     needs: [plan, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
