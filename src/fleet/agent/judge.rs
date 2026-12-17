@@ -490,6 +490,20 @@ pub struct Guard {
 }
 
 impl Guard {
+    /// The guard for a run: `home` is the user's home folder (the root, which refuses every
+    /// folder holding it, when unknown), and `pooltime_home` (its accounts hold credentials)
+    /// is guarded with `protected`.
+    pub fn new(
+        home: Option<PathBuf>,
+        pooltime_home: PathBuf,
+        protected: impl IntoIterator<Item = PathBuf>,
+    ) -> Guard {
+        Guard {
+            home: home.unwrap_or_else(|| PathBuf::from("/")),
+            protected: std::iter::once(pooltime_home).chain(protected).collect(),
+        }
+    }
+
     /// Whether a judge run may read `dir` whole.
     pub fn readable(&self, dir: &Path) -> bool {
         let dir = canon(dir);
@@ -1157,6 +1171,25 @@ mod tests {
             home: tempfile::tempdir().unwrap().keep(),
             protected: vec![cli.resolved_config_dir(), state.to_path_buf()],
         }
+    }
+
+    #[test]
+    fn the_guard_refuses_the_pooltime_home_and_the_user_home() {
+        let user_home = tempfile::tempdir().unwrap();
+        let pooltime = user_home.path().join(".pooltime");
+        let accounts = pooltime.join("accounts");
+        std::fs::create_dir_all(&accounts).unwrap();
+        let repo = user_home.path().join("git").join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let guard = Guard::new(
+            Some(user_home.path().to_path_buf()),
+            pooltime.clone(),
+            [user_home.path().join(".claude")],
+        );
+        assert!(!guard.readable(&accounts));
+        assert!(!guard.readable(&pooltime));
+        assert!(!guard.readable(user_home.path()));
+        assert!(guard.readable(&repo));
     }
 
     #[tokio::test]

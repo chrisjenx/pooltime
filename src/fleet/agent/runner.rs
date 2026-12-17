@@ -1415,13 +1415,13 @@ async fn handle(
             let input = judge::gather(cli, session_id, *stall, *care, rules).await?;
             // The session's folder is read only when it is not the home folder or a folder
             // holding (or inside) a profile's or this agent's own.
-            let guard = judge::Guard {
-                home: crate::config::Paths::resolve().home,
-                protected: std::iter::once(state_dir(cfg))
+            let guard = judge::Guard::new(
+                crate::config::home_dir(),
+                crate::config::Paths::resolve().home,
+                std::iter::once(state_dir(cfg))
                     .chain(profiles.all().iter().map(|p| p.dir.clone()))
-                    .chain(std::iter::once(cli.resolved_config_dir()))
-                    .collect(),
-            };
+                    .chain(std::iter::once(cli.resolved_config_dir())),
+            );
             let verdict = judge::judge(
                 cli,
                 &judge::work_dir(&state_dir(cfg)),

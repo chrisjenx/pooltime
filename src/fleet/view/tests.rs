@@ -1625,6 +1625,22 @@ mod assistant {
         assert_eq!(level_sent(&mut a, 'l'), Some(Level::Shadow));
     }
 
+    #[test]
+    fn a_failed_level_change_leaves_no_pending_step() {
+        let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "autopilot"));
+        let scope = Scope::Project {
+            profile: "default".into(),
+            project: "shop-app".into(),
+        };
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
+        // The PUT failed: nothing was stored and no version will bump.
+        a.assistant_level_failed(&scope);
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
+        // Another scope's failure leaves this one's step alone.
+        a.assistant_level_failed(&Scope::Session("other".into()));
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Autopilot));
+    }
+
     /// `mode_app()` with the overview's per-session levels set to `sessions`.
     fn with_sessions(sessions: Value) -> App {
         let mut a = mode_app();

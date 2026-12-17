@@ -934,6 +934,19 @@ impl App {
         self.assistant_fix();
     }
 
+    /// A level change failed, so nothing newer was stored (and no version will bump): the next
+    /// `l` or `L` on `scope` steps from what is stored again, not from the level that was sent.
+    pub fn assistant_level_failed(&mut self, scope: &Scope) {
+        if self
+            .assistant
+            .pending
+            .as_ref()
+            .is_some_and(|(s, _, _)| s == scope)
+        {
+            self.assistant.pending = None;
+        }
+    }
+
     pub fn assistant_failed(&mut self, text: String, now: Instant) {
         let shown = self.mode == ViewMode::Assistant;
         let st = &mut self.assistant;

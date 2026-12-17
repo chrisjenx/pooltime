@@ -88,6 +88,8 @@ enum Msg {
     },
     /// What an open item card asked for.
     AssistantCard(assistant::CardFetched),
+    /// A level change did not go through: nothing was stored, so no step is pending on `scope`.
+    AssistantLevelFailed(assistant::Scope),
     /// The server wants the owner's say before sending this answer anyway.
     AssistantConflict {
         id: i64,
@@ -505,20 +507,38 @@ fn ui_loop(
                 });
             }
             Action::AssistantSetting { scope, level, care } => {
-                let c = client.clone();
-                spawn_assistant(&rt, &tx, "change the setting", move || async move {
-                    let v = c
+                let (c, tx) = (client.clone(), tx.clone());
+                rt.spawn(async move {
+                    let set = c
                         .assistant_set(
                             &scope,
                             level.map_or(client::Field::Keep, client::Field::Set),
                             care.map_or(client::Field::Keep, client::Field::Set),
                         )
-                        .await?;
+                        .await;
                     let name = match &scope {
                         assistant::Scope::Project { project, .. } => project.as_str(),
                         assistant::Scope::Session(_) => "session",
                     };
-                    Ok(assistant::setting_words(name, &v))
+                    let msg = match set {
+                        Ok(v) => Msg::Done {
+                            text: assistant::setting_words(name, &v),
+                            error: false,
+                            open: None,
+                        },
+                        Err(e) => {
+                            // Nothing was stored: the level sent must not be stepped from.
+                            if level.is_some() {
+                                let _ = tx.send(Msg::AssistantLevelFailed(scope));
+                            }
+                            Msg::Done {
+                                text: format!("could not change the setting: {e:#}"),
+                                error: true,
+                                open: None,
+                            }
+                        }
+                    };
+                    let _ = tx.send(msg);
                 });
             }
             Action::AssistantPause(paused) => {
@@ -940,6 +960,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::Assistant(Ok(fetched)) => app.assistant_loaded(fetched),
             Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
             Msg::AssistantCard(fetched) => app.assistant_card_loaded(fetched),
+            Msg::AssistantLevelFailed(scope) => app.assistant_level_failed(&scope),
             Msg::AssistantRestore { id, text } => app.assistant_restore(id, text),
             Msg::AssistantConflict { id, text, reason } => {
                 app.assistant_conflict(id, text, reason, now);
