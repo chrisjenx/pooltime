@@ -20,6 +20,10 @@ import dev.pooltime.core.vm.PoolViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.map
+import dev.pooltime.core.tunnel.TunnelSessionFactory
+import dev.pooltime.core.tunnel.fleetTunnels
+import dev.pooltime.core.vm.BrowserViewModel
 import org.koin.core.module.Module
 import org.koin.core.module.dsl.viewModel
 import org.koin.core.module.dsl.viewModelOf
@@ -58,6 +62,13 @@ val coreModule: Module = module {
     single { dev.pooltime.core.repo.TranscriptCache(get()) { dev.pooltime.core.util.nowMs() } }
     // Rewinds outlive the session screen (one can take minutes): app-wide, like the repositories.
     single { dev.pooltime.core.rewind.Rewinds(get(), { get<ConnectionRepository>().api() }, get()) }
-    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get()) }
+    // Uploads outlive the session screen too (a video takes a while on a phone's uplink).
+    single { dev.pooltime.core.upload.Uploads(get(), { get<ConnectionRepository>().api() }, get()) }
+    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get(), uploads = getOrNull()) }
     viewModel { (machine: String, path: String, session: String) -> FileViewerViewModel(machine, path, get(), session, getOrNull(), getOrNull()) }
+    single<TunnelSessionFactory> { fleetTunnels { get<ConnectionRepository>().api() } }
+    single { dev.pooltime.core.tunnel.BrowserWebData(get()) }
+    viewModel { (machine: String, session: String, port: Int) ->
+        BrowserViewModel(machine, session, port, get<SessionsRepository>().state.map { it.snapshot }, get(), webData = get())
+    }
 }

@@ -66,6 +66,7 @@ import dev.pooltime.core.vm.SessionDetailViewModel
 import dev.pooltime.ui.components.FILE_LINK
 import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.platform.rememberImagePicker
+import dev.pooltime.ui.platform.rememberFilePicker
 import dev.pooltime.ui.screens.transcript.Composer
 import dev.pooltime.ui.screens.transcript.AskOrReply
 import dev.pooltime.ui.screens.transcript.ChoiceChips
@@ -117,7 +118,12 @@ import dev.pooltime.ui.screens.transcript.RewindSheetContent
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (machine: String, path: String) -> Unit) {
+fun SessionDetailScreen(
+    sessionId: String,
+    onBack: () -> Unit,
+    onOpenFile: (machine: String, path: String) -> Unit,
+    onOpenPort: (machine: String, port: Int) -> Unit = { _, _ -> },
+) {
     val vm: SessionDetailViewModel = koinViewModel(key = sessionId) { parametersOf(sessionId) }
     val ui by vm.ui.collectAsStateWithLifecycle()
     val transcript by vm.transcript.collectAsStateWithLifecycle()
@@ -128,6 +134,7 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
     var confirmRemove by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf(false) }
     val rewind by vm.rewind.ui.collectAsStateWithLifecycle()
+    val upload by vm.uploadUi.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
     LaunchedEffect(vm) { vm.closed.collect { onBack() } }
@@ -191,6 +198,15 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
         focus.leave()
         pickImage()
     }
+    // A file for the session's folder (a video, say): uploaded in chunks, its path put in the reply.
+    val pickFile = rememberFilePicker { vm.uploadFile(it) }
+    val attachFile = pickFile?.let { open ->
+        {
+            vm.saveNow()
+            focus.leave()
+            open()
+        }
+    }
     // A message sent while a question is open would answer it (Claude Code takes the session's next
     // message as the answer): ask first.
     var confirmSend by remember { mutableStateOf(false) }
@@ -225,6 +241,10 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                     images = ui.images,
                     onRemoveImage = vm::removeImage,
                     onAttach = if (canImages) attach else null,
+                    onAttachFile = if (ui.canUpload) attachFile else null,
+                    upload = upload,
+                    onCancelUpload = vm::cancelUpload,
+                    onDismissUpload = vm::dismissUpload,
                     busy = ui.busy,
                     enabled = canReply && !ui.gone,
                     hint = when {
@@ -326,6 +346,10 @@ fun SessionDetailScreen(sessionId: String, onBack: () -> Unit, onOpenFile: (mach
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
                 if (!typing) LinkBanner(if (transcript.unsupported) ui.link else transcript.link) {}
+                // The ports its processes listen on, opened in the in-app browser through the fleet.
+                if (!typing && s != null && ui.tunnels) {
+                    PortsRow(s.ports, ui.anyPort, onOpen = { onOpenPort(s.machine, it) }, Modifier.padding(bottom = Spacing.xs))
+                }
                 // A rewind runs for minutes: a line under the bar, and the session stays usable.
                 rewind.running?.let { RewindProgress(it) }
                     ?: rewind.done?.let { d ->

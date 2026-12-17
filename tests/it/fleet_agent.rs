@@ -28,7 +28,13 @@ impl Server {
     fn start(dir: Arc<tempfile::TempDir>, port: u16) -> Server {
         let material = tls::load_or_create(&dir.path().join("tls"), None).unwrap();
         let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
-        let state = FleetState::new(auth, Settings::default());
+        let settings = Settings {
+            uploads: Some(server::uploads::UploadSettings::under(
+                dir.path().join("uploads"),
+            )),
+            ..Settings::default()
+        };
+        let state = FleetState::new(auth, settings);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -441,6 +447,77 @@ async fn a_pasted_image_reaches_the_session_as_a_file() {
     );
     assert_eq!(std::fs::read(path).unwrap(), png);
     let _ = std::fs::remove_file(path);
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn an_uploaded_file_lands_in_the_sessions_folder_intact() {
+    let server = Server::new();
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    // The session runs in the repo's folder.
+    let cwd = repo.path().canonicalize().unwrap();
+    let session = SESSION_A.replace(r#""cwd":"/r""#, &format!(r#""cwd":{}"#, json!(cwd)));
+    std::fs::write(fake.dir.path().join("agents.json"), format!("[{session}]")).unwrap();
+    let cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    let agent = spawn_agent(cfg, &fake);
+    let view = View::new(&server).await;
+    let sid = "aaaa1111-0000-0000-0000-000000000001";
+    eventually("agent report", || async { has_session(&view, sid).await }).await;
+    let snap = view.snapshot().await.unwrap();
+    assert!(snap.server_capabilities.iter().any(|c| c == "uploads"));
+    assert!(snap.machines[0].capabilities.iter().any(|c| c == "uploads"));
+
+    // A few MiB, in chunks.
+    let file: Vec<u8> = (0..(9usize << 20) + 123)
+        .map(|i| (i * 7 % 253) as u8)
+        .collect();
+    let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&file));
+    let st = view
+        .post(
+            &format!("/fleet/v1/sessions/{sid}/uploads"),
+            json!({"name": "../clip.mp4", "size": file.len(), "sha256": sha, "mime": "video/mp4"}),
+        )
+        .await;
+    let id = st["upload_id"].as_str().expect("an upload id").to_owned();
+    let chunk = st["chunk_size"].as_u64().unwrap() as usize;
+    assert_eq!(st["chunks"], 3);
+    for (i, c) in file.chunks(chunk).enumerate() {
+        let r = view
+            .req("PUT", &format!("/fleet/v1/uploads/{id}/chunks/{i}"))
+            .header("content-type", "application/octet-stream")
+            .body(c.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 204, "chunk {i}");
+    }
+    let out = loop {
+        let r = view
+            .req("POST", &format!("/fleet/v1/uploads/{id}/finish"))
+            .send()
+            .await
+            .unwrap();
+        let code = r.status().as_u16();
+        let out: Value = r.json().await.unwrap();
+        match code {
+            200 => break out,
+            202 => continue,
+            _ => panic!("{code} {out}"),
+        }
+    };
+    assert_eq!(out["path"], ".pooltime-uploads/clip.mp4", "{out}");
+    let landed = repo.path().join(".pooltime-uploads/clip.mp4");
+    assert!(std::fs::read(&landed).unwrap() == file, "the bytes differ");
+    // Nothing else there (the temporary file went), and the server let go of it.
+    let names: Vec<_> = std::fs::read_dir(landed.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert_eq!(server.state.uploads.as_ref().unwrap().held(), 0);
     agent.stop().await;
 }
 

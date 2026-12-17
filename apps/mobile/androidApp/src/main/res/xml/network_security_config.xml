@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cleartext only to the phone's own loopback: the in-app browser opens a machine's port through
+  port tunnels at http://127.0.0.1:<port>/ (docs/fleet.md, "Tunnels"). Everything else stays
+  HTTPS-only, with the platform's default trust.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

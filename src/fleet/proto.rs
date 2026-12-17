@@ -43,6 +43,8 @@ pub mod capability {
     /// Also opens tunnels to ports no session owns, when a view asks for one explicitly
     /// (`[tunnel] any_port = true` in its `agent.toml`).
     pub const TUNNEL_ANY_PORT: &str = "tunnel_any_port";
+    /// Fetches files a view uploaded into a session's folder ([`super::Command::FetchUpload`]).
+    pub const UPLOADS: &str = "uploads";
 }
 
 /// A TCP port a session's processes listen on, reachable on the machine's loopback.
@@ -72,6 +74,61 @@ pub struct TunnelRequest {
 pub struct TunnelGrant {
     pub id: String,
     pub expires_in: u64,
+}
+
+/// The largest file a view may upload to a session's machine.
+pub const MAX_UPLOAD_BYTES: u64 = 100 << 20;
+
+/// The size of each chunk of an upload but the last (a reverse proxy's body limit must allow it).
+pub const UPLOAD_CHUNK_BYTES: u64 = 4 << 20;
+
+/// What a view asks for when it starts an upload (`POST /fleet/v1/sessions/{id}/uploads`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UploadRequest {
+    pub name: String,
+    pub size: u64,
+    /// The whole file's SHA-256, lowercase hex.
+    pub sha256: String,
+    #[serde(default)]
+    pub mime: String,
+}
+
+/// Where an upload is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadState {
+    /// Taking chunks.
+    Receiving,
+    /// Complete and checked; the session's machine is fetching it.
+    Fetching,
+    /// In the session's folder at `path`.
+    Done,
+    /// The machine could not take it (`error`); finishing again retries.
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// An upload as the server has it: which chunks it holds (for resuming) and, once the machine
+/// took it, where it is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UploadStatus {
+    pub upload_id: String,
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+    pub mime: String,
+    pub chunk_size: u64,
+    /// How many chunks the file is.
+    pub chunks: u32,
+    /// The indices of the chunks the server holds, ascending.
+    pub received: Vec<u32>,
+    pub state: UploadState,
+    /// Relative to the session's folder; set once done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// An image pasted into a prompt or reply, sent with it. `[Image #id]` in the text refers to it;
@@ -481,6 +538,8 @@ pub mod server_capability {
     pub const PROFILES: &str = "profiles";
     /// Pairs port tunnels (`/fleet/v1/tunnels`).
     pub const TUNNEL: &str = "tunnel";
+    /// Takes chunked uploads for a session's machine (`/fleet/v1/sessions/{id}/uploads`).
+    pub const UPLOADS: &str = "uploads";
 }
 
 /// A command for one agent. Unknown kinds decode to `Unsupported` so an older agent can answer
@@ -610,6 +669,16 @@ pub enum Command {
         #[serde(default)]
         any_port: bool,
     },
+    /// Fetch the upload `upload_id` (`GET /fleet/v1/uploads/{id}/content`) into the session's
+    /// folder, under `.pooltime-uploads/`, checking `size` and `sha256`; answer the path
+    /// relative to that folder in the result's `path`.
+    FetchUpload {
+        upload_id: String,
+        session_id: String,
+        name: String,
+        size: u64,
+        sha256: String,
+    },
     #[serde(other)]
     Unsupported,
 }
@@ -644,6 +713,7 @@ impl Command {
             Command::ListFiles { .. } => Some(capability::LIST_FILES),
             Command::Rewind { .. } | Command::RewindPoints { .. } => Some(capability::REWIND),
             Command::OpenTunnel { .. } => Some(capability::TUNNEL),
+            Command::FetchUpload { .. } => Some(capability::UPLOADS),
             Command::Unsupported => None,
         }
     }
@@ -712,6 +782,9 @@ pub struct CommandResult {
     /// agents leave it out; older servers drop it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionInfo>,
+    /// [`Command::FetchUpload`]'s answer: where the file is, relative to the session's folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// A dispatch's `client_ref`: 1-64 ASCII letters, digits, `-` or `_`.
@@ -1382,6 +1455,57 @@ mod tests {
         assert!(s.ports.is_empty());
         assert_eq!(s.pid, None);
         assert!(s.extra.is_empty());
+    }
+
+    #[test]
+    fn fetch_upload_needs_the_uploads_capability_and_round_trips() {
+        let cmd = Command::FetchUpload {
+            upload_id: "u1".into(),
+            session_id: "s".into(),
+            name: "clip.mp4".into(),
+            size: 42,
+            sha256: "ab".repeat(32),
+        };
+        let v = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(v["kind"], "fetch_upload");
+        assert_eq!(cmd.capability(), Some(capability::UPLOADS));
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
+        // A result's path is left out when there is none, so older servers see the same JSON.
+        assert!(serde_json::to_value(CommandResult::default())
+            .unwrap()
+            .get("path")
+            .is_none());
+        let r = CommandResult {
+            ok: true,
+            path: Some(".pooltime-uploads/clip.mp4".into()),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["path"], ".pooltime-uploads/clip.mp4");
+        assert_eq!(serde_json::from_value::<CommandResult>(v).unwrap(), r);
+    }
+
+    #[test]
+    fn upload_status_round_trips_and_leaves_out_what_is_unset() {
+        let st = UploadStatus {
+            upload_id: "u1".into(),
+            name: "clip.mp4".into(),
+            size: UPLOAD_CHUNK_BYTES + 1,
+            sha256: "00".repeat(32),
+            mime: "video/mp4".into(),
+            chunk_size: UPLOAD_CHUNK_BYTES,
+            chunks: 2,
+            received: vec![1],
+            state: UploadState::Receiving,
+            path: None,
+            error: None,
+        };
+        let v = serde_json::to_value(&st).unwrap();
+        assert_eq!(v["state"], "receiving");
+        assert!(v.get("path").is_none() && v.get("error").is_none());
+        assert_eq!(serde_json::from_value::<UploadStatus>(v).unwrap(), st);
+        assert_eq!(MAX_UPLOAD_BYTES, 100 << 20);
+        assert_eq!(UPLOAD_CHUNK_BYTES, 4 << 20);
     }
 
     #[test]

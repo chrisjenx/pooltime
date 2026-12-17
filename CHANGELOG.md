@@ -29,6 +29,28 @@
   `.pooltime`, `.codex` and `.claude*` never are (refused by `agent set`, ignored with a warning by
   the agent), and credentials and hidden folders inside a shared one stay refused. A file refused
   for being in such a folder now says which command would share it.
+- Phone app: send a video or any other file (up to 100 MiB) to the session you have open. **+**
+  offers Photo and File when the session's machine and the fleet server both take uploads, and
+  videos and files shared into the app go to a session you pick. The file is uploaded in 4 MiB
+  chunks (fine behind a proxy that cuts requests at 60 s), resumes after a dropped connection,
+  and lands in the session's folder as `.pooltime-uploads/<name>`; the composer gets a line naming
+  it for you to send. New fleet routes (`/fleet/v1/sessions/{id}/uploads`, `/fleet/v1/uploads/…`),
+  server capability `uploads`, agent capability `uploads` (`[uploads] enabled` in `agent.toml`)
+  and command `fetch_upload`. The server keeps at most 1 GiB of uploads, an hour each, and deletes
+  each once fetched; git checkouts get `.pooltime-uploads/` in their local `.git/info/exclude`, and
+  uploads older than a week are cleared. See `docs/fleet.md`, "Uploads from the phone app".
+- Port tunnels: open a session's dev server in the phone app's in-app browser from anywhere, through
+  the fleet server, with no port exposed. Agents report the ports each session's processes listen
+  on (`5173 · node` under the session's title in the app); a tap opens `http://127.0.0.1:5173/` in
+  the app, forwarding that port on the same number (the machine's other session ports open from the
+  browser's menu), so pages, cookies, forms and websockets (hot reload) work as on the machine. Each
+  connection is its own single-use tunnel over two websockets the server joins; an agent connects
+  only to its own loopback, only to a port a session owns (never Claude Code's or pooltime's own)
+  and only on an address that session's process listens on, unless `[tunnel] any_port = true`.
+  Each machine's cookies stay apart in the app's browser. On by default
+  (`[tunnel] enabled = false` turns it off); the app shows ports only when both the server and the
+  machine list `tunnel`. Android only for now. Behind nginx, the tunnel paths need the websocket
+  upgrade headers (see the remote-access guide). See `docs/fleet.md`, "Port tunnels".
 - Rewind: the safety ref could miss a file edited in the same second it was last staged, at the
   same size, on Linux (the temporary index lost the real one's modified time, so git trusted its
   stale cache). The copy keeps that time now, and git re-reads such files as it would for the

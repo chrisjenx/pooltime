@@ -13,6 +13,14 @@ const val MAX_IMAGE_EDGE = 1568
 @Composable
 expect fun rememberImagePicker(onPicked: (PickedImage) -> Unit): () -> Unit
 
+/**
+ * Returns a function that opens the system's file picker (any type) for a file to upload to a
+ * session's folder, or null where the app can't pick files yet (iOS): the composer then offers no
+ * File. [onPicked] gets the file, to be read as a stream.
+ */
+@Composable
+expect fun rememberFilePicker(onPicked: (dev.pooltime.core.upload.UploadSource) -> Unit): (() -> Unit)?
+
 /** The pages of a PDF, scrollable. */
 @Composable
 expect fun PdfView(bytes: ByteArray, modifier: Modifier)

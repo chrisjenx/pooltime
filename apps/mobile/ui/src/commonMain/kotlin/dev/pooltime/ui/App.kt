@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
@@ -65,6 +66,7 @@ import dev.pooltime.ui.screens.FileViewerScreen
 import dev.pooltime.ui.screens.NewSessionScreen
 import dev.pooltime.ui.screens.OnboardingScreen
 import dev.pooltime.ui.screens.PoolScreen
+import dev.pooltime.ui.screens.BrowserScreen
 import dev.pooltime.ui.screens.SessionDetailScreen
 import dev.pooltime.ui.screens.SessionsScreen
 import dev.pooltime.ui.screens.SettingsScreen
@@ -174,12 +176,30 @@ private fun Main() {
             Incoming.consumeTarget()
         }
     }
+    // A shared file (not an image) goes to an existing session's folder: its upload starts there,
+    // and the session opens with whatever text came with it in its draft.
+    val uploads = koinInject<dev.pooltime.core.upload.Uploads>()
+    fun shareToSession(id: String, s: Shared) {
+        val rest = s.copy(files = emptyList())
+        if (!rest.isEmpty) {
+            drafts.update(DraftKeys.session(id), drafts.load(DraftKeys.session(id)).withShared(rest, session = true))
+            drafts.flush()
+        }
+        s.files.forEach { uploads.of(id).start(it) }
+        nav = nav.openSession(id)
+    }
     val shared by Incoming.shared.collectAsStateWithLifecycle()
+    val shareState by sessions.state.collectAsStateWithLifecycle()
     shared?.let { s ->
         ShareChooser(
             shared = s,
+            targets = if (s.files.isEmpty()) emptyList() else dev.pooltime.core.upload.uploadTargets(shareState.snapshot),
             onPick = {
                 start(it, s)
+                Incoming.consumeShared()
+            },
+            onSession = {
+                shareToSession(it, s)
                 Incoming.consumeShared()
             },
             onDismiss = Incoming::consumeShared,
@@ -205,8 +225,15 @@ private fun Main() {
             }
         }
         entry<Route.Session>(metadata = Panes.session) { r ->
-            SessionDetailScreen(r.id, onBack = ::back, onOpenFile = { machine, path -> go(Route.File(machine, path, r.id)) })
+            SessionDetailScreen(
+                r.id,
+                onBack = ::back,
+                onOpenFile = { machine, path -> go(Route.File(machine, path, r.id)) },
+                onOpenPort = { machine, port -> go(Route.Browser(machine, r.id, port)) },
+            )
         }
+        // Full screen: a page wants the whole width.
+        entry<Route.Browser> { r -> BrowserScreen(r.machine, r.session, r.port, onBack = ::back) }
         entry<Route.File>(metadata = Panes.file) { r ->
             FileViewerScreen(r.machine, r.path, r.session, onBack = ::back, onOpenFile = { go(Route.File(r.machine, it, r.session)) })
         }
@@ -237,24 +264,52 @@ private fun Main() {
     }
 }
 
-/** Something was shared into the app: start a session or a chat with it. */
+/**
+ * Something was shared into the app: start a session or a chat with it, or, for files that are not
+ * images (a video, say), upload them to one of the [targets] sessions.
+ */
 @Composable
-private fun ShareChooser(shared: Shared, onPick: (NewTarget) -> Unit, onDismiss: () -> Unit) {
+private fun ShareChooser(
+    shared: Shared,
+    targets: List<dev.pooltime.core.proto.FleetSession>,
+    onPick: (NewTarget) -> Unit,
+    onSession: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val files = shared.files
     val what = buildList {
         if (shared.text.isNotBlank()) add(shared.text.lineSequence().first().take(80))
         if (shared.images.isNotEmpty()) add(if (shared.images.size == 1) "1 image" else "${shared.images.size} images")
+        if (files.isNotEmpty()) add(if (files.size == 1) files[0].name else "${files.size} files")
     }.joinToString(" · ")
-    // The two choices are full-width buttons in the body: three buttons in the dialog's button row
+    // The choices are full-width buttons in the body: three buttons in the dialog's button row
     // overflow it at a large font scale.
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Share to pooltime") },
+        title = { Text(if (files.isEmpty()) "Share to pooltime" else "Upload to a session") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
                 Text(what, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(Spacing.xs))
-                FilledTonalButton(onClick = { onPick(NewTarget.Chat) }, modifier = Modifier.fillMaxWidth()) { Text("New chat") }
-                FilledTonalButton(onClick = { onPick(NewTarget.Session) }, modifier = Modifier.fillMaxWidth()) { Text("New session") }
+                if (files.isEmpty()) {
+                    FilledTonalButton(onClick = { onPick(NewTarget.Chat) }, modifier = Modifier.fillMaxWidth()) { Text("New chat") }
+                    FilledTonalButton(onClick = { onPick(NewTarget.Session) }, modifier = Modifier.fillMaxWidth()) { Text("New session") }
+                } else if (targets.isEmpty()) {
+                    Text(
+                        "No session can take files: a session's machine and the fleet server both need a pooltime that takes uploads.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                } else {
+                    Text("Files go to the session's folder (up to 100 MiB each).", style = MaterialTheme.typography.bodySmall)
+                    androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                        items(targets.size) { i ->
+                            val t = targets[i]
+                            FilledTonalButton(onClick = { onSession(t.sessionId) }, modifier = Modifier.fillMaxWidth()) {
+                                Text("${t.name.ifBlank { t.sessionId.take(8) }} · ${t.machine}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
             }
         },
         confirmButton = {},
