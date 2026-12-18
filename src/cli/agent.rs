@@ -1163,9 +1163,11 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let home = crate::config::home_dir().unwrap_or_default();
             let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
-            for line in agent::trust::trust_repos(&cfg, &named, &home, env_dir)? {
+            for line in agent::trust::trust_repos(&cfg, &named, &home, env_dir.clone())? {
                 println!("{line}");
             }
+            // Yours, even where the agent trusted it first: config sync passes it on.
+            agent::trust::claim_repos(&cfg, &dir, &named, &home, env_dir)?;
             Ok(0)
         }
         AgentCmd::Doctor => {

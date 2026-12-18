@@ -422,6 +422,23 @@ config sync on (`[share] server`) does the agent grant trust at all: to the bund
 and, every minute, its configured `repos` (from `agent set --repo` or setup), never the
 `repo_roots` scan.
 
+With no sync state (no pass has agreed on anything) and no ledger, the agent's earlier grants
+can't be told from the owner's (a new, wiped or re-joined fleet dir), so the first collect seeds
+the ledger with every repo trusted at that moment, and until then no trust file is read.
+`pooltime agent trust NAME` (an owner action; not `agent set --trust`, which setup runs) takes the
+repo out of the ledger, so its trust syncs.
+
+Limits, by design for now:
+
+- **One trust domain.** The server takes `repos/<key>/trust.json` from any machine token, so any
+  machine in the fleet can make every other machine trust a repo (and so run its hooks and
+  install its plugins). Machine tokens must be held only by machines trusted like the laptop.
+- **No revocation.** `Place::Trust` is not deletable: a trust file is never deleted by a sync
+  and applying one never untrusts. Untrusting on one machine leaves the others trusted.
+- **Path flag.** Claude Code's `hasTrustDialogAccepted` is per path. A stale flag left at a path
+  (a repo removed and another cloned there) counts for whatever repo now sits at that path, and is
+  read as the owner's trust of it.
+
 **Plugins a repo enables.** For every repo the owner trusted (here, as `.claude.json` says minus
 the agent's own grants, or through a synced trust file), `enabledPlugins` in
 `.claude/settings.json` (project scope) and `.claude/settings.local.json` (local scope) are checked

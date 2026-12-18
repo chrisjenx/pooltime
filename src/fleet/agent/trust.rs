@@ -173,6 +173,55 @@ pub fn granted(state_dir: &Path, profile: &str) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
+/// Whether the record of the agent's grants exists for `profile`.
+pub fn granted_known(state_dir: &Path, profile: &str) -> bool {
+    granted_file(state_dir, profile).exists()
+}
+
+/// Start the record of the agent's grants, when there is none, with every one of `repos`
+/// trusted now: with no record (a new, wiped or re-joined fleet dir) nobody can tell the
+/// agent's own earlier grants from the owner's, so none of them counts as the owner's. Trusts
+/// given after this do; `pooltime agent trust` claims one back as the owner's ([`disown`]).
+pub fn seed_granted(
+    file: &Path,
+    state_dir: &Path,
+    profile: &str,
+    repos: &[PathBuf],
+) -> anyhow::Result<()> {
+    if granted_known(state_dir, profile) {
+        return Ok(());
+    }
+    let record: BTreeSet<String> = trusted_among(file, repos)
+        .iter()
+        .map(|r| r.to_string_lossy().into_owned())
+        .collect();
+    write_granted(state_dir, profile, &record)
+}
+
+/// Take `repos` out of the record of the agent's grants: the owner trusted them
+/// (`pooltime agent trust`), so config sync passes their trust on.
+pub fn disown(state_dir: &Path, profile: &str, repos: &[PathBuf]) -> anyhow::Result<()> {
+    let mut record = granted(state_dir, profile);
+    let before = record.len();
+    for r in repos {
+        record.remove(r.to_string_lossy().as_ref());
+    }
+    if record.len() != before {
+        write_granted(state_dir, profile, &record)?;
+    }
+    Ok(())
+}
+
+fn write_granted(state_dir: &Path, profile: &str, record: &BTreeSet<String>) -> anyhow::Result<()> {
+    crate::fsutil::create_private_dir(state_dir)?;
+    crate::fsutil::atomic_write(
+        &granted_file(state_dir, profile),
+        &serde_json::to_vec(record)?,
+        0o600,
+    )?;
+    Ok(())
+}
+
 /// Trust `repos` in the `.claude.json` at `file` on the agent's own account: those not trusted
 /// yet are added to the record of its grants first (so a failed write still never reads as the
 /// owner's trust), then trusted in one write. Returns the folders newly trusted. A folder already
@@ -196,12 +245,7 @@ pub fn grant(
     let before = record.len();
     record.extend(new.iter().map(|r| r.to_string_lossy().into_owned()));
     if record.len() != before {
-        crate::fsutil::create_private_dir(state_dir)?;
-        crate::fsutil::atomic_write(
-            &granted_file(state_dir, profile),
-            &serde_json::to_vec(&record)?,
-            0o600,
-        )?;
+        write_granted(state_dir, profile, &record)?;
     }
     trust_all(file, &new)
 }
@@ -288,6 +332,25 @@ pub fn trust_repos(
         }
     }
     Ok(lines)
+}
+
+/// `pooltime agent trust`: the owner's own trust of `repos`, so taken out of the record of the
+/// agent's grants in every profile it serves (config sync then passes it on).
+pub fn claim_repos(
+    cfg: &AgentConfig,
+    state_dir: &Path,
+    repos: &[(String, PathBuf)],
+    home: &Path,
+    env_dir: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let mains: Vec<PathBuf> = repos
+        .iter()
+        .map(|(_, p)| super::sync::main_root(p, None))
+        .collect();
+    for dir in cfg.profile_dirs(env_dir) {
+        disown(state_dir, &Profile::from_dir(&dir, home).id, &mains)?;
+    }
+    Ok(())
 }
 
 /// The names of `repos` not trusted in the agent's default profile.

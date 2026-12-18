@@ -193,7 +193,9 @@ repo root: trust is what lets a repo's hooks, rules and plugins run. A repo you 
 on one machine (Claude Code's trust prompt, or `pooltime agent trust`) is trusted on the others
 that sync, see [Shared Claude files](#through-the-fleet-server). The agent records the trusts it
 grants (`~/.pooltime/fleet/trust-granted-<profile>.json`) so they are never passed on as yours, and
-it never takes a trust back.
+it never takes a trust back. A fleet dir with no record yet (a first pass, or a wiped or re-joined
+fleet dir) starts it with every repo trusted at that moment, since the agent's earlier grants
+can't be told from yours; run `pooltime agent trust NAME` to claim one as yours, and it syncs.
 
 `pooltime agent doctor` checks the machine: `agent.toml`, the fleet server and the agent's token,
 that `claude` resolves (a bare `claude` gets a `!`: a service's `PATH` may lack `~/.local/bin`, so
@@ -1856,8 +1858,14 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
 - **Repo trust** follows you, not the clones: a repo is trusted on the machines that sync only
   when you trusted it on one (Claude Code's trust prompt, or `pooltime agent trust`), as
   `repos/<repo>/trust.json` in the bundle. Trusts the agent granted (for its `--repo` repos, or
-  from the bundle) are recorded and never synced as yours, and no machine's trust is ever taken
-  back by a sync.
+  from the bundle) are recorded and never synced as yours; trust found before a fleet dir's first
+  pass, with no record yet, counts as the agent's (claim it with `pooltime agent trust NAME`).
+  The fleet is one trust domain: any machine holding a machine token can publish a repo's trust
+  to every other machine, so add only machines you trust as much as the laptop. A trust can't be
+  revoked through sync yet: untrusting a repo on one machine leaves it trusted on the others
+  (untrust it on each). A trust is recorded for the repo, and on each machine it applies to the
+  folder that repo's clone is in; Claude Code's own trust is by path, so a stale trust left at a
+  path counts for whatever repo is cloned there now.
 - **The pooltime status line** (`pooltime statusline --wrap <profile>`, from
   `connect --statusline`) is rewritten to each machine's own `pooltime`; a machine with no
   `pooltime` keeps its own status line. The status line it runs inside (kept in the profile's

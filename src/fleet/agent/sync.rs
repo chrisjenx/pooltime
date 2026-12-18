@@ -494,6 +494,7 @@ impl Engine {
         );
         self.add_paths_rule(&mut problems);
         self.join_permissions(&mut problems);
+        self.seed_trust(&mut problems);
         let settings = SETTINGS.to_owned();
         let r = self.read_place(&self.place(SETTINGS).expect("settings place"));
         add(&mut out, &mut problems, &mut unread, settings, r);
@@ -837,6 +838,29 @@ impl Engine {
         }
     }
 
+    /// A first pass (no sync state) without a record of the agent's grants: everything trusted
+    /// now goes into the record, so a wiped or re-joined fleet dir never passes the agent's own
+    /// earlier grants on as the owner's.
+    fn seed_trust(&self, problems: &mut Vec<String>) {
+        if !self.fresh() || super::trust::granted_known(&self.ctx.state_dir, &self.ctx.profile) {
+            return;
+        }
+        let mains: Vec<PathBuf> = self.repos.iter().map(|r| self.main_of(r)).collect();
+        if let Err(e) = super::trust::seed_granted(
+            &self.ctx.claude_json,
+            &self.ctx.state_dir,
+            &self.ctx.profile,
+            &mains,
+        ) {
+            problems.push(format!("trust record: {e:#}"));
+        }
+    }
+
+    /// No pass has agreed on anything with the server yet.
+    fn fresh(&self) -> bool {
+        !self.state.seeded && self.state.files.is_empty()
+    }
+
     /// Whether the owner trusted repo `key` here, as a bundle file: trusted in `.claude.json`
     /// and not by the agent itself (no grant of ours is ever passed on as the owner's).
     fn read_trust(&self, key: &str) -> Result<Option<Local>> {
@@ -844,6 +868,10 @@ impl Engine {
             return Ok(None);
         };
         let main = self.main_of(repo);
+        // No record of the agent's own grants: nothing here can be told for the owner's.
+        if !super::trust::granted_known(&self.ctx.state_dir, &self.ctx.profile) && self.fresh() {
+            return Ok(None);
+        }
         let accepted = self
             .project_entry(&main)?
             .is_some_and(|e| e.get("hasTrustDialogAccepted") == Some(&Value::Bool(true)));

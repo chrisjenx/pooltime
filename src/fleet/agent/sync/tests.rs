@@ -2332,3 +2332,56 @@ fn a_repo_bound_name_given_back_takes_the_fleets_agreed_project_entry() {
     assert_eq!(seq_now(&f), seq);
     assert_eq!(json(&cj(0))["projects"][&lr]["mcpServers"]["db"], v2);
 }
+
+/// A fleet dir with no sync state and no record of the agent's grants (new, wiped or
+/// re-joined): trust found there is taken for the agent's own, never published as the owner's.
+/// Trust given afterwards is the owner's, and `pooltime agent trust` claims one back.
+#[test]
+fn trust_found_before_the_first_pass_without_a_record_is_never_published() {
+    let f = fx();
+    let cj = f.homes[0].join(".claude-personal/.claude.json");
+    let state = f.homes[0].join(".pooltime/fleet");
+    let key = |n: &str| format!("git__github.com__acme__{n}");
+    let (app, other) = (f.homes[0].join("git/app"), f.homes[0].join("git/other"));
+    for d in [&app, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    write(
+        &cj,
+        &serde_json::json!({"projects": {s(&app): {"hasTrustDialogAccepted": true}}}).to_string(),
+    );
+    let mut a = engine(&f, 0, true);
+    a.set_repo_places(vec![
+        RepoPlace {
+            path: app.clone(),
+            key: key("app"),
+        },
+        RepoPlace {
+            path: other.clone(),
+            key: key("other"),
+        },
+    ]);
+    pass(&f, &mut a);
+    let published = |f: &Fx, n: &str| {
+        f.store
+            .since("claude-personal", 0, 0)
+            .unwrap()
+            .files
+            .iter()
+            .any(|x| x.path == format!("repos/{}/{TRUST_FILE}", key(n)) && !x.deleted)
+    };
+    assert!(!published(&f, "app"));
+    assert!(super::super::trust::granted(&state, "claude-personal").contains(&s(&app)));
+    // Trusted by the owner after the first pass: published.
+    let mut v = json(&cj);
+    v["projects"][s(&other)] = serde_json::json!({"hasTrustDialogAccepted": true});
+    write(&cj, &v.to_string());
+    pass(&f, &mut a);
+    assert!(published(&f, "other"));
+    assert!(!published(&f, "app"));
+    // `pooltime agent trust app`: the owner's after all.
+    super::super::trust::disown(&state, "claude-personal", std::slice::from_ref(&app)).unwrap();
+    pass(&f, &mut a);
+    assert!(published(&f, "app"));
+}
