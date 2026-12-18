@@ -283,7 +283,13 @@ pub fn apply(
         .cloned()
         .collect();
     for n in &before.names {
-        if !exists || released.contains(n) || !wanted.iter().any(|w| &w.name == n) {
+        // A name with no `written` entry was saved before a write that never happened (a crash
+        // or a failed write): what is there is still the prior, not an owner's edit.
+        if !exists
+            || !before.written.contains_key(n)
+            || released.contains(n)
+            || !wanted.iter().any(|w| &w.name == n)
+        {
             continue;
         }
         if !ours(n, current.get(n)) {
@@ -321,11 +327,12 @@ pub fn apply(
         // New releases are saved only once the pass has written everything (below).
         released: before.released.clone(),
     };
+    // `written` changes only once the write has happened (below): an entry recorded before it
+    // would make a failed write look like the owner's edit on the next pass.
     for n in &names {
         if !during.names.contains(n) {
             during.names.push(n.clone());
         }
-        during.written.insert(n.clone(), expect(n));
     }
     if during != before {
         save(place.state_dir, place.profile, &during)?;
@@ -829,6 +836,51 @@ mod tests {
         .unwrap_err();
         assert!(!format!("{e:#}").contains("tok-1"));
         assert!(header_json("https://fleet.example.com", "tok-1", None).is_err());
+    }
+
+    /// The state saved before the write names a new server; if that write then fails, the next
+    /// pass brokers it instead of taking the prior entry for the owner's edit.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_never_releases_a_new_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let (cj, st, state) = (
+            home.join(".claude.json"),
+            home.join("settings.json"),
+            d.path().join("fleet"),
+        );
+        std::fs::write(
+            &cj,
+            r#"{"mcpServers":{"linear":{"type":"http","url":"https://mcp.linear.example/mcp"}}}"#,
+        )
+        .unwrap();
+        let p = place(&state, &cj, &st);
+        let wanted = [w("linear", "https://mcp.linear.example/mcp")];
+        // No temp file can be made beside .claude.json: the write fails after the pre-save.
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let r = apply(&p, SERVER, HELPER, &wanted, None);
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if r.is_ok() {
+            return; // running as root: permissions don't stop the write
+        }
+        assert_eq!(
+            read(&cj)["mcpServers"]["linear"]["url"],
+            "https://mcp.linear.example/mcp"
+        );
+
+        let a = apply(&p, SERVER, HELPER, &wanted, None).unwrap();
+        assert!(a.released.is_empty());
+        assert_eq!(a.names, vec!["linear"]);
+        assert!(is_broker_entry(&read(&cj)["mcpServers"]["linear"]));
+        // And the owner's entry is still what giving it back restores.
+        apply(&p, SERVER, HELPER, &[], None).unwrap();
+        assert_eq!(
+            read(&cj)["mcpServers"]["linear"]["url"],
+            "https://mcp.linear.example/mcp"
+        );
     }
 
     #[test]

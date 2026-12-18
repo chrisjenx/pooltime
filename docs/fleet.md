@@ -1854,7 +1854,8 @@ that way.
   sign a name the server already brokers in again, at the same URL (after `needs_login`):
   `pooltime agent mcp login linear` (the URL is the server's; `--client-id`, `--scope` and
   `--profile` as for `server mcp login`). So a machine token can't redirect a server, not even
-  by signing it out and in again.
+  by signing it out and in again. A sign-in completes only if the name still points where it did
+  when the sign-in started (else: start it again).
 - **Refresh.** An access token is refreshed a minute before it expires (or at half its lifetime,
   when that is shorter), or when the server refuses it, under one lock per server (plus a file
   lock, so a restart's overlapping process can't refresh at once). A refused refresh
