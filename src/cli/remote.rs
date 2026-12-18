@@ -37,8 +37,10 @@ pub enum RemoteAdminCmd {
     Disable,
     /// Whether remote admin is on, and who may use it.
     Status,
-    /// Write the key to standard output, for a pipe only (refused on a terminal):
-    /// `ssh pool-host pooltime remote-admin key | pooltime pool use-remote URL --key-file -`.
+    /// Write the key to standard output, for a pipe only (refused on a terminal). Prefer
+    /// `pooltime pool use-remote URL --ssh HOST` on the managing machine, which runs this over
+    /// SSH and never shows the key; over a plain `ssh` its output reaches your terminal unless
+    /// piped straight into `pool use-remote --key-file -`.
     Key,
 }
 
@@ -49,9 +51,22 @@ pub enum PoolCmd {
     UseRemote {
         /// The pool's root URL (http://pool-host:3460).
         url: String,
+        /// Fetch its remote admin key over SSH from this host (runs `pooltime remote-admin key`
+        /// there; the key never reaches the screen).
+        #[arg(long, value_name = "HOST", required_unless_present = "key_file")]
+        ssh: Option<String>,
+        /// With --ssh: the pooltime command on that host (when a non-interactive SSH session
+        /// does not have it on PATH).
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires = "ssh",
+            default_value = "pooltime"
+        )]
+        remote_bin: String,
         /// Read its remote admin key from the first line of this file (`-`: standard input).
-        #[arg(long, value_name = "PATH")]
-        key_file: PathBuf,
+        #[arg(long, value_name = "PATH", conflicts_with = "ssh")]
+        key_file: Option<PathBuf>,
         /// Save it even if the pool does not answer or refuses the key.
         #[arg(long)]
         no_check: bool,
@@ -79,8 +94,14 @@ pub async fn run_admin(paths: &Paths, cmd: RemoteAdminCmd) -> anyhow::Result<i32
             );
             println!(
                 "the key is FULL admin over this pool (accounts, sign-ins, weights, the dashboard): \
-                 keep it on machines you trust; it is in {} (0600)",
+                 keep it on machines you trust; it is in {} (0600). Dashboard sessions opened with \
+                 it end when it is rotated or remote admin is disabled",
                 remote_admin::host_path(paths).display()
+            );
+            println!(
+                "loopback is always trusted: anything on this machine that forwards connections \
+                 to the pool (a reverse proxy, an SSH or fleet tunnel) lets its clients past \
+                 --allow-from (they still need the key)"
             );
             let pool = Config::load(paths).unwrap_or_default();
             if pool.host.is_loopback() {
@@ -122,9 +143,8 @@ pub async fn run_admin(paths: &Paths, cmd: RemoteAdminCmd) -> anyhow::Result<i32
         RemoteAdminCmd::Key => {
             if std::io::stdout().is_terminal() {
                 bail!(
-                    "not printing the remote admin key to a terminal; pipe it to the managing \
-                     machine instead: `ssh <this-host> pooltime remote-admin key | pooltime pool \
-                     use-remote URL --key-file -`"
+                    "not printing the remote admin key to a terminal; on the managing machine run \
+                     `pooltime pool use-remote URL --ssh <this-host>` instead"
                 );
             }
             let cfg = remote_admin::load_host(paths)?.context(
@@ -140,11 +160,17 @@ pub async fn run_pool(paths: &Paths, cmd: PoolCmd) -> anyhow::Result<i32> {
     match cmd {
         PoolCmd::UseRemote {
             url,
+            ssh,
+            remote_bin,
             key_file,
             no_check,
         } => {
             let url = remote::normalize_url(&url)?;
-            let key = remote::read_key_file(&key_file)?;
+            let key = match (&ssh, &key_file) {
+                (Some(host), _) => key_over_ssh(host, &remote_bin).await?,
+                (None, Some(path)) => remote::read_key_file(path)?,
+                (None, None) => bail!("give --ssh HOST or --key-file PATH"),
+            };
             if !remote_admin::is_valid_key(&key) {
                 bail!(
                     "that is not a remote admin key (64 hex characters); on the pool's machine \
@@ -191,6 +217,36 @@ pub async fn run_pool(paths: &Paths, cmd: PoolCmd) -> anyhow::Result<i32> {
             Ok(0)
         }
     }
+}
+
+/// `ssh HOST <bin> remote-admin key`, its output captured (never shown): the first line.
+/// SSH's own prompts (host key, password) still reach the terminal through stderr and stdin.
+async fn key_over_ssh(host: &str, bin: &str) -> anyhow::Result<String> {
+    if host.starts_with('-') || host.chars().any(char::is_whitespace) {
+        bail!("{host:?} is not an SSH host");
+    }
+    let out = tokio::process::Command::new("ssh")
+        .arg("--")
+        .arg(host)
+        .arg(format!("{bin} remote-admin key"))
+        .stdin(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .await
+        .context("running ssh")?;
+    if !out.status.success() {
+        bail!(
+            "`ssh {host} {bin} remote-admin key` failed ({}): is remote admin enabled there              (`pooltime remote-admin enable`), and is pooltime on its PATH (else --remote-bin)?",
+            out.status
+        );
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let key = text.lines().next().unwrap_or_default().trim().to_string();
+    if key.is_empty() {
+        bail!("`ssh {host} {bin} remote-admin key` printed no key");
+    }
+    Ok(key)
 }
 
 /// The pool at `url` answers as a pooltime and takes `key` as its remote admin key.

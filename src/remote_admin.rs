@@ -19,7 +19,7 @@
 //!
 //! The key is compared in constant time ([`crate::server::auth::keys_match`]) and is never
 //! printed to a terminal, logged or put in a URL; `pooltime remote-admin key` writes it only to a
-//! pipe, for `ssh pool-host pooltime remote-admin key | pooltime pool use-remote URL --key-file -`.
+//! pipe, which `pooltime pool use-remote URL --ssh pool-host` reads over SSH.
 //! It travels as `Authorization: Bearer` over plain HTTP like the proxy key, so use it on a LAN
 //! or a tailnet you trust (a tailnet encrypts it).
 
@@ -128,7 +128,7 @@ pub fn load_host(paths: &Paths) -> anyhow::Result<Option<HostCfg>> {
     };
     if !is_valid_key(&cfg.key) {
         bail!(
-            "{} holds a malformed key; run `pooltime remote-admin enable --rotate`",
+            "{} holds a malformed key; run `pooltime remote-admin disable`, then `enable`",
             path.display()
         );
     }
@@ -166,7 +166,12 @@ pub fn enable(
         }
     }
     let _one = crate::config::config_write_lock();
-    let existing = load_host(paths).ok().flatten();
+    // An unreadable or malformed file is never taken for "none": that would silently replace
+    // the key or widen `allow_from`.
+    let existing = load_host(paths).context(
+        "not changed; fix the file, or turn remote admin off with `pooltime remote-admin disable` \
+         and enable it again",
+    )?;
     let (key, how) = match &existing {
         Some(c) if !rotate => (c.key.clone(), Enabled::Kept),
         Some(_) => (crate::util::random_hex(32), Enabled::Rotated),
@@ -215,18 +220,78 @@ pub fn forget_client(paths: &Paths) -> anyhow::Result<bool> {
 /// admin is on, `peer` is loopback or allowed, and the key matches (constant time). An unknown
 /// peer (an in-process call) is allowed only by `any`.
 pub fn accepts(paths: &Paths, presented: &str, peer: Option<IpAddr>) -> bool {
-    let cfg = match load_host(paths) {
-        Ok(Some(c)) => c,
-        Ok(None) => return false,
-        Err(e) => {
-            tracing::warn!(error = %format!("{e:#}"), "remote admin key not usable");
-            return false;
-        }
+    let Some(cfg) = load_host_quiet(paths) else {
+        return false;
     };
     if !source_allowed(&cfg.allow_from, peer) {
         return false;
     }
     crate::server::auth::keys_match(presented, &cfg.key)
+}
+
+/// [`load_host`] for the daemon: `None` when off or unusable. A malformed file is logged once
+/// per distinct problem, not on every request.
+pub fn load_host_quiet(paths: &Paths) -> Option<HostCfg> {
+    let path = host_path(paths);
+    match load_host(paths) {
+        Ok(c) => {
+            note_problem(&path, None);
+            c
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if note_problem(&path, Some(&msg)) {
+                tracing::warn!(error = %msg, "remote admin is off: remote-admin.toml is not usable");
+            }
+            None
+        }
+    }
+}
+
+/// Record the current problem with the file at `path` (`None`: it loads); whether it is new and
+/// so worth a log line.
+fn note_problem(path: &Path, problem: Option<&str>) -> bool {
+    use std::collections::HashMap;
+    static SEEN: std::sync::Mutex<Option<HashMap<PathBuf, String>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(HashMap::new);
+    match problem {
+        None => {
+            seen.remove(path);
+            false
+        }
+        Some(p) if seen.get(path).map(String::as_str) == Some(p) => false,
+        Some(p) => {
+            seen.insert(path.to_path_buf(), p.to_string());
+            true
+        }
+    }
+}
+
+/// Whether a request from `peer` may use this machine's own management credentials (`mgmt.key`
+/// or a dashboard session minted from it). From loopback, or in-process (`None`: a caller in
+/// this daemon that injected the key itself, like the fleet server's pool passthrough), always;
+/// from another machine only when remote admin is on and `allow_from` admits it. Cookies were
+/// never meant to be usable from the LAN, and a non-browser client can send any `Host`.
+pub fn local_credentials_allowed(paths: &Paths, peer: Option<IpAddr>) -> bool {
+    match peer.map(|p| p.to_canonical()) {
+        None => true,
+        Some(ip) if ip.is_loopback() => true,
+        Some(ip) => load_host_quiet(paths).is_some_and(|c| source_allowed(&c.allow_from, Some(ip))),
+    }
+}
+
+/// The dashboard session token a remote admin's one-time code opens: bound to both the pool's
+/// management key and the current remote admin key, so rotating or disabling remote admin ends
+/// every such session.
+pub fn remote_session_token(mgmt_key: &str, remote_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"pooltime-remote-session-v1\0");
+    h.update(mgmt_key.as_bytes());
+    h.update(b"\0");
+    h.update(remote_key.as_bytes());
+    hex::encode(h.finalize())
 }
 
 /// One `allow_from` rule.
@@ -432,6 +497,66 @@ mod tests {
         std::fs::write(host_path(&paths), "key = \"short\"\n").unwrap();
         assert!(load_host(&paths).is_err());
         assert!(!accepts(&paths, "short", ip("127.0.0.1")));
+        // `enable` refuses rather than replacing the key or widening `allow_from`.
+        let before = std::fs::read(host_path(&paths)).unwrap();
+        assert!(enable(&paths, None, false).is_err());
+        assert!(enable(&paths, Some(rules(&["any"])), true).is_err());
+        std::fs::write(host_path(&paths), "not toml [").unwrap();
+        assert!(enable(&paths, None, false).is_err());
+        std::fs::write(host_path(&paths), &before).unwrap();
+        assert_eq!(
+            std::fs::read(host_path(&paths)).unwrap(),
+            before,
+            "untouched"
+        );
+        // Turning it off and on again is the way out.
+        assert!(disable(&paths).unwrap());
+        assert!(enable(&paths, None, false).is_ok());
+    }
+
+    #[test]
+    fn a_malformed_file_is_reported_once_per_problem() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(HOST_FILE);
+        assert!(note_problem(&p, Some("bad key")), "first time");
+        assert!(!note_problem(&p, Some("bad key")), "not on every request");
+        assert!(note_problem(&p, Some("bad rule")), "a different problem");
+        assert!(!note_problem(&p, None));
+        assert!(
+            note_problem(&p, Some("bad rule")),
+            "again after it was fixed"
+        );
+        // Through the loader: the file stays unusable, nothing is accepted.
+        let paths = Paths::under(d.path());
+        std::fs::write(host_path(&paths), "key = \"short\"\n").unwrap();
+        assert!(load_host_quiet(&paths).is_none());
+        assert!(load_host_quiet(&paths).is_none());
+        assert!(!note_problem(
+            &host_path(&paths),
+            Some(&format!("{:#}", load_host(&paths).unwrap_err()))
+        ));
+    }
+
+    #[test]
+    fn local_credentials_from_another_machine_need_the_allow_list() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        // Loopback and in-process always; another machine never while remote admin is off.
+        assert!(local_credentials_allowed(&paths, ip("127.0.0.1")));
+        assert!(local_credentials_allowed(&paths, ip("::ffff:127.0.0.1")));
+        assert!(local_credentials_allowed(&paths, None));
+        assert!(!local_credentials_allowed(&paths, ip("192.168.1.9")));
+        enable(&paths, Some(rules(&["192.168.1.0/24"])), false).unwrap();
+        assert!(local_credentials_allowed(&paths, ip("192.168.1.9")));
+        assert!(!local_credentials_allowed(&paths, ip("10.0.0.9")));
+    }
+
+    #[test]
+    fn remote_sessions_are_bound_to_the_remote_key() {
+        let a = remote_session_token("m", "r1");
+        assert_ne!(a, remote_session_token("m", "r2"));
+        assert_ne!(a, remote_session_token("m2", "r1"));
+        assert_ne!(a, crate::server::mgmt::session_token("m"));
     }
 
     #[test]

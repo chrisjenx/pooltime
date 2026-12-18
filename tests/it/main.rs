@@ -37,6 +37,7 @@ mod models_route;
 mod plugin_cli;
 mod proxy_anthropic;
 mod proxy_openai;
+mod remote_admin;
 mod routing;
 mod routing_preview;
 mod service;

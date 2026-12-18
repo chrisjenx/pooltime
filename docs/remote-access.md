@@ -566,18 +566,27 @@ pooltime remote-admin status
 
 `--allow-from` takes `private` (the LAN ranges 10/8, 172.16/12, 192.168/16, link-local and IPv6
 unique-local), `tailnet` (Tailscale's 100.64.0.0/10 and its IPv6 prefix), addresses, networks and
-`any`. The default is `private,tailnet`; loopback (an SSH tunnel) is always allowed. The pool
-reads the file on each management call, so `enable`, `enable --rotate` and `disable` apply without
-a restart. The pool must listen where the other machine reaches it (`host = "0.0.0.0"` or its
+`any`. The default is `private,tailnet`; loopback (an SSH tunnel) is always allowed. That means
+anything on the pool's machine that forwards connections to the pool (a reverse proxy, an SSH or
+fleet tunnel, a TCP relay) makes `--allow-from` moot for its clients: they arrive from loopback.
+They still need the key. The pool reads the file on each management call, so `enable`,
+`enable --rotate` and `disable` apply without a restart; `enable` refuses to touch a file it
+cannot read (fix it, or `disable` and `enable` again), so it never replaces the key or widens
+`--allow-from` behind your back. The pool must listen where the other machine reaches it (`host = "0.0.0.0"` or its
 tailnet address, see [step 3](#3-the-pools-inference-on-the-tailnet-only-for-remote-machines)).
 
-On the machine to manage from, hand the key over through a pipe (it never appears on screen;
-`pooltime remote-admin key` refuses to write it to a terminal):
+On the machine to manage from, fetch the key over SSH (it never appears on screen):
 
 ```sh
-ssh mini-1 pooltime remote-admin key | pooltime pool use-remote http://mini-1:3460 --key-file -
+pooltime pool use-remote http://mini-1:3460 --ssh mini-1
 pooltime pool show                      # which pool management commands act on
 ```
+
+`--ssh` runs `pooltime remote-admin key` on that host and reads its output (`--remote-bin PATH`
+when a non-interactive SSH session has no `pooltime` on its `PATH`). `--key-file PATH` (`-`:
+standard input) reads it from a file instead. `pooltime remote-admin key` refuses to write the key
+to a terminal, but over a plain `ssh mini-1 pooltime remote-admin key` its output is a pipe and
+lands on your screen: only ever pipe it straight into `pooltime pool use-remote URL --key-file -`.
 
 `pool use-remote` checks that the pool answers and takes the key, then saves both in
 `~/.pooltime/remote-pool.toml` (0600). From then on, whenever no pool on this machine takes this
@@ -590,8 +599,25 @@ when a tunnel or relay listens here, and otherwise prints the `ssh -N -L` comman
 the pool's machine makes a new one (every managing machine must then run `pool use-remote` again).
 
 Commands that change something check first that the pool takes this machine's key, before they
-ask anything, and say how to fix it when it does not. `pooltime doctor` reports the remote pool
-this machine manages and whether it takes the key.
+ask anything, name the pool they act on in every question ("… from the pool at
+http://mini-1:3460?"), and say how to fix it when the key is refused. A pool here that does not
+answer the key check is retried once; if management then goes to the remote pool, the command
+says so. A broken `remote-pool.toml` is ignored with a warning (this machine's pool stays
+manageable). `pooltime doctor` reports the remote pool this machine manages and whether it takes
+the key.
+
+Dashboard sessions:
+
+- A one-time code minted with the remote key (`pooltime open` or `pooltime unlock` on the managing
+  machine) opens a **remote session**: its cookie is bound to the current remote key and counts
+  only from an address `--allow-from` admits. `enable --rotate` or `disable` ends every such
+  session at once.
+- This machine's own key and the sessions opened with it (`pooltime open` on the pool's machine)
+  count from loopback. From another machine they count only when remote admin is on and
+  `--allow-from` admits that address: a non-browser client can send any `Host`, and a pool bound
+  to `0.0.0.0` must not let a copied cookie manage it from the LAN.
+- A `/?code=` link is redeemed only on a navigation you started (typed, a bookmark, or opened by
+  `pooltime open`); another site's page can neither use nor burn the code.
 
 The key travels as `Authorization: Bearer` over plain HTTP, like the `proxy_key`: a tailnet
 encrypts it; on a LAN, anyone who can watch the traffic could read it. A browser cannot use it:

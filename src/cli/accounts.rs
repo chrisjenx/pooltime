@@ -291,7 +291,8 @@ pub async fn run(paths: &Paths, cmd: AccountsCmd) -> anyhow::Result<i32> {
             c.check_manage().await?;
             if !yes
                 && !client::confirm(&format!(
-                    "Remove account '{name}' and its saved credentials?"
+                    "Remove account '{name}' and its saved credentials from {}?",
+                    c.target()
                 ))
                 .await?
             {
@@ -480,6 +481,14 @@ enum Backend<'a> {
 }
 
 impl Backend<'_> {
+    /// The pool the sign-in saves into, for questions.
+    fn target(&self) -> String {
+        match self {
+            Backend::Daemon { client, .. } => client.target(),
+            Backend::Local { .. } => "this machine's pool (not running; saved on disk)".into(),
+        }
+    }
+
     async fn submit(&self, code: &str) -> Result<(), String> {
         match self {
             Backend::Daemon { client, signin } => client
@@ -646,7 +655,11 @@ async fn conclude(
         Outcome::NeedsBinding(got) => {
             println!("Signed in as {}.", email_of(&got));
             let yes = flags.yes
-                || client::confirm(&format!("Use this login for account '{name}'?")).await?;
+                || client::confirm(&format!(
+                    "Use this login for account '{name}' in {}?",
+                    backend.target()
+                ))
+                .await?;
             if !yes {
                 println!("Not saved.");
                 return Ok(false);

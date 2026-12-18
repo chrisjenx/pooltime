@@ -27,7 +27,9 @@ read-only page. A code works once, for 5 minutes; five wrong tries cancel it, an
 For a pool on another machine (`pooltime pool use-remote`), `pooltime open` prints
 `http://127.0.0.1:<port>/?code=<one-time code>` instead (the dashboard only answers a loopback
 `Host`, so it is reached through an SSH tunnel or relay on this machine; `open` prints the `ssh -N
--L` command when none listens), and `pooltime unlock` works there too. See
+-L` command when none listens), and `pooltime unlock` works there too. Such a session is bound to
+the remote admin key: rotating or disabling remote admin ends it. The pool's own sessions count
+only from loopback (or, with remote admin on, from addresses its allow list admits). See
 [Remote access](remote-access.md#manage-a-pool-on-another-machine).
 
 To end every dashboard session (e.g. on a shared machine), delete `~/.pooltime/run/mgmt.key` and

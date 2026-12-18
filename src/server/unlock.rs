@@ -28,6 +28,18 @@ struct Pending {
     code: String,
     expires: Instant,
     failures: u8,
+    by: MintedBy,
+}
+
+/// Whose credential minted a code: it opens the matching kind of dashboard session (a remote
+/// admin's ends when remote admin is rotated or turned off).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MintedBy {
+    /// This machine's management key or a dashboard session.
+    #[default]
+    Local,
+    /// The remote admin key.
+    Remote,
 }
 
 /// The live unlock code, if any.
@@ -39,6 +51,11 @@ pub struct UnlockCodes {
 impl UnlockCodes {
     /// A fresh code (replacing any live one), formatted `XXXX-XXXX`.
     pub fn mint(&self, now: Instant) -> String {
+        self.mint_by(now, MintedBy::Local)
+    }
+
+    /// [`Self::mint`], for `by`.
+    pub fn mint_by(&self, now: Instant, by: MintedBy) -> String {
         let mut rng = rand::rng();
         let code: String = (0..LEN)
             .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
@@ -48,6 +65,7 @@ impl UnlockCodes {
             code,
             expires: now + CODE_TTL,
             failures: 0,
+            by,
         });
         shown
     }
@@ -55,30 +73,34 @@ impl UnlockCodes {
     /// Whether `presented` is the live code. A match consumes it; an expired code is dropped;
     /// the [`MAX_FAILURES`]th wrong guess drops it too.
     pub fn redeem(&self, presented: &str, now: Instant) -> bool {
+        self.redeem_by(presented, now).is_some()
+    }
+
+    /// [`Self::redeem`], saying who minted the code.
+    pub fn redeem_by(&self, presented: &str, now: Instant) -> Option<MintedBy> {
         let given: String = presented
             .chars()
             .filter(|c| !c.is_whitespace() && *c != '-')
             .map(|c| c.to_ascii_uppercase())
             .collect();
         let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(p) = slot.as_mut() else {
-            return false;
-        };
+        let p = slot.as_mut()?;
         if now >= p.expires {
             *slot = None;
-            return false;
+            return None;
         }
         let ok =
             given.len() == p.code.len() && bool::from(given.as_bytes().ct_eq(p.code.as_bytes()));
         if ok {
+            let by = p.by;
             *slot = None;
-            return true;
+            return Some(by);
         }
         p.failures += 1;
         if p.failures >= MAX_FAILURES {
             *slot = None;
         }
-        false
+        None
     }
 }
 
@@ -141,6 +163,16 @@ mod tests {
         let u = UnlockCodes::default();
         assert!(!u.redeem("", Instant::now()));
         assert!(!u.redeem("ABCD-EFGH", Instant::now()));
+    }
+
+    #[test]
+    fn a_code_says_who_minted_it() {
+        let u = UnlockCodes::default();
+        let now = Instant::now();
+        let c = u.mint_by(now, MintedBy::Remote);
+        assert_eq!(u.redeem_by(&c, now), Some(MintedBy::Remote));
+        let c = u.mint(now);
+        assert_eq!(u.redeem_by(&c, now), Some(MintedBy::Local));
     }
 
     #[test]

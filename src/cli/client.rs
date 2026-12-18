@@ -42,6 +42,15 @@ pub struct Client {
     via: Option<Box<Via>>,
 }
 
+/// What this machine's own key did at the pool answering here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyCheck {
+    Works,
+    Refused,
+    /// No usable answer (timeout, connection error, 5xx).
+    Failed,
+}
+
 /// Where a pool not at [`Client::addr`] is.
 struct Via {
     /// The URL requests go under.
@@ -89,7 +98,11 @@ pub async fn locate(paths: &Paths) -> anyhow::Result<Located> {
 /// The pool management commands act on: this machine's, or (when none here takes this machine's
 /// key) the remote pool set up with `pooltime pool use-remote`. `None` when there is neither.
 pub async fn find_managed(paths: &Paths) -> anyhow::Result<Option<Client>> {
-    let remote = crate::remote_admin::load_client(paths)?;
+    // A broken `remote-pool.toml` must not stop managing a pool running here.
+    let remote = crate::remote_admin::load_client(paths).unwrap_or_else(|e| {
+        eprintln!("warning: {e:#}; ignoring the remote pool");
+        None
+    });
     let located = locate(paths).await?;
     let Some(cfg) = remote else {
         return match located {
@@ -104,10 +117,22 @@ pub async fn find_managed(paths: &Paths) -> anyhow::Result<Option<Client>> {
         };
     };
     if let Located::Daemon(local) = located {
-        // A pool here that takes this machine's key wins; one that does not is a relay or tunnel
-        // to the remote pool (or a pool of another POOLTIME_HOME).
-        if local.local_key_works().await {
-            return Ok(Some(local));
+        // A pool here that takes this machine's key wins; one that refuses it is a relay or
+        // tunnel to the remote pool (or a pool of another POOLTIME_HOME).
+        let mut check = local.local_key_check().await;
+        if check == KeyCheck::Failed {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            check = local.local_key_check().await;
+        }
+        match check {
+            KeyCheck::Works => return Ok(Some(local)),
+            KeyCheck::Refused => {}
+            // Never switch pools silently on a hiccup.
+            KeyCheck::Failed => eprintln!(
+                "note: the pool at {} did not answer the key check; using the pool at {}",
+                local.label(),
+                cfg.url
+            ),
         }
     }
     Ok(Some(Client::remote(&cfg.url, cfg.key)?))
@@ -142,14 +167,14 @@ pub fn remote_pool_in_use(paths: &Paths) -> Option<String> {
         .next()
 }
 
-/// The command that hands this machine the remote admin key of the pool at `url` (the key goes
-/// through the pipe, never onto the screen).
+/// The command that hands this machine the remote admin key of the pool at `url` (fetched over
+/// SSH, never shown on screen).
 pub fn use_remote_cmd(url: &str) -> String {
     let host = reqwest::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_else(|| "<pool-host>".into());
-    format!("ssh {host} pooltime remote-admin key | pooltime pool use-remote {url} --key-file -")
+    format!("pooltime pool use-remote {url} --ssh {host}")
 }
 
 /// How to set up managing the pool at `url` from this machine.
@@ -185,7 +210,7 @@ pub fn manage_hint(c: &Client, paths: Option<&Paths>) -> String {
     format!(
         "the pool at {} refused this machine's management key ({}): is it running with this \
          POOLTIME_HOME? If it runs on another machine, set up remote management: run `pooltime \
-         remote-admin enable` there, then here `pooltime pool use-remote URL --key-file -`",
+         remote-admin enable` there, then here `pooltime pool use-remote URL --ssh HOST`",
         c.addr,
         paths
             .map(|p| mgmt_key_path(p).display().to_string())
@@ -246,9 +271,9 @@ impl Client {
 
     /// Whether this machine's management key (`run/mgmt.key`) manages the pool answering here.
     /// A pool too old to say (no `GET /api/v1/session`) counts as yes.
-    async fn local_key_works(&self) -> bool {
+    async fn local_key_check(&self) -> KeyCheck {
         let Ok(key) = self.mgmt_key() else {
-            return false;
+            return KeyCheck::Refused;
         };
         let resp = self
             .http
@@ -258,8 +283,20 @@ impl Client {
             .send()
             .await;
         match resp.map(|r| r.status()) {
-            Ok(s) => s != reqwest::StatusCode::UNAUTHORIZED,
-            Err(_) => false,
+            Ok(reqwest::StatusCode::UNAUTHORIZED) => KeyCheck::Refused,
+            Ok(s) if s.is_server_error() => KeyCheck::Failed,
+            Ok(_) => KeyCheck::Works,
+            Err(_) => KeyCheck::Failed,
+        }
+    }
+
+    /// The pool this client acts on, for questions: "this machine's pool (127.0.0.1:3460)" or
+    /// "the pool at http://pool-host:3460".
+    pub fn target(&self) -> String {
+        if self.via.is_some() {
+            format!("the pool at {}", self.label())
+        } else {
+            format!("this machine's pool ({})", self.label())
         }
     }
 

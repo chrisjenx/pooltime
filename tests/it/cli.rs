@@ -924,7 +924,8 @@ fn a_pool_on_another_machine_is_managed_with_its_remote_admin_key() {
         .stderr(predicate::str::contains("remote-admin enable"));
     host.cli(&["remote-admin", "enable"])
         .success()
-        .stdout(predicate::str::contains("FULL admin"));
+        .stdout(predicate::str::contains("FULL admin"))
+        .stdout(predicate::str::contains("loopback is always trusted"));
     let key = remote_admin_key(&host);
     assert_eq!(key.len(), 64);
     host.cli(&["remote-admin", "status"])
@@ -1034,6 +1035,24 @@ fn a_pool_on_another_machine_is_managed_with_its_remote_admin_key() {
     assert_eq!(raw_get(host.port, session, &browser), 403);
     assert_eq!(raw_get(host.port, "/", &named), 403, "not the dashboard");
 
+    // Questions name the pool they act on.
+    let (ok, out, _) = cli_with_input(&laptop, &["accounts", "remove", "beta"], "n\n");
+    assert!(!ok);
+    assert!(
+        out.contains(&format!(
+            "Remove account 'beta' and its saved credentials from the pool at {url}?"
+        )),
+        "{out}"
+    );
+    let (_, out, _) = cli_with_input(&host, &["accounts", "remove", "beta"], "n\n");
+    assert!(
+        out.contains(&format!(
+            "from this machine's pool (127.0.0.1:{})?",
+            host.port
+        )),
+        "{out}"
+    );
+
     // A rotated key: refused before any question, with the way to fix it.
     host.cli(&["remote-admin", "enable", "--rotate"]).success();
     let (ok, out, err) = cli_with_input(&laptop, &["accounts", "remove", "beta"], "y\n");
@@ -1099,4 +1118,134 @@ fn a_pool_that_refuses_this_machines_key_fails_before_any_question() {
     std::fs::write(laptop.pt().join("run/mgmt.key"), "ab".repeat(32)).unwrap();
     let (ok, out, _) = cli_with_input(&laptop, &["accounts", "remove", "alpha"], "y\n");
     assert!(!ok && !out.contains("Remove account"), "{out}");
+}
+
+/// `pool use-remote --ssh HOST` fetches the key with `ssh HOST pooltime remote-admin key` and
+/// never shows it (a fake `ssh` stands in for the real one).
+#[test]
+fn use_remote_over_ssh_never_shows_the_key() {
+    let host = Home::new();
+    let _d = host.serve();
+    host.cli(&["remote-admin", "enable"]).success();
+    let key = remote_admin_key(&host);
+    let laptop = Home::new();
+    let bin = laptop.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let args = laptop.dir.path().join("ssh-args");
+    let script = bin.join("ssh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho {key}\n",
+            args.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let url = format!("http://127.0.0.1:{}", host.port);
+    let mut c = laptop.command(&["pool", "use-remote", &url, "--ssh", "pool-host"]);
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    c.env("PATH", path);
+    let a = procs::assert(&mut c).success();
+    let out = String::from_utf8_lossy(&a.get_output().stdout).into_owned();
+    let err = String::from_utf8_lossy(&a.get_output().stderr).into_owned();
+    assert!(!out.contains(&key) && !err.contains(&key), "{out}{err}");
+    assert_eq!(
+        std::fs::read_to_string(&args).unwrap(),
+        "--\npool-host\npooltime remote-admin key\n"
+    );
+    assert!(stdout_of(&laptop.cli(&["accounts", "list"]).success()).contains("no accounts"));
+    // An option-looking host is refused before anything runs.
+    laptop
+        .cli(&["pool", "use-remote", &url, "--ssh", "-oProxyCommand=x"])
+        .failure();
+    // Neither source: refused by the parser.
+    laptop.cli(&["pool", "use-remote", &url]).failure();
+}
+
+/// A broken `remote-pool.toml` never blocks managing the pool that runs here.
+#[test]
+fn a_broken_remote_pool_file_falls_back_to_this_machines_pool() {
+    let h = Home::new();
+    let _d = h.serve();
+    h.cli(&["accounts", "add", "alpha"]).success();
+    std::fs::write(
+        h.pt().join("remote-pool.toml"),
+        "url = \"x\"\nkey = \"short\"\n",
+    )
+    .unwrap();
+    let a = h.cli(&["accounts", "list"]).success();
+    assert!(stdout_of(&a).contains("alpha"));
+    let err = String::from_utf8_lossy(&a.get_output().stderr).into_owned();
+    assert!(err.contains("ignoring the remote pool"), "{err}");
+    assert!(!err.contains("short"), "never quotes the file: {err}");
+}
+
+/// A pool answering here that fails the key check (not a refusal) is retried, and the switch to
+/// the remote pool is said, not silent.
+#[test]
+fn a_failed_local_key_check_is_retried_and_the_switch_is_announced() {
+    let host = Home::new();
+    let _d = host.serve();
+    host.cli(&["remote-admin", "enable"]).success();
+    let key = remote_admin_key(&host);
+    // A "pool" here whose /health says pooltime and whose API fails with 500.
+    let fake = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fake_port = fake.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = hits.clone();
+    std::thread::spawn(move || {
+        for s in fake.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let (status, body) = if req.starts_with("GET /health") {
+                (
+                    "200 OK",
+                    r#"{"service":"pooltime","status":"ok","version":"0","accounts":0,"available":0}"#,
+                )
+            } else {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ("500 Internal Server Error", "{}")
+            };
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let laptop = Home::new();
+    std::fs::write(
+        laptop.pt().join("config.toml"),
+        format!("port = {fake_port}\n"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(laptop.pt().join("run")).unwrap();
+    std::fs::write(laptop.pt().join("run/mgmt.key"), "ab".repeat(32)).unwrap();
+    let url = format!("http://127.0.0.1:{}", host.port);
+    let (ok, _, err) = cli_with_input(
+        &laptop,
+        &["pool", "use-remote", &url, "--key-file", "-"],
+        &format!("{key}\n"),
+    );
+    assert!(ok, "{err}");
+    let a = laptop.cli(&["accounts", "list"]).success();
+    let err = String::from_utf8_lossy(&a.get_output().stderr).into_owned();
+    assert!(
+        err.contains(&format!(
+            "did not answer the key check; using the pool at {url}"
+        )),
+        "{err}"
+    );
+    assert!(
+        hits.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "retried once"
+    );
 }

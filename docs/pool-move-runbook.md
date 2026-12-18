@@ -322,7 +322,7 @@ their own. New joins get their own proxy key; an existing machine gets one by jo
   alerts, where each profile points, and the fleet agent and view.
 - Manage the pool from the laptop (once): on the host `pooltime remote-admin enable`, then on the
   laptop
-  `ssh pool-host pooltime remote-admin key | pooltime pool use-remote http://pool-host:3460 --key-file -`.
+  `pooltime pool use-remote http://pool-host:3460 --ssh pool-host`.
   The key is full admin, separate from the proxy key the minis hold, and never shown on screen
   ([details](remote-access.md#manage-a-pool-on-another-machine)). Then `pooltime status`,
   `pooltime accounts login <name>` (paste mode), `pooltime accounts remove`/`set`,

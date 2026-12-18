@@ -13,9 +13,12 @@
 //! read a response, and the Host/Origin guard refuses it before auth is even consulted.
 //!
 //! Wherever the key is accepted, the pool's remote admin key ([`crate::remote_admin`]) is too,
-//! when remote admin is on and the caller's address is in its `allow_from` ([`is_admin`]); it
-//! also passes the Host guard under any `Host` when no `Origin` is sent. It never opens a
-//! dashboard session by itself: `pooltime open` on the other machine mints a one-time code.
+//! when remote admin is on and the caller's address is in its `allow_from` ([`admin`]); it
+//! also passes the Host guard under any `Host` when no `Origin` is sent. A one-time code it
+//! mints opens a *remote* session, whose token is bound to the current remote key and which
+//! counts only from an allowed source: rotating or disabling remote admin ends it. This
+//! machine's own key and sessions count from loopback (or in-process); from another machine
+//! (a non-browser client can send any `Host`) only where `allow_from` admits it.
 //! `GET /api/v1/session` says whether the caller may manage (the CLI asks before prompting).
 //!
 //! The debugging views (`/requests`, `/timeline`, `/stats`, `/debug`) live in
@@ -147,7 +150,19 @@ pub fn session_cookie_header(key: &str) -> String {
     )
 }
 
-/// Whether the request carries the key (bearer) or the session cookie derived from it.
+/// The values of every `pooltime_mgmt` cookie the request sends.
+fn session_cookies(h: &HeaderMap) -> impl Iterator<Item = &str> {
+    h.get_all(COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .filter(|(name, _)| *name == SESSION_COOKIE)
+        .map(|(_, value)| value)
+}
+
+/// Whether the request carries the key (bearer) or the session cookie derived from it. Says
+/// nothing about where it came from: management checks use [`admin`].
 pub(crate) fn authorized(h: &HeaderMap, key: &str) -> bool {
     if key.is_empty() {
         return false; // never "open": an unset key authorizes nothing
@@ -156,18 +171,78 @@ pub(crate) fn authorized(h: &HeaderMap, key: &str) -> bool {
         return true;
     }
     let token = session_token(key);
-    h.get_all(COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .any(|(name, value)| name == SESSION_COOKIE && keys_match(value, &token))
+    session_cookies(h).any(|value| keys_match(value, &token))
 }
 
-/// Whether the request may manage the pool: [`authorized`] (this machine's key or a dashboard
-/// session), or the remote admin key from an allowed source ([`crate::remote_admin`]).
+/// Who may manage the pool, and by which credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admin {
+    /// This machine's management key, or a dashboard session minted from it.
+    Local,
+    /// The remote admin key, or a dashboard session a remote admin's one-time code opened.
+    Remote,
+}
+
+/// Whether the request may manage the pool:
+///
+/// - this machine's key or its dashboard session, from loopback or in-process, or from another
+///   machine only when remote admin is on and its `allow_from` admits it
+///   ([`crate::remote_admin::local_credentials_allowed`]);
+/// - the remote admin key, or a remote admin's session (bound to the current remote key), from a
+///   source `allow_from` admits. Rotating or disabling remote admin ends both.
+pub(crate) fn admin(app: &AppState, h: &HeaderMap, peer: Peer) -> Option<Admin> {
+    if authorized(h, &app.mgmt_key) {
+        return crate::remote_admin::local_credentials_allowed(&app.paths, peer.0)
+            .then_some(Admin::Local);
+    }
+    if app.mgmt_key.is_empty() {
+        return None;
+    }
+    let host = crate::remote_admin::load_host_quiet(&app.paths)?;
+    if !crate::remote_admin::source_allowed(&host.allow_from, peer.0) {
+        return None;
+    }
+    if bearer_of(h).is_some_and(|k| keys_match(k, &host.key)) {
+        return Some(Admin::Remote);
+    }
+    let token = crate::remote_admin::remote_session_token(&app.mgmt_key, &host.key);
+    session_cookies(h)
+        .any(|value| keys_match(value, &token))
+        .then_some(Admin::Remote)
+}
+
+/// [`admin`] as a yes or no.
 pub(crate) fn is_admin(app: &AppState, h: &HeaderMap, peer: Peer) -> bool {
-    authorized(h, &app.mgmt_key) || super::auth::remote_admin(app, h, peer)
+    admin(app, h, peer).is_some()
+}
+
+/// The `Set-Cookie` value for a session of `by`'s kind, if one may be opened for `peer` now: a
+/// local session only where local credentials count, a remote one only while remote admin is on
+/// and admits `peer` (its token is bound to the current remote key).
+pub(crate) fn session_cookie_for(
+    app: &AppState,
+    by: super::unlock::MintedBy,
+    peer: Peer,
+) -> Option<String> {
+    if app.mgmt_key.is_empty() {
+        return None;
+    }
+    match by {
+        super::unlock::MintedBy::Local => {
+            crate::remote_admin::local_credentials_allowed(&app.paths, peer.0)
+                .then(|| session_cookie_header(&app.mgmt_key))
+        }
+        super::unlock::MintedBy::Remote => {
+            let host = crate::remote_admin::load_host_quiet(&app.paths)?;
+            crate::remote_admin::source_allowed(&host.allow_from, peer.0).then(|| {
+                format!(
+                    "{SESSION_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; \
+                     Max-Age={SESSION_MAX_AGE_SECS}",
+                    crate::remote_admin::remote_session_token(&app.mgmt_key, &host.key)
+                )
+            })
+        }
+    }
 }
 
 /// The 401 every management check answers.
@@ -339,19 +414,27 @@ fn identity_json(i: &Identity) -> Value {
 
 // ---- session ---------------------------------------------------------------------------------
 
-async fn session(State(app): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
+async fn session(
+    State(app): State<Arc<AppState>>,
+    peer: Peer,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     let body = match read_object(&headers, body).await {
         Ok(b) => b,
         Err(r) => return r,
     };
     // Either the key itself (`pooltime open`) or a one-time code from `pooltime unlock`.
-    if let Some(code) = body.get("code").and_then(Value::as_str) {
-        if app.mgmt_key.is_empty() || !app.unlock.redeem(code, std::time::Instant::now()) {
-            return anthropic_error(
-                401,
-                "authentication_error",
-                "pooltime: invalid or expired unlock code (run `pooltime unlock` for a new one, or `pooltime open`)",
-            );
+    let by = if let Some(code) = body.get("code").and_then(Value::as_str) {
+        match app.unlock.redeem_by(code, std::time::Instant::now()) {
+            Some(by) if !app.mgmt_key.is_empty() => by,
+            _ => {
+                return anthropic_error(
+                    401,
+                    "authentication_error",
+                    "pooltime: invalid or expired unlock code (run `pooltime unlock` for a new one, or `pooltime open`)",
+                )
+            }
         }
     } else {
         let presented = body.get("k").and_then(Value::as_str).unwrap_or("");
@@ -362,9 +445,13 @@ async fn session(State(app): State<Arc<AppState>>, headers: HeaderMap, body: Bod
                 "pooltime: invalid management key",
             );
         }
-    }
+        super::unlock::MintedBy::Local
+    };
+    let Some(cookie) = session_cookie_for(&app, by, peer) else {
+        return mgmt_required();
+    };
     let mut r = ok(json!({ "ok": true }));
-    if let Ok(v) = HeaderValue::from_str(&session_cookie_header(&app.mgmt_key)) {
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
         r.headers_mut().insert(SET_COOKIE, v);
     }
     r
@@ -372,25 +459,36 @@ async fn session(State(app): State<Arc<AppState>>, headers: HeaderMap, body: Bod
 
 /// `GET /api/v1/session`: whether the caller may manage the pool (200 `{"ok":true,"via"}`, `via`
 /// being `local` for this machine's key or a dashboard session and `remote` for the remote admin
-/// key), else the usual 401. The CLI asks this before it prompts for anything.
+/// key or a remote admin's session), else the usual 401. The CLI asks this before it prompts
+/// for anything.
 async fn session_check(
     State(app): State<Arc<AppState>>,
     peer: Peer,
     headers: HeaderMap,
 ) -> Response {
-    if authorized(&headers, &app.mgmt_key) {
-        ok(json!({ "ok": true, "via": "local" }))
-    } else if super::auth::remote_admin(&app, &headers, peer) {
-        ok(json!({ "ok": true, "via": "remote" }))
-    } else {
-        mgmt_required()
+    match admin(&app, &headers, peer) {
+        Some(Admin::Local) => ok(json!({ "ok": true, "via": "local" })),
+        Some(Admin::Remote) => ok(json!({ "ok": true, "via": "remote" })),
+        None => mgmt_required(),
     }
 }
 
 /// `POST /api/v1/session/code` (key required): a one-time code that unlocks an open dashboard
 /// tab ([`super::unlock`]). The code goes to the caller only, never to a log.
-async fn session_code(State(app): State<Arc<AppState>>) -> Response {
-    let code = app.unlock.mint(std::time::Instant::now());
+///
+/// A code minted with the remote admin key opens a remote admin's session (see [`admin`]), never
+/// one that outlives remote admin.
+async fn session_code(
+    State(app): State<Arc<AppState>>,
+    peer: Peer,
+    headers: HeaderMap,
+) -> Response {
+    let by = match admin(&app, &headers, peer) {
+        Some(Admin::Local) => super::unlock::MintedBy::Local,
+        Some(Admin::Remote) => super::unlock::MintedBy::Remote,
+        None => return mgmt_required(),
+    };
+    let code = app.unlock.mint_by(std::time::Instant::now(), by);
     ok(json!({
         "code": code,
         "expires_in_secs": super::unlock::CODE_TTL.as_secs(),
