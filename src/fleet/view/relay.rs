@@ -171,27 +171,31 @@ pub fn ssh_target_ok(target: &str) -> bool {
 /// so opening a session skips the ssh handshake. Empty when the socket folder can't be made
 /// private, which falls back to a fresh connection each time.
 pub fn ssh_mux_opts() -> Vec<String> {
-    static OPTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    OPTS.get_or_init(|| {
-        // Short and fixed: a control socket's path must fit in 104 bytes.
-        let dir = PathBuf::from(format!("/tmp/pooltime-ssh-{}", crate::fsutil::uid()));
-        if !crate::fsutil::ensure_private_dir(&dir) {
-            return Vec::new();
-        }
-        // Keepalives: a connection lost to sleep or a network change is noticed in about
-        // 20 s, ending everything on it (spares included) instead of hanging for hours.
-        [
-            "ControlMaster=auto".to_string(),
-            format!("ControlPath={}/%C", dir.display()),
-            "ControlPersist=10m".into(),
-            "ServerAliveInterval=10".into(),
-            "ServerAliveCountMax=2".into(),
-        ]
-        .into_iter()
-        .flat_map(|o| ["-o".to_string(), o])
-        .collect()
-    })
-    .clone()
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    // Short and fixed: a control socket's path must fit in 104 bytes.
+    let dir =
+        DIR.get_or_init(|| PathBuf::from(format!("/tmp/pooltime-ssh-{}", crate::fsutil::uid())));
+    mux_opts_in(dir)
+}
+
+/// [`ssh_mux_opts`] with the sockets in `dir`, made again (private) when it is gone: the
+/// system's temp cleanup may remove it while a view runs.
+fn mux_opts_in(dir: &Path) -> Vec<String> {
+    if !crate::fsutil::ensure_private_dir(dir) {
+        return Vec::new();
+    }
+    // Keepalives: a connection lost to sleep or a network change is noticed in about
+    // 20 s, ending everything on it (spares included) instead of hanging for hours.
+    [
+        "ControlMaster=auto".to_string(),
+        format!("ControlPath={}/%C", dir.display()),
+        "ControlPersist=10m".into(),
+        "ServerAliveInterval=10".into(),
+        "ServerAliveCountMax=2".into(),
+    ]
+    .into_iter()
+    .flat_map(|o| ["-o".to_string(), o])
+    .collect()
 }
 
 /// Open the shared ssh connection to `target` in the background, so the first attach there is
@@ -1397,10 +1401,7 @@ fn pump(
         if fds[1].revents != 0 {
             let n = match read_fd(m, &mut buf) {
                 Ok(n) if n > 0 => n,
-                _ => {
-                    out.flush_word(None)?;
-                    return Ok((End::Exited(last_line(screen.screen())), false));
-                }
+                _ => return Ok((End::Exited(last_line(screen.screen())), false)),
             };
             let data = &buf[..n];
             out.cap.child(data);
@@ -1709,12 +1710,15 @@ impl Shown {
         if buf.len() - whole <= CARRY_MAX {
             self.carry = buf.split_off(whole);
         }
-        self.word_since = None;
+        // A word still growing keeps the time it was first held: output that dribbles in
+        // without a space waits [`WORD_WAIT`] at most, not until it stops.
+        let held = self.word_since.take();
         if self.carry.is_empty() && self.links.is_some() {
             let word = tail_len(&buf);
             if word > 0 {
+                let growing = held.is_some() && word == buf.len();
                 self.carry = buf.split_off(buf.len() - word);
-                self.word_since = Some(Instant::now());
+                self.word_since = Some(held.filter(|_| growing).unwrap_or_else(Instant::now));
             }
         }
         self.show(buf)
@@ -1753,6 +1757,13 @@ impl Shown {
             return Ok(());
         }
         write_all_fd(self.fd, &shown)
+    }
+}
+
+impl Drop for Shown {
+    /// However the relay ends (the child leaving, a detach, `←`), a word held back is shown.
+    fn drop(&mut self) {
+        let _ = self.flush_word(None);
     }
 }
 
@@ -3067,7 +3078,7 @@ mod tests {
         assert!(out.word_due().is_some());
         out.pass(b"tes.md and \x1b]8;id=1;docs/").unwrap();
         out.pass(b"x.md\x07x\x1b]8;;\x07 then ").unwrap();
-        out.pass(b"to\x1b[3Gsummary").unwrap();
+        out.pass(b"to\x1b[3Gsummary.m").unwrap();
         out.flush_word(Some(Instant::now())).unwrap();
         assert!(out.word_due().is_some(), "not yet due");
         out.flush_word(Some(Instant::now() + WORD_WAIT)).unwrap();
@@ -3078,7 +3089,7 @@ mod tests {
             String::from_utf8(read_all(p.r)).unwrap(),
             "see \x1b]8;;http://127.0.0.1:9/t/mini/s/Users/me/notes.md\x1b\\/Users/me/notes.md\
              \x1b]8;;\x1b\\ and \x1b]8;id=1;http://127.0.0.1:9/t/mini/s/Users/me/app/docs/x.md\x07x\
-             \x1b]8;;\x07 then to\x1b[3Gsummary"
+             \x1b]8;;\x07 then to\x1b[3Gsummary.m"
         );
 
         let p = pipe();
@@ -3094,6 +3105,72 @@ mod tests {
             raw.to_vec(),
             "a local session's links stay as they are"
         );
+    }
+
+    /// Output that dribbles in without a space is held [`WORD_WAIT`] from its first byte, not
+    /// from its latest.
+    #[test]
+    fn a_word_that_keeps_growing_is_not_held_longer() {
+        let p = pipe();
+        let target = Target {
+            base: Some("http://127.0.0.1:9/t/mini/s".into()),
+            cwd: "/Users/me/app".into(),
+        };
+        let mut out = Shown::new(p.w.as_raw_fd(), None, Some(&target));
+        out.pass(b"progress .").unwrap();
+        let first = out.word_due().unwrap();
+        out.pass(b"..").unwrap();
+        assert_eq!(out.word_due(), Some(first), "still growing: same deadline");
+        out.pass(b" a.b").unwrap();
+        assert!(out.word_due().unwrap() >= first, "a new word: held anew");
+        drop(out);
+        drop(p.w);
+        assert_eq!(
+            read_all(p.r),
+            b"progress ... a.b",
+            "the drop shows what was held"
+        );
+    }
+
+    /// End to end through a PTY: a path the child prints and then stops on is shown within a
+    /// moment, with nothing more from the child or the user.
+    #[test]
+    fn a_held_word_reaches_the_terminal_without_more_output() {
+        let target = Target {
+            base: Some("http://127.0.0.1:9/t/mini/s".into()),
+            cwd: "/Users/me/app".into(),
+        };
+        let script = "printf 'go\\n'; sleep 0.3; printf 'see /Users/x/no'; sleep 5";
+        let ((in_r, in_w), (out_r, out_w)) = (cloexec_pipe().unwrap(), cloexec_pipe().unwrap());
+        let (i, o) = (in_r.as_raw_fd(), out_w.as_raw_fd());
+        let h = std::thread::spawn(move || {
+            run_pty(&sh(script), None, plain_io(i, o), false, Some(&target))
+        });
+        read_until(out_r.as_raw_fd(), "go");
+        let t = Instant::now();
+        let got = read_until(out_r.as_raw_fd(), "/Users/x/no");
+        assert!(got.contains("see /Users/x/no"), "{got:?}");
+        let took = t.elapsed();
+        assert!(
+            took < Duration::from_millis(300) + Duration::from_millis(400),
+            "shown after {took:?}"
+        );
+        drop(in_w);
+        let _ = joined(h);
+    }
+
+    /// The ssh socket folder is made again when it disappears under a running view.
+    #[test]
+    fn the_ssh_socket_folder_is_made_again_when_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("mux");
+        let opts = mux_opts_in(&dir);
+        assert!(opts.contains(&format!("ControlPath={}/%C", dir.display())));
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(mux_opts_in(&dir), opts);
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

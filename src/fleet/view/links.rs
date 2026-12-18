@@ -292,11 +292,14 @@ fn content_type(path: &str, bytes: &[u8]) -> &'static str {
 /// `file://` hyperlinks and hyperlinks to relative or absolute paths are pointed at it, and file
 /// paths in the text become hyperlinks to it. Escape sequences other than those links, and the
 /// text of existing links, stay as they are. Whether a link is open carries over from one read
-/// to the next; a caller holds back an unfinished escape sequence and the word at the end of a
-/// read ([`tail_len`]), so neither is cut in two.
+/// to the next, and so does whether the last read ended between words; a caller holds back an
+/// unfinished escape sequence and the word at the end of a read ([`tail_len`]), so neither is
+/// cut in two.
 pub struct Rewrite {
     target: Target,
     in_link: bool,
+    /// The last read ended where a word may start (a space, an escape sequence, nothing yet).
+    word_start: bool,
 }
 
 impl Rewrite {
@@ -304,13 +307,18 @@ impl Rewrite {
         Rewrite {
             target,
             in_link: false,
+            word_start: true,
         }
     }
 
     pub fn apply(&mut self, out: &[u8]) -> Vec<u8> {
+        if out.is_empty() {
+            return Vec::new();
+        }
         let mut res = Vec::with_capacity(out.len());
-        // Just past an escape sequence (a colour change or a cursor move before a path, say).
-        let mut after_escape = false;
+        // Just past an escape sequence (a colour change or a cursor move before a path, say),
+        // or where the last read left off between words.
+        let mut after_escape = self.word_start;
         let mut i = 0;
         while i < out.len() {
             if out[i] == 0x1b {
@@ -356,6 +364,7 @@ impl Rewrite {
             i += 1;
             after_escape = false;
         }
+        self.word_start = after_escape || out.last().is_some_and(|&b| before_word(b));
         res
     }
 }
@@ -367,7 +376,7 @@ pub fn refs(text: &str, target: &Target) -> Vec<(usize, usize, String)> {
     let mut found = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        if starts_ref(b, i, false) {
+        if starts_ref(b, i, i == 0) {
             if let Some(f) = file_ref(&b[i..], &target.cwd) {
                 let shown = text.get(i..i + f.len).unwrap_or("");
                 if !shown.is_empty() && !shown.chars().any(char::is_control) {
@@ -386,7 +395,9 @@ pub fn refs(text: &str, target: &Target) -> Vec<(usize, usize, String)> {
 
 /// Length of the word at the end of `out` that a reference could still be growing into (the
 /// next read may finish `/Users/me/no` as `/Users/me/notes.md`): from the last space, quote,
-/// bracket or escape sequence to the end. 0 when there is none, or it is too long to hold back.
+/// bracket or escape sequence to the end. 0 when there is none, it has no `/` or `.` yet (so
+/// typed text isn't held back; a name cut before its dot then is not linked, see
+/// [`Rewrite`]), or it is too long to hold back.
 pub fn tail_len(out: &[u8]) -> usize {
     let mut start = 0;
     let mut i = 0;
@@ -401,36 +412,17 @@ pub fn tail_len(out: &[u8]) -> usize {
         }
         i += 1;
     }
-    match out.len() - start {
-        n if n > TAIL_MAX => 0,
-        n => n,
+    let word = &out[start..];
+    if word.len() > TAIL_MAX || !word.iter().any(|&b| b == b'/' || b == b'.') {
+        return 0;
     }
+    word.len()
 }
 
-/// End (exclusive) of the escape sequence at `i`: CSI to its final byte, OSC/DCS to BEL or ST,
-/// anything else two bytes. An unfinished sequence runs to the end of `out`.
+/// End (exclusive) of the escape sequence at `i`, as the relay judges it
+/// ([`super::escapes::seq_end`]); an unfinished sequence runs to the end of `out`.
 fn escape_end(out: &[u8], i: usize) -> usize {
-    match out.get(i + 1) {
-        Some(b'[') => out[i + 2..]
-            .iter()
-            .position(|b| (0x40..=0x7e).contains(b))
-            .map_or(out.len(), |p| i + 3 + p),
-        Some(b']' | b'P' | b'_') => {
-            let mut j = i + 2;
-            while j < out.len() {
-                if out[j] == 0x07 {
-                    return j + 1;
-                }
-                if out[j] == 0x1b && out.get(j + 1) == Some(&b'\\') {
-                    return j + 2;
-                }
-                j += 1;
-            }
-            out.len()
-        }
-        Some(_) => i + 2,
-        None => out.len(),
-    }
+    super::escapes::seq_end(out, i).unwrap_or(out.len())
 }
 
 fn terminator_len(seq: &[u8]) -> usize {
@@ -548,14 +540,18 @@ fn is_stop(b: u8) -> bool {
         )
 }
 
-/// Whether a reference may start at `i`: at a word's start, and looking like a path.
-fn starts_ref(out: &[u8], i: usize, after_escape: bool) -> bool {
-    let before_ok = i == 0
-        || after_escape
-        || matches!(
-            out[i - 1],
-            b' ' | b'\t' | b'(' | b'[' | b'`' | b'"' | b'\'' | b'\n' | b'\r' | b':' | b'='
-        );
+/// Whether a word may start right after `b`.
+fn before_word(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'(' | b'[' | b'`' | b'"' | b'\'' | b'\n' | b'\r' | b':' | b'='
+    )
+}
+
+/// Whether a reference may start at `i`: at a word's start (`word_start`: `i` is just past an
+/// escape sequence, or at the start of text that begins between words), looking like a path.
+fn starts_ref(out: &[u8], i: usize, word_start: bool) -> bool {
+    let before_ok = word_start || (i > 0 && before_word(out[i - 1]));
     let s = &out[i..];
     before_ok
         && (PATH_STARTS.iter().any(|p| s.starts_with(p.as_bytes()))
@@ -856,6 +852,18 @@ mod tests {
     }
 
     #[test]
+    fn escape_sequences_end_where_the_relay_says() {
+        // A charset choice (nF) is three bytes, so the path after it starts a word.
+        assert_eq!(
+            rw("\x1b(B/tmp/x.png"),
+            format!("\x1b(B{}", link(&at("/tmp/x.png"), "/tmp/x.png"))
+        );
+        // BEL ends an OSC only: a DCS runs on to its ST, path and all.
+        let dcs = "\x1bPq\x07 /tmp/x.png\x1b\\";
+        assert_eq!(rw(dcs), dcs);
+    }
+
+    #[test]
     fn text_inside_a_link_stays_plain_across_reads() {
         let mut r = Rewrite::new(target());
         let a = r.apply(b"\x1b]8;;https://example.com\x1b\\see ");
@@ -872,7 +880,8 @@ mod tests {
     }
 
     /// A read can end anywhere; what is held back ([`tail_len`]) and put in front of the next
-    /// read gives the same output as one read, for every split.
+    /// read gives the same output as one read, for every split, except a word cut before its
+    /// first `/` or `.` (not held back): that reference stays plain text, never a wrong link.
     #[test]
     fn a_reference_or_sequence_split_between_reads_is_rewritten_whole() {
         let whole = "\x1b[1mWrote\x1b[22m to /Users/me/app/out/compare.html and \
@@ -898,8 +907,68 @@ mod tests {
                 shown.extend(r.apply(&buf));
             }
             shown.extend(r.apply(&carry));
-            assert_eq!(String::from_utf8(shown).unwrap(), one, "cut at {cut}");
+            let shown = String::from_utf8(shown).unwrap();
+            let cut_word = |w: &str| {
+                let at = whole.find(w).unwrap();
+                let sep = at + w.find(['/', '.']).unwrap();
+                (at + 1..=sep).contains(&cut)
+            };
+            if ["docs/notes.md", "compare.html", "/Users/me"]
+                .iter()
+                .any(|w| cut_word(w))
+                && shown != one
+            {
+                assert_eq!(plain(&shown), plain(&one), "cut at {cut}");
+                for url in urls(&shown) {
+                    assert!(urls(&one).contains(&url), "cut at {cut}: {url}");
+                }
+            } else {
+                assert_eq!(shown, one, "cut at {cut}");
+            }
         }
+    }
+
+    /// `s` without its OSC 8 sequences.
+    fn plain(s: &str) -> String {
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(at) = rest.find("\x1b]8;") {
+            out.push_str(&rest[..at]);
+            let after = &rest[at..];
+            let end = [
+                after.find('\x07').map(|e| e + 1),
+                after.find("\x1b\\").map(|e| e + 2),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap();
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn urls(s: &str) -> Vec<String> {
+        s.split("\x1b]8;")
+            .skip(1)
+            .filter_map(|p| {
+                let p = &p[p.find(';')? + 1..];
+                let end = p.find(['\x07', '\x1b'])?;
+                Some(p[..end].to_owned()).filter(|u| !u.is_empty())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_word_cut_before_a_read_ends_starts_no_reference() {
+        let mut r = Rewrite::new(target());
+        let a = String::from_utf8(r.apply(b"see profile-comp")).unwrap();
+        let b = String::from_utf8(r.apply(b"are.html, then ")).unwrap();
+        let c = String::from_utf8(r.apply(b"notes.md")).unwrap();
+        assert_eq!(a, "see profile-comp");
+        assert_eq!(b, "are.html, then ", "no link to a wrong `are.html`");
+        assert_eq!(c, link(&at("/Users/me/app/notes.md"), "notes.md"));
     }
 
     #[test]
@@ -907,8 +976,10 @@ mod tests {
         assert_eq!(tail_len(b"see /Users/me/no"), "/Users/me/no".len());
         assert_eq!(tail_len(b"done\r\n"), 0);
         assert_eq!(tail_len(b"x\x1b[1m"), 0, "never part of an escape sequence");
-        assert_eq!(tail_len(b"\x1b[1mab"), 2);
-        assert_eq!(tail_len(&[b'a'; TAIL_MAX + 1]), 0, "too long to hold");
+        assert_eq!(tail_len(b"\x1b[1ma.b"), 3);
+        assert_eq!(tail_len(b"\x1b(Ba.b"), 3, "an nF escape is whole");
+        assert_eq!(tail_len(b"typing a word"), 0, "nothing like a path yet");
+        assert_eq!(tail_len(&[b'/'; TAIL_MAX + 1]), 0, "too long to hold");
     }
 
     #[test]

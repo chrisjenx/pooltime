@@ -2980,7 +2980,8 @@ mod tests {
     fn files_the_peek_box_names_are_links_to_where_the_session_is() {
         let (mut a, now) = (app(), Instant::now());
         a.links = Some("http://127.0.0.1:9/tok".into());
-        let text = "wrote `docs/summary.md:3` and /tmp/x.png";
+        // The `:3` is drawn plain: the link paints only the code span, yet opens line 3.
+        let text = "wrote `docs/summary.md`:3 and /tmp/x.png";
         for s in &mut a.snap.sessions {
             s.info.needs = Some(text.into());
             s.info.detail = Some(text.into());
@@ -2999,7 +3000,7 @@ mod tests {
             urls(&a),
             vec![
                 (
-                    "docs/summary.md:3".into(),
+                    "docs/summary.md".into(),
                     "file:///Users/me/app/docs/summary.md".into(),
                     true
                 ),
@@ -3014,7 +3015,7 @@ mod tests {
             urls(&a),
             vec![
                 (
-                    "docs/summary.md:3".into(),
+                    "docs/summary.md".into(),
                     format!(
                         "http://127.0.0.1:9/tok/b/{sel}/Users/me/app/docs/summary.md?line=3#L3"
                     ),
@@ -3035,6 +3036,13 @@ mod tests {
             Pointer::Link(l.url.clone()),
             "a click opens it"
         );
+        // A name too long for the box is cut onto the next line: neither part is linked.
+        let long = format!("see /tmp/{}.md", "a".repeat(400));
+        for s in &mut a.snap.sessions {
+            s.info.needs = Some(long.clone());
+            s.info.detail = Some(long.clone());
+        }
+        assert!(urls(&a).is_empty(), "{:?}", urls(&a));
         a.links = None;
         assert!(urls(&a).is_empty(), "no link server, no remote links");
     }

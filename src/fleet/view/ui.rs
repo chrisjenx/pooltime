@@ -319,32 +319,41 @@ pub fn safe_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// The files `line` names, as links, the line being drawn at `x`, `y`.
-fn file_links(line: &Line, target: &super::links::Target, x: u16, y: u16) -> Vec<Link> {
+/// The files `line` names, as links, the line being drawn at `x`, `y`. `cut_before` and
+/// `cut_after`: a word too long for the box runs on from the line before or into the next one
+/// (it was cut to fit), so a reference touching that edge is only part of one and not linked.
+fn file_links(
+    line: &Line,
+    target: &super::links::Target,
+    (x, y): (u16, u16),
+    (cut_before, cut_after): (bool, bool),
+) -> Vec<Link> {
     let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
     super::links::refs(&plain, target)
         .into_iter()
+        .filter(|&(at, len, _)| !(cut_before && at == 0) && !(cut_after && at + len == plain.len()))
         .map(|(at, len, url)| {
-            // The span the reference starts in gives its look.
+            // Painted over in the look of the span it starts in, and only that far (a `:LINE`
+            // drawn otherwise keeps its look; it still opens the line).
             let mut start = 0;
-            let style = line
+            let (style, end) = line
                 .spans
                 .iter()
-                .find(|s| {
+                .find_map(|s| {
                     start += s.content.len();
-                    start > at
+                    (start > at).then_some((s.style, start))
                 })
-                .map(|s| s.style)
                 .unwrap_or_default();
             Link {
                 x: x + Span::raw(&plain[..at]).width() as u16,
                 y,
-                text: plain[at..at + len].to_owned(),
+                text: plain[at..(at + len).min(end.max(at))].to_owned(),
                 url,
                 fg: style.fg,
                 bold: style.add_modifier.contains(Modifier::BOLD),
             }
         })
+        .filter(|l| !l.text.is_empty())
         .collect()
 }
 
@@ -1325,9 +1334,16 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
             }
             // Files it names open from wherever the session is ([`super::links`]).
             if let Some(target) = app.link_target(s) {
+                let full = |l: &Line| l.width() >= text.width as usize;
                 for (i, line) in body.iter().enumerate().take(text.height as usize) {
-                    hit.links
-                        .extend(file_links(line, &target, text.x, text.y + i as u16));
+                    let cut_before = i > 0 && full(&body[i - 1]);
+                    let cut_after = body.get(i + 1).is_some() && full(line);
+                    hit.links.extend(file_links(
+                        line,
+                        &target,
+                        (text.x, text.y + i as u16),
+                        (cut_before, cut_after),
+                    ));
                 }
             }
         }
