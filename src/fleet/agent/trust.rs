@@ -150,7 +150,7 @@ pub fn configured_repos(cfg: &AgentConfig) -> Vec<PathBuf> {
     for p in cfg.repos.values() {
         let p = super::config::expand_home(p);
         if p.is_dir() {
-            let m = super::sync::main_root(&p);
+            let m = super::sync::main_root(&p, None);
             if !out.contains(&m) {
                 out.push(m);
             }

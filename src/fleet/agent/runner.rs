@@ -967,6 +967,9 @@ async fn deliver_broker(
         let agreed = sync_on
             .then(|| super::sync::agreed_mcp_servers(&state_dir, &profile, &home))
             .flatten();
+        let agreed_project = |path: &str| {
+            super::sync::agreed_project_servers(&state_dir, &profile, &home, Path::new(path))
+        };
         let first = super::mcp::brokered_here(&state_dir, &profile);
         let place = super::mcp::Place {
             claude_json: &cj,
@@ -980,10 +983,10 @@ async fn deliver_broker(
             &helper,
             &wanted,
             &repo_wanted,
-            // Project entries' agreed copies: wired once config sync shares them.
+            // A repo's local scope as config sync last agreed on it (none while sync is off).
             super::mcp::Agreed {
                 user: agreed.as_ref(),
-                projects: None,
+                projects: sync_on.then_some(&agreed_project),
             },
         );
         // A newly brokered URL no installed plugin uses: its deny entry may miss the server meant.
@@ -1046,10 +1049,15 @@ async fn install_missing_plugins(
                 .into_iter()
                 .map(|id| (id, None))
                 .collect();
-        // As Claude Code keys them (the main checkout's root), each once.
+        // As Claude Code keys them (the main checkout's root), each once; only folders with
+        // project settings at all (that takes git, once per folder).
         let mut mains: Vec<PathBuf> = Vec::new();
-        for f in folders.iter().filter(|f| f.is_dir()) {
-            let m = super::sync::main_root(f);
+        let has_settings = |f: &&PathBuf| {
+            f.join(".claude/settings.json").is_file()
+                || f.join(".claude/settings.local.json").is_file()
+        };
+        for f in folders.iter().filter(has_settings) {
+            let m = super::sync::main_root(f, None);
             if !mains.contains(&m) {
                 mains.push(m);
             }

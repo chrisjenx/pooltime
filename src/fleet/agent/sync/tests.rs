@@ -2233,3 +2233,102 @@ fn a_second_machine_turning_repo_permissions_on_adds_its_rules_to_the_first_ones
     pass(&f, &mut b);
     assert_eq!(seq_now(&f), seq);
 }
+
+/// The broker gives a repo-bound name back with the fleet's agreed entry of the repo's local
+/// scope, not the stale one it held before being brokered.
+#[test]
+fn a_repo_bound_name_given_back_takes_the_fleets_agreed_project_entry() {
+    use super::super::mcp;
+    let f = fx();
+    let cj = |i: usize| f.homes[i].join(".claude-personal/.claude.json");
+    let lap_repo = f.homes[0].join("git/app");
+    let mini_repo = f.homes[1].join("git/app");
+    for d in [&lap_repo, &mini_repo] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let (lr, mr) = (
+        lap_repo.to_string_lossy().into_owned(),
+        mini_repo.to_string_lossy().into_owned(),
+    );
+    let v1 = serde_json::json!({"type": "http", "url": "https://db.example.com/mcp"});
+    let v2 = serde_json::json!({"type": "http", "url": "https://db.example.com/mcp/v2"});
+    write(
+        &cj(0),
+        &serde_json::json!({"projects": {&lr: {"mcpServers": {"db": v1}}}}).to_string(),
+    );
+    write(&cj(1), "{}");
+    let key = "git__github.com__acme__app".to_owned();
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    a.set_repo_places(vec![RepoPlace {
+        path: lap_repo.clone(),
+        key: key.clone(),
+    }]);
+    b.set_repo_places(vec![RepoPlace {
+        path: mini_repo.clone(),
+        key: key.clone(),
+    }]);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert_eq!(json(&cj(1))["projects"][&mr]["mcpServers"]["db"], v1);
+
+    // The mini brokers `db` for the repo: its entry points at the fleet server.
+    let state = f.homes[1].join(".pooltime/fleet");
+    let broker_settings = f.root.join("broker-settings.json");
+    let place = mcp::Place {
+        claude_json: &cj(1),
+        settings: &broker_settings,
+        state_dir: &state,
+        profile: "claude-personal",
+    };
+    let (server, helper) = (
+        "https://fleet.example.com",
+        "'/bin/pooltime' agent mcp header --fleet-dir '/f'",
+    );
+    let bound = [mcp::RepoWanted {
+        name: "db".into(),
+        upstream: "https://db.example.com/mcp".into(),
+        repo: key.clone(),
+        roots: vec![mini_repo.clone()],
+    }];
+    mcp::apply_all(&place, server, helper, &[], &bound, mcp::Agreed::default()).unwrap();
+    let brokered = json(&cj(1))["projects"][&mr]["mcpServers"]["db"].clone();
+    assert_ne!(brokered, v1);
+    assert!(mcp::is_broker_entry(&brokered), "{brokered}");
+    // Meanwhile the laptop moves `db` on; the mini keeps its broker entry but agrees on v2.
+    let mut l = json(&cj(0));
+    l["projects"][&lr]["mcpServers"]["db"] = v2.clone();
+    write(&cj(0), &l.to_string());
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert!(mcp::is_broker_entry(
+        &json(&cj(1))["projects"][&mr]["mcpServers"]["db"]
+    ));
+    let home = f.homes[1].clone();
+    let agreed = super::agreed_project_servers(&state, "claude-personal", &home, &mini_repo);
+    assert_eq!(agreed.as_ref().and_then(|m| m.get("db")), Some(&v2));
+
+    // Given back, as the runner does: the fleet's v2, not the v1 it held before.
+    let lookup =
+        |p: &str| super::agreed_project_servers(&state, "claude-personal", &home, Path::new(p));
+    mcp::apply_all(
+        &place,
+        server,
+        helper,
+        &[],
+        &[],
+        mcp::Agreed {
+            user: None,
+            projects: Some(&lookup),
+        },
+    )
+    .unwrap();
+    assert_eq!(json(&cj(1))["projects"][&mr]["mcpServers"]["db"], v2);
+    // And sync settles: nothing goes back and forth.
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    let seq = seq_now(&f);
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    assert_eq!(seq_now(&f), seq);
+    assert_eq!(json(&cj(0))["projects"][&lr]["mcpServers"]["db"], v2);
+}

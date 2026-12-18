@@ -2192,7 +2192,8 @@ pooltime server mcp logout sentry --repo git__github.com__acme__app
   repo roots folder itself (`path__.`) only into that folder. Where two plain-folder sign-ins of
   one name reach a folder, the one bound deepest wins. The URL is
   `/fleet/v1/mcp/<profile>/<name>/repo/<key>`.
-- Everything about the user-wide entries holds per checkout: what it held before is given back,
+- Everything about the user-wide entries holds per checkout: what it held before is given back
+  (with config sync on, the fleet's agreed entry of the repo's local scope when there is one),
   an edit by hand releases the name there, a `.claude.json` that doesn't parse skips the pass, and
   a project Claude Code forgot is forgotten. A `projects` entry (or its `mcpServers`) the agent had
   to make, for a checkout Claude Code hasn't opened yet, goes again with the last entry. Claude

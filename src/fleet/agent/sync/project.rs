@@ -182,22 +182,14 @@ pub fn unmark_repo(text: &str, root: &Path, home: &str, tilde: bool) -> String {
     t.replace(super::super::share::HOME_MARK, home)
 }
 
-/// The folder Claude Code keys a repo's `projects` entry by: the git root of its main worktree
-/// (a worktree's local-scope servers and trust are read there too), symlinks resolved. A folder
-/// outside git: itself, resolved.
-pub fn main_root(dir: &Path) -> PathBuf {
-    let main = dir
-        .join(".git")
-        .exists()
-        .then(|| crate::fleet::git::git_out(dir, &["worktree", "list", "--porcelain"]))
-        .flatten()
-        .and_then(|out| {
-            out.lines()
-                .find_map(|l| l.strip_prefix("worktree "))
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(|| dir.to_path_buf());
-    std::fs::canonicalize(&main).unwrap_or(main)
+/// The folder Claude Code keys a repo's `projects` entry by (local-scope MCP servers, trust):
+/// [`local_scope_root`](super::super::mcp::local_scope_root), the main worktree's physical root
+/// in a git checkout, the folder itself (resolved) outside git. `key` is the repo's sync key; with
+/// none, `dir` counts as a repo (a configured `--repo`). A folder that is gone, or a plain-folder
+/// key inside a git repo, falls back to the folder as given.
+pub fn main_root(dir: &Path, key: Option<&str>) -> PathBuf {
+    super::super::mcp::local_scope_root(dir, key.unwrap_or("git__"))
+        .unwrap_or_else(|| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
 }
 
 /// The synced part of a `projects[<path>]` entry: its `mcpServers` and `disabledMcpServers`.
@@ -719,11 +711,11 @@ mod tests {
         );
         git(&repo, &["worktree", "add", "-q", "../app-wt"]);
         std::os::unix::fs::symlink(&repo, root.join("link")).unwrap();
-        assert_eq!(main_root(&root.join("app-wt")), repo);
-        assert_eq!(main_root(&root.join("link")), repo);
+        assert_eq!(main_root(&root.join("app-wt"), None), repo);
+        assert_eq!(main_root(&root.join("link"), Some("git__h__a__app")), repo);
         let plain = root.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        assert_eq!(main_root(&plain), plain);
+        assert_eq!(main_root(&plain, Some("path__plain")), plain);
     }
 
     #[test]

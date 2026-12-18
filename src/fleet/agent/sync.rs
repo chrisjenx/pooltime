@@ -335,7 +335,7 @@ impl Engine {
                 .get(&r.path)
                 .is_some_and(|(_, at)| at.elapsed() < KEY_TTL);
             if !fresh {
-                let m = project::main_root(&r.path);
+                let m = project::main_root(&r.path, Some(&r.key));
                 self.mains.insert(r.path.clone(), (m, Instant::now()));
             }
         }
@@ -348,7 +348,7 @@ impl Engine {
     #[cfg(test)]
     fn set_repo_places(&mut self, repos: Vec<RepoPlace>) {
         for r in &repos {
-            let m = project::main_root(&r.path);
+            let m = project::main_root(&r.path, Some(&r.key));
             self.mains.insert(r.path.clone(), (m, Instant::now()));
         }
         if repos.iter().any(|r| !self.repos.contains(r)) {
