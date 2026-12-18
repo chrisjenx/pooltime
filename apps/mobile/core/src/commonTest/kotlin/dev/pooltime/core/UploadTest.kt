@@ -55,6 +55,9 @@ class UploadTest {
         override fun failed(id: Int, error: String) {
             events += "failed $id"
         }
+        override fun shared(s: dev.pooltime.core.Shared) {
+            events += "shared ${s.text}"
+        }
     }
 
     /** A file in memory, read as a stream. */
@@ -307,6 +310,45 @@ class UploadTest {
             settle()
             val sent = Json.parseToJsonElement(server.replies.single()).jsonObject["text"]!!.jsonPrimitive.content
             assertEquals("see this [File #1: .pooltime-uploads/clip.mp4 (video/mp4, 10 bytes)]\nthanks", sent)
+        } finally {
+            kotlinx.coroutines.Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun aCutUploadTagKeepsUploadingUntilTheGraceIsOver() = runTest {
+        kotlinx.coroutines.Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val server = FakeServer().apply { failPut = 0 }
+            val store = dev.pooltime.core.store.CredentialStore(dev.pooltime.core.store.MemoryStore())
+                .apply { save(dev.pooltime.core.store.Credentials("https://fleet.example.lan:3470", "ab".repeat(32), "ptf_t", "phone", "admin")) }
+            val conn = dev.pooltime.core.repo.ConnectionRepository(store) { srv, _, t -> FleetApi(testEngine(testScheduler, server.handler), srv, t) }
+            val d = StandardTestDispatcher(testScheduler)
+            // Never comes back from the network, so it is still going when the grace ends.
+            val uploads = dev.pooltime.core.upload.Uploads(backgroundScope, { conn.api() }, null, d, d, sleep = { kotlinx.coroutines.delay(10 * 60_000L) }, liveProgress = false)
+            val vm = dev.pooltime.core.vm.SessionDetailViewModel(
+                "s1", dev.pooltime.core.repo.SessionsRepository(conn, backgroundScope), conn, DraftStore(testDriver(), backgroundScope),
+                compute = d, uploads = uploads,
+            )
+            vm.onComposer("see ", 4)
+            vm.uploadFile(Mem(data))
+            runCurrent()
+            val tagged = vm.ui.value.reply
+            // Cut, then pasted back: the same upload, still going.
+            vm.onComposer("see ", 4)
+            runCurrent()
+            assertTrue(vm.ui.value.files.isEmpty())
+            assertTrue(uploads.of("s1").knows(1))
+            vm.onComposer(tagged, tagged.length)
+            runCurrent()
+            assertEquals(listOf(1), vm.ui.value.files.map { it.id })
+            assertEquals(dev.pooltime.core.drafts.AttachmentState.Uploading, vm.ui.value.attachments.single().state)
+            // Cut and left: once the grace is over the upload stops and the server drops it.
+            vm.onComposer("see ", 4)
+            advanceTimeBy(dev.pooltime.core.vm.REMOVED_GRACE_MS + 1)
+            runCurrent()
+            assertFalse(uploads.of("s1").knows(1))
+            assertEquals("DELETE /uploads/u1", server.calls.last())
         } finally {
             kotlinx.coroutines.Dispatchers.resetMain()
         }

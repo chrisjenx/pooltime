@@ -19,13 +19,22 @@ fun imageToken(id: Int): String = "[Image #$id]"
 fun fileToken(id: Int, name: String, image: Boolean): String =
     if (image) imageToken(id) else "[File #$id: ${tokenName(name)}]"
 
-/** A file name fit for a tag: on one line, without brackets, and at most [max] characters (the extension kept). */
+/** Characters that reorder text around them (bidi controls): a name could make a tag read as something else. */
+private fun isBidiControl(c: Char) = c == '\u061C' || c == '\u200E' || c == '\u200F' || c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069'
+
+/**
+ * A file name fit for a tag: on one line, without brackets or bidi controls, and at most [max]
+ * characters (the extension kept, never cutting a surrogate pair).
+ */
 fun tokenName(name: String, max: Int = 32): String {
-    val clean = name.map { if (it == '[' || it == ']' || it == '\n' || it == '\r') ' ' else it }.joinToString("").trim().ifEmpty { "file" }
+    val clean = name.filterNot(::isBidiControl)
+        .map { if (it == '[' || it == ']' || it == '\n' || it == '\r') ' ' else it }.joinToString("").trim().ifEmpty { "file" }
     if (clean.length <= max) return clean
     val dot = clean.lastIndexOf('.')
     val ext = if (dot > 0 && clean.length - dot <= 8) clean.substring(dot) else ""
-    return clean.substring(0, max - ext.length - 1).trimEnd() + "…" + ext
+    var cut = max - ext.length - 1
+    if (cut > 0 && clean[cut - 1].isHighSurrogate()) cut--
+    return clean.substring(0, cut).trimEnd() + "…" + ext
 }
 
 /** A tag in a text: attachment [id] at [start]..[end] (exclusive). */
@@ -33,17 +42,22 @@ data class Token(val id: Int, val start: Int, val end: Int)
 
 private val TOKEN = Regex("""\[(?:Image|File) #(\d+)(?:: [^\]\n]*)?]""")
 
-/** The tags in [text] of the attachments [expected] knows (by id, its exact tag), in order. */
+/**
+ * The tags in [text] of the attachments [expected] knows (by id, its exact tag), in order. Only an
+ * attachment's first tag counts: a pasted copy of it stays plain text.
+ */
 fun tokensIn(text: String, expected: Map<Int, String>): List<Token> {
     if (expected.isEmpty()) return emptyList()
+    val seen = HashSet<Int>()
     return TOKEN.findAll(text).mapNotNull { m ->
         val id = m.groupValues[1].toIntOrNull() ?: return@mapNotNull null
-        if (expected[id] == m.value) Token(id, m.range.first, m.range.last + 1) else null
+        if (expected[id] == m.value && seen.add(id)) Token(id, m.range.first, m.range.last + 1) else null
     }.toList()
 }
 
-/** The number the next attachment of a draft gets: one more than any it has. */
-fun nextAttachmentId(images: List<Int>, files: List<Int>): Int = (images.maxOrNull() ?: 0).coerceAtLeast(files.maxOrNull() ?: 0) + 1
+/** The number the next attachment of a draft gets: one more than any it has (or [after], a number already taken). */
+fun nextAttachmentId(images: List<Int>, files: List<Int>, after: Int = 0): Int =
+    maxOf(images.maxOrNull() ?: 0, files.maxOrNull() ?: 0, after) + 1
 
 /**
  * [insert] (a tag) in place of [text]'s selection [start]..[end] (the cursor when equal; the end
@@ -84,17 +98,28 @@ data class Guarded(val text: String, val selStart: Int, val selEnd: Int, val tap
  * - an edit that takes away part of a tag (a backspace at its end, say) takes all of it;
  * - text typed inside a tag goes after it;
  * - a cursor moved into a tag goes to its far edge, and a tap that put it there (a jump of more
- *   than one character) is reported as [Guarded.tapped];
+ *   than one character, with [pointer] input) is reported as [Guarded.tapped];
  * - a selection that ends inside a tag grows to take the whole tag.
  */
-fun guardEdit(old: String, oldStart: Int, oldEnd: Int, new: String, newStart: Int, newEnd: Int, expected: Map<Int, String>): Guarded {
+fun guardEdit(
+    old: String,
+    oldStart: Int,
+    oldEnd: Int,
+    new: String,
+    newStart: Int,
+    newEnd: Int,
+    expected: Map<Int, String>,
+    pointer: Boolean = true,
+): Guarded {
     val tokens = tokensIn(old, expected)
     if (tokens.isEmpty()) return Guarded(new, newStart, newEnd)
     fun inside(t: Token, at: Int) = at > t.start && at < t.end
     if (new == old) {
         if (newStart == newEnd) {
             val t = tokens.firstOrNull { inside(it, newStart) } ?: return Guarded(new, newStart, newEnd)
-            val tap = oldStart != oldEnd || abs(newStart - oldEnd) > 1
+            val jump = oldStart != oldEnd || abs(newStart - oldEnd) > 1
+            val tap = jump && pointer
+            // Not a tap (Ctrl+arrow, a screen reader): on to the edge it was moving towards.
             val to = if (tap || newStart > oldEnd) t.end else t.start
             return Guarded(new, to, to, if (tap) t.id else null)
         }
@@ -105,11 +130,14 @@ fun guardEdit(old: String, oldStart: Int, oldEnd: Int, new: String, newStart: In
         return if (newStart <= newEnd) Guarded(new, s, e) else Guarded(new, e, s)
     }
     // The one place the text changed: the common start (no further than the cursor after the edit,
-    // which sits at the edit's end) and the common end.
+    // which sits at the edit's end, nor than the selection before it, where the edit began: typing
+    // "[" just before a tag must not be read as an edit inside it) and the common end.
     var p = 0
     val shortest = minOf(old.length, new.length)
     while (p < shortest && old[p] == new[p]) p++
     if (newStart == newEnd && newStart in 0..p) p = newStart
+    val before = minOf(oldStart, oldEnd)
+    if (before in 0 until p) p = before
     var sfx = 0
     while (sfx < shortest - p && old[old.length - 1 - sfx] == new[new.length - 1 - sfx]) sfx++
     val oldFrom = p
@@ -156,8 +184,8 @@ fun isImage(mime: String, name: String): Boolean =
         ((mime.isBlank() || mime == DEFAULT_MIME) && name.substringAfterLast('.', "").lowercase() in setOf("png", "jpg", "jpeg", "gif", "webp", "heic"))
 
 /** [this] with a tag for an upload of [name] put in at its cursor: the draft and the upload's id. */
-fun Draft.withUpload(name: String, mime: String, size: Long?): Pair<Draft, Int> {
-    val id = nextAttachmentId(images.map { it.id }, files.map { it.id })
+fun Draft.withUpload(name: String, mime: String, size: Long?, after: Int = 0): Pair<Draft, Int> {
+    val id = nextAttachmentId(images.map { it.id }, files.map { it.id }, after)
     val f = DraftFile(id, name, mime, size, image = isImage(mime, name))
     val put = insertInline(text, selStart, selEnd, f.token)
     return copy(text = put.text, selStart = put.cursor, selEnd = put.cursor, files = files + f) to id

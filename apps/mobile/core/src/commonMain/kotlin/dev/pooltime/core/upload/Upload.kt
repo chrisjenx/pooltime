@@ -5,6 +5,7 @@ import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.drafts.withUpload
 import dev.pooltime.core.drafts.withUploadDone
 import dev.pooltime.core.drafts.withUploadFailed
+import dev.pooltime.core.withShared
 import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.proto.Capability
@@ -135,6 +136,9 @@ interface UploadComposer {
 
     /** Upload [id] failed for [error]. */
     fun failed(id: Int, error: String)
+
+    /** Text and images shared from another app (no files: those are uploaded) go in at the cursor. */
+    fun shared(s: dev.pooltime.core.Shared)
 }
 
 /**
@@ -191,6 +195,11 @@ class SessionUploads(
                 d.update(key, d.load(key).withUploadFailed(id, error))
                 d.flush()
             }
+
+            override fun shared(s: dev.pooltime.core.Shared) {
+                d.update(key, d.load(key).withShared(s, session = true))
+                d.flush()
+            }
         }
     }
 
@@ -201,6 +210,16 @@ class SessionUploads(
         val id = target()?.add(source.name, source.mime, source.size) ?: return null
         enqueue(id, source)
         return id
+    }
+
+    /**
+     * Place [s], shared from another app: its text and images in the open screen's composer (or the
+     * session's draft when none is open), then each file uploaded, its tag after them.
+     */
+    fun share(s: dev.pooltime.core.Shared) {
+        val rest = s.copy(files = emptyList())
+        if (!rest.isEmpty) target()?.shared(rest)
+        s.files.forEach { start(it) }
     }
 
     /** Whether upload [id] is going, waiting or failed this run (and so can be retried or cancelled here). */

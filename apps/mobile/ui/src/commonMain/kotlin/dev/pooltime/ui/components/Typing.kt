@@ -267,6 +267,7 @@ fun FullScreenEditor(
     onSend: () -> Unit,
     onClose: () -> Unit,
     visualTransformation: VisualTransformation = VisualTransformation.None,
+    fieldModifier: Modifier = Modifier,
 ) {
     Dialog(onDismissRequest = onClose, properties = fullScreenDialogProperties()) {
         dev.pooltime.ui.platform.SystemBarsEffect(dark = MaterialTheme.colorScheme.background.luminance() < 0.5f)
@@ -287,7 +288,7 @@ fun FullScreenEditor(
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                     visualTransformation = visualTransformation,
-                    modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp).focusRequester(focus),
+                    modifier = fieldModifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp).focusRequester(focus),
                 )
             }
         }

@@ -21,7 +21,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.performTextInputSelection
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
@@ -137,7 +140,14 @@ class ComposerUploadTest {
     @Test
     fun aTapOnATagIsSeenAndTheCursorStaysOutOfIt() {
         show(start = "look [File #2: clip.mp4] ok", attachments = listOf(clip.copy(state = AttachmentState.Ready)))
-        rule.onNodeWithTag(COMPOSER_FIELD).performTextInputSelection(TextRange(10))
+        val field = rule.onNodeWithTag(COMPOSER_FIELD)
+        // The cursor moved into the tag without a finger (a screen reader, say): no tap.
+        field.performTextInputSelection(TextRange(10))
+        rule.waitForIdle()
+        assertEquals(emptyList<Int>(), tapped)
+        // Right after a finger let go (at the line's end, clear of the tag), it is one.
+        field.performTouchInput { click(centerRight - Offset(4f, 0f)) }
+        field.performTextInputSelection(TextRange(10))
         rule.waitForIdle()
         assertEquals(listOf(2), tapped)
     }

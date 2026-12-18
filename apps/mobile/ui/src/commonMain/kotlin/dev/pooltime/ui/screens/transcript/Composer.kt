@@ -86,7 +86,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import dev.pooltime.core.drafts.AttachmentUi
+import dev.pooltime.core.util.nowMs
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import dev.pooltime.core.transcript.Suggestion
@@ -537,7 +542,17 @@ fun Composer(
     var expanded by rememberSaveable { mutableStateOf(false) }
     val canSend = enabled && !busy && value.text.isNotBlank() && sendBlocked == null
     val tags = AttachmentTags(attachments, tagColors())
-    val onEdit = guardAttachments(value, attachments, onValue, onAttachment)
+    // A jump of the cursor into a tag is a tap on it only right after a finger (or mouse) let go,
+    // not a Ctrl+arrow or a screen reader moving the cursor.
+    var pointerUpAt by remember { mutableLongStateOf(0L) }
+    val pointer = Modifier.pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                if (awaitPointerEvent(PointerEventPass.Initial).type == PointerEventType.Release) pointerUpAt = nowMs()
+            }
+        }
+    }
+    val onEdit = guardAttachments(value, attachments, onValue, onAttachment, pointer = { nowMs() - pointerUpAt < TAP_WINDOW_MS })
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp, modifier = modifier) {
         // Clear of the navigation bar, the keyboard and a landscape cutout (safeDrawing is all three).
         Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))) {
@@ -570,7 +585,7 @@ fun Composer(
                 HorizontalDivider()
             }
             // The field takes the whole width; the buttons sit in a slim row under it (D52).
-            ComposerField(value, onEdit, hint, enabled, onExpand = { expanded = true }, focus = focus, visualTransformation = tags)
+            ComposerField(value, onEdit, hint, enabled, onExpand = { expanded = true }, modifier = pointer, focus = focus, visualTransformation = tags)
             if (sendBlocked != null && value.text.isNotBlank()) {
                 Text(
                     sendBlocked,
@@ -594,9 +609,12 @@ fun Composer(
         }
     }
     if (expanded) {
-        FullScreenEditor(title, value, onEdit, canSend, onSend = { expanded = false; onSend() }, onClose = { expanded = false }, visualTransformation = tags)
+        FullScreenEditor(title, value, onEdit, canSend, onSend = { expanded = false; onSend() }, onClose = { expanded = false }, visualTransformation = tags, fieldModifier = pointer)
     }
 }
+
+/** How soon after a pointer lets go a cursor jump into a tag counts as a tap on it. */
+private const val TAP_WINDOW_MS = 600L
 
 /** Test tag of the line saying why Send is off. */
 const val SEND_BLOCKED = "send-blocked"

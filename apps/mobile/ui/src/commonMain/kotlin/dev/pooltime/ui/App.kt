@@ -194,15 +194,11 @@ private fun Main() {
         }
     }
     // A shared file (not an image) goes to an existing session's folder: its upload starts there,
-    // and the session opens with whatever text came with it in its draft.
+    // and the session opens with whatever text came with it in its composer.
     val uploads = koinInject<dev.pooltime.core.upload.Uploads>()
     fun shareToSession(id: String, s: Shared) {
-        val rest = s.copy(files = emptyList())
-        if (!rest.isEmpty) {
-            drafts.update(DraftKeys.session(id), drafts.load(DraftKeys.session(id)).withShared(rest, session = true))
-            drafts.flush()
-        }
-        s.files.forEach { uploads.of(id).start(it) }
+        // The session's open screen takes it when there is one (its composer would overwrite the draft).
+        uploads.of(id).share(s)
         nav = nav.openSession(id)
     }
     val shared by Incoming.shared.collectAsStateWithLifecycle()

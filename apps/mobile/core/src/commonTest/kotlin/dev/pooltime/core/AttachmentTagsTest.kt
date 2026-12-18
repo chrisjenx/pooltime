@@ -169,14 +169,123 @@ class AttachmentTagsTest {
         assertEquals(listOf(null, "full"), back.files.map { it.error })
     }
 
-    private fun TestScope.vm(drafts: DraftStore, replies: MutableList<String> = mutableListOf()): SessionDetailViewModel {
+    private fun TestScope.vm(
+        drafts: DraftStore,
+        replies: MutableList<String> = mutableListOf(),
+        replyDelay: Long = 0,
+        uploads: dev.pooltime.core.upload.Uploads? = null,
+    ): SessionDetailViewModel {
         val engine = testEngine(testScheduler) { req ->
-            if (req.url.encodedPath.endsWith("/reply")) replies += req.body.toByteArray().decodeToString()
+            if (req.url.encodedPath.endsWith("/reply")) {
+                replies += req.body.toByteArray().decodeToString()
+                if (replyDelay > 0) kotlinx.coroutines.delay(replyDelay)
+            }
             respond("""{"machine":"mini-1","result":{"ok":true}}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
         }
         val store = CredentialStore(MemoryStore()).apply { save(creds) }
         val conn = ConnectionRepository(store) { s, _, t -> FleetApi(engine, s, t) }
-        return SessionDetailViewModel("s1", SessionsRepository(conn, backgroundScope), conn, drafts, compute = StandardTestDispatcher(testScheduler))
+        return SessionDetailViewModel("s1", SessionsRepository(conn, backgroundScope), conn, drafts, compute = StandardTestDispatcher(testScheduler), uploads = uploads)
+    }
+
+    @Test
+    fun typingOrPastingABracketJustBeforeATagLeavesTheTagAlone() {
+        val t = "see [Image #1] ok"
+        // "[" typed with the cursor just before the tag: the common start runs into the tag, but the
+        // edit began at the cursor.
+        val typed = guardEdit(t, 4, 4, "see [[Image #1] ok", 5, 5, tags)
+        assertEquals(Guarded("see [[Image #1] ok", 5, 5), typed)
+        val pasted = guardEdit(t, 4, 4, "see [note] [Image #1] ok", 11, 11, tags)
+        assertEquals(Guarded("see [note] [Image #1] ok", 11, 11), pasted)
+        assertEquals(listOf(1), tokensIn(pasted.text, tags).map { it.id })
+    }
+
+    @Test
+    fun aJumpIntoATagIsATapOnlyFromAPointer() {
+        val start = text.indexOf("[Image #1]")
+        val end = start + "[Image #1]".length
+        // Ctrl+arrow or a screen reader: past the tag the way it moved, no tap.
+        assertEquals(Guarded(text, end, end), guardEdit(text, 0, 0, text, start + 4, start + 4, tags, pointer = false))
+        assertEquals(Guarded(text, start, start), guardEdit(text, text.length, text.length, text, start + 4, start + 4, tags, pointer = false))
+    }
+
+    @Test
+    fun onlyATagsFirstCopyIsLiveAndNamesAreTidied() {
+        assertEquals(listOf(dev.pooltime.core.drafts.Token(1, 0, 10)), tokensIn("[Image #1] [Image #1]", tags))
+        // Bidi controls go; a cut never splits a surrogate pair.
+        assertEquals("evil.txt", tokenName("evil\u202E.txt"))
+        val emoji = "a".repeat(26) + "\uD83D\uDE00" + "b".repeat(10) + ".mp4"
+        val short = tokenName(emoji)
+        assertTrue(short.none { it.isSurrogate() } || short.contains("\uD83D\uDE00"), short)
+    }
+
+    @Test
+    fun aCutTagPastedBackWorksAgainAndExpiresOtherwise() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val vm = vm(DraftStore(testDriver(), backgroundScope))
+        vm.onComposer("look ", 5)
+        vm.addImage("png", "AAAA")
+        runCurrent()
+        val withTag = vm.ui.value.reply
+        // Cut: the tag leaves the text, the image is set aside.
+        vm.onComposer("look ", 5)
+        runCurrent()
+        assertTrue(vm.ui.value.images.isEmpty())
+        // A new attachment meanwhile is numbered past it.
+        vm.addImage("png", "BBBB")
+        runCurrent()
+        assertEquals(listOf(2), vm.ui.value.images.map { it.id })
+        // Pasted back: it is an attachment again.
+        vm.onComposer(vm.ui.value.reply + withTag.removePrefix("look "), 0)
+        runCurrent()
+        assertEquals(listOf(1, 2), vm.ui.value.images.map { it.id })
+        // Cut again and left past the grace: pasting the tag back is plain text.
+        vm.onComposer("look ", 5)
+        testScheduler.advanceTimeBy(dev.pooltime.core.vm.REMOVED_GRACE_MS + 1)
+        runCurrent()
+        vm.onComposer("look [Image #1] ", 16)
+        runCurrent()
+        assertTrue(vm.ui.value.images.isEmpty())
+    }
+
+    @Test
+    fun whatIsAddedWhileAReplyGoesStaysAfterIt() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val drafts = DraftStore(testDriver(), backgroundScope)
+        val replies = mutableListOf<String>()
+        val vm = vm(drafts, replies, replyDelay = 1_000)
+        vm.onComposer("hello", 5)
+        vm.sendReply()
+        runCurrent()
+        // While the reply is on its way: an attachment and more text.
+        vm.addImage("png", "AAAA")
+        runCurrent()
+        vm.onComposer(vm.ui.value.reply + "more", vm.ui.value.reply.length + 4)
+        advanceUntilIdle()
+        assertEquals("hello", Json.parseToJsonElement(replies.single()).jsonObject["text"]!!.jsonPrimitive.content)
+        assertEquals("[Image #1] more", vm.ui.value.reply)
+        assertEquals(listOf(1), vm.ui.value.images.map { it.id })
+        drafts.flush()
+        assertEquals("[Image #1] more", drafts.load(DraftKeys.session("s1")).text)
+    }
+
+    @Test
+    fun aShareIntoTheOpenSessionGoesInItsComposer() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val drafts = DraftStore(testDriver(), backgroundScope)
+        val d = StandardTestDispatcher(testScheduler)
+        val uploads = dev.pooltime.core.upload.Uploads(backgroundScope, { null }, drafts, d, d, liveProgress = false)
+        val vm = vm(drafts, uploads = uploads)
+        vm.onComposer("typing ", 7)
+        vm.addImage("png", "AAAA")
+        uploads.of("s1").share(Shared("a link", listOf(dev.pooltime.core.sharedJpeg("BBBB", 1))))
+        runCurrent()
+        // Not lost to the screen's next save, and numbered on from what the screen has.
+        assertTrue(vm.ui.value.reply.startsWith("typing [Image #1]"), vm.ui.value.reply)
+        assertTrue(vm.ui.value.reply.contains("a link") && vm.ui.value.reply.contains("[Image #2]"), vm.ui.value.reply)
+        assertEquals(listOf(1, 2), vm.ui.value.images.map { it.id })
+        vm.onComposer(vm.ui.value.reply + "!", vm.ui.value.reply.length + 1)
+        drafts.flush()
+        assertEquals(listOf(1, 2), drafts.load(DraftKeys.session("s1")).images.map { it.id })
     }
 
     @Test

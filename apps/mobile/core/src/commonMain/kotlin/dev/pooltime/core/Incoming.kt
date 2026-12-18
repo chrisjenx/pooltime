@@ -83,10 +83,10 @@ fun sharedJpeg(base64: String, n: Int) = DraftImage(n, "image/jpeg", base64)
  * A share placed into a composer's draft where its cursor was left (the end when unknown): its text
  * on a line of its own; its images after the draft's, numbered on from its attachments. A session
  * prompt refers to its images as `[Image #n]` tags, in line after the text in the order shared, and
- * names them by extension; a chat keeps media types.
+ * names them by extension; a chat keeps media types. [after]: an attachment number already taken.
  */
-fun Draft.withShared(s: Shared, session: Boolean): Draft {
-    var next = nextAttachmentId(images.map { it.id }, files.map { it.id })
+fun Draft.withShared(s: Shared, session: Boolean, after: Int = 0): Draft {
+    var next = nextAttachmentId(images.map { it.id }, files.map { it.id }, after)
     val added = s.images.map { it.copy(id = next++, type = if (session) "jpg" else "image/jpeg") }
     val shared = s.text.trim()
     var start = if (selStart in 0..text.length) selStart else text.length

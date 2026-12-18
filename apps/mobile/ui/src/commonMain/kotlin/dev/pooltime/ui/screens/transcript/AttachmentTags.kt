@@ -152,13 +152,20 @@ private class TagMapping(private val segs: List<Seg>, private val oLen: Int, pri
 
 /**
  * [onValue] with the attachments' tags kept whole ([guardEdit]): one backspace takes a whole tag,
- * the cursor never stays inside one, and a tap on one calls [onTap] with its id.
+ * the cursor never stays inside one, and a tap on one (with [pointer] input) calls [onTap] with its id.
  */
-fun guardAttachments(value: TextFieldValue, attachments: List<AttachmentUi>, onValue: (TextFieldValue) -> Unit, onTap: (Int) -> Unit): (TextFieldValue) -> Unit = { nv ->
+fun guardAttachments(
+    value: TextFieldValue,
+    attachments: List<AttachmentUi>,
+    onValue: (TextFieldValue) -> Unit,
+    onTap: (Int) -> Unit,
+    /** Whether the edit came from a pointer (a tap), so a jump into a tag is a tap on it. */
+    pointer: () -> Boolean = { true },
+): (TextFieldValue) -> Unit = { nv ->
     if (attachments.isEmpty()) {
         onValue(nv)
     } else {
-        val g = guardEdit(value.text, value.selection.start, value.selection.end, nv.text, nv.selection.start, nv.selection.end, attachments.associate { it.id to it.token })
+        val g = guardEdit(value.text, value.selection.start, value.selection.end, nv.text, nv.selection.start, nv.selection.end, attachments.associate { it.id to it.token }, pointer())
         if (g.text == nv.text && g.selStart == nv.selection.start && g.selEnd == nv.selection.end) onValue(nv) else onValue(TextFieldValue(g.text, TextRange(g.selStart, g.selEnd)))
         g.tapped?.let(onTap)
     }

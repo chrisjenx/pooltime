@@ -34,6 +34,7 @@ import dev.pooltime.core.drafts.tokensIn
 import dev.pooltime.core.drafts.withUpload
 import dev.pooltime.core.drafts.withUploadDone
 import dev.pooltime.core.drafts.withUploadFailed
+import dev.pooltime.core.withShared
 import dev.pooltime.core.util.debugLog
 import dev.pooltime.core.util.nowMs
 import dev.pooltime.core.transcript.Item
@@ -316,28 +317,62 @@ class SessionDetailViewModel(
 
     private fun SessionDetailUi.toDraft() = Draft(reply, images.map { DraftImage(it.id, it.ext, it.data) }, selStart, selEnd, files)
 
-    private fun SessionDetailUi.withDraft(d: Draft) = copy(reply = d.text, selStart = d.selStart, selEnd = d.selEnd, files = d.files)
+    private fun SessionDetailUi.withDraft(d: Draft) =
+        copy(reply = d.text, selStart = d.selStart, selEnd = d.selEnd, images = d.images.map { PastedImage(it.id, it.type, it.data) }, files = d.files)
 
     /** Each attachment's exact tag, by id. */
     private fun SessionDetailUi.tags(): Map<Int, String> = images.associate { it.id to imageToken(it.id) } + files.associate { it.id to it.token }
 
     /**
-     * [text] (with its cursor) replaces the reply; attachments whose tag it no longer has go (an
-     * upload of one stops).
+     * An attachment whose tag left the text without a Remove (a cut, an undo, a deleted line): kept
+     * for [REMOVED_GRACE_MS] (or until a send) so the tag pasted back works again; its upload goes on.
+     */
+    private class Removed(val image: PastedImage?, var file: DraftFile?, val expiry: Job) {
+        fun tag(id: Int): String = image?.let { imageToken(id) } ?: file!!.token
+    }
+
+    private val removed = HashMap<Int, Removed>()
+
+    /** The highest attachment number set aside: new attachments are numbered past it. */
+    private fun setAside(): Int = removed.keys.maxOrNull() ?: 0
+
+    /**
+     * [text] (with its cursor) replaces the reply. Attachments whose tag it no longer has are set
+     * aside ([Removed]); ones set aside whose exact tag it has again come back.
      */
     private fun putText(text: String, selStart: Int, selEnd: Int, bump: Boolean) {
         val cur = local.value
-        val present = tokensIn(text, cur.tags()).mapTo(HashSet()) { it.id }
-        val dropped = cur.files.filter { it.id !in present }
+        val present = tokensIn(text, cur.tags() + removed.mapValues { (id, r) -> r.tag(id) }).mapTo(HashSet()) { it.id }
+        val back = removed.filterKeys { it in present }
+        for ((id, r) in back) {
+            r.expiry.cancel()
+            removed.remove(id)
+        }
+        for (i in cur.images) if (i.id !in present) removed[i.id] = Removed(i, null, expireLater(i.id))
+        for (f in cur.files) if (f.id !in present) removed[f.id] = Removed(null, f, expireLater(f.id))
         local.update {
             it.copy(
                 reply = text, selStart = selStart, selEnd = selEnd,
-                images = it.images.filter { i -> i.id in present }, files = it.files.filter { f -> f.id in present },
+                images = (it.images.filter { i -> i.id in present } + back.values.mapNotNull { r -> r.image }).sortedBy { i -> i.id },
+                files = (it.files.filter { f -> f.id in present } + back.values.mapNotNull { r -> r.file }).sortedBy { f -> f.id },
                 replyEdit = if (bump) it.replyEdit + 1 else it.replyEdit,
             )
         }
-        dropped.forEach { upload?.cancel(it.id) }
     }
+
+    private fun expireLater(id: Int): Job = viewModelScope.launch {
+        delay(REMOVED_GRACE_MS)
+        forget(id)
+    }
+
+    /** Drop set-aside attachment [id] for good: its upload stops. */
+    private fun forget(id: Int) {
+        val r = removed.remove(id) ?: return
+        r.expiry.cancel()
+        if (r.file != null) upload?.cancel(id)
+    }
+
+    private fun forgetAll() = removed.keys.toList().forEach(::forget)
 
     /** Write the draft (and its cursor) now: before the photo picker, which may outlive this process. */
     fun saveNow() {
@@ -348,6 +383,7 @@ class SessionDetailViewModel(
     override fun onCleared() {
         if (rewind.composer === rewound) rewind.composer = null
         if (upload?.composer === uploadComposer) upload.composer = null
+        forgetAll()
         drafts.flush()
     }
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
@@ -465,7 +501,7 @@ class SessionDetailViewModel(
      */
     fun addImage(ext: String, base64: String) {
         local.update {
-            val id = nextAttachmentId(it.images.map { i -> i.id }, it.files.map { f -> f.id })
+            val id = nextAttachmentId(it.images.map { i -> i.id }, it.files.map { f -> f.id }, setAside())
             val put = insertInline(it.reply, it.selStart, it.selEnd, imageToken(id))
             it.copy(images = it.images + PastedImage(id, ext, base64), reply = put.text, selStart = put.cursor, selEnd = put.cursor, replyEdit = it.replyEdit + 1)
         }
@@ -484,6 +520,8 @@ class SessionDetailViewModel(
             val out = removeToken(l.reply, t, cursor)
             putText(out.text, out.cursor, out.cursor, bump = true)
         }
+        // Removed on purpose: not kept for a paste back.
+        forget(id)
         saveDraft()
     }
 
@@ -530,9 +568,25 @@ class SessionDetailViewModel(
         val awaited = if (t.question == null && t.plan == null) pendingReply(++pendingIds, text, l.images.size, nowMs(), t.items.filterNot { it is Item.UserText && it.pending }) else null
         // It shows at once; a failed send takes it back (the draft stays).
         awaited?.let { p -> pending.update { it + p } }
+        val sentIds = l.images.mapTo(HashSet()) { it.id } + l.files.map { it.id }
         act(null, after = {
-            local.update { it.copy(reply = "", selStart = -1, selEnd = -1, images = emptyList(), files = emptyList(), replyEdit = it.replyEdit + 1) }
-            drafts.clear(draftKey)
+            // Only what was sent goes: text typed and attachments added while it went stay.
+            val now = local.value
+            val rest = when {
+                now.reply == l.reply -> ""
+                now.reply.startsWith(l.reply) -> now.reply.substring(l.reply.length).trimStart()
+                else -> now.reply
+            }
+            val images = now.images.filter { it.id !in sentIds }
+            val files = now.files.filter { it.id !in sentIds }
+            forgetAll()
+            if (rest.isBlank() && images.isEmpty() && files.isEmpty()) {
+                local.update { it.copy(reply = "", selStart = -1, selEnd = -1, images = emptyList(), files = emptyList(), replyEdit = it.replyEdit + 1) }
+                drafts.clear(draftKey)
+            } else {
+                local.update { it.copy(reply = rest, selStart = rest.length, selEnd = rest.length, images = images, files = files, replyEdit = it.replyEdit + 1) }
+                saveDraft()
+            }
         }, failed = { awaited?.let { p -> pending.update { cur -> cur.filterNot { it.id == p.id } } } }) {
             repo.reply(currentId, text, l.images)
         }
@@ -580,20 +634,28 @@ class SessionDetailViewModel(
     /** An upload's tag goes in at the cursor, in line with the text, like an image's. */
     private val uploadComposer = object : UploadComposer {
         override fun add(name: String, mime: String, size: Long?): Int {
-            val (put, id) = local.value.toDraft().withUpload(name, mime, size)
+            val (put, id) = local.value.toDraft().withUpload(name, mime, size, after = setAside())
             local.update { it.withDraft(put).copy(replyEdit = it.replyEdit + 1) }
-            saveDraft()
+            saveNow()
             return id
         }
 
         override fun done(id: Int, path: String, size: Long) {
             local.update { it.withDraft(it.toDraft().withUploadDone(id, path, size)) }
-            saveDraft()
+            removed[id]?.let { r -> r.file = r.file?.copy(path = path, size = size, error = null) }
+            saveNow()
         }
 
         override fun failed(id: Int, error: String) {
             local.update { it.withDraft(it.toDraft().withUploadFailed(id, error)) }
-            saveDraft()
+            removed[id]?.let { r -> r.file = r.file?.let { f -> if (f.path == null) f.copy(error = error) else f } }
+            saveNow()
+        }
+
+        override fun shared(s: dev.pooltime.core.Shared) {
+            val put = local.value.toDraft().withShared(s, session = true, after = setAside())
+            local.update { it.withDraft(put).copy(replyEdit = it.replyEdit + 1) }
+            saveNow()
         }
     }
 
@@ -631,6 +693,9 @@ class SessionDetailViewModel(
 }
 
 /** [reply] with [choice] put in: the choice alone in an empty reply, else on a new line after it. */
+/** How long an attachment whose tag left the reply is kept, so pasting the tag back brings it back. */
+const val REMOVED_GRACE_MS = 2 * 60_000L
+
 /** What a command that failed while its session was missing from the fleet says. */
 const val GONE_MESSAGE = "This session is no longer in the fleet: it was removed or its machine went offline."
 
