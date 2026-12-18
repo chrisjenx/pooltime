@@ -523,6 +523,9 @@ pub struct MachineReport {
     /// 3, a medium one 2, a light one 1). `None` from older agents: `max_sessions` is used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity: Option<u32>,
+    /// Its pooltime updates. `None` from older agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<MachineUpdate>,
 }
 
 /// One Claude Code profile (settings dir) an agent serves.
@@ -629,6 +632,9 @@ pub struct MachineInfo {
     /// [`MachineReport::capacity`], else its `max_sessions` (older agents).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<u32>,
+    /// [`MachineReport::update`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<MachineUpdate>,
 }
 
 /// Everything a view shows: machines (offline ones included) and the sessions of online ones.
@@ -959,6 +965,100 @@ pub struct SessionSetting {
 pub struct ReportAnswer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant: Option<MachineAssistant>,
+    /// The pooltime version the fleet wants its machines on. Left out by older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<FleetUpdate>,
+}
+
+/// Which pooltime version a fleet's machines follow (`pooltime server update-policy`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetPolicy {
+    /// The fleet server's own version (the default).
+    #[default]
+    Server,
+    /// The newest release, as each machine finds it.
+    Latest,
+    /// One version, named by the owner; machines newer than it go back to it.
+    Pinned,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What the fleet server tells each agent about versions: in every report's answer
+/// ([`ReportAnswer::update`]) and in `whoami`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FleetUpdate {
+    pub policy: TargetPolicy,
+    /// The version to run: the server's own, or the pinned one. `None` with `latest`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The fleet server's own pooltime version.
+    pub server_version: String,
+    /// The newest Claude Code any online machine reports, to compare this machine's with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_code_newest: Option<String>,
+}
+
+/// Where a machine's pooltime updates stand ([`MachineReport::update`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateState {
+    /// On the fleet's version (or ahead of it).
+    #[default]
+    Current,
+    /// Behind, and the update is waiting for its next try.
+    Behind,
+    /// Behind, but a session turn or a command is running; it updates once they finish.
+    Deferred,
+    /// Installed and restarted onto the new version.
+    Updated,
+    /// The last try failed (it tries again later).
+    Failed,
+    /// It can't update itself here: built from source, installed where this user can't write
+    /// (needs root), or a version Homebrew can't install.
+    Blocked,
+    /// `auto_update` is off.
+    Off,
+    #[serde(other)]
+    Unknown,
+}
+
+impl UpdateState {
+    pub fn label(self) -> &'static str {
+        match self {
+            UpdateState::Current => "current",
+            UpdateState::Behind => "behind",
+            UpdateState::Deferred => "deferred",
+            UpdateState::Updated => "updated",
+            UpdateState::Failed => "failed",
+            UpdateState::Blocked => "blocked",
+            UpdateState::Off => "off",
+            UpdateState::Unknown => "unknown",
+        }
+    }
+}
+
+/// A machine's pooltime updates, as its agent reports them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachineUpdate {
+    /// `auto_update` in its `agent.toml`.
+    pub auto_update: bool,
+    pub state: UpdateState,
+    /// The version it is heading to, when behind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// One line for people: what happened last, or why it waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Unix milliseconds of the last install attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_ms: Option<u64>,
+    /// What the last install attempt came to (`updated 1.19.0 → 1.20.0`, `failed: …`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
 }
 
 /// The assistant's settings for one machine.
@@ -1412,6 +1512,7 @@ mod tests {
     #[test]
     fn report_answer_carries_machine_assistant() {
         let answer = ReportAnswer {
+            update: None,
             assistant: Some(MachineAssistant {
                 needs_you: BTreeMap::from([("claude-work".to_string(), 1)]),
                 paused: false,
@@ -1510,6 +1611,7 @@ mod tests {
     #[test]
     fn report_round_trips() {
         let report = MachineReport {
+            update: None,
             protocol: PROTOCOL_VERSION,
             machine: "mini-1".into(),
             host: "mini-1.local".into(),

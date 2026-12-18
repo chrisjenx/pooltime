@@ -17,6 +17,7 @@ pub mod models;
 pub mod plugins;
 pub mod providers;
 pub mod redact;
+pub mod release;
 pub mod remote_admin;
 pub mod routing;
 pub mod server;

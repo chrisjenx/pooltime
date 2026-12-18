@@ -118,7 +118,7 @@ pub struct RunAs {
     pub home: PathBuf,
 }
 
-fn xml(s: &str) -> String {
+pub(crate) fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -221,7 +221,7 @@ fn log_path(job: &Job, paths: &Paths) -> PathBuf {
 
 /// The `PATH` the service runs with: this shell's, so `claude`, `git` and `ssh` resolve as they
 /// do for the user.
-fn service_path() -> String {
+pub(crate) fn service_path() -> String {
     std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into())
 }
 
@@ -548,6 +548,53 @@ pub fn uninstall(
         Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
     }
     Ok((had, pending))
+}
+
+/// Restart an installed service onto whatever binary its definition names (`launchctl
+/// kickstart -k`, `systemctl --user restart`), and wait up to 15 seconds for it to run again.
+/// `Ok(false)`: none is installed. A headless macOS daemon needs root to restart, so this only
+/// says how.
+pub fn restart(job: &Job, paths: &Paths) -> anyhow::Result<bool> {
+    let Status::Installed { kind, .. } = status(job, paths)? else {
+        return Ok(false);
+    };
+    let env = Env::from_process(paths)?;
+    let out = if cfg!(target_os = "macos") {
+        if daemon_path(job).exists() {
+            let target = format!("system/{}", job.label());
+            bail!(
+                "it is a headless launchd daemon, which only root can restart: {}",
+                sudo_line(&["launchctl".into(), "kickstart".into(), "-k".into(), target])
+            );
+        }
+        run(
+            "launchctl",
+            &[
+                "kickstart",
+                "-k",
+                &format!("gui/{}/{}", env.uid, job.label()),
+            ],
+        )?
+    } else {
+        run("systemctl", &["--user", "restart", &job.unit()])?
+    };
+    if !out.status.success() {
+        bail!(
+            "restarting the {kind} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    for _ in 0..15 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if let Status::Installed {
+            running: Some(true) | None,
+            ..
+        } = status(job, paths)?
+        {
+            return Ok(true);
+        }
+    }
+    bail!("the {kind} did not come back within 15 seconds; check its log")
 }
 
 /// Whether a service is installed, and running, as `agent doctor` reports it.

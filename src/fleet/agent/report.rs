@@ -52,6 +52,7 @@ pub fn build(
         profiles: Vec::new(),
         role: Some(cfg.role),
         capacity: Some(capacity),
+        update: None,
     }
 }
 
@@ -130,6 +131,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         profiles,
         role,
         capacity,
+        update,
     } = a;
     *protocol == b.protocol
         && *machine == b.machine
@@ -146,6 +148,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *profiles == b.profiles
         && *role == b.role
         && *capacity == b.capacity
+        && *update == b.update
         && same_worktrees_and_cleanups(resources, &b.resources)
 }
 
