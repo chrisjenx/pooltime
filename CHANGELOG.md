@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.19.0](https://github.com/chrisjenx/pooltime/compare/v1.18.0...v1.19.0) (2026-12-18)
+
+
+### Features
+
+* **fleet:** sign in to MCP servers once, on the fleet server, for every machine ([#136](https://github.com/chrisjenx/pooltime/issues/136)) ([1702aed](https://github.com/chrisjenx/pooltime/commit/1702aed26938bb33eafdf632a140eef44a784ca6))
+
+
+### Bug Fixes
+
+* **fleet:** a failed broker write no longer releases a newly brokered name ([#138](https://github.com/chrisjenx/pooltime/issues/138)) ([5157988](https://github.com/chrisjenx/pooltime/commit/515798885d7930394166e1f7d11e8f8afb6c7fa6))
+
 ## [1.18.0](https://github.com/chrisjenx/pooltime/compare/v1.17.0...v1.18.0) (2026-12-18)
 
 
