@@ -18,6 +18,8 @@ fn code() -> String {
     .encode()
 }
 const NAME: &str = "mini-1";
+/// The server key pin the script's one request to the server carries.
+const PIN: &str = "sha256//c2VydmVyLWtleQ==";
 
 /// The `pooltime` the sandbox installs (from brew, or the release tarball).
 const POOLTIME_STUB: &str = r#"#!/bin/sh
@@ -75,15 +77,30 @@ doctor)
     ;;
 service)
     plist=dev.pooltime.fleet-agent.plist
-    # Like sudo, these ask for a password and so need the terminal on stdin (the sandbox's
-    # stand-in for /dev/tty holds "fake-tty"); only the macOS login-session install needs no sudo.
-    if [ "$FAKE_OS $1 ${2:-}" != "Darwin install " ]; then
+    if [ "$1 ${2:-}" = "install --help" ]; then
+        echo "      --yes  Without a terminal, run sudo anyway"
+        exit 0
+    fi
+    # Like sudo, the headless install and the uninstall ask for a password, so they need the
+    # terminal on stdin (the sandbox's stand-in for /dev/tty holds a line); without one this
+    # pooltime runs no sudo and fails. On Linux lingering may need no sudo (on already, or
+    # polkit allows it).
+    root=0
+    case "$1 ${2:-}" in
+    "install --headless")
+        root=1
+        if [ "$FAKE_OS" = Linux ] && { [ -f "$F/linger" ] || [ -f "$F/polkit" ]; }; then root=0; fi
+        ;;
+    "uninstall "*) root=1 ;;
+    esac
+    if [ "$root" = 1 ]; then
         line=''
         IFS= read -r line || true
-        if [ "$line" != fake-tty ]; then
-            echo "sudo: a terminal is required to read the password" >&2
+        if [ -z "$line" ]; then
+            echo "Error: this needs sudo and there is no terminal to ask on, so nothing was run as root" >&2
             exit 1
         fi
+        touch "$F/sudo-ran"
     fi
     case "$1 ${2:-}" in
     "install --headless")
@@ -146,6 +163,13 @@ fi"#,
     (
         "curl",
         r#"printf 'curl %s\n' "$*" >> "$FAKE_LOG"
+case " $* " in
+*" -X DELETE "*)
+    cat > "$HOME/.fake/cancelled"
+    [ -f "$HOME/.fake/cancel-fails" ] && exit 22
+    exit 0
+    ;;
+esac
 out=''
 url=''
 prev=''
@@ -273,8 +297,10 @@ impl Sandbox {
             write_exec(&stubs.join(name), &format!("#!/bin/sh\n{body}\n"));
         }
         std::fs::write(home.join(".fake/pooltime-stub"), POOLTIME_STUB).unwrap();
+        // What the user types at the terminal: y to the sudo question (and, being a line, what
+        // the stub pooltime takes for a terminal).
         let tty = root.join("tty");
-        std::fs::write(&tty, "fake-tty\n").unwrap();
+        std::fs::write(&tty, "y\n").unwrap();
         Sandbox {
             tty,
             host,
@@ -299,6 +325,11 @@ impl Sandbox {
     /// No terminal to ask for a password on (`curl … | sh` from a script, say).
     fn without_tty(&self) {
         std::fs::remove_file(&self.tty).unwrap();
+    }
+
+    /// The user answers `answer` to the sudo question.
+    fn answer(&self, answer: &str) {
+        std::fs::write(&self.tty, format!("{answer}\n")).unwrap();
     }
 
     fn with_brew(&self) {
@@ -329,12 +360,18 @@ impl Sandbox {
                 path_prefix: format!("$HOME/.local/bin:{}", self.home.join("brew/bin").display()),
                 daemon_dir: self.daemon_dir.display().to_string(),
             },
+            Some(PIN),
         )
     }
 
     /// Pipe the script into `sh` as `curl … | sh` does: its exit status and everything it
     /// printed.
     fn run(&self, opts: &SetupOptions) -> (i32, String) {
+        self.run_env(opts, &[])
+    }
+
+    /// [`Sandbox::run`] with these in the environment (`… | POOLTIME_SETUP_YES=1 sh`).
+    fn run_env(&self, opts: &SetupOptions, env: &[(&str, &str)]) -> (i32, String) {
         // `curl … | sh` runs whatever sh the machine has: dash on Debian and Ubuntu, bash on
         // macOS. SETUP_TEST_SH tries another here.
         let shell = std::env::var("SETUP_TEST_SH").unwrap_or_else(|_| "/bin/sh".into());
@@ -353,6 +390,7 @@ impl Sandbox {
             .env("POOLTIME_SETUP_TTY", &self.tty)
             .env("POOLTIME_VERSION", "9.9.9")
             .env("POOLTIME_RELEASE_BASE", "https://releases.example.invalid")
+            .envs(env.iter().copied())
             .current_dir(&self.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -405,6 +443,32 @@ impl Sandbox {
     }
 }
 
+/// A release in the sandbox: a tarball holding the pooltime stub, and its good checksum file.
+/// Returns the tarball's name.
+fn release(sb: &Sandbox) -> String {
+    let asset = "pooltime-9.9.9-aarch64-apple-darwin.tar.gz";
+    let stage = sb.releases.join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    write_exec(&stage.join("pooltime"), POOLTIME_STUB);
+    let tar = Command::new("tar")
+        .arg("-czf")
+        .arg(sb.releases.join(asset))
+        .arg("-C")
+        .arg(&stage)
+        .arg("pooltime")
+        .status()
+        .unwrap();
+    assert!(tar.success());
+    let bytes = std::fs::read(sb.releases.join(asset)).unwrap();
+    let good = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    std::fs::write(
+        sb.releases.join(format!("{asset}.sha256")),
+        format!("{good}  {asset}\n"),
+    )
+    .unwrap();
+    asset.to_string()
+}
+
 fn opts() -> SetupOptions {
     SetupOptions {
         repos: vec![
@@ -431,8 +495,8 @@ fn the_script_starts_with_its_settings_quoted() {
         gui: true,
         ssh: Some("me@mini-1.example.lan".into()),
     };
-    let s = script(NAME, "<join code>", &o, &Render::default());
-    let head: Vec<&str> = s.lines().take(16).collect();
+    let s = script(NAME, "<join code>", &o, &Render::default(), None);
+    let head: Vec<&str> = s.lines().take(18).collect();
     assert_eq!(
         head.join("\n"),
         r#"#!/bin/sh
@@ -450,6 +514,8 @@ P_REPOS='app https://github.com/example/app.git
 web https://github.com/example/web.git'
 P_FORMULA='chrisjenx/tap/pooltime'
 P_DAEMON_DIR='/Library/LaunchDaemons'
+P_CANCEL_URL=''
+P_PIN=''
 P_PATH_PREFIX="$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/home/linuxbrew/.linuxbrew/bin""#
     );
     // The project's install.sh is inlined whole, and its heredoc can't end early.
@@ -473,8 +539,19 @@ P_PATH_PREFIX="$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/
 
 #[test]
 fn defaults_are_the_fleets_profile_and_no_role() {
-    let s = script(NAME, &code(), &SetupOptions::default(), &Render::default());
+    let s = script(
+        NAME,
+        &code(),
+        &SetupOptions::default(),
+        &Render::default(),
+        Some(PIN),
+    );
     assert!(s.contains("P_PROFILE='~/.claude-personal'\n"));
+    // Where it drops its code when the machine has joined already, and the pin for that.
+    assert!(s.contains(
+        "P_CANCEL_URL='https://fleet.example.lan:3470/fleet/v1/join/0123456789abcdef0123456789abcdef'\n"
+    ));
+    assert!(s.contains(&format!("P_PIN='{PIN}'\n")));
     assert!(s.contains("P_ROLE=''\n"));
     assert!(s.contains("P_GUI='0'\n"));
     assert!(s.contains("P_REPOS=''\n"));
@@ -483,39 +560,53 @@ fn defaults_are_the_fleets_profile_and_no_role() {
 #[test]
 fn one_liners_pin_the_server_or_trust_the_system() {
     let secret = "0123456789abcdef0123456789abcdef";
+    let failed = sh_quote(&fetch_failed(NAME));
     assert_eq!(
-        one_liner("https://fleet.example.lan:3470/", secret, Some("sha256//AbC+/=")),
-        format!("{{ curl -fsSLk --pinnedpubkey 'sha256//AbC+/=' 'https://fleet.example.lan:3470/fleet/v1/join/0123456789abcdef0123456789abcdef/install.sh' || echo {}; }} | sh", sh_quote(FETCH_FAILED))
+        one_liner("https://fleet.example.lan:3470/", secret, Some("sha256//AbC+/="), NAME),
+        format!("{{ curl -fsLk --pinnedpubkey 'sha256//AbC+/=' 'https://fleet.example.lan:3470/fleet/v1/join/0123456789abcdef0123456789abcdef/install.sh' || echo \"c=$?;\" {failed}; }} | sh")
     );
     assert_eq!(
-        one_liner("https://fleet.example.com", secret, None),
-        format!("{{ curl -fsSL 'https://fleet.example.com/fleet/v1/join/0123456789abcdef0123456789abcdef/install.sh' || echo {}; }} | sh", sh_quote(FETCH_FAILED))
+        one_liner("https://fleet.example.com", secret, None, NAME),
+        format!("{{ curl -fsL 'https://fleet.example.com/fleet/v1/join/0123456789abcdef0123456789abcdef/install.sh' || echo \"c=$?;\" {failed}; }} | sh")
     );
 }
 
-/// A link whose script can't be fetched fails with a reason, where `curl … | sh` would exit 0
-/// having run nothing.
+/// A link whose script can't be fetched fails with a reason (naming the machine), where `curl … |
+/// sh` would exit 0 having run nothing; curl's own error line is silenced (`-s`).
 #[test]
 fn a_one_liner_that_cannot_fetch_fails_saying_why() {
-    let dir = tempfile::tempdir().unwrap();
-    let curl = dir.path().join("curl");
-    write_exec(
-        &curl,
-        "#!/bin/sh\necho 'curl: (22) The requested URL returned error: 404' >&2\nexit 22\n",
-    );
-    let line = one_liner("https://fleet.example.com", &"0".repeat(32), None);
-    let out = Command::new("/bin/sh")
-        .args(["-c", &line])
-        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("pooltime: no setup script at that link"),
-        "{err}"
-    );
-    assert!(err.contains("pooltime server add-machine"), "{err}");
+    for (code, says) in [
+        (22, "pooltime: no setup script at that link"),
+        (56, "pooltime: no setup script at that link"),
+        (
+            7,
+            "couldn't fetch the setup script from the fleet server (curl error 7)",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let curl = dir.path().join("curl");
+        // A real curl prints its `curl: (22) …` line only without -s (or with -S).
+        write_exec(
+            &curl,
+            &format!(
+                "#!/bin/sh
+case \"$1\" in *s*) ;; *) echo 'curl: ({code}) failed' >&2 ;; esac\nexit {code}\n"
+            ),
+        );
+        let line = one_liner("https://fleet.example.com", &"0".repeat(32), None, NAME);
+        let out = Command::new("/bin/sh")
+            .args(["-c", &line])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(says), "{err}");
+        assert!(!err.contains("curl: ("), "{err}");
+        if code != 7 {
+            assert!(err.contains("pooltime server add-machine mini-1"), "{err}");
+        }
+    }
 }
 
 #[test]
@@ -588,7 +679,7 @@ fn a_fresh_mac_with_homebrew_is_set_up_and_a_second_run_changes_nothing() {
     let log = sb.log();
     for not_again in [
         "brew install",
-        "curl",
+        "curl -fsSL",
         "pooltime agent join --code-file",
         "git clone",
         "pooltime agent service install",
@@ -629,29 +720,212 @@ fn a_failed_step_stops_and_the_next_run_carries_on_from_there() {
     assert_eq!(sb.calls("pooltime agent service install --headless"), 1);
 }
 
-/// Under `curl … | sh` stdin is the pipe: the service install, which needs sudo, gets the
-/// terminal instead, and without one it stops saying how to finish without the spent code.
+/// Under `curl … | sh` stdin is the pipe. Without a terminal nothing runs as root, even where
+/// sudo needs no password: it stops saying how to finish without the spent code.
 #[test]
-fn the_service_install_asks_on_the_terminal_and_says_how_to_finish_without_one() {
-    let sb = Sandbox::new("Darwin");
+fn without_a_terminal_nothing_runs_as_root() {
+    for os in ["Darwin", "Linux"] {
+        let sb = Sandbox::new(os);
+        sb.with_brew();
+        sb.without_tty();
+        // POOLTIME_SETUP_YES approves the question; it can't stand in for the terminal.
+        let (status, out) = sb.run_env(&opts(), &[("POOLTIME_SETUP_YES", "1")]);
+        assert_eq!(status, 1, "{out}");
+        assert!(!sb.has_flag("sudo-ran"), "{out}");
+        assert!(out.contains("nothing was run as root"), "{out}");
+        let pt = sb.home.join("brew/bin/pooltime");
+        assert!(
+            out.contains(&format!(
+                "{} agent service install --headless",
+                pt.display()
+            )),
+            "{out}"
+        );
+        assert!(out.contains("agent doctor"), "{out}");
+        assert!(out.contains("pooltime server add-machine mini-1"), "{out}");
+        sb.assert_code_kept(&out);
+        if os == "Darwin" {
+            // Not even tried: the daemon needs sudo.
+            assert_eq!(sb.calls("pooltime agent service"), 0, "{}", sb.log());
+        }
+    }
+
+    // On Linux lingering may need no sudo (polkit): a pooltime that never runs sudo without a
+    // terminal is let try.
+    let sb = Sandbox::new("Linux");
     sb.with_brew();
     sb.without_tty();
+    sb.flag("polkit");
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(!sb.has_flag("sudo-ran"), "{out}");
+    assert!(out.contains("installed as a systemd user unit"), "{out}");
+}
+
+/// With a terminal it says what will run as root and asks first; no is a clean stop, and
+/// POOLTIME_SETUP_YES=1 answers for the user.
+#[test]
+fn the_service_step_asks_before_sudo() {
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    sb.answer("n");
     let (status, out) = sb.run(&opts());
     assert_eq!(status, 1, "{out}");
-    assert!(out.contains("sudo: a terminal is required"), "{out}");
+    assert!(out.contains("Go ahead? [y/N]"), "{out}");
+    assert!(out.contains("sudo installs"), "{out}");
     assert!(
-        out.contains("! installing the service failed (it needs sudo on a terminal): pooltime agent service install --headless"),
+        out.contains("not approved, so nothing was run as root"),
         "{out}"
     );
-    assert!(out.contains("then pooltime agent doctor"), "{out}");
-    assert!(out.contains("pooltime server add-machine mini-1"), "{out}");
-    sb.assert_code_kept(&out);
+    assert_eq!(sb.calls("pooltime agent service"), 0, "{}", sb.log());
 
-    // With a terminal it goes through (the default sandbox has one).
+    let (status, out) = sb.run_env(&opts(), &[("POOLTIME_SETUP_YES", "1")]);
+    assert_eq!(status, 0, "{out}");
+    assert!(out.contains("approved by POOLTIME_SETUP_YES=1"), "{out}");
+    assert!(!out.contains("Go ahead?"), "{out}");
+    assert!(sb.has_flag("sudo-ran"));
+
+    // y at the terminal.
     let sb = Sandbox::new("Linux");
     sb.with_brew();
     let (status, out) = sb.run(&opts());
     assert_eq!(status, 0, "{out}");
+    assert!(out.contains("Go ahead? [y/N]"), "{out}");
+    assert!(sb.has_flag("sudo-ran"));
+}
+
+#[test]
+fn the_service_step_can_be_skipped() {
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    let (status, out) = sb.run_env(&opts(), &[("POOLTIME_SETUP_NO_SERVICE", "1")]);
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent service"), 0, "{}", sb.log());
+    assert!(!out.contains("Go ahead?"), "{out}");
+    let left = &out[out.find("Left for you").expect(&out)..];
+    assert!(
+        left.contains("the agent service isn't installed (POOLTIME_SETUP_NO_SERVICE=1)"),
+        "{left}"
+    );
+}
+
+/// A shared machine whose Homebrew is someone else's: POOLTIME_SETUP_NO_BREW keeps out of it,
+/// pooltime comes from the release into ~/.local/bin, which new shells then find.
+#[test]
+fn no_brew_installs_into_the_home_and_puts_it_on_path() {
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    sb.with_claude();
+    release(&sb);
+    let (status, out) = sb.run_env(
+        &opts(),
+        &[("POOLTIME_SETUP_NO_BREW", "1"), ("SHELL", "/bin/zsh")],
+    );
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("brew"), 0, "{}", sb.log());
+    let pt = sb.home.join(".local/bin/pooltime");
+    assert!(pt.exists());
+    assert!(out.contains("gh isn't installed"), "{out}");
+    // Printed commands name it whole: a new shell may not have ~/.local/bin yet.
+    assert!(
+        out.contains(&format!("{} agent setup --base-url", pt.display())),
+        "{out}"
+    );
+    let zprofile = sb.home.join(".zprofile");
+    let rc = std::fs::read_to_string(&zprofile).unwrap();
+    assert_eq!(rc.matches(".local/bin").count(), 1, "{rc}");
+    // Once only.
+    let (status, out) = sb.run_env(
+        &opts(),
+        &[("POOLTIME_SETUP_NO_BREW", "1"), ("SHELL", "/bin/zsh")],
+    );
+    assert_eq!(status, 0, "{out}");
+    assert!(
+        out.contains("~/.local/bin is on PATH in new shells (.zprofile)"),
+        "{out}"
+    );
+    let rc = std::fs::read_to_string(&zprofile).unwrap();
+    assert_eq!(rc.matches(".local/bin").count(), 1, "{rc}");
+}
+
+/// Nothing installed in ~/.local/bin: no shell profile is touched.
+#[test]
+fn shell_profiles_are_left_alone_when_nothing_went_into_local_bin() {
+    let sb = Sandbox::new("Linux");
+    sb.with_brew();
+    sb.with_pooltime();
+    std::fs::create_dir_all(sb.home.join("brew/bin")).unwrap();
+    write_exec(&sb.home.join("brew/bin/claude"), "#!/bin/sh\necho 2.1.0\n");
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(!sb.home.join(".profile").exists(), "{out}");
+    assert!(!sb.home.join(".zprofile").exists(), "{out}");
+}
+
+/// Run again with a new code on a machine already joined under that name: the join is
+/// skipped and the server told to drop the code (by the code itself, kept off command lines).
+#[test]
+fn a_new_code_for_a_joined_machine_is_dropped() {
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(!sb.has_flag("cancelled"));
+    sb.clear_log();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent join --code-file"), 0);
+    let sent = std::fs::read_to_string(sb.home.join(".fake/cancelled")).unwrap();
+    assert_eq!(
+        sent,
+        "url = \"https://fleet.example.lan:3470/fleet/v1/join/0123456789abcdef0123456789abcdef\"\n"
+    );
+    assert!(
+        sb.log()
+            .contains(&format!("curl -fs -X DELETE -k --pinnedpubkey {PIN} -K -")),
+        "{}",
+        sb.log()
+    );
+    assert!(out.contains("dropped it on the fleet server"), "{out}");
+    sb.assert_code_kept(&out);
+    // A server that can't be told: said, and setup carries on.
+    sb.flag("cancel-fails");
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(
+        out.contains("couldn't drop this script's unused code"),
+        "{out}"
+    );
+}
+
+/// Views attach with what the script set: said, with how to change it, and with no --ssh it is
+/// left to check.
+#[test]
+fn the_ssh_target_is_said_and_how_to_change_it() {
+    let sb = Sandbox::new("Linux");
+    sb.with_brew();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(
+        out.contains("views attach to sessions here with ssh "),
+        "{out}"
+    );
+    let left = &out[out.find("Left for you").expect(&out)..];
+    assert!(left.contains("agent set --ssh USER@HOST"), "{left}");
+
+    let sb = Sandbox::new("Linux");
+    sb.with_brew();
+    let o = SetupOptions {
+        ssh: Some("me@mini-1.example.lan".into()),
+        ..opts()
+    };
+    let (status, out) = sb.run(&o);
+    assert_eq!(status, 0, "{out}");
+    assert!(
+        out.contains("views attach to sessions here with ssh me@mini-1.example.lan; to change it:"),
+        "{out}"
+    );
+    assert!(!out.contains("check views reach this machine"), "{out}");
 }
 
 /// A failing `agent set` stops with its error showing, rather than exiting silently.
@@ -711,21 +985,8 @@ fn missing_command_line_tools_stop_before_anything_is_installed() {
 #[test]
 fn without_homebrew_pooltime_comes_from_the_release_checked_against_its_checksum() {
     let sb = Sandbox::new("Darwin");
-    // The release: a tarball holding the pooltime stub, and its checksum file.
-    let asset = "pooltime-9.9.9-aarch64-apple-darwin.tar.gz";
-    let stage = sb.releases.join("stage");
-    std::fs::create_dir_all(&stage).unwrap();
-    write_exec(&stage.join("pooltime"), POOLTIME_STUB);
-    let tar = Command::new("tar")
-        .arg("-czf")
-        .arg(sb.releases.join(asset))
-        .arg("-C")
-        .arg(&stage)
-        .arg("pooltime")
-        .status()
-        .unwrap();
-    assert!(tar.success());
-    let bytes = std::fs::read(sb.releases.join(asset)).unwrap();
+    let asset = release(&sb);
+    let bytes = std::fs::read(sb.releases.join(&asset)).unwrap();
     let good = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
     let sums = sb.releases.join(format!("{asset}.sha256"));
 

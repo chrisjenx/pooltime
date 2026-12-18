@@ -345,6 +345,7 @@ mod tests {
                 headless,
                 name,
                 print,
+                yes: false,
             })))) => Ok((headless, name, print)),
             Ok(other) => panic!("{other:?}"),
             Err(e) => Err(e.to_string()),
@@ -366,6 +367,25 @@ mod tests {
             Ok((true, Some("sandbox".into()), true))
         );
         assert!(install(&["agent", "service", "install", "--print"]).is_err());
+        assert!(matches!(
+            parse(&["agent", "service", "install", "--headless", "--yes"])
+                .unwrap()
+                .command,
+            Some(Command::Agent(AgentCmd::Service(ServiceCmd::Install {
+                headless: true,
+                yes: true,
+                ..
+            })))
+        ));
+        assert!(parse(&[
+            "agent",
+            "service",
+            "install",
+            "--headless",
+            "--yes",
+            "--print"
+        ])
+        .is_err());
         assert!(install(&["agent", "service", "install", "--name", "a/b"]).is_err());
         assert!(matches!(
             parse(&[
@@ -380,7 +400,8 @@ mod tests {
             .command,
             Some(Command::Agent(AgentCmd::Service(ServiceCmd::Uninstall {
                 name: Some(_),
-                print: true
+                print: true,
+                yes: false
             })))
         ));
     }

@@ -2,6 +2,13 @@
 # The fleet server puts the P_* settings above it (see src/fleet/setup/mod.rs). POSIX sh.
 # Everything runs inside main, so the whole script has been read before anything runs: a
 # command that reads stdin can't eat the rest of a `curl … | sh`.
+#
+# Settings from the environment (put them before `sh` in the one-liner: `… | POOLTIME_SETUP_YES=1 sh`):
+#   POOLTIME_SETUP_YES=1         approve the service step's sudo without asking (a terminal is
+#                                still needed: without one nothing runs as root)
+#   POOLTIME_SETUP_NO_SERVICE=1  skip the service step (no sudo at all)
+#   POOLTIME_SETUP_NO_BREW=1     never use Homebrew: pooltime goes into ~/.local/bin (a shared
+#                                machine whose Homebrew belongs to someone else)
 
 LABEL=dev.pooltime.fleet-agent
 UNIT=pooltime-fleet-agent.service
@@ -10,6 +17,9 @@ LEFT=''
 JOINED=0
 # Where sudo can ask for a password. Under `curl … | sh` stdin is the pipe, not the terminal.
 TTY=${POOLTIME_SETUP_TTY:-/dev/tty}
+# The pooltime command, as an absolute path once it is installed: printed commands work in a
+# shell whose PATH lacks ~/.local/bin.
+pt=pooltime
 
 say() { printf '%s\n' "$*"; }
 step() { printf '\n%s\n' "$*"; }
@@ -34,7 +44,7 @@ finish() {
     if [ "$1" != 0 ] && [ "$JOINED" = 1 ]; then
         say ""
         say "stopped: this machine has joined the fleet as $P_NAME, so the code this script came with is used up and its one-liner won't fetch it again."
-        say "Do what the ! above says, then either finish by hand here (the pooltime command it names, then pooltime agent doctor),"
+        say "Do what the ! above says, then either finish by hand here (the pooltime command it names, then $pt agent doctor),"
         say "or make a new code on the fleet server (pooltime server add-machine $P_NAME, with the same options) and run its one-liner: it skips the join and carries on."
     elif [ "$1" != 0 ]; then
         say ""
@@ -43,20 +53,69 @@ finish() {
     exit "$1"
 }
 has() { command -v "$1" >/dev/null 2>&1; }
-# Run a command that may need sudo with the terminal as stdin when there is one, so sudo can ask
-# for a password (pooltime only lets sudo ask when stdin is a terminal).
-on_tty() {
-    # In a subshell: a failed redirection on `:` (a special builtin) ends dash itself.
-    if (: <"$TTY") 2>/dev/null; then
-        "$@" <"$TTY"
-    else
-        "$@" </dev/null
+# Homebrew, unless POOLTIME_SETUP_NO_BREW=1.
+brew_ok() { [ "${POOLTIME_SETUP_NO_BREW:-}" != 1 ] && has brew; }
+# Whether there is a terminal to ask on. In a subshell: a failed redirection on `:` (a special
+# builtin) ends dash itself.
+has_tty() { (: <"$TTY") 2>/dev/null; }
+# Run a command that may need sudo with the terminal as stdin, so sudo can ask for a password
+# (pooltime only lets sudo ask when stdin is a terminal). Only called when has_tty.
+on_tty() { "$@" <"$TTY"; }
+# Before anything runs as root: say what, and ask on the terminal (y/N), unless
+# POOLTIME_SETUP_YES=1 approved it already. Only called when has_tty.
+approve() {
+    note "$1"
+    if [ "${POOLTIME_SETUP_YES:-}" = 1 ]; then
+        note "approved by POOLTIME_SETUP_YES=1"
+        return 0
     fi
+    printf '    Go ahead? [y/N] '
+    answer=''
+    IFS= read -r answer <"$TTY" || true
+    case "$answer" in
+    y | Y | yes | Yes | YES) return 0 ;;
+    esac
+    printf '\n'
+    return 1
 }
 
 # A checksum of agent.toml without its token: changes when its settings do.
 settings_sum() {
     if [ -f "$1" ]; then grep -v '^token' "$1" | cksum; fi
+}
+
+# Tell the fleet server this script's code isn't needed (the machine has joined already), so
+# it can't join another machine as this one. The URL holds the secret: it goes to curl in a
+# config on stdin, never on a command line. Best effort: the code expires anyway.
+cancel_code() {
+    [ -n "$P_CANCEL_URL" ] || return 0
+    if [ -n "$P_PIN" ]; then
+        set -- -k --pinnedpubkey "$P_PIN"
+    else
+        set --
+    fi
+    if printf 'url = "%s"\n' "$P_CANCEL_URL" | curl -fs -X DELETE "$@" -K - >/dev/null 2>&1; then
+        note "this script's new code isn't needed: dropped it on the fleet server"
+    else
+        note "couldn't drop this script's unused code on the fleet server; it expires within 10 minutes"
+    fi
+}
+
+# Put ~/.local/bin on PATH for new login shells, once: ~/.zprofile for zsh (macOS's shell),
+# else ~/.profile.
+local_bin_on_path() {
+    case "${SHELL:-}" in
+    */zsh) rc="$HOME/.zprofile" ;;
+    */*) rc="$HOME/.profile" ;;
+    *) if [ "$os" = Darwin ]; then rc="$HOME/.zprofile"; else rc="$HOME/.profile"; fi ;;
+    esac
+    if grep -qs '\.local/bin' "$rc"; then
+        ok "~/.local/bin is on PATH in new shells (${rc#"$HOME"/})"
+    else
+        doing "put ~/.local/bin on PATH in new shells (${rc#"$HOME"/})"
+        # shellcheck disable=SC2016
+        printf '\n# Added by pooltime fleet setup: pooltime and claude live here.\nexport PATH="$HOME/.local/bin:$PATH"\n' >>"$rc"
+    fi
 }
 
 # pooltime from its latest release into ~/.local/bin, checked against the release's checksum
@@ -107,7 +166,7 @@ main() {
     step "[2/6] pooltime and Claude Code"
     if has pooltime; then
         ok "pooltime present"
-    elif has brew; then
+    elif brew_ok; then
         doing "brew install $P_FORMULA"
         brew install "$P_FORMULA" </dev/null
     else
@@ -117,7 +176,7 @@ main() {
     has pooltime || blocker "pooltime was installed but isn't on PATH ($PATH)"
     if ! pooltime agent join --help 2>/dev/null | grep -q -- --code-file; then
         doing "update pooltime (this release can't read a join code from stdin)"
-        if has brew && brew list --versions pooltime >/dev/null 2>&1; then
+        if brew_ok && brew list --versions pooltime >/dev/null 2>&1; then
             brew upgrade "$P_FORMULA" </dev/null || true
         else
             install_pooltime || true
@@ -126,7 +185,8 @@ main() {
             blocker "$(pooltime --version 2>/dev/null) is too old for this setup and no newer release was found"
         fi
     fi
-    ok "$(pooltime --version)"
+    pt=$(command -v pooltime)
+    ok "$(pooltime --version) ($pt)"
     if has claude; then
         ok "Claude Code present"
     else
@@ -137,7 +197,10 @@ main() {
     fi
     # The service gets this exact path: a launchd job's PATH has no ~/.local/bin.
     claude_bin=$(command -v claude)
-    if has brew; then
+    if [ "${pt%/*}" = "$HOME/.local/bin" ] || [ "${claude_bin%/*}" = "$HOME/.local/bin" ]; then
+        local_bin_on_path
+    fi
+    if brew_ok; then
         missing=''
         for t in gh jq; do has "$t" || missing="$missing $t"; done
         if [ -n "$missing" ]; then
@@ -158,14 +221,16 @@ main() {
     fi
     if [ "$joined" = "$P_NAME" ]; then
         ok "joined as $P_NAME"
+        cancel_code
     elif [ -n "$joined" ]; then
+        cancel_code
         blocker "this machine is already joined as $joined: set it up under that name, or revoke it on the fleet server (pooltime server revoke $joined --role machine) and remove $cfg first"
     else
         mkdir -p "$profile_dir"
         doing "join as $P_NAME (with a single-use code, read from stdin)"
         # printf is a builtin: the code is never on a command line. CLAUDE_CONFIG_DIR: a key the
         # server hands out lands in the profile the agent serves.
-        if out=$(printf '%s\n' "$P_CODE" | CLAUDE_CONFIG_DIR="$profile_dir" pooltime agent join --code-file - 2>&1); then
+        if out=$(printf '%s\n' "$P_CODE" | CLAUDE_CONFIG_DIR="$profile_dir" "$pt" agent join --code-file - 2>&1); then
             ok "joined as $P_NAME"
             JOINED=1
         else
@@ -174,6 +239,7 @@ main() {
         fi
     fi
     P_CODE=''
+    P_CANCEL_URL=''
 
     step "[4/6] Configure"
     mkdir -p "$profile_dir" "$HOME/git"
@@ -208,31 +274,37 @@ main() {
     done
     set +f
     IFS=$old_ifs
-    sethelp=$(pooltime agent set --help 2>/dev/null || true)
+    sethelp=$("$pt" agent set --help 2>/dev/null || true)
     if [ -n "$P_ROLE" ]; then
         case "$sethelp" in
         *--role*) set -- "$@" --role "$P_ROLE" ;;
-        *) left "role $P_ROLE isn't set: this pooltime's agent set has no --role yet; once it updates: pooltime agent set --role $P_ROLE" ;;
+        *) left "role $P_ROLE isn't set: this pooltime's agent set has no --role yet; once it updates: $pt agent set --role $P_ROLE" ;;
         esac
     fi
     if [ -n "$P_CAPACITY" ]; then
         case "$sethelp" in
         *--capacity*) set -- "$@" --capacity "$P_CAPACITY" ;;
-        *) left "capacity $P_CAPACITY isn't set: this pooltime's agent set has no --capacity yet; once it updates: pooltime agent set --capacity $P_CAPACITY" ;;
+        *) left "capacity $P_CAPACITY isn't set: this pooltime's agent set has no --capacity yet; once it updates: $pt agent set --capacity $P_CAPACITY" ;;
         esac
     fi
-    pooltime agent set "$@" </dev/null >/dev/null || blocker "saving the agent settings failed (above): pooltime agent set $*"
+    "$pt" agent set "$@" </dev/null >/dev/null || blocker "saving the agent settings failed (above): $pt agent set $*"
     ok "settings saved: profile $P_PROFILE, ssh $ssh_target, repos:${repo_names:- none}"
+    if [ -n "$P_SSH" ]; then
+        note "views attach to sessions here with ssh $ssh_target; to change it: $pt agent set --ssh USER@HOST"
+    else
+        note "views attach to sessions here with ssh $ssh_target (this machine's user@hostname; no --ssh was given)"
+        left "check views reach this machine as $ssh_target (from a view: ssh $ssh_target true); if not: $pt agent set --ssh USER@HOST (a name or address that resolves there)"
+    fi
     if [ -n "$repo_names" ]; then
-        if pooltime agent trust --help >/dev/null 2>&1; then
-            if pooltime agent trust --all </dev/null; then
+        if "$pt" agent trust --help >/dev/null 2>&1; then
+            if "$pt" agent trust --all </dev/null; then
                 ok "repos trusted in Claude Code"
             else
-                left "trusting the repos in Claude Code failed (above): pooltime agent trust --all"
+                left "trusting the repos in Claude Code failed (above): $pt agent trust --all"
             fi
         else
             for name in $repo_names; do
-                left "trust ~/git/$name once in Claude Code (sessions refuse an untrusted folder): cd ~/git/$name && CLAUDE_CONFIG_DIR=$profile_dir claude, accept, quit"
+                left "trust ~/git/$name once in Claude Code (sessions refuse an untrusted folder): cd ~/git/$name && CLAUDE_CONFIG_DIR=$profile_dir $claude_bin, accept, quit"
             done
         fi
     fi
@@ -241,11 +313,17 @@ main() {
     if grep -q ANTHROPIC_BASE_URL "$profile_dir/settings.json" 2>/dev/null; then
         ok "Claude Code here uses the pool ($P_PROFILE)"
     else
-        left "inference not configured: point Claude Code at the pool with pooltime agent setup --base-url URL --auth-token-file FILE --claude-config-dir $profile_dir (the fleet server hands out no key: no [fleet] inference_url)"
+        left "inference not configured: point Claude Code at the pool with $pt agent setup --base-url URL --auth-token-file FILE --claude-config-dir $profile_dir (the fleet server hands out no key: no [fleet] inference_url)"
     fi
 
     step "[5/6] Agent service"
-    if [ "$os" = Darwin ]; then
+    if [ "$P_GUI" = 1 ]; then svc_flag=''; else svc_flag=' --headless'; fi
+    # Nothing runs as root without a terminal to ask on: this says how to finish instead.
+    no_tty="there is no terminal here to ask for $user's password, so nothing was run as root: run this again on a terminal (ssh -t, or at the console), or finish by hand: $pt agent service install$svc_flag, then $pt agent doctor"
+    if [ "${POOLTIME_SETUP_NO_SERVICE:-}" = 1 ]; then
+        note "skipped (POOLTIME_SETUP_NO_SERVICE=1)"
+        left "the agent service isn't installed (POOLTIME_SETUP_NO_SERVICE=1): to run the agent from boot, $pt agent service install$svc_flag (it uses sudo on a terminal); or run $pt agent run in a terminal"
+    elif [ "$os" = Darwin ]; then
         daemon="$P_DAEMON_DIR/$LABEL.plist"
         login_agent="$HOME/Library/LaunchAgents/$LABEL.plist"
         if [ "$P_GUI" = 1 ]; then
@@ -257,45 +335,58 @@ main() {
                 ok "installed as a login-session agent"
             else
                 if [ -f "$daemon" ]; then
-                    doing "remove the headless daemon first (sudo asks for $user's password)"
-                    on_tty pooltime agent service uninstall || blocker "removing the headless daemon failed (it needs sudo on a terminal): run pooltime agent service uninstall, then pooltime agent service install"
+                    has_tty || blocker "a headless daemon from an earlier setup ($daemon) has to go first, which needs sudo, and $no_tty"
+                    approve "next: sudo removes the headless daemon $daemon (sudo asks for $user's password), then the agent is installed as a login-session agent" ||
+                        blocker "not approved, so nothing was run as root: to finish by hand, $pt agent service uninstall, then $pt agent service install"
+                    doing "remove the headless daemon first"
+                    on_tty "$pt" agent service uninstall || blocker "removing the headless daemon failed (above): $pt agent service uninstall, then $pt agent service install"
                 fi
                 doing "install the agent as a login-session agent"
-                pooltime agent service install </dev/null || blocker "installing the service failed (above): pooltime agent service install"
+                "$pt" agent service install </dev/null || blocker "installing the service failed (above): $pt agent service install"
                 ok "installed as a login-session agent"
             fi
             gui_notes
         elif [ -f "$daemon" ] && [ "$changed" = 0 ]; then
             ok "installed as a headless launchd daemon (starts at boot, nobody logged in)"
         else
-            doing "install the agent as a headless launchd daemon, which starts at boot (sudo asks for $user's password)"
-            on_tty pooltime agent service install --headless || blocker "installing the service failed (it needs sudo on a terminal): pooltime agent service install --headless"
+            has_tty || blocker "the agent service is a launchd daemon in $P_DAEMON_DIR, which needs sudo, and $no_tty"
+            approve "next: sudo installs $daemon, a launchd daemon that runs $pt agent run as $user from boot, with nobody logged in (sudo asks for $user's password)" ||
+                blocker "not approved, so nothing was run as root: to finish by hand, $pt agent service install --headless, then $pt agent doctor (or run this again with POOLTIME_SETUP_NO_SERVICE=1 to skip the service)"
+            doing "install the agent as a headless launchd daemon"
+            on_tty "$pt" agent service install --headless || blocker "installing the service failed (above): $pt agent service install --headless"
             ok "installed as a headless launchd daemon (starts at boot, nobody logged in)"
         fi
     else
         unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$UNIT"
         lingers=0
         if has loginctl && loginctl show-user "$user" -p Linger 2>/dev/null | grep -q yes; then lingers=1; fi
-        if [ "$P_GUI" = 1 ]; then
-            flag=''
-            what="install the agent as a systemd user unit"
-        else
-            flag='--headless'
-            what="install the agent as a systemd user unit that starts at boot (may ask for $user's password)"
-        fi
         if [ -f "$unit" ] && { [ "$P_GUI" = 1 ] || [ "$lingers" = 1 ]; } && [ "$changed" = 0 ]; then
             ok "installed as a systemd user unit"
-        else
-            doing "$what"
+        elif [ "$P_GUI" = 1 ] || [ "$lingers" = 1 ]; then
+            # No root needed: a plain user unit, or lingering is on already.
+            doing "install the agent as a systemd user unit"
             # shellcheck disable=SC2086
-            on_tty pooltime agent service install $flag || blocker "installing the service failed (above): pooltime agent service install $flag"
+            "$pt" agent service install $svc_flag </dev/null || blocker "installing the service failed (above): $pt agent service install$svc_flag"
             ok "installed as a systemd user unit"
+        elif has_tty; then
+            approve "next: install a systemd user unit and turn on lingering for $user (loginctl enable-linger), so it starts at boot; if polkit doesn't allow that, sudo asks for $user's password" ||
+                blocker "not approved, so nothing was run as root: to finish by hand, $pt agent service install --headless, then $pt agent doctor (or run this again with POOLTIME_SETUP_NO_SERVICE=1 to skip the service)"
+            doing "install the agent as a systemd user unit that starts at boot"
+            on_tty "$pt" agent service install --headless || blocker "installing the service failed (above): $pt agent service install --headless"
+            ok "installed as a systemd user unit"
+        elif "$pt" agent service install --help 2>/dev/null | grep -q -- --yes; then
+            # This pooltime never runs sudo without a terminal: lingering may still need none.
+            doing "install the agent as a systemd user unit that starts at boot (without sudo: no terminal)"
+            "$pt" agent service install --headless </dev/null || blocker "installing the service failed (above): turning on lingering needs sudo, and $no_tty"
+            ok "installed as a systemd user unit"
+        else
+            blocker "the agent service needs lingering (loginctl enable-linger), which may need sudo, and $no_tty"
         fi
     fi
 
     step "[6/6] Check"
-    if pooltime agent doctor --help >/dev/null 2>&1; then
-        pooltime agent doctor </dev/null || left "pooltime agent doctor found problems (above)"
+    if "$pt" agent doctor --help >/dev/null 2>&1; then
+        "$pt" agent doctor </dev/null || left "$pt agent doctor found problems (above)"
     else
         ok "agent configured; it shows online in views within seconds"
     fi

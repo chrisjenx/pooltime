@@ -1577,3 +1577,72 @@ fn install_with_nothing_running_never_asks() {
     assert!(live.calls().is_empty());
     assert!(launchd::plist_path(&env).exists());
 }
+
+/// `pooltime agent service install --headless` with no terminal on stdin (`curl … | sh`) and a
+/// `sudo` that would succeed without a password: sudo is never called unless `--yes` approves
+/// it, and then only as `sudo -n`. Every command it may run is a stub in a temp PATH.
+#[test]
+fn a_headless_agent_service_never_runs_sudo_without_a_terminal_unless_approved() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let pt_home = home.join(".pooltime");
+    let stubs = dir.path().join("stubs");
+    let log = dir.path().join("calls");
+    fs::create_dir_all(pt_home.join("fleet")).unwrap();
+    fs::create_dir_all(&stubs).unwrap();
+    fs::write(
+        pt_home.join("fleet/agent.toml"),
+        "server = \"https://fleet.example.lan:3470\"\ntoken = \"ptf_0000\"\nmachine = \"mini-1\"\ncert = \"cert.pem\"\n",
+    )
+    .unwrap();
+    let stub = |name: &str, body: &str| {
+        let p = stubs.join(name);
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\nprintf '{name} %s\\n' \"$*\" >> '{}'\n{body}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    stub("sudo", "exit 0");
+    stub("id", "echo me");
+    stub("loginctl", "exit 1");
+    stub("systemctl", "exit 0");
+    stub("launchctl", "exit 0");
+    let run = |extra: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        c.args(["agent", "service", "install", "--headless"])
+            .args(extra)
+            .env_clear()
+            .env("HOME", &home)
+            .env("POOLTIME_HOME", &pt_home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("PATH", &stubs)
+            .stdin(std::process::Stdio::null());
+        crate::support::procs::output(&mut c)
+    };
+    let out = run(&[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("no terminal"), "{err}");
+    let calls = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !calls.contains("sudo"),
+        "sudo ran without a terminal:\n{calls}"
+    );
+
+    let out = run(&["--yes"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls = fs::read_to_string(&log).unwrap_or_default();
+    let sudo: Vec<&str> = calls.lines().filter(|l| l.starts_with("sudo ")).collect();
+    assert!(!sudo.is_empty(), "{calls}");
+    assert!(sudo.iter().all(|l| l.starts_with("sudo -n ")), "{calls}");
+}

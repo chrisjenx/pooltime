@@ -473,7 +473,17 @@ fn add(
     if let Some(warning) = unreachable_warning(&url, &auth.join_hosts().unwrap_or_default()) {
         eprintln!("warning: {warning}");
     }
-    if setup.is_some() {
+    if let Some(setup) = setup {
+        if auth
+            .active_names(Role::Machine)
+            .unwrap_or_default()
+            .contains(name)
+        {
+            eprintln!("warning: {name} is already an active machine. Its setup script skips the join on the machine joined as {name} (and drops this code), so running it there again is safe; joining any other machine with this code replaces {name}'s token, and the machine now running as {name} stops working");
+        }
+        if setup.ssh.is_none() {
+            eprintln!("warning: no --ssh: views will attach with the machine's own user@hostname, which has to resolve from them; if it may not, make the code again with --ssh me@{name}.example.lan (or change it later on the machine: pooltime agent set --ssh TARGET)");
+        }
         let secret = crate::fleet::server::auth::JoinCode::decode(&code)?.code;
         let spki = (!system)
             .then_some(server.spki.as_str())
@@ -481,12 +491,48 @@ fn add(
         eprintln!("\nto set the machine up, run this on it (it installs pooltime and Claude Code, joins, configures the agent and its service):\n");
         eprintln!(
             "   {}\n",
-            crate::fleet::setup::one_liner(&url, &secret, spki)
+            crate::fleet::setup::one_liner(&url, &secret, spki, name)
         );
         eprintln!("the link is the join secret until the machine joins: paste it with the leading space, which keeps it out of shell history (bash with HISTCONTROL=ignorespace, zsh with HIST_IGNORE_SPACE)");
-        eprintln!("or from an admin view: pooltime fleet onboard [user@]host --name {name}");
+        eprintln!("before `| sh` you can add POOLTIME_SETUP_YES=1 (approve the sudo step), POOLTIME_SETUP_NO_SERVICE=1 (skip the service) or POOLTIME_SETUP_NO_BREW=1 (no Homebrew: pooltime goes into ~/.local/bin)");
+        eprintln!("or from an admin view: {}", onboard_hint(name, setup));
     }
     Ok(())
+}
+
+/// The `pooltime fleet onboard` line with the same options as the code (`--ssh`, when given, is
+/// the target to reach).
+fn onboard_hint(name: &str, setup: &crate::fleet::setup::SetupOptions) -> String {
+    let word = |w: &str| {
+        if w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@~+,".contains(c))
+        {
+            w.to_string()
+        } else {
+            crate::fleet::setup::sh_quote(w)
+        }
+    };
+    let target = setup.ssh.as_deref().unwrap_or("[user@]host");
+    let mut line = format!("pooltime fleet onboard {target} --name {name}");
+    if let Some(r) = &setup.role {
+        line.push_str(&format!(" --role {r}"));
+    }
+    if let Some(c) = setup.capacity {
+        line.push_str(&format!(" --capacity {c}"));
+    }
+    for r in &setup.repos {
+        line.push_str(&format!(
+            " --repo {}",
+            word(&format!("{}={}", r.name, r.url))
+        ));
+    }
+    if let Some(p) = &setup.profile {
+        line.push_str(&format!(" --profile {}", word(p)));
+    }
+    if setup.gui {
+        line.push_str(" --gui");
+    }
+    line
 }
 
 /// Why a code for `url` may not reach the server from another machine: its host is this host
@@ -586,6 +632,31 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_onboard_hint_carries_the_codes_options() {
+        use crate::fleet::setup::{RepoSpec, SetupOptions};
+        assert_eq!(
+            onboard_hint("mini-1", &SetupOptions::default()),
+            "pooltime fleet onboard [user@]host --name mini-1"
+        );
+        let o = SetupOptions {
+            role: Some("heavy".into()),
+            capacity: Some(4),
+            repos: vec![RepoSpec {
+                name: "app".into(),
+                url: "https://github.com/example/app.git".into(),
+            }],
+            profile: Some("~/.claude-personal".into()),
+            gui: true,
+            ssh: Some("me@mini-1.example.lan".into()),
+        };
+        assert_eq!(
+            onboard_hint("mini-1", &o),
+            "pooltime fleet onboard me@mini-1.example.lan --name mini-1 --role heavy --capacity 4 \
+             --repo app=https://github.com/example/app.git --profile ~/.claude-personal --gui"
+        );
+    }
 
     #[test]
     fn tokens_hide_revoked_rows_unless_all() {

@@ -156,8 +156,20 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// The setup script for machine `name`, carrying `join_code` (the whole `ptj…` code).
-pub fn script(name: &str, join_code: &str, opts: &SetupOptions, render: &Render) -> String {
+/// The setup script for machine `name`, carrying `join_code` (the whole `ptj…` code). `spki`
+/// pins the server's key (as in [`one_liner`]) for the one request the script makes to the
+/// server itself: dropping the code when the machine has joined already ([`cancel_path`]).
+pub fn script(
+    name: &str,
+    join_code: &str,
+    opts: &SetupOptions,
+    render: &Render,
+    spki: Option<&str>,
+) -> String {
+    // A placeholder code (a dry run) has no server to tell.
+    let cancel = crate::fleet::server::auth::JoinCode::decode(join_code)
+        .map(|c| format!("{}{}", c.url.trim_end_matches('/'), cancel_path(&c.code)))
+        .unwrap_or_default();
     let repos: Vec<String> = opts
         .repos
         .iter()
@@ -177,6 +189,8 @@ pub fn script(name: &str, join_code: &str, opts: &SetupOptions, render: &Render)
         ("P_REPOS", repos.join("\n")),
         ("P_FORMULA", FORMULA.to_string()),
         ("P_DAEMON_DIR", render.daemon_dir.clone()),
+        ("P_CANCEL_URL", cancel),
+        ("P_PIN", spki.unwrap_or_default().to_string()),
     ];
     let mut out = format!(
         "#!/bin/sh\n\
@@ -198,24 +212,39 @@ pub fn script_path(secret: &str) -> String {
     format!("/fleet/v1/join/{secret}/install.sh")
 }
 
-/// The command to run on the machine: fetch its script from `server` (the join code's URL) and
-/// run it. `spki` (`sha256//…`) pins the server's own key for a self-signed server; `None` trusts
-/// the system's certificate authorities (a server behind a proxy with a public certificate).
-pub fn one_liner(server: &str, secret: &str, spki: Option<&str>) -> String {
+/// The path that drops the unused code whose secret is `secret` (`DELETE`).
+pub fn cancel_path(secret: &str) -> String {
+    format!("/fleet/v1/join/{secret}")
+}
+
+/// The command to run on machine `name`: fetch its script from `server` (the join code's URL)
+/// and run it. `spki` (`sha256//…`) pins the server's own key for a self-signed server; `None`
+/// trusts the system's certificate authorities (a server behind a proxy with a public
+/// certificate).
+pub fn one_liner(server: &str, secret: &str, spki: Option<&str>, name: &str) -> String {
     let url = format!("{}{}", server.trim_end_matches('/'), script_path(secret));
+    // `-s` without `-S`: curl's own `curl: (22) …` line is replaced by the one below.
     let fetch = match spki {
         // `-k` skips the CA check only: curl still refuses any key but the pinned one.
         Some(pin) => format!(
-            "curl -fsSLk --pinnedpubkey {} {}",
+            "curl -fsLk --pinnedpubkey {} {}",
             sh_quote(pin),
             sh_quote(&url)
         ),
-        None => format!("curl -fsSL {}", sh_quote(&url)),
+        None => format!("curl -fsL {}", sh_quote(&url)),
     };
     // A plain `curl … | sh` whose fetch fails (a used or expired code is a bare 404) feeds `sh`
-    // nothing and exits 0: say so and fail instead.
-    format!("{{ {fetch} || echo {}; }} | sh", sh_quote(FETCH_FAILED))
+    // nothing and exits 0: say why and fail instead. `$?` is curl's exit status: 22 for the
+    // 404, or 56 when curl, failing on it, drops the connection first (HTTP/2).
+    format!(
+        "{{ {fetch} || echo \"c=$?;\" {}; }} | sh",
+        sh_quote(&fetch_failed(name))
+    )
 }
 
-/// What the one-liner runs when its script can't be fetched.
-const FETCH_FAILED: &str = "echo \"pooltime: no setup script at that link: it works once, until the machine joins, and for 10 minutes at most. Make a new one on the fleet server: pooltime server add-machine NAME\" >&2; exit 1";
+/// What the one-liner runs when its script can't be fetched; `$c` is curl's exit status.
+fn fetch_failed(name: &str) -> String {
+    format!(
+        "if [ \"$c\" = 22 ] || [ \"$c\" = 56 ]; then echo \"pooltime: no setup script at that link: it works once, until the machine joins, and for 10 minutes at most. Make a new one on the fleet server: pooltime server add-machine {name}\" >&2; else echo \"pooltime: couldn't fetch the setup script from the fleet server (curl error $c): is the server up and reachable from here?\" >&2; fi; exit 1"
+    )
+}

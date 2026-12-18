@@ -1269,7 +1269,7 @@ async fn only_admins_make_machine_join_codes_and_each_works_once() {
     assert_eq!(path6, format!("/fleet/v1/join/{secret6}/install.sh"));
     let one_liner = v["one_liner"].as_str().unwrap();
     assert!(
-        one_liner.starts_with("{ curl -fsSLk --pinnedpubkey 'sha256//"),
+        one_liner.starts_with("{ curl -fsLk --pinnedpubkey 'sha256//"),
         "{one_liner}"
     );
     assert!(
@@ -1308,6 +1308,39 @@ async fn only_admins_make_machine_join_codes_and_each_works_once() {
     let dir6 = tempfile::tempdir().unwrap();
     agent::join(dir6.path(), &code6).await.unwrap();
     assert_eq!(get(path6.clone()).await.unwrap().status(), 404);
+    // A setup script on a machine joined already drops its unused code by the secret alone
+    // (no token, no protocol header): gone for its script and for joining. A used code, a
+    // view's, an unknown or a malformed one is left alone (a bare 404).
+    let r = ask(&f, &admin, json!({"name": "mini-6"})).await;
+    let v: Value = r.json().await.unwrap();
+    let code8 = v["code"].as_str().unwrap().to_string();
+    let secret8 = JoinCode::decode(&code8).unwrap().code;
+    let del = |secret: String| {
+        f.client
+            .delete(format!("{}/fleet/v1/join/{secret}", f.base))
+            .send()
+    };
+    assert_eq!(del(secret8.clone()).await.unwrap().status(), 204);
+    assert_eq!(
+        get(format!("/fleet/v1/join/{secret8}/install.sh"))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert!(agent::join(tempfile::tempdir().unwrap().path(), &code8)
+        .await
+        .is_err());
+    let view_secret = f.code(Role::View, "tablet-2");
+    for secret in [
+        secret8,
+        secret6.clone(),
+        view_secret,
+        "0".repeat(32),
+        "not-hex".to_string(),
+    ] {
+        assert_eq!(del(secret.clone()).await.unwrap().status(), 404, "{secret}");
+    }
     // Bad setup options are refused before any code is made.
     for setup in [
         json!({"role": "huge"}),
@@ -1327,7 +1360,7 @@ async fn only_admins_make_machine_join_codes_and_each_works_once() {
         .all(|c| c.name != "mini-7"));
 
     // Each admin makes only so many in a while; `check` doesn't count.
-    let made = 4; // mini-1, mini-2, mini-3 and mini-6 (mini-4 was laptop's)
+    let made = 5; // mini-1, mini-2, mini-3 and mini-6 twice (mini-4 was laptop's)
     for i in made..server::JOIN_CODE_LIMIT {
         let r = ask(&f, &admin, json!({"name": format!("x-{i}")})).await;
         assert_eq!(r.status(), 200, "code {i}");
@@ -1395,9 +1428,10 @@ async fn the_one_liner_fetches_the_script_pinned_to_the_servers_key() {
     assert!(!out.status.success(), "a wrong pin was accepted");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("pooltime: no setup script at that link"),
+        err.contains("pooltime: couldn't fetch the setup script from the fleet server (curl error"),
         "{err}"
     );
+    assert!(!err.contains("curl: ("), "curl's own line shows: {err}");
     // So does a link whose code is unknown (or used, or expired): a bare 404.
     let secret = one_liner.split("/fleet/v1/join/").nth(1).unwrap()[..32].to_string();
     let out = run(one_liner
@@ -1479,9 +1513,45 @@ fn server_commands_print_join_codes_and_list_tokens() {
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(
         err.contains(&format!(
-            "{{ curl -fsSL 'https://fleet.example.com/fleet/v1/join/{}/install.sh' || echo ",
+            "{{ curl -fsL 'https://fleet.example.com/fleet/v1/join/{}/install.sh' || echo ",
             code.code
         )),
+        "{err}"
+    );
+    // No --ssh: said; the onboard hint carries the same options.
+    assert!(err.contains("warning: no --ssh"), "{err}");
+    assert!(
+        err.contains("pooltime fleet onboard [user@]host --name mini-2 --repo app=https://github.com/example/app.git"),
+        "{err}"
+    );
+    // A code for a machine that has joined already: warned.
+    {
+        let auth = FleetAuth::open(&home.path().join("fleet/fleet.db")).unwrap();
+        let joined = auth
+            .create_join_code(
+                Role::Machine,
+                "mini-9",
+                JOIN_TTL,
+                "https://fleet.example.com",
+                CodeTrust::System,
+            )
+            .unwrap();
+        auth.redeem(&JoinCode::decode(&joined).unwrap().code)
+            .unwrap();
+    }
+    let out = run(&[
+        "server",
+        "add-machine",
+        "mini-9",
+        "--ssh",
+        "me@mini-9.example.lan",
+    ]);
+    assert!(out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("mini-9 is already an active machine"), "{err}");
+    assert!(!err.contains("no --ssh"), "{err}");
+    assert!(
+        err.contains("pooltime fleet onboard me@mini-9.example.lan --name mini-9"),
         "{err}"
     );
     let shown = String::from_utf8(run(&["server", "join-url"]).stdout).unwrap();

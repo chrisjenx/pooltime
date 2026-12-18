@@ -153,6 +153,10 @@ pub enum ServiceCmd {
         /// With --headless: don't run sudo; print the root steps to run instead.
         #[arg(long, requires = "headless")]
         print: bool,
+        /// Without a terminal, run sudo anyway as `sudo -n` (only works where sudo needs no
+        /// password). Without this, sudo is never run without a terminal to ask on.
+        #[arg(long, conflicts_with = "print")]
+        yes: bool,
     },
     /// Stop the service and remove it.
     Uninstall {
@@ -162,6 +166,9 @@ pub enum ServiceCmd {
         /// Don't run sudo for a headless service; print the root steps to run instead.
         #[arg(long)]
         print: bool,
+        /// Without a terminal, run sudo anyway as `sudo -n` (see `install --yes`).
+        #[arg(long, conflicts_with = "print")]
+        yes: bool,
     },
 }
 
@@ -540,6 +547,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
         AgentCmd::Run => {
             init_logging();
             let cfg = AgentConfig::load(&dir)?;
+            let _instance = agent::instance::acquire(&dir)?;
             let cli = cfg.claude_cli();
             agent::run(cfg, cli, shutdown_signal()).await?;
             Ok(0)
@@ -677,7 +685,8 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     return Ok(1);
                 }
             };
-            let report = agent::doctor::run(&cfg).await;
+            let mut report = agent::doctor::run(&cfg).await;
+            report.lines.extend(agent::doctor::local_checks(paths));
             for line in &report.lines {
                 println!("{line}");
             }
@@ -715,6 +724,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             headless,
             name,
             print,
+            yes,
         }) => {
             let mut cfg = AgentConfig::load(&dir)?;
             // A service does not inherit this shell's Claude Code profile: keep it in agent.toml.
@@ -734,6 +744,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             let opts = service::Options {
                 headless,
                 print_only: print,
+                yes,
             };
             match service::install(&job, &["agent".into(), "run".into()], paths, opts)? {
                 service::Installed::Started(at) => {
@@ -751,11 +762,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
-        AgentCmd::Service(ServiceCmd::Uninstall { name, print }) => {
+        AgentCmd::Service(ServiceCmd::Uninstall { name, print, yes }) => {
             let job = service::Job::named(service::Role::Agent, name);
             let opts = service::Options {
                 headless: false,
                 print_only: print,
+                yes,
             };
             let (had, pending) = service::uninstall(&job, paths, opts)?;
             if !pending.is_empty() {
