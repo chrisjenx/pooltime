@@ -13,7 +13,7 @@ runbook they automate, with the manual steps and the reasons: [docs/fleet-rollou
 | `join.yml` | mints a join code on the server (`delegate_to`) and redeems it on the mini, only when not joined |
 | `configure.yml` | `agent set` (repos, repo roots, SSH, Claude config dir, role, capacity), `max_sessions`/`auto_update`, `agent setup` for inference |
 | `service.yml` | `agent service install --headless --print` as the user, the printed root steps with become (only when the definition changed or the job isn't loaded), and a check that it runs |
-| `verify.yml` | waits until the machine is online in `pooltime view --json` |
+| `verify.yml` | runs the remote pool probe and checks the status line reads `pool N/M · remote` (when a profile points at the pool), then waits until the machine is online in `pooltime view --json` |
 | `revoke.yml` | revokes the token, removes the service and the agent's server files; optional cleanup |
 | `roles/pooltime/defaults/main.yml` | every variable, with comments |
 

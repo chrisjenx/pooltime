@@ -948,6 +948,30 @@ fn setup_writes_env_keeping_other_settings_and_never_prints_the_token() {
     assert_eq!(names, ["setup-endpoints.json"]);
     let recorded = std::fs::read_to_string(home.join("fleet/setup-endpoints.json")).unwrap();
     assert!(recorded.contains("http://127.0.0.1:9") && !recorded.contains("sekrit-token"));
+    // The profile is recorded as pointed at that pool, so its status line reports the pool
+    // there (as after `connect --remote`), again without the token.
+    let records = || -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(home.join("run/remote-profiles.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    let r = records();
+    assert_eq!(r["profiles"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["profiles"][0]["id"], "claude");
+    assert_eq!(r["profiles"][0]["base_url"], "http://127.0.0.1:9");
+    assert!(!r.to_string().contains("sekrit-token"));
+
+    // A pool root given with a trailing slash is written (and recorded) in its normal form.
+    let mut c = args("http://127.0.0.1:10/");
+    let out = procs::output(&mut c);
+    assert!(out.status.success(), "{out:?}");
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:10");
+    let r = records();
+    assert_eq!(r["profiles"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["profiles"][0]["base_url"], "http://127.0.0.1:10");
 }
 
 #[tokio::test]

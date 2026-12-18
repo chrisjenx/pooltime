@@ -507,6 +507,21 @@ pub async fn probe_all_and_cache(paths: &Paths) -> anyhow::Result<()> {
     write_health_cache(paths, &map)
 }
 
+/// What `pooltime statusline --probe-remote` runs: [`probe_all_and_cache`] on its own runtime,
+/// bounded so a hung name lookup (a blocking thread) cannot keep probes piling up. Called outside
+/// any runtime.
+pub fn probe_remote_now(paths: &Paths) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    // The timeout is built inside the runtime: its timer needs the runtime's time driver.
+    let _ = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(20), probe_all_and_cache(paths)).await
+    });
+    rt.shutdown_timeout(Duration::from_secs(1));
+    Ok(())
+}
+
 /// The status line's pool segment for a profile pointed at `base_url`, from `cache` at `now`.
 pub fn segment(cache: &BTreeMap<String, CachedHealth>, base_url: &str, now: i64) -> String {
     let fresh = cache
@@ -796,6 +811,33 @@ mod tests {
         d.draining = true;
         cache.insert(url.to_string(), d);
         assert_eq!(segment(&cache, url, 1010), "remote pool restarting");
+    }
+
+    /// `statusline --probe-remote` runs outside any runtime: it must write the health cache, not
+    /// panic before probing (the timeout was once built outside its runtime, so the cache was
+    /// never written and the status line stuck on `remote pool ?`).
+    #[test]
+    fn probe_now_writes_the_health_cache_outside_a_runtime() {
+        let (_d, paths, user) = home();
+        // A port nothing listens on: refused at once, no network.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        record(
+            &paths,
+            RemoteProfile {
+                id: "p".into(),
+                settings_dir: user.join("p"),
+                base_url: url.clone(),
+            },
+        )
+        .unwrap();
+        probe_remote_now(&paths).unwrap();
+        let cache = read_health_cache(&paths);
+        let c = cache.get(&url).expect("the probe wrote the pool's check");
+        assert!(!c.ok);
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        assert_eq!(segment(&cache, &url, now), "⚠ remote pool unreachable");
     }
 
     #[test]

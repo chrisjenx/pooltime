@@ -210,15 +210,7 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
     // Runs on every status line refresh: no runtime, no network.
     if let Command::Statusline { wrap, probe_remote } = command {
         if probe_remote {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            // Bounded: a hung name lookup (a blocking thread) must not keep probes piling up.
-            let _ = rt.block_on(tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                crate::claude_code::remote::probe_all_and_cache(&paths),
-            ));
-            rt.shutdown_timeout(std::time::Duration::from_secs(1));
+            crate::claude_code::remote::probe_remote_now(&paths)?;
             return Ok(0);
         }
         return Ok(statusline::run(&paths, wrap));
