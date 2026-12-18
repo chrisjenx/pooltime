@@ -696,6 +696,31 @@ fn mcp_entries_share_only_known_fields_and_reference_only_values() {
 }
 
 #[test]
+fn a_brokered_mcp_entry_stays_on_its_machine_and_keeps_the_fleets_entry_of_that_name() {
+    let mut mini = Map::new();
+    mini.insert(
+        "linear".into(),
+        serde_json::json!({
+            "type": "http",
+            "url": "https://fleet.example.com/fleet/v1/mcp/claude-personal/linear",
+            "headersHelper": "'/opt/homebrew/bin/pooltime' agent mcp header --fleet-dir '/f'"
+        }),
+    );
+    mini.insert("other".into(), serde_json::json!({"command": "x"}));
+    let shared = shared_servers(&mini);
+    assert!(!shared.contains_key("linear"), "never pushed to the laptop");
+    assert!(shared.contains_key("other"));
+    // The laptop's own (direct) linear entry, from the server, never replaces the broker's.
+    let mut from_server = shared.clone();
+    from_server.insert(
+        "linear".into(),
+        serde_json::json!({"type": "http", "url": "https://mcp.linear.example/mcp"}),
+    );
+    let merged = merge_servers(&mini, &from_server);
+    assert_eq!(merged["linear"], mini["linear"]);
+}
+
+#[test]
 fn credentials_in_settings_env_and_a_repos_approved_commands_stay_on_their_machine() {
     let f = fx();
     let tok = fake("ghp_");

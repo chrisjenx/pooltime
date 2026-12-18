@@ -1807,8 +1807,106 @@ pooltime server secret rm MY_TOKEN
 
 ### MCP servers that sign in (OAuth)
 
-Servers such as linear, slack and sentry sign in with OAuth, and their tokens can't be copied (they
-are credentials). Sign each machine in once. Claude Code keeps the tokens with its own login: in
+Servers such as linear, slack and sentry sign in with OAuth, and their tokens can't be copied: they
+are credentials, and refresh tokens rotate, so two machines holding one copy sign each other out.
+There are two ways to have them on every machine: the fleet server signs in once for all of them
+([the MCP broker](#one-sign-in-for-every-machine-the-mcp-broker)), or each machine signs in
+itself ([below](#signing-each-machine-in)).
+
+#### One sign-in for every machine: the MCP broker
+
+The fleet server is its own OAuth client of each server: you sign it in once, from any device, it
+keeps the only refresh token and refreshes it, and every machine reaches the server through it.
+
+```sh
+# On the fleet server, or from any joined machine (pooltime agent mcp login takes the same flags):
+pooltime server mcp login linear --url https://mcp.linear.app/mcp
+pooltime server mcp login home-assistant --url https://ha.example.com/mcp_server/sse
+pooltime server mcp list                # status, token expiry, last refresh; never a token
+pooltime server mcp logout linear       # machines take it out within a minute
+```
+
+`login` prints a link: open it on any device (a phone works), approve, and the browser comes back
+to the fleet server's public URL (`/fleet/v1/mcp-callback`), which finishes the sign-in. The link
+works once, for 10 minutes; the callback takes only a `state` the server issued, once. So the
+public URL must be reachable from that device: set it first with
+`pooltime server join-url https://fleet.example.com --trust system` if machines don't already join
+that way.
+
+- **Discovery.** The server follows the MCP authorization spec: protected-resource metadata (from
+  the 401's `WWW-Authenticate`, else the `/.well-known/oauth-protected-resource` URLs), the
+  authorization server's metadata, dynamic client registration, PKCE (S256) and the `resource`
+  parameter. Linear and most remote MCP servers register clients dynamically. A server that
+  doesn't (Slack's MCP server only takes pre-registered apps) needs an OAuth app you register
+  with it, whose redirect URL is what `pooltime server mcp callback-url` prints:
+  `pooltime server mcp login slack --url https://mcp.slack.com/mcp --client-id ID [--client-secret]`
+  (the secret is read from stdin, never an argument).
+- **Refresh.** An access token is refreshed a minute before it expires (or at half its lifetime,
+  when that is shorter), or when the server refuses it, under one lock per server (plus a file
+  lock, so a restart's overlapping process can't refresh at once). A refused refresh
+  (`invalid_grant`) marks the server `needs_login`: sign in again. A network error or 5xx is
+  `error` and the refresh token is kept.
+- **Storage.** `~/.pooltime/fleet/mcp.db` (mode 0600, beside `fleet.db`): tokens, client
+  registrations and pending sign-ins (only a hash of each `state`). Nothing in it is ever served,
+  logged or printed.
+- **Profiles.** A sign-in belongs to a profile id (`--profile`, default `claude-personal`; from a
+  machine, its agent's default profile). Machines use the ones of their default profile.
+
+**On each machine.** Every minute the agent asks for the brokered servers of its default profile
+and, for each, writes an entry into that profile's `.claude.json`:
+
+```json
+"linear": {
+  "type": "http",
+  "url": "https://fleet.example.com/fleet/v1/mcp/claude-personal/linear",
+  "headersHelper": "'/opt/homebrew/bin/pooltime' agent mcp header --fleet-dir '<home>/.pooltime/fleet'"
+}
+```
+
+Claude Code runs the `headersHelper` on each connection and sends the `Authorization` header it
+prints: the machine's own fleet token, which never lands in `.claude.json`. (The helper answers
+only for its own fleet server's proxy URL, from `CLAUDE_CODE_MCP_SERVER_URL`, and never on a
+terminal.) An `Authorization` header from a helper also keeps Claude Code from starting its own
+OAuth for the server. Whatever the name held before is kept in
+`~/.pooltime/fleet/mcp-broker-<profile>.json` and put back when the name stops being brokered.
+
+**Plugin servers** (the slack and linear plugins' `.mcp.json`) are a separate source: Claude Code
+connects to one server once per endpoint, preferring user scope over plugins, but it matches
+plugins by URL, not name, so the broker's entry (a different URL) doesn't hide the plugin's. The
+agent therefore also adds `{"serverUrl": "<upstream URL>"}` to the profile's `settings.json`
+`deniedMcpServers`, which Claude Code honours from user settings: nothing on the machine talks to
+the upstream directly, the plugin's copy included, and the plugin's skills and commands stay. The
+tools then appear as `mcp__linear__*` rather than `mcp__plugin_linear_linear__*`. Disabling one
+server in `/mcp` works too, but it is stored per project, so the agent doesn't use it.
+
+- Broker entries and, while the agent has written to it, `deniedMcpServers` are machine-local:
+  config sync never shares them, so the laptop's own entries are untouched and never replaced.
+- The broker needs the fleet server at a URL with a public certificate (system trust): Claude Code
+  checks certificates against the system's authorities, so a pinned (self-signed) server can't be
+  reached from it, and agents joined with a pinned code don't write entries (the agent logs why).
+- **Who uses it.** By default every machine whose role is `heavy` (the minis); a `light` machine
+  (the laptop) keeps signing in itself. Change it per machine:
+
+```sh
+pooltime agent mcp use on                 # use brokered servers here, whatever the role
+pooltime agent mcp use off                # never; entries written earlier are taken out
+pooltime agent mcp use auto --skip slack  # the default, but keep signing in to slack here
+pooltime agent mcp list                   # the brokered servers and whether this machine uses them
+```
+
+- **Trade-off.** Brokered MCP depends on the fleet server: while it is down, those servers are
+  down on every machine using it. Inference (the pool) doesn't go through it and is unaffected;
+  so are machines and servers that sign in themselves.
+- The proxy (`/fleet/v1/mcp/<profile>/<name>`) takes machine tokens only (no token: 401). It
+  passes the request and its `Mcp-Session-Id`, `Mcp-Protocol-Version`, `Accept`, `Content-Type`
+  and `Last-Event-Id` headers on, streams the answer (SSE included) back as it comes, and drops
+  the caller's `Authorization`, cookies and any other header. It never logs bodies or tokens.
+  The server sees every tool call and result that passes through it.
+- `pooltime server revoke NAME` cuts that machine off at once (its token fails at the proxy).
+
+#### Signing each machine in
+
+Sign each machine in once. Claude Code keeps the tokens with its own login: in
 the macOS Keychain, or in `<profile>/.credentials.json` (mode 0600) when the Keychain can't be
 written, which is the case over SSH, where the login Keychain is locked. The agent's service
 (a LaunchDaemon) has no unlocked Keychain either, so it reads the same file: signing in over SSH
@@ -1985,6 +2083,11 @@ machine's report as before.
   `decisions.md` lines hold no text.
 - **Port tunnels** reach only a machine's own loopback, on ports its sessions listen on unless the
   machine allows any port; see [Port tunnels](#port-tunnels).
+- **Brokered MCP servers.** The fleet server holds the refresh token of every server signed in
+  with `pooltime server mcp login` (`mcp.db`, mode 0600) and sees every tool call and result
+  that machines send through it. Any machine or admin token may start a sign-in or sign one out;
+  only the owner approving in the browser completes one. See
+  [the MCP broker](#one-sign-in-for-every-machine-the-mcp-broker).
 
 ### What leaves a machine
 
@@ -2098,6 +2201,8 @@ come back when it restarts).
     an MCP);
   - usage by project resolves a remote machine's working directories on the pool's host, so
     their requests show no project.
+- **Brokered MCP needs the server.** While the fleet server is down, MCP servers brokered through
+  it are down on the machines that use them (inference is unaffected).
 - **One active server.** There is no high availability. To move the server, stop it and start it
   elsewhere with the same `~/.pooltime/fleet/` (`fleet.db` and `tls/`), reachable at the same
   address, so tokens and the pinned certificate stay valid. Agents and views keep one server URL

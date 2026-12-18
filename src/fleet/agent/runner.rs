@@ -481,12 +481,20 @@ async fn share_loop(
     let mut secret_names = super::sync::written_secrets(&state_dir, &profile);
     let mut next_sync = Instant::now();
     let mut next_secrets = Instant::now();
+    let mut next_broker = Instant::now();
+    let mut broker_cfg = (cfg.mcp_broker.clone(), cfg.role);
+    let mut broker_warned = false;
+    let claude_json = crate::claude_code::Profile::from_dir(&default.dir, &home).claude_json;
     let mut reported: Option<(usize, usize, bool)> = None;
     let mut tried: std::collections::HashMap<String, Instant> = Default::default();
     loop {
         // `pooltime agent share` takes effect without a restart (`--off` stops linking at once).
         let dir = state_dir.clone();
         if let Ok(Ok(c)) = tokio::task::spawn_blocking(move || AgentConfig::load(&dir)).await {
+            if (&c.mcp_broker, c.role) != (&broker_cfg.0, broker_cfg.1) {
+                broker_cfg = (c.mcp_broker.clone(), c.role);
+                next_broker = Instant::now();
+            }
             if c.share != current {
                 if let Some(s) = make(c.share.clone()) {
                     sharer = s;
@@ -526,7 +534,22 @@ async fn share_loop(
                 Err(_) => secret_names = super::sync::written_secrets(&state_dir, &profile),
             }
         }
-        let extra = super::sync::secret_keys(&secret_names);
+        // Brokered MCP servers (the fleet server's sign-ins), in the default profile.
+        if let Some(link) = link {
+            if Instant::now() >= next_broker {
+                next_broker = Instant::now() + SECRETS_EVERY;
+                let place = BrokerPlace {
+                    claude_json: &claude_json,
+                    settings: &default.dir.join("settings.json"),
+                    state_dir: &state_dir,
+                    profile: &profile,
+                    home: &home,
+                };
+                deliver_broker(link, cfg, &broker_cfg, &place, &mut broker_warned).await;
+            }
+        }
+        let mut extra = super::sync::secret_keys(&secret_names);
+        extra.extend(super::mcp::local_keys(&state_dir, &profile));
         let status = if current.enabled() {
             lock_any(&sharer).set_extra_keys(extra);
             let repos: Vec<super::share::SharedRepo> = cfg
@@ -734,6 +757,102 @@ async fn deliver_secrets(
             Some(super::sync::written_secrets(state_dir, profile))
         }
         Err(_) => Some(super::sync::written_secrets(state_dir, profile)),
+    }
+}
+
+/// Where brokered MCP entries go.
+struct BrokerPlace<'a> {
+    claude_json: &'a Path,
+    settings: &'a Path,
+    state_dir: &'a Path,
+    profile: &'a str,
+    home: &'a Path,
+}
+
+/// Point the fleet server's brokered MCP servers at its proxy in the default profile (or, when
+/// this machine doesn't use the broker, take them out again). An older server (404) or a
+/// network error changes nothing; a revoked token (401) takes them out.
+async fn deliver_broker(
+    link: &Link,
+    cfg: &AgentConfig,
+    (broker, role): &(super::mcp::BrokerConfig, crate::fleet::proto::MachineRole),
+    place: &BrokerPlace<'_>,
+    warned: &mut bool,
+) {
+    use crate::fleet::proto::McpBrokerList;
+    let wanted: Vec<super::mcp::Wanted> = if !broker.enabled(*role) {
+        Vec::new()
+    } else if cfg.trust.is_pinned() {
+        // Claude Code checks the server's certificate against the system's authorities: a
+        // pinned (self-signed) fleet server can't be reached from it.
+        if !*warned {
+            tracing::warn!("mcp broker: not used here, the fleet server is pinned rather than at a public https URL (pooltime server join-url URL --trust system, then join again)");
+            *warned = true;
+        }
+        Vec::new()
+    } else {
+        let path = format!("/fleet/v1/mcp-broker?profile={}", place.profile);
+        match link
+            .send(reqwest::Method::GET, &path, None::<&()>, SYNC_TIMEOUT)
+            .await
+        {
+            Ok(r) => match json_of::<McpBrokerList>(r).await {
+                Ok(l) => l
+                    .servers
+                    .into_iter()
+                    .filter(|s| s.profile == place.profile && !broker.skip.contains(&s.name))
+                    .map(|s| super::mcp::Wanted {
+                        name: s.name,
+                        upstream: s.url,
+                    })
+                    .collect(),
+                Err(_) => return,
+            },
+            Err(e)
+                if retry::refused(&e)
+                    .is_some_and(|r| r.status == reqwest::StatusCode::UNAUTHORIZED) =>
+            {
+                Vec::new()
+            }
+            Err(_) => return,
+        }
+    };
+    let state_dir = place.state_dir.to_path_buf();
+    let helper = match super::sync::find_pooltime(place.home) {
+        Some(bin) => super::mcp::header_command(&bin, &state_dir),
+        None if wanted.is_empty() => String::new(),
+        None => {
+            if !*warned {
+                tracing::warn!(
+                    "mcp broker: no pooltime binary found for Claude Code's headersHelper"
+                );
+                *warned = true;
+            }
+            return;
+        }
+    };
+    let (cj, st, profile, server) = (
+        place.claude_json.to_path_buf(),
+        place.settings.to_path_buf(),
+        place.profile.to_owned(),
+        link.server.clone(),
+    );
+    let r = tokio::task::spawn_blocking(move || {
+        super::mcp::apply(
+            &super::mcp::Place {
+                claude_json: &cj,
+                settings: &st,
+                state_dir: &state_dir,
+                profile: &profile,
+            },
+            &server,
+            &helper,
+            &wanted,
+        )
+    })
+    .await;
+    if let Ok(Err(e)) = r {
+        tracing::warn!("mcp broker: {e:#}");
     }
 }
 

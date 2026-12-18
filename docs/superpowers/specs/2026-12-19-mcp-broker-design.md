@@ -1,0 +1,199 @@
+# MCP sign-in broker on the fleet server
+
+Status: built. This replaces the "MCP gateway" proposal in
+[the config sync design](2026-12-18-fleet-config-sync-design.md#proposed-not-built-an-mcp-gateway-on-the-pool-host):
+it proxies the remote HTTP servers and does not run stdio clients. User docs:
+[fleet.md, the MCP broker](../../fleet.md#one-sign-in-for-every-machine-the-mcp-broker).
+
+## Problem
+
+MCP servers that use OAuth (remote HTTP servers such as the Slack and Linear plugins' servers,
+or a Home Assistant MCP at an https URL) need a browser sign-in on every machine. The owner won't
+sign in on each Mac mini. Copying tokens doesn't work: refresh tokens rotate, so two holders of
+one refresh token revoke each other, the same failure the pool's accounts avoid
+(`accounts export --transfer`).
+
+## Decision
+
+The fleet server (always on, at a public HTTPS URL) is the only holder of each upstream's refresh
+token. It proxies every machine's MCP traffic to the upstream with its own access token.
+Machines authenticate to it with their existing fleet machine token.
+
+```
+Claude Code (mini) --[fleet token via headersHelper]--> fleet server /fleet/v1/mcp/<profile>/<name>
+                                                          | broker's access token
+                                                          v
+                                                        upstream MCP server
+```
+
+The laptop keeps its own direct sign-ins. Each is a separate client registration with the
+authorization server, so the two never share a refresh token.
+
+## Server
+
+- **Store.** `<fleet dir>/mcp.db` (SQLite, 0600) holds two tables.
+  - `mcp_grants(profile, name, url, client…, access_token, refresh_token, expires_ms, status,
+    error, updated_ms)`.
+  - `mcp_logins(state_hash, profile, name, url, verifier, redirect_uri, client…, expires_ms)`.
+
+  The tables are separate from `sync.db`. `pooltime server mcp …` works on the file directly,
+  like `server secret`: a CLI process writes a pending sign-in and the running server's callback
+  completes it.
+- **Sign-in** (`start_login`):
+  1. Send an unauthenticated `initialize` POST. Its 401 `WWW-Authenticate` gives
+     `resource_metadata` and `scope`. Otherwise use `/.well-known/oauth-protected-resource{path}`,
+     then the root form.
+  2. From that metadata take `authorization_servers[0]`, `resource` and `scopes_supported`.
+  3. Fetch the authorization server's metadata: `oauth-authorization-server{path}`, then
+     `openid-configuration{path}`, then `{issuer}/.well-known/openid-configuration`. With no
+     resource metadata at all, fall back to the 2025-03-26 defaults (`/authorize`, `/token`,
+     `/register` on the MCP server's origin).
+  4. If the server advertises PKCE methods, refuse it unless they include S256.
+  5. Register by dynamic client registration (public client, `token_endpoint_auth_method: none`,
+     redirect `<public URL>/fleet/v1/mcp-callback`), or use the given `--client-id` (and secret).
+  6. Use PKCE S256, a random `state` (32 bytes, stored only as a SHA-256), the `resource`
+     parameter on every authorize, token and refresh request, and the scope given or advertised.
+  7. The link expires after 10 minutes, long enough to open it on a phone.
+- **Callback** `GET /fleet/v1/mcp-callback` takes no protocol header and no token, because a
+  browser calls it.
+  - It takes the pending row out in one transaction, so a `state` works once.
+  - An unknown, replayed or expired `state` gets 400 and changes nothing.
+  - It exchanges the code and stores the grant.
+  - Error pages carry an OAuth error code at most, never a body.
+- **Refresh** (`Broker::access_token`) runs when the token expires within min(60 s, lifetime/2),
+  or when the upstream refused the current token.
+  - Locks: one `tokio::Mutex` per (profile, name), then a `flock` on
+    `mcp-locks/<sha256>.lock`, because a seamless restart runs two processes for a moment. After
+    each lock the grant is re-read, so the callers that queued up behind a refresh take its
+    result: one refresh for any number of concurrent requests.
+  - A rotated refresh token replaces the old one, and an answer without one keeps the old one.
+  - `invalid_grant`, `invalid_client` or `unauthorized_client` means `needs_login`. Network
+    errors and 5xx mean `error`, and the refresh token is kept, following the pool's invariant
+    that network errors never mean `needs_login`.
+- **Proxy** `/fleet/v1/mcp/{profile}/{name}` (any method) sits outside the protocol-version gate,
+  because Claude Code doesn't send that header.
+  - Machine tokens only: no token gets 401, another role gets 403.
+  - The request body is held (up to 16 MiB) so a request the upstream refused with 401 can be
+    sent once more after a forced refresh.
+  - Allow-listed request headers: `accept`, `content-type`, `mcp-session-id`,
+    `mcp-protocol-version`, `last-event-id`.
+  - Allow-listed response headers: `content-type`, `mcp-session-id`, `mcp-protocol-version`,
+    `cache-control`, plus `x-accel-buffering: no` for reverse proxies.
+  - The body is re-streamed as it arrives. There is no total timeout, only a 120 s wait for
+    headers.
+  - An upstream that refuses a fresh token gets 502 with "sign in again".
+- **Management** (behind the protocol gate):
+  - `GET /fleet/v1/mcp-broker[?profile=]` works with any token and never returns tokens.
+  - `POST /fleet/v1/mcp-broker/{profile}/{name}/login` and `DELETE …/{profile}/{name}` need a
+    machine or admin token.
+  - The capability `mcp_broker` is advertised in the snapshot.
+- **Logs** carry profile, server name, the principal's name and an OAuth error code at most. A
+  test captures the server's logs and answers through a whole flow (sign-in, proxy, stream,
+  forced refresh, sign-out) and finds no token, code, `state` or fleet token.
+
+## Agent
+
+- Every minute (with secrets), `GET /fleet/v1/mcp-broker?profile=<default profile>`. Each name
+  not skipped gets an entry:
+  `{"type":"http","url":"<server>/fleet/v1/mcp/<profile>/<name>","headersHelper":"<pooltime> agent mcp header --fleet-dir <dir>"}`.
+  The entry is written into the default profile's `.claude.json` (`patch_json_keys(["mcpServers"])`).
+  - The helper prints `{"Authorization":"Bearer <machine token>"}`. It does so only when
+    `CLAUDE_CODE_MCP_SERVER_URL` starts with its own server's proxy prefix, and never to a
+    terminal.
+  - The token never lands in `.claude.json`.
+  - An `Authorization` header from a helper makes Claude Code skip its own OAuth.
+- The name's previous entry is saved in `mcp-broker-<profile>.json` before anything is written,
+  and restored when the name stops being brokered. An entry the owner changed in the meantime is
+  left alone.
+- Revoked token (401): the entries are taken out. Older server (404) or a network error: nothing
+  changes.
+- **Opt-out:** `[mcp_broker] use = auto|on|off`, `skip = [names]`
+  (`pooltime agent mcp use …`). With `auto`, every role but `light` uses the broker, so the
+  laptop keeps its own sign-ins by default.
+- **Pinned fleets:** Node's TLS checks the system's authorities, so Claude Code can't reach a
+  server with a self-signed certificate. The agent writes no entries under pinned trust and logs
+  why. A loopback relay in the agent would lift this. It wasn't built: the owner's server is
+  public.
+
+### Plugin servers
+
+These are the Claude Code docs as of 2026-12. From `/docs/en/mcp`, *installation scopes*:
+
+- A server defined in several places is connected once, from the highest-precedence source:
+  local, project, user, plugin, then claude.ai connectors.
+- The three scopes are matched by name; plugins and connectors are matched by endpoint (URL or
+  command).
+- Plugin servers are registered as `plugin:<plugin>:<server>`.
+
+So a user-scope `linear` pointing at the broker doesn't replace the plugin's server: their URLs
+differ, and so do their names. Options:
+
+| Option | Verdict |
+|---|---|
+| Same name in user scope | No effect on a plugin; both load |
+| Same URL in user scope | Would dedupe, but the URL must be the broker's |
+| `/mcp` disable toggle (`disabledMcpServers` in `~/.claude.json`) | Per project; not for every session |
+| `enabledPlugins: false` | Drops the plugin's skills and commands too |
+| `deniedMcpServers: [{"serverUrl": U}]` in the profile's `settings.json` | **Chosen**: honoured from user settings ("Users can still block servers with `deniedMcpServers` entries in their user settings"); blocks whatever talks to the upstream directly, plugin copy included, and nothing else |
+
+The agent adds the upstream URL (as given, and with and without a trailing slash) and removes
+only the entries it added. While it has entries there, `deniedMcpServers` is a machine-local key
+for config sync, so the laptop's plugin servers are never blocked. Broker entries themselves are
+machine-local in sync (`local_entry`): their URL names the proxy. The fleet's entry with the same
+name (the laptop's direct one) is carried through the shared copy and never applied on top of the
+broker entry.
+
+## Trade-offs
+
+- **Availability.** While the fleet server is down, brokered MCP servers are down on every machine
+  using them. Inference is unaffected (the pool doesn't go through the broker), and so are
+  machines that opted out.
+- **Visibility.** The server sees every brokered tool call and result. It already holds machine
+  tokens that can push hooks to every machine, so this adds no new trust boundary. It is
+  documented in the security model.
+- **Scope.** Only streamable-HTTP servers are supported: no stdio, and not the older HTTP+SSE
+  transport with its relative `endpoint` event. Proxying the pooltime MCP is out of scope.
+
+## Testing
+
+All of these run with no external network. The fake MCP and authorization server is axum on
+`127.0.0.1:0`.
+
+- Sign-in through the API:
+  - discovery via `WWW-Authenticate`;
+  - dynamic registration;
+  - the link's `redirect_uri`, S256, `resource` and scope;
+  - the callback;
+  - a replayed `state` and an unknown `state` both get 400.
+- The proxy:
+  - 401 without a token, 403 for a view, 404 for an unknown name;
+  - `Mcp-Session-Id` passes both ways;
+  - cookies and `set-cookie` are dropped;
+  - the upstream sees only the broker's token;
+  - SSE events arrive one by one while the upstream is still sending.
+- Refresh:
+  - twelve concurrent requests on an expiring token lead to exactly one refresh. The fake rotates
+    and refuses the old refresh token, so a second refresh would fail (checked by removing the
+    locks);
+  - a 401 forces a refresh and a retry;
+  - `invalid_grant` leads to `needs_login` and 503;
+  - an unreachable token endpoint leads to `error`, and the refresh token is kept.
+- Logs and answers never contain a token, code, `state` or fleet token.
+- Agent:
+  - entries replace and restore earlier ones;
+  - denials are added and removed;
+  - an owner-changed entry is kept;
+  - the helper refuses another URL;
+  - `light` opts out by default.
+- Sync: a broker entry never reaches the shared copy, and the fleet's entry of that name doesn't
+  replace it.
+- Over real TLS (`tests/it/fleet_sync.rs`): the proxy needs no protocol header, gets 401 without a
+  token and 404 for an unknown name, and the callback is reachable.
+
+## Not verified live
+
+- Slack's and Linear's real authorization servers. Linear is expected to register dynamically.
+  Slack's MCP takes pre-registered apps only (its plugin ships a fixed client id with a localhost
+  callback), so it needs the owner's own Slack app and `--client-id`.
+- Claude Code honouring `deniedMcpServers` for a plugin server in user settings, and
+  `headersHelper` on the installed version. Both come from the docs; see the docs gaps in the PR.

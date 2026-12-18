@@ -98,9 +98,55 @@ pub enum ServerCmd {
         #[command(subcommand)]
         cmd: Option<SyncCmd>,
     },
+    /// MCP servers this server signs in to once for every machine (Slack, Linear, a Home
+    /// Assistant at an https URL…): it holds the only refresh token and proxies each machine's
+    /// MCP traffic with its own access token. Machines point brokered names at it by
+    /// themselves.
+    #[command(subcommand)]
+    Mcp(McpCmd),
     /// Run the server as a background service (launchd or systemd) that starts at login.
     #[command(subcommand)]
     Service(ServiceCmd),
+}
+
+/// The profile id brokered servers belong to by default: the fleet's profile.
+pub const DEFAULT_MCP_PROFILE: &str = "claude-personal";
+
+#[derive(Debug, Subcommand)]
+pub enum McpCmd {
+    /// Start a sign-in to the MCP server at URL as NAME (the name Claude Code shows): prints a
+    /// link to open on any device (a phone works). The browser comes back to this server's
+    /// public URL (`pooltime server join-url`), so it must be reachable from that device.
+    Login {
+        name: String,
+        /// The MCP server's streamable-HTTP URL, e.g. https://mcp.linear.app/mcp.
+        #[arg(long)]
+        url: String,
+        /// The Claude Code profile id the server is brokered for.
+        #[arg(long, default_value = DEFAULT_MCP_PROFILE)]
+        profile: String,
+        /// A client id registered with the server (with `callback-url` as its redirect URL),
+        /// for servers without dynamic client registration (e.g. Slack).
+        #[arg(long)]
+        client_id: Option<String>,
+        /// Also read a client secret for --client-id from stdin (a terminal gets a hidden
+        /// prompt). Never taken as an argument.
+        #[arg(long, requires = "client_id")]
+        client_secret: bool,
+        /// OAuth scopes to ask for (space-separated); default: what the server advertises.
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    /// List brokered servers: status, when the access token expires and when it was refreshed.
+    List,
+    /// Forget NAME's sign-in; machines take the broker's entry out within a minute.
+    Logout {
+        name: String,
+        #[arg(long, default_value = DEFAULT_MCP_PROFILE)]
+        profile: String,
+    },
+    /// Print the redirect URL to register with a server that needs a client id.
+    CallbackUrl,
 }
 
 #[derive(Debug, Subcommand)]
@@ -441,6 +487,7 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             }
         }
         ServerCmd::Secret(cmd) => secret(&dir, cmd),
+        ServerCmd::Mcp(cmd) => mcp(&dir, cmd).await,
         ServerCmd::Sync { cmd: None } => sync_status(&dir),
         ServerCmd::Sync {
             cmd:
@@ -519,9 +566,120 @@ fn secret(dir: &std::path::Path, cmd: SecretCmd) -> anyhow::Result<i32> {
     }
 }
 
+/// This server's public base URL, as join codes carry it (the saved join URL first).
+fn public_base(dir: &std::path::Path) -> anyhow::Result<String> {
+    let material = tls::load_or_create(&dir.join("tls"), None)?;
+    Ok(JoinTarget::under(dir, &[], None, &material).current().0)
+}
+
+/// `pooltime server mcp …`: works on `mcp.db` directly; the running server serves the callback
+/// and the proxy.
+async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
+    use crate::fleet::server::mcp as broker;
+    let store = broker::McpStore::open(dir)?;
+    match cmd {
+        McpCmd::Login {
+            name,
+            url,
+            profile,
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            let client_secret = if client_secret {
+                Some(read_secret_value("the client secret")?)
+            } else {
+                None
+            };
+            let base = public_base(dir)?;
+            if !base.starts_with("https://") || base.contains("127.0.0.1") {
+                eprintln!(
+                    "note: the browser comes back to {base}; set the public URL first if that \
+                     isn't reachable from your browser (pooltime server join-url URL --trust system)"
+                );
+            }
+            let req = crate::fleet::proto::McpLoginRequest {
+                url,
+                client_id,
+                client_secret,
+                scope,
+            };
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
+            let (link, expires) = broker::start_login(
+                &store,
+                &http,
+                &profile,
+                &name,
+                &req,
+                &broker::redirect_uri(&base),
+            )
+            .await?;
+            print_login_link(&name, &link, expires);
+            Ok(0)
+        }
+        McpCmd::List => {
+            print_brokered(&store.list(None)?);
+            Ok(0)
+        }
+        McpCmd::Logout { name, profile } => {
+            if store.remove(&profile, &name)? {
+                println!("{name} signed out; machines take it out within a minute");
+                Ok(0)
+            } else {
+                eprintln!("no sign-in for {name} in {profile}");
+                Ok(1)
+            }
+        }
+        McpCmd::CallbackUrl => {
+            println!("{}", broker::redirect_uri(&public_base(dir)?));
+            Ok(0)
+        }
+    }
+}
+
+/// The sign-in link and what to do with it.
+pub(crate) fn print_login_link(name: &str, link: &str, expires_ms: u64) {
+    println!(
+        "Open this link on any device to sign the fleet server in to {name} (until {}):\n",
+        when(expires_ms)
+    );
+    println!("{link}\n");
+    println!("Then check with: pooltime server mcp list (or pooltime agent mcp list)");
+}
+
+/// `mcp list`'s lines.
+pub(crate) fn print_brokered(rows: &[crate::fleet::proto::McpBrokered]) {
+    if rows.is_empty() {
+        println!("no MCP servers brokered (pooltime server mcp login NAME --url URL)");
+    }
+    for r in rows {
+        let expires = if r.expires_ms == 0 {
+            "expiry unknown".to_owned()
+        } else {
+            format!("token until {}", when(r.expires_ms))
+        };
+        let why = r
+            .error
+            .as_deref()
+            .filter(|_| r.status != "ok")
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
+        println!(
+            "{:<20} {:<16} {:<12}{why}  {expires}, refreshed {}  {}",
+            r.name,
+            r.profile,
+            r.status,
+            when(r.updated_ms),
+            r.url
+        );
+    }
+}
+
 /// A secret's value from stdin: a hidden prompt on a terminal, else everything piped in (one
 /// trailing newline dropped).
-fn read_secret_value(name: &str) -> anyhow::Result<String> {
+pub(crate) fn read_secret_value(name: &str) -> anyhow::Result<String> {
     use std::io::{IsTerminal, Read};
     let value = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(format!("value for {name} (not shown): "))?
