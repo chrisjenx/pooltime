@@ -11,6 +11,7 @@ pub mod routes;
 pub mod sync;
 pub mod transcripts;
 pub mod tunnel;
+pub mod update;
 pub mod uploads;
 pub mod weights;
 
@@ -75,6 +76,9 @@ pub struct Settings {
     /// The fleet dir holding `mcp.db` (the MCP sign-in broker). `None`: no broker (its routes
     /// answer 404).
     pub mcp_dir: Option<PathBuf>,
+    /// The fleet dir holding the update policy and the machines' versions ([`update`]).
+    /// `None`: the default policy, versions kept in memory only.
+    pub update_dir: Option<PathBuf>,
 }
 
 /// The default server URL and trust a join code made by the server itself carries, the same
@@ -184,6 +188,7 @@ impl Default for Settings {
             join: None,
             sync_dir: None,
             mcp_dir: None,
+            update_dir: None,
         }
     }
 }
@@ -219,6 +224,10 @@ pub struct FleetState {
     pub sync: Option<sync::SyncStore>,
     /// The MCP sign-in broker; `None` when off or `mcp.db` can't be opened.
     pub mcp: Option<mcp::Broker>,
+    /// The update policy, re-read when its file changes.
+    update_policy: Mutex<update::PolicyFile>,
+    /// Each machine's versions and last update, as reported.
+    versions: Mutex<update::VersionBook>,
 }
 
 /// How many machine join codes one admin may make per [`JOIN_CODE_WINDOW`] through the API.
@@ -325,7 +334,11 @@ impl FleetState {
         if mcp.is_some() {
             registry.advertise(crate::fleet::proto::server_capability::MCP_BROKER);
         }
+        let update_policy = update::PolicyFile::new(settings.update_dir.clone());
+        let versions = update::VersionBook::open(settings.update_dir.as_deref());
         Arc::new(FleetState {
+            update_policy: Mutex::new(update_policy),
+            versions: Mutex::new(versions),
             auth,
             pool,
             uploads,
@@ -606,6 +619,25 @@ impl FleetState {
             .unwrap_or_default()
     }
 
+    /// What agents are told about versions ([`update::fleet_update`]).
+    pub fn fleet_update(&self) -> crate::fleet::proto::FleetUpdate {
+        let policy = self
+            .update_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current();
+        let machines = self.registry().machine_infos(Instant::now());
+        update::fleet_update(&policy, env!("CARGO_PKG_VERSION"), &machines)
+    }
+
+    /// Keep `machine`'s versions from its report ([`update::VersionBook`]).
+    pub fn record_versions(&self, machine: &str, report: &crate::fleet::proto::MachineReport) {
+        self.versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(machine, report, crate::util::now_ms());
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let mut snap = self.registry().snapshot(Instant::now());
         if let Some(a) = &self.assistant {
@@ -748,6 +780,7 @@ impl Hosted {
                 fleet_db: Some(fleet_dir.join("fleet.db")),
                 sync_dir: Some(fleet_dir.to_path_buf()),
                 mcp_dir: Some(fleet_dir.to_path_buf()),
+                update_dir: Some(fleet_dir.to_path_buf()),
                 join: Some(JoinTarget::under(
                     fleet_dir,
                     &cfg.advertise,

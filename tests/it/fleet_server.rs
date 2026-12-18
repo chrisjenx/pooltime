@@ -187,7 +187,7 @@ async fn join_report_and_sessions_are_visible_to_a_view() {
     let v = f.join(Role::View, "laptop").await;
     assert_eq!(
         f.report(&m, &machine("mini", &["app"], 2)).await.status(),
-        204
+        200
     );
     let snap = f.snapshot(&v).await;
     assert_eq!(snap.machines.len(), 1);
@@ -219,13 +219,13 @@ async fn whoami_names_the_token_and_the_profiles_other_machines_serve() {
         f.report(&a, &with("a", &["claude-work", "only-a"]))
             .await
             .status(),
-        204
+        200
     );
     assert_eq!(
         f.report(&b, &with("b", &["claude-personal", "claude-work"]))
             .await
             .status(),
-        204
+        200
     );
     let path = "/fleet/v1/whoami";
     let v: Value = f
@@ -299,10 +299,65 @@ async fn resources_and_version_reach_the_snapshot() {
             ..Default::default()
         }),
     };
-    assert_eq!(f.report(&m, &r).await.status(), 204);
+    assert_eq!(f.report(&m, &r).await.status(), 200);
     let snap = f.snapshot(&v).await;
     assert_eq!(snap.machines[0].resources, r.resources);
     assert_eq!(snap.machines[0].pooltime_version.as_deref(), Some("9.9.9"));
+}
+
+#[tokio::test]
+async fn reports_are_answered_with_the_fleets_version_and_versions_are_kept() {
+    use pooltime::fleet::proto::{MachineUpdate, UpdateState};
+    use pooltime::fleet::server::update::{self, Policy};
+    let f = start_in(|dir| Settings {
+        update_dir: Some(dir.to_path_buf()),
+        ..Settings::default()
+    })
+    .await;
+    let m = f.join(Role::Machine, "mini").await;
+    let v = f.join(Role::View, "laptop").await;
+    let mut r = machine("mini", &["app"], 0);
+    r.pooltime_version = Some("1.19.0".into());
+    r.cc_version = Some("2.1.400".into());
+    r.update = Some(MachineUpdate {
+        auto_update: true,
+        state: UpdateState::Deferred,
+        target: Some(env!("CARGO_PKG_VERSION").into()),
+        ..Default::default()
+    });
+    let answer: Value = f.report(&m, &r).await.json().await.unwrap();
+    // By default: the server's own version.
+    assert_eq!(answer["update"]["policy"], "server");
+    assert_eq!(answer["update"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(answer["update"]["claude_code_newest"], "2.1.400");
+    let snap = f.snapshot(&v).await;
+    assert_eq!(
+        snap.machines[0].update.as_ref().map(|u| u.state),
+        Some(UpdateState::Deferred)
+    );
+    // Kept on disk for `pooltime server tokens`.
+    let kept = update::read_versions(f.dir.path());
+    assert_eq!(kept["mini"].pooltime.as_deref(), Some("1.19.0"));
+    assert_eq!(kept["mini"].claude_code.as_deref(), Some("2.1.400"));
+
+    // A new policy applies at once, also to `whoami`.
+    update::save(f.dir.path(), &Policy::Latest).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(5);
+    filetime::set_file_mtime(
+        f.dir.path().join(update::POLICY_FILE),
+        filetime::FileTime::from_system_time(later),
+    )
+    .unwrap();
+    let answer: Value = f.report(&m, &r).await.json().await.unwrap();
+    assert_eq!(answer["update"]["policy"], "latest");
+    assert_eq!(answer["update"].get("version"), None);
+    let who: Value = f
+        .req("GET", "/fleet/v1/whoami", Some(&m), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(who["update"]["policy"], "latest");
 }
 
 #[tokio::test]
@@ -317,7 +372,7 @@ async fn an_old_agent_without_resources_still_reports() {
     let resp = f
         .req("POST", "/fleet/v1/report", Some(&m), Some(body))
         .await;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 200);
     let snap = f.snapshot(&v).await;
     assert_eq!(snap.machines[0].resources, Resources::default());
     assert_eq!(snap.machines[0].pooltime_version, None);

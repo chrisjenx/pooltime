@@ -9,6 +9,7 @@ pub mod onboard;
 pub mod proto;
 pub mod retry;
 pub mod rewind;
+pub mod selfupdate;
 pub mod server;
 pub mod service;
 pub mod setup;

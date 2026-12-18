@@ -246,8 +246,9 @@ pooltime agent set --repo app=/Users/me/git/app --repo-root /Users/me/git --ssh 
   `ssh me@mini-1.example.lan true`.
 - `--claude-config-dir DIR` when Claude Code here does not use `~/.claude` (see
   [Sandboxed setups](#sandboxed-and-test-setups)).
-- `auto_update` has no flag: edit `~/.pooltime/fleet/agent.toml`. `max_sessions` there is the
-  older capacity setting: the default 8 counts as unset; leave it, and use `--capacity`.
+- `pooltime agent set --auto-update off` stops the agent updating itself (`on` is the default; see
+  [Updates](fleet.md#updates)). `max_sessions` in `~/.pooltime/fleet/agent.toml` is the older
+  capacity setting: the default 8 counts as unset; leave it, and use `--capacity`.
 - Trust each repo once: `cd ~/git/app && claude`, accept the workspace prompt, quit. Sessions
   refuse to start in an untrusted folder. (With a custom config dir, run it as
   `CLAUDE_CONFIG_DIR=/Users/me/.claude-fleet claude`.)
@@ -374,14 +375,20 @@ The pooltime MCP server stays on the laptop (it answers on loopback only).
 
 ## Upgrades
 
-- **Automatic:** with `auto_update = true` (the default) the agent checks for a release a minute
-  after it starts and every 6 hours, runs `pooltime update --yes` and restarts onto the new binary.
-  Sessions keep running. Source builds never update themselves.
+- **Automatic:** with `auto_update = true` (the default) the agent keeps pooltime on the fleet
+  server's version (`pooltime server update-policy`): it checks a minute after it starts, when the
+  target changes and every hour, waits while a session runs a turn, installs it (Homebrew, or the
+  release tarball checked against `SHA256SUMS`) and restarts onto the new binary. Sessions keep
+  running. Source builds never update themselves. Update the server first (`pooltime server
+  self-update`, see [Updates](fleet.md#updates)); the minis follow.
 - **Now, everywhere:** `ansible-playbook install.yml service.yml -e pooltime_upgrade=true
   -e pooltime_service_reinstall=true -K`, or on each mini `pooltime update --yes`, then
   `sudo launchctl kickstart -k system/dev.pooltime.fleet-agent` to restart the agent onto the new
   binary.
-- **Hold a version:** `auto_update = false` in `agent.toml` (`pooltime_auto_update: false`).
+- **Hold a version:** pin it on the server (`pooltime server update-policy --target 1.20.0`): the
+  agents go to the pin (back to it, where they can), and `pooltime server self-update` goes up to
+  the pin and never past it. Or per machine `pooltime agent set --auto-update off`
+  (`pooltime_auto_update: false`).
 - Claude Code updates itself; the daily compat job in CI warns when a release breaks fleet mode.
 
 ## Revoke and tear down

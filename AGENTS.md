@@ -57,7 +57,8 @@ See [docs/architecture.md](docs/architecture.md) for the module map and request 
   service's main process); `src/server/handoff.rs` is a worker's side.
 - `src/mcp/`, `src/service/`, `src/import/`, `src/analytics/`.
 - `src/config.rs`, `src/fsutil.rs`, `src/upstream.rs`, `src/dnswatch.rs`, `src/sse.rs`,
-  `src/logging.rs`, `src/errors.rs`.
+  `src/logging.rs`, `src/errors.rs`; `src/release.rs` installs a release tarball checked against
+  `SHA256SUMS` (fleet agents' and `server self-update`'s updates).
 - `web/` dashboard (vanilla JS, embedded); `tests/it/` integration tests, one module per file,
   linked into a single test binary (`tests/it/main.rs`), with fake upstreams in `tests/support/`;
   `harness/` differential harness.

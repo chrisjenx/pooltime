@@ -103,7 +103,7 @@ impl ClientRefs {
 }
 
 /// The agent's own folder, beside its pinned certificate.
-fn state_dir(cfg: &AgentConfig) -> PathBuf {
+pub(crate) fn state_dir(cfg: &AgentConfig) -> PathBuf {
     cfg.cert
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
@@ -213,15 +213,22 @@ pub async fn run(
             tracing::warn!("share_hidden: ignoring {}: {e}", dir.display());
         }
     }
+    let updates = Arc::new(super::update::Shared::default());
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
-        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports) => {}
-        _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports) => {}
+        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates) => {}
+        _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates) => {}
         _ = resource_loop(&cfg, &profiles, &tracker) => {}
         // Writes only ever go to the default profile.
         _ = share_loop(&cfg, profiles.default(), Some(&link), &tracker) => {}
-        _ = super::update::update_loop(cfg.auto_update) => {}
+        _ = super::update::update_loop(
+            cfg.auto_update,
+            updates.clone(),
+            state_dir(&cfg),
+            profiles.default().cli.clone(),
+            profiles.default().dir.clone(),
+        ) => {}
     }
     tracing::info!("agent stopped");
     Ok(())
@@ -237,6 +244,7 @@ async fn report_loop(
     tracker: &Mutex<Tracker>,
     refs: &ClientRefs,
     ports: &PortWatch,
+    updates: &super::update::Shared,
 ) {
     let home = crate::config::home_dir().unwrap_or_default();
     let identity = Identity {
@@ -273,6 +281,7 @@ async fn report_loop(
             .map(|(id, (v, _))| (id.clone(), v.clone()))
             .collect();
         let cc_version = by_id.get(&profiles.default().id).cloned().flatten();
+        updates.set_cc_version(cc_version.clone());
         let mut listing = profiles.list().await;
         let listed = profiles.all().len() - listing.missing.len();
         // Default colours by folder, each session in its own profile's folder.
@@ -286,6 +295,7 @@ async fn report_loop(
         let none = listed > 0 && listing.failed.len() == listed && listing.sessions.is_empty();
         match (!none).then_some(listing.sessions) {
             Some(mut sessions) => {
+                updates.listed(&sessions);
                 refs.apply(&mut sessions);
                 if cfg.tunnel.enabled {
                     ports.fill(&mut sessions, &home).await;
@@ -305,11 +315,13 @@ async fn report_loop(
                 );
                 let infos = profiles.infos(&by_id, &commands, endpoints);
                 report::add_profiles(&mut report, profiles, infos);
+                report.update = updates.status();
                 // The load never makes a report due on its own, so it is only sampled to send.
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
                     match post_report(link, &report).await {
-                        Ok(assistant) => {
+                        Ok((assistant, update)) => {
+                            updates.answer(update);
                             // Never fails or delays the loop: a write that fails is tried again
                             // with the next answer.
                             if let Err(e) = status_cache
@@ -1097,11 +1109,14 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
 
 /// Post the report. The answer's assistant summary, when the server sends one (an older server,
 /// or the assistant being off, answers without a body, and a body that is not a summary counts as
-/// that too).
+/// that too), and the fleet's version target (none from an older server).
 async fn post_report(
     link: &Link,
     report: &MachineReport,
-) -> anyhow::Result<Option<crate::fleet::proto::MachineAssistant>> {
+) -> anyhow::Result<(
+    Option<crate::fleet::proto::MachineAssistant>,
+    super::update::Heard,
+)> {
     let resp = link
         .send(
             reqwest::Method::POST,
@@ -1110,14 +1125,19 @@ async fn post_report(
             CALL_TIMEOUT,
         )
         .await?;
+    // An older server, with the assistant off.
     if resp.status() == reqwest::StatusCode::NO_CONTENT {
-        return Ok(None);
+        return Ok((None, super::update::Heard::Older));
     }
-    // The report itself went through: a body that cannot be read is only "no summary".
-    let body = resp.bytes().await.unwrap_or_default();
-    Ok(super::status_cache::decode_answer(&body))
+    // The report itself went through: a body that cannot be read is only "no summary", and says
+    // nothing about the fleet's version (the last target stays).
+    match resp.bytes().await {
+        Ok(body) => Ok(super::status_cache::decode_answer(&body)),
+        Err(_) => Ok((None, super::update::Heard::Unreadable)),
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn command_loop(
     cfg: &AgentConfig,
     profiles: &Arc<ProfileSet>,
@@ -1126,6 +1146,7 @@ async fn command_loop(
     refs: &Arc<ClientRefs>,
     ledger: &Arc<Ledger>,
     ports: &Arc<PortWatch>,
+    updates: &Arc<super::update::Shared>,
 ) {
     let mut backoff = Backoff::new();
     let mut running = JoinSet::new();
@@ -1152,8 +1173,11 @@ async fn command_loop(
                     let link = link.clone();
                     let (resend, refs, ledger) = (resend.clone(), refs.clone(), ledger.clone());
                     let ports = ports.clone();
+                    let changes = changes_sessions(&queued.command);
+                    // An update waits for it (restarting would cut it off).
+                    let guard = changes.then(|| updates.command());
                     running.spawn(async move {
-                        let changes = changes_sessions(&queued.command);
+                        let _guard = guard;
                         execute(&cfg, &profiles, &link, queued, &refs, &ledger, &ports).await;
                         // Report the change now instead of on the next tick (a new session's
                         // answer already lists it, but its state comes from the reports).

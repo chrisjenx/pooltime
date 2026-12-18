@@ -107,6 +107,45 @@ pub enum ServerCmd {
     /// Run the server as a background service (launchd or systemd) that starts at login.
     #[command(subcommand)]
     Service(ServiceCmd),
+    /// Show or set which pooltime version the machines' agents keep themselves on: `server`
+    /// (this server's own version, the default), `latest` (the newest release) or a version to
+    /// pin. Lists each machine's pooltime and Claude Code versions and its last update. A
+    /// running server uses a change at once.
+    UpdatePolicy {
+        /// `server`, `latest`, or a version such as 1.20.0 (machines newer than a pin go back
+        /// to it where they can).
+        #[arg(long, value_name = "server|latest|X.Y.Z", value_parser = parse_policy)]
+        target: Option<crate::fleet::server::update::Policy>,
+    },
+    /// Update this host's pooltime, installed from a release tarball, to the newest release:
+    /// the download is checked against SHA256SUMS and the new binary run before it replaces the
+    /// old one (kept as pooltime.previous); then the pool moves onto it without closing its port
+    /// (put back if it can't) and the fleet server's service restarts. Runs only when asked, or
+    /// from the timer `--timer on` installs.
+    SelfUpdate {
+        /// Only say whether a newer release is out.
+        #[arg(long)]
+        check: bool,
+        /// Do not ask (required without a terminal; the timer passes it).
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// `on`: run `self-update --yes` every 6 hours (a systemd user timer, or a launchd job
+        /// on macOS); `off`: remove it.
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off, conflicts_with_all = ["check", "yes"])]
+        timer: Option<bool>,
+    },
+}
+
+fn parse_policy(s: &str) -> Result<crate::fleet::server::update::Policy, String> {
+    crate::fleet::server::update::Policy::parse(s)
+}
+
+fn parse_on_off(s: &str) -> Result<bool, String> {
+    match s {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("expected on or off".into()),
+    }
 }
 
 /// The profile id brokered servers belong to by default: the fleet's profile.
@@ -522,10 +561,33 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             (Some(path), None) => sync_restore(&dir, &profile, &path, version),
             (None, None) => anyhow::bail!("say which file, or --deleted-since TIME"),
         },
+        ServerCmd::UpdatePolicy { target } => update_policy(paths, target),
+        ServerCmd::SelfUpdate { check, yes, timer } => {
+            if let Some(on) = timer {
+                println!("{}", crate::fleet::selfupdate::set_timer(paths, on)?);
+                return Ok(0);
+            }
+            use std::io::IsTerminal;
+            let (_, method) = crate::cli::update::this_install()?;
+            let ctx = crate::fleet::selfupdate::Ctx {
+                current: crate::version::Version::parse(env!("CARGO_PKG_VERSION"))
+                    .context("own version")?,
+                method,
+                policy: crate::fleet::server::update::load(&dir)?,
+                tty: std::io::stdin().is_terminal(),
+                now_ms: crate::util::now_ms(),
+            };
+            let sys = crate::fleet::selfupdate::RealSys {
+                paths: paths.clone(),
+            };
+            let mut out = std::io::stdout();
+            crate::fleet::selfupdate::self_update(&sys, &ctx, check, yes, &mut out).await
+        }
         ServerCmd::Tokens { all } => {
             let auth = open_auth(&dir)?;
             let tokens = auth.list()?;
-            for line in token_lines(&tokens, all) {
+            let versions = crate::fleet::server::update::read_versions(&dir);
+            for line in token_lines(&tokens, all, &versions) {
                 println!("{line}");
             }
             for c in auth.pending_codes()? {
@@ -863,7 +925,59 @@ fn sync_restore(
 }
 
 /// `server tokens` lines: live tokens, and revoked ones only with `all` (else a count of them).
-fn token_lines(tokens: &[crate::fleet::server::auth::TokenRow], all: bool) -> Vec<String> {
+/// `pooltime server update-policy`: set the policy, then show it with every machine's versions.
+fn update_policy(
+    paths: &Paths,
+    target: Option<crate::fleet::server::update::Policy>,
+) -> anyhow::Result<i32> {
+    use crate::fleet::server::update::{self, Policy};
+    let dir = &paths.fleet_dir();
+    if let Some(p) = &target {
+        update::save(dir, p)?;
+    }
+    let policy = update::load(dir)?;
+    let own = env!("CARGO_PKG_VERSION");
+    println!(
+        "target: {}",
+        match &policy {
+            Policy::Server => format!("server (this server's own version; this binary is {own})"),
+            Policy::Latest => "latest (the newest release)".into(),
+            Policy::Pinned(v) => format!("{v} (pinned)"),
+        }
+    );
+    if target.is_some() {
+        println!("saved; a running server tells its machines with their next report");
+    }
+    let timer = if crate::fleet::selfupdate::timer_on(paths) {
+        "timer on"
+    } else {
+        "timer off (pooltime server self-update --timer on)"
+    };
+    match crate::fleet::selfupdate::load(dir) {
+        Some(a) => println!(
+            "self-update: {timer}; last {} → {} at {}: {}",
+            a.from,
+            a.to,
+            when(a.at_ms),
+            a.result
+        ),
+        None => println!("self-update: {timer}"),
+    }
+    let versions = update::read_versions(dir);
+    if versions.is_empty() {
+        println!("no machine has reported its versions yet");
+    }
+    for (name, v) in &versions {
+        println!("{name:<24} {}", update::versions_line(v));
+    }
+    Ok(0)
+}
+
+fn token_lines(
+    tokens: &[crate::fleet::server::auth::TokenRow],
+    all: bool,
+    versions: &std::collections::BTreeMap<String, crate::fleet::server::update::MachineVersions>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     let mut hidden = 0;
     for t in tokens {
@@ -876,7 +990,16 @@ fn token_lines(tokens: &[crate::fleet::server::auth::TokenRow], all: bool) -> Ve
         } else {
             "active"
         };
-        lines.push(format!("{:<24} {:<8} {state}", t.name, t.role.as_str()));
+        let mut line = format!("{:<24} {:<8} {state}", t.name, t.role.as_str());
+        if t.role == Role::Machine && t.revoked_at.is_none() {
+            if let Some(v) = versions.get(&t.name) {
+                line.push_str(&format!(
+                    "  {}",
+                    crate::fleet::server::update::versions_line(v)
+                ));
+            }
+        }
+        lines.push(line);
     }
     if hidden > 0 {
         lines.push(format!("({hidden} revoked not shown: --all lists them)"));
@@ -1135,13 +1258,43 @@ mod tests {
             revoked_at: revoked.then_some(2),
         };
         let tokens = [row("mini-1", false), row("old", true), row("older", true)];
-        let lines = token_lines(&tokens, false);
+        let lines = token_lines(&tokens, false, &Default::default());
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].starts_with("mini-1") && lines[0].ends_with("active"));
         assert_eq!(lines[1], "(2 revoked not shown: --all lists them)");
-        let all = token_lines(&tokens, true);
+        let all = token_lines(&tokens, true, &Default::default());
         assert_eq!(all.len(), 3);
         assert!(all[2].starts_with("older") && all[2].ends_with("revoked"));
+    }
+
+    #[test]
+    fn machine_tokens_list_the_versions_they_reported() {
+        use crate::fleet::server::auth::TokenRow;
+        use crate::fleet::server::update::MachineVersions;
+        let row = |name: &str, role| TokenRow {
+            name: name.into(),
+            role,
+            created_at: 1,
+            revoked_at: None,
+        };
+        let versions = std::collections::BTreeMap::from([(
+            "mini-1".to_string(),
+            MachineVersions {
+                pooltime: Some("1.20.0".into()),
+                claude_code: Some("2.1.400".into()),
+                ..Default::default()
+            },
+        )]);
+        let lines = token_lines(
+            &[row("mini-1", Role::Machine), row("phone", Role::View)],
+            false,
+            &versions,
+        );
+        assert!(
+            lines[0].ends_with("active  pooltime 1.20.0 · Claude Code 2.1.400"),
+            "{lines:?}"
+        );
+        assert!(lines[1].ends_with("active"), "{lines:?}");
     }
 
     #[test]

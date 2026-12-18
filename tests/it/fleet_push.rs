@@ -208,7 +208,7 @@ async fn a_session_that_blocks_pushes_once_to_registered_devices() {
 
     // Baseline: two working sessions. Then one blocks with a question.
     let mut report = machine("mini-1", &["app"], 2);
-    assert_eq!(f.report(&m, &report).await.status(), 204);
+    assert_eq!(f.report(&m, &report).await.status(), 200);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(fake.fcm().is_empty(), "working sessions are no news");
     report.sessions[0].state = SessionState::Blocked;

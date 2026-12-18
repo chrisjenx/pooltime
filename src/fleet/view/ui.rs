@@ -1054,6 +1054,16 @@ fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
                 Style::new().fg(DARK_GREY),
             ));
         }
+        // Only an update that needs a look: behind, waiting, failed or blocked.
+        if let Some(u) = m.update.as_ref().filter(|u| {
+            use crate::fleet::proto::UpdateState as S;
+            u.auto_update && matches!(u.state, S::Behind | S::Deferred | S::Failed | S::Blocked)
+        }) {
+            spans.push(Span::styled(
+                format!(" · {}", crate::fleet::server::update::update_words(u)),
+                Style::new().fg(AMBER),
+            ));
+        }
         out.push(Line::from(spans));
         let indent = " ".repeat(name_w + 6);
         out.push(Line::styled(
