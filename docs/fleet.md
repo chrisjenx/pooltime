@@ -186,7 +186,16 @@ file instead, and `--code-file -` from stdin, so it stays out of the process lis
 A session refuses to start in a folder whose Claude Code trust prompt nobody accepted.
 `pooltime agent trust NAME ...` (or `--all` for every `--repo`) accepts it for each repo in every
 profile the agent serves: it sets `projects[<path>].hasTrustDialogAccepted` in the profile's
-`.claude.json` and leaves the rest of the file as it was.
+`.claude.json` and leaves the rest of the file as it was. With config sharing through the fleet
+server on, the running agent also does this by itself, every minute, in its default profile, for
+its `--repo` repos (those added later too). It never trusts a repo just because it is cloned in a
+repo root: trust is what lets a repo's hooks, rules and plugins run. A repo you trusted yourself
+on one machine (Claude Code's trust prompt, or `pooltime agent trust`) is trusted on the others
+that sync, see [Shared Claude files](#through-the-fleet-server). The agent records the trusts it
+grants (`~/.pooltime/fleet/trust-granted-<profile>.json`) so they are never passed on as yours, and
+it never takes a trust back. A fleet dir with no record yet (a first pass, or a wiped or re-joined
+fleet dir) starts it with every repo trusted at that moment, since the agent's earlier grants
+can't be told from yours; run `pooltime agent trust NAME` to claim one as yours, and it syncs.
 
 `pooltime agent doctor` checks the machine: `agent.toml`, the fleet server and the agent's token,
 that `claude` resolves (a bare `claude` gets a `!`: a service's `PATH` may lack `~/.local/bin`, so
@@ -196,8 +205,11 @@ other machines serve. On a machine that isn't `light` it warns when config sync 
 go nowhere (or into another profile than the default); it says whether the
 [pool's MCP](#the-pools-mcp-server-on-every-machine) is set up here or why not, and names (never the
 values) the MCP servers [kept on this machine](#mcp-servers-kept-on-one-machine) because they hold a
-credential. It exits 1 on any `✗`. On a machine that runs only an agent, `pooltime
-doctor` skips the pool's checks.
+credential. It also lists Claude memory folders whose project folder is gone (a moved or renamed
+repo) by name and file count; merge one into its repo with
+`pooltime agent share --adopt-memory SLUG REPO` (see [Shared Claude files](#through-the-fleet-server)).
+It exits 1 on any `✗`. On a machine that runs only an agent, `pooltime doctor` skips the pool's
+checks.
 
 `pooltime agent run` runs in the foreground. It reports every 2 seconds when something changed,
 takes commands from the server, and never exits on server errors (it retries with backoff). To run it
@@ -1795,18 +1807,84 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
 | `CLAUDE.md`, `CLAUDE.local.md`, `keybindings.json` | the same files |
 | `skills`, `rules`, `hooks`, `commands`, `agents`, `output-styles` | every file in those folders, one by one (no symlinks), the executable bit kept |
 | User-scope MCP servers | `mcpServers` in the profile's `.claude.json` (`~/.claude.json` for `~/.claude`); nothing else in that file is read or written |
+| A repo's local-scope MCP servers (`claude mcp add` in the repo) | `projects[<repo>].mcpServers` and `disabledMcpServers` in the profile's `.claude.json`, under the main checkout of the same repo on each machine wherever it is cloned; nothing else in that file is read or written |
+| Repo trust | `projects[<repo>].hasTrustDialogAccepted` of the same repo on each machine: a repo you trusted on one machine is trusted on the others |
 | Project memory | `projects/<project>/memory/` of the same repo on each machine, wherever it is cloned |
-| Each repo's `.claude/settings.local.json` and `CLAUDE.local.md` | the same files in the same repo; `permissions` in `settings.local.json` stays on each machine (approved commands often hold a typed-in token) |
-| Plugins | enabled plugins this machine lacks are installed; a marketplace it doesn't know is added first |
+| Each repo's `.claude/settings.local.json` and `CLAUDE.local.md` | the same files in the same repo; `permissions` in `settings.local.json` stays on each machine (approved commands often hold a typed-in token) unless `[share] repo_permissions = true` |
+| The status line inside pooltime's | the command the pooltime status line runs before its own part, so every machine shows the same line |
+| Scripts the status line or a hook runs | the same files in the config dir: a file at its top with a script extension (`statusline-command.sh`, `notify.sh`, `.py`, `.js`…) or under `scripts/` or `bin/`, named by the `statusLine` command, its inner one or a hook command; the executable bit kept |
+| Plugins | enabled plugins this machine lacks are installed, for the user or for a repo; a marketplace it doesn't know is added first |
 
 - **Project memory** is matched by repo: the repo's `origin` URL (`git@github.com:me/app.git` and
   `https://github.com/me/app` are the same repo), or for a folder with no origin its path inside
   a repo root (the repo roots folder itself counts too). The agent looks at its repos, every folder
   in its repo roots, and the roots. Memory of a repo a machine hasn't got stays off that machine
   (and is never deleted because of it). A repo cloned twice on one machine uses the first.
+- **Paths in memory:** a memory file's mention of its own repo's folder (`/Users/me/git/app/src`
+  or `~/git/app/src`) is shared as a marker and written back as that machine's clone, under home as
+  `~/…` (`~/src/app/src` on a mini that cloned it to `~/src/app`); other home paths are swapped as
+  in every shared file. Only a whole path counts (not one inside a longer path or name). The seed
+  also adds the rule `rules/portable-paths.md` (described under [Kept per machine](#kept-per-machine))
+  once, when its profile has a `rules` folder; the other machines get it through sync. A machine on
+  an older pooltime writes the marker as it is; once updated, the agent replaces a marker it finds
+  in a memory file with that machine's clone.
+- **Memory of a moved repo:** Claude Code keeps memory under the project's path, so a repo moved or
+  renamed leaves its memory behind in a folder nothing uses. `pooltime agent doctor` lists those
+  folders (it looks only at the paths `.claude.json` and the folder's own transcripts name, never
+  the whole disk); merge one into the repo's live memory, before seeding if you can:
+
+  ```sh
+  pooltime agent share --adopt-memory -Users-me-git-old-name app    # a slug doctor listed
+  pooltime agent share --adopt-memory ~/git/old-name app             # or the project's old path
+  ```
+
+  Files the live memory lacks are added, lines of the old `MEMORY.md` index it lacks are added to
+  it, and where both have a file with different text the live one is kept. Given the old path,
+  mentions of it in the adopted files are rewritten to the repo's. Only a memory folder of the
+  profile (`projects/<slug>/memory`) whose project folder is gone is accepted; anything else is
+  refused. The old folder is moved to `~/.pooltime/fleet/memory-adopted/`, so nothing is lost.
+- **A repo's local-scope MCP servers** follow the same rules as user-scope ones below
+  (deny-by-default, literal values and whole entries with a credential stay on their machine, a
+  broker entry stays local). They are keyed by repo like memory. Claude Code reads a repo's
+  local-scope servers only under its main checkout's git root (symlinks resolved), for the main
+  checkout and every worktree; the agent reads and writes that entry only (making it if missing,
+  matching a symlinked spelling of the path) and never touches another one. An entry with no server
+  and nothing disabled (Claude Code writes `"mcpServers": {}` for every folder it opens) has no say:
+  it removes nothing and gets the fleet's servers. A clone that moved meets the fleet's copy as at
+  first contact, the servers of both kept. Disabling a server only this machine has stays on this
+  machine. A `.claude.json` that isn't valid JSON is never written; the machines screen says so.
+  Before a change from the server the agent keeps the entry as it was under
+  `~/.pooltime/fleet/sync-backup/mcp-project/<time>.json` (mode 0600, the last 10).
+- **Repo trust** follows you, not the clones: a repo is trusted on the machines that sync only
+  when you trusted it on one (Claude Code's trust prompt, or `pooltime agent trust`), as
+  `repos/<repo>/trust.json` in the bundle. Trusts the agent granted (for its `--repo` repos, or
+  from the bundle) are recorded and never synced as yours; trust found before a fleet dir's first
+  pass, with no record yet, counts as the agent's (claim it with `pooltime agent trust NAME`).
+  The fleet is one trust domain: any machine holding a machine token can publish a repo's trust
+  to every other machine, so add only machines you trust as much as the laptop. A trust can't be
+  revoked through sync yet: untrusting a repo on one machine leaves it trusted on the others
+  (untrust it on each). A trust is recorded for the repo, and on each machine it applies to the
+  folder that repo's clone is in; Claude Code's own trust is by path, so a stale trust left at a
+  path counts for whatever repo is cloned there now.
 - **The pooltime status line** (`pooltime statusline --wrap <profile>`, from
   `connect --statusline`) is rewritten to each machine's own `pooltime`; a machine with no
-  `pooltime` keeps its own status line.
+  `pooltime` keeps its own status line. The status line it runs inside (kept in the profile's
+  pooltime snapshot, `~/.pooltime/run/profiles/<profile>.json`) syncs too, home paths swapped: a
+  machine with a snapshot gets it there (nothing else in the snapshot changes), one without gets
+  `~/.pooltime/fleet/statusline-prior-<profile>.json`, which the wrapper runs when the snapshot has
+  none. Scripts it, the `statusLine` or a hook names inside the config dir sync with it, through the
+  same credential check as every file (a script that seems to hold one stays put, and the machines
+  screen says "hook points at a script that couldn't sync"). Once synced, a script keeps syncing
+  while it exists; deleting it deletes it everywhere.
+- **Repo permissions:** with `repo_permissions = true` under `[share]` in `agent.toml` (off by
+  default), `permissions` of each repo's `.claude/settings.local.json` syncs as well, except each
+  rule the credential check flags (one with a typed-in token), which stays on its machine and is kept
+  there when the shared rules come in. A machine with it off keeps its own rules and passes the
+  shared ones on unchanged; turn it on everywhere to share the rules both ways. When a machine
+  turns it on, its rules first join the fleet's (the rules it lacks are added to its file, kept as
+  it was under `~/.pooltime/fleet/sync-backup/repo-settings/`, mode 0600, the last 10), so a second
+  machine never replaces the first one's rules; from then on a rule removed anywhere is removed
+  everywhere.
 - **MCP servers** are shared deny-by-default. Of each entry only `type`, `command`, `args`, `url`,
   and the `env` and `headers` values made only of `${VAR}` references are shared; any other field
   and any literal value stays on its machine (and is kept there when the shared entry comes in).
@@ -1816,7 +1894,8 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   `--header`, an `Authorization` or `Bearer` value, a `NAME=value` assignment (`-e GITHUB_TOKEN=…`,
   `sh -c "API_KEY=… …"`), a password in a URL or connection string (`postgresql://u:p@h`), a
   well-known token prefix (`ghp_`, `github_pat_`, `sk-`, `xoxb-`, `AKIA`, `glpat-`…), a
-  token-looking URL path segment or a long random-looking value. A value partly made of a
+  token-looking URL path segment (letters and digits, or 24 or more letters alone) or a long
+  random-looking value. A value partly made of a
   reference (`Bearer sk-… ${X}`) counts as literal. Write `"Authorization": "Bearer ${MY_TOKEN}"`
   (or `--header "Authorization: Bearer ${MY_TOKEN}"`) and set `MY_TOKEN` as a
   [secret](#secrets-for-mcp-servers) to share the entry whole.
@@ -1832,8 +1911,13 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
 - **Plugins:** only the seed publishes the sources of the marketplaces it knows (not their install
   paths). A plugin enabled in the shared settings and missing here is installed with
   `claude plugin install`, after `claude plugin marketplace add` for a marketplace this machine
-  doesn't know (from `extraKnownMarketplaces` in the settings or the seed's list). Each is tried at
-  most hourly.
+  doesn't know (from `extraKnownMarketplaces` in the profile's settings or the seed's list). A
+  plugin enabled in the `.claude/settings.json` or `.claude/settings.local.json` of a repo you
+  trusted (on this machine or, synced, on another) and that isn't installed for that repo is
+  installed with `claude plugin install <id> --scope project` (or `--scope local`), run in the repo.
+  A marketplace only the repo's own settings name is never added: a cloned repo can't bring one in.
+  Each is tried at most hourly. A plugin whose marketplace no machine knows is still tried (Claude
+  Code may know it), and named on the machines screen until it installs.
 - **Changes** are copied file by file. A change made on one machine reaches the others; deleting a
   file deletes it everywhere. When two machines changed the same file before syncing, JSON files
   are merged key by key where they can be; otherwise the newer edit wins (an edit time ahead of
@@ -2116,7 +2200,8 @@ pooltime server mcp logout sentry --repo git__github.com__acme__app
   repo roots folder itself (`path__.`) only into that folder. Where two plain-folder sign-ins of
   one name reach a folder, the one bound deepest wins. The URL is
   `/fleet/v1/mcp/<profile>/<name>/repo/<key>`.
-- Everything about the user-wide entries holds per checkout: what it held before is given back,
+- Everything about the user-wide entries holds per checkout: what it held before is given back
+  (with config sync on, the fleet's agreed entry of the repo's local scope when there is one),
   an edit by hand releases the name there, a `.claude.json` that doesn't parse skips the pass, and
   a project Claude Code forgot is forgotten. A `projects` entry (or its `mcpServers`) the agent had
   to make, for a checkout Claude Code hasn't opened yet, goes again with the last entry. Claude

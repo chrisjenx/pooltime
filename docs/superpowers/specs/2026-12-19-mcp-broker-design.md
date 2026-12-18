@@ -260,8 +260,9 @@ Added after the first release (overrides the sections above where they differ).
   `mcpServers` and `projects` top-level keys are rewritten.
 - **Give-back** mirrors user scope through `Agreed { user, projects }`: `projects` looks up the
   fleet's agreed `mcpServers` of a project path, and a name given back takes that entry (this
-  machine's own fields kept) when there is one, else what it held before. Until config sync
-  shares project entries the agent passes none.
+  machine's own fields kept) when there is one, else what it held before. With config sync on,
+  the agent passes `sync::agreed_project_servers`: the repo's agreed
+  `repos/<key>/claude-project.json`, found by the main checkout config sync recorded for it.
 - **Deny.** The upstream URL goes into `deniedMcpServers` as for user-wide grants. Verified live:
   an exact-URL deny silently drops a same-URL `.mcp.json` server, while a local-scope server of
   the same name at another URL (the broker's) connects. So it also drops a same-URL `.mcp.json`
