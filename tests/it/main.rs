@@ -25,6 +25,7 @@ mod docs;
 mod fleet_agent;
 mod fleet_push;
 mod fleet_server;
+mod fleet_sync;
 mod fleet_uploads;
 mod fleet_view;
 mod import_bro;

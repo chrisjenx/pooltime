@@ -23,13 +23,17 @@ pub enum AgentCmd {
     },
     /// Run the agent in the foreground: report this machine and run the server's commands.
     Run,
-    /// Share Claude Code's own files (settings, CLAUDE.md, skills, rules, hooks, project memory
-    /// and each repo's .local files) with the other machines through a mounted shared folder.
-    /// The seed's copies win the first time; joining machines keep a backup of what they had.
+    /// Share Claude Code's own files (settings, CLAUDE.md, skills, rules, hooks, project memory,
+    /// user MCP servers and each repo's .local files) with the other machines, through the fleet
+    /// server (--server) or a mounted shared folder (--dir). The seed's copies win the first
+    /// time; joining machines keep a backup of what they had.
     Share {
         /// The mounted shared folder (the same share on every machine).
-        #[arg(long, value_name = "DIR", required_unless_present = "off")]
+        #[arg(long, value_name = "DIR", required_unless_present_any = ["off", "server", "confirm_deletes", "secrets_profile"], conflicts_with = "server")]
         dir: Option<PathBuf>,
+        /// Sync through the fleet server instead of a folder: works with the other machines off.
+        #[arg(long)]
+        server: bool,
         /// This machine's files are the starting point (the machine the fleet was set up from).
         #[arg(long, conflicts_with = "join")]
         seed: bool,
@@ -43,6 +47,16 @@ pub enum AgentCmd {
         /// current content.
         #[arg(long, requires = "off")]
         restore: bool,
+        /// Let the next sync pass spread the deletions it held back (many files, a big part of
+        /// a folder, or a whole folder emptied) and settings or MCP servers that lost most of
+        /// their keys.
+        #[arg(long, conflicts_with_all = ["dir", "server", "seed", "join", "off"])]
+        confirm_deletes: bool,
+        /// Put the fleet server's secrets (`pooltime server secret`) into this profile's
+        /// settings `env`: its id, e.g. `claude-personal`, which must be the agent's default
+        /// profile. `""` turns delivery off and takes the values out again. Off by default.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["dir", "server", "seed", "join", "off"])]
+        secrets_profile: Option<String>,
     },
     /// Change this machine's agent settings (applied the next time the agent starts).
     Set {
@@ -172,6 +186,9 @@ pub enum ServiceCmd {
     },
 }
 
+/// What a user types at `ask_share` to sync through the fleet server.
+const SHARE_VIA_SERVER: &str = "server";
+
 /// At join, on a terminal: share Claude files, and is this machine the seed?
 fn ask_share() -> anyhow::Result<Option<(PathBuf, bool)>> {
     use std::io::{BufRead, IsTerminal, Write};
@@ -185,12 +202,14 @@ fn ask_share() -> anyhow::Result<Option<(PathBuf, bool)>> {
         std::io::stdin().lock().read_line(&mut line)?;
         Ok(line.trim().to_owned())
     };
-    let share = ask("Shared folder for Claude files (settings, skills, memory…), empty to skip: ")?;
+    let share = ask(
+        "Share Claude files (settings, skills, memory…): `server` to sync through the fleet server, a mounted folder, or empty to skip: ",
+    )?;
     if share.is_empty() {
         return Ok(None);
     }
     let share = PathBuf::from(share);
-    if !share.is_dir() {
+    if share.as_os_str() != SHARE_VIA_SERVER && !share.is_dir() {
         bail!("{} is not a mounted folder", share.display());
     }
     let seed = ask("Is this the first machine, whose Claude files everyone starts from? [y/N] ")?;
@@ -470,25 +489,57 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 );
             }
             if let Some((share, seed)) = ask_share()? {
-                cfg.share.dir = share;
+                if share.as_os_str() == SHARE_VIA_SERVER {
+                    cfg.share.server = true;
+                    println!("syncing Claude files through the fleet server");
+                } else {
+                    println!("sharing Claude files via {}", share.display());
+                    cfg.share.dir = share;
+                }
                 cfg.share.seed = seed;
                 cfg.save(&dir)?;
-                println!("sharing Claude files via {}", cfg.share.dir.display());
             }
             println!("{}", join_next_step(&cfg));
             Ok(0)
         }
         AgentCmd::Share {
             dir: share,
+            server,
             seed,
             join,
             off,
             restore,
+            confirm_deletes,
+            secrets_profile,
         } => {
             let mut cfg = AgentConfig::load(&dir)?;
+            if confirm_deletes {
+                crate::fsutil::create_private_dir(&dir)?;
+                crate::fsutil::atomic_write(&dir.join(agent::sync::CONFIRM_FILE), b"", 0o600)?;
+                println!(
+                    "the next config sync pass (within a minute) spreads the deletions and changes it held back"
+                );
+                return Ok(0);
+            }
+            if let Some(id) = secrets_profile {
+                if !id.is_empty() && !crate::fleet::sync::valid_profile(&id) {
+                    bail!("{id} is not a profile id (the settings folder's name without the dot, e.g. claude-personal)");
+                }
+                cfg.share.secrets_profile = id.clone();
+                cfg.save(&dir)?;
+                if id.is_empty() {
+                    println!("secrets off; the agent takes the values it wrote out again");
+                } else {
+                    println!(
+                        "secrets go into {id}'s settings if it is the agent's default profile (within a minute)"
+                    );
+                }
+                return Ok(0);
+            }
             if off {
                 let before = cfg.share.clone();
                 cfg.share.dir = PathBuf::new();
+                cfg.share.server = false;
                 cfg.save(&dir)?;
                 println!("sharing off");
                 if restore && before.enabled() {
@@ -526,11 +577,27 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             if !seed && !join {
                 bail!("say --seed (this machine's files are the starting point) or --join");
             }
+            if server {
+                cfg.share.dir = PathBuf::new();
+                cfg.share.server = true;
+                cfg.share.seed = seed;
+                cfg.save(&dir)?;
+                println!(
+                    "syncing Claude files through the fleet server as {} (a running agent picks this up within seconds)",
+                    if seed {
+                        "the seed"
+                    } else {
+                        "a joining machine"
+                    }
+                );
+                return Ok(0);
+            }
             let share = share.unwrap_or_default();
             if !share.is_dir() {
                 bail!("{} is not a mounted folder", share.display());
             }
             cfg.share.dir = share;
+            cfg.share.server = false;
             cfg.share.seed = seed;
             cfg.save(&dir)?;
             println!(

@@ -1,0 +1,185 @@
+//! Config sync and secrets through a real fleet server (TLS on a loopback port, in this process).
+
+use pooltime::fleet::proto::{
+    MachineReport, ProfileInfo, SecretsAnswer, SyncIndex, SyncPushAnswer,
+};
+use pooltime::fleet::server::auth::Role;
+use pooltime::fleet::server::Settings;
+use pooltime::fleet::sync::{encode, sha256_hex};
+use serde_json::json;
+
+use crate::fleet_server::{machine, start_in};
+
+fn change(path: &str, body: &str) -> serde_json::Value {
+    json!({
+        "path": path,
+        "base_seq": 0,
+        "sha256": sha256_hex(body.as_bytes()),
+        "edited_ms": 1,
+        "body": encode(body.as_bytes()),
+    })
+}
+
+/// A machine's report that says it serves the `claude-personal` profile.
+fn serving(name: &str) -> MachineReport {
+    let mut r = machine(name, &[], 0);
+    r.profiles = vec![ProfileInfo {
+        id: "claude-personal".into(),
+        default: true,
+        ..Default::default()
+    }];
+    r
+}
+
+#[tokio::test]
+async fn machines_push_and_pull_bundles_and_get_secrets_until_revoked() {
+    let f = start_in(|dir| Settings {
+        sync_dir: Some(dir.to_path_buf()),
+        ..Settings::default()
+    })
+    .await;
+    let lap = f.join(Role::Machine, "laptop").await;
+    let mini = f.join(Role::Machine, "mini").await;
+    let view = f.join(Role::View, "phone").await;
+    // Before a machine reports serving a profile, it can't read or write its bundle.
+    let r = f
+        .req("GET", "/fleet/v1/sync/claude-personal", Some(&lap), None)
+        .await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(f.report(&mini, &serving("mini")).await.status(), 204);
+    assert_eq!(f.report(&lap, &serving("laptop")).await.status(), 204);
+    let r = f
+        .req("GET", "/fleet/v1/sync/made-up", Some(&lap), None)
+        .await;
+    assert_eq!(r.status(), 403, "a profile no machine reported");
+
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/sync/claude-personal",
+            Some(&lap),
+            Some(json!({"changes": [
+                change("config/CLAUDE.md", "hello"),
+                change("machines/mini/marketplaces.json", "{}"),
+            ]})),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let a: SyncPushAnswer = r.json().await.unwrap();
+    let outcomes = serde_json::to_value(&a.outcomes).unwrap();
+    assert_eq!(outcomes[0]["outcome"], "accepted");
+    assert_eq!(
+        outcomes[1]["outcome"], "refused",
+        "another machine's folder"
+    );
+
+    let idx: SyncIndex = f
+        .req(
+            "GET",
+            "/fleet/v1/sync/claude-personal?since=0",
+            Some(&mini),
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(idx.files.len(), 1);
+    assert_eq!(idx.files[0].machine, "laptop");
+    let again: SyncIndex = f
+        .req(
+            "GET",
+            &format!("/fleet/v1/sync/claude-personal?since={}", idx.seq),
+            Some(&mini),
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(again.files.is_empty());
+    // A page at a time when asked.
+    f.req(
+        "POST",
+        "/fleet/v1/sync/claude-personal",
+        Some(&lap),
+        Some(json!({"changes": [change("config/a.md", "a"), change("config/b.md", "b")]})),
+    )
+    .await;
+    let page: SyncIndex = f
+        .req(
+            "GET",
+            "/fleet/v1/sync/claude-personal?since=0&limit=2",
+            Some(&mini),
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page.files.len(), 2);
+    assert!(page.more);
+
+    // Views and bad profile ids get nothing.
+    let r = f
+        .req("GET", "/fleet/v1/sync/claude-personal", Some(&view), None)
+        .await;
+    assert_eq!(r.status(), 403);
+    let r = f.req("GET", "/fleet/v1/secrets", Some(&view), None).await;
+    assert_eq!(r.status(), 403);
+    let r = f
+        .req("GET", "/fleet/v1/sync/.hidden", Some(&mini), None)
+        .await;
+    assert_eq!(r.status(), 400);
+
+    // Secrets reach machines; a revoked machine gets neither secrets nor files.
+    f.auth
+        .sync
+        .as_ref()
+        .unwrap()
+        .set_secret("GH_TOKEN", "test-value", &[], 1)
+        .unwrap();
+    let s: SecretsAnswer = f
+        .req("GET", "/fleet/v1/secrets", Some(&mini), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s.secrets["GH_TOKEN"], "test-value");
+    // A secret for some machines only reaches those.
+    f.auth
+        .sync
+        .as_ref()
+        .unwrap()
+        .set_secret("LAPTOP_ONLY_KEY", "v", &["laptop".to_owned()], 2)
+        .unwrap();
+    let s: SecretsAnswer = f
+        .req("GET", "/fleet/v1/secrets", Some(&mini), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(!s.secrets.contains_key("LAPTOP_ONLY_KEY"));
+    let s: SecretsAnswer = f
+        .req("GET", "/fleet/v1/secrets", Some(&lap), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(s.secrets.contains_key("LAPTOP_ONLY_KEY"));
+    f.auth.auth.revoke("mini").unwrap();
+    let r = f.req("GET", "/fleet/v1/secrets", Some(&mini), None).await;
+    assert_eq!(r.status(), 401);
+    let r = f
+        .req("GET", "/fleet/v1/sync/claude-personal", Some(&mini), None)
+        .await;
+    assert_eq!(r.status(), 401);
+}
+
+#[tokio::test]
+async fn a_server_without_a_sync_store_answers_404() {
+    let f = start_in(|_| Settings::default()).await;
+    let m = f.join(Role::Machine, "mini").await;
+    let r = f.req("GET", "/fleet/v1/secrets", Some(&m), None).await;
+    assert_eq!(r.status(), 404);
+}

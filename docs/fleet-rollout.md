@@ -103,6 +103,7 @@ one.
 | 5. Inference | mini | [Inference](#5-inference) | `configure.yml` |
 | 6. Service | mini | [Service](#6-run-the-agent-as-a-service) | `service.yml` |
 | 7. Verify | a host with a view | [Verify](#7-verify) | `verify.yml` |
+| 8. Claude config and MCP sign-ins | server, laptop, each mini | [Claude config](#8-claude-config-and-mcp-sign-ins) | by hand |
 
 `site.yml` runs steps 1 to 7 in order and is safe to re-run.
 
@@ -125,6 +126,9 @@ with):
   `pooltime server add-view laptop` on the server, `pooltime view join <code>` on the laptop.
 - Pick the macOS user the agent runs as on each mini, its repos, and the SSH target a view uses
   to open sessions there (`me@mini-1.example.lan`).
+- Seed your Claude config into the server (step 8) from the laptop, so the minis find it there
+  whether or not the laptop is on: `pooltime agent share --server --seed` on the laptop's agent,
+  and the secrets your MCP servers need (`pooltime server secret set …`).
 
 ## 1. Prepare each mini
 
@@ -203,7 +207,7 @@ pooltime agent join <code>
 - The code is a secret until used: don't paste it into chat or tickets. Joining exchanges it for a
   token kept in `~/.pooltime/fleet/agent.toml` (mode 0600).
 - `agent join` asks about [shared Claude files](fleet.md#shared-claude-files) only on a terminal.
-  Run `pooltime agent share` later to turn sharing on.
+  Run `pooltime agent share --server --join` later to turn sharing on (step 8).
 - With `[fleet] inference_url` on the server, `agent join` also writes the machine's own proxy key
   into Claude Code's `settings.json` (in `CLAUDE_CONFIG_DIR` when set, else `~/.claude`).
 - Joining again with a new code replaces the machine: the earlier token of that name (and its
@@ -302,6 +306,60 @@ pooltime view --json | jq '.machines[] | select(.name == "mini-1") | {online, po
 
 `online: true` means the agent reported in the last 15 seconds. Then open `pooltime view`, start a
 session with `@mini-1`, open it (that tests `--ssh`) and remove it.
+
+## 8. Claude config and MCP sign-ins
+
+The minis get your Claude Code settings, skills, rules, user MCP servers, plugins and project
+memory through the fleet server ([Shared Claude files](fleet.md#through-the-fleet-server)), so
+they keep working with the laptop off.
+
+1. **Once, from the laptop** (its agent runs your real profile):
+
+   ```sh
+   pooltime agent share --server --seed
+   ```
+
+   Within 15 seconds the laptop's files are on the server: `pooltime server sync` there shows the
+   profile and its file count.
+2. **Once, on the server:** the secrets MCP servers read from the environment. The github plugin
+   needs a GitHub token:
+
+   ```sh
+   gh auth token | pooltime server secret set GITHUB_PERSONAL_ACCESS_TOKEN
+   pooltime server secret list
+   ```
+
+   Run `gh auth token` where `gh` is signed in (pipe it over SSH: `gh auth token | ssh me@server
+   'pooltime server secret set GITHUB_PERSONAL_ACCESS_TOKEN'`). Any token with the scopes the
+   plugin needs works; a fine-grained one limited to your repos is safer than your login's.
+3. **On each mini:**
+
+   ```sh
+   pooltime agent share --server --join
+   pooltime agent share --secrets-profile claude-personal   # the default profile's id
+   ```
+
+   The mini takes the server's copies (keeping a backup of its own under
+   `~/.pooltime/fleet/sync-backup/`), installs the enabled plugins (adding their marketplaces) and
+   writes the secrets into that profile's `settings.json` `env` (secrets go nowhere without
+   `--secrets-profile`). The machines screen shows `claude files shared via the fleet server · N
+   files`. Every machine with a token can now change what runs on the others (hooks, skills,
+   plugins): revoke one you retire.
+4. **On each mini, per OAuth MCP server** (linear, slack, sentry): sign in once over SSH, as
+   [MCP servers that sign in](fleet.md#mcp-servers-that-sign-in-oauth) explains:
+
+   ```sh
+   ssh -t me@mini-1.example.lan 'CLAUDE_CONFIG_DIR=~/.claude-personal claude mcp login linear --no-browser'
+   ```
+
+   Open the printed URL on the laptop, approve, and paste the address the browser ends on back at
+   the prompt. Then `claude mcp list` on the mini (same `CLAUDE_CONFIG_DIR`) shows the server
+   connected.
+5. **Check:** `ssh me@mini-1.example.lan 'CLAUDE_CONFIG_DIR=~/.claude-personal claude mcp list'`
+   lists the github plugin's server as connected, and a memory written in a session on the mini
+   shows up on the laptop for the same repo within half a minute.
+
+The pooltime MCP server stays on the laptop (it answers on loopback only).
 
 ## Upgrades
 

@@ -87,9 +87,57 @@ pub enum ServerCmd {
     },
     /// Send a test push notification to every device VIEW registered (`[fleet.push]`).
     PushTest { view: String },
+    /// Secrets handed to every machine's agent, which puts them in its Claude Code settings'
+    /// `env` (never shared between machines): e.g. GITHUB_PERSONAL_ACCESS_TOKEN for the github
+    /// MCP plugin. Values are read from stdin and never printed.
+    #[command(subcommand)]
+    Secret(SecretCmd),
+    /// Claude Code config the machines sync through this server (`pooltime agent share
+    /// --server`): each profile's files and the conflict copies kept.
+    Sync {
+        #[command(subcommand)]
+        cmd: Option<SyncCmd>,
+    },
     /// Run the server as a background service (launchd or systemd) that starts at login.
     #[command(subcommand)]
     Service(ServiceCmd),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecretCmd {
+    /// Set NAME (an environment variable name) to the value read from stdin (a terminal gets a
+    /// hidden prompt). Never takes the value as an argument.
+    Set {
+        name: String,
+        /// Hand it only to these machines (comma-separated names); every machine by default.
+        #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+        machines: Vec<String>,
+    },
+    /// List the secrets' names and when each was set (never values).
+    List,
+    /// Remove NAME; agents take it out of their settings within a minute.
+    Rm { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SyncCmd {
+    /// List the copies of a synced file the server keeps (the current one and up to 10
+    /// earlier, deleted ones included), or with --version make one current again: every
+    /// machine takes it on its next pass.
+    Restore {
+        /// The profile id, e.g. claude-personal.
+        profile: String,
+        /// The file's bundle path, e.g. memory/<repo>/MEMORY.md or config/settings.json.
+        #[arg(required_unless_present = "deleted_since")]
+        path: Option<String>,
+        /// The copy to bring back (its number in the list).
+        #[arg(long, requires = "path")]
+        version: Option<u64>,
+        /// Instead of one file: bring back every file deleted since this time (RFC 3339, e.g.
+        /// 2026-12-18T09:00:00Z), after a mass deletion was confirmed by mistake.
+        #[arg(long, value_name = "TIME", conflicts_with_all = ["path", "version"])]
+        deleted_since: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -392,6 +440,21 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
                 }
             }
         }
+        ServerCmd::Secret(cmd) => secret(&dir, cmd),
+        ServerCmd::Sync { cmd: None } => sync_status(&dir),
+        ServerCmd::Sync {
+            cmd:
+                Some(SyncCmd::Restore {
+                    profile,
+                    path,
+                    version,
+                    deleted_since,
+                }),
+        } => match (path, deleted_since) {
+            (_, Some(t)) => sync_restore_deleted(&dir, &profile, &t),
+            (Some(path), None) => sync_restore(&dir, &profile, &path, version),
+            (None, None) => anyhow::bail!("say which file, or --deleted-since TIME"),
+        },
         ServerCmd::Tokens { all } => {
             let auth = open_auth(&dir)?;
             let tokens = auth.list()?;
@@ -401,6 +464,173 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             for c in auth.pending_codes()? {
                 println!("{:<24} {:<8} join code pending", c.name, c.role.as_str());
             }
+            Ok(0)
+        }
+    }
+}
+
+/// `pooltime server secret …`.
+fn secret(dir: &std::path::Path, cmd: SecretCmd) -> anyhow::Result<i32> {
+    let store = crate::fleet::server::sync::SyncStore::open(dir)?;
+    match cmd {
+        SecretCmd::Set { name, machines } => {
+            anyhow::ensure!(
+                crate::fleet::sync::valid_secret_name(&name),
+                "{name}: a secret name is an environment variable name (A-Z, 0-9, _), and not the pool's own key or endpoint"
+            );
+            let value = read_secret_value(&name)?;
+            store.set_secret(&name, &value, &machines, crate::util::now_ms())?;
+            if machines.is_empty() {
+                println!(
+                    "{name} set; agents that take secrets put it in their settings within a minute"
+                );
+            } else {
+                println!(
+                    "{name} set for {}; their agents put it in their settings within a minute",
+                    machines.join(", ")
+                );
+            }
+            Ok(0)
+        }
+        SecretCmd::List => {
+            let rows = store.secret_names()?;
+            if rows.is_empty() {
+                println!("no secrets");
+            }
+            for r in rows {
+                let to = if r.machines.is_empty() {
+                    "every machine".to_owned()
+                } else {
+                    r.machines.join(", ")
+                };
+                println!("{:<40} set {}  for {to}", r.name, when(r.updated_ms));
+            }
+            Ok(0)
+        }
+        SecretCmd::Rm { name } => {
+            if store.remove_secret(&name)? {
+                println!("{name} removed; agents take it out of their settings within a minute");
+                Ok(0)
+            } else {
+                eprintln!("no secret named {name}");
+                Ok(1)
+            }
+        }
+    }
+}
+
+/// A secret's value from stdin: a hidden prompt on a terminal, else everything piped in (one
+/// trailing newline dropped).
+fn read_secret_value(name: &str) -> anyhow::Result<String> {
+    use std::io::{IsTerminal, Read};
+    let value = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(format!("value for {name} (not shown): "))?
+    } else {
+        let mut v = String::new();
+        std::io::stdin().read_to_string(&mut v)?;
+        let v = v.strip_suffix('\n').unwrap_or(&v);
+        v.strip_suffix('\r').unwrap_or(v).to_owned()
+    };
+    anyhow::ensure!(!value.is_empty(), "no value on stdin");
+    Ok(value)
+}
+
+/// `ms` since the epoch as an RFC 3339 UTC time.
+fn when(ms: u64) -> String {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .ok()
+        .and_then(|t| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| "?".into())
+}
+
+/// `pooltime server sync`: each profile's bundle and its conflict copies.
+fn sync_status(dir: &std::path::Path) -> anyhow::Result<i32> {
+    let store = crate::fleet::server::sync::SyncStore::open(dir)?;
+    let profiles = store.summary()?;
+    if profiles.is_empty() {
+        println!("no config synced yet (on a machine: pooltime agent share --server --seed)");
+    }
+    for p in profiles {
+        println!(
+            "{}: {} files ({} deleted), last change {} by {}",
+            p.profile,
+            p.files,
+            p.deleted,
+            when(p.last_ms),
+            p.last_machine
+        );
+        let conflicts = store.conflicts(&p.profile);
+        if !conflicts.is_empty() {
+            println!(
+                "  {} conflict copies in {}:",
+                conflicts.len(),
+                store.conflicts_dir().join(&p.profile).display()
+            );
+            for c in conflicts {
+                println!("    {c}");
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// `pooltime server sync restore PROFILE --deleted-since TIME`.
+fn sync_restore_deleted(dir: &std::path::Path, profile: &str, time: &str) -> anyhow::Result<i32> {
+    let t = time::OffsetDateTime::parse(time, &time::format_description::well_known::Rfc3339)
+        .map_err(|_| anyhow::anyhow!("{time}: not an RFC 3339 time (e.g. 2026-12-18T09:00:00Z)"))?;
+    let since_ms = u64::try_from(t.unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
+    let store = crate::fleet::server::sync::SyncStore::open(dir)?;
+    let restored = store.restore_deleted_since(profile, since_ms, crate::util::now_ms())?;
+    if restored.is_empty() {
+        println!("nothing of {profile} was deleted since {time}");
+    }
+    for (path, seq) in &restored {
+        println!("restored {path} as {seq}");
+    }
+    if !restored.is_empty() {
+        println!("machines take them on their next pass");
+    }
+    Ok(0)
+}
+
+/// `pooltime server sync restore`: a file's copies, or one made current again.
+fn sync_restore(
+    dir: &std::path::Path,
+    profile: &str,
+    path: &str,
+    version: Option<u64>,
+) -> anyhow::Result<i32> {
+    let store = crate::fleet::server::sync::SyncStore::open(dir)?;
+    match version {
+        None => {
+            let versions = store.versions(profile, path)?;
+            if versions.is_empty() {
+                eprintln!("{profile} has no file {path} (see pooltime server sync)");
+                return Ok(1);
+            }
+            for v in versions {
+                println!(
+                    "{:>8}  {}  {:<20} {}{}",
+                    v.seq,
+                    when(v.edited_ms),
+                    v.machine,
+                    if v.deleted {
+                        "deleted".to_owned()
+                    } else {
+                        format!("{} bytes", v.bytes)
+                    },
+                    if v.current { "  (current)" } else { "" }
+                );
+            }
+            println!("bring one back with --version <number>");
+            Ok(0)
+        }
+        Some(seq) => {
+            let new = store.restore(profile, path, seq, crate::util::now_ms())?;
+            println!("{path} restored from {seq} as {new}; machines take it on their next pass");
             Ok(0)
         }
     }

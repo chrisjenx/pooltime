@@ -84,6 +84,9 @@ pooltime server tokens            # live tokens and pending join codes (--all: r
 pooltime server revoke mini-1     # takes its tokens away at once; --role machine|view|admin for one
 pooltime server push-test phone   # a test push to the view's phones (see Push notifications)
 pooltime server weights           # project weights, what projects cost, suggestions (see Placement)
+pooltime server secret list       # secrets handed to machines, names only (see Shared Claude files)
+pooltime server sync              # Claude config the machines sync through the server, and conflicts
+pooltime server sync restore P F  # a synced file's earlier copies; --version N brings one back
 ```
 
 A join code is one string. It carries the server URL, the certificate fingerprint and a secret. It
@@ -1622,11 +1625,209 @@ A view says so in its status line when a newer release is out; it never replaces
 
 ## Shared Claude files
 
-Agents can share Claude Code's own files between machines, so skills, rules, settings and project
-memory are the same everywhere. This needs a shared filesystem, such as CephFS, mounted at a path on
-every machine. Claude Code is not told anything; it just finds the files.
+Agents can keep Claude Code's own files the same on every machine: settings, skills, rules, user
+MCP servers, plugins and project memory. Claude Code is not told anything; it just finds the
+files. Only the agent's default profile is ever written (see [Profiles](#profiles)).
 
-### Turning it on
+There are two ways, one per machine:
+
+- **Through the fleet server** (`--server`, recommended): every machine pushes and pulls through the
+  always-on fleet server, so it works with any machine, the laptop included, switched off. It also
+  carries user-scope MCP servers and the server's [secrets](#secrets-for-mcp-servers).
+- **Through a shared folder** (`--dir`): a shared filesystem, such as CephFS, mounted on every
+  machine. Folders are symlinked into it.
+
+Credentials are never shared either way: the keys listed under [Kept per machine](#kept-per-machine),
+every delivered secret, and any `env` value that is more than a `${VAR}` reference and either is
+named like a credential (`TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `PASS`, `AUTH`, `CREDENTIAL`, `PAT`,
+`COOKIE`, `SESSION`, `DSN`, `WEBHOOK`, `PRIVATE`) or looks like one (a password or token in a URL,
+a well-known token prefix, a long random value) stay in each machine's own `settings.json`.
+Claude Code settings such as `MAX_THINKING_TOKENS` (anything starting `MAX_` or ending `_TOKENS`)
+still sync.
+
+### Through the fleet server
+
+```sh
+pooltime agent share --server --seed   # on the machine whose Claude files everyone starts from
+pooltime agent share --server --join   # on every other machine
+```
+
+`agent join` asks too (answer `server`). A running agent picks the setting up within seconds and
+syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db` beside its
+`fleet.db`, by profile id (`claude-personal` for `~/.claude-personal`).
+
+| What | Where it lands on each machine |
+|---|---|
+| `settings.json` | the profile's `settings.json`, minus the [machine-local keys](#kept-per-machine), each machine's own values kept |
+| `CLAUDE.md`, `CLAUDE.local.md`, `keybindings.json` | the same files |
+| `skills`, `rules`, `hooks`, `commands`, `agents`, `output-styles` | every file in those folders, one by one (no symlinks), the executable bit kept |
+| User-scope MCP servers | `mcpServers` in the profile's `.claude.json` (`~/.claude.json` for `~/.claude`); nothing else in that file is read or written |
+| Project memory | `projects/<project>/memory/` of the same repo on each machine, wherever it is cloned |
+| Each repo's `.claude/settings.local.json` and `CLAUDE.local.md` | the same files in the same repo; `permissions` in `settings.local.json` stays on each machine (approved commands often hold a typed-in token) |
+| Plugins | enabled plugins this machine lacks are installed; a marketplace it doesn't know is added first |
+
+- **Project memory** is matched by repo: the repo's `origin` URL (`git@github.com:me/app.git` and
+  `https://github.com/me/app` are the same repo), or for a folder with no origin its path inside
+  a repo root (the repo roots folder itself counts too). The agent looks at its repos, every folder
+  in its repo roots, and the roots. Memory of a repo a machine hasn't got stays off that machine
+  (and is never deleted because of it). A repo cloned twice on one machine uses the first.
+- **The pooltime status line** (`pooltime statusline --wrap <profile>`, from
+  `connect --statusline`) is rewritten to each machine's own `pooltime`; a machine with no
+  `pooltime` keeps its own status line.
+- **MCP servers** are shared deny-by-default. Of each entry only `type`, `command`, `args`, `url`,
+  and the `env` and `headers` values made only of `${VAR}` references are shared; any other field
+  and any literal value stays on its machine (and is kept there when the shared entry comes in).
+  A whole entry stays on its machine when it names the machine (the `pooltime` entry, which holds
+  this machine's MCP key, or a server on `127.0.0.1`/`localhost`) or has a credential written into
+  its `command`, `args` or `url`: a value after a flag such as `--api-key`, `--token`, `-k` or
+  `--header`, an `Authorization` or `Bearer` value, a `NAME=value` assignment (`-e GITHUB_TOKEN=…`,
+  `sh -c "API_KEY=… …"`), a password in a URL or connection string (`postgresql://u:p@h`), a
+  well-known token prefix (`ghp_`, `github_pat_`, `sk-`, `xoxb-`, `AKIA`, `glpat-`…), a
+  token-looking URL path segment or a long random-looking value. A value partly made of a
+  reference (`Bearer sk-… ${X}`) counts as literal. Write `"Authorization": "Bearer ${MY_TOKEN}"`
+  (or `--header "Authorization: Bearer ${MY_TOKEN}"`) and set `MY_TOKEN` as a
+  [secret](#secrets-for-mcp-servers) to share the entry whole.
+- **Credential check:** before every push each file is checked for a credential: a well-known
+  token prefix, a private key block, a JWT, a password or token in a URL, or a credential-looking
+  value next to a credential-sounding name (`password: …`, `"apiKey": "…"`, `X-API-Key: …`,
+  `GH_PAT=…`, `Password=…;`), flag (`--token …`, `-p …`, `-u user:pass`) or auth scheme
+  (`Bearer …`, `Basic …`). After a name or flag the value has to look like a credential: a
+  well-known token prefix, or a long random-looking string of mixed case and digits. So
+  `cargo test -p my-crate`, `Auth: OAuth2` or `password: see the keychain` don't count, and neither
+  does a random-looking string on its own, such as a git commit hash. A file that seems to hold one is not synced, and the machines screen names the file
+  (never the value). Move the value to a secret or an environment variable.
+- **Plugins:** only the seed publishes the sources of the marketplaces it knows (not their install
+  paths). A plugin enabled in the shared settings and missing here is installed with
+  `claude plugin install`, after `claude plugin marketplace add` for a marketplace this machine
+  doesn't know (from `extraKnownMarketplaces` in the settings or the seed's list). Each is tried at
+  most hourly.
+- **Changes** are copied file by file. A change made on one machine reaches the others; deleting a
+  file deletes it everywhere. When two machines changed the same file before syncing, JSON files
+  are merged key by key where they can be; otherwise the newer edit wins (an edit time ahead of
+  the server's clock counts as when the server got it) and the other copy is kept on the server
+  under `sync-conflicts/<profile>/` in its fleet dir, named `<file>.<machine>.<time>-<n>`.
+  `pooltime server sync` lists them; the machines screen counts them.
+- **Guards against losing files:**
+  - A folder that is missing or can't be read whole (a memory folder moved away, a permissions
+    problem) never counts as deleted, and neither does a file that can't be read.
+  - A pass spreads at most 5 deletions, and no more than a quarter of one folder's files (two or
+    more, so emptying a folder of 2 or more files counts): past that, the deletions wait and the
+    machines screen says `held back: run pooltime agent share --confirm-deletes`. If they are
+    meant, run that on the machine; the next pass spreads them. Deleting a single file, such as the
+    only `CLAUDE.md` or the only skill, spreads as usual.
+  - A folder that was missing at the previous pass and is back (a wiped and recreated config dir,
+    a memory folder moved back) gets the server's copies of the files it lacks, unless the deletion
+    is confirmed.
+  - `settings.json`, a repo's settings or the MCP servers losing most of their keys (settings with
+    4 or more, servers with 2 or more) is held back the same way.
+  - A change that fails to apply 3 times is skipped until it changes again.
+- **History and restore:** the server keeps the 10 copies before the current one of every file,
+  overwritten or deleted. On the fleet server:
+
+  ```sh
+  pooltime server sync restore claude-personal config/CLAUDE.md               # list the copies
+  pooltime server sync restore claude-personal config/CLAUDE.md --version 42  # bring one back
+  ```
+
+  A restored copy is a new change every machine takes on its next pass. After a mass deletion
+  confirmed by mistake, `pooltime server sync restore claude-personal --deleted-since
+  2026-12-18T09:00:00Z` brings back every file deleted since then. Conflict copies, and a deleted
+  file's content and history, are dropped after 30 days.
+- **Limits:** a profile holds at most 50 MiB and 20,000 files on the server; a push past that is
+  refused. A machine can read and write only the profiles it reports serving.
+- **First contact:** a joining machine takes the server's copy of each file it also has, keeping
+  its own under `~/.pooltime/fleet/sync-backup/`. The seed's copy wins instead, at its first
+  contact only. A file this machine has that was already deleted on the server is neither deleted
+  here nor sent back, until it is edited here.
+- **MCP servers are never replaced wholesale:** at first contact (the seed's too) a machine keeps
+  every server it has and adds the server's, and sends the union back. Two machines writing the
+  servers at once are merged by server name on the fleet server; a server that the pushing
+  machine's last agreed copy had and its new copy lacks stays removed. A union can still bring back
+  a removed server in two cases: the other machine's concurrent change still has it and the
+  pushing machine never saw it, or a machine joins again with no sync state (its state dir wiped)
+  while it still has the server. Remove it again once the fleet has settled. A server kept local on
+  a machine (it holds a literal credential) never takes part: that machine keeps sending the
+  fleet's entry of the same name unchanged, so it neither removes nor overwrites the others' copy,
+  and the fleet's copy never replaces the local one. Before a copy from the server changes
+  `mcpServers`, the agent keeps this machine's own as they were (literal values and fields that
+  never sync included) under `~/.pooltime/fleet/sync-backup/mcp/<time>.json`, mode 0600: one per
+  change, the last 10 and none older than 30 days.
+- Files over 1 MiB, symlinks to files, symlinks to folders outside the profile and `.DS_Store` are
+  left out.
+- An older fleet server has no config sync: the machines screen says `the fleet server keeps no
+  config: update pooltime on it` and nothing is touched.
+
+**Trust:** any machine token can push skills, hooks, commands, settings and enabled plugins, which
+run on every machine that syncs. Giving a machine a token is giving it code execution on all the
+others; revoke a lost or retired machine at once (`pooltime server revoke NAME`).
+
+### Secrets for MCP servers
+
+The fleet server can hand environment values to machines that ask for them, which put them in
+their default profile's `settings.json` `env`: for example `GITHUB_PERSONAL_ACCESS_TOKEN`, which
+the github MCP plugin reads (`${GITHUB_PERSONAL_ACCESS_TOKEN}` in its server entry). Delivery is
+off until each machine names the profile that takes them, which must be its agent's default
+profile:
+
+```sh
+pooltime agent share --secrets-profile claude-personal   # on each machine that should get them
+pooltime agent share --secrets-profile ""                # off again; the values are taken out
+```
+
+On the fleet server:
+
+```sh
+gh auth token | pooltime server secret set GITHUB_PERSONAL_ACCESS_TOKEN   # value from stdin, never an argument
+pooltime server secret set MY_TOKEN       # on a terminal: a hidden prompt
+pooltime server secret set DB_PASSWORD --machines mini-1,mini-2   # only those machines get it
+pooltime server secret list               # names, when each was set and for which machines
+pooltime server secret rm MY_TOKEN
+```
+
+- Names are environment variable names (`A-Z`, `0-9`, `_`). The pool's own key and endpoint
+  (`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` and the other `env.*` keys under
+  [Kept per machine](#kept-per-machine)) are refused, and so is any name that changes what
+  programs run or load: `PATH`, `HOME`, `SHELL`, `NODE_OPTIONS`, `BASH_ENV`, `PYTHONPATH`,
+  `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `SSH_ASKPASS`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`,
+  `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `JAVA_TOOL_OPTIONS`, `XDG_CONFIG_HOME`, `PROMPT_COMMAND`
+  and the like, and anything starting `DYLD_`, `LD_`, `GIT_CONFIG_`, `NPM_CONFIG_`, `ANTHROPIC_`,
+  `CLAUDE_` or `POOLTIME_`.
+- A secret set with `--machines` goes only to those machines; without it, to every machine that
+  takes secrets.
+- Agents fetch them every minute (`GET /fleet/v1/secrets`, machine tokens only), write each into
+  `env` and take out the ones the server no longer has, putting back whatever the name held there
+  before the first delivery. They keep the names, and those earlier values, in
+  `~/.pooltime/fleet/secrets-<profile>.json` (mode 0600); the names are saved before the settings
+  change, so a value written is always known as a secret.
+- Delivered secrets are machine-local keys: never shared through either backend.
+- `pooltime server revoke NAME` stops delivery to that machine; its agent also takes the values it
+  wrote out of its settings when the server refuses its token.
+- Values live in the server's `sync.db` (mode 0600) and never appear in a log, report or CLI
+  output.
+
+### MCP servers that sign in (OAuth)
+
+Servers such as linear, slack and sentry sign in with OAuth, and their tokens can't be copied (they
+are credentials). Sign each machine in once. Claude Code keeps the tokens with its own login: in
+the macOS Keychain, or in `<profile>/.credentials.json` (mode 0600) when the Keychain can't be
+written, which is the case over SSH, where the login Keychain is locked. The agent's service
+(a LaunchDaemon) has no unlocked Keychain either, so it reads the same file: signing in over SSH
+puts the tokens where the headless agent finds them.
+
+```sh
+ssh -t me@mini-1.example.lan 'CLAUDE_CONFIG_DIR=~/.claude-personal claude mcp login linear --no-browser'
+```
+
+It prints an authorization URL: open it in the laptop's browser, approve, and paste the whole
+address the browser ends on (`http://localhost:…/callback?code=…`, even though that page doesn't
+load) back at the prompt. Repeat for each server (`slack`, `sentry`), or use `/mcp` inside a
+`claude` started over `ssh -t`. For a server registered with a fixed callback port
+(`claude mcp add --callback-port 8080`), forward it instead: `ssh -L 8080:127.0.0.1:8080 -t …` and
+the browser's redirect reaches the machine. `claude mcp list` there shows each server's state.
+
+The pooltime MCP server answers on loopback only, so other machines don't get it.
+
+### Through a shared folder
 
 `agent join` asks on a terminal. Or later:
 
@@ -1642,7 +1843,7 @@ pooltime agent share --dir /mnt/shared/claude --join   # on every other machine
 
 A running agent picks the setting up within a few seconds.
 
-### What is shared
+#### What is shared
 
 | What | How |
 |---|---|
@@ -1654,12 +1855,17 @@ A running agent picks the setting up within a few seconds.
 
 Repos without a GitHub origin take no part in memory or repo-file sharing.
 
-**Kept per machine:** credentials and endpoints (`env.ANTHROPIC_BASE_URL`,
+#### Kept per machine
+
+Credentials and endpoints (`env.ANTHROPIC_BASE_URL`,
 `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY`, `env.ANTHROPIC_CUSTOM_HEADERS`,
 `env.CLAUDE_CODE_OAUTH_TOKEN`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
-`otelHeadersHelper`) never go into the share; each machine keeps its own values in its
-`settings.json`. `[share] machine_keys` in `agent.toml` adds more keys to that list; it can never
-remove these.
+`otelHeadersHelper`), and every secret the fleet server delivered, never go into the share (folder
+or server); each machine keeps its own values in its `settings.json`. `[share] machine_keys` in
+`agent.toml` adds more keys to that list; it can never remove these. Credential-named `env` values
+(see [Shared Claude files](#shared-claude-files)) stay per machine too. In a shared folder, an
+`env` key of that kind that the shared copy already holds (shared by a machine on an older
+pooltime) is left as it is there, so that machine keeps its value; new ones are never added.
 
 **Home paths:** in shared copies the home directory (`/Users/me`, `/home/me`) is replaced by a
 marker and filled back in on each machine, so paths fit every machine.
@@ -1668,7 +1874,7 @@ marker and filled back in on each machine, so paths fit every machine.
 lasting paths relative to the repo or with `~`/`$HOME`, never as an absolute home path. It is added
 once; edit or delete it as you like.
 
-### How files stay in step
+#### How files stay in step
 
 - Each file sync holds an exclusive `flock` on a lock file in the share (`.locks/`), so two machines
   never write the same file at once. CephFS honours these across machines.
@@ -1686,7 +1892,7 @@ once; edit or delete it as you like.
 ### Turning it off
 
 ```sh
-pooltime agent share --off             # stop syncing; the folder links stay
+pooltime agent share --off             # stop syncing (either way); the folder links stay
 pooltime agent share --off --restore   # also turn each linked folder back into a real folder
 ```
 

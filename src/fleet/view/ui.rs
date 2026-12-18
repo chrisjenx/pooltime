@@ -937,6 +937,26 @@ fn hint_row(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<
 /// A machine's shared Claude files in a line, and whether it needs a look.
 fn share_text(sh: &crate::fleet::proto::ShareStatus) -> (String, bool) {
     let role = if sh.seed { "seed" } else { "shared" };
+    if sh.server {
+        if !sh.online {
+            let why = sh.error.as_deref().unwrap_or("fleet server unreachable");
+            return (format!("claude files: {why}"), true);
+        }
+        let mut text = format!(
+            "claude files {role} via the fleet server · {} files",
+            sh.files
+        );
+        if !sh.conflicts.is_empty() {
+            text.push_str(&format!(
+                " · {} conflicts kept on the server",
+                sh.conflicts.len()
+            ));
+        }
+        if let Some(p) = sh.problems.first() {
+            text.push_str(&format!(" · {p}"));
+        }
+        return (text, !sh.conflicts.is_empty() || !sh.problems.is_empty());
+    }
     if !sh.online {
         let why = sh.error.as_deref().unwrap_or("share not mounted");
         return (format!("claude files: {why} ({})", sh.dir), true);

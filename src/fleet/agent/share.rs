@@ -31,14 +31,14 @@ pub const HOME_MARK: &str = "@@POOLTIME_HOME@@";
 
 /// The home directory as shared paths use it: UTF-8, without a trailing `/`, and neither empty
 /// nor `/` (an empty match would put a marker between every character).
-fn normalize_home(home: &Path) -> Option<String> {
+pub(super) fn normalize_home(home: &Path) -> Option<String> {
     let home = home.to_str()?.trim_end_matches('/');
     (!home.is_empty()).then(|| home.to_owned())
 }
 
 /// `text` with each whole `home` path (not `/home/me` inside `/home/media`) swapped for
 /// [`HOME_MARK`]. `home` comes from [`normalize_home`].
-fn mark_home(text: &str, home: &str) -> String {
+pub(super) fn mark_home(text: &str, home: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(home) {
@@ -59,8 +59,14 @@ fn mark_home(text: &str, home: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShareConfig {
-    /// The mounted shared folder; empty leaves sharing off.
+    /// The mounted shared folder; empty leaves folder sharing off.
     pub dir: PathBuf,
+    /// Sync through the fleet server instead of a folder (`agent::sync`).
+    pub server: bool,
+    /// The profile id (`claude-personal`) whose settings' `env` gets the secrets the fleet server
+    /// holds; empty (the default): none. Only ever the agent's default profile: a different id
+    /// here delivers nowhere.
+    pub secrets_profile: String,
     /// This machine's copies win the first time (the machine the fleet was set up from).
     pub seed: bool,
     /// Folders of the Claude config dir linked into the share.
@@ -93,6 +99,8 @@ impl Default for ShareConfig {
         let v = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect();
         ShareConfig {
             dir: PathBuf::new(),
+            server: false,
+            secrets_profile: String::new(),
             seed: false,
             dirs: v(&[
                 "skills",
@@ -115,6 +123,7 @@ impl Default for ShareConfig {
 }
 
 impl ShareConfig {
+    /// Folder sharing is on.
     pub fn enabled(&self) -> bool {
         !self.dir.as_os_str().is_empty()
     }
@@ -141,6 +150,9 @@ pub struct Sharer {
     state_file: PathBuf,
     backup_dir: PathBuf,
     state: BTreeMap<String, String>,
+    /// Keys kept local on top of the configured ones: the `env.NAME` of each secret the fleet
+    /// server delivered here.
+    extra_keys: Vec<String>,
 }
 
 /// A repo whose machine-local files and Claude memory are shared, by project.
@@ -184,7 +196,23 @@ impl Sharer {
             state_file,
             backup_dir: pooltime_dir.join("share-backup"),
             state,
+            extra_keys: Vec::new(),
         })
+    }
+
+    /// Keep these dotted keys local too (secrets the fleet server delivered into `env`).
+    pub fn set_extra_keys(&mut self, keys: Vec<String>) {
+        self.extra_keys = keys;
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        let mut keys = self.cfg.local_keys();
+        for k in &self.extra_keys {
+            if !keys.contains(&k.as_str()) {
+                keys.push(k);
+            }
+        }
+        keys
     }
 
     /// Link and sync everything once.
@@ -378,7 +406,7 @@ impl Sharer {
         let local_text = read_opt(local)?;
         let shared_text = read_opt(&shared)?;
         let mine = match &local_text {
-            Some(t) => Some(self.local_to_shared(t, json)?),
+            Some(t) => Some(self.local_to_shared(t, json, shared_text.as_deref())?),
             None => None,
         };
         let base = self.state.get(rel).cloned();
@@ -521,13 +549,25 @@ impl Sharer {
     }
 
     /// This machine's copy as the share holds it: home paths marked, machine keys left out.
-    fn local_to_shared(&self, text: &str, json: bool) -> Result<String> {
+    /// `shared` is the share's copy now: credential-named `env` keys it already has stay as they
+    /// are there, so a machine on an older pooltime (which still shares them) keeps its values.
+    fn local_to_shared(&self, text: &str, json: bool, shared: Option<&str>) -> Result<String> {
         if !json {
             return Ok(mark_home(text, &self.home));
         }
         let mut v: Value = serde_json::from_str(text).context("not valid JSON")?;
-        for key in self.cfg.local_keys() {
+        for key in self.keys() {
             remove_key(&mut v, key);
+        }
+        // Credentials written out in `env` stay on their machine too.
+        crate::fleet::sync::strip_secret_env(&mut v);
+        let theirs = shared
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+            .and_then(|t| t.get("env").and_then(Value::as_object).cloned());
+        for (k, x) in theirs.iter().flatten() {
+            if crate::fleet::sync::literal_secret_env(k, x) {
+                set_key(&mut v, &format!("env.{k}"), x.clone());
+            }
         }
         let out = serde_json::to_string_pretty(&v)? + "\n";
         Ok(mark_home(&out, &self.home))
@@ -541,8 +581,10 @@ impl Sharer {
             return Ok(text);
         }
         let mut v: Value = serde_json::from_str(&text).context("shared copy is not valid JSON")?;
-        if let Some(cur) = current.and_then(|c| serde_json::from_str::<Value>(c).ok()) {
-            for key in self.cfg.local_keys() {
+        let cur = current.and_then(|c| serde_json::from_str::<Value>(c).ok());
+        crate::fleet::sync::restore_secret_env(&mut v, cur.as_ref());
+        if let Some(cur) = cur {
+            for key in self.keys() {
                 if let Some(x) = get_key(&cur, key) {
                     set_key(&mut v, key, x.clone());
                 }
@@ -601,7 +643,7 @@ impl Drop for ShareLock {
 
 /// Three-way merge of `ours` and `theirs` against `base`; `None` when both changed the same
 /// key or lines differently.
-fn merge3(base: &str, ours: &str, theirs: &str, json: bool) -> Option<String> {
+pub(super) fn merge3(base: &str, ours: &str, theirs: &str, json: bool) -> Option<String> {
     if json {
         let p = |t: &str| serde_json::from_str::<Value>(t).ok();
         let merged = merge_json(&p(base)?, &p(ours)?, &p(theirs)?)?;
@@ -700,7 +742,7 @@ enum Sync {
 
 /// A plugin id as `claude plugin install` takes it: `name@marketplace`, each part ASCII letters,
 /// digits, `-`, `_` or `.` and starting with a letter or digit, so it can never read as a flag.
-fn valid_plugin_id(id: &str) -> bool {
+pub(super) fn valid_plugin_id(id: &str) -> bool {
     let part = |p: &str| {
         p.starts_with(|c: char| c.is_ascii_alphanumeric())
             && p.chars()
@@ -782,11 +824,11 @@ fn copy_missing(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn get_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+pub(super) fn get_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     key.split('.').try_fold(v, |v, k| v.get(k))
 }
 
-fn remove_key(v: &mut Value, key: &str) {
+pub(super) fn remove_key(v: &mut Value, key: &str) {
     let (parent, last) = match key.rsplit_once('.') {
         Some((p, l)) => (p.split('.').try_fold(&mut *v, |v, k| v.get_mut(k)), l),
         None => (Some(v), key),
@@ -796,7 +838,7 @@ fn remove_key(v: &mut Value, key: &str) {
     }
 }
 
-fn set_key(v: &mut Value, key: &str, x: Value) {
+pub(super) fn set_key(v: &mut Value, key: &str, x: Value) {
     let mut cur = v;
     let parts: Vec<&str> = key.split('.').collect();
     for k in &parts[..parts.len() - 1] {
@@ -859,6 +901,52 @@ mod tests {
     fn write(p: &Path, t: &str) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, t).unwrap();
+    }
+
+    #[test]
+    fn a_credential_an_older_machine_already_shares_stays_in_the_shared_file() {
+        let f = fx();
+        let s = sharer(&f, 0, true);
+        // An older pooltime on another machine shared its literal value.
+        let shared = r#"{"env":{"OLD_TOKEN":"older-machine","LOG":"1"}}"#;
+        let out = s
+            .local_to_shared(
+                r#"{"env":{"OLD_TOKEN":"mine","NEW_TOKEN":"mine-too","LOG":"1"}}"#,
+                true,
+                Some(shared),
+            )
+            .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["env"]["OLD_TOKEN"], "older-machine",
+            "left as the share has it"
+        );
+        assert!(v["env"].get("NEW_TOKEN").is_none(), "new ones never added");
+    }
+
+    #[test]
+    fn credentials_written_out_in_env_never_reach_the_shared_folder() {
+        let f = fx();
+        let s = sharer(&f, 0, true);
+        let shared = s
+            .local_to_shared(
+                r#"{"env":{"MY_SERVICE_TOKEN":"lap-value","REF_KEY":"${REF_KEY}","LOG":"1"}}"#,
+                true,
+                None,
+            )
+            .unwrap();
+        assert!(!shared.contains("lap-value"));
+        assert!(shared.contains("${REF_KEY}") && shared.contains("LOG"));
+        let back = s
+            .shared_to_local(
+                r#"{"env":{"OTHER_TOKEN":"theirs","LOG":"1"}}"#,
+                Some(r#"{"env":{"MY_SERVICE_TOKEN":"lap-value"}}"#),
+                true,
+            )
+            .unwrap();
+        let v: Value = serde_json::from_str(&back).unwrap();
+        assert_eq!(v["env"]["MY_SERVICE_TOKEN"], "lap-value");
+        assert!(v["env"].get("OTHER_TOKEN").is_none());
     }
 
     fn json(p: &Path) -> Value {
@@ -1239,7 +1327,7 @@ machine_keys = ["env.ANTHROPIC_BASE_URL", "env.MY_LOCAL"]
         )
         .unwrap();
         let local = format!("{}/x", f.homes[0].display());
-        let shared = s.local_to_shared(&local, false).unwrap();
+        let shared = s.local_to_shared(&local, false, None).unwrap();
         assert_eq!(shared, format!("{HOME_MARK}/x"));
         assert_eq!(s.shared_to_local(&shared, None, false).unwrap(), local);
     }
