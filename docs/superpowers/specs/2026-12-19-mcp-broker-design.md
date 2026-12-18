@@ -167,7 +167,7 @@ broker entry.
   - the authorization server's `issuer` must equal the URL it was derived from.
 - **Addresses.** Every connection goes through a resolver that drops private, link-local, CGNAT,
   unspecified, multicast, broadcast, reserved (240/4), benchmarking (198.18/15), site-local
-  (fec0::/10), NAT64 (64:ff9b::/96) and 6to4 (2002::/16) addresses (IPv4-mapped IPv6 included).
+  (fec0::/10), NAT64 (64:ff9b::/96, 64:ff9b:1::/48) and 6to4 (2002::/16) addresses (IPv4-mapped IPv6 included).
   The clients ignore proxy environment variables (`no_proxy`), so the resolver sees every host. Loopback is
   dropped too, unless the MCP URL itself is loopback. Literal IPs are checked the same way.
   Login preflights DNS for a clear error; transport errors stay coarse classes.
@@ -188,7 +188,12 @@ broker entry.
   saved, so a half-written file can't release every name; a missing one means no entries. State
   is saved before the write (names, priors, the entries about to be written, but only releases
   already on record) so a crash can't lose a prior, and the pass's new releases are saved only
-  after the write succeeds.
+  after the write succeeds. `written` also changes only after the write: a name saved in
+  `names` without a `written` entry was never written, so what is there is still its prior,
+  not an owner's edit, and the next pass brokers it.
+- **Stale sign-ins.** A pending sign-in records the name's URL when it started
+  (`replaces_url`); the callback, under the server's lock, saves only if the name still has that
+  URL (or still has none), so a machine's sign-in can't undo an admin's change or sign-out.
 - **Helper visibility.** Refusals go to `<fleet dir>/mcp-helper.log` (capped, no tokens).
   `agent mcp list` runs each entry's helper as Claude Code would and reports `helper OK` or the
   reason.
