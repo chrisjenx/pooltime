@@ -56,7 +56,7 @@ data class TranscriptState(
  */
 class TranscriptRepository(
     private val connection: ConnectionRepository,
-    val sessionId: String,
+    sessionId: String,
     private val scope: CoroutineScope,
     private val backoffMin: Duration = 1.seconds,
     private val backoffMax: Duration = 15.seconds,
@@ -66,6 +66,13 @@ class TranscriptRepository(
     /** Where the stream's bytes are read and decoded: off the main thread (pages can be ~1 MB). */
     private val io: CoroutineDispatcher = Dispatchers.Default,
 ) {
+    /** The id the transcript is asked for: the session's, or the one it was followed to ([retarget]). */
+    var sessionId: String = sessionId
+        private set
+
+    /** The cached copy stays under the id the screen was opened with. */
+    private val cacheKey = sessionId
+
     private val _state = MutableStateFlow(TranscriptState())
     val state: StateFlow<TranscriptState> = _state.asStateFlow()
     private var job: Job? = null
@@ -96,6 +103,20 @@ class TranscriptRepository(
         job = scope.launch { follow() }
     }
 
+    /**
+     * Ask for the transcript under [id] from now on (the session was listed under a new id): a
+     * live follow starts again from where it was.
+     */
+    fun retarget(id: String) {
+        if (id == sessionId) return
+        log("transcript $sessionId: now $id")
+        sessionId = id
+        if (job?.isActive == true) {
+            job?.cancel()
+            job = scope.launch { follow() }
+        }
+    }
+
     fun stop() {
         job?.cancel()
         job = null
@@ -106,7 +127,7 @@ class TranscriptRepository(
     /** The device's copy of the newest entries, at once, while the stream connects. */
     private suspend fun showCached() {
         val c = cache ?: return
-        val saved = withContext(io) { runCatching { c.load(sessionId) }.getOrNull() } ?: return
+        val saved = withContext(io) { runCatching { c.load(cacheKey) }.getOrNull() } ?: return
         if (_state.value.loaded) return
         seen.clear()
         _state.update { merge(it.copy(entries = emptyList(), subagents = emptyMap(), before = saved.before), saved.entries).copy(loaded = true, cached = true) }
@@ -121,7 +142,7 @@ class TranscriptRepository(
             if (delayMs > 0) delay(delayMs)
             val s = _state.value
             if (!s.loaded || s.cached || s.entries.isEmpty()) return@launch
-            withContext(io) { runCatching { c.save(sessionId, s.entries, s.before) } }
+            withContext(io) { runCatching { c.save(cacheKey, s.entries, s.before) } }
         }
     }
 

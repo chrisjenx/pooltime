@@ -19,6 +19,9 @@ const CONFIG_DIR_VAR: &str = "CLAUDE_CONFIG_DIR";
 /// How long a session a dispatch just started routes by its record while listings don't show
 /// it yet.
 const RECORD_TTL: Duration = Duration::from_secs(120);
+/// How long an alias found in the job files is reused ([`ProfileSet::canonical`]).
+const ALIAS_TTL: Duration = Duration::from_secs(60);
+const MAX_ALIASES: usize = 256;
 
 /// One profile and the only way the agent runs Claude Code in it.
 #[derive(Clone, Debug)]
@@ -59,6 +62,9 @@ pub struct ProfileSet {
     recorded: Mutex<HashMap<String, (String, Instant)>>,
     /// Each profile's last good listing (and its generation), for when one fails.
     last_good: Mutex<HashMap<String, (u64, Vec<SessionInfo>)>>,
+    /// Other ids of resumed sessions seen lately (id → the reported one, when), so a view that
+    /// keeps naming one doesn't scan the job files every time.
+    aliases: Mutex<HashMap<String, (String, Instant)>>,
 }
 
 /// The route table of one listing, kept whole: a listing that started earlier but finishes
@@ -129,6 +135,7 @@ impl ProfileSet {
             next_gen: AtomicU64::new(1),
             recorded: Mutex::default(),
             last_good: Mutex::default(),
+            aliases: Mutex::default(),
         })
     }
 
@@ -333,6 +340,44 @@ impl ProfileSet {
                 }
             })
             .collect()
+    }
+
+    /// The id this agent reports `session_id` under. A view may hold another id of a resumed
+    /// session (the transcript it runs now, from an older agent's report): that maps to the job's
+    /// stable id, found in the profiles' job files. An id the route table knows is already the
+    /// reported one (nothing read); one no job names is returned as it is.
+    pub async fn canonical(&self, session_id: &str) -> String {
+        let known = locked(&self.table).routes.contains_key(session_id)
+            || locked(&self.recorded).contains_key(session_id);
+        if known || session_id.is_empty() {
+            return session_id.to_owned();
+        }
+        if let Some((id, _)) = locked(&self.aliases)
+            .get(session_id)
+            .filter(|(_, at)| at.elapsed() < ALIAS_TTL)
+        {
+            return id.clone();
+        }
+        let dirs: Vec<PathBuf> = self.profiles.iter().map(|p| p.dir.clone()).collect();
+        let sid = session_id.to_owned();
+        let found = tokio::task::spawn_blocking(move || {
+            dirs.iter()
+                .find_map(|d| crate::fleet::claude::peek::canonical_session(d, &sid))
+        })
+        .await
+        .ok()
+        .flatten();
+        match found {
+            Some(id) if id != session_id => {
+                let mut a = locked(&self.aliases);
+                a.retain(|_, (_, at)| at.elapsed() < ALIAS_TTL);
+                if a.len() < MAX_ALIASES {
+                    a.insert(session_id.to_owned(), (id.clone(), Instant::now()));
+                }
+                id
+            }
+            _ => session_id.to_owned(),
+        }
     }
 
     /// `session_id` (a session a dispatch just started) is in profile `profile_id`.
@@ -953,6 +998,33 @@ mod tests {
         f.sessions(1, &[]);
         set.list().await;
         assert!(set.route(SB).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_resumed_sessions_other_id_maps_to_the_reported_one_and_routes() {
+        let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        let resumed = "bbbb9999-0000-0000-0000-00000000000b";
+        let job = f.dir(1).join("jobs/bbbb2222");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(
+            job.join("state.json"),
+            serde_json::json!({"sessionId": SB, "resumeSessionId": resumed}).to_string(),
+        )
+        .unwrap();
+        // `claude agents` lists it under the transcript it runs now; the fleet under its first id.
+        f.sessions(1, &[("bbbb2222", resumed, "/r")]);
+        let set = f.set();
+        let listed = set.list().await;
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(listed.sessions[0].session_id, SB);
+        assert_eq!(set.canonical(SB).await, SB);
+        assert_eq!(set.canonical(resumed).await, SB);
+        assert_eq!(
+            set.route(&set.canonical(resumed).await).await.unwrap().id,
+            "claude-b"
+        );
+        let unknown = "cccc3333-0000-0000-0000-00000000000c";
+        assert_eq!(set.canonical(unknown).await, unknown);
     }
 
     #[tokio::test]

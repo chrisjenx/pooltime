@@ -42,25 +42,35 @@ impl ClaudeCli {
                 bail!("not a subagent id");
             }
         }
-        let dir = self.resolved_config_dir();
-        let sid = session_id.to_owned();
-        let found = tokio::task::spawn_blocking(move || job_for_session(&dir, &sid)).await?;
-        let job = match found {
-            Some(j) => Some(j),
-            None => self.job_id_for_session(session_id).await.ok(),
-        };
+        let job = self.session_job(session_id).await?;
         let (dir, sid) = (self.resolved_config_dir(), session_id.to_owned());
-        let main = tokio::task::spawn_blocking(move || {
-            let state = job.as_deref().and_then(|j| read_state(&dir, j));
-            transcript_path(&dir, &sid, state.as_ref())
-        })
-        .await?
-        .context("no transcript for that session on this machine")?;
+        let main = tokio::task::spawn_blocking(move || job_transcript(&dir, job.as_deref(), &sid))
+            .await?
+            .context("no transcript for that session on this machine")?;
         Ok(match agent_id {
             None => main,
             Some(a) => subagent_dir(&main).join(format!("agent-{a}.jsonl")),
         })
     }
+
+    /// The job of `session_id` (either id of a resumed session) on this machine: from the job
+    /// files, else per `claude agents`; `None` when neither knows it.
+    pub(crate) async fn session_job(&self, session_id: &str) -> Result<Option<String>> {
+        let dir = self.resolved_config_dir();
+        let sid = session_id.to_owned();
+        let found = tokio::task::spawn_blocking(move || job_for_session(&dir, &sid)).await?;
+        Ok(match found {
+            Some(j) => Some(j),
+            None => self.job_id_for_session(session_id).await.ok(),
+        })
+    }
+}
+
+/// The transcript `job` (of `session_id`) runs now: its job file names it, and a resume or
+/// compaction moves it to a new file while the session's id stays.
+pub fn job_transcript(config_dir: &Path, job: Option<&str>, session_id: &str) -> Option<PathBuf> {
+    let state = job.and_then(|j| read_state(config_dir, j));
+    transcript_path(config_dir, session_id, state.as_ref())
 }
 
 /// Where Claude Code keeps the subagent transcripts of the session whose file is `main`.

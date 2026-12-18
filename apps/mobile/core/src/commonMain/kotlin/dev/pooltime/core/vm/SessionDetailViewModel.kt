@@ -14,6 +14,7 @@ import dev.pooltime.core.markdown.MdBlock
 import dev.pooltime.core.markdown.parseMarkdown
 import dev.pooltime.core.transcript.NoticeKind
 import dev.pooltime.core.sessions.pulses
+import dev.pooltime.core.sessions.SessionFollower
 import dev.pooltime.core.sessions.runningTurn
 import dev.pooltime.core.drafts.Draft
 import dev.pooltime.core.drafts.DraftImage
@@ -161,6 +162,16 @@ class SessionDetailViewModel(
     uploads: Uploads? = null,
 ) : ViewModel() {
     private val draftKey = DraftKeys.session(sessionId)
+
+    /** The open session across snapshots, followed to a new id if the same job turns up under one. */
+    private val follower = SessionFollower(sessionId)
+
+    /** The id commands go to: the session's id now (the agent takes the one it was opened with too). */
+    private val currentId: String get() = follower.id
+
+    /** Bumped to look for a missing session again once its grace is over. */
+    private val recheck = MutableStateFlow(0)
+    private var recheckJob: Job? = null
     private val transcriptRepo = TranscriptRepository(connection, sessionId, viewModelScope, log = ::debugLog, cache = cache)
 
     /** Markdown parsed so far, by text: each message is parsed once, off the main thread. */
@@ -215,7 +226,7 @@ class SessionDetailViewModel(
         .flowOn(compute)
 
     val transcript: StateFlow<TranscriptUi> = combine(transcriptRepo.state, built, answered, repo.state, pending) { t, b, done, sessions, sent ->
-        val session = sessions.snapshot?.sessions?.firstOrNull { it.sessionId == sessionId }
+        val session = follower.peek(sessions.snapshot?.sessions)
         val items = b.items
         val working = session?.let(::runningTurn) == true && !t.cached
         // Replies sent from here show at once, after the conversation, until the transcript has them.
@@ -304,18 +315,31 @@ class SessionDetailViewModel(
     /** Emits once the session was removed from here, so the screen can go back. */
     val closed: SharedFlow<Unit> = _closed
 
-    val ui: StateFlow<SessionDetailUi> = combine(repo.state, local) { s, l ->
-        val session = s.snapshot?.sessions?.firstOrNull { it.sessionId == sessionId }
+    val ui: StateFlow<SessionDetailUi> = combine(repo.state, local, recheck) { s, l, _ ->
+        val found = follower.find(s.snapshot?.sessions, nowMs())
+        found.recheckInMs?.let(::recheckAfter)
+        transcriptRepo.retarget(follower.id)
+        // Missing but not gone yet: still shown as last seen (its new id may come next snapshot).
+        val session = found.session ?: follower.last.takeUnless { found.gone }
+        val machine = session?.let { ss -> s.snapshot?.machines?.firstOrNull { it.name == ss.machine } }
         l.copy(
             session = session ?: l.session,
-            machine = session?.let { ss -> s.snapshot.machines.firstOrNull { it.name == ss.machine } },
-            gone = s.snapshot != null && session == null,
+            machine = machine,
+            gone = found.gone,
             link = s.link,
-            canUpload = canUpload(session?.let { ss -> s.snapshot.machines.firstOrNull { it.name == ss.machine } }, s.snapshot),
+            canUpload = canUpload(machine, s.snapshot),
             tunnels = session != null && loopbackSupported && tunnelsAvailable(s.snapshot, session.machine),
             anyPort = session != null && loopbackSupported && anyPortAllowed(s.snapshot, session.machine),
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionDetailUi())
+
+    private fun recheckAfter(ms: Long) {
+        if (recheckJob?.isActive == true) return
+        recheckJob = viewModelScope.launch {
+            delay(ms)
+            recheck.update { it + 1 }
+        }
+    }
 
     fun setReply(text: String) {
         local.update { it.copy(reply = text, selStart = text.length, selEnd = text.length, replyEdit = it.replyEdit + 1) }
@@ -348,7 +372,7 @@ class SessionDetailViewModel(
         local.update { it.copy(suggestions = mentionSuggestions(t.query, emptyList(), machines, repos)) }
         lookup = viewModelScope.launch {
             delay(150) // a typing burst asks once
-            val files = runCatching { connection.api()?.files(sessionId, t.query) }.getOrNull().orEmpty()
+            val files = runCatching { connection.api()?.files(currentId, t.query) }.getOrNull().orEmpty()
             if (trigger == t) local.update { it.copy(suggestions = mentionSuggestions(t.query, files, machines, repos)) }
         }
     }
@@ -377,7 +401,7 @@ class SessionDetailViewModel(
         val t = transcript.value
         val id = t.question?.id ?: t.plan?.id
         // No "sent" note: the answer shows in the conversation. Errors still do.
-        act(null, after = { id?.let { i -> answered.update { it + i } } }) { repo.reply(sessionId, text.trim()) }
+        act(null, after = { id?.let { i -> answered.update { it + i } } }) { repo.reply(currentId, text.trim()) }
     }
 
     /** A file the transcript links to, from the session's machine. */
@@ -420,7 +444,10 @@ class SessionDetailViewModel(
                 throw e
             } catch (e: Exception) {
                 failed?.invoke()
-                _messages.tryEmit(e.message ?: "failed")
+                // Missing from the fleet (not gone yet, its new id may come): say so, not the
+                // server's "unknown session".
+                val missing = repo.state.value.snapshot != null && follower.peek(repo.state.value.snapshot?.sessions) == null
+                _messages.tryEmit(if (missing) GONE_MESSAGE else e.message ?: "failed")
             } finally {
                 local.update { it.copy(busy = false) }
             }
@@ -442,16 +469,16 @@ class SessionDetailViewModel(
             local.update { it.copy(reply = "", selStart = -1, selEnd = -1, images = emptyList(), replyEdit = it.replyEdit + 1) }
             drafts.clear(draftKey)
         }, failed = { awaited?.let { p -> pending.update { cur -> cur.filterNot { it.id == p.id } } } }) {
-            repo.reply(sessionId, l.reply.trim(), l.images)
+            repo.reply(currentId, l.reply.trim(), l.images)
         }
     }
 
     fun togglePin() {
         val s = ui.value.session ?: return
-        act(if (s.pinned) "Unpinned" else "Pinned") { repo.pin(sessionId, !s.pinned) }
+        act(if (s.pinned) "Unpinned" else "Pinned") { repo.pin(currentId, !s.pinned) }
     }
 
-    fun rename(name: String) = act("Renamed") { repo.rename(sessionId, name) }
+    fun rename(name: String) = act("Renamed") { repo.rename(currentId, name) }
 
     // --- Rewind (as Claude Code's Esc Esc): the flow outlives this screen, see [SessionRewind].
 
@@ -525,10 +552,13 @@ class SessionDetailViewModel(
     fun openRewind(target: String? = null) = rewind.open(target)
 
     fun chooseRewind(mode: RewindMode) = rewind.choose(mode, liveBusy = ui.value.session?.let(::runningTurn) == true)
-    fun stop() = act("Stopped") { repo.stopSession(sessionId) }
-    fun remove() = act("Removed", after = { _closed.tryEmit(Unit) }) { repo.removeSession(sessionId) }
+    fun stop() = act("Stopped") { repo.stopSession(currentId) }
+    fun remove() = act("Removed", after = { _closed.tryEmit(Unit) }) { repo.removeSession(currentId) }
 }
 
 /** [reply] with [choice] put in: the choice alone in an empty reply, else on a new line after it. */
+/** What a command that failed while its session was missing from the fleet says. */
+const val GONE_MESSAGE = "This session is no longer in the fleet: it was removed or its machine went offline."
+
 fun withChoice(reply: String, choice: String): String =
     if (reply.isBlank()) choice else reply.trimEnd() + "\n" + choice

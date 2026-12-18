@@ -24,8 +24,12 @@ pub struct JobState {
     pub cwd: Option<String>,
     /// The session transcript (`linkScanPath`), when absolute.
     pub transcript: Option<PathBuf>,
-    /// The session's id, written by `claude --bg` before it returns.
+    /// The session's id, written by `claude --bg` before it returns. It never changes: the
+    /// fleet reports the session under it, whatever id `claude agents` shows.
     pub session_id: Option<String>,
+    /// `resumeSessionId`: the transcript the job runs now, which a resume or compaction moves to
+    /// a new id (and which `claude agents` reports while the job runs).
+    pub resume_session_id: Option<String>,
     /// `inFlight`: what the session started that is still pending.
     pub in_flight: Option<InFlight>,
 }
@@ -100,8 +104,30 @@ pub fn parse(text: &str) -> Option<JobState> {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute()),
         session_id: s("sessionId"),
+        resume_session_id: s("resumeSessionId"),
         in_flight: obj.get("inFlight").and_then(in_flight),
     })
+}
+
+impl JobState {
+    /// Whether `id` is this job's session: its stable `sessionId` or the transcript it runs now.
+    pub fn names(&self, id: &str) -> bool {
+        !id.is_empty()
+            && (self.session_id.as_deref() == Some(id)
+                || self.resume_session_id.as_deref() == Some(id))
+    }
+}
+
+/// Of the jobs whose `sessionId` is `session_id` (`jobs`), the one it belongs to: the job whose
+/// id begins it (Claude Code names a job after its session), else the smallest job id. Another
+/// job naming the same id (a copy, a fork) is reported under the id `claude agents` lists it by.
+pub fn owner<'a>(session_id: &str, jobs: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut all: Vec<&str> = jobs.collect();
+    all.sort_unstable();
+    all.iter()
+        .copied()
+        .find(|j| session_id.starts_with(j))
+        .or_else(|| all.first().copied())
 }
 
 /// `None` when the file is absent, unreadable or not a JSON object.

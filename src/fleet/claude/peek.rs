@@ -75,26 +75,69 @@ pub(super) fn read_state(config_dir: &Path, job_id: &str) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(job.join("state.json")).ok()?).ok()
 }
 
-/// The job whose `state.json` names `session_id`, from the job files alone (no `claude` run).
+/// The job whose `state.json` names `session_id`, from the job files alone (no `claude` run):
+/// as its stable `sessionId` or as the transcript it runs now (`resumeSessionId`), so either id
+/// of a resumed session finds it.
 pub(super) fn job_for_session(config_dir: &Path, session_id: &str) -> Option<String> {
+    session_job(config_dir, session_id).map(|(job, _)| job)
+}
+
+/// The id the fleet reports `session_id` under: the stable `sessionId` of the job that names it
+/// ([`job_for_session`]), `None` when no job here does.
+pub fn canonical_session(config_dir: &Path, session_id: &str) -> Option<String> {
+    session_job(config_dir, session_id).map(|(_, sid)| sid)
+}
+
+/// [`job_for_session`] and the id the session is reported under: the job's stable `sessionId`,
+/// or `session_id` itself for a job that resumed onto it from an id another job owns
+/// ([`super::state::owner`]), as the listing does.
+fn session_job(config_dir: &Path, session_id: &str) -> Option<(String, String)> {
+    if session_id.is_empty() {
+        return None;
+    }
+    let mut jobs: Vec<(String, super::state::JobState)> = Vec::new();
     for entry in std::fs::read_dir(config_dir.join("jobs")).ok()?.flatten() {
         let id = entry.file_name().to_string_lossy().into_owned();
         if !super::jobfiles::valid_job_id(&id) {
             continue;
         }
-        let names = read_state(config_dir, &id).and_then(|s| {
-            s.get("sessionId")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-        if names.as_deref() == Some(session_id) {
-            return Some(id);
+        if let Some(job) = super::state::read(config_dir, &id) {
+            jobs.push((id, job));
         }
     }
-    None
+    jobs.sort_by(|a, b| a.0.cmp(&b.0));
+    let owner_of = |sid: &str| {
+        super::state::owner(
+            sid,
+            jobs.iter()
+                .filter(|(_, j)| j.session_id.as_deref() == Some(sid))
+                .map(|(id, _)| id.as_str()),
+        )
+        .map(str::to_owned)
+    };
+    // A job whose own id it is wins over one that resumed onto it.
+    if let Some(job) = owner_of(session_id) {
+        return Some((job, session_id.to_owned()));
+    }
+    let (job, state) = jobs
+        .iter()
+        .find(|(_, j)| j.resume_session_id.as_deref() == Some(session_id))?;
+    let reported = match &state.session_id {
+        Some(stable) if owner_of(stable).as_deref() == Some(job.as_str()) => stable.clone(),
+        _ => session_id.to_owned(),
+    };
+    Some((job.clone(), reported))
 }
 
-/// `linkScanPath` from the job, else `projects/*/<session>.jsonl`.
+/// The transcript the job file names now, `None` when the file can't be read (Claude Code may be
+/// rewriting it) or names none: a live tail then keeps the file it has.
+pub fn named_transcript(config_dir: &Path, job_id: &str, session_id: &str) -> Option<PathBuf> {
+    let state = read_state(config_dir, job_id)?;
+    transcript_path(config_dir, session_id, Some(&state))
+}
+
+/// `linkScanPath` from the job, else `projects/*/<id>.jsonl` for the transcript the job runs now
+/// (`resumeSessionId`), then for `session_id`.
 pub(super) fn transcript_path(
     config_dir: &Path,
     session_id: &str,
@@ -108,10 +151,21 @@ pub(super) fn transcript_path(
     {
         return Some(p);
     }
-    if !super::jobfiles::valid_job_id(session_id) {
+    let resumed = state
+        .and_then(|s| s.get("resumeSessionId"))
+        .and_then(Value::as_str);
+    resumed
+        .into_iter()
+        .chain([session_id])
+        .find_map(|id| project_transcript(config_dir, id))
+}
+
+/// `projects/*/<id>.jsonl`, for an id that can't leave the folder.
+fn project_transcript(config_dir: &Path, id: &str) -> Option<PathBuf> {
+    if !super::jobfiles::valid_job_id(id) {
         return None;
     }
-    let file = format!("{session_id}.jsonl");
+    let file = format!("{id}.jsonl");
     std::fs::read_dir(config_dir.join("projects"))
         .ok()?
         .flatten()
@@ -599,6 +653,35 @@ mod tests {
         let ps = "/usr/bin/zsh\nnode /opt/bin/claude attach ab12\nclaude attach 'cd34'\n\
                   /Users/me/bin/claude-wrapper --x attach ef56\nvim attach notes\nclaude attach\n";
         assert_eq!(attach_targets(ps), vec!["ab12", "cd34", "ef56"]);
+    }
+
+    #[test]
+    fn a_job_file_being_rewritten_names_no_transcript() {
+        // A live tail asks where the transcript is now; a job file it can't read (half written)
+        // must not send it back to the session's first transcript.
+        let d = tempfile::tempdir().unwrap();
+        let first = "ae219ff6-0000-0000-0000-000000000001";
+        let now = "d3853600-0000-0000-0000-000000000002";
+        let project = d.path().join("projects/-r");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(format!("{first}.jsonl")), "{}\n").unwrap();
+        let current = project.join(format!("{now}.jsonl"));
+        std::fs::write(&current, "{}\n").unwrap();
+        let job = d.path().join("jobs/ae219ff6");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(
+            job.join("state.json"),
+            json!({"sessionId": first, "resumeSessionId": now}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            named_transcript(d.path(), "ae219ff6", first),
+            Some(current.clone())
+        );
+        std::fs::write(job.join("state.json"), r#"{"sessionId": "ae2"#).unwrap();
+        assert_eq!(named_transcript(d.path(), "ae219ff6", first), None);
+        std::fs::remove_file(job.join("state.json")).unwrap();
+        assert_eq!(named_transcript(d.path(), "ae219ff6", first), None);
     }
 
     #[test]

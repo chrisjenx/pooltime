@@ -137,14 +137,26 @@ impl ClaudeCli {
         self.job_command("rm", job_id).await
     }
 
+    /// The id `session_id` is reported under ([`super::peek::canonical_session`]); itself when no
+    /// job file here names it. Session locks key on it, so a command naming a resumed session by
+    /// another of its ids waits for the same rewind.
+    pub(crate) async fn canonical_id(&self, session_id: &str) -> String {
+        let (dir, sid) = (self.resolved_config_dir(), session_id.to_owned());
+        tokio::task::spawn_blocking(move || super::peek::canonical_session(&dir, &sid))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| session_id.to_owned())
+    }
+
     pub async fn stop_session(&self, session_id: &str) -> Result<()> {
-        let _turn = super::lock::wait(session_id).await?;
+        let _turn = super::lock::wait(&self.canonical_id(session_id).await).await?;
         let job_id = self.job_id_for_session(session_id).await?;
         self.stop(&job_id).await
     }
 
     pub async fn remove_session(&self, session_id: &str) -> Result<()> {
-        let _turn = super::lock::wait(session_id).await?;
+        let _turn = super::lock::wait(&self.canonical_id(session_id).await).await?;
         let job_id = self.job_id_for_session(session_id).await?;
         self.remove(&job_id).await
     }
@@ -243,7 +255,8 @@ impl ClaudeCli {
         let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
         // Not while a rewind has the session stopped: the reply would wake it before the cut.
         let step = tokio::time::Instant::now();
-        let _turn = super::lock::wait_for(session_id, super::lock::WAIT.min(left())).await?;
+        let key = self.canonical_id(session_id).await;
+        let _turn = super::lock::wait_for(&key, super::lock::WAIT.min(left())).await?;
         timing.lock = Some(step.elapsed());
         // The job from its files (no `claude` to start, nothing asked of the service), else from
         // the listing.
@@ -724,6 +737,85 @@ esac
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(respawned.exists(), "the restart was cut short");
+    }
+
+    /// A job resumed onto a new transcript: `claude agents` lists it under that transcript's id
+    /// while it runs and under its first id while it doesn't. It keeps its first id everywhere,
+    /// and the other one still works for every command.
+    #[tokio::test]
+    async fn a_resumed_job_keeps_its_first_id_and_answers_to_both() {
+        let fake = Fake::new();
+        let cli = fake.cli();
+        let first = "e32fa35d-1111-2222-3333-444444444444";
+        let now = "d3853600-5555-6666-7777-888888888888";
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        let project = fake.dir.path().join("cfg/projects/-r");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(format!("{first}.jsonl")), "{}\n").unwrap();
+        let current = project.join(format!("{now}.jsonl"));
+        std::fs::write(&current, "{}\n").unwrap();
+        let state = serde_json::json!({
+            "sessionId": first, "resumeSessionId": now, "name": "n", "state": "done",
+            "linkScanPath": current,
+        });
+        std::fs::write(job.join("state.json"), state.to_string()).unwrap();
+        let listed = |sid: &str, running: bool| {
+            let pid = if running { r#""pid":4242,"# } else { "" };
+            std::fs::write(
+                fake.dir.path().join("agents.json"),
+                format!(
+                    r#"[{{{pid}"id":"e32fa35d","sessionId":"{sid}","name":"n","cwd":"/r","kind":"background","state":"working"}}]"#
+                ),
+            )
+            .unwrap();
+        };
+
+        // Listed under either id, it is reported under its first one.
+        for (sid, running) in [(now, true), (first, false)] {
+            listed(sid, running);
+            let rows = cli.list().await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].session_id, first, "listed as {sid}");
+            let without = cli.list_without_prs().await.unwrap();
+            assert_eq!(without[0].session_id, first);
+            for asked in [first, now] {
+                assert_eq!(cli.job_id_for_session(asked).await.unwrap(), "e32fa35d");
+                let (row, is_running) = cli.session_row(asked).await.unwrap();
+                assert_eq!((row.session_id.as_str(), is_running), (first, running));
+            }
+        }
+        // The job file names the session as well, from either id, without a listing.
+        let cfg = fake.dir.path().join("cfg");
+        for asked in [first, now] {
+            assert_eq!(
+                super::super::peek::canonical_session(&cfg, asked).as_deref(),
+                Some(first)
+            );
+            assert_eq!(
+                super::super::peek::job_for_session(&cfg, asked).as_deref(),
+                Some("e32fa35d")
+            );
+            // The transcript read is the one the job runs now.
+            assert_eq!(cli.transcript_file(asked, None).await.unwrap(), current);
+        }
+        assert_eq!(super::super::peek::canonical_session(&cfg, "other"), None);
+        // Without `linkScanPath`, the transcript is still the current one.
+        let mut bare = state.clone();
+        bare.as_object_mut().unwrap().remove("linkScanPath");
+        std::fs::write(job.join("state.json"), bare.to_string()).unwrap();
+        assert_eq!(cli.transcript_file(first, None).await.unwrap(), current);
+
+        // A reply by the other id reaches the job.
+        cli.reply_session(now, "carry on").await.unwrap();
+        let state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(job.join("state.json")).unwrap())
+                .unwrap();
+        assert_eq!(state["queuedPrompt"], "carry on");
+        assert_eq!(
+            state["sessionId"], first,
+            "the job file keeps its own fields"
+        );
     }
 
     #[tokio::test]

@@ -362,6 +362,10 @@ pub struct App {
     /// the cursor still sits there, it goes back, so a key like Ctrl+X never lands on a row the
     /// person did not pick.
     displaced: Option<(RowId, RowId, Instant)>,
+    /// The job of the cursor's session (machine, profile, job id) in the snapshot before the
+    /// latest: when the session's id leaves the list and the same job turns up under another id (an older agent changes a resumed
+    /// session's id when it wakes up), the cursor follows it.
+    selected_job: Option<SelectedJob>,
     pending: Pending,
     /// This machine's name in the fleet, from its own agent config: never taken from a report.
     agent_machine: Option<String>,
@@ -381,6 +385,15 @@ pub struct App {
     pending_select: Option<Awaited>,
     swallow: Option<Swallow>,
     files: FileLookups,
+}
+
+/// The cursor's session as of the snapshot before the latest ([`App::same_job`]).
+#[derive(Debug)]
+struct SelectedJob {
+    session_id: String,
+    machine: String,
+    profile: Option<String>,
+    job_id: String,
 }
 
 impl App {
@@ -419,6 +432,7 @@ impl App {
             sugg_dismissed: None,
             sel_index: 0,
             displaced: None,
+            selected_job: None,
             pending: Pending::default(),
             agent_machine,
             armed: None,
@@ -634,6 +648,16 @@ impl App {
     }
 
     pub fn set_snapshot(&mut self, snap: Snapshot) {
+        // The cursor's job, from the snapshot it was picked in.
+        self.selected_job = self
+            .selected_session()
+            .filter(|s| !s.info.job_id.is_empty())
+            .map(|s| SelectedJob {
+                session_id: s.info.session_id.clone(),
+                machine: s.machine.clone(),
+                profile: s.info.profile.clone(),
+                job_id: s.info.job_id.clone(),
+            });
         self.snap = snap;
         if self.mode == ViewMode::Assistant && !self.assistant_on() {
             // The server turned the assistant off: the mode goes with it.
@@ -695,6 +719,12 @@ impl App {
                 }
             }
         }
+        if self.cursor_pos(&items).is_none() {
+            if let Some(i) = self.same_job(&items) {
+                self.set_cursor(&items, i);
+                return self.fix_selection();
+            }
+        }
         let found = self.cursor_pos(&items);
         let was_session = self.selected.as_ref().is_some_and(|id| !id.is_header());
         let before = self.selected.clone();
@@ -731,6 +761,28 @@ impl App {
         if renamed != self.selected.as_ref().and_then(RowId::session_id) {
             self.renaming = None;
         }
+    }
+
+    /// Where the session the cursor's gone session became is in `items`: the same job on the
+    /// same machine and profile, listed under another id.
+    /// Only while the cursor is still on that session and its id is out of the fleet's list
+    /// (not just filtered out), and never onto a session being removed.
+    fn same_job(&self, items: &[(RowId, GroupKey)]) -> Option<usize> {
+        let job = self.selected_job.as_ref()?;
+        let gone = self.selected.as_ref()?.session_id()?;
+        if gone != job.session_id || self.snap.sessions.iter().any(|s| s.info.session_id == gone) {
+            return None;
+        }
+        let now = self.snap.sessions.iter().find(|s| {
+            s.info.session_id != gone
+                && !self.pending.removed.contains_key(&s.info.session_id)
+                && s.machine == job.machine
+                && s.info.profile == job.profile
+                && s.info.job_id == job.job_id
+        })?;
+        items
+            .iter()
+            .position(|(id, _)| id.session_id() == Some(now.info.session_id.as_str()))
     }
 
     /// Where the cursor's row is in `items` (from [`Self::items`]).
@@ -3892,6 +3944,40 @@ mod tests {
         assert_eq!(a.selected, sid("2"));
         a.handle_key(key(KeyCode::Up), now);
         assert_eq!(a.selected, sid("3"));
+    }
+
+    #[test]
+    fn the_cursor_follows_a_job_only_from_the_session_it_is_on() {
+        let mut a = app();
+        // Picked "1" when the last snapshot came, then moved to "2".
+        a.select(&RowId::session("1"));
+        a.set_snapshot(a.snap.clone());
+        a.select(&RowId::session("2"));
+        // "2" filtered out, or hidden: "1"'s job is no reason to go back to "1".
+        assert_eq!(a.same_job(&a.items()), None);
+        // On "1" and "1" re-listed under a new id: followed.
+        a.select(&RowId::session("1"));
+        a.set_snapshot(a.snap.clone());
+        let mut snap = a.snap.clone();
+        let s = snap
+            .sessions
+            .iter_mut()
+            .find(|s| s.info.session_id == "1")
+            .unwrap();
+        s.info.session_id = "1-resumed".into();
+        a.set_snapshot(snap.clone());
+        assert_eq!(a.selected, sid("1-resumed"));
+        // Never onto a session being removed.
+        a.set_snapshot(a.snap.clone());
+        let s = snap
+            .sessions
+            .iter_mut()
+            .find(|s| s.info.session_id == "1-resumed")
+            .unwrap();
+        s.info.session_id = "1-again".into();
+        a.pending.removed.insert("1-again".into(), Instant::now());
+        a.set_snapshot(snap);
+        assert_ne!(a.selected, sid("1-again"));
     }
 
     #[test]

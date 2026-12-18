@@ -737,9 +737,19 @@ const NO_TRANSCRIPT_TTL: Duration = Duration::from_secs(5);
 type FileSessions = HashMap<PathBuf, (Instant, Vec<crate::fleet::proto::SessionInfo>)>;
 static FILE_SESSIONS: std::sync::LazyLock<Mutex<FileSessions>> =
     std::sync::LazyLock::new(Default::default);
-type TranscriptPaths = HashMap<(PathBuf, String), (Instant, Option<PathBuf>)>;
+/// By Claude config dir and session id: when found, the transcript, and its job file with when
+/// that was last written (a resume that moves the transcript rewrites it).
+type TranscriptPaths = HashMap<(PathBuf, String), (Instant, Option<PathBuf>, Option<JobStamp>)>;
+type JobStamp = (PathBuf, Option<std::time::SystemTime>);
 static TRANSCRIPT_PATHS: std::sync::LazyLock<Mutex<TranscriptPaths>> =
     std::sync::LazyLock::new(Default::default);
+
+fn job_stamp(state_file: PathBuf) -> JobStamp {
+    let at = std::fs::metadata(&state_file)
+        .and_then(|m| m.modified())
+        .ok();
+    (state_file, at)
+}
 
 /// The sessions this machine reports, as listed at most [`FILE_LIST_TTL`] ago.
 async fn sessions_for_files(
@@ -762,27 +772,46 @@ async fn sessions_for_files(
 }
 
 /// The transcript of `session_id`, as found at most [`TRANSCRIPT_PATH_TTL`] ago (while it is
-/// still there), or `None` when this machine has none (remembered for [`NO_TRANSCRIPT_TTL`], so
-/// an unknown id doesn't list the sessions on every request).
+/// still there and its job file is unchanged), or `None` when this machine has none
+/// (remembered for [`NO_TRANSCRIPT_TTL`], so an unknown id doesn't list the sessions on every
+/// request).
 async fn transcript_for_files(cli: &ClaudeCli, session_id: &str) -> Option<PathBuf> {
-    let key = (cli.resolved_config_dir(), session_id.to_owned());
-    let fresh = |at: &Instant, path: &Option<PathBuf>| match path {
-        Some(p) => at.elapsed() < TRANSCRIPT_PATH_TTL && p.is_file(),
+    let dir = cli.resolved_config_dir();
+    let key = (dir.clone(), session_id.to_owned());
+    let fresh = |at: &Instant, path: &Option<PathBuf>, job: &Option<JobStamp>| match path {
+        Some(p) => {
+            at.elapsed() < TRANSCRIPT_PATH_TTL
+                && p.is_file()
+                && job
+                    .as_ref()
+                    .is_none_or(|(f, when)| job_stamp(f.clone()).1 == *when)
+        }
         None => at.elapsed() < NO_TRANSCRIPT_TTL,
     };
     {
         let c = TRANSCRIPT_PATHS.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((at, path)) = c.get(&key) {
-            if fresh(at, path) {
+        if let Some((at, path, job)) = c.get(&key) {
+            if fresh(at, path, job) {
                 return path.clone();
             }
         }
     }
-    let path = cli.transcript_file(session_id, None).await.ok();
+    let job = cli.session_job(session_id).await.ok().flatten();
+    let sid = session_id.to_owned();
+    let (path, stamp) = tokio::task::spawn_blocking(move || {
+        let stamp = job
+            .as_deref()
+            .and_then(|j| crate::fleet::claude::jobfiles::job_path(&dir, j))
+            .map(|d| job_stamp(d.join("state.json")));
+        let path = crate::fleet::claude::transcript::job_transcript(&dir, job.as_deref(), &sid);
+        (path, stamp)
+    })
+    .await
+    .unwrap_or((None, None));
     let mut c = TRANSCRIPT_PATHS.lock().unwrap_or_else(|p| p.into_inner());
-    c.retain(|_, (at, path)| fresh(at, path));
+    c.retain(|_, (at, path, job)| fresh(at, path, job));
     if c.len() < 256 {
-        c.insert(key, (Instant::now(), path.clone()));
+        c.insert(key, (Instant::now(), path.clone(), stamp));
     }
     path
 }
@@ -897,7 +926,10 @@ async fn run_command(
     ports: &PortWatch,
 ) -> CommandResult {
     let started = Instant::now();
-    let result = match &queued.command {
+    // A view may name a resumed session by another of its ids: act on the one reported.
+    let canonical = canonical_command(profiles, &queued.command).await;
+    let command = canonical.as_ref().unwrap_or(&queued.command);
+    let result = match command {
         Command::OpenTunnel { id, port, any_port } => {
             open_tunnel(cfg, link, ports, id, *port, *any_port).await
         }
@@ -906,7 +938,15 @@ async fn run_command(
             after,
             lease_secs,
         } => match profiles.route(session_id).await {
-            Ok(p) => watch_transcript(&p.cli, link, session_id, *after, *lease_secs).await,
+            // Posted under the id the view watches (its stream on the server is keyed by it).
+            Ok(p) => {
+                let watched = session_of(&queued.command).unwrap_or(session_id);
+                let ids = WatchIds {
+                    watched,
+                    session: session_id,
+                };
+                watch_transcript(&p.cli, link, ids, *after, *lease_secs).await
+            }
             Err(e) => Err(e),
         },
         Command::FetchUpload {
@@ -1144,13 +1184,21 @@ fn dispatch_profile<'a>(profiles: &'a ProfileSet, command: &'a Command) -> &'a s
 
 /// Start (or extend) the live tail of a session's transcript; entries go to
 /// `/fleet/v1/transcript/{session_id}` until the lease runs out.
+/// The ids of a watched session: the one the view watches (posts go under it) and the one this
+/// agent reports it under (its transcript file is remembered by it).
+struct WatchIds<'a> {
+    watched: &'a str,
+    session: &'a str,
+}
+
 async fn watch_transcript(
     cli: &ClaudeCli,
     link: &Link,
-    session_id: &str,
+    ids: WatchIds<'_>,
     after: u64,
     lease_secs: u32,
 ) -> anyhow::Result<CommandResult> {
+    let session_id = ids.watched;
     if !super::tail::lease(session_id, lease_secs, Instant::now()) {
         return Ok(done(session_id));
     }
@@ -1161,10 +1209,25 @@ async fn watch_transcript(
             return Err(e);
         }
     };
+    // The session keeps its id when a resume or compaction moves its transcript: the tail
+    // follows the file its job file names (and keeps the one it has while that file can't be
+    // read).
+    let job = cli.session_job(session_id).await.ok().flatten();
+    let (dir, sid, key) = (
+        cli.resolved_config_dir(),
+        session_id.to_owned(),
+        ids.session.to_owned(),
+    );
+    let locate: super::tail::Locate = Arc::new(move || {
+        let p = crate::fleet::claude::peek::named_transcript(&dir, job.as_deref()?, &sid)?;
+        super::tail::note_file(&key, &p);
+        Some(p)
+    });
     let link = link.clone();
     let path = format!("/fleet/v1/transcript/{session_id}");
-    let cursor = super::tail::Cursor::new(main, after);
-    let tail = tokio::spawn(super::tail::run(
+    // `after` is an offset into the file the view read: a reset if that was another one.
+    let cursor = super::tail::start_cursor(ids.session, main, after);
+    let tail = tokio::spawn(super::tail::run_following(
         session_id.to_owned(),
         cursor,
         move |push| {
@@ -1182,6 +1245,7 @@ async fn watch_transcript(
                 }
             }
         },
+        locate,
     ));
     // A tail that dies (a panic) gives its lease up, so the next renewal starts a new one.
     let sid = session_id.to_owned();
@@ -1383,10 +1447,22 @@ async fn handle(
             agent_id,
         } => {
             let path = cli.transcript_file(session_id, agent_id.as_deref()).await?;
+            // Offsets are into the file the view read: after a resume moved the session to
+            // another file, the newest page of the new one, as a reset.
+            let moved = agent_id.is_none() && super::tail::note_file(session_id, &path);
             let (before, after, limit, agent) = (*before, *after, *limit, agent_id.clone());
-            let page = tokio::task::spawn_blocking(move || match after {
-                Some(a) => transcript::page_after(&path, a, limit, agent.as_deref()),
-                None => transcript::page_before(&path, before, limit, agent.as_deref()),
+            let page = tokio::task::spawn_blocking(move || match (after, before, moved) {
+                (Some(_), _, true) => {
+                    transcript::page_before(&path, None, limit, None).map(|mut p| {
+                        p.reset = true;
+                        p
+                    })
+                }
+                // An older page of the old file: nothing (the live view gets the new file's
+                // newest page as a reset, which replaces what it shows).
+                (None, Some(_), true) => Ok(crate::fleet::transcript::TranscriptPage::default()),
+                (Some(a), _, _) => transcript::page_after(&path, a, limit, agent.as_deref()),
+                (None, _, _) => transcript::page_before(&path, before, limit, agent.as_deref()),
             })
             .await??;
             Ok(CommandResult {
@@ -1507,6 +1583,46 @@ async fn handle(
         Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
         )),
+    }
+}
+
+/// `command` naming the session by the id this agent reports it under, when it names a
+/// session by another of its ids ([`ProfileSet::canonical`]); `None` when it needs no change.
+async fn canonical_command(profiles: &ProfileSet, command: &Command) -> Option<Command> {
+    let sid = session_of(command)?;
+    let canonical = profiles.canonical(sid).await;
+    if canonical == sid {
+        return None;
+    }
+    tracing::debug!(asked = %sid, session = %canonical, "a command names a session by an older id");
+    let mut c = command.clone();
+    *session_of_mut(&mut c)? = canonical;
+    Some(c)
+}
+
+/// [`session_of`], to change.
+fn session_of_mut(command: &mut Command) -> Option<&mut String> {
+    match command {
+        Command::Stop { session_id }
+        | Command::Remove { session_id }
+        | Command::Pin { session_id, .. }
+        | Command::Rename { session_id, .. }
+        | Command::SetOrder { session_id, .. }
+        | Command::Reply { session_id, .. }
+        | Command::MovePin { session_id, .. }
+        | Command::Peek { session_id, .. }
+        | Command::Transcript { session_id, .. }
+        | Command::TranscriptWatch { session_id, .. }
+        | Command::Rewind { session_id, .. }
+        | Command::Judge { session_id, .. }
+        | Command::Compare { session_id, .. }
+        | Command::RewindPoints { session_id }
+        | Command::FetchUpload { session_id, .. } => Some(session_id),
+        Command::ReadFile { session_id, .. } => session_id.as_mut().filter(|s| !s.is_empty()),
+        Command::Dispatch { .. }
+        | Command::ListFiles { .. }
+        | Command::OpenTunnel { .. }
+        | Command::Unsupported => None,
     }
 }
 
@@ -1932,6 +2048,40 @@ esac
                 client_ref: None,
                 profile: profile.map(Into::into),
             }
+        }
+
+        #[tokio::test]
+        async fn a_command_naming_a_resumed_sessions_other_id_acts_on_it() {
+            let t = two();
+            // B's job was resumed onto a new transcript, which an older agent reported it under.
+            let resumed = "bbbb9999-0000-0000-0000-00000000000b";
+            let cwd = t.repo.to_string_lossy().into_owned();
+            std::fs::write(
+                t.f.dir(1).join("jobs/bbbb2222/state.json"),
+                serde_json::json!({"sessionId": SB, "resumeSessionId": resumed, "name": "n",
+                    "state": "working", "cwd": cwd})
+                .to_string(),
+            )
+            .unwrap();
+            t.f.sessions(1, &[("bbbb2222", resumed, &cwd)]);
+            assert!(t
+                .set
+                .list()
+                .await
+                .sessions
+                .iter()
+                .any(|s| s.session_id == SB));
+            let fixed = canonical_command(&t.set, &reply(resumed)).await.unwrap();
+            assert_eq!(fixed, reply(SB));
+            assert_eq!(canonical_command(&t.set, &reply(SB)).await, None);
+            assert_eq!(canonical_command(&t.set, &dispatch(None)).await, None);
+            let r = handle(&t.cfg, &t.set, &fixed).await.unwrap();
+            assert!(r.ok, "{:?}", r.error);
+            assert!(t
+                .requests(1)
+                .iter()
+                .any(|v| v["op"] == "reply" && v["short"] == "bbbb2222"));
+            assert!(t.requests(0).is_empty());
         }
 
         #[tokio::test]
