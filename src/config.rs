@@ -943,13 +943,21 @@ impl Config {
         self.fleet.assistant = std::mem::take(&mut self.fleet.assistant).bounded();
     }
 
-    /// Atomically write `config.toml` with mode 0600.
+    /// Atomically write `config.toml` with mode 0600. A read-modify-write holds
+    /// [`config_write_lock`] around the load and this save.
     pub fn save(&self, p: &Paths) -> anyhow::Result<()> {
         p.ensure()?;
         let s = toml::to_string_pretty(self).context("serializing config")?;
         crate::fsutil::atomic_write(&p.config, s.as_bytes(), 0o600)
             .with_context(|| format!("writing {}", p.config.display()))
     }
+}
+
+/// Held around every read-modify-write of `config.toml` in this process, so two writers (a
+/// weight Apply, a tuning change, a profile connect) never lose each other's edits.
+pub fn config_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]

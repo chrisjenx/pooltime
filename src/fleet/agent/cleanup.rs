@@ -227,6 +227,8 @@ pub struct CacheReport {
     pub bytes: u64,
     pub max_bytes: u64,
     pub removals: Vec<Cleanup>,
+    /// Why trimming stopped before the cache got under its cap (its tool started meanwhile).
+    pub stopped: Option<String>,
 }
 
 /// What one pass found and did.
@@ -304,18 +306,23 @@ fn clean_build_output(
     report: &mut PassReport,
 ) {
     let Some(cwds) = cwds else { return };
-    let ok = |w: &Worktree, cwds: &[PathBuf]| {
-        build_output_keep(
-            w,
-            w.contains_any(cwds),
-            worktrees::tracked_idle(&w.path, now),
-        )
-        .is_empty()
+    let ok = |w: &Worktree, cwds: &[PathBuf], cmds: &[String]| {
+        let in_use = w.contains_any(cwds) || cmds.iter().any(|c| mentions(c, &w.path));
+        build_output_keep(w, in_use, worktrees::tracked_idle(&w.path, now)).is_empty()
     };
-    if !ok(wt, cwds) {
+    let Some(cmds) = live.commands() else { return };
+    if !ok(wt, cwds, &cmds) {
         return;
     }
-    let dirs = build_dirs(&wt.path);
+    // A folder something wrote to in the last hour is still being built into.
+    let idle = |dir: &Path| {
+        now.duration_since(newest_inside(dir, NEWEST_DEPTH))
+            .is_ok_and(|d| d >= BUILD_OUTPUT_IDLE)
+    };
+    let dirs: Vec<PathBuf> = build_dirs(&wt.path)
+        .into_iter()
+        .filter(|d| idle(d))
+        .collect();
     if dirs.is_empty() {
         return;
     }
@@ -335,14 +342,17 @@ fn clean_build_output(
     let Some(fresh_cwds) = live.cwds() else {
         return;
     };
+    let Some(fresh_cmds) = live.commands() else {
+        return;
+    };
     let Some(fresh) = worktrees::recheck(wt) else {
         return;
     };
-    if !ok(&fresh, &fresh_cwds) {
+    if !ok(&fresh, &fresh_cwds, &fresh_cmds) {
         return;
     }
     for dir in dirs {
-        if !is_build_dir(&fresh.path, &dir) {
+        if !is_build_dir(&fresh.path, &dir) || !idle(&dir) {
             continue;
         }
         match remove_counting(&dir) {
@@ -364,14 +374,37 @@ fn clean_build_output(
     }
 }
 
-/// Delete `dir` without following symlinks, counting the disk space its files held.
+/// `cmd` names `path` (or something inside it) as a whole path, not a prefix of another name.
+fn mentions(cmd: &str, path: &Path) -> bool {
+    let p = path.to_string_lossy();
+    let p = p.trim_end_matches('/');
+    !p.is_empty()
+        && cmd.match_indices(p).any(|(i, _)| {
+            matches!(
+                cmd[i + p.len()..].chars().next(),
+                None | Some('/' | ' ' | '"' | '\'' | ':' | '=')
+            )
+        })
+}
+
+/// Delete `dir` without following symlinks, counting the disk space its files held. The whole
+/// tree is walked first: a `.git` anywhere in it (a checkout someone keeps there) refuses the
+/// delete, as does a folder that can't be read, and nothing is removed.
 fn remove_counting(dir: &Path) -> std::io::Result<u64> {
     use std::os::unix::fs::MetadataExt;
     let mut freed = 0u64;
     let mut dirs = vec![dir.to_path_buf()];
+    let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d)?.flatten() {
+        for e in std::fs::read_dir(&d)? {
+            let e = e?;
+            if e.file_name() == ".git" {
+                return Err(std::io::Error::other(format!(
+                    "holds a git checkout at {}",
+                    e.path().display()
+                )));
+            }
             let p = e.path();
             let meta = std::fs::symlink_metadata(&p)?;
             if meta.is_dir() {
@@ -382,9 +415,12 @@ fn remove_counting(dir: &Path) -> std::io::Result<u64> {
                 if meta.nlink() <= 1 {
                     freed = freed.saturating_add(meta.blocks().saturating_mul(512));
                 }
-                std::fs::remove_file(&p)?;
+                files.push(p);
             }
         }
+    }
+    for f in &files {
+        std::fs::remove_file(f)?;
     }
     for d in dirs.iter().rev() {
         std::fs::remove_dir(d)?;
@@ -468,28 +504,19 @@ pub fn run_pass(
             continue;
         }
         let dir = expand(&cache.path, home);
-        if let Some(tool) = cache_tool(&dir) {
-            match live.commands() {
-                None => {
-                    report.skipped.push(format!(
-                        "cache {}: running processes unknown",
-                        dir.display()
-                    ));
-                    continue;
-                }
-                Some(cmds) if cmds.iter().any(|c| tool.runs_in(c)) => {
-                    report.skipped.push(format!(
-                        "cache {}: {} is running",
-                        dir.display(),
-                        tool.name()
-                    ));
-                    continue;
-                }
-                Some(_) => {}
-            }
+        if let Some(why) = cache_tool(&dir).and_then(|t| tool_blocks(t, live)) {
+            report
+                .skipped
+                .push(format!("cache {}: {why}", dir.display()));
+            continue;
         }
-        match trim_cache(&cache, home, dry_run) {
+        match trim_cache(&cache, home, dry_run, live) {
             Ok(Some(c)) => {
+                if let Some(why) = &c.stopped {
+                    report
+                        .skipped
+                        .push(format!("cache {}: stopped early, {why}", c.path.display()));
+                }
                 if !dry_run {
                     for r in &c.removals {
                         tracing::info!(path = %r.path, bytes = r.bytes, reason = %r.reason, "removed cache entry");
@@ -848,13 +875,13 @@ impl CacheTool {
 
     /// Whether the command line `cmd` (program and arguments) is one of this family's tools.
     pub fn runs_in(self, cmd: &str) -> bool {
-        let argv0 = cmd.split_whitespace().next().unwrap_or("");
+        let argv0 = argv0(cmd);
         let base = argv0.rsplit('/').next().unwrap_or(argv0);
         match self {
             CacheTool::Xcode => {
                 base == "xcodebuild"
-                    || base == "XCBBuildService"
-                    || cmd.contains("Xcode.app/Contents/MacOS/Xcode")
+                    || argv0.ends_with(".app/Contents/MacOS/Xcode")
+                    || (base.ends_with("BuildService") && argv0.contains("Xcode"))
             }
             CacheTool::Gradle => {
                 matches!(base, "gradle" | "gradlew")
@@ -865,6 +892,35 @@ impl CacheTool {
             }
             CacheTool::Cargo => matches!(base, "cargo" | "rustc"),
         }
+    }
+}
+
+/// The program of a `ps` command line, whose arguments are joined by spaces: the shortest
+/// space-delimited prefix that is a file (a path may hold spaces), else the first word.
+fn argv0(cmd: &str) -> &str {
+    let cmd = cmd.trim();
+    if cmd.starts_with('/') {
+        let ends = cmd
+            .match_indices(' ')
+            .map(|(i, _)| i)
+            .chain(std::iter::once(cmd.len()));
+        for end in ends {
+            if Path::new(&cmd[..end]).is_file() {
+                return &cmd[..end];
+            }
+        }
+    }
+    cmd.split_whitespace().next().unwrap_or("")
+}
+
+/// Why a cache `tool` fills must be left alone now: it is running, or nobody knows.
+fn tool_blocks(tool: CacheTool, live: &dyn Live) -> Option<String> {
+    match live.commands() {
+        None => Some("running processes unknown".into()),
+        Some(cmds) if cmds.iter().any(|c| tool.runs_in(c)) => {
+            Some(format!("{} is running", tool.name()))
+        }
+        Some(_) => None,
     }
 }
 
@@ -908,6 +964,7 @@ pub fn trim_cache(
     cache: &CacheConfig,
     home: Option<&Path>,
     dry_run: bool,
+    live: &dyn Live,
 ) -> anyhow::Result<Option<CacheReport>> {
     if !(cache.max_gb.is_finite() && cache.max_gb >= 0.0) {
         bail!("max_gb must be a non-negative number");
@@ -938,11 +995,18 @@ pub fn trim_cache(
     let reason = format!("cache over {}", gb_label(cache.max_gb));
     let mut left = total;
     let mut removals = Vec::new();
+    let mut stopped = None;
+    let tool = cache_tool(&dir);
     for (_, path, bytes, is_dir) in entries {
         if left <= max_bytes {
             break;
         }
         if !dry_run {
+            // Sizing took a while: the tool may have started since.
+            if let Some(why) = tool.and_then(|t| tool_blocks(t, live)) {
+                stopped = Some(why);
+                break;
+            }
             let res = if is_dir {
                 std::fs::remove_dir_all(&path)
             } else {
@@ -966,6 +1030,7 @@ pub fn trim_cache(
         bytes: total,
         max_bytes,
         removals,
+        stopped,
     }))
 }
 
@@ -1046,6 +1111,32 @@ mod tests {
     impl Same {
         fn of(cwds: Option<&[PathBuf]>) -> Self {
             Same(cwds.map(<[PathBuf]>::to_vec), Some(Vec::new()))
+        }
+    }
+
+    /// Nothing runs.
+    fn nobody() -> Same {
+        Same(Some(Vec::new()), Some(Vec::new()))
+    }
+
+    /// Nothing runs for the first `quiet` looks at the command lines; then `cmd` does.
+    struct Starts {
+        quiet: std::cell::Cell<usize>,
+        cmd: String,
+    }
+
+    impl Live for Starts {
+        fn cwds(&self) -> Option<Vec<PathBuf>> {
+            Some(Vec::new())
+        }
+        fn commands(&self) -> Option<Vec<String>> {
+            match self.quiet.get() {
+                0 => Some(vec![self.cmd.clone()]),
+                n => {
+                    self.quiet.set(n - 1);
+                    Some(Vec::new())
+                }
+            }
         }
     }
 
@@ -1348,11 +1439,15 @@ mod tests {
         filetime::set_file_times(dir.join("mid"), t, t).unwrap();
         file(&dir.join("new"), MIB, 0);
 
-        let dry = trim_cache(&cache(&dir, 1.5), None, true).unwrap().unwrap();
+        let dry = trim_cache(&cache(&dir, 1.5), None, true, &nobody())
+            .unwrap()
+            .unwrap();
         assert_eq!(dry.removals.len(), 2);
         assert!(dir.join("old").exists() && dir.join("mid").exists());
 
-        let done = trim_cache(&cache(&dir, 1.5), None, false).unwrap().unwrap();
+        let done = trim_cache(&cache(&dir, 1.5), None, false, &nobody())
+            .unwrap()
+            .unwrap();
         let gone: Vec<&str> = done.removals.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(
             gone,
@@ -1362,7 +1457,7 @@ mod tests {
         assert!(done.removals[0].reason.starts_with("cache over "));
         assert!(!dir.join("old").exists() && !dir.join("mid").exists());
         assert!(dir.join("new").exists());
-        assert!(trim_cache(&cache(&dir, 1.5), None, false)
+        assert!(trim_cache(&cache(&dir, 1.5), None, false, &nobody())
             .unwrap()
             .is_none());
     }
@@ -1379,7 +1474,9 @@ mod tests {
         let t = filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(900));
         filetime::set_symlink_file_times(dir.join("link"), t, t).unwrap();
         file(&dir.join("big"), 2 * MIB, 0);
-        trim_cache(&cache(&dir, 1.0), None, false).unwrap().unwrap();
+        trim_cache(&cache(&dir, 1.0), None, false, &nobody())
+            .unwrap()
+            .unwrap();
         assert!(!dir.join("link").exists() && std::fs::symlink_metadata(dir.join("link")).is_err());
         assert!(
             outside.join("keep").exists(),
@@ -1407,7 +1504,7 @@ mod tests {
             PathBuf::from("~"),
         ] {
             assert!(
-                trim_cache(&cache(&bad, 0.0), Some(&home), false).is_err(),
+                trim_cache(&cache(&bad, 0.0), Some(&home), false, &nobody()).is_err(),
                 "{} was accepted",
                 bad.display()
             );
@@ -1417,7 +1514,7 @@ mod tests {
             path: home.clone(),
             max_gb: -1.0,
         };
-        assert!(trim_cache(&neg, Some(&home), false).is_err());
+        assert!(trim_cache(&neg, Some(&home), false, &nobody()).is_err());
     }
 
     #[test]
@@ -1430,7 +1527,9 @@ mod tests {
             path: "~/c".into(),
             max_gb: 0.0,
         };
-        let r = trim_cache(&cfg, Some(tmp.path()), true).unwrap().unwrap();
+        let r = trim_cache(&cfg, Some(tmp.path()), true, &nobody())
+            .unwrap()
+            .unwrap();
         assert_eq!(r.path, c);
         assert_eq!(r.removals.len(), 1);
     }
@@ -1446,6 +1545,22 @@ mod tests {
             .map(|f| wt.join(f))
             .chain([wt.join(index.trim()), wt.to_path_buf()])
         {
+            filetime::set_file_times(&p, t, t).unwrap();
+        }
+    }
+
+    /// Backdate everything under the build folders of the worktree at `wt`.
+    fn age_builds(wt: &Path, by: Duration) {
+        let t = filetime::FileTime::from_system_time(SystemTime::now() - by);
+        let mut stack: Vec<PathBuf> = ["target", "app/build", "tools/build"]
+            .iter()
+            .map(|d| wt.join(d))
+            .filter(|d| d.exists())
+            .collect();
+        while let Some(p) = stack.pop() {
+            if p.is_dir() {
+                stack.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+            }
             filetime::set_file_times(&p, t, t).unwrap();
         }
     }
@@ -1531,6 +1646,7 @@ mod tests {
         commit(&open, "wip");
         for (name, p) in &wt {
             if *name != "fresh" {
+                age_builds(p, 3 * 3600 * Duration::from_secs(1));
                 age_tracked(p, 3 * 3600 * Duration::from_secs(1));
             }
         }
@@ -1618,6 +1734,23 @@ mod tests {
         );
         assert!(busy.builds.is_empty() && has_builds(merged));
 
+        // A process whose command line names the worktree (an editor, a build) keeps it.
+        let editing = Same(
+            Some(elsewhere.clone()),
+            Some(vec![format!("vim {}/app/main.kt", merged.display())]),
+        );
+        let named = run_pass(
+            &f.repos(),
+            &policy,
+            Some(&elsewhere),
+            &HashMap::new(),
+            false,
+            SystemTime::now(),
+            None,
+            &editing,
+        );
+        assert!(named.builds.is_empty() && has_builds(merged));
+
         // A session that starts there between the scan and the delete keeps it too.
         let raced = run_pass(
             &f.repos(),
@@ -1662,6 +1795,7 @@ mod tests {
 
         // Turned off, nothing goes.
         make_builds(merged);
+        age_builds(merged, 3 * DAY);
         age_tracked(merged, 3 * DAY);
         let off = CleanupConfig {
             build_output: false,
@@ -1692,6 +1826,7 @@ mod tests {
         assert!(pass.builds.is_empty() && has_builds(merged));
         // A checkout nested in the build folder keeps that folder.
         std::fs::create_dir_all(merged.join("target/vendor/dep/.git")).unwrap();
+        age_builds(merged, 3 * DAY);
         age_tracked(merged, 3 * DAY);
         let pass = run_pass(
             &f.repos(),
@@ -1705,6 +1840,55 @@ mod tests {
         );
         assert!(merged.join("target/debug/blob").is_file());
         assert!(!merged.join("app/build").exists(), "{:?}", pass.builds);
+        // A build folder written to in the last hour is still in use.
+        std::fs::remove_dir_all(merged.join("target/vendor")).unwrap();
+        std::fs::create_dir_all(merged.join("app/build/out")).unwrap();
+        age_builds(merged, 3 * DAY);
+        std::fs::write(merged.join("app/build/out/blob"), "new").unwrap();
+        age_tracked(merged, 3 * DAY);
+        let pass = run_pass(
+            &f.repos(),
+            &policy,
+            Some(&elsewhere),
+            &HashMap::new(),
+            false,
+            SystemTime::now(),
+            None,
+            &Same::of(Some(&elsewhere)),
+        );
+        assert!(
+            merged.join("app/build/out/blob").is_file(),
+            "{:?}",
+            pass.builds
+        );
+        assert!(!merged.join("target").exists(), "the idle one goes");
+    }
+
+    #[test]
+    fn a_git_checkout_anywhere_inside_refuses_the_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("target");
+        let deep = dir.join("a/b/c/d/e/f/g");
+        std::fs::create_dir_all(deep.join(".git")).unwrap();
+        std::fs::write(dir.join("a/blob"), "x").unwrap();
+        assert!(remove_counting(&dir).is_err());
+        assert!(
+            dir.join("a/blob").is_file() && deep.join(".git").is_dir(),
+            "nothing removed"
+        );
+        std::fs::remove_dir_all(deep.join(".git")).unwrap();
+        assert!(remove_counting(&dir).unwrap() > 0);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_command_mentions_a_worktree_only_by_its_whole_path() {
+        let wt = Path::new("/r/wt-a");
+        assert!(mentions("vim /r/wt-a/src/x.rs", wt));
+        assert!(mentions("cd /r/wt-a", wt));
+        assert!(mentions("make -C /r/wt-a all", wt));
+        assert!(!mentions("vim /r/wt-ab/x", wt));
+        assert!(!mentions("vim /r/other", wt));
     }
 
     #[test]
@@ -1756,6 +1940,15 @@ mod tests {
         assert_eq!(cache_tool(Path::new("/var/cache/thing")), None);
         let x = CacheTool::Xcode;
         assert!(x.runs_in("/Applications/Xcode.app/Contents/MacOS/Xcode"));
+        assert!(x.runs_in("/Applications/Xcode-beta.app/Contents/MacOS/Xcode -psn_0"));
+        assert!(x.runs_in("/Applications/Xcode-16.2.0.app/Contents/MacOS/Xcode"));
+        assert!(x.runs_in(
+            "/Applications/Xcode-beta.app/Contents/SharedFrameworks/SwiftBuild.framework/Versions/A/PlugIns/SWBBuildService.bundle/Contents/MacOS/SWBBuildService"
+        ));
+        assert!(x.runs_in(
+            "/Applications/Xcode.app/Contents/SharedFrameworks/XCBuild.framework/Versions/A/PlugIns/XCBBuildService.bundle/Contents/MacOS/XCBBuildService"
+        ));
+        assert!(!x.runs_in("/usr/libexec/SomeBuildService"));
         assert!(x.runs_in("/usr/bin/xcodebuild -scheme App build"));
         assert!(!x.runs_in("vim xcodebuild.log"));
         let g = CacheTool::Gradle;
@@ -1763,6 +1956,20 @@ mod tests {
         assert!(g.runs_in("java -cp kotlin.jar org.jetbrains.kotlin.daemon.KotlinCompileDaemon"));
         assert!(g.runs_in("./gradlew build"));
         assert!(!g.runs_in("less gradle.properties"));
+        // A program whose path holds spaces keeps its name.
+        let tmp = tempfile::tempdir().unwrap();
+        let tools = tmp.path().join("My Tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::write(tools.join("cargo"), "").unwrap();
+        let spaced = format!("{} build --release", tools.join("cargo").display());
+        assert!(CacheTool::Cargo.runs_in(&spaced));
+        let xc = tmp.path().join("Xcode 16.app/Contents/MacOS");
+        std::fs::create_dir_all(&xc).unwrap();
+        std::fs::write(xc.join("Xcode"), "").unwrap();
+        assert!(x.runs_in(&format!(
+            "{} -ApplePersistenceIgnoreState YES",
+            xc.join("Xcode").display()
+        )));
         let c = CacheTool::Cargo;
         assert!(c.runs_in("/Users/u/.cargo/bin/cargo test"));
         assert!(c.runs_in("rustc --crate-name x"));
@@ -1803,6 +2010,21 @@ mod tests {
             .any(|l| l.contains("cargo is running")));
         let pass = pass_with(&Same(Some(Vec::new()), None));
         assert!(pass.caches.is_empty() && cache.join("old.crate").exists());
+        // cargo starting after the check, while the cache is sized, stops the trim.
+        let late = Starts {
+            quiet: std::cell::Cell::new(1),
+            cmd: "cargo build".into(),
+        };
+        let pass = pass_with(&late);
+        assert!(cache.join("old.crate").exists() && cache.join("new.crate").exists());
+        assert!(pass.caches[0].removals.is_empty());
+        assert!(
+            pass.skipped
+                .iter()
+                .any(|s| s.contains("stopped early, cargo is running")),
+            "{:?}",
+            pass.skipped
+        );
         let idle = Same(Some(Vec::new()), Some(vec!["/bin/zsh".into()]));
         let pass = pass_with(&idle);
         assert!(pass.skipped.is_empty());
@@ -1828,7 +2050,9 @@ mod tests {
         for d in ["stale/x", "stale"] {
             filetime::set_file_times(dir.join(d), hour, hour).unwrap();
         }
-        let r = trim_cache(&cache(&dir, 1.5), None, false).unwrap().unwrap();
+        let r = trim_cache(&cache(&dir, 1.5), None, false, &nobody())
+            .unwrap()
+            .unwrap();
         let gone: Vec<&str> = r.removals.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(gone, [dir.join("stale").to_string_lossy()]);
         assert!(dir.join("busy/a/b/now.bin").exists());

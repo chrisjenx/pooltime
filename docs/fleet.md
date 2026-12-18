@@ -1498,11 +1498,12 @@ default branch.
 
 **Build output** (`[cleanup] build_output`, on by default): a worktree that isn't removed yet
 (still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`
-folders only when all of these hold: its work has landed (the branch has commits of its own and
-they are in the default branch, or its upstream was deleted with nothing unpushed); it has no
-changes to tracked files; nothing changed its tracked files or index for at least an hour; and no
-session or process has its working directory inside it. Only folders that git lists as untracked
-and ignored go, at any depth, that hold no tracked file and no git checkout. Just before deleting,
+folders only when all of these hold: its work has landed (commits were made on the branch, per its
+reflog, and they are in the default branch; or its upstream was deleted with nothing unpushed); it
+has no changes to tracked files; nothing changed its tracked files or index for at least an hour;
+and no session or process has its working directory inside it or names it on its command line.
+Only folders that git lists as untracked and ignored go, at any depth, that hold no tracked file,
+no git checkout anywhere inside, and nothing written in the last hour. Just before deleting,
 the agent lists sessions and processes again and re-reads git; any doubt keeps the folders. Its
 sources stay until the worktree's own rule removes it.
 
@@ -1510,7 +1511,8 @@ sources stay until the worktree's own rule removes it.
 inside each, a few levels deep) go while it is over its cap (never `/`, the home folder or a parent
 of it, never through a symlink). A cache is left alone for the pass while the tool that fills it
 runs: Xcode or `xcodebuild` for DerivedData, a Gradle or Kotlin daemon (or `gradle`) for
-`~/.gradle`, `cargo` or `rustc` for `~/.cargo`; and also when the agent can't list processes.
+`~/.gradle`, `cargo` or `rustc` for `~/.cargo`; and also when the agent can't list processes. This
+is checked again before each entry goes, and trimming stops if the tool started meanwhile.
 Built in (`[cleanup] builtin_caches`, on by default), each only when it exists: Xcode's
 `~/Library/Developer/Xcode/DerivedData` (40 GB), Gradle's `~/.gradle/caches/build-cache-1` and each
 transforms folder (`transforms-*`, `<version>/transforms`; 20 GB each), and cargo's

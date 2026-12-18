@@ -102,9 +102,6 @@ impl WeightsFile {
     }
 }
 
-/// One read-modify-write of `config.toml`'s weights at a time in this process.
-static WRITE: Mutex<()> = Mutex::new(());
-
 /// Set (or clear) `project`'s weight in `paths`' `config.toml`. Only `[fleet.weights]` changes:
 /// comments, key order, other keys and unknown keys stay as they are.
 pub fn write(
@@ -114,7 +111,7 @@ pub fn write(
 ) -> anyhow::Result<()> {
     let project = project.trim();
     anyhow::ensure!(!project.is_empty(), "name a project");
-    let _one = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = crate::config::config_write_lock();
     let text = match std::fs::read_to_string(&paths.config) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),

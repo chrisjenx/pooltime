@@ -337,14 +337,17 @@ pub async fn connect_with(
     let key = {
         // One connect at a time decides the key: the first generates it, the rest find it.
         let _write = state.config_write.lock().await;
-        let mut stored = Config::load_file(&state.paths)?;
-        let key = match existing_key(state, &stored) {
-            Some(k) => k,
-            None => {
-                let k = generate_key();
-                stored.proxy_key = Some(k.clone());
-                stored.save(&state.paths)?;
-                k
+        let key = {
+            let _one = crate::config::config_write_lock();
+            let mut stored = Config::load_file(&state.paths)?;
+            match existing_key(state, &stored) {
+                Some(k) => k,
+                None => {
+                    let k = generate_key();
+                    stored.proxy_key = Some(k.clone());
+                    stored.save(&state.paths)?;
+                    k
+                }
             }
         };
         // The running pool enforces the key the profiles are about to send, from now on.
@@ -404,17 +407,20 @@ pub async fn connect_with(
 
     // Re-read: something else may have saved the config while we worked.
     let _write = state.config_write.lock().await;
-    let mut cfg = Config::load_file(&state.paths)?;
-    let before = cfg.profiles.clone();
-    for (p, _) in &outcomes {
-        let r = profile_ref(p);
-        match cfg.profiles.iter_mut().find(|e| e.id == r.id) {
-            Some(existing) => *existing = r,
-            None => cfg.profiles.push(r),
+    {
+        let _one = crate::config::config_write_lock();
+        let mut cfg = Config::load_file(&state.paths)?;
+        let before = cfg.profiles.clone();
+        for (p, _) in &outcomes {
+            let r = profile_ref(p);
+            match cfg.profiles.iter_mut().find(|e| e.id == r.id) {
+                Some(existing) => *existing = r,
+                None => cfg.profiles.push(r),
+            }
         }
-    }
-    if cfg.profiles != before {
-        cfg.save(&state.paths)?;
+        if cfg.profiles != before {
+            cfg.save(&state.paths)?;
+        }
     }
     let mut failures = failures.into_iter();
     match failures.next() {
@@ -474,11 +480,14 @@ pub fn disconnect(
             }
         }
     }
-    let mut cfg = Config::load_file(paths)?;
-    let before = cfg.profiles.len();
-    cfg.profiles.retain(|r| !released.contains(&r.id.as_str()));
-    if cfg.profiles.len() != before {
-        cfg.save(paths)?;
+    {
+        let _one = crate::config::config_write_lock();
+        let mut cfg = Config::load_file(paths)?;
+        let before = cfg.profiles.len();
+        cfg.profiles.retain(|r| !released.contains(&r.id.as_str()));
+        if cfg.profiles.len() != before {
+            cfg.save(paths)?;
+        }
     }
     match failure {
         Some(e) => Err(e),

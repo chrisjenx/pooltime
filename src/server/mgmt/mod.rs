@@ -683,6 +683,7 @@ fn apply_tuning(app: &AppState, body: &Map<String, Value>) -> Result<Tuning, Res
     }
     next.validate().map_err(|e| bad(e.to_string()))?;
     let persist = || -> anyhow::Result<()> {
+        let _one = crate::config::config_write_lock();
         let mut cfg = Config::load_file(&app.paths)?;
         cfg.routing.five_hour_exp = next.five_hour_exp;
         cfg.routing.min_headroom = next.min_headroom;
