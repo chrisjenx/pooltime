@@ -70,6 +70,7 @@ import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.platform.rememberImagePicker
 import dev.pooltime.ui.platform.rememberFilePicker
 import dev.pooltime.ui.screens.transcript.Composer
+import dev.pooltime.ui.screens.transcript.AttachmentDialog
 import dev.pooltime.ui.screens.transcript.AskOrReply
 import dev.pooltime.ui.screens.transcript.ChoiceChips
 import dev.pooltime.ui.screens.transcript.TranscriptList
@@ -137,7 +138,6 @@ fun SessionDetailScreen(
     var info by remember { mutableStateOf(false) }
     var background by remember { mutableStateOf(false) }
     val rewind by vm.rewind.ui.collectAsStateWithLifecycle()
-    val upload by vm.uploadUi.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
     LaunchedEffect(vm) { vm.closed.collect { onBack() } }
@@ -210,6 +210,29 @@ fun SessionDetailScreen(
             open()
         }
     }
+    // A tapped attachment tag: its preview, progress or failure.
+    var openTag by remember { mutableStateOf<Int?>(null) }
+    openTag?.let { id ->
+        val a = ui.attachments.firstOrNull { it.id == id }
+        if (a == null) {
+            openTag = null
+        } else {
+            val machine = s?.machine
+            val path = a.path
+            AttachmentDialog(
+                a,
+                onRemove = { openTag = null; vm.removeAttachment(id) },
+                onRetry = { openTag = null; vm.retryUpload(id) },
+                onOpen = if (machine != null && path != null) {
+                    {
+                        openTag = null
+                        resolveFilePath(path, s.cwd.ifEmpty { s.projectDir })?.let { onOpenFile(machine, it) }
+                    }
+                } else null,
+                onDismiss = { openTag = null },
+            )
+        }
+    }
     // A message sent while a question is open would answer it (Claude Code takes the session's next
     // message as the answer): ask first.
     var confirmSend by remember { mutableStateOf(false) }
@@ -242,13 +265,11 @@ fun SessionDetailScreen(
                     },
                     suggestions = ui.suggestions,
                     onPick = { sug -> vm.pick(sug)?.let { (t, c) -> composer = TextFieldValue(t, TextRange(c)) } },
-                    images = ui.images,
-                    onRemoveImage = vm::removeImage,
                     onAttach = if (canImages) attach else null,
                     onAttachFile = if (ui.canUpload) attachFile else null,
-                    upload = upload,
-                    onCancelUpload = vm::cancelUpload,
-                    onDismissUpload = vm::dismissUpload,
+                    attachments = ui.attachments,
+                    onAttachment = { focus.leave(); openTag = it },
+                    sendBlocked = ui.sendBlocked,
                     busy = ui.busy,
                     enabled = canReply && !ui.gone,
                     hint = when {

@@ -9,14 +9,17 @@ CREATE TABLE draft (
     -- The cursor (or selection) in text, so an image added after the photo picker (or after the
     -- app was killed meanwhile) goes where it was left; -1 when unknown (the end).
     sel_start INTEGER NOT NULL DEFAULT -1,
-    sel_end INTEGER NOT NULL DEFAULT -1
+    sel_end INTEGER NOT NULL DEFAULT -1,
+    -- JSON array of files uploaded (or uploading) to the session's folder, each with its inline
+    -- tag's id, name, type, size and, once done, its path; failed ones keep why.
+    files TEXT NOT NULL DEFAULT '[]'
 );
 
 draft:
 SELECT * FROM draft WHERE key = ?;
 
 saveDraft:
-INSERT OR REPLACE INTO draft(key, text, images, updated_at, sel_start, sel_end) VALUES (?, ?, ?, ?, ?, ?);
+INSERT OR REPLACE INTO draft(key, text, images, updated_at, sel_start, sel_end, files) VALUES (?, ?, ?, ?, ?, ?, ?);
 
 deleteDraft:
 DELETE FROM draft WHERE key = ?;

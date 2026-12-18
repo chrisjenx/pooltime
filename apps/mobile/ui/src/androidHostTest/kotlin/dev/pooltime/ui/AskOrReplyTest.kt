@@ -65,7 +65,7 @@ class AskOrReplyTest {
 
     @Composable
     private fun composer(showField: Boolean, top: @Composable () -> Unit) = Composer(
-        value = TextFieldValue(""), onValue = {}, suggestions = emptyList(), onPick = {}, images = emptyList(), onRemoveImage = {},
+        value = TextFieldValue(""), onValue = {}, suggestions = emptyList(), onPick = {},
         onAttach = {}, busy = false, enabled = true, hint = "Message", onSend = {}, top = top, showField = showField,
     )
 
