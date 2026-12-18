@@ -692,11 +692,19 @@ async fn a_pending_sign_in_expires_and_is_used_once() {
             scope: None,
         },
         expires_ms: 1_000,
+        replaces_url: Some("https://x.example/mcp".into()),
     };
     s.put_pending("st-1", &p, 0).unwrap();
     assert!(s.take_pending("st-1", 2_000).unwrap().is_none(), "expired");
     s.put_pending("st-2", &p, 0).unwrap();
-    assert!(s.take_pending("st-2", 500).unwrap().is_some());
+    assert_eq!(
+        s.take_pending("st-2", 500)
+            .unwrap()
+            .unwrap()
+            .replaces_url
+            .as_deref(),
+        Some("https://x.example/mcp")
+    );
     assert!(s.take_pending("st-2", 500).unwrap().is_none(), "used");
     let raw = std::fs::read(d.path().join(DB_FILE)).unwrap();
     assert!(
@@ -981,6 +989,7 @@ fn reserved_and_translated_ranges_are_refused() {
         "198.18.0.1",
         "198.19.255.1",
         "64:ff9b::a00:1",
+        "64:ff9b:1::a00:1",
         "2002:a00:1::1",
         "fec0::1",
     ] {
@@ -989,4 +998,60 @@ fn reserved_and_translated_ranges_are_refused() {
     for ip in ["198.20.0.1", "93.184.215.14", "2606:4700::1"] {
         assert!(allowed_ip(ip.parse().unwrap(), false), "{ip}");
     }
+}
+
+#[tokio::test]
+async fn a_sign_in_started_before_the_url_changed_does_not_complete() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    let base = f.base.lock().unwrap().clone();
+    // A machine signs the name in again at its URL...
+    let r = fx.start(&fx.machine, &format!("{base}/mcp")).await;
+    assert_eq!(r.status(), 200);
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    let link = reqwest::Url::parse(a["authorize_url"].as_str().unwrap()).unwrap();
+    let q: std::collections::HashMap<_, _> = link.query_pairs().into_owned().collect();
+    *f.challenge.lock().unwrap() = q["code_challenge"].clone();
+    // ...meanwhile an admin points it at another URL.
+    let b = fx.state.mcp.as_ref().unwrap();
+    let mut g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    g.url = format!("{base}/mcp?tenant=2");
+    b.store.save(&g).unwrap();
+    let r = fx
+        .call(
+            "GET",
+            &format!("{CALLBACK_PATH}?code=code-1&state={}", q["state"]),
+            None,
+            false,
+            &[],
+            None,
+        )
+        .await;
+    let page = String::from_utf8(text(r).await.to_vec()).unwrap();
+    assert!(page.contains("changed on the fleet server"), "{page}");
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(
+        g.url,
+        format!("{base}/mcp?tenant=2"),
+        "the admin's change stands"
+    );
+}
+
+#[test]
+fn a_db_from_before_replaces_url_is_upgraded() {
+    let d = tempfile::tempdir().unwrap();
+    let c = rusqlite::Connection::open(d.path().join(DB_FILE)).unwrap();
+    c.execute_batch(
+        "CREATE TABLE mcp_logins (state_hash TEXT PRIMARY KEY, profile TEXT NOT NULL,
+             name TEXT NOT NULL, url TEXT NOT NULL, verifier TEXT NOT NULL,
+             redirect_uri TEXT NOT NULL, client_id TEXT NOT NULL, client_secret TEXT,
+             auth_method TEXT NOT NULL, token_endpoint TEXT NOT NULL, resource TEXT NOT NULL,
+             scope TEXT, expires_ms INTEGER NOT NULL);",
+    )
+    .unwrap();
+    drop(c);
+    McpStore::open(d.path()).unwrap();
+    let s = McpStore::open(d.path()).unwrap();
+    assert!(s.take_pending("none", 0).unwrap().is_none());
 }

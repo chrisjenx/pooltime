@@ -123,6 +123,10 @@ struct Pending {
     redirect_uri: String,
     client: Client,
     expires_ms: u64,
+    /// The name's URL when the sign-in started (`None`: not brokered then). The callback
+    /// completes only if it is still that, so a sign-in started before an admin pointed the name
+    /// elsewhere (or signed it out) can't undo that.
+    replaces_url: Option<String>,
 }
 
 /// `mcp.db`. Cheap to clone; another process (`pooltime server mcp`) may use it at once.
@@ -179,9 +183,18 @@ impl McpStore {
                  token_endpoint TEXT NOT NULL,
                  resource TEXT NOT NULL,
                  scope TEXT,
-                 expires_ms INTEGER NOT NULL
+                 expires_ms INTEGER NOT NULL,
+                 replaces_url TEXT
              );",
         )?;
+        // Added after the first release of the table: pending sign-ins from before have none,
+        // so they complete only for a name that isn't brokered (else: sign in again).
+        if conn
+            .prepare("SELECT replaces_url FROM mcp_logins LIMIT 0")
+            .is_err()
+        {
+            conn.execute("ALTER TABLE mcp_logins ADD COLUMN replaces_url TEXT", [])?;
+        }
         Ok(McpStore {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -199,8 +212,9 @@ impl McpStore {
         )?;
         conn.execute(
             "INSERT INTO mcp_logins (state_hash, profile, name, url, verifier, redirect_uri,
-                 client_id, client_secret, auth_method, token_endpoint, resource, scope, expires_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 client_id, client_secret, auth_method, token_endpoint, resource, scope, expires_ms,
+                 replaces_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 crate::fleet::sync::sha256_hex(state.as_bytes()),
                 p.profile,
@@ -215,6 +229,7 @@ impl McpStore {
                 p.client.resource,
                 p.client.scope,
                 p.expires_ms as i64,
+                p.replaces_url,
             ],
         )?;
         Ok(())
@@ -229,7 +244,7 @@ impl McpStore {
         let p = tx
             .query_row(
                 "SELECT profile, name, url, verifier, redirect_uri, client_id, client_secret,
-                        auth_method, token_endpoint, resource, scope, expires_ms
+                        auth_method, token_endpoint, resource, scope, expires_ms, replaces_url
                  FROM mcp_logins WHERE state_hash = ?1",
                 params![hash],
                 |r| {
@@ -248,6 +263,7 @@ impl McpStore {
                             scope: r.get(10)?,
                         },
                         expires_ms: r.get::<_, i64>(11)? as u64,
+                        replaces_url: r.get(12)?,
                     })
                 },
             )
@@ -493,7 +509,8 @@ pub fn allowed_ip(ip: std::net::IpAddr, loopback: bool) -> bool {
                 || (seg & 0xffc0) == 0xfec0
                 // 6to4 and NAT64 embed an IPv4 address that may be a private one.
                 || seg == 0x2002
-                || segs[..6] == [0x64, 0xff9b, 0, 0, 0, 0])
+                || segs[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
+                || segs[..3] == [0x64, 0xff9b, 1])
         }
     }
 }
@@ -939,6 +956,10 @@ pub async fn start_login(
             q.append_pair("scope", s);
         }
     }
+    let (s, p, n) = (b.store.clone(), profile.to_owned(), name.to_owned());
+    let replaces_url = tokio::task::spawn_blocking(move || s.grant(&p, &n))
+        .await??
+        .map(|g| g.url);
     let pending = Pending {
         profile: profile.to_owned(),
         name: name.to_owned(),
@@ -947,6 +968,7 @@ pub async fn start_login(
         redirect_uri: redirect_uri.to_owned(),
         client,
         expires_ms,
+        replaces_url,
     };
     let s = b.store.clone();
     tokio::task::spawn_blocking(move || s.put_pending(&state, &pending, crate::util::now_ms()))
@@ -1004,6 +1026,7 @@ pub async fn finish_login(
             return Callback::Failed(format!("the token exchange failed ({c})"));
         }
     };
+    let replaces_url = pending.replaces_url.clone();
     let now = crate::util::now_ms();
     let g = Grant {
         profile: pending.profile.clone(),
@@ -1021,6 +1044,20 @@ pub async fn finish_login(
         Ok(h) => h,
         Err(e) => return Callback::Failed(format!("{e:#}")),
     };
+    // Under the lock: the name must still point where it did when this sign-in started.
+    let (s, p, n) = (b.store.clone(), g.profile.clone(), g.name.clone());
+    match tokio::task::spawn_blocking(move || s.grant(&p, &n)).await {
+        Ok(Ok(cur)) if cur.as_ref().map(|x| &x.url) == replaces_url.as_ref() => {}
+        Ok(Ok(_)) => {
+            tracing::warn!(profile = %g.profile, server = %g.name, "mcp broker: a sign-in finished after the server was changed or signed out on the fleet server; not saved");
+            return Callback::Failed(format!(
+                "{} was changed on the fleet server since this sign-in started: start it again",
+                g.name
+            ));
+        }
+        Ok(Err(e)) => return Callback::Failed(format!("{e:#}")),
+        Err(e) => return Callback::Failed(e.to_string()),
+    }
     b.set_backoff(&g.profile, &g.name, false);
     let s = b.store.clone();
     match tokio::task::spawn_blocking(move || s.save(&g)).await {
