@@ -915,16 +915,17 @@ fn spawn_assistant<F, Fut>(
     });
 }
 
-/// Make each PR number on screen an OSC 8 hyperlink by writing it again over itself (ratatui
-/// has no hyperlinks of its own); the cursor is left where the frame put it.
+/// Make each PR number and file reference on screen an OSC 8 hyperlink by writing it again over
+/// itself (ratatui has no hyperlinks of its own); the cursor is left where the frame put it.
 fn paint_links(links: &[ui::Link]) -> io::Result<()> {
-    use crossterm::style::{Print, ResetColor, SetForegroundColor};
+    use crossterm::style::{Attribute, Print, ResetColor, SetAttribute, SetForegroundColor};
     if links.is_empty() {
         return Ok(());
     }
     let mut out = io::stdout();
     crossterm::queue!(out, cursor::SavePosition)?;
-    // Only links [`ui::safe_url`] passed are listed: an agent's URL can't carry escapes here.
+    // Only links [`ui::safe_url`] passed and ones the view made ([`links::refs`]: percent-encoded,
+    // text without controls) are listed: an agent's URL can't carry escapes here.
     for l in links {
         crossterm::queue!(out, cursor::MoveTo(l.x, l.y))?;
         if let Some(ratatui::style::Color::Rgb(r, g, b)) = l.fg {
@@ -933,9 +934,13 @@ fn paint_links(links: &[ui::Link]) -> io::Result<()> {
                 SetForegroundColor(crossterm::style::Color::Rgb { r, g, b })
             )?;
         }
+        if l.bold {
+            crossterm::queue!(out, SetAttribute(Attribute::Bold))?;
+        }
         crossterm::queue!(
             out,
             Print(format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", l.url, l.text)),
+            SetAttribute(Attribute::Reset),
             ResetColor
         )?;
     }
@@ -1070,7 +1075,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         .links
         .as_ref()
         .filter(|_| !local)
-        .map(|base| links::base(base, &m.name, &s.info.session_id));
+        .map(|base| links::Target::remote(base, &m.name, &s.info.session_id, &s.info.cwd));
     relay::debug_log(&format!(
         "open {} on {} local={local}",
         s.info.job_id, m.name
@@ -1150,7 +1155,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         term.draw(|f| ui::render_opening(f, app, s, w))?;
         Ok(())
     };
-    let res = relay::attach(launch, &session, links.as_deref(), Some(&mut opening));
+    let res = relay::attach(launch, &session, links.as_ref(), Some(&mut opening));
     let back = Instant::now();
     // A session that ends at once could not be opened: say why instead of flashing back.
     let quick_exit = match &res {

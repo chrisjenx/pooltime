@@ -1,11 +1,14 @@
 //! Clickable files from remote sessions. A session shows paths on its own machine; while it is
-//! open, [`rewrite`] points its `file://` links and bare absolute file paths at a loopback server
-//! in the view ([`serve`]), which fetches the file through the fleet server and hands it to the
-//! browser. Any terminal opens an `http://` link, so no custom URL scheme is needed.
+//! open, [`Rewrite`] points its `file://` links, its links to relative paths and the file paths
+//! it prints (absolute, `~/…`, or relative to the session's folder, with an optional `:LINE`) at
+//! a loopback server in the view ([`serve`]), which fetches the file through the fleet server and
+//! hands it to the browser. Any terminal opens an `http://` link, so no custom URL scheme is
+//! needed. The peek box links the paths it shows the same way ([`refs`]).
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -16,25 +19,112 @@ use super::client::Client;
 const ST: &[u8] = b"\x1b\\";
 /// Where absolute paths a session shows usually start; anything else is left alone.
 const PATH_STARTS: &[&str] = &["/Users/", "/home/", "/tmp/", "/private/", "/var/", "/opt/"];
+/// What a relative name must end with to be taken for a file (`notes.md`, `src/app.rs:12`).
+/// Absolute paths take any short extension; a bare word with a dot is too often something else
+/// (`e.g.`, `example.com`, `v1.2`), so only these count.
+const NAMED_EXTS: &[&str] = &[
+    "html", "htm", "md", "markdown", "mdx", "txt", "log", "csv", "tsv", "json", "jsonl", "yaml",
+    "yml", "toml", "xml", "ini", "cfg", "conf", "rs", "go", "py", "rb", "js", "mjs", "cjs", "ts",
+    "tsx", "jsx", "java", "kt", "kts", "swift", "c", "h", "cc", "cpp", "hpp", "cs", "php", "sh",
+    "bash", "zsh", "fish", "sql", "graphql", "proto", "css", "scss", "sass", "less", "vue",
+    "svelte", "astro", "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "pdf", "mp4", "mov",
+    "webm", "mp3", "wav", "lock", "gradle", "tf", "dart", "ex", "exs", "erl", "hs", "lua", "patch",
+    "diff", "ipynb", "plist",
+];
+/// Longest unfinished word [`tail_len`] holds back for the next read.
+const TAIL_MAX: usize = 1024;
+
+/// Where a session's file references point.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Target {
+    /// The view's link server for the session's machine and the session ([`base`]); none for a
+    /// session on the view's own machine, whose links are plain `file://` ones.
+    pub base: Option<String>,
+    /// The session's folder, which relative paths are joined to; empty leaves them alone.
+    pub cwd: String,
+}
+
+impl Target {
+    /// A session on another machine: links go to the view's server (`served`, [`serve`]'s base).
+    pub fn remote(served: &str, machine: &str, session: &str, cwd: &str) -> Target {
+        Target {
+            base: Some(base(served, machine, session)),
+            cwd: cwd.to_owned(),
+        }
+    }
+
+    /// A session on the view's own machine.
+    pub fn local(cwd: &str) -> Target {
+        Target {
+            base: None,
+            cwd: cwd.to_owned(),
+        }
+    }
+
+    /// The link to `path` (absolute, or `~/…` for the session machine's home), at `line`.
+    fn url(&self, path: &[u8], line: Option<u32>) -> Option<String> {
+        match &self.base {
+            Some(base) => {
+                let mut url = base.clone();
+                if !path.starts_with(b"/") {
+                    url.push('/');
+                }
+                url.push_str(&String::from_utf8_lossy(&encode(path)));
+                if let Some(n) = line {
+                    url.push_str(&format!("?line={n}#L{n}"));
+                }
+                Some(url)
+            }
+            None => {
+                let path = match path.strip_prefix(b"~/") {
+                    Some(rest) => {
+                        let home = std::env::var("HOME").ok().filter(|h| h.starts_with('/'))?;
+                        [home.trim_end_matches('/').as_bytes(), b"/", rest].concat()
+                    }
+                    None => path.to_vec(),
+                };
+                Some(format!(
+                    "file://{}",
+                    String::from_utf8_lossy(&encode(&path))
+                ))
+            }
+        }
+    }
+}
 
 /// Serve fetched files on `127.0.0.1` until the runtime ends. Returns the links' base,
 /// `http://127.0.0.1:<port>/<token>`; a link is `<base>/<machine>/<session><absolute path>`
 /// ([`base`]), the session being the one shown (`-` for none), whose transcript's references the
-/// agent opens too.
+/// agent opens too. `?line=N` shows a text file with numbered lines, at line N. The token is new
+/// each run and only requests naming `127.0.0.1:<port>` as their host are answered, so other
+/// users, web pages and names rebound to the loopback address can't read through it.
 pub async fn serve(client: Client) -> std::io::Result<String> {
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
     let port = listener.local_addr()?.port();
     let token = crate::util::random_hex(16);
+    let host = format!("127.0.0.1:{port}");
     let app = Router::new()
         .route(
             &format!("/{token}/{{machine}}/{{session}}/{{*path}}"),
             get(fetch),
         )
-        .with_state((client, token.clone()));
+        .with_state(Served {
+            client,
+            token: token.clone(),
+            host: host.clone(),
+        });
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    Ok(format!("http://127.0.0.1:{port}/{token}"))
+    Ok(format!("http://{host}/{token}"))
+}
+
+#[derive(Clone)]
+struct Served {
+    client: Client,
+    token: String,
+    /// `127.0.0.1:<port>`, the only `Host` answered.
+    host: String,
 }
 
 /// The links' base for `session` on `machine` ([`serve`]'s base given).
@@ -48,36 +138,59 @@ pub fn base(served: &str, machine: &str, session: &str) -> String {
 }
 
 async fn fetch(
-    State((client, token)): State<(Client, String)>,
+    State(served): State<Served>,
     headers: HeaderMap,
     Path((machine, session, path)): Path<(String, String, String)>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     // A page served under another name (DNS rebinding) cannot read these.
-    let host = headers
-        .get("host")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    if !host.starts_with("127.0.0.1:") {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    if host != Some(served.host.as_str()) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let path = format!("/{path}");
+    // `~/…` is the machine's home; anything else is absolute.
+    let path = if path.starts_with("~/") {
+        path
+    } else {
+        format!("/{path}")
+    };
+    let line = query
+        .get("line")
+        .and_then(|l| l.parse::<u32>().ok())
+        .filter(|n| *n > 0);
     let sid = Some(session.as_str()).filter(|s| *s != "-");
-    match client.file(&machine, &path, sid).await {
+    match served.client.file(&machine, &path, sid).await {
         // Found elsewhere (a name the session wrote in another folder): shown from where it is,
         // so a page's relative links resolve there.
         Ok((_, Some(at))) if at != path && at.starts_with('/') => {
-            let to = format!(
-                "/{token}/{}/{}{}",
+            let mut to = format!(
+                "/{}/{}/{}{}",
+                served.token,
                 crate::cli::client::seg(&machine),
                 crate::cli::client::seg(&session),
                 String::from_utf8_lossy(&encode(at.as_bytes()))
             );
+            if let Some(n) = line {
+                to.push_str(&format!("?line={n}"));
+            }
             match HeaderValue::from_str(&to) {
-                Ok(v) => (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, v)]).into_response(),
+                Ok(v) => (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    file_headers("text/plain; charset=utf-8"),
+                    [(header::LOCATION, v)],
+                )
+                    .into_response(),
                 Err(_) => StatusCode::NOT_FOUND.into_response(),
             }
         }
-        Ok((bytes, _)) => (file_headers(content_type(&path, &bytes)), bytes).into_response(),
+        Ok((bytes, _)) => match (content_type(&path, &bytes), line) {
+            ("text/plain; charset=utf-8", Some(n)) => (
+                file_headers("text/html; charset=utf-8"),
+                numbered(&path, &String::from_utf8_lossy(&bytes), n),
+            )
+                .into_response(),
+            (ct, _) => (file_headers(ct), bytes).into_response(),
+        },
         Err(e) => (
             StatusCode::NOT_FOUND,
             file_headers("text/plain; charset=utf-8"),
@@ -91,7 +204,8 @@ async fn fetch(
 /// must not run as it (its scripts could read other machines' files): `sandbox` gives HTML and
 /// SVG an opaque origin without scripts, and `nosniff` keeps text from being taken for HTML.
 /// PDFs are left unsandboxed because browsers refuse to show them so; their viewer runs in its
-/// own origin, not this one.
+/// own origin, not this one. No referrer leaves with a link a page follows (the URL holds the
+/// token), and nothing is cached.
 fn file_headers(content_type: &'static str) -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -99,6 +213,11 @@ fn file_headers(content_type: &'static str) -> HeaderMap {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if content_type != "application/pdf" {
         h.insert(
             header::CONTENT_SECURITY_POLICY,
@@ -106,6 +225,47 @@ fn file_headers(content_type: &'static str) -> HeaderMap {
         );
     }
     h
+}
+
+/// A text file as a page of numbered lines, each with an anchor (`#L12`) and the one at `line`
+/// marked, so a link to `notes.md:12` opens at line 12.
+fn numbered(path: &str, text: &str, line: u32) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let mut page = format!(
+        "<!doctype html><meta charset=utf-8><title>{}:{line}</title><style>\
+         body{{margin:0;font:13px/1.45 ui-monospace,Menlo,monospace}}\
+         table{{border-collapse:collapse;width:100%}}\
+         td{{padding:0 .8em;vertical-align:top;white-space:pre-wrap}}\
+         td:first-child{{width:1%;color:#888;text-align:right;user-select:none}}\
+         tr:target,tr.at{{background:#fff3b0}}\
+         @media(prefers-color-scheme:dark){{body{{background:#1e1e1e;color:#ddd}}\
+         tr:target,tr.at{{background:#4a4520}}}}</style><table>",
+        html_escape(name)
+    );
+    for (i, l) in text.lines().enumerate() {
+        let n = i + 1;
+        let at = if n == line as usize { " class=at" } else { "" };
+        page.push_str(&format!(
+            "<tr id=L{n}{at}><td>{n}</td><td>{}</td></tr>",
+            html_escape(l)
+        ));
+    }
+    page.push_str("</table>");
+    page
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn content_type(path: &str, bytes: &[u8]) -> &'static str {
@@ -128,60 +288,123 @@ fn content_type(path: &str, bytes: &[u8]) -> &'static str {
     }
 }
 
-/// `out` with its `file://` hyperlinks and bare absolute file paths pointed at `base` (the link
-/// base plus the machine). Escape sequences and the text of existing links stay as they are; a
-/// sequence or path split across two reads is left alone.
-pub fn rewrite(out: &[u8], base: &str) -> Vec<u8> {
-    let mut res = Vec::with_capacity(out.len());
-    let mut in_link = false;
-    // Just past an escape sequence (a colour change before a path, say).
-    let mut after_escape = false;
+/// A session's output on its way to the terminal, its file references pointed at a [`Target`]:
+/// `file://` hyperlinks and hyperlinks to relative or absolute paths are pointed at it, and file
+/// paths in the text become hyperlinks to it. Escape sequences other than those links, and the
+/// text of existing links, stay as they are. Whether a link is open carries over from one read
+/// to the next; a caller holds back an unfinished escape sequence and the word at the end of a
+/// read ([`tail_len`]), so neither is cut in two.
+pub struct Rewrite {
+    target: Target,
+    in_link: bool,
+}
+
+impl Rewrite {
+    pub fn new(target: Target) -> Rewrite {
+        Rewrite {
+            target,
+            in_link: false,
+        }
+    }
+
+    pub fn apply(&mut self, out: &[u8]) -> Vec<u8> {
+        let mut res = Vec::with_capacity(out.len());
+        // Just past an escape sequence (a colour change or a cursor move before a path, say).
+        let mut after_escape = false;
+        let mut i = 0;
+        while i < out.len() {
+            if out[i] == 0x1b {
+                let end = escape_end(out, i);
+                let seq = &out[i..end];
+                match osc8_uri(seq) {
+                    Some(uri) => {
+                        self.in_link = !uri.is_empty();
+                        let url = link_path(uri, &self.target.cwd)
+                            .and_then(|(path, line)| self.target.url(&path, line));
+                        match url {
+                            Some(url) => {
+                                let t = terminator_len(seq);
+                                res.extend_from_slice(&seq[..seq.len() - uri.len() - t]);
+                                res.extend_from_slice(url.as_bytes());
+                                res.extend_from_slice(&seq[seq.len() - t..]);
+                            }
+                            None => res.extend_from_slice(seq),
+                        }
+                    }
+                    None => res.extend_from_slice(seq),
+                }
+                i = end;
+                after_escape = true;
+                continue;
+            }
+            if !self.in_link && starts_ref(out, i, after_escape) {
+                let found = file_ref(&out[i..], &self.target.cwd)
+                    .and_then(|f| Some((self.target.url(&f.path, f.line)?, f.len)));
+                if let Some((url, len)) = found {
+                    res.extend_from_slice(b"\x1b]8;;");
+                    res.extend_from_slice(url.as_bytes());
+                    res.extend_from_slice(ST);
+                    res.extend_from_slice(&out[i..i + len]);
+                    res.extend_from_slice(b"\x1b]8;;");
+                    res.extend_from_slice(ST);
+                    i += len;
+                    after_escape = false;
+                    continue;
+                }
+            }
+            res.push(out[i]);
+            i += 1;
+            after_escape = false;
+        }
+        res
+    }
+}
+
+/// The file references in `text` (plain, no escapes) as (byte offset, length, link), for the
+/// view's own panes.
+pub fn refs(text: &str, target: &Target) -> Vec<(usize, usize, String)> {
+    let b = text.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if starts_ref(b, i, false) {
+            if let Some(f) = file_ref(&b[i..], &target.cwd) {
+                let shown = text.get(i..i + f.len).unwrap_or("");
+                if !shown.is_empty() && !shown.chars().any(char::is_control) {
+                    if let Some(url) = target.url(&f.path, f.line) {
+                        found.push((i, f.len, url));
+                        i += f.len;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Length of the word at the end of `out` that a reference could still be growing into (the
+/// next read may finish `/Users/me/no` as `/Users/me/notes.md`): from the last space, quote,
+/// bracket or escape sequence to the end. 0 when there is none, or it is too long to hold back.
+pub fn tail_len(out: &[u8]) -> usize {
+    let mut start = 0;
     let mut i = 0;
     while i < out.len() {
         if out[i] == 0x1b {
-            let end = escape_end(out, i);
-            let seq = &out[i..end];
-            match osc8_uri(seq) {
-                Some(uri) => {
-                    in_link = !uri.is_empty();
-                    match uri.strip_prefix(b"file://") {
-                        Some(rest) => {
-                            let path = &rest[rest.iter().position(|&b| b == b'/').unwrap_or(0)..];
-                            let params_end = seq.len() - uri.len() - terminator_len(seq);
-                            res.extend_from_slice(&seq[..params_end]);
-                            res.extend_from_slice(base.as_bytes());
-                            res.extend_from_slice(path);
-                            res.extend_from_slice(&seq[seq.len() - terminator_len(seq)..]);
-                        }
-                        None => res.extend_from_slice(seq),
-                    }
-                }
-                None => res.extend_from_slice(seq),
-            }
-            i = end;
-            after_escape = true;
+            i = escape_end(out, i);
+            start = i;
             continue;
         }
-        if !in_link && out[i] == b'/' && starts_path(out, i, after_escape) {
-            if let Some(len) = path_len(&out[i..]) {
-                let path = &out[i..i + len];
-                res.extend_from_slice(b"\x1b]8;;");
-                res.extend_from_slice(base.as_bytes());
-                res.extend_from_slice(&encode(path));
-                res.extend_from_slice(ST);
-                res.extend_from_slice(path);
-                res.extend_from_slice(b"\x1b]8;;");
-                res.extend_from_slice(ST);
-                i += len;
-                after_escape = false;
-                continue;
-            }
+        if is_stop(out[i]) {
+            start = i + 1;
         }
-        res.push(out[i]);
         i += 1;
-        after_escape = false;
     }
-    res
+    match out.len() - start {
+        n if n > TAIL_MAX => 0,
+        n => n,
+    }
 }
 
 /// End (exclusive) of the escape sequence at `i`: CSI to its final byte, OSC/DCS to BEL or ST,
@@ -232,40 +455,194 @@ fn osc8_uri(seq: &[u8]) -> Option<&[u8]> {
     Some(&body[semi + 1..])
 }
 
-fn starts_path(out: &[u8], i: usize, after_escape: bool) -> bool {
+/// The file a hyperlink's URI names, decoded, and its line (`#L12`): a `file://` URI, an
+/// absolute or `~/…` path, or a path relative to `cwd` (Claude Code links a markdown link to
+/// `docs/x.md` so). None for any other scheme.
+fn link_path(uri: &[u8], cwd: &str) -> Option<(Vec<u8>, Option<u32>)> {
+    let cut = uri
+        .iter()
+        .position(|&b| b == b'#' || b == b'?')
+        .unwrap_or(uri.len());
+    let line = uri
+        .get(cut..)
+        .and_then(|f| f.strip_prefix(b"#L"))
+        .and_then(|n| std::str::from_utf8(n).ok()?.parse().ok());
+    let (body, line) = (&uri[..cut], line);
+    let path = if let Some(rest) = body.strip_prefix(b"file://") {
+        decode(&rest[rest.iter().position(|&b| b == b'/')?..])?
+    } else if has_scheme(body) || body.starts_with(b"//") || body.is_empty() {
+        return None;
+    } else if body.starts_with(b"/") || body.starts_with(b"~/") {
+        decode(body)?
+    } else if cwd.starts_with('/') {
+        [cwd.as_bytes(), b"/", &decode(body)?].concat()
+    } else {
+        return None;
+    };
+    Some((normalize(&path), line))
+}
+
+/// Whether `uri` starts with a scheme (`https:`, `mailto:`).
+fn has_scheme(uri: &[u8]) -> bool {
+    match uri.iter().position(|&b| b == b':') {
+        Some(c) => {
+            c > 0
+                && uri[0].is_ascii_alphabetic()
+                && uri[..c]
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        }
+        None => false,
+    }
+}
+
+fn decode(s: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'%' {
+            let hex = std::str::from_utf8(s.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// `path` with `.` and `..` worked out (never above `/` or `~`) and doubled slashes dropped.
+fn normalize(path: &[u8]) -> Vec<u8> {
+    let (root, rest): (&[u8], &[u8]) = match path.strip_prefix(b"~/") {
+        Some(rest) => (b"~", rest),
+        None => (b"", path),
+    };
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in rest.split(|&b| b == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    let mut out = root.to_vec();
+    for p in parts {
+        out.push(b'/');
+        out.extend_from_slice(p);
+    }
+    if out.is_empty() {
+        out.push(b'/');
+    }
+    out
+}
+
+/// Bytes a file reference in text never holds: whitespace, quotes, brackets and controls.
+fn is_stop(b: u8) -> bool {
+    b <= b' '
+        || matches!(
+            b,
+            b'"' | b'\'' | b'`' | b'<' | b'>' | b'(' | b')' | b'[' | b']' | 0x7f
+        )
+}
+
+/// Whether a reference may start at `i`: at a word's start, and looking like a path.
+fn starts_ref(out: &[u8], i: usize, after_escape: bool) -> bool {
     let before_ok = i == 0
         || after_escape
         || matches!(
             out[i - 1],
             b' ' | b'\t' | b'(' | b'[' | b'`' | b'"' | b'\'' | b'\n' | b'\r' | b':' | b'='
         );
+    let s = &out[i..];
     before_ok
-        && PATH_STARTS
-            .iter()
-            .any(|p| out[i..].starts_with(p.as_bytes()))
+        && (PATH_STARTS.iter().any(|p| s.starts_with(p.as_bytes()))
+            || s.starts_with(b"~/")
+            || s[0].is_ascii_alphanumeric()
+            || matches!(s[0], b'.' | b'_'))
 }
 
-/// Length of the file path at the start of `s`: up to whitespace, a quote, a bracket or an
-/// escape, minus trailing punctuation, and only when its last part has an extension.
-fn path_len(s: &[u8]) -> Option<usize> {
-    let mut len = s
-        .iter()
-        .position(|&b| {
-            b <= b' '
-                || matches!(
-                    b,
-                    b'"' | b'\'' | b'`' | b'<' | b'>' | b'(' | b')' | b'[' | b']' | 0x7f
-                )
-        })
-        .unwrap_or(s.len());
+/// A file reference found in text.
+#[derive(Debug, PartialEq)]
+struct Found {
+    /// Its length in the text, `:LINE` included.
+    len: usize,
+    /// The file: absolute, or `~/…`.
+    path: Vec<u8>,
+    line: Option<u32>,
+}
+
+/// The file reference at the start of `s`: up to a space, quote, bracket or escape, minus
+/// trailing punctuation, with an optional `:LINE`, `:LINE:COL` or `:LINE-LINE`. An absolute
+/// (under [`PATH_STARTS`]) or `~/…` path needs a short extension; a relative one, joined to
+/// `cwd`, one of [`NAMED_EXTS`], and no scheme or `:` in it.
+fn file_ref(s: &[u8], cwd: &str) -> Option<Found> {
+    let end = s.iter().position(|&b| is_stop(b)).unwrap_or(s.len());
+    let token = &s[..end];
+    if token.windows(3).any(|w| w == b"://") {
+        return None;
+    }
+    let mut len = end;
     while len > 0 && matches!(s[len - 1], b'.' | b',' | b':' | b';' | b'!' | b'?') {
         len -= 1;
     }
-    let name = &s[s[..len].iter().rposition(|&b| b == b'/')? + 1..len];
+    let (plen, line) = line_suffix(&s[..len]);
+    let p = &s[..plen];
+    let absolute = p.starts_with(b"/") || p.starts_with(b"~/");
+    if absolute && p.starts_with(b"/") && !PATH_STARTS.iter().any(|x| p.starts_with(x.as_bytes())) {
+        return None;
+    }
+    let name = &p[p.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1)..];
     let dot = name.iter().rposition(|&b| b == b'.')?;
     let ext = &name[dot + 1..];
-    (dot > 0 && (1..=8).contains(&ext.len()) && ext.iter().all(u8::is_ascii_alphanumeric))
-        .then_some(len)
+    let ext_ok = dot > 0
+        && (1..=8).contains(&ext.len())
+        && ext.iter().all(u8::is_ascii_alphanumeric)
+        && (absolute
+            || NAMED_EXTS
+                .iter()
+                .any(|e| e.as_bytes().eq_ignore_ascii_case(ext)));
+    if !ext_ok {
+        return None;
+    }
+    let path = if absolute {
+        p.to_vec()
+    } else {
+        if !cwd.starts_with('/') || p.contains(&b':') || p.contains(&b'%') {
+            return None;
+        }
+        [cwd.as_bytes(), b"/", p].concat()
+    };
+    Some(Found {
+        len,
+        path: normalize(&path),
+        line,
+    })
+}
+
+/// Where `t`'s `:LINE` (`:12`, `:12:5`, `:12-20`) starts in its last part, and the line.
+fn line_suffix(t: &[u8]) -> (usize, Option<u32>) {
+    let name_at = t.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    let Some(colon) = t[name_at..].iter().position(|&b| b == b':') else {
+        return (t.len(), None);
+    };
+    let colon = name_at + colon;
+    let rest = &t[colon + 1..];
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    let tail = &rest[digits..];
+    let tail_ok = tail.is_empty()
+        || (matches!(tail[0], b':' | b'-')
+            && tail.len() > 1
+            && tail[1..].iter().all(u8::is_ascii_digit));
+    match std::str::from_utf8(&rest[..digits])
+        .ok()
+        .and_then(|n| n.parse().ok())
+    {
+        Some(n) if tail_ok && (1..=7).contains(&digits) => (colon, Some(n)),
+        _ => (t.len(), None),
+    }
 }
 
 /// Percent-encode a path for a URL, keeping `/` and unreserved characters.
@@ -285,14 +662,25 @@ fn encode(path: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    const BASE: &str = "http://127.0.0.1:9/t/mini";
+    const BASE: &str = "http://127.0.0.1:9/t/mini/s-1";
+
+    fn target() -> Target {
+        Target {
+            base: Some(BASE.into()),
+            cwd: "/Users/me/app".into(),
+        }
+    }
 
     fn rw(s: &str) -> String {
-        String::from_utf8(rewrite(s.as_bytes(), BASE)).unwrap()
+        String::from_utf8(Rewrite::new(target()).apply(s.as_bytes())).unwrap()
     }
 
     fn link(uri: &str, text: &str) -> String {
         format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\")
+    }
+
+    fn at(path: &str) -> String {
+        format!("{BASE}{path}")
     }
 
     #[test]
@@ -305,23 +693,66 @@ mod tests {
             base("http://127.0.0.1:9/t", "mini", ""),
             "http://127.0.0.1:9/t/mini/-"
         );
+        assert_eq!(
+            Target::remote("http://127.0.0.1:9/t", "mini", "s-1", "/w"),
+            Target {
+                base: Some(at("")),
+                cwd: "/w".into()
+            }
+        );
     }
 
     #[test]
     fn file_hyperlinks_point_at_the_view() {
         assert_eq!(
             rw(&link("file:///Users/me/app/shot%201.png", "shot")),
-            link(
-                "http://127.0.0.1:9/t/mini/Users/me/app/shot%201.png",
-                "shot"
-            )
+            link(&at("/Users/me/app/shot%201.png"), "shot")
         );
         assert_eq!(
             rw("\x1b]8;id=1;file://mini.lan/tmp/a.html\x07x\x1b]8;;\x07"),
-            "\x1b]8;id=1;http://127.0.0.1:9/t/mini/tmp/a.html\x07x\x1b]8;;\x07"
+            format!("\x1b]8;id=1;{}\x07x\x1b]8;;\x07", at("/tmp/a.html"))
         );
         let web = link("https://example.com/Users/x.png", "/Users/me/a.png");
         assert_eq!(rw(&web), web, "other links and their text are kept");
+        for other in [
+            "mailto:me@example.com",
+            "#top",
+            "//cdn.example.com/x.js",
+            "",
+        ] {
+            let l = link(other, "x");
+            assert_eq!(rw(&l), l, "{other:?}");
+        }
+    }
+
+    /// Claude Code links a markdown link's target as written: `[summary](docs/summary.md)`.
+    #[test]
+    fn hyperlinks_to_relative_paths_are_joined_to_the_sessions_folder() {
+        assert_eq!(
+            rw("\x1b]8;id=7;docs/summary.md\x07summary\x1b]8;;\x07"),
+            format!(
+                "\x1b]8;id=7;{}\x07summary\x1b]8;;\x07",
+                at("/Users/me/app/docs/summary.md")
+            )
+        );
+        assert_eq!(
+            rw(&link("../other/a%20b.md#L3", "a")),
+            link(&at("/Users/me/other/a%20b.md?line=3#L3"), "a")
+        );
+        assert_eq!(
+            rw(&link("~/notes/x.md", "x")),
+            link(&at("/~/notes/x.md"), "x")
+        );
+        let none = Target {
+            base: Some(BASE.into()),
+            cwd: String::new(),
+        };
+        let l = link("docs/summary.md", "s");
+        assert_eq!(
+            String::from_utf8(Rewrite::new(none).apply(l.as_bytes())).unwrap(),
+            l,
+            "without a folder a relative link is left alone"
+        );
     }
 
     #[test]
@@ -331,40 +762,178 @@ mod tests {
             format!(
                 "saved to {}.",
                 link(
-                    "http://127.0.0.1:9/t/mini/Users/me/app/build/mock.png",
+                    &at("/Users/me/app/build/mock.png"),
                     "/Users/me/app/build/mock.png"
                 )
             )
         );
         assert_eq!(
-            rw("(`/tmp/r e.txt`)"),
-            format!("(`{} e.txt`)", "/tmp/r"),
-            "a path ends at a space; one without an extension is left alone"
-        );
-        assert_eq!(
-            rw("see /tmp/a b.log"),
-            "see /tmp/a b.log",
+            rw("see /tmp/a b.xyz"),
+            "see /tmp/a b.xyz",
             "a path without an extension before the space is left alone"
         );
         assert_eq!(
-            rw("dir /Users/me/app/ and a/Users/x.png"),
-            "dir /Users/me/app/ and a/Users/x.png"
+            rw("dir /Users/me/app/ and a/Users/x.xyz"),
+            "dir /Users/me/app/ and a/Users/x.xyz"
+        );
+        assert_eq!(
+            rw("at /etc/hosts.txt and ~/x/n.md"),
+            format!(
+                "at /etc/hosts.txt and {}",
+                link(&at("/~/x/n.md"), "~/x/n.md")
+            ),
+            "only usual absolute starts; `~/` is the machine's home"
+        );
+    }
+
+    #[test]
+    fn relative_file_names_join_the_sessions_folder_with_their_line() {
+        // As Claude Code draws them: words placed with cursor moves, a name after `(`.
+        assert_eq!(
+            rw("\x1b[1mWrite\x1b[22m(profile-compare.html)"),
+            format!(
+                "\x1b[1mWrite\x1b[22m({})",
+                link(
+                    &at("/Users/me/app/profile-compare.html"),
+                    "profile-compare.html"
+                )
+            )
+        );
+        assert_eq!(
+            rw("to\x1b[24G\x1b[1mdocs/summary.md\x1b[89G"),
+            format!(
+                "to\x1b[24G\x1b[1m{}\x1b[89G",
+                link(&at("/Users/me/app/docs/summary.md"), "docs/summary.md")
+            )
+        );
+        assert_eq!(
+            rw("see docs/notes.md:2, then ./a/../src/app.rs:10:4."),
+            format!(
+                "see {}, then {}.",
+                link(
+                    &at("/Users/me/app/docs/notes.md?line=2#L2"),
+                    "docs/notes.md:2"
+                ),
+                link(
+                    &at("/Users/me/app/src/app.rs?line=10#L10"),
+                    "./a/../src/app.rs:10:4"
+                )
+            )
+        );
+        for prose in [
+            "e.g. this",
+            "see example.com today",
+            "version v1.16.1",
+            "user@example.com",
+            "https://example.com/a.html",
+            "a.b.q",
+            ".env",
+            "scp host:notes.txt",
+            "word.md.",
+        ] {
+            let out = rw(prose);
+            if prose == "word.md." || prose == "scp host:notes.txt" {
+                assert!(out.contains("\x1b]8;;"), "{prose:?}: {out:?}");
+            } else {
+                assert_eq!(out, prose, "{prose:?}");
+            }
+        }
+        assert_eq!(
+            rw("mid-word x/y.md"),
+            format!("mid-word {}", link(&at("/Users/me/app/x/y.md"), "x/y.md"))
         );
     }
 
     #[test]
     fn escape_sequences_are_never_touched() {
-        let s = "\x1b[38;5;2m/Users/me/x.png\x1b[0m \x1b]0;/Users/me/t.txt\x07";
+        let s = "\x1b[38;5;2m/Users/me/x.png\x1b[0m \x1b]0;/Users/me/t.txt notes.md\x07";
         let out = rw(s);
-        assert!(out.starts_with("\x1b[38;5;2m\x1b]8;;http://127.0.0.1:9/t/mini/Users/me/x.png"));
+        assert!(out.starts_with(&format!("\x1b[38;5;2m\x1b]8;;{}", at("/Users/me/x.png"))));
         assert!(
-            out.ends_with("\x1b[0m \x1b]0;/Users/me/t.txt\x07"),
+            out.ends_with("\x1b[0m \x1b]0;/Users/me/t.txt notes.md\x07"),
             "{out:?}"
         );
     }
 
     #[test]
-    fn served_files_are_sandboxed_and_never_sniffed() {
+    fn text_inside_a_link_stays_plain_across_reads() {
+        let mut r = Rewrite::new(target());
+        let a = r.apply(b"\x1b]8;;https://example.com\x1b\\see ");
+        let b = r.apply(b"notes.md\x1b]8;;\x1b\\ then notes.md");
+        let (a, b) = (String::from_utf8(a).unwrap(), String::from_utf8(b).unwrap());
+        assert_eq!(a, "\x1b]8;;https://example.com\x1b\\see ");
+        assert_eq!(
+            b,
+            format!(
+                "notes.md\x1b]8;;\x1b\\ then {}",
+                link(&at("/Users/me/app/notes.md"), "notes.md")
+            )
+        );
+    }
+
+    /// A read can end anywhere; what is held back ([`tail_len`]) and put in front of the next
+    /// read gives the same output as one read, for every split.
+    #[test]
+    fn a_reference_or_sequence_split_between_reads_is_rewritten_whole() {
+        let whole = "\x1b[1mWrote\x1b[22m to /Users/me/app/out/compare.html and \
+                     \x1b]8;id=3;docs/x.md\x07x\x1b]8;;\x07 (docs/notes.md:12)\r\n";
+        let one = rw(whole);
+        assert!(one.contains(&at("/Users/me/app/out/compare.html")));
+        assert!(one.contains(&at("/Users/me/app/docs/x.md")));
+        assert!(one.contains(&at("/Users/me/app/docs/notes.md?line=12#L12")));
+        let b = whole.as_bytes();
+        for cut in 0..=b.len() {
+            let mut r = Rewrite::new(target());
+            let mut shown = Vec::new();
+            let mut carry = Vec::new();
+            for part in [&b[..cut], &b[cut..]] {
+                let mut buf = std::mem::take(&mut carry);
+                buf.extend_from_slice(part);
+                // The relay holds back an unfinished escape sequence, else the last word.
+                let keep = match buf.len() - super::super::escapes::whole_len(&buf) {
+                    0 => tail_len(&buf),
+                    n => n,
+                };
+                carry = buf.split_off(buf.len() - keep);
+                shown.extend(r.apply(&buf));
+            }
+            shown.extend(r.apply(&carry));
+            assert_eq!(String::from_utf8(shown).unwrap(), one, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn the_tail_held_back_is_the_last_word_only() {
+        assert_eq!(tail_len(b"see /Users/me/no"), "/Users/me/no".len());
+        assert_eq!(tail_len(b"done\r\n"), 0);
+        assert_eq!(tail_len(b"x\x1b[1m"), 0, "never part of an escape sequence");
+        assert_eq!(tail_len(b"\x1b[1mab"), 2);
+        assert_eq!(tail_len(&[b'a'; TAIL_MAX + 1]), 0, "too long to hold");
+    }
+
+    #[test]
+    fn the_peek_box_finds_references_in_plain_text() {
+        let t = target();
+        let text = "wrote profile-compare.html and /tmp/x.png";
+        let r = refs(text, &t);
+        assert_eq!(
+            r,
+            vec![
+                (6, 20, at("/Users/me/app/profile-compare.html")),
+                (31, 10, at("/tmp/x.png")),
+            ]
+        );
+        let local = Target::local("/Users/me/app");
+        assert_eq!(refs("see docs/a b.xyz", &local), vec![]);
+        assert_eq!(
+            refs("see docs/a%b.md and x.md", &local),
+            vec![(20, 4, "file:///Users/me/app/x.md".into())],
+            "a local session's links are file:// ones"
+        );
+    }
+
+    #[test]
+    fn served_files_are_sandboxed_never_sniffed_and_send_no_referrer() {
         for ct in [
             "text/html; charset=utf-8",
             "image/svg+xml",
@@ -374,10 +943,23 @@ mod tests {
             assert_eq!(h[header::CONTENT_TYPE], ct);
             assert_eq!(h[header::CONTENT_SECURITY_POLICY], "sandbox", "{ct}");
             assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
+            assert_eq!(h[header::CACHE_CONTROL], "no-store");
         }
         let pdf = file_headers("application/pdf");
         assert!(pdf.get(header::CONTENT_SECURITY_POLICY).is_none());
         assert_eq!(pdf[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    #[test]
+    fn a_text_file_with_a_line_is_a_page_of_numbered_lines() {
+        let page = numbered("/a/notes.md", "one\n<two> & \"x\"\nthree", 2);
+        assert!(page.contains("<title>notes.md:2</title>"), "{page}");
+        assert!(page.contains("<tr id=L1><td>1</td><td>one</td></tr>"));
+        assert!(page.contains(
+            "<tr id=L2 class=at><td>2</td><td>&lt;two&gt; &amp; &quot;x&quot;</td></tr>"
+        ));
+        assert!(!page.contains("<script"));
     }
 
     #[test]
@@ -392,5 +974,12 @@ mod tests {
             content_type("/a/b.bin", &[0xff, 0xfe]),
             "application/octet-stream"
         );
+    }
+
+    #[test]
+    fn paths_normalize_without_climbing_above_their_root() {
+        assert_eq!(normalize(b"/a/./b/../c//d.md"), b"/a/c/d.md");
+        assert_eq!(normalize(b"/../../x"), b"/x");
+        assert_eq!(normalize(b"~/../x.md"), b"~/x.md");
     }
 }

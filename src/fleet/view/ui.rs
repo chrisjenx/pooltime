@@ -308,6 +308,7 @@ pub struct Link {
     pub text: String,
     pub url: String,
     pub fg: Option<Color>,
+    pub bold: bool,
 }
 
 /// Whether a PR link from an agent may be shown and opened: a plain web link only. Anything else
@@ -316,6 +317,35 @@ pub struct Link {
 pub fn safe_url(url: &str) -> bool {
     (url.starts_with("https://") || url.starts_with("http://"))
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// The files `line` names, as links, the line being drawn at `x`, `y`.
+fn file_links(line: &Line, target: &super::links::Target, x: u16, y: u16) -> Vec<Link> {
+    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    super::links::refs(&plain, target)
+        .into_iter()
+        .map(|(at, len, url)| {
+            // The span the reference starts in gives its look.
+            let mut start = 0;
+            let style = line
+                .spans
+                .iter()
+                .find(|s| {
+                    start += s.content.len();
+                    start > at
+                })
+                .map(|s| s.style)
+                .unwrap_or_default();
+            Link {
+                x: x + Span::raw(&plain[..at]).width() as u16,
+                y,
+                text: plain[at..at + len].to_owned(),
+                url,
+                fg: style.fg,
+                bold: style.add_modifier.contains(Modifier::BOLD),
+            }
+        })
+        .collect()
 }
 
 /// Where `#N` sits in `line` (its column and colour), if it does.
@@ -1257,6 +1287,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
                 text: format!("#{number}"),
                 url,
                 fg,
+                bold: false,
             });
         }
         hit.offset = offset;
@@ -1287,8 +1318,16 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
                             text: format!("#{}", pr.number),
                             url: pr.url.clone(),
                             fg,
+                            bold: false,
                         });
                     }
+                }
+            }
+            // Files it names open from wherever the session is ([`super::links`]).
+            if let Some(target) = app.link_target(s) {
+                for (i, line) in body.iter().enumerate().take(text.height as usize) {
+                    hit.links
+                        .extend(file_links(line, &target, text.x, text.y + i as u16));
                 }
             }
         }
