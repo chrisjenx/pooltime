@@ -401,6 +401,8 @@ pub struct SessionInfo {
     /// `project_dir` under the home directory as `~/…`. Empty from older agents.
     pub project: String,
     pub kind: String,
+    /// Claude Code's state, except that a cron or loop session it calls blocked between ticks
+    /// (idle, only a wake-up pending) is reported `done`: it is scheduled, not waiting for you.
     pub state: SessionState,
     pub status: Option<SessionStatus>,
     pub waiting_for: Option<String>,

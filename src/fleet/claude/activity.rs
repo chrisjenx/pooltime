@@ -179,6 +179,30 @@ pub fn derive(sig: Signals<'_>) -> Option<Activity> {
     }
 }
 
+/// The state pooltime reports for a session: Claude Code's, except that a live session it calls
+/// `blocked` while it sits idle (not at a prompt) with only a wake-up pending is `done`. That is
+/// a cron or loop session whose tick ended on something it waits for elsewhere ("still awaiting
+/// your answers" on a Slack thread, say): its next tick runs by itself, so it is scheduled, not
+/// waiting for you. What it waits on stays in `needs`.
+pub fn seen_state(
+    state: SessionState,
+    status: Option<SessionStatus>,
+    job: Option<&JobState>,
+) -> SessionState {
+    if state != SessionState::Blocked || status != Some(SessionStatus::Idle) {
+        return state;
+    }
+    let Some(f) = job.and_then(|j| j.in_flight.as_ref()) else {
+        return state;
+    };
+    let only_wakes = !f.kinds.is_empty() && f.kinds.iter().all(|k| is_wake_kind(k));
+    if only_wakes && f.monitors == 0 {
+        SessionState::Done
+    } else {
+        state
+    }
+}
+
 /// What a session waiting on a wake-up says until its schedule is known.
 pub const PENDING_WAKE: &str = "wake-up scheduled";
 
@@ -636,6 +660,42 @@ pub(crate) mod tests {
         let j = job("done", "idle", 0, 1, &[]);
         assert_eq!(of(Done, None, Some(&j), Some(9999)), None);
         assert_eq!(of(Failed, Some(StIdle), None, None), None);
+    }
+
+    #[test]
+    fn a_cron_session_ending_its_tick_on_a_question_is_done_not_blocked() {
+        // A watcher on a 10-minute cron ends each tick with "still awaiting your answers" (asked
+        // elsewhere, in Slack say): Claude Code says blocked, but the process sits idle, not at a
+        // prompt, and the next tick runs by itself.
+        let j = job("blocked", "blocked", 1, 0, &["session_cron"]);
+        assert_eq!(seen_state(Blocked, Some(StIdle), Some(&j)), Done);
+        let a = of(
+            seen_state(Blocked, Some(StIdle), Some(&j)),
+            Some(StIdle),
+            Some(&j),
+            Some(30),
+        );
+        assert_eq!(a.unwrap().kind, Scheduled);
+    }
+
+    #[test]
+    fn a_real_question_stays_blocked() {
+        let cron = job("blocked", "blocked", 1, 0, &["session_cron"]);
+        // At a prompt (a permission or a question in the terminal), cron or not.
+        assert_eq!(seen_state(Blocked, Some(Waiting), Some(&cron)), Blocked);
+        // The process is gone, and its session cron with it: nothing will ask again.
+        assert_eq!(seen_state(Blocked, None, Some(&cron)), Blocked);
+        // No wake-up pending.
+        let j = job("blocked", "blocked", 0, 0, &[]);
+        assert_eq!(seen_state(Blocked, Some(StIdle), Some(&j)), Blocked);
+        // Work still running besides the wake-up: what it asked may be about that work.
+        let j = job("blocked", "blocked", 2, 0, &["session_cron", "local_agent"]);
+        assert_eq!(seen_state(Blocked, Some(StIdle), Some(&j)), Blocked);
+        // No job file: nothing to tell a wake-up by.
+        assert_eq!(seen_state(Blocked, Some(StIdle), None), Blocked);
+        // Other states pass through.
+        assert_eq!(seen_state(Working, Some(StIdle), Some(&cron)), Working);
+        assert_eq!(seen_state(Done, Some(StIdle), Some(&cron)), Done);
     }
 
     #[test]

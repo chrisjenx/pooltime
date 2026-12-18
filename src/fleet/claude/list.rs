@@ -214,10 +214,12 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         v
     });
 
+    let status = text("status").map(|s| status_of(&s));
     let state = text("state")
         .or_else(|| job.as_ref().and_then(|j| j.state.clone()))
         .map(|s| state_of(&s))
         .unwrap_or(SessionState::Unknown);
+    let state = activity::seen_state(state, status, job.as_ref());
     let job_field =
         |f: fn(&state::JobState) -> &Option<String>| job.as_ref().and_then(|j| f(j).clone());
 
@@ -236,7 +238,6 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
     let name = job_field(|j| &j.name)
         .or_else(|| text("name"))
         .unwrap_or_default();
-    let status = text("status").map(|s| status_of(&s));
     let started_at = obj.get("startedAt").and_then(Value::as_u64);
     let activity = activity::derive(activity::Signals {
         state: Some(state),
@@ -532,6 +533,48 @@ mod tests {
         let since = list[2].activity.as_ref().unwrap().since.unwrap();
         assert!(since <= now_ms() - 590_000);
         assert_eq!(list[3].activity.as_ref().unwrap().since, None);
+    }
+
+    #[test]
+    fn a_cron_watcher_awaiting_answers_elsewhere_is_scheduled_not_needs_input() {
+        // Shapes of a real watcher on a 10-minute cron between ticks (sanitised): Claude Code
+        // says blocked because the tick ended "awaiting answers" on a thread elsewhere.
+        let json = r#"[
+          {"pid":1,"id":"watch001","cwd":"/Users/me/a","kind":"background","startedAt":1,
+           "sessionId":"s-watch","name":"feedback watcher","status":"idle","state":"blocked"},
+          {"pid":2,"id":"asks0001","cwd":"/Users/me/b","kind":"background","startedAt":2,
+           "sessionId":"s-asks","name":"asks","status":"waiting","waitingFor":"input needed",
+           "state":"blocked"}
+        ]"#;
+        let dir = config_with_job(
+            "watch001",
+            r#"{"state":"blocked","tempo":"blocked","selfWake":true,
+                "needs":"answer the open questions on item 1",
+                "inFlight":{"tasks":1,"queued":0,"kinds":["session_cron"],"drainableMonitors":0}}"#,
+        );
+        let d = dir.path().join("jobs/asks0001");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("state.json"),
+            r#"{"state":"blocked","tempo":"blocked","needs":"which region?",
+                "inFlight":{"tasks":0,"queued":0,"kinds":[],"drainableMonitors":0}}"#,
+        )
+        .unwrap();
+        let list = parse_agents(json, dir.path()).unwrap();
+        let watcher = &list[0];
+        assert_eq!(watcher.state, SessionState::Done);
+        assert_eq!(
+            watcher.activity.as_ref().map(|a| a.kind),
+            Some(ActivityKind::Scheduled)
+        );
+        // What it is waiting on is still reported.
+        assert_eq!(
+            watcher.needs.as_deref(),
+            Some("answer the open questions on item 1")
+        );
+        let asks = &list[1];
+        assert_eq!(asks.state, SessionState::Blocked);
+        assert_eq!(asks.activity, None);
     }
 
     #[test]
