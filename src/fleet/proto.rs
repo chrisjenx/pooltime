@@ -663,6 +663,8 @@ pub mod server_capability {
     /// Keeps Claude Code config bundles and secrets for agents (`/fleet/v1/sync/{profile}`,
     /// `/fleet/v1/secrets`).
     pub const CONFIG_SYNC: &str = "config_sync";
+    /// Brokers MCP servers' sign-ins (`/fleet/v1/mcp/{profile}/{name}`, `/fleet/v1/mcp-broker`).
+    pub const MCP_BROKER: &str = "mcp_broker";
 }
 
 /// One file of a profile's config bundle as the server holds it (`GET /fleet/v1/sync/{profile}`).
@@ -768,6 +770,65 @@ impl std::fmt::Debug for SecretsAnswer {
             .field("names", &self.secrets.keys().collect::<Vec<_>>())
             .finish()
     }
+}
+
+/// One MCP server the fleet server signs in to (`GET /fleet/v1/mcp-broker`). Never a token.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpBrokered {
+    pub profile: String,
+    pub name: String,
+    /// The upstream MCP server's URL.
+    pub url: String,
+    /// `ok`, `needs_login` (the sign-in was refused: sign in again) or `error` (the last
+    /// refresh failed for a reason that may pass, e.g. the network).
+    pub status: String,
+    /// When the access token expires (ms since the epoch); 0: unknown.
+    pub expires_ms: u64,
+    /// When it was signed in or last refreshed.
+    pub updated_ms: u64,
+    /// Why the last refresh failed (an OAuth error code or a transport error; never a body).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpBrokerList {
+    pub servers: Vec<McpBrokered>,
+}
+
+/// `POST /fleet/v1/mcp-broker/{profile}/{name}/login`: start a sign-in. The client secret (for
+/// a server without dynamic registration) is a credential: never logged.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpLoginRequest {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+impl std::fmt::Debug for McpLoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpLoginRequest")
+            .field("url", &self.url)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &self.client_secret.as_ref().map(|_| "…"))
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+/// The link to open (on any device) to finish a sign-in, and until when it works.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpLoginAnswer {
+    pub authorize_url: String,
+    pub expires_ms: u64,
 }
 
 /// What stopped a session, as the assistant's peek classifies it.

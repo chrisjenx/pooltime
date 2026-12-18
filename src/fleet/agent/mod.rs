@@ -11,6 +11,7 @@ pub mod inbox;
 pub mod instance;
 pub mod judge;
 pub mod ledger;
+pub mod mcp;
 pub mod profiles;
 pub mod report;
 pub mod resources;

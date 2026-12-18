@@ -114,6 +114,11 @@ pub enum AgentCmd {
         #[arg(long, requires = "repos")]
         trust: bool,
     },
+    /// MCP servers the fleet server signs in to once for every machine (`pooltime server mcp`):
+    /// sign one in again from here, list them, or choose whether this machine uses them
+    /// (by default every machine but a `light` one, the laptop that signs in itself).
+    #[command(subcommand)]
+    Mcp(AgentMcpCmd),
     /// Mark repos trusted in Claude Code, in every profile the agent serves: a session refuses
     /// to start in a folder whose trust prompt nobody accepted.
     Trust {
@@ -459,6 +464,311 @@ fn parse_repo(s: &str) -> Result<(String, String), String> {
     }
 }
 
+#[derive(Debug, Subcommand)]
+pub enum AgentMcpCmd {
+    /// Sign the fleet server in again to NAME, an MCP server it already brokers, at the same
+    /// URL (e.g. after `needs_login`): prints a link to open on any device (a phone works).
+    /// Adding a server, or pointing a name at another URL, is done on the fleet server
+    /// (`pooltime server mcp login`).
+    Login {
+        name: String,
+        /// The URL it is brokered at (default: the one the fleet server has for NAME); another
+        /// URL is refused.
+        #[arg(long)]
+        url: Option<String>,
+        /// The profile id it is brokered for (default: this agent's default profile).
+        #[arg(long)]
+        profile: Option<String>,
+        /// A client id registered with the server, for servers without dynamic client
+        /// registration (its redirect URL: `pooltime server mcp callback-url`).
+        #[arg(long)]
+        client_id: Option<String>,
+        /// Also read a client secret for --client-id from stdin (a terminal gets a hidden
+        /// prompt).
+        #[arg(long, requires = "client_id")]
+        client_secret: bool,
+        /// OAuth scopes to ask for (space-separated); default: what the server advertises.
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    /// List the fleet server's brokered MCP servers and which this machine uses.
+    List,
+    /// Whether this machine uses brokered servers: `auto` (every role but `light`), `on` or
+    /// `off`; --skip names ones it keeps signing in to by itself. Applied within a minute.
+    Use {
+        #[arg(value_enum)]
+        mode: Option<agent::mcp::BrokerMode>,
+        /// Names this machine keeps to itself (comma-separated; replaces the list; "" clears).
+        #[arg(long, value_delimiter = ',')]
+        skip: Option<Vec<String>>,
+    },
+    /// Claude Code's headersHelper for brokered servers: prints this machine's fleet token as
+    /// an Authorization header, only for its own fleet server's proxy URL and never to a
+    /// terminal.
+    #[command(hide = true)]
+    Header {
+        #[arg(long)]
+        fleet_dir: Option<PathBuf>,
+    },
+}
+
+/// A fleet API call with this machine's token; the answer's body, or the server's error.
+async fn fleet_call(
+    cfg: &AgentConfig,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> anyhow::Result<bytes::Bytes> {
+    use crate::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
+    let http = crate::fleet::tls::client_for(cfg.trust, &cfg.cert)?;
+    let mut req = http
+        .request(
+            method,
+            format!("{}{path}", cfg.server.trim_end_matches('/')),
+        )
+        .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&cfg.token)
+        .timeout(std::time::Duration::from_secs(90));
+    if let Some(b) = body {
+        req = req
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&b)?);
+    }
+    let r = req
+        .send()
+        .await
+        .with_context(|| format!("reaching the fleet server at {}", cfg.server))?;
+    let status = r.status();
+    let bytes = r.bytes().await?;
+    if !status.is_success() {
+        let why = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        bail!("the fleet server said: {why}");
+    }
+    Ok(bytes)
+}
+
+/// Give back every brokered MCP entry and deny entry the agent wrote in its default profile (as
+/// when the broker is turned off). Nothing to do for an agent that never joined.
+fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
+    let Ok(cfg) = AgentConfig::load(dir) else {
+        return Ok(());
+    };
+    let home = crate::config::home_dir().unwrap_or_default();
+    let set = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
+    let p = set.default();
+    let agreed = cfg
+        .share
+        .server
+        .then(|| agent::sync::agreed_mcp_servers(dir, &p.id, &home))
+        .flatten();
+    let cj = crate::claude_code::Profile::from_dir(&p.dir, &home).claude_json;
+    let had = agent::mcp::brokered_here(dir, &p.id);
+    agent::mcp::apply(
+        &agent::mcp::Place {
+            claude_json: &cj,
+            settings: &p.dir.join("settings.json"),
+            state_dir: dir,
+            profile: &p.id,
+        },
+        &cfg.server,
+        "",
+        &[],
+        agreed.as_ref(),
+    )?;
+    if !had.is_empty() {
+        println!("brokered MCP servers given back: {}", had.join(", "));
+    }
+    Ok(())
+}
+
+/// The id of the profile the agent writes to.
+fn default_profile_id(cfg: &AgentConfig) -> anyhow::Result<String> {
+    let home = crate::config::home_dir().unwrap_or_default();
+    Ok(
+        agent::profiles::ProfileSet::new(cfg, &cfg.claude_cli(), &home)?
+            .default()
+            .id
+            .clone(),
+    )
+}
+
+async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i32> {
+    use crate::fleet::proto::{McpBrokerList, McpLoginAnswer, McpLoginRequest};
+    if let AgentMcpCmd::Header { fleet_dir } = cmd {
+        use std::io::IsTerminal;
+        anyhow::ensure!(
+            !std::io::stdout().is_terminal(),
+            "this prints a credential for Claude Code's headersHelper; it never writes to a terminal"
+        );
+        let fdir = fleet_dir.as_deref().unwrap_or(dir);
+        let url = std::env::var("CLAUDE_CODE_MCP_SERVER_URL").ok();
+        // Claude Code shows nothing when a helper fails (it falls back to OAuth): every refusal
+        // is logged for `pooltime agent mcp list`.
+        let answer = AgentConfig::load(fdir)
+            .and_then(|cfg| agent::mcp::header_json(&cfg.server, &cfg.token, url.as_deref()));
+        return match answer {
+            Ok(h) => {
+                println!("{h}");
+                Ok(0)
+            }
+            Err(e) => {
+                agent::mcp::log_helper_refusal(fdir, &format!("{e:#}"));
+                Err(e)
+            }
+        };
+    }
+    let mut cfg = AgentConfig::load(dir)?;
+    match cmd {
+        AgentMcpCmd::Header { .. } => unreachable!("answered above"),
+        AgentMcpCmd::Login {
+            name,
+            url,
+            profile,
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            let profile = match profile {
+                Some(p) => p,
+                None => default_profile_id(&cfg)?,
+            };
+            let client_secret = if client_secret {
+                Some(super::server::read_secret_value("the client secret")?)
+            } else {
+                None
+            };
+            let url = match url {
+                Some(u) => u,
+                None => {
+                    let body = fleet_call(
+                        &cfg,
+                        reqwest::Method::GET,
+                        &format!("/fleet/v1/mcp-broker?profile={profile}"),
+                        None,
+                    )
+                    .await?;
+                    let l: McpBrokerList = serde_json::from_slice(&body)?;
+                    match l.servers.into_iter().find(|s| s.name == name) {
+                        Some(s) => s.url,
+                        None => anyhow::bail!(
+                            "{name} isn't brokered for {profile}: add it on the fleet server \
+                             (pooltime server mcp login {name} --url URL)"
+                        ),
+                    }
+                }
+            };
+            let req = McpLoginRequest {
+                url,
+                client_id,
+                client_secret,
+                scope,
+            };
+            let body = fleet_call(
+                &cfg,
+                reqwest::Method::POST,
+                &format!("/fleet/v1/mcp-broker/{profile}/{name}/login"),
+                Some(serde_json::to_value(&req)?),
+            )
+            .await?;
+            let a: McpLoginAnswer = serde_json::from_slice(&body)?;
+            super::server::print_login_link(&name, &a.authorize_url, a.expires_ms);
+            Ok(0)
+        }
+        AgentMcpCmd::List => {
+            let body = fleet_call(&cfg, reqwest::Method::GET, "/fleet/v1/mcp-broker", None).await?;
+            let l: McpBrokerList = serde_json::from_slice(&body)?;
+            super::server::print_brokered(&l.servers);
+            let here = if !cfg.mcp_broker.enabled(cfg.role) {
+                "this machine doesn't use them (pooltime agent mcp use on)".to_owned()
+            } else if cfg.trust.is_pinned() {
+                "this machine can't use them: the fleet server is pinned, not at a public https URL"
+                    .to_owned()
+            } else if cfg.mcp_broker.skip.is_empty() {
+                "this machine uses them".to_owned()
+            } else {
+                format!(
+                    "this machine uses them, except {}",
+                    cfg.mcp_broker.skip.join(", ")
+                )
+            };
+            println!("{here}");
+            // Each brokered entry here, its helper tried as Claude Code runs it.
+            let home = crate::config::home_dir().unwrap_or_default();
+            let set = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
+            let profile = set.default();
+            let cj = crate::claude_code::Profile::from_dir(&profile.dir, &home).claude_json;
+            let servers = crate::claude_code::read_top_key(&cj, "mcpServers")
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            let plugins = agent::mcp::plugin_urls(&profile.dir);
+            for name in agent::mcp::brokered_here(dir, &profile.id) {
+                let Some(e) = servers.get(&name) else {
+                    println!("  {name}: no entry in {}", cj.display());
+                    continue;
+                };
+                let helper = match agent::mcp::self_test(e) {
+                    Ok(()) => "helper OK".to_owned(),
+                    Err(why) => format!("helper FAILS: {why}"),
+                };
+                let up = l
+                    .servers
+                    .iter()
+                    .find(|s| s.name == name && s.profile == profile.id)
+                    .map(|s| s.url.clone());
+                let plugin = match up
+                    .and_then(|u| plugins.iter().find(|(_, p)| agent::mcp::denied_by(p, &u)))
+                {
+                    Some((p, _)) => format!("replaces the {p} plugin's server"),
+                    None => "no installed plugin uses its URL".to_owned(),
+                };
+                println!("  {name}: {helper}; {plugin}");
+            }
+            for name in agent::mcp::released_here(dir, &profile.id) {
+                println!(
+                    "  {name}: not used here, its entry was changed on this machine (pooltime agent mcp use takes it back)"
+                );
+            }
+            let refusals = agent::mcp::helper_refusals(dir, 5);
+            if !refusals.is_empty() {
+                println!("recent helper refusals ({}):", agent::mcp::HELPER_LOG);
+                for r in refusals {
+                    println!("  {r}");
+                }
+            }
+            Ok(0)
+        }
+        AgentMcpCmd::Use { mode, skip } => {
+            if let Some(m) = mode {
+                cfg.mcp_broker.mode = m;
+            }
+            if let Some(s) = skip {
+                cfg.mcp_broker.skip = s.into_iter().filter(|n| !n.is_empty()).collect();
+            }
+            cfg.save(dir)?;
+            if let Ok(id) = default_profile_id(&cfg) {
+                agent::mcp::clear_released(dir, &id)?;
+            }
+            println!(
+                "brokered MCP servers: {} here{}",
+                if cfg.mcp_broker.enabled(cfg.role) {
+                    "used"
+                } else {
+                    "not used"
+                },
+                if cfg.mcp_broker.skip.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (except {})", cfg.mcp_broker.skip.join(", "))
+                }
+            );
+            Ok(0)
+        }
+    }
+}
+
 pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
     let dir = paths.fleet_dir();
     match cmd {
@@ -723,6 +1033,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
+        AgentCmd::Mcp(cmd) => agent_mcp(&dir, cmd).await,
         AgentCmd::Trust { repos, all } => {
             let cfg = AgentConfig::load(&dir)?;
             let names: Vec<String> = if all {
@@ -837,6 +1148,10 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 yes,
             };
             let (had, pending) = service::uninstall(&job, paths, opts)?;
+            // Without the agent nothing keeps the broker's entries working: give them back.
+            if let Err(e) = unbroker_all(&dir) {
+                eprintln!("warning: brokered MCP servers not given back: {e:#}");
+            }
             if !pending.is_empty() {
                 println!("to finish removing the headless service, run as an administrator:");
                 for step in &pending {

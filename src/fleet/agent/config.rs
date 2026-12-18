@@ -86,6 +86,9 @@ pub struct AgentConfig {
     /// gets (`/color`'s names); the deepest folder wins. See [`super::colors`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub colors: BTreeMap<String, String>,
+    /// `[mcp_broker]`: whether the fleet server's brokered MCP servers are used here.
+    #[serde(default, skip_serializing_if = "super::mcp::BrokerConfig::is_default")]
+    pub mcp_broker: super::mcp::BrokerConfig,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
@@ -287,6 +290,7 @@ impl AgentConfig {
             profile_labels: BTreeMap::new(),
             tunnel: TunnelConfig::default(),
             colors: BTreeMap::new(),
+            mcp_broker: Default::default(),
             report_every: default_report_every(),
         }
     }

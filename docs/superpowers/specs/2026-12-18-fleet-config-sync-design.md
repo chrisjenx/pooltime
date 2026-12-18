@@ -240,6 +240,9 @@ Findings on a test mini (Claude Code 2.1.352, macOS 26, over SSH):
 
 ### Proposed, not built: an MCP gateway on the pool host
 
+Superseded: the fleet server now brokers remote MCP servers' sign-ins instead
+([2026-12-19-mcp-broker-design.md](2026-12-19-mcp-broker-design.md)).
+
 One always-on host (the pool or fleet server) runs the OAuth-signed-in MCP clients (linear, slack,
 sentry, pooltime) and re-exposes them as HTTP MCP servers under `/fleet/v1/mcp/<name>`, behind each
 machine's fleet token (the agent writes a `headers.Authorization: Bearer ${POOLTIME_FLEET_MCP}` entry

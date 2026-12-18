@@ -696,6 +696,133 @@ fn mcp_entries_share_only_known_fields_and_reference_only_values() {
 }
 
 #[test]
+fn a_brokered_mcp_entry_stays_on_its_machine_and_keeps_the_fleets_entry_of_that_name() {
+    let mut mini = Map::new();
+    mini.insert(
+        "linear".into(),
+        serde_json::json!({
+            "type": "http",
+            "url": "https://fleet.example.com/fleet/v1/mcp/claude-personal/linear",
+            "headersHelper": "'/opt/homebrew/bin/pooltime' agent mcp header --fleet-dir '/f'"
+        }),
+    );
+    mini.insert("other".into(), serde_json::json!({"command": "x"}));
+    let shared = shared_servers(&mini);
+    assert!(!shared.contains_key("linear"), "never pushed to the laptop");
+    assert!(shared.contains_key("other"));
+    // The laptop's own (direct) linear entry, from the server, never replaces the broker's.
+    let mut from_server = shared.clone();
+    from_server.insert(
+        "linear".into(),
+        serde_json::json!({"type": "http", "url": "https://mcp.linear.example/mcp"}),
+    );
+    let merged = merge_servers(&mini, &from_server);
+    assert_eq!(merged["linear"], mini["linear"]);
+}
+
+/// The mini gives brokered names back after the laptop added or changed its own entries
+/// meanwhile: the laptop keeps them (nothing deleted or rolled back) and the mini takes them.
+#[test]
+fn giving_a_brokered_name_back_never_deletes_or_rolls_back_the_laptops_entry() {
+    use crate::fleet::agent::mcp;
+    let f = fx();
+    let cj = |i: usize| f.homes[i].join(".claude-personal/.claude.json");
+    let ha_v1 = serde_json::json!({"type": "http", "url": "https://ha.example.com/mcp"});
+    let ha_v2 = serde_json::json!({"type": "http", "url": "https://ha2.example.com/mcp"});
+    let linear = serde_json::json!({"type": "http", "url": "https://mcp.linear.example/mcp"});
+    write(
+        &cj(0),
+        &serde_json::json!({"mcpServers": {"ha": ha_v1}}).to_string(),
+    );
+    write(&cj(1), r#"{"mcpServers": {}}"#);
+    let (mut lap, mut mini) = (engine(&f, 0, true), engine(&f, 1, false));
+    pass(&f, &mut lap);
+    pass(&f, &mut mini);
+    assert_eq!(json(&cj(1))["mcpServers"]["ha"], ha_v1);
+
+    // The mini brokers linear (no entry before) and ha (its v1 saved as prior).
+    let state = f.homes[1].join(".pooltime/fleet");
+    let settings = f.homes[1].join(".claude-personal/settings.json");
+    let place = mcp::Place {
+        claude_json: &cj(1),
+        settings: &settings,
+        state_dir: &state,
+        profile: "claude-personal",
+    };
+    let wanted = [
+        mcp::Wanted {
+            name: "linear".into(),
+            upstream: "https://mcp.linear.example/mcp".into(),
+        },
+        mcp::Wanted {
+            name: "ha".into(),
+            upstream: "https://ha.example.com/mcp".into(),
+        },
+    ];
+    let server = "https://fleet.example.com";
+    mcp::apply(&place, server, "h", &wanted, None).unwrap();
+    pass(&f, &mut mini);
+    pass(&f, &mut lap);
+    assert_eq!(
+        json(&cj(0))["mcpServers"]["ha"],
+        ha_v1,
+        "the broker's entry never travels"
+    );
+
+    // Meanwhile the laptop adds its own linear and moves ha.
+    write(
+        &cj(0),
+        &serde_json::json!({"mcpServers": {"ha": ha_v2, "linear": linear}}).to_string(),
+    );
+    pass(&f, &mut lap);
+    pass(&f, &mut mini);
+    assert!(mcp::is_broker_entry(&json(&cj(1))["mcpServers"]["linear"]));
+
+    // The mini gives both back (signed out, `use off`, a 401…).
+    let home = f.homes[1].clone();
+    let agreed = agreed_mcp_servers(&state, "claude-personal", &home);
+    assert!(agreed.is_some());
+    mcp::apply(&place, server, "h", &[], agreed.as_ref()).unwrap();
+    let m = json(&cj(1));
+    assert_eq!(
+        m["mcpServers"]["linear"], linear,
+        "the fleet's entry, not a deletion"
+    );
+    assert_eq!(
+        m["mcpServers"]["ha"], ha_v2,
+        "the fleet's newer entry, not the stale prior"
+    );
+    pass(&f, &mut mini);
+    pass(&f, &mut lap);
+    let l = json(&cj(0));
+    assert_eq!(l["mcpServers"]["linear"], linear);
+    assert_eq!(l["mcpServers"]["ha"], ha_v2);
+}
+
+#[test]
+fn a_name_given_back_takes_the_fleets_entry_with_this_machines_own_fields() {
+    let prior = serde_json::json!({"type": "http", "url": "https://a.example/mcp", "timeout": 5});
+    let theirs = serde_json::json!({"type": "http", "url": "https://b.example/mcp"});
+    let mut agreed = Map::new();
+    agreed.insert("x".into(), theirs.clone());
+    assert_eq!(
+        unbroker_entry("x", Some(&prior), Some(&agreed)),
+        Some(serde_json::json!({"type": "http", "url": "https://b.example/mcp", "timeout": 5}))
+    );
+    assert_eq!(unbroker_entry("x", None, Some(&agreed)), Some(theirs));
+    // Gone from the fleet: a shareable prior is not brought back; a local one is.
+    assert_eq!(unbroker_entry("x", Some(&prior), Some(&Map::new())), None);
+    let local = serde_json::json!({"type": "http", "url": "http://127.0.0.1:9/mcp"});
+    assert_eq!(
+        unbroker_entry("x", Some(&local), Some(&Map::new())),
+        Some(local.clone())
+    );
+    // No sync: what it held, or nothing.
+    assert_eq!(unbroker_entry("x", Some(&prior), None), Some(prior.clone()));
+    assert_eq!(unbroker_entry("x", None, None), None);
+}
+
+#[test]
 fn credentials_in_settings_env_and_a_repos_approved_commands_stay_on_their_machine() {
     let f = fx();
     let tok = fake("ghp_");

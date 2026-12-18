@@ -183,3 +183,45 @@ async fn a_server_without_a_sync_store_answers_404() {
     let r = f.req("GET", "/fleet/v1/secrets", Some(&m), None).await;
     assert_eq!(r.status(), 404);
 }
+
+#[tokio::test]
+async fn the_mcp_broker_proxy_needs_a_machine_token_but_no_protocol_header() {
+    let f = start_in(|dir| Settings {
+        mcp_dir: Some(dir.to_path_buf()),
+        ..Settings::default()
+    })
+    .await;
+    let mini = f.join(Role::Machine, "mini").await;
+    let url = format!("{}/fleet/v1/mcp/claude-personal/linear", f.base);
+    // Claude Code sends no protocol header: no token is 401, not 426.
+    let r = f.client.post(&url).body("{}").send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    let r = f
+        .client
+        .post(&url)
+        .bearer_auth(&mini)
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "nothing signed in under that name");
+    // The callback is reached by a browser: no header, no token.
+    let r = f
+        .client
+        .get(format!(
+            "{}/fleet/v1/mcp-callback?state=nope&code=x",
+            f.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let r = f
+        .req("GET", "/fleet/v1/mcp-broker", Some(&mini), None)
+        .await;
+    assert_eq!(r.status(), 200);
+    let l: pooltime::fleet::proto::McpBrokerList = r.json().await.unwrap();
+    assert!(l.servers.is_empty());
+    let r = f.req("GET", "/fleet/v1/mcp-broker", None, None).await;
+    assert_eq!(r.status(), 401);
+}

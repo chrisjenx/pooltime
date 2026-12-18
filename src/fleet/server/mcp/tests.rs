@@ -1,0 +1,992 @@
+//! The broker against a fake MCP server and authorization server on 127.0.0.1 (no external
+//! network), through the fleet router in this thread (so its logs can be captured).
+
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use super::*;
+use crate::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
+use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
+use crate::fleet::server::{FleetState, JoinTarget, Settings};
+
+const PUBLIC: &str = "https://fleet.example.com";
+
+// --- The fake upstream -------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Fake {
+    base: Mutex<String>,
+    /// The PKCE challenge of the last authorize link (the "browser" hands it over).
+    challenge: Mutex<String>,
+    /// Current tokens; a refresh rotates both.
+    access: Mutex<String>,
+    refresh: Mutex<String>,
+    /// `expires_in` of the next token answered.
+    expires_in: Mutex<u64>,
+    refreshes: AtomicUsize,
+    /// Every Authorization the MCP endpoint saw.
+    seen_auth: Mutex<Vec<String>>,
+    /// SSE events the GET stream sends, fed by the test.
+    sse: Mutex<Option<tokio::sync::mpsc::Receiver<String>>>,
+    /// What a misbehaving server says instead: the 401's resource metadata URL, the metadata's
+    /// `resource`, the authorization server's `issuer`.
+    prm_at: Mutex<Option<String>>,
+    resource: Mutex<Option<String>>,
+    issuer: Mutex<Option<String>>,
+    /// The refresh answer waits this long (to drop a caller mid-refresh).
+    refresh_delay: Mutex<Duration>,
+}
+
+type F = Arc<Fake>;
+
+async fn prm(State(f): State<F>) -> Response {
+    let base = f.base.lock().unwrap().clone();
+    let resource = f
+        .resource
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or(format!("{base}/mcp"));
+    axum::Json(json!({
+        "resource": resource,
+        "authorization_servers": [format!("{base}/as")],
+        "scopes_supported": ["read", "write"],
+    }))
+    .into_response()
+}
+
+async fn as_meta(State(f): State<F>) -> Response {
+    let base = f.base.lock().unwrap().clone();
+    let issuer = f
+        .issuer
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or(format!("{base}/as"));
+    axum::Json(json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{base}/as/authorize"),
+        "token_endpoint": format!("{base}/as/token"),
+        "registration_endpoint": format!("{base}/as/register"),
+        "code_challenge_methods_supported": ["S256"],
+    }))
+    .into_response()
+}
+
+async fn register(body: Bytes) -> Response {
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["redirect_uris"][0], format!("{PUBLIC}{CALLBACK_PATH}"));
+    assert_eq!(v["token_endpoint_auth_method"], "none");
+    (
+        StatusCode::CREATED,
+        axum::Json(json!({"client_id": "cid-1"})),
+    )
+        .into_response()
+}
+
+fn form(body: &[u8]) -> std::collections::HashMap<String, String> {
+    reqwest::Url::parse(&format!("http://x/?{}", String::from_utf8_lossy(body)))
+        .unwrap()
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+async fn token(State(f): State<F>, body: Bytes) -> Response {
+    let q = form(&body);
+    assert_eq!(q["client_id"], "cid-1");
+    let base = f.base.lock().unwrap().clone();
+    assert_eq!(q["resource"], format!("{base}/mcp"));
+    match q["grant_type"].as_str() {
+        "authorization_code" => {
+            if q["code"] != "code-1"
+                || crate::signin::pkce::challenge(&q["code_verifier"])
+                    != *f.challenge.lock().unwrap()
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error": "invalid_grant"})),
+                )
+                    .into_response();
+            }
+        }
+        "refresh_token" => {
+            // Slow, so concurrent callers overlap; a rotated-out token is refused.
+            let wait = *f.refresh_delay.lock().unwrap();
+            tokio::time::sleep(wait).await;
+            if q["refresh_token"] != *f.refresh.lock().unwrap() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error": "invalid_grant", "error_description": "rotated"})),
+                )
+                    .into_response();
+            }
+            f.refreshes.fetch_add(1, Ordering::SeqCst);
+        }
+        other => panic!("grant {other}"),
+    }
+    let n = f.refreshes.load(Ordering::SeqCst);
+    let (at, rt) = (format!("AT-SECRET-{n}"), format!("RT-SECRET-{n}"));
+    *f.access.lock().unwrap() = at.clone();
+    *f.refresh.lock().unwrap() = rt.clone();
+    let exp = *f.expires_in.lock().unwrap();
+    axum::Json(json!({
+        "access_token": at, "refresh_token": rt, "token_type": "Bearer", "expires_in": exp,
+    }))
+    .into_response()
+}
+
+fn authorized(f: &Fake, h: &HeaderMap) -> bool {
+    let got = h
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    if !got.is_empty() {
+        f.seen_auth.lock().unwrap().push(got.clone());
+    }
+    got == format!("Bearer {}", f.access.lock().unwrap())
+}
+
+fn unauthorized(f: &Fake) -> Response {
+    let base = f.base.lock().unwrap().clone();
+    let at = f
+        .prm_at
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or(format!("{base}/.well-known/oauth-protected-resource/mcp"));
+    let mut r = StatusCode::UNAUTHORIZED.into_response();
+    r.headers_mut().insert(
+        "www-authenticate",
+        format!(r#"Bearer resource_metadata="{at}""#)
+            .parse()
+            .unwrap(),
+    );
+    r
+}
+
+async fn mcp_post(State(f): State<F>, h: HeaderMap, body: Bytes) -> Response {
+    if !authorized(&f, &h) {
+        return unauthorized(&f);
+    }
+    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let mut r = axum::Json(json!({
+        "jsonrpc": "2.0", "id": req["id"], "result": {
+            "echo": req["method"],
+            "session": h.get("mcp-session-id").and_then(|v| v.to_str().ok()),
+            "cookie": h.get("cookie").is_some(),
+        }
+    }))
+    .into_response();
+    r.headers_mut()
+        .insert("mcp-session-id", "sess-1".parse().unwrap());
+    r.headers_mut()
+        .insert("set-cookie", "upstream=1".parse().unwrap());
+    r
+}
+
+async fn mcp_get(State(f): State<F>, h: HeaderMap) -> Response {
+    if !authorized(&f, &h) {
+        return unauthorized(&f);
+    }
+    let rx = f.sse.lock().unwrap().take().expect("one stream");
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|e| {
+            (
+                Ok::<_, io::Error>(Bytes::from(format!("data: {e}\n\n"))),
+                rx,
+            )
+        })
+    });
+    let mut r = Response::new(Body::from_stream(stream));
+    r.headers_mut()
+        .insert("content-type", "text/event-stream".parse().unwrap());
+    r
+}
+
+async fn fake_upstream() -> F {
+    let f: F = Arc::default();
+    *f.expires_in.lock().unwrap() = 3600;
+    *f.refresh_delay.lock().unwrap() = Duration::from_millis(150);
+    let app = Router::new()
+        .route("/.well-known/oauth-protected-resource/mcp", get(prm))
+        .route("/.well-known/oauth-authorization-server/as", get(as_meta))
+        .route("/as/register", post(register))
+        .route("/as/token", post(token))
+        .route("/mcp", post(mcp_post).get(mcp_get))
+        .with_state(f.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    *f.base.lock().unwrap() = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    f
+}
+
+// --- The fleet side ----------------------------------------------------------------------------
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    router: Router,
+    state: Arc<FleetState>,
+    machine: String,
+    view: String,
+    admin: String,
+}
+
+fn token_for(auth: &FleetAuth, role: Role, name: &str) -> String {
+    let code = auth
+        .create_join_code(role, name, JOIN_TTL, PUBLIC, CodeTrust::Pinned("ab"))
+        .unwrap();
+    auth.redeem(&JoinCode::decode(&code).unwrap().code)
+        .unwrap()
+        .0
+}
+
+fn fleet() -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
+    let machine = token_for(&auth, Role::Machine, "mini-1");
+    let view = token_for(&auth, Role::View, "phone");
+    let admin = token_for(&auth, Role::Admin, "owner");
+    let state = FleetState::new(
+        auth,
+        Settings {
+            mcp_dir: Some(dir.path().to_path_buf()),
+            join: Some(JoinTarget {
+                url: PUBLIC.into(),
+                system: true,
+                fingerprint: String::new(),
+                spki: String::new(),
+                saved_in: None,
+            }),
+            ..Settings::default()
+        },
+    );
+    Fx {
+        _dir: dir,
+        router: crate::fleet::server::router(state.clone()),
+        state,
+        machine,
+        view,
+        admin,
+    }
+}
+
+impl Fx {
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        gated: bool,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Response {
+        let mut b = Request::builder().method(method).uri(path);
+        if gated {
+            b = b.header(VERSION_HEADER, PROTOCOL_VERSION.to_string());
+        }
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let body = match body {
+            Some(v) => {
+                b = b.header("content-type", "application/json");
+                Body::from(serde_json::to_vec(&v).unwrap())
+            }
+            None => Body::empty(),
+        };
+        self.router
+            .clone()
+            .oneshot(b.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn start(&self, token: &str, url: &str) -> Response {
+        self.call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-personal/linear/login",
+            Some(token),
+            true,
+            &[],
+            Some(json!({ "url": url })),
+        )
+        .await
+    }
+
+    /// Sign in through the API and the callback, as the owner would from a phone.
+    async fn sign_in(&self, f: &Fake) -> String {
+        // Adding a server is the owner's (an admin's) call.
+        let r = self
+            .start(&self.admin, &format!("{}/mcp", f.base.lock().unwrap()))
+            .await;
+        assert_eq!(r.status(), 200);
+        let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+        let link = reqwest::Url::parse(a["authorize_url"].as_str().unwrap()).unwrap();
+        let q: std::collections::HashMap<_, _> = link.query_pairs().into_owned().collect();
+        assert!(link
+            .as_str()
+            .starts_with(&format!("{}/as/authorize?", f.base.lock().unwrap())));
+        assert_eq!(q["redirect_uri"], format!("{PUBLIC}{CALLBACK_PATH}"));
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert_eq!(q["client_id"], "cid-1");
+        assert_eq!(q["scope"], "read write");
+        assert_eq!(q["resource"], format!("{}/mcp", f.base.lock().unwrap()));
+        *f.challenge.lock().unwrap() = q["code_challenge"].clone();
+        let state = q["state"].clone();
+        let r = self
+            .call(
+                "GET",
+                &format!("{CALLBACK_PATH}?code=code-1&state={state}"),
+                None,
+                false,
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(r.status(), 200);
+        assert!(String::from_utf8(text(r).await.to_vec())
+            .unwrap()
+            .contains("Signed in to linear"));
+        state
+    }
+
+    async fn proxy_post(&self, id: u32) -> Response {
+        self.call(
+            "POST",
+            "/fleet/v1/mcp/claude-personal/linear",
+            Some(&self.machine),
+            false,
+            &[
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-session-id", "sess-1"),
+                ("cookie", "fleet=1"),
+            ],
+            Some(json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"})),
+        )
+        .await
+    }
+}
+
+async fn text(r: Response) -> Bytes {
+    r.into_body().collect().await.unwrap().to_bytes()
+}
+
+#[derive(Clone, Default)]
+struct Buf(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Buf {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// --- Tests -------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sign_in_proxy_and_stream_without_leaking_a_token() {
+    crate::test_support::ensure_callsites_stay_enabled();
+    let logs = Buf::default();
+    let sub = {
+        let b = logs.clone();
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || b.clone())
+            .finish()
+    };
+    // Current-thread runtime: the server's tasks log into this thread's subscriber.
+    let _guard = tracing::subscriber::set_default(sub);
+    let f = fake_upstream().await;
+    let fx = fleet();
+    let mut seen_bodies: Vec<Bytes> = Vec::new();
+
+    // Nothing brokered yet.
+    let r = fx.proxy_post(1).await;
+    assert_eq!(r.status(), 404);
+
+    let state = fx.sign_in(&f).await;
+    // The same state again (a replay) and one never issued are refused.
+    for s in [state.as_str(), "made-up-state"] {
+        let r = fx
+            .call(
+                "GET",
+                &format!("{CALLBACK_PATH}?code=code-1&state={s}"),
+                None,
+                false,
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(r.status(), 400);
+        let body = text(r).await;
+        assert!(String::from_utf8_lossy(&body).contains("unknown, already used or expired"));
+        seen_bodies.push(body);
+    }
+
+    // Without a fleet token: 401; a view's token: 403; both before any upstream call.
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp/claude-personal/linear",
+            None,
+            false,
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status(), 401);
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp/claude-personal/linear",
+            Some(&fx.view),
+            false,
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+    assert!(f.seen_auth.lock().unwrap().is_empty());
+
+    // A JSON-RPC call goes through with the broker's token, the session id both ways.
+    let r = fx.proxy_post(7).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["mcp-session-id"], "sess-1");
+    assert!(r.headers().get("set-cookie").is_none());
+    let body = text(r).await;
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["id"], 7);
+    assert_eq!(v["result"]["session"], "sess-1");
+    assert_eq!(
+        v["result"]["cookie"], false,
+        "the caller's cookies stay here"
+    );
+    seen_bodies.push(body);
+    assert_eq!(
+        *f.seen_auth.lock().unwrap(),
+        vec!["Bearer AT-SECRET-0".to_owned()],
+        "the upstream sees the broker's token, never the machine's"
+    );
+
+    // The SSE stream: each event arrives while the upstream is still sending.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    *f.sse.lock().unwrap() = Some(rx);
+    let r = fx
+        .call(
+            "GET",
+            "/fleet/v1/mcp/claude-personal/linear",
+            Some(&fx.machine),
+            false,
+            &[("accept", "text/event-stream")],
+            None,
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "text/event-stream");
+    assert!(r.headers().get("content-length").is_none());
+    let mut body = r.into_body();
+    for e in ["one", "two"] {
+        tx.send(e.to_owned()).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await
+            .expect("an event before the stream ends")
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.into_data().unwrap(), format!("data: {e}\n\n"));
+    }
+    drop(tx);
+    assert!(body.frame().await.is_none());
+
+    // The list shows state, never tokens; the store is 0600.
+    let r = fx
+        .call(
+            "GET",
+            "/fleet/v1/mcp-broker",
+            Some(&fx.view),
+            true,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let body = text(r).await;
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["servers"][0]["name"], "linear");
+    assert_eq!(v["servers"][0]["status"], "ok");
+    seen_bodies.push(body);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(fx._dir.path().join(DB_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // The upstream revokes the access token: one refresh, the request sent again.
+    *f.access.lock().unwrap() = "revoked".into();
+    let r = fx.proxy_post(8).await;
+    assert_eq!(r.status(), 200);
+    seen_bodies.push(text(r).await);
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+
+    // Signed out: gone from the list, the proxy answers 404.
+    let r = fx
+        .call(
+            "DELETE",
+            "/fleet/v1/mcp-broker/claude-personal/linear",
+            Some(&fx.view),
+            true,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status(), 403, "a view can't sign the broker out");
+    let r = fx
+        .call(
+            "DELETE",
+            "/fleet/v1/mcp-broker/claude-personal/linear",
+            Some(&fx.machine),
+            true,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status(), 403, "nor can a machine");
+    let r = fx
+        .call(
+            "DELETE",
+            "/fleet/v1/mcp-broker/claude-personal/linear",
+            Some(&fx.admin),
+            true,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status(), 204);
+    assert_eq!(fx.proxy_post(9).await.status(), 404);
+
+    let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(logged.contains("mcp broker: signed in"), "{logged}");
+    assert!(logged.contains("mcp broker: token refreshed"), "{logged}");
+    for secret in [
+        "AT-SECRET",
+        "RT-SECRET",
+        "code-1",
+        state.as_str(),
+        fx.machine.as_str(),
+        fx.view.as_str(),
+    ] {
+        assert!(!logged.contains(secret), "{secret} reached the logs");
+        for b in &seen_bodies {
+            assert!(
+                !String::from_utf8_lossy(b).contains(secret),
+                "{secret} reached an answer"
+            );
+        }
+    }
+    drop(fx.state);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expiring_token_is_refreshed_once_under_concurrency() {
+    let f = fake_upstream().await;
+    // The first token lives 1 s, so it is due for a refresh after half of that.
+    *f.expires_in.lock().unwrap() = 1;
+    let fx = Arc::new(fleet());
+    fx.sign_in(&f).await;
+    *f.expires_in.lock().unwrap() = 3600;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let calls: Vec<_> = (0..12)
+        .map(|i| {
+            let fx = fx.clone();
+            tokio::spawn(async move { fx.proxy_post(i).await.status() })
+        })
+        .collect();
+    for c in calls {
+        assert_eq!(c.await.unwrap(), 200);
+    }
+    assert_eq!(
+        f.refreshes.load(Ordering::SeqCst),
+        1,
+        "one refresh for every caller; a second would have used a rotated-out token"
+    );
+    let g = fx
+        .state
+        .mcp
+        .as_ref()
+        .unwrap()
+        .store
+        .grant("claude-personal", "linear")
+        .unwrap()
+        .unwrap();
+    assert_eq!(g.refresh_token.as_deref(), Some("RT-SECRET-1"));
+    assert_eq!(g.status, Status::Ok);
+}
+
+#[tokio::test]
+async fn a_refused_refresh_needs_a_new_sign_in_and_a_network_error_does_not() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    let b = fx.state.mcp.as_ref().unwrap();
+    // The authorization server forgot the refresh token.
+    *f.refresh.lock().unwrap() = "something else".into();
+    *f.access.lock().unwrap() = "revoked".into();
+    let r = fx.proxy_post(1).await;
+    assert_eq!(r.status(), 503);
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(g.status, Status::NeedsLogin);
+    assert_eq!(g.error.as_deref(), Some("invalid_grant"));
+
+    // A token endpoint that can't be reached is an error that may pass, not a lost sign-in.
+    let mut g = g;
+    g.status = Status::Ok;
+    g.access_token = "stale".into();
+    g.client.token_endpoint = "http://127.0.0.1:9/token".into();
+    b.store.save(&g).unwrap();
+    let r = fx.proxy_post(2).await;
+    assert_eq!(r.status(), 502);
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(g.status, Status::Error);
+    assert!(g.refresh_token.is_some(), "the refresh token is kept");
+}
+
+#[tokio::test]
+async fn a_pending_sign_in_expires_and_is_used_once() {
+    let d = tempfile::tempdir().unwrap();
+    let s = McpStore::open(d.path()).unwrap();
+    let p = Pending {
+        profile: "claude-personal".into(),
+        name: "x".into(),
+        url: "https://x.example/mcp".into(),
+        verifier: "v".into(),
+        redirect_uri: "https://f.example/cb".into(),
+        client: Client {
+            client_id: "c".into(),
+            client_secret: None,
+            auth_method: "none".into(),
+            token_endpoint: "https://x.example/token".into(),
+            resource: "https://x.example/mcp".into(),
+            scope: None,
+        },
+        expires_ms: 1_000,
+    };
+    s.put_pending("st-1", &p, 0).unwrap();
+    assert!(s.take_pending("st-1", 2_000).unwrap().is_none(), "expired");
+    s.put_pending("st-2", &p, 0).unwrap();
+    assert!(s.take_pending("st-2", 500).unwrap().is_some());
+    assert!(s.take_pending("st-2", 500).unwrap().is_none(), "used");
+    let raw = std::fs::read(d.path().join(DB_FILE)).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&raw).contains("st-2"),
+        "only the state's hash is stored"
+    );
+}
+
+#[test]
+fn urls_names_and_headers() {
+    assert!(check_url("https://mcp.example.com/mcp").is_ok());
+    assert!(check_url("http://127.0.0.1:8080/mcp").is_ok());
+    assert!(check_url("http://localhost/mcp").is_ok());
+    assert!(check_url("http://[::1]:9/mcp").is_ok());
+    assert!(check_url("http://mcp.example.com/mcp").is_err());
+    assert!(check_url("https://u:p@mcp.example.com/mcp").is_err());
+    assert!(check_url("file:///etc/passwd").is_err());
+    assert!(valid_name("linear") && valid_name("home-assistant") && valid_name("a.b_c"));
+    assert!(!valid_name("") && !valid_name("../x") && !valid_name("a/b") && !valid_name(".x"));
+    assert_eq!(
+        parse_www_authenticate(
+            r#"Bearer error="invalid_token", resource_metadata="https://x.example/.well-known/oauth-protected-resource", scope="a b""#
+        ),
+        (
+            Some("https://x.example/.well-known/oauth-protected-resource".into()),
+            Some("a b".into())
+        )
+    );
+    assert_eq!(
+        form_encode(&[("a b", "x&y=z/é".into()), ("k", "v".into())]),
+        "a+b=x%26y%3Dz%2F%C3%A9&k=v"
+    );
+    let u = reqwest::Url::parse("https://h.example/p/q/").unwrap();
+    assert_eq!(
+        well_known(&u, "oauth-protected-resource", true),
+        "https://h.example/.well-known/oauth-protected-resource/p/q"
+    );
+    assert_eq!(
+        well_known(&u, "oauth-authorization-server", false),
+        "https://h.example/.well-known/oauth-authorization-server"
+    );
+}
+
+#[test]
+fn a_short_lived_token_is_not_refreshed_on_every_request() {
+    let mut g = Grant {
+        profile: "p".into(),
+        name: "n".into(),
+        url: "https://x.example".into(),
+        client: Client {
+            client_id: "c".into(),
+            client_secret: None,
+            auth_method: "none".into(),
+            token_endpoint: "https://x.example/t".into(),
+            resource: "r".into(),
+            scope: None,
+        },
+        access_token: "a".into(),
+        refresh_token: None,
+        expires_ms: 0,
+        status: Status::Ok,
+        error: None,
+        updated_ms: 1_000_000,
+    };
+    assert!(fresh(&g, 5_000_000), "unknown expiry");
+    g.expires_ms = 1_000_000 + 30_000;
+    assert!(fresh(&g, 1_000_000 + 10_000));
+    assert!(!fresh(&g, 1_000_000 + 16_000));
+    g.expires_ms = 1_000_000 + 3_600_000;
+    assert!(fresh(&g, 1_000_000 + 3_500_000));
+    assert!(!fresh(&g, 1_000_000 + 3_545_000));
+    assert!(!format!("{g:?}").contains("\"a\""), "Debug hides tokens");
+}
+
+async fn login_error(fx: &Fx, f: &Fake) -> String {
+    let r = fx
+        .start(&fx.admin, &format!("{}/mcp", f.base.lock().unwrap()))
+        .await;
+    assert_eq!(r.status(), 400);
+    let v: Value = serde_json::from_slice(&text(r).await).unwrap();
+    v["error"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn metadata_for_another_origin_resource_or_issuer_is_refused() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    let base = f.base.lock().unwrap().clone();
+    // The 401 points at metadata on another origin.
+    *f.prm_at.lock().unwrap() =
+        Some("http://localhost:1/.well-known/oauth-protected-resource".into());
+    assert!(login_error(&fx, &f).await.contains("another origin"));
+    *f.prm_at.lock().unwrap() = None;
+    // The metadata is for another resource.
+    *f.resource.lock().unwrap() = Some(format!("{base}/other"));
+    assert!(login_error(&fx, &f).await.contains("different resource"));
+    // A prefix of the URL (or its origin) covers it.
+    *f.resource.lock().unwrap() = Some(format!("{base}/"));
+    assert_eq!(
+        fx.start(&fx.admin, &format!("{base}/mcp")).await.status(),
+        200
+    );
+    *f.resource.lock().unwrap() = None;
+    // The authorization server's metadata names another issuer.
+    *f.issuer.lock().unwrap() = Some("https://evil.example".into());
+    assert!(login_error(&fx, &f).await.contains("another issuer"));
+    assert!(resource_covers(
+        "https://h.example/mcp",
+        "https://H.example:443/mcp/"
+    ));
+    assert!(!resource_covers(
+        "https://h.example/mc",
+        "https://h.example/mcp"
+    ));
+    assert!(same_issuer("https://a.example/as/", "https://a.example/as"));
+    assert!(!same_issuer("https://a.example/as", "https://a.example/bs"));
+}
+
+#[tokio::test]
+async fn a_machine_may_only_sign_the_same_url_in_again() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    let base = f.base.lock().unwrap().clone();
+    assert_eq!(
+        fx.start(&fx.machine, &format!("{base}/mcp/"))
+            .await
+            .status(),
+        200,
+        "the same URL (a trailing slash aside)"
+    );
+    // Another URL under the same name: an admin's call.
+    let other = format!("{base}/mcp?tenant=2");
+    assert_eq!(fx.start(&fx.machine, &other).await.status(), 403);
+    assert_ne!(fx.start(&fx.admin, &other).await.status(), 403);
+}
+
+#[tokio::test]
+async fn a_refresh_whose_caller_goes_away_still_stores_the_rotated_token() {
+    let f = fake_upstream().await;
+    *f.expires_in.lock().unwrap() = 1;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    *f.expires_in.lock().unwrap() = 3600;
+    *f.refresh_delay.lock().unwrap() = Duration::from_millis(400);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let b = fx.state.mcp.as_ref().unwrap();
+    // The caller gives up while the token endpoint is still answering.
+    let gone = tokio::time::timeout(
+        Duration::from_millis(100),
+        b.access_token("claude-personal", "linear", None),
+    )
+    .await;
+    assert!(gone.is_err(), "dropped mid-refresh");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(
+        g.refresh_token.as_deref(),
+        Some("RT-SECRET-1"),
+        "the rotated refresh token was stored"
+    );
+    // And the next request uses it without another refresh.
+    assert_eq!(fx.proxy_post(1).await.status(), 200);
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_signed_out_server_is_not_brought_back_by_a_refresh() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    let b = fx.state.mcp.as_ref().unwrap();
+    let mut g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert!(b.store.remove("claude-personal", "linear").unwrap());
+    g.access_token = "late".into();
+    assert!(!b.store.update_tokens(&g).unwrap());
+    assert!(b
+        .store
+        .grant("claude-personal", "linear")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn refreshes_back_off_while_the_authorization_server_is_down() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    let b = fx.state.mcp.as_ref().unwrap();
+    let mut g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    g.access_token = "stale".into();
+    g.client.token_endpoint = "http://127.0.0.1:9/token".into();
+    b.store.save(&g).unwrap();
+    assert_eq!(fx.proxy_post(1).await.status(), 502);
+    // The next caller fails at once instead of trying the dead server again.
+    let t = std::time::Instant::now();
+    let r = fx.proxy_post(2).await;
+    assert_eq!(r.status(), 502);
+    assert!(String::from_utf8_lossy(&text(r).await).contains("trying again in"));
+    assert!(t.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn the_broker_never_reaches_private_or_local_addresses_for_a_public_server() {
+    let b = Broker::open(tempfile::tempdir().unwrap().path()).unwrap();
+    let public = b.net_for("https://mcp.example.com/mcp");
+    for u in [
+        "https://10.1.2.3/mcp",
+        "https://192.168.1.10/mcp",
+        "https://172.16.0.1/mcp",
+        "https://100.64.0.1/mcp",
+        "https://169.254.169.254/latest",
+        "https://[fd00::1]/mcp",
+        "https://[fe80::1]/mcp",
+        "https://[::ffff:10.0.0.1]/mcp",
+        "https://127.0.0.1/mcp",
+        "https://localhost/mcp",
+        "https://0.0.0.0/mcp",
+    ] {
+        assert!(public.to(u).is_err(), "{u}");
+    }
+    assert!(public.to("https://93.184.215.14/mcp").is_ok());
+    // A loopback MCP server may use loopback (a server on the fleet server's own machine).
+    let local = b.net_for("http://127.0.0.1:8123/mcp");
+    assert!(local.to("http://127.0.0.1:8123/token").is_ok());
+    assert!(local.to("https://10.0.0.1/token").is_err());
+    // A name resolving to loopback is refused when connecting, with a coarse error only.
+    let e = discover(public, "https://localhost/mcp", None)
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("public servers"), "{e:#}");
+    let (client, u) = local.to("http://127.0.0.1:9/x").unwrap();
+    let _ = (client, u);
+}
+
+#[tokio::test]
+async fn only_an_admin_adds_a_name_or_signs_one_out() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    let url = format!("{}/mcp", f.base.lock().unwrap());
+    // A machine can't add a name (else: sign out, then in again at any URL).
+    let r = fx.start(&fx.machine, &url).await;
+    assert_eq!(r.status(), 403);
+    assert!(String::from_utf8_lossy(&text(r).await).contains("pooltime server mcp login"));
+    fx.sign_in(&f).await;
+    // It may sign the same one in again (after needs_login).
+    assert_eq!(fx.start(&fx.machine, &url).await.status(), 200);
+    let del = |t: String| {
+        let fx = &fx;
+        async move {
+            fx.call(
+                "DELETE",
+                "/fleet/v1/mcp-broker/claude-personal/linear",
+                Some(&t),
+                true,
+                &[],
+                None,
+            )
+            .await
+            .status()
+        }
+    };
+    assert_eq!(del(fx.machine.clone()).await, 403);
+    assert!(fx
+        .state
+        .mcp
+        .as_ref()
+        .unwrap()
+        .store
+        .grant("claude-personal", "linear")
+        .unwrap()
+        .is_some());
+    assert_eq!(del(fx.admin.clone()).await, 204);
+}
+
+#[test]
+fn reserved_and_translated_ranges_are_refused() {
+    for ip in [
+        "240.0.0.1",
+        "255.255.255.255",
+        "198.18.0.1",
+        "198.19.255.1",
+        "64:ff9b::a00:1",
+        "2002:a00:1::1",
+        "fec0::1",
+    ] {
+        assert!(!allowed_ip(ip.parse().unwrap(), true), "{ip}");
+    }
+    for ip in ["198.20.0.1", "93.184.215.14", "2606:4700::1"] {
+        assert!(allowed_ip(ip.parse().unwrap(), false), "{ip}");
+    }
+}

@@ -3,6 +3,7 @@
 
 pub mod assistant;
 pub mod auth;
+pub mod mcp;
 pub mod placement;
 pub mod push;
 pub mod registry;
@@ -71,6 +72,9 @@ pub struct Settings {
     /// The fleet dir holding `sync.db` (config bundles and secrets for agents). `None`: no config
     /// sync (the routes answer 404, as on an older server).
     pub sync_dir: Option<PathBuf>,
+    /// The fleet dir holding `mcp.db` (the MCP sign-in broker). `None`: no broker (its routes
+    /// answer 404).
+    pub mcp_dir: Option<PathBuf>,
 }
 
 /// The default server URL and trust a join code made by the server itself carries, the same
@@ -179,6 +183,7 @@ impl Default for Settings {
             config: None,
             join: None,
             sync_dir: None,
+            mcp_dir: None,
         }
     }
 }
@@ -212,6 +217,8 @@ pub struct FleetState {
     join_codes: Mutex<std::collections::HashMap<String, Vec<Instant>>>,
     /// Config bundles and secrets for agents; `None` when off or `sync.db` can't be opened.
     pub sync: Option<sync::SyncStore>,
+    /// The MCP sign-in broker; `None` when off or `mcp.db` can't be opened.
+    pub mcp: Option<mcp::Broker>,
 }
 
 /// How many machine join codes one admin may make per [`JOIN_CODE_WINDOW`] through the API.
@@ -308,6 +315,16 @@ impl FleetState {
         if sync.is_some() {
             registry.advertise(crate::fleet::proto::server_capability::CONFIG_SYNC);
         }
+        let mcp = settings.mcp_dir.as_deref().and_then(|dir| {
+            mcp::Broker::open(dir)
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "fleet MCP broker is off: mcp.db");
+                })
+                .ok()
+        });
+        if mcp.is_some() {
+            registry.advertise(crate::fleet::proto::server_capability::MCP_BROKER);
+        }
         Arc::new(FleetState {
             auth,
             pool,
@@ -325,6 +342,7 @@ impl FleetState {
             weight_store,
             sampled: Default::default(),
             sync,
+            mcp,
         })
     }
 
@@ -723,6 +741,7 @@ impl Hosted {
                 weights: crate::config::weight_map(&cfg.weights),
                 fleet_db: Some(fleet_dir.join("fleet.db")),
                 sync_dir: Some(fleet_dir.to_path_buf()),
+                mcp_dir: Some(fleet_dir.to_path_buf()),
                 join: Some(JoinTarget::under(
                     fleet_dir,
                     &cfg.advertise,
