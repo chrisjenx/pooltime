@@ -17,6 +17,7 @@ import dev.pooltime.core.sessions.PrTone
 import dev.pooltime.core.sessions.Section
 import dev.pooltime.core.sessions.Targets
 import dev.pooltime.core.sessions.ViewMode
+import dev.pooltime.core.sessions.activityLabel
 import dev.pooltime.core.sessions.age
 import dev.pooltime.core.sessions.counts
 import dev.pooltime.core.sessions.pickRepo
@@ -24,6 +25,7 @@ import dev.pooltime.core.sessions.prTone
 import dev.pooltime.core.sessions.pulses
 import dev.pooltime.core.sessions.repoChoices
 import dev.pooltime.core.sessions.rowAge
+import dev.pooltime.core.sessions.runningTurn
 import dev.pooltime.core.sessions.sections
 import dev.pooltime.core.sessions.stateGroup
 import dev.pooltime.core.sessions.stateLabel
@@ -61,6 +63,15 @@ class SessionListTest {
 
     private fun doing(name: String, state: SessionState, kind: ActivityKind, label: String, started: Long) =
         sess(name, state, started).copy(status = SessionStatus.Idle, activity = Activity(kind, label, since = 7))
+
+    @Test
+    fun aTurnStalledOnTheModelApiIsStillRunning() {
+        val stalled = doing("s", SessionState.Working, ActivityKind.Stalled, "can't reach the model API, retrying", 8)
+        assertTrue(runningTurn(stalled))
+        assertTrue(pulses(stalled))
+        assertEquals(Group.Working, stateGroup(stalled))
+        assertEquals("can't reach the model API, retrying", activityLabel(stalled))
+    }
 
     @Test
     fun aFinishedTurnWithBackgroundWorkIsWorking() {

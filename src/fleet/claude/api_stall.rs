@@ -35,7 +35,7 @@ impl ApiStall {
         let has = |m: &[u8]| line.windows(m.len()).any(|w| w == m);
         let error =
             has(b"\"isApiErrorMessage\":true") || has(b"\"api_error\"") || has(b"\"retryAttempt\"");
-        if !error && !has(b"\"assistant\"") {
+        if !error && !has(b"\"assistant\"") && !has(b"\"user\"") {
             return;
         }
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
@@ -55,7 +55,9 @@ impl ApiStall {
             self.first_ms.get_or_insert(at);
             self.last_ms = Some(at);
             self.rate_limited = rate_limited(&v);
-        } else if kind == Some("assistant") {
+        } else if matches!(kind, Some("assistant" | "user")) {
+            // Model output, or a new prompt (a tool result always follows output): a later run
+            // of errors starts the clock afresh.
             *self = ApiStall::default();
         }
     }
@@ -204,6 +206,13 @@ mod tests {
         // A subagent's entries are its own.
         let side = retry(0, 0, 1).replace("\"isSidechain\":false", "\"isSidechain\":true");
         assert_eq!(fed(&[side.clone(), side]).stalled_since(at(2, 0)), None);
+    }
+
+    #[test]
+    fn a_new_prompt_after_a_given_up_turn_starts_clean() {
+        let s = fed(&[retry(0, 0, 1), retry(0, 30, 2), gave_up(0, 50), user(1, 0)]);
+        assert_eq!(s.stalled_since(at(1, 30)), None);
+        assert_eq!(s.stalled_since(at(2, 0)), None);
     }
 
     #[test]
