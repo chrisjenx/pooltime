@@ -135,6 +135,23 @@ private fun Main() {
             }
         }
     }
+    // A started session: where the server put it and why, over the list (with its warning, when
+    // every machine was short, for longer).
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    fun showStarted(started: dev.pooltime.core.vm.Started) {
+        cue.currentSnackbarData?.dismiss()
+        scope.launch {
+            val text = listOfNotNull(started.headline, started.warning).joinToString("\n")
+            val r = cue.showSnackbar(
+                text,
+                actionLabel = started.sessionId?.let { "Open" },
+                withDismissAction = true,
+                duration = if (started.warning != null) SnackbarDuration.Long else SnackbarDuration.Short,
+            )
+            val id = started.sessionId
+            if (r == SnackbarResult.ActionPerformed && id != null) nav = nav.openSession(id)
+        }
+    }
     // Remote push: keep this device's token registered with the fleet server (inert without Firebase).
     val push = koinInject<dev.pooltime.core.push.PushRegistrar>()
     LaunchedEffect(push) { push.start() }
@@ -237,7 +254,12 @@ private fun Main() {
         entry<Route.File>(metadata = Panes.file) { r ->
             FileViewerScreen(r.machine, r.path, r.session, onBack = ::back, onOpenFile = { go(Route.File(r.machine, it, r.session)) })
         }
-        entry<Route.NewSession> { NewSessionScreen(onClose = ::back, onStarted = { back() }) }
+        entry<Route.NewSession> {
+            NewSessionScreen(onClose = ::back, onStarted = { started ->
+                back()
+                showStarted(started)
+            })
+        }
         entry<Route.Settings> { SettingsScreen(onBack = ::back, onNotifications = { go(Route.NotificationSettings) }) }
         entry<Route.NotificationSettings> { dev.pooltime.ui.screens.NotificationSettingsScreen(onBack = ::back) }
         entry<Route.Chats>(metadata = Panes.chats) {

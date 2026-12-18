@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, Notify};
 
-use super::placement::{self, Candidate, PlacementError};
+use super::placement::{self, Candidate, PlacementError, Weights};
 use crate::fleet::proto::{
     capability, server_capability, Command, CommandResult, FleetSession, MachineInfo,
-    MachineReport, QueuedCommand, SessionInfo, Snapshot,
+    MachineReport, Placement, QueuedCommand, SessionInfo, Snapshot,
 };
 
 /// Times one command is handed out to an agent that never acks it before the server stops
@@ -32,6 +32,9 @@ pub const MAX_DELIVERIES: u32 = 5;
 /// session ended and was removed at once) has the last word. No longer than a view hides a
 /// removed session (20 s), so a removal never shows the row again.
 pub const PROVISIONAL_FOR: Duration = Duration::from_secs(20);
+
+/// Placement reasons kept for sessions' rows (the newest).
+const MAX_PLACEMENTS: usize = 500;
 
 struct InFlight {
     command: QueuedCommand,
@@ -50,6 +53,21 @@ struct Entry {
     claimed: HashMap<String, Instant>,
     /// New sessions from dispatch answers that no report has listed yet, with when they came.
     provisional: Vec<(SessionInfo, Instant)>,
+    /// Sessions dispatched here that no report has listed yet: placement counts their weight,
+    /// so a burst of dispatches spreads out. Each goes when a report lists the session its
+    /// dispatch started, the dispatch fails, or after [`PROVISIONAL_FOR`].
+    placed: Vec<Placed>,
+}
+
+/// A dispatch [`Registry::enqueue_placed`] queued, until its session shows up in a report.
+#[derive(Debug)]
+struct Placed {
+    /// The dispatch command's id.
+    command: String,
+    /// The session its result named, once it answered.
+    session: Option<String>,
+    weight: f64,
+    at: Instant,
 }
 
 impl Entry {
@@ -143,6 +161,10 @@ pub struct Registry {
     cached: Option<CachedSnapshot>,
     /// What this server can do, for [`Snapshot::server_capabilities`].
     server_capabilities: Vec<String>,
+    /// Project weights placement uses (`[fleet.weights]`).
+    weights: Weights,
+    /// Why each session the server started lately went where it did, by session id.
+    placements: HashMap<String, (Placement, Instant)>,
 }
 
 /// The last snapshot as JSON, valid while `version` and each machine's online state hold.
@@ -163,10 +185,59 @@ impl Registry {
             stale_after,
             version: 0,
             cached: None,
-            server_capabilities: [server_capability::PROFILES, server_capability::TUNNEL]
-                .map(String::from)
-                .to_vec(),
+            server_capabilities: [
+                server_capability::PROFILES,
+                server_capability::TUNNEL,
+                server_capability::WEIGHTS,
+            ]
+            .map(String::from)
+            .to_vec(),
+            weights: Weights::new(),
+            placements: HashMap::new(),
         }
+    }
+
+    /// Use these project weights for placements from now on.
+    pub fn set_weights(&mut self, weights: Weights) {
+        self.weights = weights;
+    }
+
+    pub fn weights(&self) -> &Weights {
+        &self.weights
+    }
+
+    /// `machine`'s last report.
+    pub fn report_of(&self, machine: &str) -> Option<&MachineReport> {
+        self.machines.get(machine).map(|e| &e.report)
+    }
+
+    /// The machines' last reports, online ones only.
+    pub fn online_reports(&self, now: Instant) -> Vec<&MachineReport> {
+        self.machines
+            .values()
+            .filter(|e| self.online(e, now))
+            .map(|e| &e.report)
+            .collect()
+    }
+
+    /// Remember why `session_id` went where it did, for its row.
+    pub fn note_placement(&mut self, session_id: &str, placement: Placement, now: Instant) {
+        if session_id.is_empty() {
+            return;
+        }
+        if self.placements.len() >= MAX_PLACEMENTS {
+            if let Some(oldest) = self
+                .placements
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(id, _)| id.clone())
+            {
+                self.placements.remove(&oldest);
+            }
+        }
+        self.placements
+            .insert(session_id.to_owned(), (placement, now));
+        self.version = self.version.wrapping_add(1);
     }
 
     /// List `cap` in [`Snapshot::server_capabilities`] (a feature turned on at start-up).
@@ -218,6 +289,14 @@ impl Registry {
         match self.machines.get_mut(name) {
             Some(e) => {
                 let was_offline = now.saturating_duration_since(e.last_seen) >= stale;
+                // A placement goes once a report lists the session its dispatch started.
+                e.placed.retain(|p| {
+                    now.saturating_duration_since(p.at) < PROVISIONAL_FOR
+                        && !p
+                            .session
+                            .as_ref()
+                            .is_some_and(|id| report.sessions.iter().any(|s| &s.session_id == id))
+                });
                 e.report = report;
                 e.last_seen = now;
                 e.reclaim(was_offline, now);
@@ -236,6 +315,7 @@ impl Registry {
                     notify: Arc::new(Notify::new()),
                     claimed: HashMap::new(),
                     provisional: Vec::new(),
+                    placed: Vec::new(),
                 };
                 e.reclaim(true, now);
                 self.machines.insert(name.to_string(), e);
@@ -317,6 +397,8 @@ impl Registry {
                 resources: e.report.resources.clone(),
                 pooltime_version: e.report.pooltime_version.clone(),
                 profiles: e.report.profiles.clone(),
+                role: e.report.role,
+                capacity: e.report.capacity.or(e.report.max_sessions),
             })
             .collect();
         Snapshot {
@@ -387,6 +469,11 @@ impl Registry {
                             FleetSession {
                                 machine: name.clone(),
                                 info: s.clone(),
+                                placement: self
+                                    .placements
+                                    .get(&s.session_id)
+                                    .filter(|(p, _)| p.machine == *name)
+                                    .map(|(p, _)| p.clone()),
                             },
                         ),
                     );
@@ -450,15 +537,17 @@ impl Registry {
         placement::repo_name(&e.report, repo).map(str::to_owned)
     }
 
-    /// Pick a machine for a new session in `repo`; one picked automatically must also list
-    /// `needs` (a forced one that lacks it is refused when the command is queued).
+    /// Pick a machine for a new session in `repo`, and say why; one picked automatically must
+    /// also list `needs` (a forced one that lacks it is refused when the command is queued).
+    /// Queue the dispatch with [`Registry::enqueue_placed`] (under the same lock) so its weight
+    /// counts on the machine.
     pub fn place(
         &mut self,
         repo: &str,
         requested: Option<&str>,
         needs: &str,
         now: Instant,
-    ) -> Result<String, PlacementError> {
+    ) -> Result<Placement, PlacementError> {
         let candidates: Vec<Candidate<'_>> = self
             .machines
             .iter()
@@ -469,11 +558,45 @@ impl Registry {
                 name,
                 report: &e.report,
                 online: self.online(e, now),
+                pending: e
+                    .placed
+                    .iter()
+                    .filter(|p| now.saturating_duration_since(p.at) < PROVISIONAL_FOR)
+                    .map(|p| p.weight)
+                    .sum(),
             })
             .collect();
-        let chosen = placement::choose(&candidates, repo, requested, self.round_robin)?;
+        let chosen = placement::choose(
+            &candidates,
+            &placement::Request {
+                repo,
+                requested,
+                weights: &self.weights,
+                round_robin: self.round_robin,
+            },
+        )?;
         self.round_robin = self.round_robin.wrapping_add(1);
         Ok(chosen)
+    }
+
+    /// [`Registry::enqueue`] a dispatch on the machine `placed` chose; its weight counts there
+    /// until a report lists the session it started, it fails, or [`PROVISIONAL_FOR`] passes.
+    pub fn enqueue_placed(
+        &mut self,
+        placed: &Placement,
+        command: Command,
+        now: Instant,
+    ) -> Result<(String, oneshot::Receiver<CommandResult>), EnqueueError> {
+        let (id, rx) = self.enqueue(&placed.machine, command, now)?;
+        if let Some(e) = self.machines.get_mut(&placed.machine) {
+            e.placed.push(Placed {
+                command: id.clone(),
+                session: None,
+                weight: placed.weight,
+                at: now,
+            });
+        }
+        Ok((id, rx))
     }
 
     /// Queue `command` for `machine` (online, with the capability the command needs) and wake
@@ -536,6 +659,24 @@ impl Registry {
             Some(p) if p.machine == machine => (p.starts, p.ends.clone()),
             _ => return false,
         };
+        // A dispatch that failed started nothing: its placement no longer counts. One that
+        // worked counts until a report lists its session.
+        if let (true, Some(e)) = (starts, self.machines.get_mut(machine)) {
+            let session = result
+                .session
+                .as_ref()
+                .map(|s| s.session_id.clone())
+                .or_else(|| result.session_id.clone());
+            match (result.ok, session) {
+                (true, Some(sid)) => {
+                    if let Some(p) = e.placed.iter_mut().find(|p| p.command == id) {
+                        p.session = Some(sid);
+                    }
+                }
+                (true, None) => {}
+                (false, _) => e.placed.retain(|p| p.command != id),
+            }
+        }
         if let (true, Some(gone), Some(e)) = (result.ok, ends, self.machines.get_mut(machine)) {
             let before = e.provisional.len();
             e.provisional.retain(|(s, _)| s.session_id != gone);
@@ -688,11 +829,11 @@ mod tests {
         let t0 = Instant::now();
         let r = Registry::new(Duration::from_secs(15));
         let snap = r.snapshot(t0);
-        assert_eq!(snap.server_capabilities, ["profiles", "tunnel"]);
+        assert_eq!(snap.server_capabilities, ["profiles", "tunnel", "weights"]);
         let v = serde_json::to_value(&snap).unwrap();
         assert_eq!(
             v["server_capabilities"],
-            serde_json::json!(["profiles", "tunnel"])
+            serde_json::json!(["profiles", "tunnel", "weights"])
         );
         // An older server's snapshot has none: views offer no profile choice through it.
         let old: Snapshot =
@@ -1074,5 +1215,136 @@ mod tests {
         let (id, _rx) = r.enqueue("a", dispatch(), t0).unwrap();
         assert!(!r.complete("b", &id, started("spoof"), t0));
         assert_eq!(listed(&r, t0), ["new"]);
+    }
+
+    fn ok_dispatch(id: &str) -> CommandResult {
+        CommandResult {
+            ok: true,
+            session_id: Some(id.into()),
+            ..CommandResult::default()
+        }
+    }
+
+    fn dispatch_cmd() -> Command {
+        Command::Dispatch {
+            repo: "app".into(),
+            name: "n".into(),
+            prompt: "p".into(),
+            attach: false,
+            subdir: None,
+            images: vec![],
+            model: None,
+            client_ref: None,
+            profile: None,
+        }
+    }
+
+    /// Place a session in `app` and queue its dispatch, as the dispatch route does.
+    fn place_and_queue(
+        r: &mut Registry,
+        machine: Option<&str>,
+        now: Instant,
+    ) -> (Placement, String) {
+        let p = r.place("app", machine, "dispatch", now).unwrap();
+        let (id, _rx) = r.enqueue_placed(&p, dispatch_cmd(), now).unwrap();
+        (p, id)
+    }
+
+    #[test]
+    fn a_burst_of_placements_spreads_until_reports_list_the_sessions() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.set_weights(Weights::from([("app".into(), 3.0)]));
+        let mut rep = report(&[]);
+        rep.capacity = Some(12);
+        r.report("a", rep.clone(), t0);
+        r.report("b", rep.clone(), t0);
+        let picks: Vec<(String, String)> = (0..4)
+            .map(|_| {
+                let (p, id) = place_and_queue(&mut r, None, t0);
+                (p.machine, id)
+            })
+            .collect();
+        // Round robin alone would also alternate; check the weight is what counts.
+        let machines: Vec<&str> = picks.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(machines, ["a", "b", "a", "b"]);
+        let p = r.place("app", Some("a"), "dispatch", t0).unwrap();
+        assert_eq!(p.busy, 9.0, "two placed on it, plus this one");
+
+        // A report listing a session nobody dispatched retires nothing.
+        let working = |ids: &[&str]| {
+            let mut rep = report(ids);
+            rep.capacity = Some(12);
+            for s in &mut rep.sessions {
+                s.state = crate::fleet::proto::SessionState::Working;
+                s.project = "app".into();
+            }
+            rep
+        };
+        let t1 = t0 + Duration::from_secs(1);
+        r.report("a", working(&["other"]), t1);
+        // other (3) + two placed (6) + this one (3).
+        assert_eq!(
+            r.place("app", Some("a"), "dispatch", t1).unwrap().busy,
+            12.0
+        );
+
+        // The first dispatch on a answers with s1; a report listing s1 retires just that one.
+        assert!(r.complete("a", &picks[0].1, ok_dispatch("s1"), t1));
+        r.report("a", working(&["other", "s1"]), t1);
+        // other (3) + s1 (3) + one still placed (3) + this one (3).
+        assert_eq!(
+            r.place("app", Some("a"), "dispatch", t1).unwrap().busy,
+            12.0
+        );
+
+        // After the window they no longer count.
+        let late = t0 + PROVISIONAL_FOR + Duration::from_secs(1);
+        let mut still = report(&["s1"]);
+        still.capacity = Some(12);
+        r.report("a", still.clone(), late);
+        r.report("b", still, late);
+        let z = r.place("app", Some("a"), "dispatch", late).unwrap();
+        assert_eq!(z.busy, 3.0, "s1 is not working; nothing placed lately");
+    }
+
+    #[test]
+    fn a_failed_dispatch_stops_counting_and_a_placed_session_carries_its_reason() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", report(&[]), t0);
+        let (p, id) = place_and_queue(&mut r, None, t0);
+        assert_eq!(p.busy, 2.0);
+        assert_eq!(r.place("app", None, "dispatch", t0).unwrap().busy, 4.0);
+        let failed = CommandResult {
+            ok: false,
+            ..CommandResult::default()
+        };
+        assert!(r.complete("a", &id, failed, t0));
+        assert_eq!(r.place("app", None, "dispatch", t0).unwrap().busy, 2.0);
+
+        let (id, _rx) = r.enqueue("a", dispatch_cmd(), t0).unwrap();
+        assert!(r.complete("a", &id, ok_dispatch("s9"), t0));
+        r.note_placement("s9", p.clone(), t0);
+        r.report("a", report(&["s9"]), t0);
+        let snap = r.snapshot(t0);
+        let row = snap
+            .sessions
+            .iter()
+            .find(|s| s.info.session_id == "s9")
+            .unwrap();
+        assert_eq!(row.placement.as_ref().unwrap().machine, "a");
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(v["sessions"][0]["placement"]["rule"], "only_choice");
+        assert!(v["sessions"][0]["placement"]["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("a: "));
+        // A session the server didn't place has none on the wire.
+        r.report("a", report(&["s9", "s7"]), t0);
+        let v = serde_json::to_value(r.snapshot(t0)).unwrap();
+        assert_eq!(v["sessions"][0]["session_id"], "s7");
+        assert!(v["sessions"][0].get("placement").is_none());
+        assert!(v["sessions"][1].get("placement").is_some());
     }
 }

@@ -62,7 +62,9 @@ pooltime_repos: []
 pooltime_repo_roots: []                 # e.g. ["/Users/me/git"]
 pooltime_claude_cmd: ""                 # --claude, e.g. a wrapper script; "" keeps the current one
 pooltime_probe: ""                      # --probe; "" keeps the current one
-pooltime_max_sessions: 8
+pooltime_max_sessions: 8                # older capacity setting; 8 counts as unset (use pooltime_capacity)
+pooltime_role: heavy                    # --role: heavy (a mini) or light (a laptop)
+pooltime_capacity: auto                 # --capacity: weight units, or auto (from cores and memory)
 pooltime_auto_update: true
 
 # ---- inference (pooltime agent setup) -----------------------------------------------------------

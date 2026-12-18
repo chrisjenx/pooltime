@@ -183,4 +183,21 @@ class FleetApiTest {
         // The explanation is said once: the server's own wording is not appended in parentheses.
         assertTrue("(" !in e.message!!, e.message)
     }
+
+    @Test
+    fun weightsAreReadAndSetByClassNumberOrCleared() = runTest {
+        val a = api { respond("""{"weights":[{"project":"app","weight":3.0,"class":"heavy","configured":true,"sessions":2}],"can_apply":true}""", HttpStatusCode.OK, json) }
+        val w = a.weights()
+        assertEquals("heavy", w.weights.single().weightClass)
+        assertTrue(w.canApply)
+        a.setWeight("app", "light")
+        a.setWeight("app", 2.5)
+        a.setWeight("app", null)
+        assertEquals(listOf(HttpMethod.Get, HttpMethod.Post, HttpMethod.Post, HttpMethod.Post), seen.map { it.first.method })
+        assertTrue(seen.all { it.first.url.encodedPath == "/fleet/v1/weights" })
+        assertEquals("""{"project":"app","weight":"light"}""", seen[1].second)
+        assertEquals("""{"project":"app","weight":2.5}""", seen[2].second)
+        assertEquals("""{"project":"app","weight":null}""", seen[3].second)
+        assertFailsWith<IllegalArgumentException> { a.setWeight(" ", "heavy") }
+    }
 }

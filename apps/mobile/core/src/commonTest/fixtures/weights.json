@@ -1,0 +1,30 @@
+{
+  "weights": [
+    {
+      "project": "app",
+      "weight": 2.0,
+      "class": "medium",
+      "configured": true,
+      "observed": 3.1,
+      "sessions": 9,
+      "suggested": 3.0,
+      "suggested_class": "heavy"
+    },
+    {
+      "project": "example/tools",
+      "weight": 1.0,
+      "class": "light",
+      "configured": true,
+      "observed": 0.8,
+      "sessions": 6
+    },
+    {
+      "project": "web",
+      "weight": 2.0,
+      "class": "medium",
+      "configured": false,
+      "sessions": 0
+    }
+  ],
+  "can_apply": true
+}

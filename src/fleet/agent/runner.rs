@@ -55,6 +55,9 @@ const SIZE_EVERY: Duration = Duration::from_secs(30 * 60);
 /// First automatic cleanup after the agent starts, so restarts don't postpone it forever.
 const FIRST_CLEANUP_AFTER: Duration = Duration::from_secs(120);
 const RESOURCE_TICK: Duration = Duration::from_secs(15);
+/// With free disk under the low-disk floor, a cleanup pass runs at once, but no more often
+/// than this.
+const LOW_DISK_CLEANUP_GAP: Duration = Duration::from_secs(10 * 60);
 /// How often shared Claude Code files are linked and synced (and the setting re-read).
 pub const SHARE_EVERY: Duration = Duration::from_secs(3);
 /// How long a session this agent started carries its dispatch's `client_ref` in reports.
@@ -536,7 +539,22 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
     let mut next_size = start + SIZE_EVERY;
     let mut next_clean = start + FIRST_CLEANUP_AFTER;
     let clean_every = Duration::from_secs(cfg.cleanup.interval_minutes.max(1) * 60);
+    let mut last_clean: Option<Instant> = None;
     loop {
+        // Short of disk: clean now rather than at the next interval.
+        let low = crate::config::home_dir()
+            .and_then(|h| super::resources::disk_usage(&h))
+            .is_some_and(|(free, total)| {
+                crate::fleet::server::placement::low_disk_bytes(free, Some(total))
+            });
+        if low
+            && cfg.cleanup.enabled
+            && last_clean.is_none_or(|at| at.elapsed() >= LOW_DISK_CLEANUP_GAP)
+            && next_clean > Instant::now()
+        {
+            tracing::info!("free disk is under the low-disk floor: cleaning up now");
+            next_clean = Instant::now();
+        }
         if Instant::now() >= next_scan {
             // Each profile's commands and skills, from its own folder.
             let (dirs, all) = (
@@ -615,6 +633,7 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
                 next_scan = Instant::now();
             }
             next_clean = Instant::now() + clean_every;
+            last_clean = Some(Instant::now());
             continue;
         }
         tokio::time::sleep(RESOURCE_TICK).await;

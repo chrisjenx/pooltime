@@ -1,0 +1,23 @@
+{
+  "machine": "mini-1",
+  "result": {
+    "ok": true,
+    "error": null,
+    "job_id": "a1b2c3d4",
+    "session_id": "a1b2c3d4-8b4d-4c7a-9e21-5d0b7a9c3f6c"
+  },
+  "placement": {
+    "machine": "mini-1",
+    "rule": "all_busy",
+    "summary": "mini-1: all busy: least bad · busy 8/6 · load 9.5/10 · 2.1 GB free",
+    "warning": "mini-1 is over capacity (busy 8/6): every machine is; started on the least bad",
+    "weight": 2.0,
+    "busy": 8.0,
+    "capacity": 6.0,
+    "load1": 9.5,
+    "cores": 10,
+    "mem_free_bytes": 2254857830,
+    "swap_used_mb": 0.0,
+    "mem_pressure": false
+  }
+}

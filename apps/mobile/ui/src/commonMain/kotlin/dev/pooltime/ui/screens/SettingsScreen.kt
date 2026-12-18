@@ -42,6 +42,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.core.repo.VoiceInput
 import dev.pooltime.core.vm.SettingsViewModel
+import dev.pooltime.core.vm.WeightsViewModel
+import dev.pooltime.core.vm.suggestionText
+import dev.pooltime.core.vm.weightLine
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.foundation.layout.size
 import dev.pooltime.ui.components.Gap
 import dev.pooltime.ui.components.SectionLabel
 import dev.pooltime.ui.theme.Mono
@@ -50,7 +56,12 @@ import org.koin.compose.viewmodel.koinViewModel
 const val APP_VERSION = "0.1.0"
 
 @Composable
-fun SettingsScreen(onBack: () -> Unit, onNotifications: () -> Unit = {}, vm: SettingsViewModel = koinViewModel()) {
+fun SettingsScreen(
+    onBack: () -> Unit,
+    onNotifications: () -> Unit = {},
+    vm: SettingsViewModel = koinViewModel(),
+    weights: WeightsViewModel = koinViewModel(),
+) {
     val creds by vm.credentials.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     var confirmLeave by remember { mutableStateOf(false) }
@@ -94,6 +105,7 @@ fun SettingsScreen(onBack: () -> Unit, onNotifications: () -> Unit = {}, vm: Set
                     }
                 }
             }
+            ProjectWeights(weights)
             Gap(24)
             SectionLabel("Appearance")
             Gap(8)
@@ -177,6 +189,61 @@ fun SettingsScreen(onBack: () -> Unit, onNotifications: () -> Unit = {}, vm: Set
             },
             dismissButton = { TextButton(onClick = { confirmLeave = false }) { Text("Cancel") } },
         )
+    }
+}
+
+/**
+ * Each project's weight (what placement counts a session of it as), what it is seen to cost, and,
+ * where that is clearly off, a suggestion an admin can apply with one tap. Only on servers that
+ * have weights; nothing changes without that tap.
+ */
+@Composable
+private fun ProjectWeights(vm: WeightsViewModel) {
+    val ui by vm.ui.collectAsStateWithLifecycle()
+    if (!ui.available) return
+    LaunchedEffect(Unit) { vm.refresh() }
+    Gap(24)
+    SectionLabel("Project weights")
+    Gap(4)
+    Text(
+        "How much a session of each project counts when the server picks a machine (light 1, medium 2, heavy 3), next to what it is seen to cost over the last week.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Gap(8)
+    if (ui.loading && !ui.loaded) {
+        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+    } else if (ui.loaded && ui.weights.isEmpty()) {
+        Text("No projects seen yet.", style = MaterialTheme.typography.bodyMedium)
+    }
+    ui.weights.forEach { w ->
+        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = Spacing.m)) {
+                Text(w.project, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(weightLine(w), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                suggestionText(w)?.let {
+                    Text("Behaves like $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                }
+            }
+            if (ui.canApply && w.suggested != null) {
+                if (ui.applying == w.project) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                } else {
+                    TextButton(onClick = { vm.apply(w) }, enabled = ui.applying == null) { Text("Apply") }
+                }
+            }
+        }
+    }
+    if (ui.weights.any { it.suggested != null } && !ui.canApply) {
+        Text(
+            "Suggestions are applied by an admin view on a server with a config file (or `[fleet.weights]` in its config.toml).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+    ui.error?.let {
+        Text("Project weights: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        TextButton(onClick = vm::refresh) { Text("Try again") }
     }
 }
 

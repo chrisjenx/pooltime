@@ -169,6 +169,32 @@ pub struct Load {
     pub swap_used_mb: Option<f64>,
     /// Output of the operator's custom probe command.
     pub custom: Option<f64>,
+    /// The machine is short of memory right now: macOS' memory pressure level is warn or
+    /// critical, or Linux PSI `some avg10` is over 10. `None` when unknown (older agents).
+    /// Unlike used swap, which macOS keeps long after the pressure ends, this clears at once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_pressure: Option<bool>,
+}
+
+/// What a machine is for: placement keeps heavy projects off `light` machines (a laptop) while
+/// a `heavy` one (a desktop or mini) has room, and prefers a `light` one with room for light
+/// projects. An older agent, or an unknown role, is `heavy`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineRole {
+    Light,
+    #[default]
+    #[serde(other)]
+    Heavy,
+}
+
+impl MachineRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MachineRole::Heavy => "heavy",
+            MachineRole::Light => "light",
+        }
+    }
 }
 
 /// Disk, memory and worktree state of a machine, plus what the agent's cleanup removed.
@@ -475,10 +501,18 @@ pub struct MachineReport {
     pub resources: Resources,
     pub pooltime_version: Option<String>,
     /// Active sessions at which the machine counts as full (`max_sessions` in `agent.toml`).
+    /// Newer agents send their [`MachineReport::capacity`] here too, for older servers.
     pub max_sessions: Option<u32>,
     /// The Claude Code profiles the agent serves, the default first. Empty from older agents.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<ProfileInfo>,
+    /// `heavy` (the default) or `light` (a laptop). `None` from older agents: heavy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<MachineRole>,
+    /// Project weight units the machine carries before it counts as full (a heavy project is
+    /// 3, a medium one 2, a light one 1). `None` from older agents: `max_sessions` is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<u32>,
 }
 
 /// One Claude Code profile (settings dir) an agent serves.
@@ -499,12 +533,64 @@ pub struct ProfileInfo {
     pub commands: Vec<CommandInfo>,
 }
 
+/// Why the server put a new session on a machine: the rule that decided and the numbers it
+/// decided on. In a dispatch's answer and on the session's row ([`FleetSession::placement`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Placement {
+    pub machine: String,
+    /// [`placement_rule`]: what decided.
+    pub rule: String,
+    /// One line for people: `mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free`.
+    pub summary: String,
+    /// Set when the machine was over capacity or short of memory and the session started
+    /// there anyway (every machine was busy, or it was asked for).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// The project's weight (heavy 3, medium 2, light 1).
+    pub weight: f64,
+    /// The machine's busy weight with this session: its working sessions, its placements not
+    /// yet reported, and this one.
+    pub busy: f64,
+    pub capacity: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load1: Option<f64>,
+    pub cores: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_free_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap_used_mb: Option<f64>,
+    pub mem_pressure: bool,
+}
+
+/// [`Placement::rule`] values.
+pub mod placement_rule {
+    /// The machine named in the request.
+    pub const REQUESTED: &str = "requested";
+    /// The only machine that could take it.
+    pub const ONLY_CHOICE: &str = "only_choice";
+    /// The lowest score.
+    pub const LEAST_LOADED: &str = "least_loaded";
+    /// A heavy project, with the light machines (a laptop) skipped while a heavy one has room.
+    pub const KEPT_OFF_LIGHT: &str = "kept_off_light";
+    /// A light project on a light machine with room.
+    pub const LIGHT_PREFERRED: &str = "light_preferred";
+    /// Every machine was over capacity: the least bad one.
+    pub const ALL_BUSY: &str = "all_busy";
+    /// Every machine was short of memory: the least bad one.
+    pub const ALL_UNDER_PRESSURE: &str = "all_under_pressure";
+}
+
 /// Server view of a session: the machine currently holding it plus its info.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FleetSession {
     pub machine: String,
     #[serde(flatten)]
     pub info: SessionInfo,
+    /// Why the server placed it there, when it did (sessions it started lately). Left out
+    /// otherwise and by older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
 }
 
 /// One machine as a view sees it.
@@ -527,6 +613,12 @@ pub struct MachineInfo {
     /// The Claude Code profiles the machine's agent serves ([`MachineReport::profiles`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<ProfileInfo>,
+    /// [`MachineReport::role`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<MachineRole>,
+    /// [`MachineReport::capacity`], else its `max_sessions` (older agents).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<u32>,
 }
 
 /// Everything a view shows: machines (offline ones included) and the sessions of online ones.
@@ -556,6 +648,8 @@ pub mod server_capability {
     pub const TUNNEL: &str = "tunnel";
     /// Takes chunked uploads for a session's machine (`/fleet/v1/sessions/{id}/uploads`).
     pub const UPLOADS: &str = "uploads";
+    /// Places by project weight and lists weights and suggestions (`/fleet/v1/weights`).
+    pub const WEIGHTS: &str = "weights";
 }
 
 /// What stopped a session, as the assistant's peek classifies it.
@@ -1223,6 +1317,18 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_role_is_heavy() {
+        let role = |s: &str| serde_json::from_str::<MachineRole>(s).unwrap();
+        assert_eq!(role(r#""light""#), MachineRole::Light);
+        assert_eq!(role(r#""heavy""#), MachineRole::Heavy);
+        assert_eq!(role(r#""gpu-box""#), MachineRole::Heavy);
+        assert_eq!(MachineRole::default(), MachineRole::Heavy);
+        let r: MachineReport =
+            serde_json::from_value(serde_json::json!({"machine": "m", "role": "turbo"})).unwrap();
+        assert_eq!(r.role, Some(MachineRole::Heavy));
+    }
+
+    #[test]
     fn report_round_trips() {
         let report = MachineReport {
             protocol: PROTOCOL_VERSION,
@@ -1234,6 +1340,8 @@ mod tests {
             claude_cmd: Some("claude".into()),
             capabilities: vec!["dispatch".into(), "stop".into()],
             profiles: vec![],
+            role: Some(MachineRole::Light),
+            capacity: Some(5),
             repos: vec![Repo {
                 name: "app".into(),
                 path: "/Users/x/app".into(),
@@ -1245,6 +1353,7 @@ mod tests {
                 mem_free: Some(0.9),
                 swap_used_mb: Some(0.0),
                 custom: Some(3.0),
+                mem_pressure: Some(false),
             },
             sessions: vec![sample_session()],
             resources: Resources {
@@ -1305,6 +1414,7 @@ mod tests {
         let fs = FleetSession {
             machine: "m".into(),
             info: sample_session(),
+            placement: None,
         };
         let v = serde_json::to_value(&fs).unwrap();
         assert_eq!(v["machine"], "m");

@@ -10,6 +10,10 @@ import dev.pooltime.core.proto.JoinResponse
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.proto.Weights
+import dev.pooltime.core.vm.Started
+import dev.pooltime.core.vm.suggestionText
+import dev.pooltime.core.vm.weightLine
 import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.groupOf
 import dev.pooltime.core.sessions.prsOf
@@ -17,6 +21,7 @@ import dev.pooltime.core.sessions.sections
 import dev.pooltime.core.sessions.summary
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -108,5 +113,59 @@ class ProtocolFixturesTest {
         assertEquals("a1b2c3d4", o.result.jobId)
         val e = FleetJson.decodeFromString(ErrorBody.serializer(), Fixtures.commandErrorJson)
         assertEquals("no online machine has that session", e.error)
+    }
+
+    @Test
+    fun dispatchSaysWhereAndWhy() {
+        val o = FleetJson.decodeFromString(CommandOutcome.serializer(), Fixtures.dispatchOutcomeJson)
+        val p = o.placement!!
+        assertEquals("mini-1", p.machine)
+        assertEquals("all_busy", p.rule)
+        assertEquals(8.0, p.busy)
+        assertEquals(6.0, p.capacity)
+        assertEquals(10, p.cores)
+        assertTrue(p.memFreeBytes!! > Int.MAX_VALUE)
+        val started = Started(o.machine, o.result.sessionId, p)
+        assertTrue(started.headline.startsWith("Placed on mini-1: all busy"), started.headline)
+        assertTrue(started.warning!!.contains("over capacity"))
+        // An older server: no placement, only where.
+        val old = FleetJson.decodeFromString(CommandOutcome.serializer(), Fixtures.commandOutcomeJson)
+        assertNull(old.placement)
+        assertEquals("Started on mini-1", Started(old.machine, old.result.sessionId, old.placement).headline)
+        assertNull(Started(old.machine, null, null).warning)
+    }
+
+    @Test
+    fun snapshotPlacementRoleCapacityAndMemoryPressure() {
+        val placed = snap.sessions.single { it.name == "fix login redirect" }
+        assertEquals("least_loaded", placed.placement?.rule)
+        assertTrue(placed.placement!!.summary.startsWith("mini-1: least loaded"))
+        assertNull(placed.placement!!.warning)
+        assertTrue(snap.sessions.any { it.placement == null })
+        val m = snap.machines[0]
+        assertEquals("heavy", m.role)
+        assertEquals(6, m.capacity)
+        assertEquals(false, m.load.memPressure)
+        // An older agent says none of it.
+        assertNull(snap.machines[1].role)
+        assertNull(snap.machines[1].capacity)
+        assertNull(snap.machines[1].load.memPressure)
+    }
+
+    @Test
+    fun weightsListParsesAndReads() {
+        val w = FleetJson.decodeFromString(Weights.serializer(), Fixtures.weightsJson)
+        assertTrue(w.canApply)
+        assertEquals(listOf("app", "example/tools", "web"), w.weights.map { it.project })
+        val app = w.weights[0]
+        assertEquals("medium", app.weightClass)
+        assertEquals(3.0, app.suggested)
+        assertEquals("heavy", app.suggestedClass)
+        assertEquals("medium (2.0) · costs 3.1 · 9 sessions", weightLine(app))
+        assertEquals("heavy (3.0)", suggestionText(app))
+        val web = w.weights[2]
+        assertNull(web.observed)
+        assertNull(suggestionText(web))
+        assertEquals("medium (2.0) · default · 0 sessions", weightLine(web))
     }
 }

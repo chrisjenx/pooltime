@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.proto.Placement
 import dev.pooltime.core.repo.ProfileFilterStore
 import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.sessions.ProfileOption
@@ -29,6 +30,16 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+/** A session the server started: where, and why there (null [placement] from older servers). */
+data class Started(val machine: String, val sessionId: String?, val placement: Placement?) {
+    /** `Placed on mini-a: least loaded · busy 6/12 · …`, or `Started on mini-a`. */
+    val headline: String
+        get() = placement?.summary?.takeIf { it.isNotBlank() }?.let { "Placed on $it" } ?: "Started on $machine"
+
+    /** Set when it went somewhere over capacity or short of memory. */
+    val warning: String? get() = placement?.warning?.takeIf { it.isNotBlank() }
+}
 
 data class MachineChoice(val name: String, val online: Boolean, val canDispatch: Boolean)
 
@@ -72,10 +83,10 @@ class NewSessionViewModel(
     override fun onCleared() {
         drafts.flush()
     }
-    private val _started = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    private val _started = MutableSharedFlow<Started>(extraBufferCapacity = 1)
 
-    /** The started session's machine, once the server placed it. */
-    val started: SharedFlow<String> = _started
+    /** The started session: its machine and why there, once the server placed it. */
+    val started: SharedFlow<Started> = _started
 
     val ui: StateFlow<NewSessionUi> = combine(repo.state, local, profileFilter.filter) { s, l, filter ->
         val snap = s.snapshot
@@ -149,7 +160,7 @@ class NewSessionViewModel(
                 val out = repo.dispatch(r.repo, r.name, r.prompt, r.machine, r.subdir, local.value.images, r.profile)
                 local.value = NewSessionUi()
                 drafts.clear(DraftKeys.NEW_SESSION)
-                _started.tryEmit(out.machine)
+                _started.tryEmit(Started(out.machine, out.result.sessionId, out.placement))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

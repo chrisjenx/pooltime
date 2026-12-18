@@ -30,9 +30,22 @@ pub struct Worktree {
     pub touched: Option<SystemTime>,
     /// Short name of the remote default branch (`main`), never deleted locally.
     pub default_branch: Option<String>,
+    /// Changes to tracked files (staged or not); untracked and ignored files don't count.
+    pub tracked_changes: bool,
+    /// The branch has commits it didn't start from (its reflog's first entry), so "in the
+    /// default branch" means its work landed, not that nothing was done yet.
+    pub own_commits: bool,
+    /// The branch's upstream is gone (deleted after a merge, say).
+    pub upstream_gone: bool,
 }
 
 impl Worktree {
+    /// Its work really landed: commits of its own now in the default branch, or its upstream
+    /// deleted with nothing unpushed. A fresh worktree with no commits is not merged here.
+    pub fn work_landed(&self) -> bool {
+        (self.merged && self.own_commits) || (self.upstream_gone && !self.unpushed)
+    }
+
     pub fn idle(&self, now: SystemTime) -> Option<Duration> {
         self.touched
             .map(|t| now.duration_since(t).unwrap_or(Duration::ZERO))
@@ -208,8 +221,15 @@ fn inspect(
     let in_default = default.is_some_and(|d| {
         git(wt, &["merge-base", "--is-ancestor", "HEAD", d]).is_ok_and(|o| o.status.success())
     });
-    let merged = in_default || (!unpushed && upstream_gone(wt, e.branch.as_deref()));
+    let gone = upstream_gone(wt, e.branch.as_deref());
+    let merged = in_default || (!unpushed && gone);
+    let tracked_changes = git_out(wt, &["status", "--porcelain", "--untracked-files=no"])
+        .is_none_or(|s| !s.trim().is_empty());
+    let own_commits = own_commits(wt, e.branch.as_deref());
     Worktree {
+        tracked_changes,
+        own_commits,
+        upstream_gone: gone,
         repo: repo.to_owned(),
         repo_path: repo_path.to_path_buf(),
         touched: last_touched(wt),
@@ -240,6 +260,38 @@ fn is_local_file(path: &str) -> bool {
         || name == "CLAUDE.local.md"
         || name == "local.properties"
         || path.ends_with(".claude/settings.local.json")
+}
+
+/// The branch's reflog shows a commit made on it (a commit, amend, cherry-pick or rebase), not
+/// just HEAD moving (a fast-forward, pull or reset). Detached, or no reflog: false.
+pub(crate) fn own_commits(wt: &Path, branch: Option<&str>) -> bool {
+    let Some(b) = branch else { return false };
+    let r = format!("refs/heads/{b}");
+    git_out(wt, &["reflog", "show", "--format=%gs", &r])
+        .is_some_and(|log| log.lines().any(made_a_commit))
+}
+
+/// A reflog subject that records a commit made on the branch.
+fn made_a_commit(subject: &str) -> bool {
+    let s = subject.trim_start();
+    ["commit:", "commit (", "cherry-pick", "rebase"]
+        .iter()
+        .any(|p| s.starts_with(p))
+}
+
+/// How long ago the worktree's tracked files and its index last changed (their newest mtime).
+/// `None` when git can't list them. Blocking: stats every tracked file.
+pub fn tracked_idle(wt: &Path, now: SystemTime) -> Option<Duration> {
+    let files = git_out(wt, &["ls-files", "-z"])?;
+    let index = git_out(wt, &["rev-parse", "--git-path", "index"]).map(|p| wt.join(p.trim()))?;
+    let newest = files
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(|f| wt.join(f))
+        .chain([index, wt.to_path_buf()])
+        .filter_map(|p| std::fs::symlink_metadata(p).ok()?.modified().ok())
+        .max()?;
+    Some(now.duration_since(newest).unwrap_or(Duration::ZERO))
 }
 
 fn upstream_gone(wt: &Path, branch: Option<&str>) -> bool {
@@ -314,6 +366,96 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<()> {
 pub(crate) mod tests {
     use super::*;
 
+    fn g(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn own_commits_means_a_commit_made_on_the_branch_not_head_moving() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap().join("app");
+        std::fs::create_dir(&repo).unwrap();
+        g(&repo, &["init", "-q"]);
+        g(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let wt = repo.parent().unwrap().join("wt");
+        g(
+            &repo,
+            &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+        );
+        assert!(!own_commits(&wt, Some("feat")), "just created");
+        // main moves on; the branch only fast-forwards to it.
+        g(&repo, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        g(&wt, &["merge", "-q", "--ff-only", "main"]);
+        assert!(
+            !own_commits(&wt, Some("feat")),
+            "a fast-forward is not a commit"
+        );
+        g(&wt, &["reset", "-q", "--hard", "main~1"]);
+        assert!(!own_commits(&wt, Some("feat")), "nor is a reset");
+        // A real commit counts, as does an amend.
+        g(&wt, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        assert!(own_commits(&wt, Some("feat")));
+        g(
+            &wt,
+            &["commit", "-q", "--amend", "--allow-empty", "-m", "mine2"],
+        );
+        assert!(own_commits(&wt, Some("feat")));
+        // Detached: no branch, nothing of its own.
+        assert!(!own_commits(&wt, None));
+        // No reflog for the branch: unknown, so no.
+        let common = g(&repo, &["rev-parse", "--git-common-dir"]);
+        let log = repo.join(common.trim()).join("logs/refs/heads/feat");
+        std::fs::remove_file(&log).unwrap();
+        assert!(!own_commits(&wt, Some("feat")));
+    }
+
+    #[test]
+    fn reflog_subjects_that_are_commits() {
+        for yes in [
+            "commit: add x",
+            "commit (amend): add x",
+            "commit (merge): Merge main",
+            "commit (initial): base",
+            "cherry-pick: fix",
+            "rebase (finish): refs/heads/feat onto abc",
+            "rebase (pick): y",
+        ] {
+            assert!(made_a_commit(yes), "{yes}");
+        }
+        for no in [
+            "branch: Created from main",
+            "merge main: Fast-forward",
+            "pull: Fast-forward",
+            "reset: moving to main",
+            "",
+        ] {
+            assert!(!made_a_commit(no), "{no}");
+        }
+    }
+
     #[test]
     fn porcelain_records() {
         let text = "worktree /r/app\nHEAD abc\nbranch refs/heads/main\n\n\
@@ -340,6 +482,9 @@ pub(crate) mod tests {
             merged: true,
             touched: None,
             default_branch: Some("main".into()),
+            tracked_changes: false,
+            own_commits: true,
+            upstream_gone: false,
         }
     }
 

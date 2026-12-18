@@ -127,6 +127,7 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/tunnels", post(super::tunnel::create))
         .route("/fleet/v1/tunnels/{id}/view", get(super::tunnel::view))
         .route("/fleet/v1/tunnels/{id}/agent", get(super::tunnel::agent))
+        .route("/fleet/v1/weights", get(weights_get).post(weights_set))
         .route("/fleet/v1/push", get(push_get))
         .route("/fleet/v1/push/register", post(push_register))
         .route("/fleet/v1/push/unregister", post(push_unregister))
@@ -245,6 +246,7 @@ async fn report(
     }
     state.registry().report(&p.name, report, Instant::now());
     state.bump();
+    state.sample_weights(&p.name);
     // The report is recorded either way: an answer that can't be made is a plain 204.
     match &state.assistant {
         Some(a) => match assistant::report_answer(&state, a, p.name).await {
@@ -431,6 +433,9 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Result<Respo
 struct CommandOutcome {
     machine: String,
     result: CommandResult,
+    /// A dispatch's placement: why the server picked `machine`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement: Option<crate::fleet::proto::Placement>,
 }
 
 /// Queue `command` for `machine` and wait for the agent's answer.
@@ -450,7 +455,11 @@ async fn run_command_for(
     wait: Duration,
 ) -> Result<Json<CommandOutcome>, ApiError> {
     match state.call(&machine, command, wait).await {
-        Ok(result) => Ok(Json(CommandOutcome { machine, result })),
+        Ok(result) => Ok(Json(CommandOutcome {
+            machine,
+            result,
+            placement: None,
+        })),
         Err(CallError::Enqueue(e)) => Err(e.into()),
         Err(CallError::Timeout) => Err(ApiError::new(
             StatusCode::GATEWAY_TIMEOUT,
@@ -500,36 +509,76 @@ async fn dispatch(
             return Err(bad(format!("invalid client_ref {r:?}")));
         }
     }
-    let (machine, repo) = {
+    state.refresh_weights();
+    let profile = req.profile.as_deref().is_some_and(|p| !p.trim().is_empty());
+    let needs = if profile {
+        // An older agent would quietly start it in its default profile.
+        capability::PROFILES
+    } else if req.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+        // An older agent would quietly start it on its default model.
+        capability::MODEL
+    } else if req.images.is_empty() {
+        capability::DISPATCH
+    } else {
+        capability::IMAGES
+    };
+    // Place and queue under one lock, so the next dispatch counts this one.
+    let (placed, id, rx) = {
         let mut reg = state.registry();
-        let profile = req.profile.as_deref().is_some_and(|p| !p.trim().is_empty());
-        let needs = if profile {
-            // An older agent would quietly start it in its default profile.
-            capability::PROFILES
-        } else if req.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
-            // An older agent would quietly start it on its default model.
-            capability::MODEL
-        } else if req.images.is_empty() {
-            capability::DISPATCH
-        } else {
-            capability::IMAGES
+        let now = Instant::now();
+        let placed = reg.place(&req.repo, req.machine.as_deref(), needs, now)?;
+        let repo = reg
+            .repo_name(&placed.machine, &req.repo)
+            .unwrap_or(req.repo);
+        let command = Command::Dispatch {
+            repo,
+            name: req.name,
+            prompt: req.prompt,
+            attach: req.attach,
+            subdir: req.subdir,
+            images: req.images,
+            model: req.model.filter(|m| !m.trim().is_empty()),
+            client_ref: req.client_ref,
+            profile: req.profile.filter(|p| !p.trim().is_empty()),
         };
-        let machine = reg.place(&req.repo, req.machine.as_deref(), needs, Instant::now())?;
-        let repo = reg.repo_name(&machine, &req.repo).unwrap_or(req.repo);
-        (machine, repo)
+        let (id, rx) = reg
+            .enqueue_placed(&placed, command, now)
+            .map_err(ApiError::from)?;
+        (placed, id, rx)
     };
-    let command = Command::Dispatch {
-        repo,
-        name: req.name,
-        prompt: req.prompt,
-        attach: req.attach,
-        subdir: req.subdir,
-        images: req.images,
-        model: req.model.filter(|m| !m.trim().is_empty()),
-        client_ref: req.client_ref,
-        profile: req.profile.filter(|p| !p.trim().is_empty()),
-    };
-    run_command(&state, machine, command).await
+    if let Some(w) = &placed.warning {
+        tracing::warn!(machine = %placed.machine, "placement: {w}");
+    }
+    let machine = placed.machine.clone();
+    match state
+        .await_result(id, rx, state.settings.command_wait, true)
+        .await
+    {
+        Ok(result) => {
+            if result.ok {
+                let id = result
+                    .session
+                    .as_ref()
+                    .map(|s| s.session_id.clone())
+                    .or_else(|| result.session_id.clone())
+                    .unwrap_or_default();
+                state
+                    .registry()
+                    .note_placement(&id, placed.clone(), Instant::now());
+                state.bump();
+            }
+            Ok(Json(CommandOutcome {
+                machine,
+                result,
+                placement: Some(placed),
+            }))
+        }
+        Err(CallError::Enqueue(e)) => Err(e.into()),
+        Err(CallError::Timeout) => Err(ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            format!("machine {machine} did not answer in time"),
+        )),
+    }
 }
 
 #[derive(Deserialize)]
@@ -794,6 +843,81 @@ async fn pool(
 
 fn internal(e: anyhow::Error) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+/// Project weights next to what projects are seen to cost, with suggestions.
+#[derive(Serialize)]
+struct WeightsView {
+    weights: Vec<super::weights::WeightRow>,
+    /// An admin may set weights here (the server has a `config.toml` to write).
+    can_apply: bool,
+}
+
+async fn weights_get(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<WeightsView>, ApiError> {
+    let p = authorize(&state, &headers, Role::View)?;
+    weights_view(&state, p.role == Role::Admin)
+}
+
+fn weights_view(state: &FleetState, admin: bool) -> Result<Json<WeightsView>, ApiError> {
+    Ok(Json(WeightsView {
+        weights: state.weight_rows().map_err(internal)?,
+        can_apply: admin && state.settings.config.is_some(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct WeightSet {
+    project: String,
+    /// `heavy`, `medium`, `light`, a number, or null to clear it (back to medium).
+    weight: Option<serde_json::Value>,
+}
+
+/// Set a project's weight (an Apply): admins only; written to `config.toml`.
+async fn weights_set(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<WeightSet>,
+) -> Result<Json<WeightsView>, ApiError> {
+    authorize(&state, &headers, Role::Admin)?;
+    let bad = |m: String| ApiError::new(StatusCode::BAD_REQUEST, m);
+    not_blank(&req.project, "a project")?;
+    let weight = match req.weight {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            Some(crate::config::ProjectWeight::parse(&s).map_err(bad)?)
+        }
+        Some(serde_json::Value::Number(n)) => Some(
+            crate::config::ProjectWeight::checked(n.as_f64().unwrap_or(f64::NAN)).map_err(bad)?,
+        ),
+        Some(_) => {
+            return Err(bad(
+                "weight must be heavy, medium, light, a number or null".into()
+            ))
+        }
+    };
+    if state.settings.config.is_none() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "this fleet server has no config.toml to write",
+        ));
+    }
+    let project = req.project.trim().to_owned();
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || st.set_weight(&project, weight))
+        .await
+        .map_err(|e| internal(e.into()))?
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "fleet weights: could not save");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not save the weight",
+            )
+        })?;
+    tracing::info!(project = %req.project.trim(), weight = ?weight.map(|w| w.0), "fleet weight set");
+    weights_view(&state, true)
 }
 
 /// `GET /fleet/v1/push`: whether pushes are on, what they announce, and the Firebase client

@@ -79,6 +79,16 @@ pub enum AgentCmd {
         /// Repeatable; replaces the list. `""` clears it.
         #[arg(long = "project-color", value_name = "DIR=COLOR")]
         project_colors: Vec<String>,
+        /// What this machine is for: `heavy` (the default: a desktop or mini) or `light` (a
+        /// laptop: heavy projects go elsewhere while a heavy machine has room, light ones
+        /// prefer it).
+        #[arg(long, value_name = "ROLE", value_parser = parse_role)]
+        role: Option<crate::fleet::proto::MachineRole>,
+        /// Project weight units this machine carries (heavy project 3, medium 2, light 1);
+        /// `auto` derives it from the hardware: min(cores / 1.5, memory GB / 5), halved for
+        /// `--role light`.
+        #[arg(long, value_name = "N|auto", value_parser = parse_capacity)]
+        capacity: Option<Capacity>,
     },
     /// Remove merged, clean, pushed worktrees idle past `[cleanup] worktree_idle_hours` and trim
     /// configured caches over their cap, once, now.
@@ -325,6 +335,51 @@ fn join_next_step(cfg: &AgentConfig) -> &'static str {
     }
 }
 
+/// `--capacity`: a number of weight units, or derived from the hardware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capacity {
+    Auto,
+    Units(u32),
+}
+
+fn parse_role(s: &str) -> Result<crate::fleet::proto::MachineRole, String> {
+    use crate::fleet::proto::MachineRole;
+    match s {
+        "heavy" => Ok(MachineRole::Heavy),
+        "light" => Ok(MachineRole::Light),
+        _ => Err("expected heavy or light".into()),
+    }
+}
+
+fn parse_capacity(s: &str) -> Result<Capacity, String> {
+    if s == "auto" {
+        return Ok(Capacity::Auto);
+    }
+    match s.parse::<u32>() {
+        Ok(n) if n > 0 => Ok(Capacity::Units(n)),
+        _ => Err("expected a whole number of weight units (1 or more) or auto".into()),
+    }
+}
+
+/// One line saying what this machine reports for placement.
+fn describe_placement(cfg: &AgentConfig) -> String {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(0);
+    let cap = cfg.capacity_for(cores, agent::resources::mem_total());
+    let how = if cfg.capacity.is_some() {
+        "set"
+    } else if cfg.max_sessions != agent::config::DEFAULT_MAX_SESSIONS {
+        "from max_sessions"
+    } else {
+        "derived from this machine's cores and memory"
+    };
+    format!(
+        "role {}, capacity {cap} weight units ({how})",
+        cfg.role.as_str()
+    )
+}
+
 fn split_command(s: &str) -> Vec<String> {
     s.split_whitespace().map(str::to_owned).collect()
 }
@@ -452,8 +507,23 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             profiles,
             share_hidden,
             project_colors,
+            role,
+            capacity,
         } => {
             let mut cfg = AgentConfig::load(&dir)?;
+            let placing = role.is_some() || capacity.is_some();
+            if let Some(r) = role {
+                cfg.role = r;
+            }
+            match capacity {
+                Some(Capacity::Units(n)) => cfg.capacity = Some(n),
+                Some(Capacity::Auto) => {
+                    cfg.capacity = None;
+                    // The old setting would still count as an explicit capacity.
+                    cfg.max_sessions = agent::config::DEFAULT_MAX_SESSIONS;
+                }
+                None => {}
+            }
             if let Some(c) = claude {
                 let argv = split_command(&c);
                 if argv.is_empty() {
@@ -506,6 +576,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             if coloring {
                 println!("{}", describe_project_colors(&cfg));
+            }
+            if placing {
+                println!("{}", describe_placement(&cfg));
             }
             Ok(0)
         }

@@ -132,15 +132,26 @@ pooltime agent join <code>
 ## 4. Configure the agent
 
 ```sh
-pooltime agent set --repo app=/Users/me/git/app --repo-root /Users/me/git --ssh me@mini-1.example.lan
+pooltime agent set --repo app=/Users/me/git/app --repo-root /Users/me/git --ssh me@mini-1.example.lan \
+  --role heavy --capacity auto
 ```
 
 - `--repo` and `--repo-root` replace their lists; give all of them each time.
+- `--role heavy` (the default) marks a mini as the place for heavy projects; `--capacity auto`
+  (the default) derives how much work it carries from its cores and memory: an 18-core 64 GB mini
+  carries 12 weight units (a heavy project is 3, a medium one 2, a light one 1). Give a number to
+  set it yourself. On the laptop that also runs sessions, run
+  `pooltime agent set --role light`: it then takes light projects while it has room and no heavy
+  ones while a mini has room (its derived capacity is halved: 5 on a 16-core 128 GB laptop). In
+  Ansible: `pooltime_role` and `pooltime_capacity`. See
+  [Placement](fleet.md#placement-and-resources), and set the projects' weights on the server
+  (`pooltime server weights --set mobile-app=heavy`).
 - `--ssh` is how a view reaches this mini for `claude attach`. Check it from your workstation:
   `ssh me@mini-1.example.lan true`.
 - `--claude-config-dir DIR` when Claude Code here does not use `~/.claude` (see
   [Sandboxed setups](#sandboxed-and-test-setups)).
-- `max_sessions` and `auto_update` have no flag: edit `~/.pooltime/fleet/agent.toml`.
+- `auto_update` has no flag: edit `~/.pooltime/fleet/agent.toml`. `max_sessions` there is the
+  older capacity setting: the default 8 counts as unset; leave it, and use `--capacity`.
 - Trust each repo once: `cd ~/git/app && claude`, accept the workspace prompt, quit. Sessions
   refuse to start in an untrusted folder. (With a custom config dir, run it as
   `CLAUDE_CONFIG_DIR=/Users/me/.claude-fleet claude`.)
@@ -201,7 +212,7 @@ shows the job's state.
 On the host with a joined view:
 
 ```sh
-pooltime view --json | jq '.machines[] | select(.name == "mini-1") | {online, pooltime_version, cc_version}'
+pooltime view --json | jq '.machines[] | select(.name == "mini-1") | {online, pooltime_version, cc_version, role, capacity}'
 ```
 
 `online: true` means the agent reported in the last 15 seconds. Then open `pooltime view`, start a

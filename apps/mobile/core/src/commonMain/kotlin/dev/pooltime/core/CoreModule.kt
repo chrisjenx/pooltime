@@ -16,6 +16,7 @@ import dev.pooltime.core.vm.FileViewerViewModel
 import dev.pooltime.core.vm.SessionDetailViewModel
 import dev.pooltime.core.vm.SessionsViewModel
 import dev.pooltime.core.vm.SettingsViewModel
+import dev.pooltime.core.vm.WeightsViewModel
 import dev.pooltime.core.vm.PoolViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +60,7 @@ val coreModule: Module = module {
     viewModelOf(::NewSessionViewModel)
     viewModelOf(::SettingsViewModel)
     viewModelOf(::PoolViewModel)
+    viewModelOf(::WeightsViewModel)
     single { dev.pooltime.core.repo.TranscriptCache(get()) { dev.pooltime.core.util.nowMs() } }
     // Rewinds outlive the session screen (one can take minutes): app-wide, like the repositories.
     single { dev.pooltime.core.rewind.Rewinds(get(), { get<ConnectionRepository>().api() }, get()) }

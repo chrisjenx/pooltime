@@ -419,6 +419,88 @@ pub struct FleetCfg {
     /// `[fleet.assistant]`: the supervising assistant (`docs/fleet.md`). Off by default.
     #[serde(skip_serializing_if = "AssistantCfg::is_default")]
     pub assistant: AssistantCfg,
+    /// `[fleet.weights]`: what a session of each project costs a machine, by repo name or
+    /// GitHub project: `heavy` (3), `medium` (2), `light` (1) or a number. A project without one
+    /// is medium.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub weights: BTreeMap<String, ProjectWeight>,
+}
+
+/// A project's weight in `[fleet.weights]`: `heavy`, `medium`, `light`, or a number of weight
+/// units (above 0, at most 10). Written back as its class name when it is 3, 2 or 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProjectWeight(pub f64);
+
+impl ProjectWeight {
+    pub const MAX: f64 = 10.0;
+
+    /// `heavy`, `medium`, `light` or a number.
+    pub fn parse(s: &str) -> Result<ProjectWeight, String> {
+        let v = match s.trim() {
+            "heavy" => 3.0,
+            "medium" => 2.0,
+            "light" => 1.0,
+            other => other
+                .parse::<f64>()
+                .map_err(|_| format!("{other:?} is not heavy, medium, light or a number"))?,
+        };
+        Self::checked(v)
+    }
+
+    pub fn checked(v: f64) -> Result<ProjectWeight, String> {
+        if v.is_finite() && v > 0.0 && v <= Self::MAX {
+            Ok(ProjectWeight(v))
+        } else {
+            Err(format!(
+                "a weight must be above 0 and at most {}, got {v}",
+                Self::MAX
+            ))
+        }
+    }
+
+    /// `heavy`/`medium`/`light` for 3/2/1, else the number.
+    pub fn label(self) -> String {
+        if self.0 == 3.0 {
+            "heavy".into()
+        } else if self.0 == 2.0 {
+            "medium".into()
+        } else if self.0 == 1.0 {
+            "light".into()
+        } else {
+            format!("{}", self.0)
+        }
+    }
+}
+
+impl Serialize for ProjectWeight {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        if [1.0, 2.0, 3.0].contains(&self.0) {
+            ser.serialize_str(&self.label())
+        } else {
+            ser.serialize_f64(self.0)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProjectWeight {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Num(f64),
+            Text(String),
+        }
+        match Raw::deserialize(de)? {
+            Raw::Num(v) => ProjectWeight::checked(v),
+            Raw::Text(s) => ProjectWeight::parse(&s),
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+/// The weights placement uses, from `[fleet.weights]`.
+pub fn weight_map(w: &BTreeMap<String, ProjectWeight>) -> BTreeMap<String, f64> {
+    w.iter().map(|(k, v)| (k.clone(), v.0)).collect()
 }
 
 impl Default for FleetCfg {
@@ -431,6 +513,7 @@ impl Default for FleetCfg {
             inference_url: None,
             push: PushCfg::default(),
             assistant: AssistantCfg::default(),
+            weights: BTreeMap::new(),
         }
     }
 }
@@ -860,13 +943,21 @@ impl Config {
         self.fleet.assistant = std::mem::take(&mut self.fleet.assistant).bounded();
     }
 
-    /// Atomically write `config.toml` with mode 0600.
+    /// Atomically write `config.toml` with mode 0600. A read-modify-write holds
+    /// [`config_write_lock`] around the load and this save.
     pub fn save(&self, p: &Paths) -> anyhow::Result<()> {
         p.ensure()?;
         let s = toml::to_string_pretty(self).context("serializing config")?;
         crate::fsutil::atomic_write(&p.config, s.as_bytes(), 0o600)
             .with_context(|| format!("writing {}", p.config.display()))
     }
+}
+
+/// Held around every read-modify-write of `config.toml` in this process, so two writers (a
+/// weight Apply, a tuning change, a profile connect) never lose each other's edits.
+pub fn config_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -998,6 +1089,32 @@ mod tests {
         let c = Config::load_with_env(&p, no_env).unwrap();
         assert_eq!(c.timeouts.anthropic_idle, Duration::from_secs(100));
         assert_eq!(c.anthropic.usage_fetch_timeout, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn fleet_weights_save_as_class_names_or_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+        let mut cfg = Config::default();
+        cfg.fleet
+            .weights
+            .insert("mobile-app".into(), ProjectWeight::parse("heavy").unwrap());
+        cfg.fleet
+            .weights
+            .insert("acme/odd".into(), ProjectWeight::checked(1.5).unwrap());
+        cfg.save(&p).unwrap();
+        let text = std::fs::read_to_string(&p.config).unwrap();
+        assert!(text.contains("[fleet.weights]"), "{text}");
+        assert!(text.contains("mobile-app = \"heavy\""), "{text}");
+        assert!(text.contains("\"acme/odd\" = 1.5"), "{text}");
+        assert_eq!(
+            Config::load_file(&p).unwrap().fleet.weights,
+            cfg.fleet.weights
+        );
+        assert_eq!(ProjectWeight(2.0).label(), "medium");
+        assert!(ProjectWeight::parse("-1").is_err());
+        let empty = toml::to_string(&Config::default()).unwrap();
+        assert!(!empty.contains("weights"), "left out when empty");
     }
 
     #[test]

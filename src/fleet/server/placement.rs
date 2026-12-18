@@ -1,9 +1,32 @@
-//! Which machine takes a new session: the online one that has the repo and the lowest load score.
+//! Which machine takes a new session. Each project has a weight (heavy 3, medium 2, light 1);
+//! each machine a capacity in those units and a role (`heavy`, or `light` for a laptop). A
+//! machine's busy weight is the weight of all its working sessions, its placements not reported
+//! yet, and the new one; the lowest score (busy weight / capacity plus the live load) wins,
+//! after the pressure and role rules. Pure: a function of the reports and the weights.
 
-use crate::fleet::proto::{capability, ActivityKind, MachineReport, SessionState};
+use std::collections::BTreeMap;
 
-/// Sessions a machine takes before it counts as full, when its agent does not say.
+use crate::fleet::proto::{
+    capability, placement_rule, ActivityKind, MachineReport, MachineRole, Placement, SessionInfo,
+    SessionState,
+};
+
+/// Capacity of a machine whose agent says neither `capacity` nor `max_sessions`.
 pub const DEFAULT_MAX_SESSIONS: u32 = 8;
+
+/// Project weights by repo name or GitHub project (`[fleet.weights]`).
+pub type Weights = BTreeMap<String, f64>;
+
+pub const HEAVY: f64 = 3.0;
+pub const MEDIUM: f64 = 2.0;
+pub const LIGHT: f64 = 1.0;
+
+/// Score added to a light machine for a heavy project when no heavy machine has room.
+const LIGHT_MACHINE_PENALTY: f64 = 0.5;
+/// Score taken off a light machine with room for a light project.
+const LIGHT_MACHINE_BONUS: f64 = 0.5;
+/// Used swap alone: macOS keeps it allocated long after memory pressure ends.
+const SWAP_TERM: f64 = 0.25;
 
 /// Free disk below which a machine only takes sessions when every candidate is that low: this
 /// much, or `LOW_DISK_FRACTION` of the volume when that is more.
@@ -17,6 +40,19 @@ pub struct Candidate<'a> {
     pub name: &'a str,
     pub report: &'a MachineReport,
     pub online: bool,
+    /// Weight of sessions placed here lately that its reports don't list yet.
+    pub pending: f64,
+}
+
+/// What to place.
+pub struct Request<'a> {
+    /// A repo name or GitHub project.
+    pub repo: &'a str,
+    /// A machine asked for: used as is when it qualifies.
+    pub requested: Option<&'a str>,
+    pub weights: &'a Weights,
+    /// Equal scores rotate with this (a counter the caller bumps per placement).
+    pub round_robin: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,32 +97,154 @@ impl std::fmt::Display for PlacementError {
     }
 }
 
-/// Lower is better: session fill, CPU load per core, memory pressure, swap and a low disk, plus
-/// whatever the machine's custom probe reports.
-pub fn score(r: &MachineReport) -> f64 {
-    let active = r
-        .sessions
+/// The class name of a weight: `heavy` (3 or more), `light` (1 or less), else `medium`.
+pub fn class_name(w: f64) -> &'static str {
+    if w >= HEAVY {
+        "heavy"
+    } else if w <= LIGHT {
+        "light"
+    } else {
+        "medium"
+    }
+}
+
+/// The weight `keys` (repo names or GitHub projects) have, the first that has one; medium
+/// otherwise.
+fn weight_by_keys<'k>(weights: &Weights, keys: impl IntoIterator<Item = &'k str>) -> f64 {
+    keys.into_iter()
+        .find_map(|k| weights.get(k).copied())
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .unwrap_or(MEDIUM)
+}
+
+/// The weight of a new session in `repo` (a name or a GitHub project) placed among
+/// `candidates`: by the name or the project, as any machine knows the repo.
+pub fn repo_weight(weights: &Weights, candidates: &[Candidate<'_>], repo: &str) -> f64 {
+    let mut keys = vec![repo];
+    for c in candidates {
+        for r in c
+            .report
+            .repos
+            .iter()
+            .filter(|r| r.name == repo || r.project.as_deref() == Some(repo))
+        {
+            keys.push(&r.name);
+            keys.extend(r.project.as_deref());
+        }
+    }
+    weight_by_keys(weights, keys)
+}
+
+/// The project a session belongs to on its machine, as weight keys: its `project`
+/// (`owner/repo[/sub]`, then `owner/repo`), then the repo whose folder holds its cwd or start
+/// folder (its name and GitHub project).
+pub fn session_keys<'a>(r: &'a MachineReport, s: &'a SessionInfo) -> Vec<&'a str> {
+    let mut keys = Vec::new();
+    if !s.project.is_empty() {
+        keys.push(s.project.as_str());
+    }
+    // `owner/repo/sub` is also `owner/repo` (not a `~/…` folder project).
+    if !s.project.is_empty() && !s.project.starts_with(['~', '/']) {
+        let mut parts = s.project.match_indices('/');
+        if let (Some(_), Some((i, _))) = (parts.next(), parts.next()) {
+            keys.push(&s.project[..i]);
+        }
+    }
+    // The repo with that GitHub project, by its name too.
+    if let Some(x) = r
+        .repos
         .iter()
-        .filter(|s| matches!(s.state, SessionState::Working | SessionState::Blocked))
-        // Parked sessions (idle, waiting on a wake-up) take no CPU.
-        .filter(|s| {
-            !s.activity
-                .as_ref()
-                .is_some_and(|a| matches!(a.kind, ActivityKind::Idle | ActivityKind::Scheduled))
-        })
-        .count() as f64;
+        .find(|x| x.project.as_deref().is_some_and(|p| keys.contains(&p)))
+    {
+        keys.push(&x.name);
+    }
+    let inside = |dir: &str, repo: &str| {
+        !dir.is_empty()
+            && !repo.is_empty()
+            && std::path::Path::new(dir).starts_with(std::path::Path::new(repo))
+    };
+    let repo = r
+        .repos
+        .iter()
+        .filter(|x| inside(&s.cwd, &x.path) || inside(&s.project_dir, &x.path))
+        .max_by_key(|x| x.path.len());
+    if let Some(x) = repo {
+        keys.push(&x.name);
+        keys.extend(x.project.as_deref());
+    }
+    keys
+}
+
+/// A session's weight on its machine (medium when its project has none).
+pub fn session_weight(weights: &Weights, r: &MachineReport, s: &SessionInfo) -> f64 {
+    weight_by_keys(weights, session_keys(r, s))
+}
+
+/// Working or blocked, and not parked (idle, waiting on a wake-up): it uses the machine.
+pub fn is_active(s: &SessionInfo) -> bool {
+    matches!(s.state, SessionState::Working | SessionState::Blocked)
+        && !s
+            .activity
+            .as_ref()
+            .is_some_and(|a| matches!(a.kind, ActivityKind::Idle | ActivityKind::Scheduled))
+}
+
+/// The weight of every active session on the machine, whoever started it.
+pub fn active_weight(weights: &Weights, r: &MachineReport) -> f64 {
+    r.sessions
+        .iter()
+        .filter(|s| is_active(s))
+        .map(|s| session_weight(weights, r, s))
+        .sum()
+}
+
+/// The machine's capacity in weight units: its `capacity`, else its `max_sessions` (older
+/// agents), else the default; at least 1.
+pub fn capacity(r: &MachineReport) -> f64 {
+    f64::from(
+        r.capacity
+            .or(r.max_sessions)
+            .unwrap_or(DEFAULT_MAX_SESSIONS)
+            .max(1),
+    )
+}
+
+pub fn role(r: &MachineReport) -> MachineRole {
+    r.role.unwrap_or_default()
+}
+
+/// The machine reports memory pressure now.
+pub fn under_pressure(r: &MachineReport) -> bool {
+    r.load.mem_pressure == Some(true)
+}
+
+/// The live part of the score: CPU load per core, memory used, used swap (small: it lingers),
+/// the custom probe and a low disk.
+pub fn live_score(r: &MachineReport) -> f64 {
     let l = &r.load;
-    let full = f64::from(r.max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS).max(1));
-    active / full
-        + l.load1.unwrap_or(0.0) / f64::from(l.cores.max(1))
+    l.load1.unwrap_or(0.0) / f64::from(l.cores.max(1))
         + (1.0 - l.mem_free.unwrap_or(1.0)) * 2.0
         + if l.swap_used_mb.unwrap_or(0.0) > 0.0 {
-            1.0
+            SWAP_TERM
         } else {
             0.0
         }
         + l.custom.unwrap_or(0.0)
         + disk_penalty(r)
+}
+
+/// Lower is better: `busy` (weight units, the new session included) against the capacity, plus
+/// the live load.
+pub fn score(r: &MachineReport, busy: f64) -> f64 {
+    busy / capacity(r) + live_score(r)
+}
+
+/// One machine as the rules see it.
+struct Scored<'a> {
+    c: &'a Candidate<'a>,
+    busy: f64,
+    room: bool,
+    score: f64,
 }
 
 fn disk_free_fraction(r: &MachineReport) -> Option<f64> {
@@ -103,12 +261,15 @@ fn disk_penalty(r: &MachineReport) -> f64 {
 
 /// Known free disk under `max(LOW_DISK_BYTES, LOW_DISK_FRACTION of the volume)`.
 pub fn low_disk(r: &MachineReport) -> bool {
-    let Some(free) = r.resources.disk_free_bytes else {
-        return false;
-    };
-    let floor = r
-        .resources
-        .disk_total_bytes
+    r.resources
+        .disk_free_bytes
+        .is_some_and(|free| low_disk_bytes(free, r.resources.disk_total_bytes))
+}
+
+/// `free` bytes is under `max(LOW_DISK_BYTES, LOW_DISK_FRACTION of total)`: the floor under
+/// which placement avoids a machine and its agent cleans up at once.
+pub fn low_disk_bytes(free: u64, total: Option<u64>) -> bool {
+    let floor = total
         .map_or(0, |t| (t as f64 * LOW_DISK_FRACTION) as u64)
         .max(LOW_DISK_BYTES);
     free < floor
@@ -132,15 +293,112 @@ fn can_dispatch(r: &MachineReport) -> bool {
     r.capabilities.iter().any(|c| c == capability::DISPATCH)
 }
 
-/// Pick the machine for `repo`. `requested` forces a machine (it must still qualify); equal
-/// scores rotate with `round_robin` (a counter the caller bumps per placement).
+fn fmt_units(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+/// The placement of a session of weight `weight` on `c`, decided by `rule`.
+fn explain(c: &Candidate<'_>, rule: &str, weight: f64, busy: f64, all: bool) -> Placement {
+    let r = c.report;
+    let l = &r.load;
+    let cap = capacity(r);
+    let mem_free_bytes = l
+        .mem_free
+        .zip(r.resources.mem_total_bytes)
+        .map(|(f, t)| (f.clamp(0.0, 1.0) * t as f64) as u64);
+    let pressure = under_pressure(r);
+    let what = match rule {
+        placement_rule::REQUESTED => "asked for",
+        placement_rule::ONLY_CHOICE => "the only machine that can take it",
+        placement_rule::KEPT_OFF_LIGHT => "heavy project kept off the light machines",
+        placement_rule::LIGHT_PREFERRED => "light project on a light machine",
+        placement_rule::ALL_BUSY => "all busy: least bad",
+        placement_rule::ALL_UNDER_PRESSURE => "all short of memory: least bad",
+        _ => "least loaded",
+    };
+    let mut parts = vec![
+        format!("{}: {what}", c.name),
+        format!("busy {}/{}", fmt_units(busy), fmt_units(cap)),
+    ];
+    if let Some(l1) = l.load1 {
+        parts.push(format!("load {l1:.1}/{}", l.cores));
+    }
+    if let Some(b) = mem_free_bytes {
+        parts.push(format!("{} free", crate::util::human_bytes(b, true)));
+    }
+    if let Some(sw) = l.swap_used_mb.filter(|s| *s > 0.0) {
+        parts.push(format!(
+            "swap {}",
+            crate::util::human_bytes((sw * 1_048_576.0) as u64, true)
+        ));
+    }
+    if pressure {
+        parts.push("memory pressure".into());
+    }
+    let over = busy > cap + 1e-9;
+    let warning = match (over, pressure) {
+        (false, false) => None,
+        _ => {
+            let mut why = Vec::new();
+            if over {
+                why.push(format!(
+                    "over capacity (busy {}/{})",
+                    fmt_units(busy),
+                    fmt_units(cap)
+                ));
+            }
+            if pressure {
+                why.push("short of memory".to_owned());
+            }
+            let tail = if rule == placement_rule::REQUESTED {
+                "started there as asked"
+            } else if all {
+                "every machine is; started on the least bad"
+            } else {
+                "started anyway"
+            };
+            Some(format!("{} is {}: {tail}", c.name, why.join(" and ")))
+        }
+    };
+    Placement {
+        machine: c.name.to_owned(),
+        rule: rule.to_owned(),
+        summary: parts.join(" · "),
+        warning,
+        weight,
+        busy,
+        capacity: cap,
+        load1: l.load1,
+        cores: l.cores,
+        mem_free_bytes,
+        swap_used_mb: l.swap_used_mb,
+        mem_pressure: pressure,
+    }
+}
+
+/// Pick the machine for `req.repo`, and say why. A requested machine is used as is when it
+/// qualifies (online, has the repo, can dispatch), with a warning when it is over capacity or
+/// short of memory. Otherwise, among the online machines that have the repo and can dispatch:
+///
+/// 1. a machine short of disk only when every one is;
+/// 2. a machine under memory pressure only when every one is;
+/// 3. a heavy project (weight 3+) skips the light machines while a heavy one has room (busy
+///    weight within capacity, no pressure); with none, light machines take +0.5;
+/// 4. a light project (weight 1 or less) takes 0.5 off a light machine with room;
+/// 5. the lowest score wins; ties rotate. A winner over capacity still takes the session, with
+///    a warning.
 pub fn choose(
     candidates: &[Candidate<'_>],
-    repo: &str,
-    requested: Option<&str>,
-    round_robin: usize,
-) -> Result<String, PlacementError> {
-    if let Some(name) = requested {
+    req: &Request<'_>,
+) -> Result<Placement, PlacementError> {
+    let repo = req.repo;
+    let weight = repo_weight(req.weights, candidates, repo);
+    let busy_of = |c: &Candidate<'_>| active_weight(req.weights, c.report) + c.pending + weight;
+    if let Some(name) = req.requested {
         let c = candidates
             .iter()
             .find(|c| c.name == name)
@@ -157,7 +415,13 @@ pub fn choose(
         if !can_dispatch(c.report) {
             return Err(PlacementError::NoCapability(name.into()));
         }
-        return Ok(name.into());
+        return Ok(explain(
+            c,
+            placement_rule::REQUESTED,
+            weight,
+            busy_of(c),
+            false,
+        ));
     }
     let with_repo: Vec<&Candidate<'_>> = candidates
         .iter()
@@ -181,22 +445,74 @@ pub fn choose(
     if able.is_empty() {
         return Err(PlacementError::NoCandidate { repo: repo.into() });
     }
+    let only = able.len() == 1;
     // A machine short of disk only takes the session when every machine is.
     if able.iter().any(|c| !low_disk(c.report)) {
         able.retain(|c| !low_disk(c.report));
     }
-    // A non-finite score (bad probe output) ranks worst but stays a candidate.
-    let mut scored: Vec<(f64, &str)> = able
+    // Likewise a machine short of memory.
+    let all_pressed = able.iter().all(|c| under_pressure(c.report));
+    if !all_pressed {
+        able.retain(|c| !under_pressure(c.report));
+    }
+    let mut scored: Vec<Scored<'_>> = able
         .iter()
         .map(|c| {
-            let s = score(c.report);
-            (if s.is_finite() { s } else { f64::MAX }, c.name)
+            let busy = busy_of(c);
+            let s = score(c.report, busy);
+            Scored {
+                c,
+                busy,
+                room: busy <= capacity(c.report) + 1e-9 && !under_pressure(c.report),
+                // A non-finite score (bad probe output) ranks worst but stays a candidate.
+                score: if s.is_finite() { s } else { f64::MAX },
+            }
         })
         .collect();
-    let best = scored.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
-    scored.retain(|s| s.0 - best < 1e-9);
-    scored.sort_by(|a, b| a.1.cmp(b.1));
-    Ok(scored[round_robin % scored.len()].1.into())
+    let light = |s: &Scored<'_>| role(s.c.report) == MachineRole::Light;
+    let mut kept_off = false;
+    let mut preferred = false;
+    if weight >= HEAVY {
+        if scored.iter().any(|s| !light(s) && s.room) {
+            let before = scored.len();
+            scored.retain(|s| !light(s));
+            kept_off = scored.len() != before;
+        } else {
+            for s in scored.iter_mut().filter(|s| light(s)) {
+                s.score += LIGHT_MACHINE_PENALTY;
+            }
+        }
+    } else if weight <= LIGHT {
+        for s in scored.iter_mut().filter(|s| light(s) && s.room) {
+            s.score -= LIGHT_MACHINE_BONUS;
+            preferred = true;
+        }
+    }
+    let best = scored.iter().map(|s| s.score).fold(f64::INFINITY, f64::min);
+    let all_busy = scored.iter().all(|s| !s.room);
+    let mut tied: Vec<&Scored<'_>> = scored.iter().filter(|s| s.score - best < 1e-9).collect();
+    tied.sort_by(|a, b| a.c.name.cmp(b.c.name));
+    let won = tied[req.round_robin % tied.len()];
+    let rule = if all_pressed && !only {
+        placement_rule::ALL_UNDER_PRESSURE
+    } else if all_busy && !only {
+        placement_rule::ALL_BUSY
+    } else if only {
+        placement_rule::ONLY_CHOICE
+    } else if kept_off {
+        placement_rule::KEPT_OFF_LIGHT
+    } else if preferred && light(won) && won.room {
+        placement_rule::LIGHT_PREFERRED
+    } else {
+        placement_rule::LEAST_LOADED
+    };
+    Ok(explain(
+        won.c,
+        rule,
+        weight,
+        won.busy,
+        all_busy || all_pressed,
+    ))
 }
 
 #[cfg(test)]
@@ -239,39 +555,70 @@ mod tests {
         requested: Option<&str>,
         rr: usize,
     ) -> Result<String, PlacementError> {
+        place(machines, repo, requested, rr, &Weights::new()).map(|p| p.machine)
+    }
+
+    fn place(
+        machines: &[(&str, &MachineReport, bool)],
+        repo: &str,
+        requested: Option<&str>,
+        rr: usize,
+        weights: &Weights,
+    ) -> Result<Placement, PlacementError> {
         let c: Vec<Candidate<'_>> = machines
             .iter()
             .map(|(name, report, online)| Candidate {
                 name,
                 report,
                 online: *online,
+                pending: 0.0,
             })
             .collect();
-        choose(&c, repo, requested, rr)
+        choose(
+            &c,
+            &Request {
+                repo,
+                requested,
+                weights,
+                round_robin: rr,
+            },
+        )
+    }
+
+    /// The score of the machine as it is, with no new session (medium sessions).
+    fn score1(r: &MachineReport) -> f64 {
+        score(r, active_weight(&Weights::new(), r))
     }
 
     #[test]
     fn score_adds_each_pressure_term() {
         let mut r = report(&[], &[]);
-        assert_eq!(score(&r), 0.0);
-        r.sessions = working(4);
+        assert_eq!(score1(&r), 0.0);
+        r.sessions = working(2);
         r.load.load1 = Some(2.0);
         r.load.mem_free = Some(0.75);
         r.load.swap_used_mb = Some(10.0);
         r.load.custom = Some(0.25);
-        let expected = 0.5 + 0.5 + 0.5 + 1.0 + 0.25;
-        assert!((score(&r) - expected).abs() < 1e-9);
+        // Two medium sessions (4 of 8), load 2/4, a quarter of memory used, swap, the probe.
+        let expected = 0.5 + 0.5 + 0.5 + 0.25 + 0.25;
+        assert!((score1(&r) - expected).abs() < 1e-9);
     }
 
     #[test]
-    fn session_fill_is_against_the_machines_own_max() {
+    fn busy_weight_is_against_the_machines_own_capacity() {
         let mut r = report(&[], &[]);
-        r.sessions = working(4);
-        assert_eq!(score(&r), 0.5);
+        r.sessions = working(2);
+        assert_eq!(score1(&r), 0.5);
         r.max_sessions = Some(2);
-        assert_eq!(score(&r), 2.0);
+        assert_eq!(
+            score1(&r),
+            2.0,
+            "an older agent's max_sessions is its capacity"
+        );
         r.max_sessions = Some(0);
-        assert_eq!(score(&r), 4.0);
+        assert_eq!(score1(&r), 4.0);
+        r.capacity = Some(16);
+        assert_eq!(score1(&r), 0.25, "capacity wins over max_sessions");
     }
 
     #[test]
@@ -289,7 +636,7 @@ mod tests {
                 ..Activity::default()
             });
         }
-        assert_eq!(score(&r), 0.25);
+        assert_eq!(score1(&r), 0.5, "two of four medium sessions count");
     }
 
     #[test]
@@ -301,7 +648,7 @@ mod tests {
             state: SessionState::Done,
             ..Default::default()
         }];
-        assert_eq!(score(&r), 2.0);
+        assert_eq!(score1(&r), 2.0);
     }
 
     #[test]
@@ -386,10 +733,10 @@ mod tests {
     #[test]
     fn disk_penalty_starts_below_twenty_percent_free() {
         let r = report(&[], &[]);
-        assert_eq!(score(&with_disk(r.clone(), 50, 100)), 0.0);
-        assert_eq!(score(&with_disk(r.clone(), 20, 100)), 0.0);
-        assert!((score(&with_disk(r.clone(), 10, 100)) - 0.5).abs() < 1e-9);
-        assert!((score(&with_disk(r, 0, 100)) - 1.0).abs() < 1e-9);
+        assert_eq!(score1(&with_disk(r.clone(), 50, 100)), 0.0);
+        assert_eq!(score1(&with_disk(r.clone(), 20, 100)), 0.0);
+        assert!((score1(&with_disk(r.clone(), 10, 100)) - 0.5).abs() < 1e-9);
+        assert!((score1(&with_disk(r, 0, 100)) - 1.0).abs() < 1e-9);
     }
 
     #[test]
@@ -461,5 +808,350 @@ mod tests {
             pick(&m, "app", Some("zzz"), 0),
             Err(PlacementError::UnknownMachine("zzz".into()))
         );
+    }
+
+    // The owner's fleet: a light laptop (16 cores, 128 GB: capacity 5) and two heavy minis
+    // (18 cores, 64 GB: capacity 12), each with every repo.
+
+    const GIB: u64 = 1 << 30;
+
+    fn machine(role: MachineRole, cap: u32, cores: u32, mem_gib: u64) -> MachineReport {
+        let mut r = report(&["mobile-app", "route-planner", "pooltime"], &["dispatch"]);
+        r.role = Some(role);
+        r.capacity = Some(cap);
+        r.load.cores = cores;
+        r.load.load1 = Some(0.0);
+        r.load.mem_free = Some(0.8);
+        r.load.mem_pressure = Some(false);
+        r.resources.mem_total_bytes = Some(mem_gib * GIB);
+        r
+    }
+
+    fn laptop() -> MachineReport {
+        machine(MachineRole::Light, 5, 16, 128)
+    }
+
+    fn mini() -> MachineReport {
+        machine(MachineRole::Heavy, 12, 18, 64)
+    }
+
+    fn owner_weights() -> Weights {
+        Weights::from([
+            ("mobile-app".to_owned(), HEAVY),
+            ("route-planner".to_owned(), MEDIUM),
+            // By GitHub project, as `[fleet.weights]` may name it.
+            ("acme/pooltime".to_owned(), LIGHT),
+        ])
+    }
+
+    /// `n` working sessions of `repo` on `r` (cwd inside its checkout).
+    fn run(r: &mut MachineReport, repo: &str, n: usize) {
+        for i in 0..n {
+            r.sessions.push(SessionInfo {
+                session_id: format!("{repo}-{}-{i}", r.sessions.len()),
+                state: SessionState::Working,
+                cwd: format!("/r/{repo}/.claude/worktrees/w{i}"),
+                ..Default::default()
+            });
+        }
+    }
+
+    fn fleet_pick(
+        laptop: &MachineReport,
+        a: &MachineReport,
+        b: &MachineReport,
+        repo: &str,
+    ) -> Placement {
+        place(
+            &[
+                ("laptop", laptop, true),
+                ("mini-a", a, true),
+                ("mini-b", b, true),
+            ],
+            repo,
+            None,
+            0,
+            &owner_weights(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn session_weights_come_from_the_project_or_the_repo_holding_the_cwd() {
+        let w = owner_weights();
+        let r = mini();
+        let s = |project: &str, cwd: &str| SessionInfo {
+            project: project.into(),
+            cwd: cwd.into(),
+            ..Default::default()
+        };
+        assert_eq!(session_weight(&w, &r, &s("acme/mobile-app", "")), HEAVY);
+        assert_eq!(
+            session_weight(&w, &r, &s("acme/pooltime/web", "")),
+            LIGHT,
+            "a subfolder project counts as its repo"
+        );
+        assert_eq!(
+            session_weight(&w, &r, &s("", "/r/mobile-app/.claude/worktrees/x")),
+            HEAVY,
+            "by the repo whose folder holds the cwd"
+        );
+        assert_eq!(
+            session_weight(&w, &r, &s("", "/r/pooltime")),
+            LIGHT,
+            "the repo's GitHub project"
+        );
+        assert_eq!(session_weight(&w, &r, &s("", "/elsewhere")), MEDIUM);
+        assert_eq!(
+            session_weight(&w, &r, &s("", "/r/mobile-application")),
+            MEDIUM
+        );
+    }
+
+    #[test]
+    fn heavy_work_goes_to_a_mini_while_one_has_room() {
+        let idle_laptop = laptop();
+        let mut a = mini();
+        run(&mut a, "mobile-app", 2);
+        a.load.load1 = Some(6.0);
+        let mut b = mini();
+        run(&mut b, "route-planner", 1);
+        let p = fleet_pick(&idle_laptop, &a, &b, "mobile-app");
+        assert_eq!(p.machine, "mini-b");
+        assert_eq!(p.rule, placement_rule::KEPT_OFF_LIGHT);
+        assert_eq!((p.weight, p.busy, p.capacity), (HEAVY, 5.0, 12.0));
+        assert!(p.warning.is_none());
+        assert!(
+            p.summary.starts_with("mini-b: heavy project kept off"),
+            "{}",
+            p.summary
+        );
+        assert!(p.summary.contains("busy 5/12"), "{}", p.summary);
+        assert!(p.summary.contains("load 0.0/18"), "{}", p.summary);
+        assert!(p.summary.contains("51.2 GB free"), "{}", p.summary);
+
+        // Both minis full: the laptop competes, with a penalty, and wins only while it is the
+        // least bad.
+        let mut a = mini();
+        run(&mut a, "mobile-app", 4);
+        let mut b = mini();
+        run(&mut b, "mobile-app", 4);
+        let p = fleet_pick(&idle_laptop, &a, &b, "mobile-app");
+        assert_eq!(p.machine, "laptop");
+        assert_eq!(p.rule, placement_rule::LEAST_LOADED);
+    }
+
+    #[test]
+    fn light_work_prefers_the_laptop_while_it_has_room_else_a_mini() {
+        let mut l = laptop();
+        l.load.load1 = Some(4.0);
+        let a = mini();
+        let b = mini();
+        let p = fleet_pick(&l, &a, &b, "pooltime");
+        assert_eq!(p.machine, "laptop");
+        assert_eq!(p.rule, placement_rule::LIGHT_PREFERRED);
+        assert_eq!(p.weight, LIGHT);
+
+        // The laptop full (busy 5 + 1 > 5): a mini.
+        run(&mut l, "pooltime", 5);
+        let p = fleet_pick(&l, &a, &b, "pooltime");
+        assert!(p.machine.starts_with("mini"), "{p:?}");
+        assert_eq!(p.rule, placement_rule::LEAST_LOADED);
+
+        // Under memory pressure: a mini too.
+        let mut l = laptop();
+        l.load.mem_pressure = Some(true);
+        let p = fleet_pick(&l, &a, &b, "pooltime");
+        assert!(p.machine.starts_with("mini"), "{p:?}");
+    }
+
+    #[test]
+    fn medium_work_goes_to_the_least_loaded_machine() {
+        let mut l = laptop();
+        l.load.load1 = Some(8.0);
+        let mut a = mini();
+        run(&mut a, "route-planner", 2);
+        let mut b = mini();
+        run(&mut b, "route-planner", 1);
+        b.load.load1 = Some(2.0);
+        let p = fleet_pick(&l, &a, &b, "route-planner");
+        // laptop: 4/5 + 8/16; mini-a: 6/12; mini-b: 4/12 + 2/18 (all + 0.4 memory).
+        assert_eq!(p.machine, "mini-b");
+        assert_eq!(p.rule, placement_rule::LEAST_LOADED);
+        assert_eq!(p.weight, MEDIUM);
+        let idle = laptop();
+        let p = fleet_pick(&idle, &mini(), &mini(), "route-planner");
+        assert_eq!(p.machine, "mini-a", "idle everywhere: the bigger capacity");
+        let mut a = mini();
+        a.load.load1 = Some(18.0);
+        let mut b = mini();
+        b.load.load1 = Some(18.0);
+        let p = fleet_pick(&idle, &a, &b, "route-planner");
+        assert_eq!(
+            p.machine, "laptop",
+            "an idle laptop takes medium work from loaded minis"
+        );
+    }
+
+    #[test]
+    fn a_machine_under_pressure_is_skipped_unless_all_are() {
+        let l = laptop();
+        let mut a = mini();
+        a.load.mem_pressure = Some(true);
+        let mut b = mini();
+        run(&mut b, "route-planner", 3);
+        b.load.load1 = Some(9.0);
+        let p = fleet_pick(&l, &a, &b, "mobile-app");
+        assert_eq!(p.machine, "mini-b", "the idle mini is short of memory");
+        assert!(p.warning.is_none());
+
+        let mut l = laptop();
+        l.load.mem_pressure = Some(true);
+        let mut b = mini();
+        b.load.mem_pressure = Some(true);
+        b.load.load1 = Some(9.0);
+        let p = fleet_pick(&l, &a, &b, "route-planner");
+        assert_eq!(p.machine, "mini-a");
+        assert_eq!(p.rule, placement_rule::ALL_UNDER_PRESSURE);
+        assert!(p.mem_pressure);
+        let w = p.warning.unwrap();
+        assert!(
+            w.contains("short of memory") && w.contains("least bad"),
+            "{w}"
+        );
+        assert!(p.summary.contains("memory pressure"), "{}", p.summary);
+    }
+
+    #[test]
+    fn all_busy_means_the_least_bad_machine_with_a_warning() {
+        let mut l = laptop();
+        run(&mut l, "route-planner", 3);
+        l.load.load1 = Some(16.0);
+        let mut a = mini();
+        run(&mut a, "mobile-app", 4);
+        a.load.load1 = Some(20.0);
+        let mut b = mini();
+        run(&mut b, "mobile-app", 4);
+        b.load.load1 = Some(12.0);
+        let p = fleet_pick(&l, &a, &b, "route-planner");
+        assert_eq!(p.machine, "mini-b");
+        assert_eq!(p.rule, placement_rule::ALL_BUSY);
+        assert_eq!(p.busy, 14.0);
+        let w = p.warning.expect("over capacity");
+        assert!(w.contains("over capacity (busy 14/12)"), "{w}");
+        assert!(p.summary.contains("all busy: least bad"), "{}", p.summary);
+    }
+
+    #[test]
+    fn a_requested_machine_is_honoured_with_a_warning() {
+        let l = laptop();
+        let a = mini();
+        let b = mini();
+        let p = place(
+            &[
+                ("laptop", &l, true),
+                ("mini-a", &a, true),
+                ("mini-b", &b, true),
+            ],
+            "mobile-app",
+            Some("laptop"),
+            0,
+            &owner_weights(),
+        )
+        .unwrap();
+        assert_eq!(p.machine, "laptop", "heavy work, but asked for");
+        assert_eq!(p.rule, placement_rule::REQUESTED);
+        assert!(p.warning.is_none(), "it has room");
+
+        let mut full = laptop();
+        run(&mut full, "mobile-app", 2);
+        full.load.mem_pressure = Some(true);
+        let p = place(
+            &[("laptop", &full, true), ("mini-a", &a, true)],
+            "mobile-app",
+            Some("laptop"),
+            0,
+            &owner_weights(),
+        )
+        .unwrap();
+        assert_eq!(p.machine, "laptop");
+        let w = p.warning.unwrap();
+        assert!(
+            w.contains("over capacity (busy 9/5) and short of memory") && w.contains("as asked"),
+            "{w}"
+        );
+    }
+
+    #[test]
+    fn a_burst_spreads_out_because_provisional_placements_count() {
+        let (l, a, b) = (laptop(), mini(), mini());
+        let machines = [("laptop", &l), ("mini-a", &a), ("mini-b", &b)];
+        let mut pending = [0.0f64; 3];
+        let mut placed = Vec::new();
+        for rr in 0..4 {
+            let c: Vec<Candidate<'_>> = machines
+                .iter()
+                .zip(pending)
+                .map(|((name, report), pending)| Candidate {
+                    name,
+                    report,
+                    online: true,
+                    pending,
+                })
+                .collect();
+            let p = choose(
+                &c,
+                &Request {
+                    repo: "mobile-app",
+                    requested: None,
+                    weights: &owner_weights(),
+                    round_robin: rr * 7,
+                },
+            )
+            .unwrap();
+            let i = machines.iter().position(|m| m.0 == p.machine).unwrap();
+            pending[i] += p.weight;
+            placed.push(p.machine);
+        }
+        assert_eq!(
+            placed,
+            ["mini-a", "mini-b", "mini-a", "mini-b"],
+            "alternates"
+        );
+    }
+
+    #[test]
+    fn sticky_used_swap_alone_does_not_skip_a_machine() {
+        let l = laptop();
+        let mut a = mini();
+        a.load.swap_used_mb = Some(4096.0);
+        let mut b = mini();
+        run(&mut b, "route-planner", 2);
+        let p = fleet_pick(&l, &a, &b, "mobile-app");
+        // mini-a: 3/12 + 0.4 + 0.25 swap; mini-b: 7/12 + 0.4.
+        assert_eq!(p.machine, "mini-a", "swap is a small term, not a skip");
+        assert!(p.summary.contains("swap 4.0 GB"), "{}", p.summary);
+        assert!(p.warning.is_none());
+    }
+
+    #[test]
+    fn an_old_agent_is_a_heavy_machine_with_max_sessions_as_capacity() {
+        let mut old = report(&["mobile-app"], &["dispatch"]);
+        old.max_sessions = Some(8);
+        assert_eq!(role(&old), MachineRole::Heavy);
+        assert_eq!(capacity(&old), 8.0);
+        let l = laptop();
+        let p = place(
+            &[("laptop", &l, true), ("old", &old, true)],
+            "mobile-app",
+            None,
+            0,
+            &owner_weights(),
+        )
+        .unwrap();
+        assert_eq!(p.machine, "old");
+        // An unknown role from a newer agent reads as heavy.
+        let r: MachineReport = serde_json::from_value(serde_json::json!({"role": "gpu"})).unwrap();
+        assert_eq!(r.role, Some(MachineRole::Heavy));
     }
 }

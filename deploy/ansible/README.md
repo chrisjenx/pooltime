@@ -11,7 +11,7 @@ runbook they automate, with the manual steps and the reasons: [docs/fleet-rollou
 | `bootstrap.yml` | Command Line Tools, Homebrew, `git`/`gh`/`jq`, Claude Code; optional `gh` sign-in kept out of the Keychain, and `gh auth setup-git` (needs sudo: `-K`) |
 | `install.yml` | pooltime via Homebrew, the install script or cargo; `-e pooltime_upgrade=true` upgrades |
 | `join.yml` | mints a join code on the server (`delegate_to`) and redeems it on the mini, only when not joined |
-| `configure.yml` | `agent set` (repos, repo roots, SSH, Claude config dir), `max_sessions`/`auto_update`, `agent setup` for inference |
+| `configure.yml` | `agent set` (repos, repo roots, SSH, Claude config dir, role, capacity), `max_sessions`/`auto_update`, `agent setup` for inference |
 | `service.yml` | `agent service install --headless --print` as the user, the printed root steps with become (only when the definition changed or the job isn't loaded), and a check that it runs |
 | `verify.yml` | waits until the machine is online in `pooltime view --json` |
 | `revoke.yml` | revokes the token, removes the service and the agent's server files; optional cleanup |

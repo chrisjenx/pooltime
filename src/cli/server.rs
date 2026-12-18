@@ -49,6 +49,21 @@ pub enum ServerCmd {
         #[arg(long)]
         all: bool,
     },
+    /// List project weights next to what each project is seen to cost (the last week, from this
+    /// server's samples) and the weights it suggests; or set one in `[fleet.weights]`. A
+    /// running server uses a change at once.
+    Weights {
+        /// Set a project's weight: `PROJECT=heavy|medium|light|N` (repeatable). The project is a
+        /// repo name or GitHub project (`owner/repo`).
+        #[arg(long = "set", value_name = "PROJECT=WEIGHT", value_parser = parse_weight)]
+        set: Vec<(String, crate::config::ProjectWeight)>,
+        /// Clear a project's weight (back to medium) (repeatable).
+        #[arg(long = "clear", value_name = "PROJECT")]
+        clear: Vec<String>,
+        /// Apply the suggested weight of PROJECT (repeatable).
+        #[arg(long = "apply", value_name = "PROJECT")]
+        apply: Vec<String>,
+    },
     /// Send a test push notification to every device VIEW registered (`[fleet.push]`).
     PushTest { view: String },
     /// Run the server as a background service (launchd or systemd) that starts at login.
@@ -98,6 +113,79 @@ pub struct Target {
 pub enum TrustArg {
     Pinned,
     System,
+}
+
+fn parse_weight(s: &str) -> Result<(String, crate::config::ProjectWeight), String> {
+    let (p, w) = s
+        .rsplit_once('=')
+        .filter(|(p, _)| !p.trim().is_empty())
+        .ok_or("expected PROJECT=heavy|medium|light|N")?;
+    Ok((p.trim().to_owned(), crate::config::ProjectWeight::parse(w)?))
+}
+
+/// `pooltime server weights`: change `[fleet.weights]`, then list.
+fn weights(
+    paths: &Paths,
+    set: Vec<(String, crate::config::ProjectWeight)>,
+    clear: Vec<String>,
+    apply: Vec<String>,
+) -> anyhow::Result<i32> {
+    use crate::fleet::server::weights::{self, WeightStore};
+    let store = WeightStore::open(&paths.fleet_dir().join("fleet.db"))?;
+    let current = |paths: &Paths| -> anyhow::Result<_> {
+        Ok(crate::config::weight_map(
+            &crate::config::Config::load_file(paths)?.fleet.weights,
+        ))
+    };
+    for (project, w) in &set {
+        weights::write(paths, project, Some(*w))?;
+        println!("{project}: {}", w.label());
+    }
+    for project in &clear {
+        weights::write(paths, project, None)?;
+        println!("{project}: cleared (medium)");
+    }
+    if !apply.is_empty() {
+        let rows = store.rows(&current(paths)?)?;
+        for project in &apply {
+            let Some(s) = rows
+                .iter()
+                .find(|r| &r.project == project)
+                .and_then(|r| r.suggested)
+            else {
+                eprintln!("no suggestion for {project}");
+                return Ok(1);
+            };
+            let w = crate::config::ProjectWeight::checked(s).map_err(anyhow::Error::msg)?;
+            weights::write(paths, project, Some(w))?;
+            println!("{project}: {}", w.label());
+        }
+    }
+    let rows = store.rows(&current(paths)?)?;
+    if rows.is_empty() {
+        println!("no project weights set and nothing sampled yet (every project is medium)");
+        return Ok(0);
+    }
+    println!(
+        "{:<32} {:<14} {:>8} {:>8}  SUGGESTED",
+        "PROJECT", "WEIGHT", "OBSERVED", "SESSIONS"
+    );
+    for r in rows {
+        let weight = if r.configured {
+            format!("{} ({})", r.class, r.weight)
+        } else {
+            format!("{} (default)", r.class)
+        };
+        let observed = r.observed.map_or("-".into(), |o| format!("{o:.1}"));
+        let suggested = r.suggested_class.as_deref().map_or(String::new(), |c| {
+            format!("{c}: pooltime server weights --apply {}", r.project)
+        });
+        println!(
+            "{:<32} {:<14} {:>8} {:>8}  {suggested}",
+            r.project, weight, observed, r.sessions
+        );
+    }
+    Ok(0)
 }
 
 fn parse_role(s: &str) -> anyhow::Result<Role> {
@@ -171,6 +259,7 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             );
             Ok(0)
         }
+        ServerCmd::Weights { set, clear, apply } => weights(paths, set, clear, apply),
         ServerCmd::PushTest { view } => {
             // The same file the fleet server reads (`push_cfg`), but a broken one is an error here.
             let cfg = crate::config::Config::load_file(paths)?.fleet.push;
@@ -343,8 +432,10 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
             inference_url: None,
             push: file.push,
             assistant: file.assistant,
+            weights: file.weights,
         },
-    )?;
+    )?
+    .with_config(paths);
     let addr = hosted.addr;
     let listener = tokio::net::TcpListener::bind(addr)
         .await

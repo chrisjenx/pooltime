@@ -526,6 +526,11 @@ private fun SessionInfo(s: FleetSession, ui: SessionDetailUi) {
     s.worktreeBranch?.let { Detail("Branch", it) }
     if (s.project.isNotEmpty()) Detail("Project", s.project)
     Detail("Session", s.sessionId, mono = true)
+    // Why the server put it there (sessions it placed lately; older servers say nothing).
+    s.placement?.summary?.takeIf { it.isNotBlank() }?.let { Detail("Placed", it) }
+    s.placement?.warning?.takeIf { it.isNotBlank() }?.let {
+        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = Spacing.xs))
+    }
     if (s.degraded) {
         Gap(8)
         Text(

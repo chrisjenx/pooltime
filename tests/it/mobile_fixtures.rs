@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use pooltime::fleet::proto::{
     capability, Activity, ActivityKind, CommandInfo, CommandResult, FleetSession, Load,
-    MachineInfo, PrBadge, PrInfo, ProfileInfo, Repo, Resources, SessionInfo, SessionState,
-    SessionStatus, Snapshot, WorktreeInfo,
+    MachineInfo, MachineRole, Placement, PrBadge, PrInfo, ProfileInfo, Repo, Resources,
+    SessionInfo, SessionState, SessionStatus, Snapshot, WorktreeInfo,
 };
 use pooltime::fleet::server::auth::{JoinCode, Role};
 use serde::Serialize;
@@ -82,6 +82,25 @@ fn session(machine: &str, n: u32, name: &str, cwd: &str, state: SessionState) ->
             created_at: Some(T - u64::from(n) * 7 * MIN - 2_000),
             ..SessionInfo::default()
         },
+        placement: None,
+    }
+}
+
+/// Why the server put the working session on mini-1.
+fn placement() -> Placement {
+    Placement {
+        machine: "mini-1".into(),
+        rule: "least_loaded".into(),
+        summary: "mini-1: least loaded · busy 4/6 · load 2.5/10 · 13.4 GB free".into(),
+        warning: None,
+        weight: 2.0,
+        busy: 4.0,
+        capacity: 6.0,
+        load1: Some(2.5),
+        cores: 10,
+        mem_free_bytes: Some(14_428_917_186),
+        swap_used_mb: Some(0.0),
+        mem_pressure: false,
     }
 }
 
@@ -104,6 +123,7 @@ fn snapshot() -> Snapshot {
             mem_free: Some(0.42),
             swap_used_mb: Some(0.0),
             custom: None,
+            mem_pressure: Some(false),
         },
         capabilities: [
             capability::DISPATCH,
@@ -165,6 +185,8 @@ fn snapshot() -> Snapshot {
                 commands: Vec::new(),
             },
         ],
+        capacity: Some(6),
+        role: Some(MachineRole::Heavy),
     };
     let mini2 = MachineInfo {
         name: "mini-2".into(),
@@ -202,6 +224,7 @@ fn snapshot() -> Snapshot {
     working.info.profile_label = Some("Personal".into());
     working.info.attach_cmd =
         Some("env CLAUDE_CONFIG_DIR=/Users/me/.claude-personal claude --resume".into());
+    working.placement = Some(placement());
 
     let mut blocked = session(
         "mini-1",
@@ -417,6 +440,67 @@ fn command_fixtures() {
         },
     });
     check("command_outcome.json", &pretty(&ok));
+    // A dispatch's answer: where the session went, and why (here over capacity, with a warning).
+    let placed = json!({
+        "machine": "mini-1",
+        "result": CommandResult {
+            ok: true,
+            job_id: Some("a1b2c3d4".into()),
+            session_id: Some("a1b2c3d4-8b4d-4c7a-9e21-5d0b7a9c3f6c".into()),
+            ..CommandResult::default()
+        },
+        "placement": Placement {
+            rule: "all_busy".into(),
+            summary: "mini-1: all busy: least bad · busy 8/6 · load 9.5/10 · 2.1 GB free".into(),
+            warning: Some("mini-1 is over capacity (busy 8/6): every machine is; started on the least bad".into()),
+            busy: 8.0,
+            load1: Some(9.5),
+            mem_free_bytes: Some(2_254_857_830),
+            ..placement()
+        },
+    });
+    check("dispatch_outcome.json", &pretty(&placed));
+}
+
+#[test]
+fn weights_fixture() {
+    use pooltime::fleet::server::weights::WeightRow;
+    // `GET /fleet/v1/weights`: one configured project with a suggestion, one configured that
+    // behaves, one only seen (medium by default).
+    let v = json!({
+        "weights": [
+            WeightRow {
+                project: "app".into(),
+                weight: 2.0,
+                class: "medium".into(),
+                configured: true,
+                observed: Some(3.1),
+                sessions: 9,
+                suggested: Some(3.0),
+                suggested_class: Some("heavy".into()),
+            },
+            WeightRow {
+                project: "example/tools".into(),
+                weight: 1.0,
+                class: "light".into(),
+                configured: true,
+                observed: Some(0.8),
+                sessions: 6,
+                ..WeightRow::default()
+            },
+            WeightRow {
+                project: "web".into(),
+                weight: 2.0,
+                class: "medium".into(),
+                configured: false,
+                observed: None,
+                sessions: 0,
+                ..WeightRow::default()
+            },
+        ],
+        "can_apply": true,
+    });
+    check("weights.json", &pretty(&v));
     check(
         "command_error.json",
         &pretty(&json!({"error": "no online machine has that session"})),

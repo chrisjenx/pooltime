@@ -266,6 +266,7 @@ mod tests {
                 state,
                 ..SessionInfo::default()
             },
+            placement: None,
         }
     }
 

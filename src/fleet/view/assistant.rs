@@ -2364,6 +2364,7 @@ mod tests {
                         state: SessionState::Working,
                         ..Default::default()
                     },
+                    placement: None,
                 })
                 .collect(),
             ..Default::default()

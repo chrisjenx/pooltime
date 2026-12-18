@@ -118,7 +118,10 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
     let fleet = cfg
         .fleet
         .enabled
-        .then(|| crate::fleet::server::Hosted::open(&paths.fleet_dir(), &cfg.fleet))
+        .then(|| {
+            crate::fleet::server::Hosted::open(&paths.fleet_dir(), &cfg.fleet)
+                .map(|h| h.with_config(&paths))
+        })
         .transpose()
         .context("starting the fleet server")?;
 

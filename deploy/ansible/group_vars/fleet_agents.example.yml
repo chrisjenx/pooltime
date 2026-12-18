@@ -21,7 +21,10 @@ pooltime_repo_roots:
 # How a view reaches each mini for `claude attach` (default: <ansible user>@<inventory host>).
 # pooltime_ssh_target: "me@{{ inventory_hostname }}"
 
-pooltime_max_sessions: 8
+# Placement: minis are heavy machines; capacity in weight units from cores and memory unless set
+# (an 18-core 64 GB mini: 12). A laptop agent gets `pooltime_role: light` in its host vars.
+pooltime_role: heavy
+pooltime_capacity: auto
 pooltime_auto_update: true
 
 # Inference: only when the fleet server does not set [fleet] inference_url. The key file is the
