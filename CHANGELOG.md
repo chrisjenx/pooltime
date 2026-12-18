@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.20.0](https://github.com/chrisjenx/pooltime/compare/v1.19.0...v1.20.0) (2026-12-18)
+
+
+### Features
+
+* **fleet:** machines update themselves to the fleet server's version ([#139](https://github.com/chrisjenx/pooltime/issues/139)) ([8086d83](https://github.com/chrisjenx/pooltime/commit/8086d83368bca2b27854c41327b3061fc7a8c6c9))
+* **fleet:** new machines join config sync and get per-repo MCP sign-ins and the pool's MCP ([#140](https://github.com/chrisjenx/pooltime/issues/140)) ([a57fcd9](https://github.com/chrisjenx/pooltime/commit/a57fcd9d927dda3a25999c4eda3aac7d13ae1de3))
+* **fleet:** sync per-project Claude setup: local MCP servers, project plugins, status line and hook scripts, portable memory ([#141](https://github.com/chrisjenx/pooltime/issues/141)) ([25a3278](https://github.com/chrisjenx/pooltime/commit/25a3278a90ea407568414f1ddec5ef7dea4ecefc))
+
+
+### Bug Fixes
+
+* **fleet:** a cron session that ends a tick on a question is scheduled, not needs input ([#145](https://github.com/chrisjenx/pooltime/issues/145)) ([1bf9542](https://github.com/chrisjenx/pooltime/commit/1bf95425fcbf579928bf9d12a025575eab418bff))
+* **fleet:** deliver per-repo MCP sign-ins to bare-repo worktrees and repos without an origin ([#144](https://github.com/chrisjenx/pooltime/issues/144)) ([e162e15](https://github.com/chrisjenx/pooltime/commit/e162e157b0b7d0b5fda2c0e394c4938ce2dc4536))
+* **statusline:** remote pool probe no longer panics; agent setup records the pool for the status line ([#146](https://github.com/chrisjenx/pooltime/issues/146)) ([a63cdbf](https://github.com/chrisjenx/pooltime/commit/a63cdbf537ff0e2872f698235c8c59ea8e9f6c51))
+
 ## [1.19.0](https://github.com/chrisjenx/pooltime/compare/v1.18.0...v1.19.0) (2026-12-18)
 
 
