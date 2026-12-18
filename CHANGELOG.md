@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.18.0](https://github.com/chrisjenx/pooltime/compare/v1.17.0...v1.18.0) (2026-12-18)
+
+
+### Features
+
+* **fleet:** sync Claude config, memory, MCP servers and secrets through the fleet server ([#134](https://github.com/chrisjenx/pooltime/issues/134)) ([0fa5608](https://github.com/chrisjenx/pooltime/commit/0fa560814aae46adfd4962588599144eb0e23788))
+
 ## [1.17.0](https://github.com/chrisjenx/pooltime/compare/v1.16.1...v1.17.0) (2026-12-18)
 
 
