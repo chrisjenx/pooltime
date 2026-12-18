@@ -39,7 +39,8 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import com.github.takahirom.roborazzi.captureRoboImage
-import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.drafts.AttachmentState
+import dev.pooltime.core.drafts.AttachmentUi
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.core.transcript.Item
 import dev.pooltime.core.transcript.ToolCall
@@ -133,12 +134,14 @@ class LayoutTest {
     }
 
     @Test
-    fun composerImageChipsScrollSideways() {
-        show { Box(Modifier.width(360.dp)) { composer(images = 4) } }
-        // Four chips are wider than the phone: the last one is reached by scrolling, not cut off.
-        rule.onNodeWithText("Image #4").performScrollTo().assertIsDisplayed()
-        val chip = rule.onNodeWithText("Image #4").getUnclippedBoundsInRoot()
-        assertTrue("the chip is on screen after scrolling: $chip", chip.right <= 360.dp)
+    fun composerImageTagsWrapInsideTheField() {
+        show { Box(Modifier.width(360.dp)) { composer(images = 4, Modifier.testTag("composer")) } }
+        // Four tags are wider than the phone: they wrap onto more lines of the field, not off its edge.
+        val field = rule.onNodeWithTag(COMPOSER_FIELD).getUnclippedBoundsInRoot()
+        assertTrue("the field stays on screen: $field", field.right <= 360.dp)
+        val layouts = mutableListOf<TextLayoutResult>()
+        rule.onNodeWithTag(COMPOSER_FIELD).fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(layouts)
+        assertTrue("the tags wrap", layouts.first().lineCount > 1)
     }
 
     @Test
@@ -265,12 +268,11 @@ class LayoutTest {
     @Composable
     private fun composer(images: Int, modifier: Modifier = Modifier, text: String = "") {
         Composer(
-            value = TextFieldValue(text),
+            value = TextFieldValue(text + (1..images).joinToString("") { "[Image #$it] " }),
             onValue = {},
             suggestions = emptyList(),
             onPick = {},
-            images = (1..images).map { PastedImage(it, "png", "") },
-            onRemoveImage = {},
+            attachments = (1..images).map { AttachmentUi(it, "[Image #$it]", "Image #$it", image = true, state = AttachmentState.Ready, data = "") },
             onAttach = {},
             busy = false,
             enabled = true,
