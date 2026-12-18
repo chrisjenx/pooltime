@@ -776,8 +776,10 @@ struct BrokerPlace<'a> {
 }
 
 /// Point the fleet server's brokered MCP servers at its proxy in the default profile (or, when
-/// this machine doesn't use the broker, take them out again). An older server (404) or a
-/// network error changes nothing; a revoked token (401) takes them out.
+/// this machine doesn't use the broker, take them out again): every repo's in the user scope,
+/// repo-bound ones in the local scope of that repo's checkouts here, and the pool's MCP when
+/// the server offers it and no pool here has its own entry. An older server (404) or a network
+/// error changes nothing; a revoked token (401) takes them out.
 async fn deliver_broker(
     link: &Link,
     cfg: &AgentConfig,
@@ -786,50 +788,70 @@ async fn deliver_broker(
     warned: &mut bool,
 ) {
     use crate::fleet::proto::McpBrokerList;
-    let wanted: Vec<super::mcp::Wanted> = if !broker.enabled(*role) {
-        Vec::new()
-    } else if cfg.trust.is_pinned() {
-        // Claude Code checks the server's certificate against the system's authorities: a
-        // pinned (self-signed) fleet server can't be reached from it.
-        if !*warned {
-            tracing::warn!("mcp broker: not used here, the fleet server is pinned rather than at a public https URL (pooltime server join-url URL --trust system, then join again)");
-            *warned = true;
-        }
-        Vec::new()
-    } else {
-        let path = format!(
-            "/fleet/v1/mcp-broker?profile={}",
-            crate::fleet::server::mcp::form_value(place.profile)
-        );
-        match link
-            .send(reqwest::Method::GET, &path, None::<&()>, SYNC_TIMEOUT)
-            .await
-        {
-            Ok(r) => match json_of::<McpBrokerList>(r).await {
-                Ok(l) => l
-                    .servers
-                    .into_iter()
-                    .filter(|s| s.profile == place.profile && !broker.skip.contains(&s.name))
-                    .map(|s| super::mcp::Wanted {
-                        name: s.name,
-                        upstream: s.url,
-                    })
-                    .collect(),
-                Err(_) => return,
-            },
-            Err(e)
-                if retry::refused(&e)
-                    .is_some_and(|r| r.status == reqwest::StatusCode::UNAUTHORIZED) =>
-            {
-                Vec::new()
+    let pool_name = crate::claude_code::mcp::MCP_SERVER_NAME;
+    let (servers, pool, pool_off): (Vec<crate::fleet::proto::McpBrokered>, bool, Option<String>) =
+        if !broker.enabled(*role) {
+            (Vec::new(), false, None)
+        } else if cfg.trust.is_pinned() {
+            // Claude Code checks the server's certificate against the system's authorities: a
+            // pinned (self-signed) fleet server can't be reached from it.
+            if !*warned {
+                tracing::warn!("mcp broker: not used here, the fleet server is pinned rather than at a public https URL (pooltime server join-url URL --trust system, then join again)");
+                *warned = true;
             }
-            Err(_) => return,
-        }
-    };
+            (
+                Vec::new(),
+                false,
+                Some("the fleet server is pinned, not at a public https URL".into()),
+            )
+        } else {
+            let path = format!(
+                "/fleet/v1/mcp-broker?profile={}&repos=1",
+                crate::fleet::server::mcp::form_value(place.profile)
+            );
+            match link
+                .send(reqwest::Method::GET, &path, None::<&()>, SYNC_TIMEOUT)
+                .await
+            {
+                Ok(r) => match json_of::<McpBrokerList>(r).await {
+                    Ok(l) => (
+                        l.servers
+                            .into_iter()
+                            .filter(|s| {
+                                s.profile == place.profile && !broker.skip.contains(&s.name)
+                            })
+                            .collect(),
+                        l.pool_mcp && !broker.skip.iter().any(|n| n == pool_name),
+                        l.pool_mcp_off,
+                    ),
+                    Err(_) => return,
+                },
+                Err(e)
+                    if retry::refused(&e)
+                        .is_some_and(|r| r.status == reqwest::StatusCode::UNAUTHORIZED) =>
+                {
+                    (Vec::new(), false, None)
+                }
+                Err(_) => return,
+            }
+        };
+    let wanted: Vec<super::mcp::Wanted> = servers
+        .iter()
+        .filter(|s| s.repo.is_none())
+        .map(|s| super::mcp::Wanted {
+            name: s.name.clone(),
+            upstream: s.url.clone(),
+        })
+        .collect();
+    let bound: Vec<(String, String, String)> = servers
+        .into_iter()
+        .filter_map(|s| Some((s.name, s.url, s.repo?)))
+        .collect();
     let state_dir = place.state_dir.to_path_buf();
+    let nothing = wanted.is_empty() && bound.is_empty() && !pool;
     let helper = match super::sync::find_pooltime(place.home) {
         Some(bin) => super::mcp::header_command(&bin, &state_dir),
-        None if wanted.is_empty() => String::new(),
+        None if nothing => String::new(),
         None => {
             if !*warned {
                 tracing::warn!(
@@ -849,21 +871,42 @@ async fn deliver_broker(
         place.config_dir.to_path_buf(),
         place.sync_on,
     );
+    let folders = (!bound.is_empty()).then(|| cfg.sync_folders());
     let r = tokio::task::spawn_blocking(move || {
+        // This machine's checkouts of each repo a sign-in is bound to, by config sync's key.
+        let mut checkouts: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        if let Some((folders, roots)) = &folders {
+            for f in folders {
+                if let Some(k) = super::sync::repo_key(f, roots) {
+                    checkouts.entry(k).or_default().push(f.clone());
+                }
+            }
+        }
+        let repo_wanted: Vec<super::mcp::RepoWanted> = bound
+            .into_iter()
+            .map(|(name, upstream, repo)| super::mcp::RepoWanted {
+                roots: checkouts.get(&repo).cloned().unwrap_or_default(),
+                name,
+                upstream,
+                repo,
+            })
+            .collect();
         let agreed = sync_on
             .then(|| super::sync::agreed_mcp_servers(&state_dir, &profile, &home))
             .flatten();
         let first = super::mcp::brokered_here(&state_dir, &profile);
-        let r = super::mcp::apply(
-            &super::mcp::Place {
-                claude_json: &cj,
-                settings: &st,
-                state_dir: &state_dir,
-                profile: &profile,
-            },
+        let place = super::mcp::Place {
+            claude_json: &cj,
+            settings: &st,
+            state_dir: &state_dir,
+            profile: &profile,
+        };
+        let r = super::mcp::apply_all(
+            &place,
             &server,
             &helper,
             &wanted,
+            &repo_wanted,
             agreed.as_ref(),
         );
         // A newly brokered URL no installed plugin uses: its deny entry may miss the server meant.
@@ -874,6 +917,10 @@ async fn deliver_broker(
                     tracing::warn!(server = %w.name, "mcp broker: no installed plugin's MCP server uses this URL; if a plugin provides the server, check its .mcp.json URL matches the one signed in");
                 }
             }
+        }
+        let want_pool = pool.then(|| super::mcp::pool_entry(&server, &helper));
+        if let Err(e) = super::mcp::apply_pool(&place, want_pool, pool_off) {
+            tracing::warn!("mcp: {e:#}");
         }
         r
     })

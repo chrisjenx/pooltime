@@ -2168,5 +2168,17 @@ pub fn secret_keys(names: &[String]) -> Vec<String> {
     names.iter().map(|n| format!("env.{n}")).collect()
 }
 
+/// Whether config sync keeps the MCP entry `name` on this machine only because a credential is
+/// written out in it (its `command`, `args` or `url`): it would sync once that is a `${VAR}`
+/// reference (and the value a fleet secret). Entries kept local for another reason (the
+/// pooltime entry, a loopback server, a broker entry) are not.
+pub fn held_for_credential(name: &str, v: &Value) -> bool {
+    name != crate::claude_code::mcp::MCP_SERVER_NAME
+        && v.is_object()
+        && !loopback_entry(v)
+        && !super::mcp::is_broker_entry(v)
+        && inline_secret(v)
+}
+
 #[cfg(test)]
 mod tests;

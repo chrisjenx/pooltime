@@ -47,7 +47,14 @@ same on macOS and Linux and safe to re-run. It:
    carried is dropped on the server, so it can't join another machine as `mini-1`);
 4. sets the profile (`~/.claude-personal` unless `--profile`), role, capacity, the `claude` path,
    the `--ssh` target (and prints it, with how to change it), clones the repos, trusts them in
-   Claude Code (`pooltime agent trust`), and checks inference;
+   Claude Code (`pooltime agent trust`), and checks inference. On a machine that isn't `light` it
+   then turns [config sync](fleet.md#through-the-fleet-server) on as a joining machine
+   (`pooltime agent share --server --join`: it takes the fleet's Claude settings, memory and MCP
+   servers, its own backed up) and has the fleet server's [secrets](fleet.md#secrets-for-mcp-servers)
+   put into that profile (`pooltime agent share --secrets-profile <profile id>`). A machine already
+   syncing, through the server or a folder, or already taking secrets into a profile, is left as it
+   is. `--no-share` / `--no-secrets` on `add-machine` or `fleet onboard` (or the variables below)
+   leave either off;
 5. installs the service (a LaunchDaemon on macOS, `--gui` for a LaunchAgent in the login session;
    a systemd user unit on Linux). Before anything runs as root it says what will be installed and
    asks `Go ahead? [y/N]` on the terminal (`/dev/tty`), and `sudo` asks for the password there.
@@ -64,6 +71,8 @@ Settings for the script go before `sh` in the one-liner (`… | POOLTIME_SETUP_Y
 | `POOLTIME_SETUP_YES=1` | approve the service step without the y/N question (a terminal is still needed for `sudo`) |
 | `POOLTIME_SETUP_NO_SERVICE=1` | skip the service step: no `sudo` at all; install it later with `pooltime agent service install --headless` |
 | `POOLTIME_SETUP_NO_BREW=1` | never use Homebrew, even when it is there: pooltime goes into `~/.local/bin` (a shared machine whose Homebrew is someone else's) |
+| `POOLTIME_SETUP_NO_SHARE=1` | leave config sync off (step 4); turn it on later with `pooltime agent share --server --join` |
+| `POOLTIME_SETUP_NO_SECRETS=1` | leave secrets delivery off (step 4); turn it on later with `pooltime agent share --secrets-profile <profile id>` |
 
 The URL holds the join secret: fetching it does not use the code up, joining does. Once the code is
 used, revoked or expired the URL answers a bare 404. The script never prints the code or any key.

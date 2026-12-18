@@ -479,6 +479,10 @@ pub enum AgentMcpCmd {
         /// The profile id it is brokered for (default: this agent's default profile).
         #[arg(long)]
         profile: Option<String>,
+        /// The repo a repo-bound sign-in is for (its git remote, `github.com/OWNER/REPO`, or
+        /// its config sync key), as `pooltime server mcp login --repo` bound it.
+        #[arg(long, value_name = "REPO")]
+        repo: Option<String>,
         /// A client id registered with the server, for servers without dynamic client
         /// registration (its redirect URL: `pooltime server mcp callback-url`).
         #[arg(long)]
@@ -565,23 +569,39 @@ fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
         .then(|| agent::sync::agreed_mcp_servers(dir, &p.id, &home))
         .flatten();
     let cj = crate::claude_code::Profile::from_dir(&p.dir, &home).claude_json;
-    let had = agent::mcp::brokered_here(dir, &p.id);
-    agent::mcp::apply(
-        &agent::mcp::Place {
-            claude_json: &cj,
-            settings: &p.dir.join("settings.json"),
-            state_dir: dir,
-            profile: &p.id,
-        },
-        &cfg.server,
-        "",
-        &[],
-        agreed.as_ref(),
-    )?;
+    let mut had = agent::mcp::brokered_here(dir, &p.id);
+    had.extend(
+        agent::mcp::brokered_in_projects(dir, &p.id)
+            .into_iter()
+            .map(|(path, n)| format!("{n} (in {path})")),
+    );
+    let settings = p.dir.join("settings.json");
+    let place = agent::mcp::Place {
+        claude_json: &cj,
+        settings: &settings,
+        state_dir: dir,
+        profile: &p.id,
+    };
+    agent::mcp::apply(&place, &cfg.server, "", &[], agreed.as_ref())?;
+    if agent::mcp::load_pool(dir, &p.id).written.is_some() {
+        agent::mcp::apply_pool(&place, None, None)?;
+        had.push(crate::claude_code::mcp::MCP_SERVER_NAME.to_owned());
+    }
     if !had.is_empty() {
         println!("brokered MCP servers given back: {}", had.join(", "));
     }
     Ok(())
+}
+
+/// The doctor's config sync, secrets and MCP lines (local files only).
+fn sync_checks(cfg: &AgentConfig, dir: &std::path::Path) -> Vec<agent::doctor::Check> {
+    let home = crate::config::home_dir().unwrap_or_default();
+    let Ok(set) = agent::profiles::ProfileSet::new(cfg, &cfg.claude_cli(), &home) else {
+        return Vec::new();
+    };
+    let p = set.default();
+    let cj = crate::claude_code::Profile::from_dir(&p.dir, &home).claude_json;
+    agent::mcp_status::doctor_checks(cfg, &p.id, &cj, dir)
 }
 
 /// The id of the profile the agent writes to.
@@ -627,10 +647,15 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             name,
             url,
             profile,
+            repo,
             client_id,
             client_secret,
             scope,
         } => {
+            let repo = repo
+                .as_deref()
+                .map(crate::fleet::server::mcp::repo_key_arg)
+                .transpose()?;
             let profile = match profile {
                 Some(p) => p,
                 None => default_profile_id(&cfg)?,
@@ -646,12 +671,16 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                     let body = fleet_call(
                         &cfg,
                         reqwest::Method::GET,
-                        &format!("/fleet/v1/mcp-broker?profile={profile}"),
+                        &format!("/fleet/v1/mcp-broker?profile={profile}&repos=1"),
                         None,
                     )
                     .await?;
                     let l: McpBrokerList = serde_json::from_slice(&body)?;
-                    match l.servers.into_iter().find(|s| s.name == name) {
+                    match l
+                        .servers
+                        .into_iter()
+                        .find(|s| s.name == name && s.repo == repo)
+                    {
                         Some(s) => s.url,
                         None => anyhow::bail!(
                             "{name} isn't brokered for {profile}: add it on the fleet server \
@@ -665,6 +694,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 client_id,
                 client_secret,
                 scope,
+                repo,
             };
             let body = fleet_call(
                 &cfg,
@@ -678,7 +708,13 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             Ok(0)
         }
         AgentMcpCmd::List => {
-            let body = fleet_call(&cfg, reqwest::Method::GET, "/fleet/v1/mcp-broker", None).await?;
+            let body = fleet_call(
+                &cfg,
+                reqwest::Method::GET,
+                "/fleet/v1/mcp-broker?repos=1",
+                None,
+            )
+            .await?;
             let l: McpBrokerList = serde_json::from_slice(&body)?;
             super::server::print_brokered(&l.servers);
             let here = if !cfg.mcp_broker.enabled(cfg.role) {
@@ -726,10 +762,36 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 };
                 println!("  {name}: {helper}; {plugin}");
             }
+            for (path, name) in agent::mcp::brokered_in_projects(dir, &profile.id) {
+                let e = crate::claude_code::read_top_key(&cj, "projects")
+                    .and_then(|p| p.get(&path)?.get("mcpServers")?.get(&name).cloned());
+                let helper = match e.as_ref().map(agent::mcp::self_test) {
+                    None => "no entry".to_owned(),
+                    Some(Ok(())) => "helper OK".to_owned(),
+                    Some(Err(why)) => format!("helper FAILS: {why}"),
+                };
+                println!("  {name} (repo-bound, local scope of {path}): {helper}");
+            }
             for name in agent::mcp::released_here(dir, &profile.id) {
                 println!(
                     "  {name}: not used here, its entry was changed on this machine (pooltime agent mcp use takes it back)"
                 );
+            }
+            for (path, name) in agent::mcp::released_in_projects(dir, &profile.id) {
+                println!(
+                    "  {name} (in {path}): not used there, its entry was changed (pooltime agent mcp use takes it back)"
+                );
+            }
+            for line in agent::mcp_status::pool_lines(
+                dir,
+                &profile.id,
+                l.pool_mcp,
+                l.pool_mcp_off.as_deref(),
+            ) {
+                println!("{line}");
+            }
+            for line in agent::mcp_status::held_lines(&cj) {
+                println!("{line}");
             }
             let refusals = agent::mcp::helper_refusals(dir, 5);
             if !refusals.is_empty() {
@@ -1065,6 +1127,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             };
             let mut report = agent::doctor::run(&cfg).await;
             report.lines.extend(agent::doctor::local_checks(paths));
+            report.lines.extend(sync_checks(&cfg, &dir));
             for line in &report.lines {
                 println!("{line}");
             }

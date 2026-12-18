@@ -210,7 +210,67 @@ broker entry.
   tokens that can push hooks to every machine, so this adds no new trust boundary. It is
   documented in the security model.
 - **Scope.** Only streamable-HTTP servers are supported: no stdio, and not the older HTTP+SSE
-  transport with its relative `endpoint` event. Proxying the pooltime MCP is out of scope.
+  transport with its relative `endpoint` event. The pooltime MCP is proxied separately: see
+  [Per-repo grants and the pool's MCP](#per-repo-grants-and-the-pools-mcp).
+
+## Per-repo grants and the pool's MCP
+
+Added after the first release (overrides the sections above where they differ).
+
+### Repo-bound grants
+
+- **Why.** Some servers are signed in per project (a Sentry organisation per client). A user-scope
+  entry can't tell repos apart.
+- **Key.** A grant is keyed by `(profile, name, repo)`, `repo` being `''` for the user-wide grant
+  or the repo key config sync uses (`git__<host>__<owner>__<repo>`, every byte outside
+  `[A-Za-z0-9.-]` as `%XX`; `path__<dir>` for a folder with no origin). `server mcp login --repo`
+  takes that key or a remote URL, normalised by the same code as sync. One name can hold a
+  user-wide grant and any number of repo-bound ones, each with its own client, tokens, lock and
+  backoff. The file lock's hash for `repo = ''` is unchanged, so an upgrade overlapping an older
+  process still shares its lock.
+- **Schema.** `mcp_grants` gains `repo TEXT NOT NULL DEFAULT ''` and the primary key
+  `(profile, name, repo)`; `mcp_logins` gains `repo`. An older database is migrated on open, in
+  one `BEGIN IMMEDIATE` transaction (SQLite can't change a primary key in place: a new table,
+  copy, drop, rename).
+- **Routes.** The proxy for a repo-bound grant is `/fleet/v1/mcp/{profile}/{name}/repo/{repo}`
+  (`%` in the key written `%25`); the user-wide URL is unchanged. `GET /fleet/v1/mcp-broker`
+  lists repo-bound grants only with `?repos=1`, so an older agent never writes one at user scope.
+  Login, logout and the admin-only rules take an optional `repo`.
+- **Agent.** The agent maps repo keys to its checkouts (`sync::repo_key` over the same folders as
+  project memory) and writes the entry into the profile's `.claude.json`
+  `projects[<path>].mcpServers[name]`: the checkout's path and every existing project key under
+  it. Claude Code's docs: local scope is stored "under that project's path" and outranks project
+  and user scope, matched by name. Each project path has its own written/prior/released state in
+  `mcp-broker-<profile>.json` (`projects`), with the same rules as user scope: names and priors are
+  saved before the write and `written` only after it, an owner edit releases the name there, give-back restores the prior entry,
+  a `.claude.json` that doesn't parse aborts the pass, an `mcpServers` the agent created is
+  removed when empty, and a project key Claude Code dropped is forgotten. Only the
+  `mcpServers` and `projects` top-level keys are rewritten.
+- **Deny.** The upstream URL goes into `deniedMcpServers` as for user-wide grants. Claude Code
+  checks that list before any server loads, from every scope, so it also blocks a same-URL
+  `.mcp.json` server in other repos on the machine: documented as a limit.
+- **Trust.** Claude Code runs the `headersHelper` of a local- or project-scope server only after
+  the folder's trust prompt was accepted. Fleet repos are trusted by setup (`agent trust`).
+- **Sync.** Repo-bound entries live in `projects`, which config sync never shares; the
+  per-project sync another change adds uses `is_broker_entry` / `local_entry`, which already
+  keep broker entries local.
+
+### The pool's MCP
+
+- **Route.** `/fleet/v1/pool-mcp` (machine tokens only; views 403, no token 401) passes the
+  request in-process to the pool's `POST /mcp` with the pool's MCP key and loopback `Host`,
+  forwarding the same request and response headers as the broker proxy. Only a fleet server
+  running inside `pooltime serve` has a pool; `[fleet] pool_mcp = false` turns it off. The
+  broker list says `pool_mcp: true`, or why not (`pool_mcp_off`).
+- **Agent.** When offered and the broker is used here (and `pooltime` isn't in `--skip`), the
+  agent writes a user-scope `pooltime` entry pointing there with the usual `headersHelper` (the
+  helper answers for exactly that URL too). It never touches a `pooltime` entry it didn't write
+  (a local pool's, from `connect`), and an owner edit or delete releases it. Its state is
+  `mcp-pool-<profile>.json`, whose `written` is saved only after the write (a failed write
+  then isn't taken for the owner's deletion; after a crash, an entry at the wanted URL counts as
+  the agent's). A pinned fleet server, a standalone one, or the opt-out leaves it
+  off; `agent mcp list` and `agent doctor` say why.
+- **Sync.** The `pooltime` entry is already machine-local for config sync.
 
 ## Testing
 
@@ -245,6 +305,12 @@ All of these run with no external network. The fake MCP and authorization server
   - `light` opts out by default.
 - Sync: a broker entry never reaches the shared copy, and the fleet's entry of that name doesn't
   replace it.
+- Repo-bound grants: their own grant, route and listing (`?repos=1` only); an older `mcp.db` is
+  migrated; a `--repo` remote URL gives the same key as sync. On the agent: entries go into each
+  checkout's local scope and come back out; a forgotten project is forgotten; a user-scope name
+  and a repo-bound one live side by side.
+- The pool's MCP: a machine reaches `tools/list` through the fleet (401 without a token, 403 for a
+  view); the agent's entry is written unless a pool here has one; the helper answers for it.
 - Over real TLS (`tests/it/fleet_sync.rs`): the proxy needs no protocol header, gets 401 without a
   token and 404 for an unknown name, and the callback is reachable.
 
@@ -255,3 +321,9 @@ All of these run with no external network. The fake MCP and authorization server
   callback), so it needs the owner's own Slack app and `--client-id`.
 - Claude Code honouring `deniedMcpServers` for a plugin server in user settings, and
   `headersHelper` on the installed version. Both come from the docs; see the docs gaps in the PR.
+- Which `projects` key Claude Code reads local-scope servers from: the session's folder or the
+  repo root, and for a worktree its own path or the main checkout's (trust uses the main
+  checkout's root). The agent writes both the checkout and every known key under it to cover
+  either. A brand-new worktree gets the entry only after Claude Code has created its key.
+- A local-scope `headersHelper` and the deny list on the installed Claude Code, and a real Sentry
+  sign-in per organisation.

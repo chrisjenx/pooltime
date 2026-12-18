@@ -644,6 +644,10 @@ pub struct Pool {
     pub mgmt_key: String,
     /// The `Host` its guard expects.
     pub host: String,
+    /// The pool's MCP token (`run/mcp.key`), for machines' calls to its MCP
+    /// ([`crate::fleet::proto::POOL_MCP_PATH`]); `None`: not offered to machines
+    /// (`[fleet] pool_mcp = false`).
+    pub mcp_key: Option<String>,
 }
 
 const PORT_FILE: &str = "port";
@@ -773,11 +777,19 @@ impl Hosted {
 
     /// The pool this server runs in: admins' pool calls go to `router` with `mgmt_key`, as if
     /// sent to the pool's own `port` on loopback.
-    pub fn set_pool(&self, router: axum::Router, mgmt_key: String, port: u16) {
+    /// `mcp_key`: the pool's MCP token, when machines may use its MCP.
+    pub fn set_pool(
+        &self,
+        router: axum::Router,
+        mgmt_key: String,
+        port: u16,
+        mcp_key: Option<String>,
+    ) {
         let _ = self.pool.set(Pool {
             router,
             mgmt_key,
             host: format!("127.0.0.1:{port}"),
+            mcp_key,
         });
     }
 

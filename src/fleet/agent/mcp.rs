@@ -29,12 +29,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::fleet::proto::MachineRole;
-use crate::fleet::server::mcp::{valid_name, PROXY_PREFIX};
+use crate::fleet::proto::POOL_MCP_PATH;
+use crate::fleet::server::mcp::{repo_segment, valid_name, PROXY_PREFIX};
 use crate::fsutil::{atomic_write, WriteOutcome};
 
 /// The `settings.json` key Claude Code reads MCP denials from.
 pub const DENIED_KEY: &str = "deniedMcpServers";
 const SERVERS_KEY: &str = "mcpServers";
+/// `.claude.json`'s per-project state, whose `mcpServers` is Claude Code's local scope.
+const PROJECTS_KEY: &str = "projects";
 
 /// `[mcp_broker]`: whether this machine uses the fleet server's brokered MCP servers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +84,18 @@ pub fn broker_url(server: &str, profile: &str, name: &str) -> String {
     )
 }
 
-/// Whether an `mcpServers` entry points at a fleet server's MCP proxy (on any machine).
+/// The proxy URL of `profile`'s `name` bound to `repo` on the fleet server at `server`.
+pub fn broker_repo_url(server: &str, profile: &str, name: &str, repo: &str) -> String {
+    format!(
+        "{}/repo/{}",
+        broker_url(server, profile, name),
+        repo_segment(repo)
+    )
+}
+
+/// Whether an `mcpServers` entry points at a fleet server's MCP proxy (on any machine). A
+/// repo-bound entry (`…/repo/<key>`) is one too, so config sync keeps it machine-local in
+/// whichever scope it sits.
 pub fn is_broker_entry(v: &Value) -> bool {
     v.get("url")
         .and_then(Value::as_str)
@@ -102,9 +116,43 @@ fn entry(url: &str, helper: &str) -> Value {
     json!({ "type": "http", "url": url, "headersHelper": helper })
 }
 
-/// What the agent wrote: the names it points at the broker, what each held before, the
-/// entry it last wrote for each, the deny entries it added (never one the owner had), and the
-/// names it let go because the owner changed their entry here.
+/// One scope's record: the names the agent points at the broker there, what each held before,
+/// the entry it last wrote for each, and the names it let go because the owner changed their
+/// entry there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Scope {
+    names: Vec<String>,
+    prior: BTreeMap<String, Value>,
+    written: BTreeMap<String, Value>,
+    released: Vec<String>,
+}
+
+impl Scope {
+    fn is_empty(&self) -> bool {
+        *self == Scope::default()
+    }
+
+    /// Take back the names let go here; whether there were any.
+    fn clear_released(&mut self) -> bool {
+        if self.released.is_empty() {
+            return false;
+        }
+        // The next pass brokers them afresh, keeping the entry the owner made as what to give
+        // back.
+        let gone = std::mem::take(&mut self.released);
+        self.names.retain(|n| !gone.contains(n));
+        for n in &gone {
+            self.written.remove(n);
+            self.prior.remove(n);
+        }
+        true
+    }
+}
+
+/// What the agent wrote: the user scope's record (flat, as before repo-bound sign-ins), the deny
+/// entries it added (never one the owner had), and a record per project path whose local scope
+/// holds repo-bound entries.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Written {
@@ -113,6 +161,27 @@ struct Written {
     denied: Vec<String>,
     written: BTreeMap<String, Value>,
     released: Vec<String>,
+    /// `projects[<path>]` of `.claude.json`: the repo-bound entries written there.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    projects: BTreeMap<String, Scope>,
+}
+
+impl Written {
+    fn user(&self) -> Scope {
+        Scope {
+            names: self.names.clone(),
+            prior: self.prior.clone(),
+            written: self.written.clone(),
+            released: self.released.clone(),
+        }
+    }
+
+    fn set_user(&mut self, s: Scope) {
+        self.names = s.names;
+        self.prior = s.prior;
+        self.written = s.written;
+        self.released = s.released;
+    }
 }
 
 fn written_file(state_dir: &Path, profile: &str) -> PathBuf {
@@ -136,30 +205,53 @@ fn save(state_dir: &Path, profile: &str, w: &Written) -> Result<()> {
     Ok(())
 }
 
-/// The names the agent points at the broker in `profile` now.
+/// The names the agent points at the broker in `profile`'s user scope now.
 pub fn brokered_here(state_dir: &Path, profile: &str) -> Vec<String> {
     load(state_dir, profile).names
 }
 
-/// The brokered names this machine let go because their entry was changed here.
+/// The repo-bound names the agent points at the broker in `profile` now: (project path, name).
+pub fn brokered_in_projects(state_dir: &Path, profile: &str) -> Vec<(String, String)> {
+    load(state_dir, profile)
+        .projects
+        .into_iter()
+        .flat_map(|(p, s)| s.names.into_iter().map(move |n| (p.clone(), n)))
+        .collect()
+}
+
+/// The brokered names this machine let go because their entry was changed here (user scope).
 pub fn released_here(state_dir: &Path, profile: &str) -> Vec<String> {
     load(state_dir, profile).released
 }
 
-/// Take the broker back for names let go after an edit here (`pooltime agent mcp use`).
+/// The repo-bound names let go in a project because their entry was changed there.
+pub fn released_in_projects(state_dir: &Path, profile: &str) -> Vec<(String, String)> {
+    load(state_dir, profile)
+        .projects
+        .into_iter()
+        .flat_map(|(p, s)| s.released.into_iter().map(move |n| (p.clone(), n)))
+        .collect()
+}
+
+/// Take the broker back for names let go after an edit here (`pooltime agent mcp use`), in
+/// every scope, and the pool's MCP entry.
 pub fn clear_released(state_dir: &Path, profile: &str) -> Result<()> {
     let mut w = load(state_dir, profile);
-    if w.released.is_empty() {
-        return Ok(());
+    let mut user = w.user();
+    let mut changed = user.clear_released();
+    w.set_user(user);
+    for s in w.projects.values_mut() {
+        changed |= s.clear_released();
     }
-    // The next pass brokers them afresh, keeping the entry the owner made as what to give back.
-    let gone = std::mem::take(&mut w.released);
-    w.names.retain(|n| !gone.contains(n));
-    for n in &gone {
-        w.written.remove(n);
-        w.prior.remove(n);
+    if changed {
+        save(state_dir, profile, &w)?;
     }
-    save(state_dir, profile, &w)
+    let mut p = load_pool(state_dir, profile);
+    if p.released {
+        p.released = false;
+        save_pool(state_dir, profile, &p)?;
+    }
+    Ok(())
 }
 
 /// Dotted settings keys config sync must keep on this machine: `deniedMcpServers` while the
@@ -180,6 +272,19 @@ pub struct Wanted {
     pub upstream: String,
 }
 
+/// A brokered server bound to one repo (a project-scoped server from that repo's tracked
+/// `.mcp.json`): its entry goes into the local scope of that repo's projects only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoWanted {
+    pub name: String,
+    pub upstream: String,
+    /// Config sync's key of the repo (`git__host__owner__repo`).
+    pub repo: String,
+    /// This machine's checkouts of the repo. Each gets the entry, and so does every project
+    /// Claude Code already keeps under one (a worktree, a subfolder).
+    pub roots: Vec<PathBuf>,
+}
+
 /// Where a profile's files are.
 pub struct Place<'a> {
     pub claude_json: &'a Path,
@@ -188,11 +293,14 @@ pub struct Place<'a> {
     pub profile: &'a str,
 }
 
-/// What [`apply`] left: the names pointed at the broker, and those let go after an edit here.
+/// What [`apply`] left: the names pointed at the broker, and those let go after an edit here
+/// (user scope), and the same as (project path, name) for repo-bound ones.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Applied {
     pub names: Vec<String>,
     pub released: Vec<String>,
+    pub projects: Vec<(String, String)>,
+    pub projects_released: Vec<(String, String)>,
 }
 
 /// The deny entry for `upstream`: its normalised URL (Claude Code matches scheme, host case and
@@ -221,19 +329,174 @@ pub fn denied_by(url: &str, upstream: &str) -> bool {
     deny_url(url).is_some() && deny_url(url) == deny_url(upstream)
 }
 
+/// One scope's pass: what it brokers, what each name held before, and what it lets go.
+struct Plan {
+    before: Scope,
+    /// The entries to write, by name (released ones left out).
+    want: Vec<(String, Value)>,
+    names: Vec<String>,
+    prior: BTreeMap<String, Value>,
+    released: Vec<String>,
+    /// The helper entries count as the broker's with: an entry pointing at the same URL with
+    /// this helper is the agent's (a moved binary rewrites it).
+    helper: String,
+}
+
+impl Plan {
+    /// What the agent would write for `n` now: the wanted entry, or (for a name given back) the
+    /// one it wrote last, with today's helper.
+    fn expect(&self, n: &str) -> Option<Value> {
+        if let Some((_, e)) = self.want.iter().find(|(w, _)| w == n) {
+            return Some(e.clone());
+        }
+        let url = self.before.written.get(n)?.get("url")?.as_str()?;
+        Some(entry(url, &self.helper))
+    }
+
+    /// Whether `cur` (the entry `n` has now) is the agent's.
+    fn ours(&self, n: &str, cur: Option<&Value>) -> bool {
+        match cur {
+            Some(c) => self.before.written.get(n) == Some(c) || self.expect(n).as_ref() == Some(c),
+            None => false,
+        }
+    }
+
+    /// Plan one scope: `current` is its `mcpServers` now (`exists`: the scope is there at all,
+    /// so a missing entry is an owner's deletion), `wanted` the entries to point at the broker.
+    fn new(
+        before: Scope,
+        current: &Map<String, Value>,
+        exists: bool,
+        wanted: Vec<(String, Value)>,
+        helper: &str,
+    ) -> Plan {
+        let mut p = Plan {
+            before,
+            want: wanted,
+            names: Vec::new(),
+            prior: BTreeMap::new(),
+            released: Vec::new(),
+            helper: helper.to_owned(),
+        };
+        // A release lasts while the name stays brokered.
+        let mut released: Vec<String> = p
+            .before
+            .released
+            .iter()
+            .filter(|n| p.want.iter().any(|(w, _)| w == *n))
+            .cloned()
+            .collect();
+        for n in &p.before.names {
+            // A name with no `written` entry was saved before a write that never happened (a
+            // crash or a failed write): what is there is still the prior, not an owner's edit.
+            if !exists
+                || !p.before.written.contains_key(n)
+                || released.contains(n)
+                || !p.want.iter().any(|(w, _)| w == n)
+            {
+                continue;
+            }
+            if !p.ours(n, current.get(n)) {
+                tracing::warn!(server = %n, "mcp broker: its entry was changed here; this machine keeps that and stops using the broker for it (pooltime agent mcp use takes it back)");
+                released.push(n.clone());
+            }
+        }
+        p.want.retain(|(n, _)| !released.contains(n));
+        p.names = p.want.iter().map(|(n, _)| n.clone()).collect();
+        // What each newly brokered name held, unless it was already the broker's.
+        let mut prior = p.before.prior.clone();
+        for n in p.names.iter().filter(|n| !p.before.names.contains(n)) {
+            if let Some(x) = current.get(n) {
+                if !is_broker_entry(x) {
+                    prior.insert(n.clone(), x.clone());
+                }
+            }
+        }
+        p.prior = prior;
+        p.released = released;
+        p
+    }
+
+    /// The record saved before the write: old and new names together, only releases already
+    /// on record. `written` changes only once the write has happened ([`Plan::after`]): an
+    /// entry recorded before it would make a failed write look like the owner's edit on the
+    /// next pass.
+    fn during(&self) -> Scope {
+        let mut d = Scope {
+            names: self.before.names.clone(),
+            prior: self.prior.clone(),
+            written: self.before.written.clone(),
+            released: self.before.released.clone(),
+        };
+        for (n, _) in &self.want {
+            if !d.names.contains(n) {
+                d.names.push(n.clone());
+            }
+        }
+        d
+    }
+
+    /// The record once written.
+    fn after(&self) -> Scope {
+        let mut prior = self.prior.clone();
+        prior.retain(|k, _| self.names.contains(k));
+        Scope {
+            names: self.names.clone(),
+            prior,
+            written: self.want.iter().cloned().collect(),
+            released: self.released.clone(),
+        }
+    }
+
+    /// Give back the names no longer wanted (only an entry that is still the agent's: one the
+    /// owner changed stays as it is) and write the wanted ones, in `servers`. `give_back`: what a
+    /// name given back becomes (from what it held before). Whether anything changed.
+    fn write(
+        &self,
+        servers: &mut Map<String, Value>,
+        give_back: impl Fn(&str, Option<&Value>) -> Option<Value>,
+    ) -> bool {
+        let mut changed = false;
+        for n in self.before.names.iter().filter(|n| !self.names.contains(n)) {
+            if self.released.contains(n) || !self.ours(n, servers.get(n)) {
+                continue;
+            }
+            match give_back(n, self.prior.get(n)) {
+                Some(x) => {
+                    servers.insert(n.clone(), x);
+                }
+                None => {
+                    servers.shift_remove(n);
+                }
+            }
+            changed = true;
+        }
+        for (n, e) in &self.want {
+            if servers.get(n) != Some(e) {
+                servers.insert(n.clone(), e.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+/// The project paths of `projects` (`.claude.json`'s) at or under `root`.
+fn projects_under(projects: &Map<String, Value>, root: &Path) -> Vec<String> {
+    let root = root.to_string_lossy();
+    let root = root.trim_end_matches('/');
+    let mut out = vec![root.to_owned()];
+    for k in projects.keys() {
+        if k.strip_prefix(root).is_some_and(|r| r.starts_with('/')) && !out.contains(k) {
+            out.push(k.clone());
+        }
+    }
+    out
+}
+
 /// Point exactly `wanted` at the broker (`server`'s proxy, authenticated by `helper`) in the
-/// profile at `place`, and give back names pointed there earlier and no longer wanted.
-///
-/// - A name given back takes the fleet's agreed entry when config sync has one (`agreed`: the
-///   shared `mcpServers` as last agreed), with this machine's own fields from before; else what
-///   it held before; else it goes. So un-brokering never deletes, nor rolls back, an entry the
-///   other machines have.
-/// - An entry the owner changed here while brokered (neither the one last written nor the one
-///   to write) is never overwritten: the name is let go on this machine (`released`) until
-///   `pooltime agent mcp use`.
-/// - Deny entries are normalised; one the owner already had is never taken over or removed.
-///
-/// The state file is saved (old and new together) before any profile file changes.
+/// profile at `place`'s user scope, and give back names pointed there earlier and no longer
+/// wanted. Repo-bound ones given earlier are given back too ([`apply_all`] with none).
 pub fn apply(
     place: &Place,
     server: &str,
@@ -241,21 +504,54 @@ pub fn apply(
     wanted: &[Wanted],
     agreed: Option<&Map<String, Value>>,
 ) -> Result<Applied> {
+    apply_all(place, server, helper, wanted, &[], agreed)
+}
+
+/// Point exactly `wanted` (user scope) and `repo_wanted` (the local scope of each checkout of
+/// their repo, `projects[<path>].mcpServers`, which outranks a project `.mcp.json` server of the
+/// same name) at the broker, and give back what was pointed there earlier and is no longer
+/// wanted.
+///
+/// - A user-scope name given back takes the fleet's agreed entry when config sync has one
+///   (`agreed`: the shared `mcpServers` as last agreed), with this machine's own fields from
+///   before; else what it held before; else it goes. So un-brokering never deletes, nor rolls
+///   back, an entry the other machines have. A repo-bound one takes what it held before, or
+///   goes.
+/// - An entry the owner changed while brokered (neither the one last written nor the one to
+///   write) is never overwritten: the name is let go in that scope (`released`) until
+///   `pooltime agent mcp use`.
+/// - Deny entries are normalised; one the owner already had is never taken over or removed.
+///
+/// The state file is saved (old and new together) before any profile file changes.
+pub fn apply_all(
+    place: &Place,
+    server: &str,
+    helper: &str,
+    wanted: &[Wanted],
+    repo_wanted: &[RepoWanted],
+    agreed: Option<&Map<String, Value>>,
+) -> Result<Applied> {
     let before = load(place.state_dir, place.profile);
+    let usable = |name: &str, upstream: &str| {
+        let ok = valid_name(name) && deny_url(upstream).is_some();
+        if !ok {
+            tracing::warn!(server = %name, "mcp broker: not used here, its name or URL can't be brokered safely");
+        }
+        ok
+    };
     let wanted: Vec<&Wanted> = wanted
         .iter()
+        .filter(|w| usable(&w.name, &w.upstream))
+        .collect();
+    let repo_wanted: Vec<&RepoWanted> = repo_wanted
+        .iter()
         .filter(|w| {
-            let ok = valid_name(&w.name) && deny_url(&w.upstream).is_some();
-            if !ok {
-                tracing::warn!(server = %w.name, "mcp broker: not used here, its name or URL can't be brokered safely");
-            }
-            ok
+            crate::fleet::server::mcp::valid_repo_key(&w.repo) && usable(&w.name, &w.upstream)
         })
         .collect();
-    if wanted.is_empty() && before == Written::default() {
+    if wanted.is_empty() && repo_wanted.is_empty() && before == Written::default() {
         return Ok(Applied::default());
     }
-    let expect = |n: &str| entry(&broker_url(server, place.profile, n), helper);
     // A missing file has no entries (and nothing is taken for an owner's edit); one that exists
     // but doesn't parse (half-written by Claude Code) ends the pass with nothing changed.
     let exists = place.claude_json.exists();
@@ -271,106 +567,162 @@ pub fn apply(
         crate::claude_code::read_top_key(place.claude_json, SERVERS_KEY)
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
-    let ours = |n: &str, cur: Option<&Value>| match cur {
-        Some(c) => before.written.get(n) == Some(c) || *c == expect(n),
-        None => false,
+    // `projects` is big: read only when a repo-bound entry is or was written.
+    let touch_projects = !repo_wanted.is_empty() || !before.projects.is_empty();
+    let projects: Map<String, Value> = if touch_projects {
+        crate::claude_code::read_top_key(place.claude_json, PROJECTS_KEY)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    } else {
+        Map::new()
     };
-    // A release lasts while the name stays brokered.
-    let mut released: Vec<String> = before
-        .released
-        .iter()
-        .filter(|n| wanted.iter().any(|w| &w.name == *n))
-        .cloned()
-        .collect();
-    for n in &before.names {
-        // A name with no `written` entry was saved before a write that never happened (a crash
-        // or a failed write): what is there is still the prior, not an owner's edit.
-        if !exists
-            || !before.written.contains_key(n)
-            || released.contains(n)
-            || !wanted.iter().any(|w| &w.name == n)
-        {
-            continue;
-        }
-        if !ours(n, current.get(n)) {
-            tracing::warn!(server = %n, "mcp broker: its entry was changed here; this machine keeps that and stops using the broker for it (pooltime agent mcp use takes it back)");
-            released.push(n.clone());
+
+    let user = Plan::new(
+        before.user(),
+        &current,
+        exists,
+        wanted
+            .iter()
+            .map(|w| {
+                (
+                    w.name.clone(),
+                    entry(&broker_url(server, place.profile, &w.name), helper),
+                )
+            })
+            .collect(),
+        helper,
+    );
+    // Each project path: the repo-bound entries for the repo it belongs to.
+    let mut per_path: BTreeMap<String, Vec<(String, Value)>> = BTreeMap::new();
+    let mut upstream_of: BTreeMap<(String, String), String> = BTreeMap::new();
+    for w in &repo_wanted {
+        let e = entry(
+            &broker_repo_url(server, place.profile, &w.name, &w.repo),
+            helper,
+        );
+        for root in &w.roots {
+            for path in projects_under(&projects, root) {
+                let list = per_path.entry(path.clone()).or_default();
+                if !list.iter().any(|(n, _)| n == &w.name) {
+                    list.push((w.name.clone(), e.clone()));
+                    upstream_of.insert((path, w.name.clone()), w.upstream.clone());
+                }
+            }
         }
     }
-    let wanted: Vec<&Wanted> = wanted
-        .into_iter()
-        .filter(|w| !released.contains(&w.name))
-        .collect();
-    let names: Vec<String> = wanted.iter().map(|w| w.name.clone()).collect();
+    let mut paths: Vec<String> = per_path.keys().cloned().collect();
+    for p in before.projects.keys() {
+        if !paths.contains(p) {
+            paths.push(p.clone());
+        }
+    }
+    let mut local: Vec<(String, Plan)> = Vec::new();
+    for path in paths {
+        let present = projects.contains_key(&path);
+        let want = per_path.remove(&path).unwrap_or_default();
+        let before_scope = before.projects.get(&path).cloned().unwrap_or_default();
+        if !present && want.is_empty() {
+            // The project is gone from Claude Code's list (a removed worktree): nothing to give
+            // back there, and nothing to remember.
+            continue;
+        }
+        let cur: Map<String, Value> = projects
+            .get(&path)
+            .and_then(|p| p.get(SERVERS_KEY))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        local.push((
+            path,
+            Plan::new(before_scope, &cur, exists && present, want, helper),
+        ));
+    }
+
     let mut denied: Vec<String> = Vec::new();
-    for w in &wanted {
-        for u in deny_urls(&w.upstream) {
+    let mut deny = |upstream: &str| {
+        for u in deny_urls(upstream) {
             if !denied.contains(&u) {
                 denied.push(u);
             }
         }
+    };
+    for w in wanted.iter().filter(|w| user.names.contains(&w.name)) {
+        deny(&w.upstream);
     }
-    // What each newly brokered name held, unless it was already the broker's.
-    let mut prior = before.prior.clone();
-    for n in names.iter().filter(|n| !before.names.contains(n)) {
-        if let Some(x) = current.get(n) {
-            if !is_broker_entry(x) {
-                prior.insert(n.clone(), x.clone());
+    for (path, plan) in &local {
+        for n in &plan.names {
+            if let Some(u) = upstream_of.get(&(path.clone(), n.clone())) {
+                deny(u);
             }
         }
     }
+
     let mut during = Written {
-        names: before.names.clone(),
-        prior: prior.clone(),
         denied: before.denied.clone(),
-        written: before.written.clone(),
-        // New releases are saved only once the pass has written everything (below).
-        released: before.released.clone(),
+        ..Written::default()
     };
-    // `written` changes only once the write has happened (below): an entry recorded before it
-    // would make a failed write look like the owner's edit on the next pass.
-    for n in &names {
-        if !during.names.contains(n) {
-            during.names.push(n.clone());
+    during.set_user(user.during());
+    for (path, plan) in &local {
+        let d = plan.during();
+        if !d.is_empty() {
+            during.projects.insert(path.clone(), d);
         }
     }
     if during != before {
         save(place.state_dir, place.profile, &during)?;
     }
 
-    let out =
-        crate::claude_code::patch_json_keys(place.claude_json, 0o600, &[SERVERS_KEY], |top| {
+    let keys: &[&str] = if touch_projects {
+        &[SERVERS_KEY, PROJECTS_KEY]
+    } else {
+        &[SERVERS_KEY]
+    };
+    let out = crate::claude_code::patch_json_keys(place.claude_json, 0o600, keys, |top| {
+        let mut changed = false;
+        {
             let servers = top
                 .entry(SERVERS_KEY.to_owned())
                 .or_insert_with(|| Value::Object(Map::new()));
-            let Some(servers) = servers.as_object_mut() else {
-                return false;
-            };
-            let mut changed = false;
-            for n in before.names.iter().filter(|n| !names.contains(n)) {
-                // Only an entry that is still ours; one the owner changed stays as it is.
-                if released.contains(n) || !ours(n, servers.get(n)) {
-                    continue;
-                }
-                match crate::fleet::agent::sync::unbroker_entry(n, prior.get(n), agreed) {
-                    Some(x) => {
-                        servers.insert(n.clone(), x);
-                    }
-                    None => {
-                        servers.shift_remove(n);
-                    }
-                }
-                changed = true;
+            if let Some(servers) = servers.as_object_mut() {
+                changed |= user.write(servers, |n, prior| {
+                    crate::fleet::agent::sync::unbroker_entry(n, prior, agreed)
+                });
             }
-            for w in &wanted {
-                let e = expect(&w.name);
-                if servers.get(&w.name) != Some(&e) {
-                    servers.insert(w.name.clone(), e);
-                    changed = true;
+        }
+        if !local.is_empty() {
+            let projects = top
+                .entry(PROJECTS_KEY.to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(projects) = projects.as_object_mut() {
+                for (path, plan) in &local {
+                    if plan.want.is_empty() && !projects.contains_key(path) {
+                        continue;
+                    }
+                    let Some(project) = projects
+                        .entry(path.clone())
+                        .or_insert_with(|| Value::Object(Map::new()))
+                        .as_object_mut()
+                    else {
+                        continue;
+                    };
+                    let had = project.contains_key(SERVERS_KEY);
+                    let Some(servers) = project
+                        .entry(SERVERS_KEY.to_owned())
+                        .or_insert_with(|| Value::Object(Map::new()))
+                        .as_object_mut()
+                    else {
+                        continue;
+                    };
+                    let wrote = plan.write(servers, |_, prior| prior.cloned());
+                    if !wrote && !had {
+                        project.shift_remove(SERVERS_KEY);
+                    }
+                    changed |= wrote;
                 }
             }
-            changed
-        })?;
+        }
+        changed
+    })?;
     anyhow::ensure!(
         out != WriteOutcome::GaveUp,
         ".claude.json kept changing; brokered MCP servers not written"
@@ -423,31 +775,224 @@ pub fn apply(
         );
     }
 
-    prior.retain(|k, _| names.contains(k));
-    let mut written = BTreeMap::new();
-    for n in &names {
-        written.insert(n.clone(), expect(n));
-    }
-    let after = Written {
-        names: names.clone(),
-        prior,
+    let mut after = Written {
         denied: ours_now,
-        written,
-        released: released.clone(),
+        ..Written::default()
     };
+    after.set_user(user.after());
+    let mut applied = Applied {
+        names: user.names.clone(),
+        released: user.released.clone(),
+        ..Applied::default()
+    };
+    for (path, plan) in &local {
+        let a = plan.after();
+        for n in &a.names {
+            applied.projects.push((path.clone(), n.clone()));
+        }
+        for n in &a.released {
+            applied.projects_released.push((path.clone(), n.clone()));
+        }
+        if !a.is_empty() {
+            after.projects.insert(path.clone(), a);
+        }
+    }
     if after != during {
         save(place.state_dir, place.profile, &after)?;
     }
-    Ok(Applied { names, released })
+    Ok(applied)
+}
+
+/// The `mcpServers` entry for the pool's MCP through the fleet server (`server`'s
+/// [`POOL_MCP_PATH`], authenticated by `helper`), under the pool's own name.
+pub fn pool_entry(server: &str, helper: &str) -> Value {
+    entry(
+        &format!("{}{POOL_MCP_PATH}", server.trim_end_matches('/')),
+        helper,
+    )
+}
+
+/// Whether an `mcpServers` entry is the fleet server's pool MCP (on any machine).
+pub fn is_pool_entry(v: &Value) -> bool {
+    v.get("url")
+        .and_then(Value::as_str)
+        .is_some_and(|u| u.ends_with(POOL_MCP_PATH))
+        && v.get("headersHelper").is_some()
+}
+
+/// What the agent did with the pool's MCP entry: the entry it wrote (none: it writes none
+/// now), whether the owner took the name over (changed or deleted the agent's entry: left
+/// alone until `pooltime agent mcp use`), and why there is none, for `pooltime agent doctor`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoolState {
+    pub written: Option<Value>,
+    pub released: bool,
+    /// `None` while the entry is written (or the broker isn't used here).
+    pub why_not: Option<String>,
+}
+
+fn pool_file(state_dir: &Path, profile: &str) -> PathBuf {
+    state_dir.join(format!("mcp-pool-{profile}.json"))
+}
+
+/// What [`apply_pool`] last left in `profile`.
+pub fn load_pool(state_dir: &Path, profile: &str) -> PoolState {
+    std::fs::read(pool_file(state_dir, profile))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_pool(state_dir: &Path, profile: &str, s: &PoolState) -> Result<()> {
+    crate::fsutil::create_private_dir(state_dir)?;
+    atomic_write(
+        &pool_file(state_dir, profile),
+        &serde_json::to_vec_pretty(s)?,
+        0o600,
+    )?;
+    Ok(())
+}
+
+/// Write the pool's MCP entry (`want`), or take the agent's out again (`None`, saying
+/// `why_not`), in the profile at `place`'s user scope. A `pooltime` entry that isn't the
+/// agent's (a pool on this machine, `pooltime connect --mcp`) is never touched; one the owner
+/// changed or deleted after the agent wrote it stays that way until `pooltime agent mcp use`.
+/// A `.claude.json` that doesn't parse ends the pass with nothing changed. What it leaves.
+pub fn apply_pool(
+    place: &Place,
+    want: Option<Value>,
+    why_not: Option<String>,
+) -> Result<PoolState> {
+    let before = load_pool(place.state_dir, place.profile);
+    if want.is_none() && before.written.is_none() && before.why_not == why_not {
+        return Ok(before);
+    }
+    if place.claude_json.exists() {
+        let bytes = std::fs::read(place.claude_json)?;
+        anyhow::ensure!(
+            serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_ok(),
+            "{} doesn't parse (being written?); the pool's MCP entry left for the next pass",
+            place.claude_json.display()
+        );
+    }
+    let name = crate::claude_code::mcp::MCP_SERVER_NAME;
+    let current = crate::claude_code::read_top_key(place.claude_json, SERVERS_KEY)
+        .and_then(|v| v.get(name).cloned());
+    let ours = |cur: &Value| {
+        before.written.as_ref() == Some(cur)
+            || (is_pool_entry(cur)
+                && want
+                    .as_ref()
+                    .is_some_and(|w| w.get("url") == cur.get("url")))
+    };
+    let mut next = PoolState {
+        written: None,
+        released: before.released,
+        why_not: why_not.clone(),
+    };
+    // The agent's entry changed or gone since it wrote it: the owner's call.
+    if before.written.is_some() && !current.as_ref().is_some_and(ours) {
+        if !next.released {
+            tracing::warn!("mcp: the pool's MCP entry was changed here; this machine keeps that (pooltime agent mcp use takes it back)");
+        }
+        next.released = true;
+    }
+    let write = match (&want, &current) {
+        _ if next.released => None,
+        (Some(w), None) => Some(Some(w.clone())),
+        (Some(w), Some(c)) if ours(c) => (c != w).then(|| Some(w.clone())),
+        (Some(_), Some(_)) => {
+            next.why_not = Some("this machine has its own pooltime MCP entry (a pool here)".into());
+            None
+        }
+        (None, Some(c)) if before.written.as_ref() == Some(c) || ours(c) => Some(None),
+        (None, _) => None,
+    };
+    if !next.released {
+        if let (Some(w), true) = (&want, next.why_not.is_none()) {
+            next.written = Some(w.clone());
+        }
+    }
+    if let Some(change) = write {
+        // `written` is recorded only after the write: recorded before a write that then failed,
+        // the missing entry would look like the owner's deletion next pass. A crash after the
+        // write is still fine: an entry at the wanted URL counts as the agent's.
+        let out =
+            crate::claude_code::patch_json_keys(place.claude_json, 0o600, &[SERVERS_KEY], |top| {
+                let servers = top
+                    .entry(SERVERS_KEY.to_owned())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                let Some(servers) = servers.as_object_mut() else {
+                    return false;
+                };
+                match &change {
+                    Some(w) => match servers.get(name) {
+                        // Someone wrote one meanwhile.
+                        Some(c) if !ours(c) => false,
+                        Some(c) if c == w => false,
+                        _ => {
+                            servers.insert(name.to_owned(), w.clone());
+                            true
+                        }
+                    },
+                    None => match servers.get(name) {
+                        Some(c) if ours(c) => {
+                            servers.shift_remove(name);
+                            true
+                        }
+                        _ => false,
+                    },
+                }
+            })?;
+        anyhow::ensure!(
+            out != WriteOutcome::GaveUp,
+            ".claude.json kept changing; the pool's MCP entry not written"
+        );
+    }
+    if next != before {
+        save_pool(place.state_dir, place.profile, &next)?;
+    }
+    Ok(next)
+}
+
+/// The MCP entries config sync keeps on this machine only because a credential is written out
+/// in them: (project path or `None` for user scope, name), names only. They reach the other
+/// machines once the credential is a `${VAR}` reference and the value a fleet secret
+/// (`pooltime server secret set VAR`).
+pub fn held_local(claude_json: &Path) -> Vec<(Option<String>, String)> {
+    let held = |m: &Map<String, Value>| -> Vec<String> {
+        m.iter()
+            .filter(|(n, v)| crate::fleet::agent::sync::held_for_credential(n, v))
+            .map(|(n, _)| n.clone())
+            .collect()
+    };
+    let mut out: Vec<(Option<String>, String)> = Vec::new();
+    if let Some(Value::Object(m)) = crate::claude_code::read_top_key(claude_json, SERVERS_KEY) {
+        out.extend(held(&m).into_iter().map(|n| (None, n)));
+    }
+    if let Some(Value::Object(projects)) =
+        crate::claude_code::read_top_key(claude_json, PROJECTS_KEY)
+    {
+        for (p, v) in &projects {
+            if let Some(m) = v.get(SERVERS_KEY).and_then(Value::as_object) {
+                out.extend(held(m).into_iter().map(|n| (Some(p.clone()), n)));
+            }
+        }
+    }
+    out
 }
 
 /// What `pooltime agent mcp header` prints for Claude Code: the fleet token as a bearer, but
-/// only for a request to this agent's own fleet server's proxy (`server_url`, which Claude Code
-/// puts in `CLAUDE_CODE_MCP_SERVER_URL`), so the helper can't be pointed elsewhere.
+/// only for a request to this agent's own fleet server's proxy or its pool MCP (`server_url`,
+/// which Claude Code puts in `CLAUDE_CODE_MCP_SERVER_URL`), so the helper can't be pointed
+/// elsewhere.
 pub fn header_json(server: &str, token: &str, server_url: Option<&str>) -> Result<String> {
-    let prefix = format!("{}{PROXY_PREFIX}", server.trim_end_matches('/'));
+    let base = server.trim_end_matches('/');
+    let prefix = format!("{base}{PROXY_PREFIX}");
+    let pool = format!("{base}{POOL_MCP_PATH}");
     match server_url {
-        Some(u) if u.starts_with(&prefix) => {}
+        Some(u) if u.starts_with(&prefix) || u == pool => {}
         Some(_) => anyhow::bail!("refused: CLAUDE_CODE_MCP_SERVER_URL is not this agent's fleet server proxy ({prefix}…)"),
         None => anyhow::bail!(
             "refused: CLAUDE_CODE_MCP_SERVER_URL is not set (this is Claude Code's headersHelper for brokered MCP servers)"
@@ -1008,6 +1553,334 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn rw(name: &str, upstream: &str, repo: &str, root: &str) -> RepoWanted {
+        RepoWanted {
+            name: name.into(),
+            upstream: upstream.into(),
+            repo: repo.into(),
+            roots: vec![PathBuf::from(root)],
+        }
+    }
+
+    const APP: &str = "git__github.com__acme__app";
+    const OTHER: &str = "git__github.com__acme__other";
+
+    /// Two orgs of one service at the same host, each bound to its repo: each checkout (and the
+    /// projects Claude Code keeps under it) gets its own local-scope entry, nothing reaches the
+    /// user scope, and everything comes back out as it was.
+    #[test]
+    fn repo_bound_entries_go_into_each_checkouts_local_scope_and_come_back_out() {
+        let d = tempfile::tempdir().unwrap();
+        let (cj, st, state) = (
+            d.path().join(".claude.json"),
+            d.path().join("settings.json"),
+            d.path().join("fleet"),
+        );
+        let mine =
+            json!({"type": "http", "url": "https://mcp.sentry.example/mcp/acme-a", "timeout": 9});
+        std::fs::write(
+            &cj,
+            serde_json::to_vec(&json!({
+                "mcpServers": {"other": {"command": "x"}},
+                "projects": {
+                    "/w/app": {"hasTrustDialogAccepted": true, "mcpServers": {"sentry": mine}},
+                    "/w/app/.claude/worktrees/fix": {"allowedTools": []},
+                    "/w/apple": {"allowedTools": []},
+                    "/w/other": {"hasTrustDialogAccepted": true}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let p = place(&state, &cj, &st);
+        let repo = [
+            rw(
+                "sentry",
+                "https://mcp.sentry.example/mcp/acme-a",
+                APP,
+                "/w/app",
+            ),
+            rw(
+                "sentry",
+                "https://mcp.sentry.example/mcp/acme-b",
+                OTHER,
+                "/w/other/",
+            ),
+        ];
+        let a = apply_all(&p, SERVER, HELPER, &[], &repo, None).unwrap();
+        assert!(a.names.is_empty());
+        assert_eq!(a.projects.len(), 3, "{a:?}");
+        let v = read(&cj);
+        assert_eq!(
+            v["mcpServers"],
+            json!({"other": {"command": "x"}}),
+            "never user scope"
+        );
+        let url = |p: &str| v["projects"][p]["mcpServers"]["sentry"]["url"].clone();
+        assert_eq!(
+            url("/w/app"),
+            "https://fleet.example.com/fleet/v1/mcp/claude-personal/sentry/repo/git__github.com__acme__app"
+        );
+        assert_eq!(
+            url("/w/app/.claude/worktrees/fix"),
+            url("/w/app"),
+            "a worktree too"
+        );
+        assert_eq!(
+            url("/w/other"),
+            "https://fleet.example.com/fleet/v1/mcp/claude-personal/sentry/repo/git__github.com__acme__other"
+        );
+        assert!(
+            v["projects"]["/w/apple"].get("mcpServers").is_none(),
+            "not a prefix match"
+        );
+        assert_eq!(v["projects"]["/w/app"]["hasTrustDialogAccepted"], true);
+        assert!(
+            is_broker_entry(&v["projects"]["/w/app"]["mcpServers"]["sentry"]),
+            "config sync's broker-entry rule keeps it machine-local"
+        );
+        let denied = read(&st)["deniedMcpServers"].clone();
+        for u in [
+            "https://mcp.sentry.example/mcp/acme-a",
+            "https://mcp.sentry.example/mcp/acme-b",
+        ] {
+            assert!(
+                denied
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["serverUrl"] == u),
+                "{denied}"
+            );
+        }
+        // Idempotent.
+        let before = std::fs::read(&cj).unwrap();
+        apply_all(&p, SERVER, HELPER, &[], &repo, None).unwrap();
+        assert_eq!(std::fs::read(&cj).unwrap(), before);
+
+        // The owner changes the worktree's entry: kept, and let go there only.
+        crate::claude_code::patch_json(&cj, |top| {
+            top["projects"]["/w/app/.claude/worktrees/fix"]["mcpServers"]["sentry"] =
+                json!({"command": "own"});
+            true
+        })
+        .unwrap();
+        let a = apply_all(&p, SERVER, HELPER, &[], &repo, None).unwrap();
+        assert_eq!(
+            a.projects_released,
+            vec![(
+                "/w/app/.claude/worktrees/fix".to_owned(),
+                "sentry".to_owned()
+            )]
+        );
+        assert_eq!(a.projects.len(), 2);
+
+        // Signed out: the checkout's own entry comes back, the rest go, denials too.
+        let a = apply_all(&p, SERVER, HELPER, &[], &[], None).unwrap();
+        assert!(a.projects.is_empty());
+        let v = read(&cj);
+        assert_eq!(v["projects"]["/w/app"]["mcpServers"]["sentry"], mine);
+        assert!(v["projects"]["/w/other"]["mcpServers"]
+            .get("sentry")
+            .is_none());
+        assert_eq!(
+            v["projects"]["/w/app/.claude/worktrees/fix"]["mcpServers"]["sentry"],
+            json!({"command": "own"})
+        );
+        assert!(read(&st).get(DENIED_KEY).is_none());
+        assert!(brokered_in_projects(&state, "claude-personal").is_empty());
+    }
+
+    #[test]
+    fn a_project_claude_code_forgot_is_forgotten_and_a_checkout_without_one_gets_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (cj, st, state) = (
+            d.path().join(".claude.json"),
+            d.path().join("settings.json"),
+            d.path().join("fleet"),
+        );
+        std::fs::write(&cj, r#"{"projects": {"/w/app/wt": {}}}"#).unwrap();
+        let p = place(&state, &cj, &st);
+        let repo = [rw("db", "https://db.example.com/mcp", APP, "/w/app")];
+        apply_all(&p, SERVER, HELPER, &[], &repo, None).unwrap();
+        let v = read(&cj);
+        assert!(is_broker_entry(
+            &v["projects"]["/w/app"]["mcpServers"]["db"]
+        ));
+        assert!(is_broker_entry(
+            &v["projects"]["/w/app/wt"]["mcpServers"]["db"]
+        ));
+        // The worktree is gone from Claude Code's list.
+        crate::claude_code::patch_json(&cj, |top| {
+            top["projects"]
+                .as_object_mut()
+                .unwrap()
+                .shift_remove("/w/app/wt");
+            true
+        })
+        .unwrap();
+        let a = apply_all(&p, SERVER, HELPER, &[], &repo, None).unwrap();
+        assert_eq!(a.projects, vec![("/w/app".to_owned(), "db".to_owned())]);
+        assert!(a.projects_released.is_empty());
+        assert!(read(&cj)["projects"].get("/w/app/wt").is_none());
+    }
+
+    #[test]
+    fn a_user_scope_name_and_a_repo_bound_one_live_side_by_side() {
+        let d = tempfile::tempdir().unwrap();
+        let (cj, st, state) = (
+            d.path().join(".claude.json"),
+            d.path().join("settings.json"),
+            d.path().join("fleet"),
+        );
+        let p = place(&state, &cj, &st);
+        let user = [w("linear", "https://mcp.linear.example/mcp")];
+        let repo = [rw(
+            "sentry",
+            "https://mcp.sentry.example/mcp",
+            APP,
+            "/w/app",
+        )];
+        apply_all(&p, SERVER, HELPER, &user, &repo, None).unwrap();
+        // The plain `apply` (an older caller, uninstall) gives the repo-bound one back.
+        let a = apply(&p, SERVER, HELPER, &user, None).unwrap();
+        assert_eq!(a.names, vec!["linear"]);
+        let v = read(&cj);
+        assert!(is_broker_entry(&v["mcpServers"]["linear"]));
+        assert!(v["projects"]["/w/app"]["mcpServers"]
+            .get("sentry")
+            .is_none());
+    }
+
+    #[test]
+    fn the_pools_mcp_entry_is_written_unless_a_pool_here_has_one() {
+        let d = tempfile::tempdir().unwrap();
+        let (cj, st, state) = (
+            d.path().join(".claude.json"),
+            d.path().join("settings.json"),
+            d.path().join("fleet"),
+        );
+        let p = place(&state, &cj, &st);
+        let e = pool_entry(SERVER, HELPER);
+        assert_eq!(e["url"], "https://fleet.example.com/fleet/v1/pool-mcp");
+        let s = apply_pool(&p, Some(e.clone()), None).unwrap();
+        assert_eq!(s.written.as_ref(), Some(&e));
+        assert_eq!(read(&cj)["mcpServers"]["pooltime"], e);
+        assert!(!std::fs::read_to_string(&cj).unwrap().contains("Bearer"));
+        // Offered no longer: taken out.
+        let s = apply_pool(&p, None, Some("off".into())).unwrap();
+        assert!(s.written.is_none());
+        assert!(read(&cj)["mcpServers"].get("pooltime").is_none());
+
+        // A pool on this machine registered its own: never touched.
+        let local = json!({"type": "http", "url": "http://127.0.0.1:3460/mcp", "headers": {"Authorization": "Bearer local"}});
+        crate::claude_code::patch_json(&cj, |top| {
+            top["mcpServers"]["pooltime"] = local.clone();
+            true
+        })
+        .unwrap();
+        let s = apply_pool(&p, Some(e.clone()), None).unwrap();
+        assert!(s.written.is_none());
+        assert!(s.why_not.unwrap().contains("its own"));
+        assert_eq!(read(&cj)["mcpServers"]["pooltime"], local);
+        apply_pool(&p, None, None).unwrap();
+        assert_eq!(read(&cj)["mcpServers"]["pooltime"], local);
+
+        // The owner deletes the agent's entry: it stays deleted until `agent mcp use`.
+        crate::claude_code::patch_json(&cj, |top| {
+            top["mcpServers"]
+                .as_object_mut()
+                .unwrap()
+                .shift_remove("pooltime");
+            true
+        })
+        .unwrap();
+        apply_pool(&p, Some(e.clone()), None).unwrap();
+        crate::claude_code::patch_json(&cj, |top| {
+            top["mcpServers"]
+                .as_object_mut()
+                .unwrap()
+                .shift_remove("pooltime");
+            true
+        })
+        .unwrap();
+        let s = apply_pool(&p, Some(e.clone()), None).unwrap();
+        assert!(s.released);
+        assert!(read(&cj)["mcpServers"].get("pooltime").is_none());
+        clear_released(&state, "claude-personal").unwrap();
+        apply_pool(&p, Some(e.clone()), None).unwrap();
+        assert_eq!(read(&cj)["mcpServers"]["pooltime"], e);
+    }
+
+    /// A failed write never releases a repo-bound name or the pool's entry: the next pass
+    /// writes them instead of taking what is there for the owner's edit.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_never_releases_a_repo_bound_name_or_the_pool_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let (cj, st, state) = (
+            home.join(".claude.json"),
+            home.join("settings.json"),
+            d.path().join("fleet"),
+        );
+        let mine = json!({"type": "http", "url": "https://mcp.sentry.example/mcp"});
+        std::fs::write(
+            &cj,
+            serde_json::to_vec(&json!({"projects": {"/w/app": {"mcpServers": {"sentry": mine}}}}))
+                .unwrap(),
+        )
+        .unwrap();
+        let p = place(&state, &cj, &st);
+        let repo = [rw(
+            "sentry",
+            "https://mcp.sentry.example/mcp",
+            APP,
+            "/w/app",
+        )];
+        let pool = pool_entry(SERVER, HELPER);
+        // No temp file can be made beside .claude.json: the writes fail after the pre-save.
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let r = apply_all(&p, SERVER, HELPER, &[], &repo, None);
+        let rp = apply_pool(&p, Some(pool.clone()), None);
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if r.is_ok() || rp.is_ok() {
+            return; // running as root: permissions don't stop the write
+        }
+        let a = apply_all(&p, SERVER, HELPER, &[], &repo, None).unwrap();
+        assert!(a.projects_released.is_empty(), "{a:?}");
+        assert!(is_broker_entry(
+            &read(&cj)["projects"]["/w/app"]["mcpServers"]["sentry"]
+        ));
+        let s = apply_pool(&p, Some(pool.clone()), None).unwrap();
+        assert!(!s.released);
+        assert_eq!(read(&cj)["mcpServers"]["pooltime"], pool);
+        // And the owner's entry is still what giving it back restores.
+        apply_all(&p, SERVER, HELPER, &[], &[], None).unwrap();
+        assert_eq!(
+            read(&cj)["projects"]["/w/app"]["mcpServers"]["sentry"],
+            mine
+        );
+    }
+
+    #[test]
+    fn the_header_is_given_for_the_pool_mcp_too() {
+        assert!(header_json(
+            "https://fleet.example.com",
+            "tok-1",
+            Some("https://fleet.example.com/fleet/v1/pool-mcp")
+        )
+        .is_ok());
+        assert!(header_json(
+            "https://fleet.example.com",
+            "tok-1",
+            Some("https://fleet.example.com/fleet/v1/pool-mcp-evil")
+        )
+        .is_err());
     }
 
     #[test]

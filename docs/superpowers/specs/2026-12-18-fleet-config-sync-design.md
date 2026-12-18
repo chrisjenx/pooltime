@@ -346,6 +346,21 @@ What changed:
   union can still bring a removed server back after a concurrent change the pusher never saw, or a
   stateless re-join.
 
+### Onboarding and visibility
+
+- **Onboarding turns sync on.** The one-line setup script (and `fleet onboard`) runs
+  `pooltime agent share --server --join` and `pooltime agent share --secrets-profile <profile id>`
+  on every machine that isn't `light`, after the agent is configured. A machine already sharing
+  (server or folder) or already taking secrets into a profile is left alone; an older pooltime
+  without those flags is told what to run. `--no-share` / `--no-secrets` on `add-machine` and
+  `fleet onboard`, or `POOLTIME_SETUP_NO_SHARE=1` / `POOLTIME_SETUP_NO_SECRETS=1`, opt out.
+  `agent doctor` warns on a non-light machine with sync or secrets off.
+- **Held-local entries.** `agent mcp list` and `agent doctor` name the MCP entries kept on this
+  machine because they hold a literal credential (names and project only, never values), with
+  the fix: a `${VAR}` reference and `pooltime server secret set VAR`.
+- **Broker entries per repo** (`projects[<path>].mcpServers`) are machine-local through the same
+  `is_broker_entry` rule as user-scope broker entries.
+
 ## Testing
 
 - Unit: path validation, remote normalisation, statusLine rewrite, MCP local-entry rules, the

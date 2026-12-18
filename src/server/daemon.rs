@@ -196,6 +196,7 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
             super::router(app.clone()),
             app.mgmt_key.clone(),
             app.cfg.port,
+            app.cfg.fleet.pool_mcp.then(|| app.mcp_key.clone()),
         );
     }
     tracing::info!(

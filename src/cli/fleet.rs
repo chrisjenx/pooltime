@@ -50,6 +50,14 @@ pub struct OnboardArgs {
     /// instead of as a headless daemon; needs automatic login to survive a restart.
     #[arg(long)]
     pub gui: bool,
+    /// Leave config sync off (by default every machine but a `light` one syncs the fleet's
+    /// Claude settings, memory and MCP servers through the fleet server).
+    #[arg(long)]
+    pub no_share: bool,
+    /// Leave secrets delivery off (by default every machine but a `light` one gets the fleet
+    /// server's secrets in the profile it serves).
+    #[arg(long)]
+    pub no_secrets: bool,
     /// Check, and print the setup script that would run (without its join code); change
     /// nothing.
     #[arg(long)]
@@ -164,6 +172,8 @@ pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
                     profile,
                     gui: args.gui,
                     ssh: Some(args.target.clone()),
+                    no_share: args.no_share,
+                    no_secrets: args.no_secrets,
                 },
                 target: args.target,
                 dry_run: args.dry_run,
@@ -179,10 +189,11 @@ pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
                 " (the fleet's default)"
             };
             println!(
-                "onboarding {} as {}, profile {}{from}",
+                "onboarding {} as {}, profile {}{from}; the setup {}",
                 plan.target,
                 plan.name,
-                plan.opts.profile()
+                plan.opts.profile(),
+                plan.opts.sync_summary()
             );
             let mut remote = Ssh::new(&plan.target)?;
             let outcome = onboard::onboard(&plan, &mut remote, &api, &mut |line| {

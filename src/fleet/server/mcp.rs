@@ -50,6 +50,9 @@ const CLIENT_NAME: &str = "pooltime fleet MCP broker";
 pub struct Grant {
     pub profile: String,
     pub name: String,
+    /// The repo the sign-in is bound to ([`valid_repo_key`]), `""` for one every repo uses
+    /// (machines write it at user scope; a repo-bound one goes into that repo's local scope).
+    pub repo: String,
     pub url: String,
     pub client: Client,
     pub access_token: String,
@@ -66,6 +69,7 @@ impl std::fmt::Debug for Grant {
         f.debug_struct("Grant")
             .field("profile", &self.profile)
             .field("name", &self.name)
+            .field("repo", &self.repo)
             .field("url", &self.url)
             .field("expires_ms", &self.expires_ms)
             .field("status", &self.status)
@@ -118,6 +122,7 @@ pub struct Client {
 struct Pending {
     profile: String,
     name: String,
+    repo: String,
     url: String,
     verifier: String,
     redirect_uri: String,
@@ -168,7 +173,8 @@ impl McpStore {
                  status TEXT NOT NULL,
                  error TEXT,
                  updated_ms INTEGER NOT NULL,
-                 PRIMARY KEY (profile, name)
+                 repo TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY (profile, name, repo)
              );
              CREATE TABLE IF NOT EXISTS mcp_logins (
                  state_hash TEXT PRIMARY KEY,
@@ -184,17 +190,11 @@ impl McpStore {
                  resource TEXT NOT NULL,
                  scope TEXT,
                  expires_ms INTEGER NOT NULL,
+                 repo TEXT NOT NULL DEFAULT '',
                  replaces_url TEXT
              );",
         )?;
-        // Added after the first release of the table: pending sign-ins from before have none,
-        // so they complete only for a name that isn't brokered (else: sign in again).
-        if conn
-            .prepare("SELECT replaces_url FROM mcp_logins LIMIT 0")
-            .is_err()
-        {
-            conn.execute("ALTER TABLE mcp_logins ADD COLUMN replaces_url TEXT", [])?;
-        }
+        migrate(&conn)?;
         Ok(McpStore {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -213,8 +213,8 @@ impl McpStore {
         conn.execute(
             "INSERT INTO mcp_logins (state_hash, profile, name, url, verifier, redirect_uri,
                  client_id, client_secret, auth_method, token_endpoint, resource, scope, expires_ms,
-                 replaces_url)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 repo, replaces_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 crate::fleet::sync::sha256_hex(state.as_bytes()),
                 p.profile,
@@ -229,6 +229,7 @@ impl McpStore {
                 p.client.resource,
                 p.client.scope,
                 p.expires_ms as i64,
+                p.repo,
                 p.replaces_url,
             ],
         )?;
@@ -244,7 +245,8 @@ impl McpStore {
         let p = tx
             .query_row(
                 "SELECT profile, name, url, verifier, redirect_uri, client_id, client_secret,
-                        auth_method, token_endpoint, resource, scope, expires_ms, replaces_url
+                        auth_method, token_endpoint, resource, scope, expires_ms, repo,
+                        replaces_url
                  FROM mcp_logins WHERE state_hash = ?1",
                 params![hash],
                 |r| {
@@ -263,7 +265,8 @@ impl McpStore {
                             scope: r.get(10)?,
                         },
                         expires_ms: r.get::<_, i64>(11)? as u64,
-                        replaces_url: r.get(12)?,
+                        repo: r.get(12)?,
+                        replaces_url: r.get(13)?,
                     })
                 },
             )
@@ -280,9 +283,9 @@ impl McpStore {
         self.conn().execute(
             "INSERT INTO mcp_grants (profile, name, url, client_id, client_secret, auth_method,
                  token_endpoint, resource, scope, access_token, refresh_token, expires_ms, status,
-                 error, updated_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-             ON CONFLICT (profile, name) DO UPDATE SET url = excluded.url,
+                 error, updated_ms, repo)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT (profile, name, repo) DO UPDATE SET url = excluded.url,
                  client_id = excluded.client_id, client_secret = excluded.client_secret,
                  auth_method = excluded.auth_method, token_endpoint = excluded.token_endpoint,
                  resource = excluded.resource, scope = excluded.scope,
@@ -305,6 +308,7 @@ impl McpStore {
                 g.status.as_str(),
                 g.error,
                 g.updated_ms as i64,
+                g.repo,
             ],
         )?;
         Ok(())
@@ -316,7 +320,7 @@ impl McpStore {
         Ok(self.conn().execute(
             "UPDATE mcp_grants SET access_token = ?3, refresh_token = ?4, expires_ms = ?5,
                  status = ?6, error = ?7, updated_ms = ?8
-             WHERE profile = ?1 AND name = ?2 AND client_id = ?9",
+             WHERE profile = ?1 AND name = ?2 AND client_id = ?9 AND repo = ?10",
             params![
                 g.profile,
                 g.name,
@@ -327,23 +331,31 @@ impl McpStore {
                 g.error,
                 g.updated_ms as i64,
                 g.client.client_id,
+                g.repo,
             ],
         )? > 0)
     }
 
+    /// The sign-in every repo uses (`repo` `""`).
     pub fn grant(&self, profile: &str, name: &str) -> anyhow::Result<Option<Grant>> {
+        self.grant_at(profile, name, "")
+    }
+
+    /// The sign-in of `profile`/`name` bound to `repo` (`""`: every repo's).
+    pub fn grant_at(&self, profile: &str, name: &str, repo: &str) -> anyhow::Result<Option<Grant>> {
         Ok(self
             .conn()
             .query_row(
                 "SELECT profile, name, url, client_id, client_secret, auth_method, token_endpoint,
                         resource, scope, access_token, refresh_token, expires_ms, status, error,
-                        updated_ms
-                 FROM mcp_grants WHERE profile = ?1 AND name = ?2",
-                params![profile, name],
+                        updated_ms, repo
+                 FROM mcp_grants WHERE profile = ?1 AND name = ?2 AND repo = ?3",
+                params![profile, name, repo],
                 |r| {
                     Ok(Grant {
                         profile: r.get(0)?,
                         name: r.get(1)?,
+                        repo: r.get(15)?,
                         url: r.get(2)?,
                         client: Client {
                             client_id: r.get(3)?,
@@ -365,15 +377,18 @@ impl McpStore {
             .optional()?)
     }
 
-    /// Every brokered server (of `profile`, or all), without tokens.
-    pub fn list(&self, profile: Option<&str>) -> anyhow::Result<Vec<McpBrokered>> {
+    /// Every brokered server (of `profile`, or all), without tokens; repo-bound ones only with
+    /// `repos` (an older agent would take them for every repo's).
+    pub fn list(&self, profile: Option<&str>, repos: bool) -> anyhow::Result<Vec<McpBrokered>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT profile, name, url, status, expires_ms, updated_ms, error FROM mcp_grants
-             WHERE ?1 IS NULL OR profile = ?1 ORDER BY profile, name",
+            "SELECT profile, name, url, status, expires_ms, updated_ms, error, repo FROM mcp_grants
+             WHERE (?1 IS NULL OR profile = ?1) AND (?2 OR repo = '')
+             ORDER BY profile, name, repo",
         )?;
         let rows = stmt
-            .query_map(params![profile], |r| {
+            .query_map(params![profile, repos], |r| {
+                let repo: String = r.get(7)?;
                 Ok(McpBrokered {
                     profile: r.get(0)?,
                     name: r.get(1)?,
@@ -382,32 +397,167 @@ impl McpStore {
                     expires_ms: r.get::<_, i64>(4)? as u64,
                     updated_ms: r.get::<_, i64>(5)? as u64,
                     error: r.get(6)?,
+                    repo: (!repo.is_empty()).then_some(repo),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
-    /// Forget a server's sign-in (and any pending one). Whether there was one.
+    /// Forget the sign-in every repo uses (and any pending one). Whether there was one.
     pub fn remove(&self, profile: &str, name: &str) -> anyhow::Result<bool> {
+        self.remove_at(profile, name, "")
+    }
+
+    /// Forget `profile`/`name`'s sign-in bound to `repo` (and any pending one).
+    pub fn remove_at(&self, profile: &str, name: &str, repo: &str) -> anyhow::Result<bool> {
         let conn = self.conn();
         conn.execute(
-            "DELETE FROM mcp_logins WHERE profile = ?1 AND name = ?2",
-            params![profile, name],
+            "DELETE FROM mcp_logins WHERE profile = ?1 AND name = ?2 AND repo = ?3",
+            params![profile, name, repo],
         )?;
         Ok(conn.execute(
-            "DELETE FROM mcp_grants WHERE profile = ?1 AND name = ?2",
-            params![profile, name],
+            "DELETE FROM mcp_grants WHERE profile = ?1 AND name = ?2 AND repo = ?3",
+            params![profile, name, repo],
         )? > 0)
     }
 
-    fn mark(&self, profile: &str, name: &str, status: Status, error: &str) -> anyhow::Result<()> {
+    fn mark(&self, k: &Key, status: Status, error: &str) -> anyhow::Result<()> {
         self.conn().execute(
-            "UPDATE mcp_grants SET status = ?3, error = ?4 WHERE profile = ?1 AND name = ?2",
-            params![profile, name, status.as_str(), error],
+            "UPDATE mcp_grants SET status = ?4, error = ?5
+             WHERE profile = ?1 AND name = ?2 AND repo = ?3",
+            params![k.0, k.1, k.2, status.as_str(), error],
         )?;
         Ok(())
     }
+}
+
+/// Bring a `mcp.db` from before repo-bound sign-ins up to date: `repo` on both tables, and in
+/// the grants' key. One transaction, checked again inside it (the CLI and the server may open
+/// the file at once).
+fn migrate(conn: &Connection) -> anyhow::Result<()> {
+    let has = |table: &str, column: &str| -> anyhow::Result<bool> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(names.iter().any(|n| n == column))
+    };
+    let current = || -> anyhow::Result<bool> {
+        Ok(has("mcp_grants", "repo")?
+            && has("mcp_logins", "repo")?
+            && has("mcp_logins", "replaces_url")?)
+    };
+    if current()? {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let run = || -> anyhow::Result<()> {
+        if !has("mcp_logins", "repo")? {
+            conn.execute_batch("ALTER TABLE mcp_logins ADD COLUMN repo TEXT NOT NULL DEFAULT ''")?;
+        }
+        // Pending sign-ins from before have none, so they complete only for a name that isn't
+        // brokered (else: sign in again).
+        if !has("mcp_logins", "replaces_url")? {
+            conn.execute_batch("ALTER TABLE mcp_logins ADD COLUMN replaces_url TEXT")?;
+        }
+        if !has("mcp_grants", "repo")? {
+            conn.execute_batch(
+                "CREATE TABLE mcp_grants_new (
+                     profile TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     url TEXT NOT NULL,
+                     client_id TEXT NOT NULL,
+                     client_secret TEXT,
+                     auth_method TEXT NOT NULL,
+                     token_endpoint TEXT NOT NULL,
+                     resource TEXT NOT NULL,
+                     scope TEXT,
+                     access_token TEXT NOT NULL,
+                     refresh_token TEXT,
+                     expires_ms INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     error TEXT,
+                     updated_ms INTEGER NOT NULL,
+                     repo TEXT NOT NULL DEFAULT '',
+                     PRIMARY KEY (profile, name, repo)
+                 );
+                 INSERT INTO mcp_grants_new (profile, name, url, client_id, client_secret,
+                     auth_method, token_endpoint, resource, scope, access_token, refresh_token,
+                     expires_ms, status, error, updated_ms, repo)
+                 SELECT profile, name, url, client_id, client_secret, auth_method,
+                     token_endpoint, resource, scope, access_token, refresh_token, expires_ms,
+                     status, error, updated_ms, '' FROM mcp_grants;
+                 DROP TABLE mcp_grants;
+                 ALTER TABLE mcp_grants_new RENAME TO mcp_grants;",
+            )?;
+        }
+        Ok(())
+    };
+    match run() {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// A repo a sign-in is bound to, as config sync names it on every machine
+/// ([`crate::fleet::agent::sync::repo_key`]): `git__<host>__<owner>__<repo>` or `path__<rel>`,
+/// letters, digits, `-`, `.`, `_` and `%XX` escapes only.
+pub fn valid_repo_key(key: &str) -> bool {
+    let body = key
+        .strip_prefix("git__")
+        .or_else(|| key.strip_prefix("path__"));
+    body.is_some_and(|b| !b.is_empty())
+        && key.len() <= 200
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '%'))
+}
+
+/// The repo key for what an owner types after `--repo`: a key as it is
+/// (`git__github.com__acme__app`), or a git remote (`github.com/acme/app`,
+/// `git@github.com:acme/app.git`, `https://github.com/acme/app`) as config sync keys it.
+pub fn repo_key_arg(s: &str) -> anyhow::Result<String> {
+    let s = s.trim();
+    if valid_repo_key(s) {
+        return Ok(s.to_owned());
+    }
+    let remote = if s.contains("://") || s.contains('@') {
+        s.to_owned()
+    } else {
+        format!("https://{s}")
+    };
+    let id = crate::fleet::agent::sync::normalize_remote(&remote).ok_or_else(|| {
+        anyhow!("{s:?} is not a repo: give its git remote (github.com/OWNER/REPO) or its config sync key (git__github.com__owner__repo)")
+    })?;
+    let part = |p: &str| {
+        let mut out = String::new();
+        for b in p.bytes() {
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'.' {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    };
+    let key = format!(
+        "git__{}",
+        id.split('/').map(part).collect::<Vec<_>>().join("__")
+    );
+    anyhow::ensure!(valid_repo_key(&key), "{s:?}: the repo key is too long");
+    Ok(key)
+}
+
+/// `repo` as one URL path segment (`%` written `%25`: the router decodes it once).
+pub fn repo_segment(repo: &str) -> String {
+    repo.replace('%', "%25")
 }
 
 /// A server name: what Claude Code shows and the proxy path carries.
@@ -604,7 +754,12 @@ impl Net {
 
 /// One server's refresh lock.
 type RefreshLock = Arc<tokio::sync::Mutex<()>>;
-type Key = (String, String);
+/// A sign-in's key: profile, name and repo (`""`: every repo's).
+pub type Key = (String, String, String);
+
+fn key(profile: &str, name: &str, repo: &str) -> Key {
+    (profile.to_owned(), name.to_owned(), repo.to_owned())
+}
 
 /// The broker as the running server holds it: the store, one lock per server for refreshes and
 /// sign-ins (plus a file lock across processes: a seamless restart briefly runs two), the HTTP
@@ -670,17 +825,30 @@ impl Broker {
 
     /// Take `profile`/`name`'s lock in this process, then its file lock.
     pub async fn hold(&self, profile: &str, name: &str) -> anyhow::Result<Held> {
+        self.hold_at(&key(profile, name, "")).await
+    }
+
+    /// Take the lock of the sign-in `k` names in this process, then its file lock.
+    pub async fn hold_at(&self, k: &Key) -> anyhow::Result<Held> {
         let lock = self
             .locks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .entry((profile.to_owned(), name.to_owned()))
+            .entry(k.clone())
             .or_default()
             .clone();
         let task = lock.lock_owned().await;
+        let (profile, name, repo) = k;
+        // The same file as before repo-bound sign-ins for one every repo uses, so a seamless
+        // restart's old and new processes share it.
+        let id = if repo.is_empty() {
+            format!("{profile}\n{name}")
+        } else {
+            format!("{profile}\n{name}\n{repo}")
+        };
         let path = self.lock_dir.join(format!(
             "{}.lock",
-            crate::fleet::sync::sha256_hex(format!("{profile}\n{name}").as_bytes())
+            crate::fleet::sync::sha256_hex(id.as_bytes())
         ));
         let dir = self.lock_dir.clone();
         let file = tokio::task::spawn_blocking(move || {
@@ -694,9 +862,9 @@ impl Broker {
         })
     }
 
-    async fn read(&self, profile: &str, name: &str) -> Result<Grant, TokenError> {
-        let (store, p, n) = (self.store.clone(), profile.to_owned(), name.to_owned());
-        match tokio::task::spawn_blocking(move || store.grant(&p, &n)).await {
+    async fn read(&self, k: &Key) -> Result<Grant, TokenError> {
+        let (store, k) = (self.store.clone(), k.clone());
+        match tokio::task::spawn_blocking(move || store.grant_at(&k.0, &k.1, &k.2)).await {
             Ok(Ok(Some(g))) => Ok(g),
             Ok(Ok(None)) => Err(TokenError::Unknown),
             Ok(Err(e)) => Err(TokenError::Failed(format!("{e:#}"))),
@@ -704,21 +872,17 @@ impl Broker {
         }
     }
 
-    fn key(profile: &str, name: &str) -> Key {
-        (profile.to_owned(), name.to_owned())
-    }
-
     /// When refreshes of this server may be tried again, if they are backing off.
-    fn backing_off(&self, profile: &str, name: &str) -> Option<std::time::Instant> {
+    fn backing_off(&self, k: &Key) -> Option<std::time::Instant> {
         let b = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
-        b.get(&Self::key(profile, name))
+        b.get(k)
             .map(|(until, _)| *until)
             .filter(|u| *u > std::time::Instant::now())
     }
 
-    fn set_backoff(&self, profile: &str, name: &str, failed: bool) {
+    fn set_backoff(&self, k: &Key, failed: bool) {
         let mut b = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
-        let k = Self::key(profile, name);
+        let k = k.clone();
         if failed {
             let wait = b
                 .get(&k)
@@ -739,7 +903,16 @@ impl Broker {
         name: &str,
         refused: Option<&str>,
     ) -> Result<String, TokenError> {
-        let g = self.read(profile, name).await?;
+        self.access_token_at(&key(profile, name, ""), refused).await
+    }
+
+    /// [`Broker::access_token`] for the sign-in `k` names (a repo-bound one too).
+    pub async fn access_token_at(
+        &self,
+        k: &Key,
+        refused: Option<&str>,
+    ) -> Result<String, TokenError> {
+        let g = self.read(k).await?;
         let now = crate::util::now_ms();
         if usable(&g, refused, now) {
             return Ok(g.access_token);
@@ -747,7 +920,7 @@ impl Broker {
         if g.status == Status::NeedsLogin {
             return Err(TokenError::NeedsLogin);
         }
-        if let Some(until) = self.backing_off(profile, name) {
+        if let Some(until) = self.backing_off(k) {
             // Still valid (only due early) and not refused: use it while the server is down.
             if refused != Some(g.access_token.as_str()) && (g.expires_ms == 0 || g.expires_ms > now)
             {
@@ -762,28 +935,19 @@ impl Broker {
             )));
         }
         let this = self.clone();
-        let (p, n, r) = (
-            profile.to_owned(),
-            name.to_owned(),
-            refused.map(str::to_owned),
-        );
-        tokio::spawn(async move { this.refresh_locked(&p, &n, r.as_deref()).await })
+        let (k, r) = (k.clone(), refused.map(str::to_owned));
+        tokio::spawn(async move { this.refresh_locked(&k, r.as_deref()).await })
             .await
             .unwrap_or_else(|e| Err(TokenError::Failed(e.to_string())))
     }
 
-    async fn refresh_locked(
-        &self,
-        profile: &str,
-        name: &str,
-        refused: Option<&str>,
-    ) -> Result<String, TokenError> {
+    async fn refresh_locked(&self, k: &Key, refused: Option<&str>) -> Result<String, TokenError> {
         let _held = self
-            .hold(profile, name)
+            .hold_at(k)
             .await
             .map_err(|e| TokenError::Failed(format!("refresh lock: {e}")))?;
         // Someone else may have refreshed, or signed in again, while this waited.
-        let g = self.read(profile, name).await?;
+        let g = self.read(k).await?;
         if usable(&g, refused, crate::util::now_ms()) {
             return Ok(g.access_token);
         }
@@ -808,7 +972,7 @@ impl Broker {
         }
         match token_request(self.net_for(&g.url), &g.client, form).await {
             Ok(t) => {
-                self.set_backoff(&g.profile, &g.name, false);
+                self.set_backoff(&grant_key(&g), false);
                 let now = crate::util::now_ms();
                 let mut next = g.clone();
                 next.access_token = t.access_token.clone();
@@ -831,7 +995,7 @@ impl Broker {
             }
             Err(OAuthError::Other(why)) => {
                 tracing::warn!(profile = %g.profile, server = %g.name, error = %why, "mcp broker: refresh failed");
-                self.set_backoff(&g.profile, &g.name, true);
+                self.set_backoff(&grant_key(&g), true);
                 self.mark(&g, Status::Error, &why).await;
                 Err(TokenError::Failed(why))
             }
@@ -861,14 +1025,14 @@ impl Broker {
     }
 
     async fn mark(&self, g: &Grant, status: Status, why: &str) {
-        let (store, p, n, w) = (
-            self.store.clone(),
-            g.profile.clone(),
-            g.name.clone(),
-            why.to_owned(),
-        );
-        let _ = tokio::task::spawn_blocking(move || store.mark(&p, &n, status, &w)).await;
+        let (store, k, w) = (self.store.clone(), grant_key(g), why.to_owned());
+        let _ = tokio::task::spawn_blocking(move || store.mark(&k, status, &w)).await;
     }
+}
+
+/// The key of `g`.
+pub fn grant_key(g: &Grant) -> Key {
+    key(&g.profile, &g.name, &g.repo)
 }
 
 /// Whether `g`'s access token is good for a while yet at `now`: unknown expiry counts as good
@@ -914,6 +1078,11 @@ pub async fn start_login(
         crate::fleet::sync::valid_profile(profile),
         "{profile}: not a profile id"
     );
+    let repo = req.repo.clone().unwrap_or_default();
+    anyhow::ensure!(
+        repo.is_empty() || valid_repo_key(&repo),
+        "{repo:?} is not a repo key (git__host__owner__repo, as `pooltime server mcp login --repo` makes it)"
+    );
     check_url(&req.url)?;
     check_url(redirect_uri).context("the callback URL")?;
     let net = b.net_for(&req.url);
@@ -956,13 +1125,19 @@ pub async fn start_login(
             q.append_pair("scope", s);
         }
     }
-    let (s, p, n) = (b.store.clone(), profile.to_owned(), name.to_owned());
-    let replaces_url = tokio::task::spawn_blocking(move || s.grant(&p, &n))
+    let (s, p, n, r) = (
+        b.store.clone(),
+        profile.to_owned(),
+        name.to_owned(),
+        repo.clone(),
+    );
+    let replaces_url = tokio::task::spawn_blocking(move || s.grant_at(&p, &n, &r))
         .await??
         .map(|g| g.url);
     let pending = Pending {
         profile: profile.to_owned(),
         name: name.to_owned(),
+        repo,
         url: req.url.clone(),
         verifier: pkce.verifier,
         redirect_uri: redirect_uri.to_owned(),
@@ -982,6 +1157,8 @@ pub enum Callback {
     SignedIn {
         profile: String,
         name: String,
+        /// The repo it is bound to, `""` for every repo.
+        repo: String,
     },
     /// A state never issued, already used or expired.
     UnknownState,
@@ -1031,6 +1208,7 @@ pub async fn finish_login(
     let g = Grant {
         profile: pending.profile.clone(),
         name: pending.name.clone(),
+        repo: pending.repo.clone(),
         url: pending.url,
         client: pending.client,
         access_token: t.access_token,
@@ -1040,13 +1218,13 @@ pub async fn finish_login(
         error: None,
         updated_ms: now,
     };
-    let _held = match b.hold(&g.profile, &g.name).await {
+    let _held = match b.hold_at(&grant_key(&g)).await {
         Ok(h) => h,
         Err(e) => return Callback::Failed(format!("{e:#}")),
     };
     // Under the lock: the name must still point where it did when this sign-in started.
-    let (s, p, n) = (b.store.clone(), g.profile.clone(), g.name.clone());
-    match tokio::task::spawn_blocking(move || s.grant(&p, &n)).await {
+    let (s, k) = (b.store.clone(), grant_key(&g));
+    match tokio::task::spawn_blocking(move || s.grant_at(&k.0, &k.1, &k.2)).await {
         Ok(Ok(cur)) if cur.as_ref().map(|x| &x.url) == replaces_url.as_ref() => {}
         Ok(Ok(_)) => {
             tracing::warn!(profile = %g.profile, server = %g.name, "mcp broker: a sign-in finished after the server was changed or signed out on the fleet server; not saved");
@@ -1058,7 +1236,7 @@ pub async fn finish_login(
         Ok(Err(e)) => return Callback::Failed(format!("{e:#}")),
         Err(e) => return Callback::Failed(e.to_string()),
     }
-    b.set_backoff(&g.profile, &g.name, false);
+    b.set_backoff(&grant_key(&g), false);
     let s = b.store.clone();
     match tokio::task::spawn_blocking(move || s.save(&g)).await {
         Ok(Ok(())) => {
@@ -1066,6 +1244,7 @@ pub async fn finish_login(
             Callback::SignedIn {
                 profile: pending.profile,
                 name: pending.name,
+                repo: pending.repo,
             }
         }
         Ok(Err(e)) => Callback::Failed(format!("{e:#}")),

@@ -9,6 +9,8 @@
 #   POOLTIME_SETUP_NO_SERVICE=1  skip the service step (no sudo at all)
 #   POOLTIME_SETUP_NO_BREW=1     never use Homebrew: pooltime goes into ~/.local/bin (a shared
 #                                machine whose Homebrew belongs to someone else)
+#   POOLTIME_SETUP_NO_SHARE=1    leave config sync off (Claude settings, memory, MCP servers)
+#   POOLTIME_SETUP_NO_SECRETS=1  leave secrets delivery off
 
 LABEL=dev.pooltime.fleet-agent
 UNIT=pooltime-fleet-agent.service
@@ -98,6 +100,68 @@ cancel_code() {
         note "this script's new code isn't needed: dropped it on the fleet server"
     else
         note "couldn't drop this script's unused code on the fleet server; it expires within 10 minutes"
+    fi
+}
+
+# The [share] table of agent.toml.
+share_cfg() {
+    sed -n '/^\[share\]/,/^\[/p' "$cfg" 2>/dev/null || true
+}
+
+# What this pooltime's `agent share` takes, asked only when something needs turning on.
+share_help() {
+    if [ -z "${sharehelp+x}" ]; then
+        sharehelp=$("$pt" agent share --help 2>/dev/null || true)
+    fi
+}
+
+# Config sync through the fleet server, as a joining machine, and the fleet server's secrets in
+# the served profile (P_SHARE, P_SECRETS: what the admin chose; light machines get neither).
+# A machine already sharing (or sharing through a folder) is left as it is.
+config_sync() {
+    if [ "$P_SHARE" != 1 ]; then
+        :
+    elif [ "${POOLTIME_SETUP_NO_SHARE:-}" = 1 ]; then
+        note "config sync skipped (POOLTIME_SETUP_NO_SHARE=1)"
+        left "config sync is off (POOLTIME_SETUP_NO_SHARE=1): to get the fleet's Claude settings, memory and MCP servers, $pt agent share --server --join"
+    elif share_cfg | grep -q '^server = true'; then
+        ok "config sync through the fleet server is on"
+    elif share_cfg | grep -q '^dir = "..*"'; then
+        ok "Claude files are shared through a folder (left as it is)"
+    else
+        share_help
+        case "$sharehelp" in
+        *--server*)
+            if "$pt" agent share --server --join </dev/null >/dev/null; then
+                ok "config sync through the fleet server on: this machine takes the fleet's Claude settings, memory and MCP servers (its own are backed up)"
+            else
+                left "turning config sync on failed (above): $pt agent share --server --join"
+            fi
+            ;;
+        *) left "config sync isn't on: this pooltime's agent share has no --server yet; once it updates: $pt agent share --server --join" ;;
+        esac
+    fi
+    if [ -z "$P_SECRETS" ]; then
+        :
+    elif [ "${POOLTIME_SETUP_NO_SECRETS:-}" = 1 ]; then
+        note "secrets delivery skipped (POOLTIME_SETUP_NO_SECRETS=1)"
+        left "secrets delivery is off (POOLTIME_SETUP_NO_SECRETS=1): to get the fleet server's secrets, $pt agent share --secrets-profile $P_SECRETS"
+    elif share_cfg | grep -q "^secrets_profile = \"$P_SECRETS\""; then
+        ok "secrets from the fleet server go into $P_SECRETS"
+    elif share_cfg | grep -q '^secrets_profile = "..*"'; then
+        ok "secrets from the fleet server go into another profile (left as it is)"
+    else
+        share_help
+        case "$sharehelp" in
+        *--secrets-profile*)
+            if "$pt" agent share --secrets-profile "$P_SECRETS" </dev/null >/dev/null; then
+                ok "secrets from the fleet server go into $P_SECRETS"
+            else
+                left "turning secrets delivery on failed (above): $pt agent share --secrets-profile $P_SECRETS"
+            fi
+            ;;
+        *) left "secrets delivery isn't on: this pooltime's agent share has no --secrets-profile yet; once it updates: $pt agent share --secrets-profile $P_SECRETS" ;;
+        esac
     fi
 }
 
@@ -310,6 +374,8 @@ main() {
     fi
     changed=0
     if [ "$before" != "$(settings_sum "$cfg")" ]; then changed=1; fi
+    # After `changed`: a running agent picks share settings up without a restart.
+    config_sync
     if grep -q ANTHROPIC_BASE_URL "$profile_dir/settings.json" 2>/dev/null; then
         ok "Claude Code here uses the pool ($P_PROFILE)"
     else

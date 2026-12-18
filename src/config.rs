@@ -400,6 +400,10 @@ impl Default for AlertsCfg {
     }
 }
 
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
 /// The fleet server inside the daemon (`docs/fleet.md`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -413,6 +417,10 @@ pub struct FleetCfg {
     /// key and its Claude Code is pointed here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inference_url: Option<String>,
+    /// Proxy this pool's own MCP (`pool_health`, `pool_usage`, …) to machines, so their
+    /// sessions have it too (`/fleet/v1/pool-mcp`, machine tokens only). On by default.
+    #[serde(skip_serializing_if = "is_true")]
+    pub pool_mcp: bool,
     /// `[fleet.push]`: remote push notifications to the phone app (`docs/fleet.md`).
     #[serde(skip_serializing_if = "PushCfg::is_default")]
     pub push: PushCfg,
@@ -511,6 +519,7 @@ impl Default for FleetCfg {
             port: 3470,
             advertise: Vec::new(),
             inference_url: None,
+            pool_mcp: true,
             push: PushCfg::default(),
             assistant: AssistantCfg::default(),
             weights: BTreeMap::new(),
