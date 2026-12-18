@@ -242,7 +242,21 @@ fn owns(
     let by_folder = session_cwd.is_absolute() && session_cwd.parent().is_some();
     l.loopback_reachable()
         && (session_pid.is_some_and(|sp| sp != 0 && tree.descends_from(l.pid, sp))
-            || (by_folder && cwd_of(l.pid).is_some_and(|c| c.starts_with(session_cwd))))
+            || (by_folder && cwd_of(l.pid).is_some_and(|c| in_folder(&c, session_cwd))))
+}
+
+/// `dir` is `folder` or inside it, and not inside a worktree nested in it
+/// (`.claude/worktrees/<name>`, `.worktrees/<name>`): that is another session's checkout, and
+/// what runs there (often left behind by a finished agent) is not this session's.
+fn in_folder(dir: &Path, folder: &Path) -> bool {
+    let Ok(rel) = dir.strip_prefix(folder) else {
+        return false;
+    };
+    let parts: Vec<_> = rel.components().map(|c| c.as_os_str()).collect();
+    !parts.iter().enumerate().any(|(i, p)| {
+        *p == ".worktrees"
+            || (*p == ".claude" && parts.get(i + 1).is_some_and(|n| *n == "worktrees"))
+    })
 }
 
 /// The ports among `listeners` a session owns ([`owns`]). Sorted, one entry per port.
@@ -741,6 +755,35 @@ mod tests {
         assert_eq!(owned.iter().map(|p| p.port).collect::<Vec<_>>(), [3000]);
         // A session in `/` owns nothing by folder.
         assert!(owned_ports(&listeners, &tree, None, Path::new("/"), cwd).is_empty());
+    }
+
+    #[test]
+    fn a_worktree_nested_in_the_session_folder_is_not_its() {
+        // A finished agent's servers, left running in its worktree inside the repo.
+        let tree = ProcTree::parse(
+            "300 1
+301 1
+302 1
+",
+        );
+        let listeners = [
+            l(9100, 300, "minio"),
+            l(8181, 301, "java"),
+            l(3000, 302, "node"),
+        ];
+        let cwd = |p: u32| {
+            Some(PathBuf::from(match p {
+                300 => "/w/app/.claude/worktrees/agent-1/build",
+                301 => "/w/app/.worktrees/feature",
+                _ => "/w/app/web",
+            }))
+        };
+        let owned = owned_ports(&listeners, &tree, None, Path::new("/w/app"), cwd);
+        assert_eq!(owned.iter().map(|p| p.port).collect::<Vec<_>>(), [3000]);
+        // The session in that worktree still owns them.
+        let wt = Path::new("/w/app/.claude/worktrees/agent-1");
+        let owned = owned_ports(&listeners, &tree, None, wt, cwd);
+        assert_eq!(owned.iter().map(|p| p.port).collect::<Vec<_>>(), [9100]);
     }
 
     #[test]
