@@ -456,6 +456,21 @@ impl App {
         self.agent_machine.as_deref()
     }
 
+    /// Where the files `s` names link to: `file://` on this machine, else the view's link
+    /// server ([`super::links`]); none when that could not start.
+    pub fn link_target(&self, s: &FleetSession) -> Option<super::links::Target> {
+        if self.local_machine() == Some(s.machine.as_str()) {
+            return Some(super::links::Target::local(&s.info.cwd));
+        }
+        let served = self.links.as_deref()?;
+        Some(super::links::Target::remote(
+            served,
+            &s.machine,
+            &s.info.session_id,
+            &s.info.cwd,
+        ))
+    }
+
     /// Claude Code's version here: the local machine's report (for the filter's profile when
     /// it reports one), else what `claude --version` said.
     pub fn cc_version(&self) -> Option<&str> {
@@ -2957,6 +2972,79 @@ mod tests {
             2,
             "the peek box links it too"
         );
+    }
+
+    /// The files the peek box names open where the view runs: through the view's link server
+    /// for a session on another machine, as `file://` for one on this machine.
+    #[test]
+    fn files_the_peek_box_names_are_links_to_where_the_session_is() {
+        let (mut a, now) = (app(), Instant::now());
+        a.links = Some("http://127.0.0.1:9/tok".into());
+        // The `:3` is drawn plain: the link paints only the code span, yet opens line 3.
+        let text = "wrote `docs/summary.md`:3 and /tmp/x.png";
+        for s in &mut a.snap.sessions {
+            s.info.needs = Some(text.into());
+            s.info.detail = Some(text.into());
+            s.info.cwd = "/Users/me/app".into();
+        }
+        let sel = a.selected_session().unwrap().info.session_id.clone();
+        a.handle_key(key(KeyCode::Char(' ')), now);
+        let urls = |a: &App| -> Vec<(String, String, bool)> {
+            ui::hit(a, SIZE, now, 0)
+                .links
+                .into_iter()
+                .map(|l| (l.text, l.url, l.bold))
+                .collect()
+        };
+        assert_eq!(
+            urls(&a),
+            vec![
+                (
+                    "docs/summary.md".into(),
+                    "file:///Users/me/app/docs/summary.md".into(),
+                    true
+                ),
+                ("/tmp/x.png".into(), "file:///tmp/x.png".into(), false),
+            ],
+            "a session on this machine"
+        );
+        for s in &mut a.snap.sessions {
+            s.machine = "b".into();
+        }
+        assert_eq!(
+            urls(&a),
+            vec![
+                (
+                    "docs/summary.md".into(),
+                    format!(
+                        "http://127.0.0.1:9/tok/b/{sel}/Users/me/app/docs/summary.md?line=3#L3"
+                    ),
+                    true
+                ),
+                (
+                    "/tmp/x.png".into(),
+                    format!("http://127.0.0.1:9/tok/b/{sel}/tmp/x.png"),
+                    false
+                ),
+            ],
+            "a session on another machine"
+        );
+        let hit = ui::hit(&a, SIZE, now, 0);
+        let l = &hit.links[0];
+        assert_eq!(
+            hit.at(l.x, l.y),
+            Pointer::Link(l.url.clone()),
+            "a click opens it"
+        );
+        // A name too long for the box is cut onto the next line: neither part is linked.
+        let long = format!("see /tmp/{}.md", "a".repeat(400));
+        for s in &mut a.snap.sessions {
+            s.info.needs = Some(long.clone());
+            s.info.detail = Some(long.clone());
+        }
+        assert!(urls(&a).is_empty(), "{:?}", urls(&a));
+        a.links = None;
+        assert!(urls(&a).is_empty(), "no link server, no remote links");
     }
 
     #[test]

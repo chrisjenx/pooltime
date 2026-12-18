@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use time::OffsetDateTime;
 
+use crate::claude_code::remote;
 use crate::claude_code::snapshot::{self, SnapshotState};
 use crate::claude_code::statusline::read_segment;
 use crate::config::Paths;
@@ -73,7 +74,19 @@ fn session_id(stdin: &[u8]) -> Option<String> {
 /// and `session_id` when there is one. The clause reads one small file; a missing, stale or
 /// unreadable one is no clause, never an error.
 fn segment_for(paths: &Paths, profile: &str, session_id: Option<&str>) -> String {
-    let mut out = read_segment(paths);
+    // A profile pointed at a pool on another machine reports that pool, from the cache a
+    // background probe keeps (this process makes no network call).
+    let mut out = match remote::record_for(paths, profile).filter(remote::still_points_there) {
+        Some(r) => {
+            remote::maybe_spawn_probe(paths, std::time::SystemTime::now());
+            remote::segment(
+                &remote::read_health_cache(paths),
+                &r.base_url,
+                OffsetDateTime::now_utc().unix_timestamp(),
+            )
+        }
+        None => read_segment(paths),
+    };
     let clause = crate::fleet::agent::status_cache::clause(
         &paths.fleet_dir(),
         profile,

@@ -5,17 +5,18 @@
 use std::time::{Duration, Instant};
 
 /// End (exclusive) of the escape sequence at `buf[i]` (an ESC): CSI to its final byte,
-/// OSC/DCS/APC/PM/SOS strings to BEL or ST (another ESC cuts a string short), ESC with
-/// intermediates to a final byte, anything else two bytes. None when `buf` ends first.
-fn seq_end(buf: &[u8], i: usize) -> Option<usize> {
+/// OSC/DCS/APC/PM/SOS strings to ST (an OSC also to BEL; another ESC cuts a string short),
+/// ESC with intermediates to a final byte, anything else two bytes. None when `buf` ends first.
+pub fn seq_end(buf: &[u8], i: usize) -> Option<usize> {
     let n = buf.len();
-    match *buf.get(i + 1)? {
+    let kind = *buf.get(i + 1)?;
+    match kind {
         b'[' => buf[i + 2..]
             .iter()
             .position(|b| (0x40..=0x7e).contains(b))
             .map(|p| i + 3 + p),
         b']' | b'P' | b'_' | b'^' | b'X' => (i + 2..n).find_map(|j| match buf[j] {
-            0x07 => Some(j + 1),
+            0x07 if kind == b']' => Some(j + 1),
             0x1b if j + 1 < n => Some(if buf[j + 1] == b'\\' { j + 2 } else { j }),
             _ => None,
         }),

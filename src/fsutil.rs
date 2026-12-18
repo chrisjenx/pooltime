@@ -80,7 +80,7 @@ fn staged_temp(path: &Path, bytes: &[u8], mode: u32, d: Durability) -> io::Resul
     Ok(tmp)
 }
 
-fn fsync_dir(dir: &Path) -> io::Result<()> {
+pub fn fsync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
@@ -496,18 +496,14 @@ mod tests {
         // flock is per open file description, so an independent handle in the
         // same process excludes exactly like a second process would.
         assert!(FileLock::try_acquire(&p).unwrap().is_none());
+        // Close-on-exec, so no child a process holding the lock spawns keeps it past its exec.
+        use std::os::fd::AsRawFd;
+        // SAFETY: F_GETFD on a descriptor this test owns.
+        let flags = unsafe { libc::fcntl(first.0.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "flags {flags}");
         drop(first);
-        // A process another test forks right now shares the lock until it execs: give it a moment.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let again = loop {
-            match FileLock::try_acquire(&p).unwrap() {
-                Some(l) => break Some(l),
-                None if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10))
-                }
-                None => break None,
-            }
-        };
+        let again =
+            crate::test_support::once_forked_children_exec(|| FileLock::try_acquire(&p).unwrap());
         assert!(again.is_some());
         assert!(FileLock::try_acquire(&p).unwrap().is_none());
         assert_eq!(mode_of(&p), 0o600);

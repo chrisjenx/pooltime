@@ -9,8 +9,15 @@
 //! An export is a standard age file: `age -d` / `rage -d` can open it too.
 //!
 //! Left out on purpose (machine-specific or rebuilt by the daemon): `config.toml`'s
-//! `[[profiles]]` (Claude Code profile paths on this machine), `run/` (pid, management key),
-//! `logs/`, and `pooltime.db` (journal, usage history, rate-limit and error state).
+//! `[[profiles]]` (Claude Code profile paths on this machine), `run/` (pid, management key) and
+//! `logs/`. `pooltime.db` (journal, usage history, rate-limit and error state) goes along only on
+//! request (`--with-history`), as a consistent SQLite copy ([`snapshot_db`]).
+//!
+//! A *transfer* (`export --transfer`) also takes the accounts out of the exporting pool: each
+//! account directory is moved, under its account lock (the lock a token refresh holds), to
+//! `transferred/<stamp>/<id>/`, so this pool can never refresh those sign-ins again (refresh
+//! tokens rotate: two pools refreshing the same account log each other out). `accounts reclaim`
+//! moves them back ([`reclaim`]).
 //!
 //! Nothing in here prints or logs a token: [`Bundle`] has no `Debug`, and parse errors are
 //! described by category only.
@@ -24,8 +31,10 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use super::creds::Credentials;
+use super::id::AccountId;
 use super::registry::{AccountMeta, Registry};
 use crate::config::Paths;
+use crate::fsutil::FileLock;
 use crate::models::ModelTable;
 use crate::providers::ProviderId;
 
@@ -52,6 +61,16 @@ pub struct Bundle {
     /// `models.toml` as it was on disk; `None` when the exporter had none.
     #[serde(default)]
     pub models_toml: Option<String>,
+    /// Written by `export --transfer`: the exporting pool no longer holds these accounts.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub transfer: bool,
+    /// `pooltime.db` (base64 of a consistent SQLite copy), with `--with-history`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_db: Option<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// One account: its `account.toml` and, when it had one, its `credentials.json`.
@@ -140,9 +159,435 @@ pub fn collect(paths: &Paths, now: OffsetDateTime) -> anyhow::Result<Collected> 
             accounts,
             config_toml,
             models_toml,
+            transfer: false,
+            history_db: None,
         },
         unreadable,
     })
+}
+
+// ---- transfer: take the accounts out of this pool -------------------------------------------
+
+/// Directory under the pooltime home that holds transferred-away accounts.
+pub const STASH_DIR: &str = "transferred";
+
+/// Every account here, each locked with the lock a token refresh takes (so no refresh is in
+/// flight, and none starts, while the guards are held). Blocks while a refresh holds one.
+pub fn lock_all(paths: &Paths) -> anyhow::Result<Vec<(AccountId, FileLock)>> {
+    let reg = Registry::load(paths)?;
+    let mut held = Vec::new();
+    for m in reg.list() {
+        let g = reg
+            .lock_existing(&m.id)
+            .with_context(|| format!("locking account {}", m.id))?;
+        held.push((m.id, g));
+    }
+    Ok(held)
+}
+
+/// `transferred/<stamp>` for a transfer made at `now` (`<stamp>-2`, ... when that exists).
+pub fn stash_path(paths: &Paths, now: OffsetDateTime) -> std::path::PathBuf {
+    let base = paths.home.join(STASH_DIR);
+    let stamp = format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
+    let mut p = base.join(&stamp);
+    let mut n = 2;
+    while p.exists() {
+        p = base.join(format!("{stamp}-{n}"));
+        n += 1;
+    }
+    p
+}
+
+/// Move each held account's directory into `stash` (a rename: `stash` must be on the same
+/// filesystem), keeping every lock held. All or nothing: if one move fails, the ones already
+/// moved are moved back and the error says nothing was transferred.
+fn stash_held(
+    paths: &Paths,
+    held: &[(AccountId, FileLock)],
+    stash: &std::path::Path,
+    fail: FailPoint,
+) -> anyhow::Result<Vec<AccountId>> {
+    let mut moved: Vec<AccountId> = Vec::new();
+    let mut failure = None;
+    for (id, _) in held {
+        if fail == FailPoint::MidStash && !moved.is_empty() {
+            failure = Some(anyhow::anyhow!("injected failure"));
+            break;
+        }
+        match fs::rename(paths.accounts.join(id.as_str()), stash.join(id.as_str())) {
+            Ok(()) => moved.push(id.clone()),
+            Err(e) => {
+                failure = Some(anyhow::Error::new(e).context(format!("moving account {id}")));
+                break;
+            }
+        }
+    }
+    if let Some(e) = failure {
+        let stuck = unstash(paths, &moved, stash);
+        if stuck.is_empty() {
+            return Err(e.context("nothing was transferred: every account is still in this pool"));
+        }
+        return Err(e.context(format!(
+            "moving back failed too for {}: they are in {} (`pooltime accounts reclaim` puts \
+             them back)",
+            stuck.join(", "),
+            stash.display()
+        )));
+    }
+    crate::fsutil::fsync_dir(&paths.accounts).ok();
+    crate::fsutil::fsync_dir(stash).ok();
+    Ok(moved)
+}
+
+/// Move `ids` back from `stash` into the pool; returns those that could not be moved.
+fn unstash(paths: &Paths, ids: &[AccountId], stash: &std::path::Path) -> Vec<String> {
+    let stuck: Vec<String> = ids
+        .iter()
+        .filter(|id| fs::rename(stash.join(id.as_str()), paths.accounts.join(id.as_str())).is_err())
+        .map(AccountId::to_string)
+        .collect();
+    crate::fsutil::fsync_dir(&paths.accounts).ok();
+    if fs::read_dir(stash).is_ok_and(|mut d| d.next().is_none()) {
+        let _ = fs::remove_dir(stash);
+    }
+    stuck
+}
+
+/// [`stash_held`], releasing the locks afterwards (tests and simple callers).
+pub fn stash(
+    paths: &Paths,
+    held: Vec<(AccountId, FileLock)>,
+    stash: &std::path::Path,
+) -> anyhow::Result<Vec<AccountId>> {
+    prepare_stash(paths, stash)?;
+    stash_held(paths, &held, stash, FailPoint::None)
+}
+
+/// Create `stash` (0700) and make sure a rename from `accounts/` into it can work: the same
+/// filesystem. On failure nothing is left behind.
+fn prepare_stash(paths: &Paths, stash: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    crate::fsutil::create_private_dir(stash)
+        .with_context(|| format!("creating {}", stash.display()))?;
+    let dev = |p: &std::path::Path| fs::metadata(p).map(|m| m.dev());
+    let same = matches!((dev(&paths.accounts), dev(stash)), (Ok(a), Ok(b)) if a == b);
+    if !same {
+        let _ = fs::remove_dir(stash);
+        anyhow::bail!(
+            "{} is not on the same filesystem as {}; nothing was transferred",
+            stash.display(),
+            paths.accounts.display()
+        );
+    }
+    Ok(())
+}
+
+/// Test hooks for [`transfer_out`]: where to fail as if the process died or a move failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailPoint {
+    None,
+    /// Stop right after the file is written (as a crash would), before any account moves.
+    AfterWrite,
+    /// Fail the second account's move.
+    MidStash,
+}
+
+/// What [`transfer_out`] did.
+pub struct TransferredOut {
+    /// The exported bundle (for the summary; it holds tokens, drop it soon).
+    pub bundle: Bundle,
+    pub moved: Vec<AccountId>,
+    pub stash: std::path::PathBuf,
+    pub unreadable: Vec<String>,
+}
+
+/// The `export --transfer` core. With every account locked (no refresh in flight or starting):
+///
+/// 1. the stash directory is created and checked to be on the accounts' filesystem;
+/// 2. the bundle is collected, sealed and written to `FILE.partial` (0600);
+/// 3. every account directory is moved into the stash (all or nothing);
+/// 4. `FILE.partial` is renamed to `file`, then the locks are released.
+///
+/// So `file` exists only once the accounts are out of this pool: a crash before step 3 leaves
+/// the accounts here and only a `.partial` file; a crash between 3 and 4 leaves them in the stash
+/// (`accounts reclaim`) and the `.partial` file complete. Any failure before step 4 completes
+/// moves the accounts back and deletes the `.partial` file.
+pub fn transfer_out(
+    paths: &Paths,
+    file: &std::path::Path,
+    passphrase: SecretString,
+    now: OffsetDateTime,
+    history: impl FnOnce() -> anyhow::Result<Option<String>>,
+    work_factor: Option<u8>,
+    fail: FailPoint,
+) -> anyhow::Result<TransferredOut> {
+    let held = lock_all(paths)?;
+    if held.is_empty() {
+        anyhow::bail!("there are no accounts to export");
+    }
+    let stash_dir = stash_path(paths, now);
+    prepare_stash(paths, &stash_dir)?;
+    let partial = {
+        let mut p = file.as_os_str().to_owned();
+        p.push(".partial");
+        std::path::PathBuf::from(p)
+    };
+    let cleanup = |e: anyhow::Error| {
+        let _ = fs::remove_file(&partial);
+        let _ = fs::remove_dir(&stash_dir);
+        e
+    };
+    let written = (|| {
+        let mut collected = collect(paths, now)?;
+        // Only what is locked: an account added meanwhile stays here.
+        collected
+            .bundle
+            .accounts
+            .retain(|a| held.iter().any(|(id, _)| id == &a.meta.id));
+        collected.bundle.transfer = true;
+        collected.bundle.history_db = history()?;
+        let bytes = seal(&collected.bundle, passphrase, work_factor)?;
+        crate::fsutil::atomic_write(&partial, &bytes, 0o600)
+            .with_context(|| format!("writing {}", partial.display()))?;
+        Ok::<_, anyhow::Error>(collected)
+    })()
+    .map_err(cleanup)?;
+    if fail == FailPoint::AfterWrite {
+        // As if the process died here: the accounts stay, only the `.partial` file exists.
+        anyhow::bail!("injected failure after writing {}", partial.display());
+    }
+    let moved = stash_held(paths, &held, &stash_dir, fail).inspect_err(|_| {
+        let _ = fs::remove_file(&partial);
+    })?;
+    if let Err(e) = fs::rename(&partial, file) {
+        let stuck = unstash(paths, &moved, &stash_dir);
+        let _ = fs::remove_file(&partial);
+        let e = anyhow::Error::new(e).context(format!("writing {}", file.display()));
+        return Err(if stuck.is_empty() {
+            e.context("nothing was transferred: every account is still in this pool")
+        } else {
+            e.context(format!(
+                "and moving back failed for {} (in {}: `pooltime accounts reclaim`)",
+                stuck.join(", "),
+                stash_dir.display()
+            ))
+        });
+    }
+    if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::fsutil::fsync_dir(parent).ok();
+    }
+    drop(held);
+    Ok(TransferredOut {
+        bundle: written.bundle,
+        moved,
+        stash: stash_dir,
+        unreadable: written.unreadable,
+    })
+}
+
+/// The transfers kept here, oldest first: `(name, path)`.
+pub fn stashes(paths: &Paths) -> Vec<(String, std::path::PathBuf)> {
+    let Ok(rd) = fs::read_dir(paths.home.join(STASH_DIR)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, std::path::PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// What [`reclaim`] does (or did) with one account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reclaim {
+    Restored(String),
+    /// An account with this name is in the pool already (left as is, kept in the stash).
+    Exists(String),
+}
+
+/// Move the accounts of the transfer at `stash` back into this pool (all of them unless one
+/// exists here already; `dry_run` decides without moving). Each move holds the account lock.
+/// An emptied stash directory is removed.
+pub fn reclaim(
+    paths: &Paths,
+    stash: &std::path::Path,
+    dry_run: bool,
+) -> anyhow::Result<Vec<Reclaim>> {
+    let reg = Registry::load(paths)?;
+    let mut names: Vec<String> = fs::read_dir(stash)
+        .with_context(|| format!("reading {}", stash.display()))?
+        .flatten()
+        .filter(|e| e.path().join("account.toml").is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let mut out = Vec::new();
+    for name in names {
+        let id: AccountId = match name.parse() {
+            Ok(id) => id,
+            Err(_) => continue,
+        };
+        if reg.get(&id).is_some() {
+            out.push(Reclaim::Exists(name));
+            continue;
+        }
+        if !dry_run {
+            let target = paths.accounts.join(id.as_str());
+            // A refresh that was waiting when the account left may have recreated an empty
+            // directory holding only its lock file: clear that first.
+            if target.is_dir() {
+                let only_lock = fs::read_dir(&target)?
+                    .flatten()
+                    .all(|e| e.file_name() == "lock");
+                if !only_lock {
+                    anyhow::bail!(
+                        "{} exists and is not empty; move it aside, then retry",
+                        target.display()
+                    );
+                }
+                fs::remove_dir_all(&target)
+                    .with_context(|| format!("removing {}", target.display()))?;
+            }
+            let _guard = FileLock::acquire(&stash.join(id.as_str()).join("lock"))?;
+            fs::rename(stash.join(id.as_str()), &target)
+                .with_context(|| format!("moving account {id} back"))?;
+        }
+        out.push(Reclaim::Restored(name));
+    }
+    if !dry_run {
+        crate::fsutil::fsync_dir(&paths.accounts).ok();
+        if fs::read_dir(stash).is_ok_and(|mut d| d.next().is_none()) {
+            let _ = fs::remove_dir(stash);
+        }
+    }
+    Ok(out)
+}
+
+/// Directory under the pooltime home where superseded transferred copies go.
+pub const SUPERSEDED_DIR: &str = "superseded";
+
+/// When the transfer named `name` (`20261119T120000Z`, maybe with `-2`) was made.
+pub fn stash_time(name: &str) -> Option<OffsetDateTime> {
+    let stamp = name.split('-').next()?;
+    let fmt = time::macros::format_description!("[year][month][day]T[hour][minute][second]Z");
+    time::PrimitiveDateTime::parse(stamp, &fmt)
+        .ok()
+        .map(|t| t.assume_utc())
+}
+
+/// An import brought usable sign-ins for `ids`, exported at `exported_at`. Stashed copies of
+/// those accounts from transfers made *before* that are older, so they are moved aside to
+/// `superseded/<transfer>/` (never deleted: a mistaken import must not cost the only good copy).
+/// Copies from a transfer at or after `exported_at` (the import is the older one) stay. Returns
+/// how many were moved.
+pub fn supersede_stashed(paths: &Paths, ids: &[&str], exported_at: OffsetDateTime) -> usize {
+    let mut n = 0;
+    for (name, dir) in stashes(paths) {
+        if stash_time(&name).is_none_or(|t| t >= exported_at) {
+            continue;
+        }
+        let target = paths.home.join(SUPERSEDED_DIR).join(&name);
+        for id in ids {
+            let d = dir.join(id);
+            if !d.join("account.toml").is_file() {
+                continue;
+            }
+            if crate::fsutil::create_private_dir(&target).is_ok()
+                && fs::rename(&d, target.join(id)).is_ok()
+            {
+                n += 1;
+            }
+        }
+        if fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none()) {
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+    n
+}
+
+// ---- usage history ---------------------------------------------------------------------------
+
+/// A consistent copy of `pooltime.db` (`VACUUM INTO`, safe while the daemon writes), in rollback
+/// journal mode so it is one self-contained file. `None` when there is no database.
+pub fn snapshot_db(paths: &Paths) -> anyhow::Result<Option<Vec<u8>>> {
+    if !paths.db.is_file() {
+        return Ok(None);
+    }
+    let tmp = tempfile::Builder::new()
+        .prefix(".history-")
+        .tempdir_in(&paths.home)
+        .context("creating a private temp dir")?;
+    let out = tmp.path().join("history.db");
+    {
+        let conn = rusqlite::Connection::open(&paths.db).context("opening pooltime.db")?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.execute("VACUUM INTO ?1", [out.to_string_lossy().as_ref()])
+            .context("copying pooltime.db")?;
+    }
+    {
+        let conn = rusqlite::Connection::open(&out)?;
+        let _: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
+    }
+    Ok(Some(
+        fs::read(&out).context("reading the copy of pooltime.db")?,
+    ))
+}
+
+/// Check that `bytes` is a pooltime database this build can open: SQLite, intact, and a schema
+/// no newer than this build's.
+pub fn check_db(bytes: &[u8], scratch: &std::path::Path) -> anyhow::Result<()> {
+    if !bytes.starts_with(b"SQLite format 3\0") {
+        anyhow::bail!("the export's usage history is not a SQLite database");
+    }
+    crate::fsutil::atomic_write(scratch, bytes, 0o600)?;
+    let conn =
+        rusqlite::Connection::open_with_flags(scratch, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .context("opening the export's usage history")?;
+    let ok: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if ok != "ok" {
+        anyhow::bail!("the export's usage history is damaged");
+    }
+    let v: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v == 0 || v > crate::store::SCHEMA_VERSION {
+        anyhow::bail!(
+            "the export's usage history has schema v{v}; this pooltime reads up to v{}",
+            crate::store::SCHEMA_VERSION
+        );
+    }
+    Ok(())
+}
+
+/// Replace `pooltime.db` with `bytes` (checked by [`check_db`] first). The daemon must not be
+/// running: its open database would be replaced under it. Stale `-wal`/`-shm` files of the old
+/// database are removed before the new one is renamed into place.
+pub fn restore_db(paths: &Paths, bytes: &[u8]) -> anyhow::Result<()> {
+    let scratch = paths.home.join("pooltime.db.import");
+    let r = check_db(bytes, &scratch);
+    if let Err(e) = r {
+        let _ = fs::remove_file(&scratch);
+        return Err(e);
+    }
+    for suffix in ["-wal", "-shm"] {
+        let mut p = paths.db.as_os_str().to_owned();
+        p.push(suffix);
+        match fs::remove_file(std::path::PathBuf::from(p)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    fs::rename(&scratch, &paths.db).context("putting the usage history in place")?;
+    crate::fsutil::fsync_dir(&paths.home).ok();
+    Ok(())
 }
 
 fn read_optional(path: &std::path::Path) -> anyhow::Result<Option<String>> {
@@ -524,6 +969,212 @@ mod tests {
         .err()
         .unwrap();
         assert!(e.to_string().contains("malformed"), "{e}");
+    }
+
+    #[test]
+    fn transfer_stash_and_reclaim_hold_the_locks_and_clear_a_lock_only_leftover() {
+        let (_d, p) = home();
+        seed(&p);
+        let held = lock_all(&p).unwrap();
+        assert_eq!(held.len(), 2);
+        let stash_dir = stash_path(&p, NOW);
+        assert!(stash_dir.ends_with("transferred/20261119T120000Z"));
+        let moved = stash(&p, held, &stash_dir).unwrap();
+        assert_eq!(moved.len(), 2);
+        let reg = Registry::load(&p).unwrap();
+        assert!(reg.list().is_empty(), "out of the pool");
+        assert_eq!(stashes(&p).len(), 1);
+        // A second transfer in the same second gets its own directory.
+        assert!(stash_path(&p, NOW).ends_with("20261119T120000Z-2"));
+
+        // A refresh that was waiting on the lock recreated an empty dir with just the lock.
+        let id: AccountId = "acct-a".parse().unwrap();
+        drop(reg.lock(&id).unwrap());
+        let plan = reclaim(&p, &stash_dir, true).unwrap();
+        assert_eq!(plan.len(), 2);
+        let done = reclaim(&p, &stash_dir, false).unwrap();
+        assert!(
+            done.iter().all(|r| matches!(r, Reclaim::Restored(_))),
+            "{done:?}"
+        );
+        assert_eq!(Registry::load(&p).unwrap().list().len(), 2);
+        assert!(!stash_dir.exists());
+        assert_eq!(
+            Registry::load(&p).unwrap().read_creds(&id).unwrap(),
+            Some(creds(ProviderId::Anthropic))
+        );
+    }
+
+    #[test]
+    fn supersede_moves_only_older_copies_and_never_deletes() {
+        let (_d, p) = home();
+        seed(&p);
+        let dir = stash_path(&p, NOW);
+        stash(&p, lock_all(&p).unwrap(), &dir).unwrap();
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(stash_time(&name), Some(NOW));
+        assert_eq!(stash_time(&format!("{name}-2")), Some(NOW));
+
+        // An import of an *older* export (made before this transfer) leaves the copies alone.
+        let older = NOW - time::Duration::hours(1);
+        assert_eq!(supersede_stashed(&p, &["acct-a", "acct-b"], older), 0);
+        assert!(dir.join("acct-a/credentials.json").is_file());
+        // Nor does one from the same moment.
+        assert_eq!(supersede_stashed(&p, &["acct-a"], NOW), 0);
+
+        // A newer export: moved aside, not deleted; only the named account.
+        let newer = NOW + time::Duration::hours(1);
+        assert_eq!(supersede_stashed(&p, &["acct-a", "acct-z"], newer), 1);
+        assert!(dir.join("acct-b").is_dir());
+        let aside = p.home.join(SUPERSEDED_DIR).join(&name).join("acct-a");
+        assert_eq!(
+            Registry::load(&p).unwrap().list().len(),
+            0,
+            "nothing went back into the pool"
+        );
+        assert!(aside.join("credentials.json").is_file());
+        assert_eq!(supersede_stashed(&p, &["acct-b"], newer), 1);
+        assert!(!dir.exists(), "an emptied transfer is removed");
+    }
+
+    fn sealed_ok(file: &std::path::Path) -> Bundle {
+        open(&fs::read(file).unwrap(), pw("pw")).unwrap()
+    }
+
+    #[test]
+    fn transfer_out_writes_the_file_only_once_the_accounts_are_out() {
+        let (d, p) = home();
+        seed(&p);
+        let file = d.path().join("pool.age");
+        let out = transfer_out(
+            &p,
+            &file,
+            pw("pw"),
+            NOW,
+            || Ok(None),
+            Some(2),
+            FailPoint::None,
+        )
+        .unwrap();
+        assert_eq!(out.moved.len(), 2);
+        assert!(Registry::load(&p).unwrap().list().is_empty());
+        let b = sealed_ok(&file);
+        assert!(b.transfer);
+        assert_eq!(b.accounts.len(), 2);
+        assert!(!d.path().join("pool.age.partial").exists());
+    }
+
+    #[test]
+    fn a_crash_after_the_write_leaves_the_accounts_and_no_file() {
+        let (d, p) = home();
+        seed(&p);
+        let file = d.path().join("pool.age");
+        let e = transfer_out(
+            &p,
+            &file,
+            pw("pw"),
+            NOW,
+            || Ok(None),
+            Some(2),
+            FailPoint::AfterWrite,
+        );
+        assert!(e.is_err());
+        assert!(!file.exists(), "no importable file");
+        assert_eq!(
+            Registry::load(&p).unwrap().list().len(),
+            2,
+            "still in the pool"
+        );
+        // Only a `.partial` file is left, as a crash would leave it.
+        assert!(d.path().join("pool.age.partial").exists());
+        // The locks were released: the next try works.
+        transfer_out(
+            &p,
+            &file,
+            pw("pw"),
+            NOW,
+            || Ok(None),
+            Some(2),
+            FailPoint::None,
+        )
+        .unwrap();
+        assert!(sealed_ok(&file).transfer);
+    }
+
+    #[test]
+    fn a_move_failing_partway_moves_everything_back() {
+        let (d, p) = home();
+        seed(&p);
+        let file = d.path().join("pool.age");
+        let e = transfer_out(
+            &p,
+            &file,
+            pw("pw"),
+            NOW,
+            || Ok(None),
+            Some(2),
+            FailPoint::MidStash,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{e:#}").contains("nothing was transferred"),
+            "{e:#}"
+        );
+        assert_eq!(Registry::load(&p).unwrap().list().len(), 2);
+        assert!(!file.exists() && !d.path().join("pool.age.partial").exists());
+        assert!(stashes(&p).is_empty(), "no stash left behind");
+
+        // A real failure partway: acct-a (first) moves, acct-b cannot (moving a directory to
+        // another parent needs write access to it, for its `..` entry).
+        use std::os::unix::fs::PermissionsExt;
+        let acct_b = p.accounts.join("acct-b");
+        fs::set_permissions(&acct_b, fs::Permissions::from_mode(0o500)).unwrap();
+        let e = transfer_out(
+            &p,
+            &file,
+            pw("pw"),
+            NOW,
+            || Ok(None),
+            Some(2),
+            FailPoint::None,
+        );
+        fs::set_permissions(&acct_b, fs::Permissions::from_mode(0o700)).unwrap();
+        let e = e.err().expect("acct-b cannot move");
+        assert!(
+            format!("{e:#}").contains("nothing was transferred"),
+            "{e:#}"
+        );
+        assert!(
+            p.accounts.join("acct-a/credentials.json").is_file(),
+            "acct-a moved back"
+        );
+        assert_eq!(Registry::load(&p).unwrap().list().len(), 2);
+        assert!(!file.exists() && !d.path().join("pool.age.partial").exists());
+        assert!(stashes(&p).is_empty());
+    }
+
+    #[test]
+    fn history_snapshot_round_trips_and_bad_ones_are_refused() {
+        let (_d, p) = home();
+        assert!(snapshot_db(&p).unwrap().is_none());
+        drop(crate::store::Store::open(&p.db).unwrap());
+        let bytes = snapshot_db(&p).unwrap().unwrap();
+        assert!(bytes.starts_with(b"SQLite format 3\0"));
+        let (_d2, q) = home();
+        restore_db(&q, &bytes).unwrap();
+        drop(crate::store::Store::open(&q.db).unwrap());
+        let scratch = q.home.join("scratch.db");
+        assert!(check_db(b"not a database", &scratch).is_err());
+        // A schema newer than this build.
+        let newer = q.home.join("newer.db");
+        {
+            let c = rusqlite::Connection::open(&newer).unwrap();
+            c.execute_batch("CREATE TABLE t(x); PRAGMA user_version = 999;")
+                .unwrap();
+        }
+        let e = check_db(&fs::read(&newer).unwrap(), &scratch).unwrap_err();
+        assert!(format!("{e:#}").contains("v999"), "{e:#}");
     }
 
     #[test]

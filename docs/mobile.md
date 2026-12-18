@@ -224,15 +224,24 @@ When the session's machine and the fleet server both take uploads, **+** offers 
 inline with your message, as before) and **File**: any file up to 100 MiB, a video say, which goes
 to the session's folder on its machine as `.pooltime-uploads/<name>` for Claude to use with its
 tools ([fleet.md](fleet.md#uploads-from-the-phone-app)). Otherwise **+** picks a photo straight
-away, as before. A chip over the field shows the file, `Reading…` (it is hashed first, read as a
-stream), `Uploading N%`, `Waiting for the network` or `Saving on the machine…`, with **X** to
-cancel. When the network drops or the app goes to the background the upload waits and then picks
-up with the chunks the server lacks; leaving the session's screen doesn't stop it. When it is done
-the composer gets a line such as `Uploaded .pooltime-uploads/clip.mp4 (video/mp4, 42.1 MB)` (or the
-session's saved draft does, if its screen is closed); send it with your message. A file over
-100 MiB is refused before anything is sent; a machine that can't take uploads, a full server or a
-file that arrived damaged each say so on the chip. Uploads don't survive the app being killed:
-pick the file again.
+away, as before.
+
+Each attachment shows once, as a tag in line with your text where the cursor was, as Claude Code
+shows a pasted image: `[Image #1]` for a photo or an image file, `[File #2: notes.pdf]` for another
+file, numbered per reply. A tag is drawn as one chip: the cursor can't land inside it and one
+backspace removes all of it (and stops its upload). While a file uploads its tag is dimmed and says
+how far it is (`[File #2: clip.mp4 · 42%]`, `waiting` while the network is down, `saving…` while
+the machine fetches it); a failed one turns red. Tap a tag to see a photo, an upload's progress or
+why it failed: **Retry**, **Remove** or **Cancel upload**, and for a finished file **Open** (from the
+session's machine). Send waits, with a line saying why, while an upload is going or failed. When
+the network drops or the app goes to the background the upload waits and then picks up with the
+chunks the server lacks; leaving the session's screen doesn't stop it (its tag is in the session's
+saved draft). On sending, each uploaded file's tag names the file where it landed, such as
+`[File #2: .pooltime-uploads/clip.mp4 (video/mp4, 42.1 MB)]`, so Claude can read it; a photo's
+`[Image #1]` travels with the image as before. A file over 100 MiB is refused before anything is
+sent; a machine that can't take uploads, a full server or a file that arrived damaged each say so
+when you tap the red tag. A draft keeps its tags across restarts, but an upload still going when
+the app is killed stops: its tag turns red and you pick the file again.
 
 | Slash commands | Mentions | Typing | Full-screen editor |
 |---|---|---|---|

@@ -106,6 +106,11 @@ inference_url = "http://mini-1.example-tailnet.ts.net:3460"   # what joining mac
 ```
 
 A changed `host` needs `pooltime service install` (the supervisor keeps the socket it bound).
+With `host` set to the Tailscale address alone, the `pooltime` commands on that machine reach the
+daemon at that address, and its management API (which accepts only a `127.0.0.1` / `localhost`
+`Host`) refuses them: `status`, `accounts login` and the dashboard stop working there. On a
+machine where you manage the pool, use `"0.0.0.0"` and let only `tailscale0` reach port 3460 in
+its firewall. Moving a whole pool to such a host: [pool move runbook](pool-move-runbook.md).
 With `inference_url` set, each machine that joins gets its own key, written into its Claude Code
 `settings.json` by `agent join`.
 

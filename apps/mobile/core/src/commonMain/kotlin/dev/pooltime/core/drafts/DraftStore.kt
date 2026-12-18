@@ -16,11 +16,38 @@ import kotlinx.serialization.json.Json
 data class DraftImage(val id: Int, val type: String, val data: String)
 
 /**
- * What a composer holds. [selStart]..[selEnd] is the cursor or selection in [text] (-1: unknown,
- * the end), kept so an image added after the photo picker goes where the cursor was.
+ * A file uploaded to a session's folder from its draft (`docs/mobile.md`, Files and videos): [id] is
+ * its inline tag's number, `[Image #n]` when [image], else `[File #n: name]` ([fileToken]). It is
+ * uploading until [path] (relative to the session's folder) or [error] is set.
  */
-data class Draft(val text: String = "", val images: List<DraftImage> = emptyList(), val selStart: Int = -1, val selEnd: Int = -1) {
-    val isEmpty: Boolean get() = text.isBlank() && images.isEmpty()
+@Serializable
+data class DraftFile(
+    val id: Int,
+    val name: String,
+    val mime: String = "",
+    val size: Long? = null,
+    val image: Boolean = false,
+    val path: String? = null,
+    val error: String? = null,
+) {
+    val done: Boolean get() = path != null
+    val failed: Boolean get() = path == null && error != null
+    val token: String get() = fileToken(id, name, image)
+}
+
+/**
+ * What a composer holds. [selStart]..[selEnd] is the cursor or selection in [text] (-1: unknown,
+ * the end), kept so an image added after the photo picker goes where the cursor was. [files]: a
+ * session reply's uploads, each a tag in [text].
+ */
+data class Draft(
+    val text: String = "",
+    val images: List<DraftImage> = emptyList(),
+    val selStart: Int = -1,
+    val selEnd: Int = -1,
+    val files: List<DraftFile> = emptyList(),
+) {
+    val isEmpty: Boolean get() = text.isBlank() && images.isEmpty() && files.isEmpty()
 }
 
 /** Draft keys, one per composer. */
@@ -45,6 +72,7 @@ class DraftStore(
 ) {
     private val q = PooltimeDb(driver).draftQueries
     private val imagesSer = ListSerializer(DraftImage.serializer())
+    private val filesSer = ListSerializer(DraftFile.serializer())
     private val json = Json { ignoreUnknownKeys = true }
     private val pending = HashMap<String, Draft>()
     private val jobs = HashMap<String, Job>()
@@ -53,7 +81,8 @@ class DraftStore(
         pending[key]?.let { return it }
         val row = q.draft(key).executeAsOneOrNull() ?: return Draft()
         val images = runCatching { json.decodeFromString(imagesSer, row.images) }.getOrDefault(emptyList())
-        return Draft(row.text, images, row.sel_start.toInt(), row.sel_end.toInt())
+        val files = runCatching { json.decodeFromString(filesSer, row.files) }.getOrDefault(emptyList())
+        return Draft(row.text, images, row.sel_start.toInt(), row.sel_end.toInt(), files)
     }
 
     fun update(key: String, draft: Draft) {
@@ -89,6 +118,6 @@ class DraftStore(
     private fun write(key: String) {
         val d = pending.remove(key) ?: return
         jobs.remove(key)?.cancel()
-        if (d.isEmpty) q.deleteDraft(key) else q.saveDraft(key, d.text, json.encodeToString(imagesSer, d.images), clock(), d.selStart.toLong(), d.selEnd.toLong())
+        if (d.isEmpty) q.deleteDraft(key) else q.saveDraft(key, d.text, json.encodeToString(imagesSer, d.images), clock(), d.selStart.toLong(), d.selEnd.toLong(), json.encodeToString(filesSer, d.files))
     }
 }

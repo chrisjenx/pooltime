@@ -25,6 +25,7 @@ pub mod view;
 
 use std::ffi::OsString;
 use std::net::IpAddr;
+use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
@@ -52,7 +53,8 @@ pub enum Command {
     /// Manage pooled accounts.
     #[command(subcommand)]
     Accounts(accounts::AccountsCmd),
-    /// Point Claude Code profiles at the pool.
+    /// Point Claude Code profiles at the pool: this machine's (the default, or --local), one on
+    /// another machine (--remote URL), or none (--direct: Claude Code's own login).
     Connect {
         /// Profile ids (`default`, `claude-personal`, ...) or settings directories.
         profiles: Vec<String>,
@@ -60,12 +62,34 @@ pub enum Command {
         #[arg(long, conflicts_with = "profiles")]
         all: bool,
         /// Also wrap each profile's status line to show the pool segment (restored on disconnect).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "direct")]
         statusline: bool,
         /// Also register the pool's MCP server in each profile's .claude.json (removed on
-        /// disconnect).
-        #[arg(long)]
+        /// disconnect). This machine's pool only.
+        #[arg(long, conflicts_with_all = ["remote", "direct"])]
         mcp: bool,
+        /// This machine's pool (what plain `connect` does; also takes a profile back from
+        /// --remote). Needs the pool running here.
+        #[arg(long, conflicts_with_all = ["remote", "direct"])]
+        local: bool,
+        /// A pool on another machine, by its root URL (http://pool-host:3460). Checks that it
+        /// answers and takes the key first. Needs no pool here.
+        #[arg(long, value_name = "URL", conflicts_with = "direct")]
+        remote: Option<String>,
+        /// No pool: remove the pool settings so Claude Code uses its own login (`claude /login`).
+        /// Works with every pool down.
+        #[arg(long)]
+        direct: bool,
+        /// With --remote: read the remote pool's key from the first line of this file (`-`:
+        /// standard input). Default: keep the key each profile already sends.
+        #[arg(long, value_name = "PATH", requires = "remote")]
+        auth_token_file: Option<PathBuf>,
+        /// With --remote: switch even if the pool does not answer or refuses the key.
+        #[arg(long, requires = "remote")]
+        no_check: bool,
+        /// Show what would change (and, with --remote, check the pool) without writing anything.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Restore Claude Code profiles' own settings (all connected ones if none are named).
     Disconnect {
@@ -101,6 +125,10 @@ pub enum Command {
         /// append the segment to its output.
         #[arg(long, value_name = "PROFILE_ID")]
         wrap: Option<String>,
+        /// Check the remote pools that profiles point at and update the status line's cache
+        /// (started in the background by the status line itself).
+        #[arg(long, hide = true, conflicts_with = "wrap")]
+        probe_remote: bool,
     },
     /// Fleet server: run it and manage which machines and views may join.
     #[command(subcommand)]
@@ -180,7 +208,19 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
     };
     let paths = Paths::resolve();
     // Runs on every status line refresh: no runtime, no network.
-    if let Command::Statusline { wrap } = command {
+    if let Command::Statusline { wrap, probe_remote } = command {
+        if probe_remote {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            // Bounded: a hung name lookup (a blocking thread) must not keep probes piling up.
+            let _ = rt.block_on(tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                crate::claude_code::remote::probe_all_and_cache(&paths),
+            ));
+            rt.shutdown_timeout(std::time::Duration::from_secs(1));
+            return Ok(0);
+        }
         return Ok(statusline::run(&paths, wrap));
     }
     if let Command::Serve(ServeFlags {
@@ -219,7 +259,35 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
                 all,
                 statusline,
                 mcp,
-            } => connect::connect(&paths, profiles, all, statusline, mcp).await,
+                local,
+                remote,
+                direct,
+                auth_token_file,
+                no_check,
+                dry_run,
+            } => {
+                let target = match (remote, direct) {
+                    (Some(url), _) => connect::Target::Remote {
+                        url,
+                        auth_token_file,
+                        no_check,
+                    },
+                    (None, true) => connect::Target::Direct,
+                    (None, false) => connect::Target::Local,
+                };
+                if local || dry_run || !matches!(target, connect::Target::Local) {
+                    let opts = connect::RouteOpts {
+                        target,
+                        all,
+                        statusline,
+                        mcp,
+                        dry_run,
+                    };
+                    connect::route(&paths, profiles, opts).await
+                } else {
+                    connect::connect(&paths, profiles, all, statusline, mcp).await
+                }
+            }
             Command::Disconnect { profiles } => connect::disconnect(&paths, profiles).await,
             Command::Models(cmd) => models::run(&paths, cmd).await,
             Command::Open => open::run(&paths).await,

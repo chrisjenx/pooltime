@@ -92,7 +92,7 @@ your own domain. [Remote access](docs/remote-access.md) has both, step by step.
 pooltime status                       # accounts, 7-day usage, weekly burn and runway, alerts
 pooltime accounts list                # every account and its state
 pooltime accounts relogin --dead      # re-sign-in every account that needs it, one after another
-pooltime accounts export pool.age     # move the pool to a new machine (then: accounts import)
+pooltime accounts export pool.age --transfer   # move the pool to a new machine (then: accounts import)
 pooltime connect default --statusline --mcp   # status line segment + MCP tools in a profile
 pooltime open                         # dashboard
 pooltime unlock                       # one-time code to unlock an open dashboard tab
