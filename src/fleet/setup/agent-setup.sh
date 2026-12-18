@@ -118,22 +118,43 @@ share_help() {
 # Config sync through the fleet server, as a joining machine, and the fleet server's secrets in
 # the served profile (P_SHARE, P_SECRETS: what the admin chose; light machines get neither).
 # A machine already sharing (or sharing through a folder) is left as it is.
+#
+# Each is decided once per machine: once setup has turned it on, found it set, or been told to
+# leave it off (P_OFF, or POOLTIME_SETUP_NO_SHARE / _NO_SECRETS), a marker beside agent.toml
+# records that, and later runs only report. So turning sync off on the machine (`agent share
+# --off`, `--secrets-profile ""`) or opting out once is never undone by running setup again.
+# Not recorded when it couldn't be turned on (an older pooltime, a failure): a later run tries.
 config_sync() {
-    if [ "$P_SHARE" != 1 ]; then
+    marks=$(dirname "$cfg")
+    if [ "$P_SHARE" != 1 ] && [ -z "$P_OFF" ]; then
         :
-    elif [ "${POOLTIME_SETUP_NO_SHARE:-}" = 1 ]; then
-        note "config sync skipped (POOLTIME_SETUP_NO_SHARE=1)"
-        left "config sync is off (POOLTIME_SETUP_NO_SHARE=1): to get the fleet's Claude settings, memory and MCP servers, $pt agent share --server --join"
+    elif [ -e "$marks/setup-share.done" ]; then
+        if share_cfg | grep -q '^server = true'; then
+            ok "config sync through the fleet server is on"
+        elif share_cfg | grep -q '^dir = "..*"'; then
+            ok "Claude files are shared through a folder (left as it is)"
+        else
+            note "config sync is off here, as it was left after an earlier setup (setup doesn't turn it on again): $pt agent share --server --join turns it on"
+        fi
+    elif [ "${POOLTIME_SETUP_NO_SHARE:-}" = 1 ] || case " $P_OFF " in *" share "*) true ;; *) false ;; esac; then
+        note "config sync left off (as asked); setup won't turn it on on a later run"
+        left "config sync is off: to get the fleet's Claude settings, memory and MCP servers, $pt agent share --server --join"
+        : >"$marks/setup-share.done" 2>/dev/null || true
+    elif [ "$P_SHARE" != 1 ]; then
+        :
     elif share_cfg | grep -q '^server = true'; then
         ok "config sync through the fleet server is on"
+        : >"$marks/setup-share.done" 2>/dev/null || true
     elif share_cfg | grep -q '^dir = "..*"'; then
         ok "Claude files are shared through a folder (left as it is)"
+        : >"$marks/setup-share.done" 2>/dev/null || true
     else
         share_help
         case "$sharehelp" in
         *--server*)
             if "$pt" agent share --server --join </dev/null >/dev/null; then
                 ok "config sync through the fleet server on: this machine takes the fleet's Claude settings, memory and MCP servers (its own are backed up)"
+                : >"$marks/setup-share.done" 2>/dev/null || true
             else
                 left "turning config sync on failed (above): $pt agent share --server --join"
             fi
@@ -141,21 +162,33 @@ config_sync() {
         *) left "config sync isn't on: this pooltime's agent share has no --server yet; once it updates: $pt agent share --server --join" ;;
         esac
     fi
-    if [ -z "$P_SECRETS" ]; then
+    if [ -z "$P_SECRETS" ] && [ -z "$P_OFF" ]; then
         :
-    elif [ "${POOLTIME_SETUP_NO_SECRETS:-}" = 1 ]; then
-        note "secrets delivery skipped (POOLTIME_SETUP_NO_SECRETS=1)"
-        left "secrets delivery is off (POOLTIME_SETUP_NO_SECRETS=1): to get the fleet server's secrets, $pt agent share --secrets-profile $P_SECRETS"
+    elif [ -e "$marks/setup-secrets.done" ]; then
+        if share_cfg | grep -q '^secrets_profile = "..*"'; then
+            ok "secrets from the fleet server go into $(share_cfg | sed -n 's/^secrets_profile = "\(.*\)"$/\1/p' | head -n 1)"
+        else
+            note "secrets delivery is off here, as it was left after an earlier setup (setup doesn't turn it on again)"
+        fi
+    elif [ "${POOLTIME_SETUP_NO_SECRETS:-}" = 1 ] || case " $P_OFF " in *" secrets "*) true ;; *) false ;; esac; then
+        note "secrets delivery left off (as asked); setup won't turn it on on a later run"
+        left "secrets delivery is off: to get the fleet server's secrets, $pt agent share --secrets-profile ${P_SECRETS:-<profile id>}"
+        : >"$marks/setup-secrets.done" 2>/dev/null || true
+    elif [ -z "$P_SECRETS" ]; then
+        :
     elif share_cfg | grep -q "^secrets_profile = \"$P_SECRETS\""; then
         ok "secrets from the fleet server go into $P_SECRETS"
+        : >"$marks/setup-secrets.done" 2>/dev/null || true
     elif share_cfg | grep -q '^secrets_profile = "..*"'; then
         ok "secrets from the fleet server go into another profile (left as it is)"
+        : >"$marks/setup-secrets.done" 2>/dev/null || true
     else
         share_help
         case "$sharehelp" in
         *--secrets-profile*)
             if "$pt" agent share --secrets-profile "$P_SECRETS" </dev/null >/dev/null; then
                 ok "secrets from the fleet server go into $P_SECRETS"
+                : >"$marks/setup-secrets.done" 2>/dev/null || true
             else
                 left "turning secrets delivery on failed (above): $pt agent share --secrets-profile $P_SECRETS"
             fi

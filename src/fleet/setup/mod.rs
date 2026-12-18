@@ -148,6 +148,19 @@ impl SetupOptions {
         (!self.no_secrets && !self.light() && crate::fleet::sync::valid_profile(&id)).then_some(id)
     }
 
+    /// What the admin turned off with the code (`--no-share`, `--no-secrets`), as words the
+    /// script records on the machine so a later run never turns them on.
+    fn opted_out(&self) -> String {
+        let mut off = Vec::new();
+        if self.no_share && !self.light() {
+            off.push("share");
+        }
+        if self.no_secrets && !self.light() {
+            off.push("secrets");
+        }
+        off.join(" ")
+    }
+
     /// What the script does about config sync and secrets, for `add-machine` and `onboard`.
     pub fn sync_summary(&self) -> String {
         let share = if self.share() {
@@ -232,6 +245,7 @@ pub fn script(
         ("P_SSH", opts.ssh.clone().unwrap_or_default()),
         ("P_SHARE", if opts.share() { "1" } else { "0" }.to_string()),
         ("P_SECRETS", opts.secrets_profile().unwrap_or_default()),
+        ("P_OFF", opts.opted_out()),
         ("P_REPOS", repos.join("\n")),
         ("P_FORMULA", FORMULA.to_string()),
         ("P_DAEMON_DIR", render.daemon_dir.clone()),

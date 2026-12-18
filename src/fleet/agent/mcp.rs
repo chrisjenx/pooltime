@@ -126,6 +126,13 @@ struct Scope {
     prior: BTreeMap<String, Value>,
     written: BTreeMap<String, Value>,
     released: Vec<String>,
+    /// A project scope only: the agent made `projects[<path>]` itself (Claude Code hadn't
+    /// opened the folder yet), so it goes again once nothing else is in it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    made_project: bool,
+    /// A project scope only: the agent made its `mcpServers`, so an empty one goes again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    made_servers: bool,
 }
 
 impl Scope {
@@ -173,6 +180,7 @@ impl Written {
             prior: self.prior.clone(),
             written: self.written.clone(),
             released: self.released.clone(),
+            ..Scope::default()
         }
     }
 
@@ -280,10 +288,56 @@ pub struct RepoWanted {
     pub upstream: String,
     /// Config sync's key of the repo (`git__host__owner__repo`).
     pub repo: String,
-    /// This machine's checkouts of the repo. Each gets the entry, and so does every project
-    /// Claude Code already keeps under one (a worktree, a subfolder).
+    /// This machine's checkouts of the repo, each as Claude Code keys its local scope
+    /// ([`local_scope_root`]): a git checkout's main worktree root (a session in a linked
+    /// worktree or a subfolder uses that key too), a plain folder's own path. Only a plain
+    /// folder's (`path__…`, not the repo roots folder `path__.`) projects below it get the
+    /// entry too, unless they are in a git repo of their own.
     pub roots: Vec<PathBuf>,
 }
+
+/// Where Claude Code keeps the local scope of sessions in `dir` (`projects[<key>]` of
+/// `.claude.json`), checked live: in a git checkout its main worktree's root (a linked
+/// worktree's sessions and a subfolder's use it too; trust is keyed there as well), outside git
+/// the folder itself. A physical path: symlinks resolved, case as on disk. `None` for a folder
+/// that doesn't exist, and for a plain-folder key (`path__…`) inside a git repo (its sessions
+/// use the repo's key, which would bind the whole repo).
+pub fn local_scope_root(dir: &Path, repo_key: &str) -> Option<PathBuf> {
+    let dir = std::fs::canonicalize(dir).ok()?;
+    let git = |args: &[&str]| {
+        crate::fleet::git::git(&dir, args)
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let Some(common) = git(&["rev-parse", "--git-common-dir"]) else {
+        return Some(dir);
+    };
+    if !repo_key.starts_with("git__") {
+        return None;
+    }
+    let common = std::fs::canonicalize(dir.join(common)).ok()?;
+    if common.file_name().is_some_and(|n| n == ".git") {
+        return common.parent().map(Path::to_path_buf);
+    }
+    // A bare repo's worktree: its own top level.
+    git(&["rev-parse", "--show-toplevel"]).and_then(|t| std::fs::canonicalize(t).ok())
+}
+
+/// The fleet's agreed entries for give-back, mirroring config sync: `user` is the shared
+/// `mcpServers` as last agreed (see [`crate::fleet::agent::sync::agreed_mcp_servers`]);
+/// `projects`, given a project path on this machine, its shared `projects[<path>].mcpServers`
+/// once config sync shares project entries. A name given back takes the agreed entry (with
+/// this machine's own fields from before) when there is one, else what it held before.
+#[derive(Clone, Copy, Default)]
+pub struct Agreed<'a> {
+    pub user: Option<&'a Map<String, Value>>,
+    pub projects: Option<ProjectAgreed<'a>>,
+}
+
+/// A project path on this machine → the fleet's agreed `mcpServers` there, if any.
+pub type ProjectAgreed<'a> = &'a dyn Fn(&str) -> Option<Map<String, Value>>;
 
 /// Where a profile's files are.
 pub struct Place<'a> {
@@ -427,6 +481,8 @@ impl Plan {
             prior: self.prior.clone(),
             written: self.before.written.clone(),
             released: self.before.released.clone(),
+            made_project: self.before.made_project,
+            made_servers: self.before.made_servers,
         };
         for (n, _) in &self.want {
             if !d.names.contains(n) {
@@ -440,11 +496,15 @@ impl Plan {
     fn after(&self) -> Scope {
         let mut prior = self.prior.clone();
         prior.retain(|k, _| self.names.contains(k));
+        // Once nothing is brokered there, what the agent made has gone with the last entry.
+        let left = !self.names.is_empty();
         Scope {
             names: self.names.clone(),
             prior,
             written: self.want.iter().cloned().collect(),
             released: self.released.clone(),
+            made_project: left && self.before.made_project,
+            made_servers: left && self.before.made_servers,
         }
     }
 
@@ -481,13 +541,25 @@ impl Plan {
     }
 }
 
-/// The project paths of `projects` (`.claude.json`'s) at or under `root`.
-fn projects_under(projects: &Map<String, Value>, root: &Path) -> Vec<String> {
-    let root = root.to_string_lossy();
-    let root = root.trim_end_matches('/');
-    let mut out = vec![root.to_owned()];
+/// The project keys a grant bound to `repo` at `root` goes into: `root` itself and, for a plain
+/// folder (`path__…`, never the repo roots folder `path__.`), the projects Claude Code keeps
+/// below it that aren't in a git repo of their own (a session there uses that repo's key).
+fn project_keys(projects: &Map<String, Value>, root: &Path, repo: &str) -> Vec<String> {
+    let root_s = root.to_string_lossy();
+    let root_s = root_s.trim_end_matches('/');
+    let mut out = vec![root_s.to_owned()];
+    if !repo.starts_with("path__") || repo == "path__." {
+        return out;
+    }
     for k in projects.keys() {
-        if k.strip_prefix(root).is_some_and(|r| r.starts_with('/')) && !out.contains(k) {
+        if !k.strip_prefix(root_s).is_some_and(|r| r.starts_with('/')) || out.contains(k) {
+            continue;
+        }
+        let nested = Path::new(k)
+            .ancestors()
+            .take_while(|a| *a != root)
+            .any(|a| a.join(".git").exists());
+        if !nested {
             out.push(k.clone());
         }
     }
@@ -504,7 +576,17 @@ pub fn apply(
     wanted: &[Wanted],
     agreed: Option<&Map<String, Value>>,
 ) -> Result<Applied> {
-    apply_all(place, server, helper, wanted, &[], agreed)
+    apply_all(
+        place,
+        server,
+        helper,
+        wanted,
+        &[],
+        Agreed {
+            user: agreed,
+            projects: None,
+        },
+    )
 }
 
 /// Point exactly `wanted` (user scope) and `repo_wanted` (the local scope of each checkout of
@@ -529,7 +611,7 @@ pub fn apply_all(
     helper: &str,
     wanted: &[Wanted],
     repo_wanted: &[RepoWanted],
-    agreed: Option<&Map<String, Value>>,
+    agreed: Agreed<'_>,
 ) -> Result<Applied> {
     let before = load(place.state_dir, place.profile);
     let usable = |name: &str, upstream: &str| {
@@ -592,8 +674,10 @@ pub fn apply_all(
             .collect(),
         helper,
     );
-    // Each project path: the repo-bound entries for the repo it belongs to.
-    let mut per_path: BTreeMap<String, Vec<(String, Value)>> = BTreeMap::new();
+    // Each project path: the repo-bound entries for the repo it belongs to. Where two grants of
+    // one name reach a path (a plain folder's and one of a folder inside it), the one bound
+    // deepest wins.
+    let mut per_path: BTreeMap<String, Vec<(String, Value, usize)>> = BTreeMap::new();
     let mut upstream_of: BTreeMap<(String, String), String> = BTreeMap::new();
     for w in &repo_wanted {
         let e = entry(
@@ -601,12 +685,15 @@ pub fn apply_all(
             helper,
         );
         for root in &w.roots {
-            for path in projects_under(&projects, root) {
+            let depth = root.components().count();
+            for path in project_keys(&projects, root, &w.repo) {
                 let list = per_path.entry(path.clone()).or_default();
-                if !list.iter().any(|(n, _)| n == &w.name) {
-                    list.push((w.name.clone(), e.clone()));
-                    upstream_of.insert((path, w.name.clone()), w.upstream.clone());
+                match list.iter_mut().find(|(n, _, _)| n == &w.name) {
+                    Some(have) if have.2 >= depth => continue,
+                    Some(have) => *have = (w.name.clone(), e.clone(), depth),
+                    None => list.push((w.name.clone(), e.clone(), depth)),
                 }
+                upstream_of.insert((path, w.name.clone()), w.upstream.clone());
             }
         }
     }
@@ -619,19 +706,34 @@ pub fn apply_all(
     let mut local: Vec<(String, Plan)> = Vec::new();
     for path in paths {
         let present = projects.contains_key(&path);
-        let want = per_path.remove(&path).unwrap_or_default();
-        let before_scope = before.projects.get(&path).cloned().unwrap_or_default();
+        let want: Vec<(String, Value)> = per_path
+            .remove(&path)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(n, e, _)| (n, e))
+            .collect();
+        let mut before_scope = before.projects.get(&path).cloned().unwrap_or_default();
         if !present && want.is_empty() {
             // The project is gone from Claude Code's list (a removed worktree): nothing to give
             // back there, and nothing to remember.
             continue;
         }
+        let has_servers = projects
+            .get(&path)
+            .and_then(|p| p.get(SERVERS_KEY))
+            .is_some();
         let cur: Map<String, Value> = projects
             .get(&path)
             .and_then(|p| p.get(SERVERS_KEY))
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        // What the agent is about to make, remembered (with the record, before the write) so it
+        // goes again with the last entry.
+        if !want.is_empty() {
+            before_scope.made_project |= !present;
+            before_scope.made_servers |= !has_servers;
+        }
         local.push((
             path,
             Plan::new(before_scope, &cur, exists && present, want, helper),
@@ -672,6 +774,15 @@ pub fn apply_all(
         save(place.state_dir, place.profile, &during)?;
     }
 
+    // The fleet's agreed entries of each project given anything back (none until config sync
+    // shares project entries): read once, as the write below may be retried.
+    let agreed_local: BTreeMap<String, Option<Map<String, Value>>> = match agreed.projects {
+        Some(f) => local
+            .iter()
+            .map(|(path, _)| (path.clone(), f(path)))
+            .collect(),
+        None => BTreeMap::new(),
+    };
     let keys: &[&str] = if touch_projects {
         &[SERVERS_KEY, PROJECTS_KEY]
     } else {
@@ -685,7 +796,7 @@ pub fn apply_all(
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Some(servers) = servers.as_object_mut() {
                 changed |= user.write(servers, |n, prior| {
-                    crate::fleet::agent::sync::unbroker_entry(n, prior, agreed)
+                    crate::fleet::agent::sync::unbroker_entry(n, prior, agreed.user)
                 });
             }
         }
@@ -713,11 +824,19 @@ pub fn apply_all(
                     else {
                         continue;
                     };
-                    let wrote = plan.write(servers, |_, prior| prior.cloned());
-                    if !wrote && !had {
+                    let shared = agreed_local.get(path).and_then(Option::as_ref);
+                    let wrote = plan.write(servers, |n, prior| {
+                        crate::fleet::agent::sync::unbroker_entry(n, prior, shared)
+                    });
+                    let empty = servers.is_empty();
+                    if empty && (!had || (wrote && plan.before.made_servers)) {
                         project.shift_remove(SERVERS_KEY);
                     }
                     changed |= wrote;
+                    // A project entry the agent made, with nothing else in it now.
+                    if wrote && plan.before.made_project && project.is_empty() {
+                        projects.shift_remove(path);
+                    }
                 }
             }
         }
@@ -977,6 +1096,47 @@ pub fn held_local(claude_json: &Path) -> Vec<(Option<String>, String)> {
         for (p, v) in &projects {
             if let Some(m) = v.get(SERVERS_KEY).and_then(Value::as_object) {
                 out.extend(held(m).into_iter().map(|n| (Some(p.clone()), n)));
+            }
+        }
+    }
+    out
+}
+
+/// The servers in `folders`' `.mcp.json` that the deny entries the agent wrote keep from
+/// connecting on this machine (Claude Code checks the deny list before loading any server, from
+/// every scope, and drops a denied one without a word): (folder, name), each folder once.
+pub fn denied_project_servers(
+    state_dir: &Path,
+    profile: &str,
+    folders: &[PathBuf],
+) -> Vec<(PathBuf, String)> {
+    let denied: Vec<String> = load(state_dir, profile)
+        .denied
+        .iter()
+        .filter_map(|u| deny_url(u))
+        .collect();
+    if denied.is_empty() {
+        return Vec::new();
+    }
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut out = Vec::new();
+    for f in folders {
+        let dir = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+        if seen.contains(&dir) {
+            continue;
+        }
+        seen.push(dir.clone());
+        let Some(servers) = std::fs::read(dir.join(".mcp.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v.get(SERVERS_KEY).and_then(Value::as_object).cloned())
+        else {
+            continue;
+        };
+        for (n, v) in &servers {
+            let url = v.get("url").and_then(Value::as_str).and_then(deny_url);
+            if url.is_some_and(|u| denied.contains(&u)) {
+                out.push((dir.clone(), n.clone()));
             }
         }
     }
@@ -1609,9 +1769,9 @@ mod tests {
                 "/w/other/",
             ),
         ];
-        let a = apply_all(&p, SERVER, HELPER, &[], &repo, None).unwrap();
+        let a = apply_all(&p, SERVER, HELPER, &[], &repo, Agreed::default()).unwrap();
         assert!(a.names.is_empty());
-        assert_eq!(a.projects.len(), 3, "{a:?}");
+        assert_eq!(a.projects.len(), 2, "{a:?}");
         let v = read(&cj);
         assert_eq!(
             v["mcpServers"],
@@ -1623,10 +1783,13 @@ mod tests {
             url("/w/app"),
             "https://fleet.example.com/fleet/v1/mcp/claude-personal/sentry/repo/git__github.com__acme__app"
         );
-        assert_eq!(
-            url("/w/app/.claude/worktrees/fix"),
-            url("/w/app"),
-            "a worktree too"
+        // Claude Code reads a git checkout's local scope at its root only, worktrees and
+        // subfolders included: a worktree's own key is never written.
+        assert!(
+            v["projects"]["/w/app/.claude/worktrees/fix"]
+                .get("mcpServers")
+                .is_none(),
+            "{v}"
         );
         assert_eq!(
             url("/w/other"),
@@ -1657,74 +1820,216 @@ mod tests {
         }
         // Idempotent.
         let before = std::fs::read(&cj).unwrap();
-        apply_all(&p, SERVER, HELPER, &[], &repo, None).unwrap();
+        apply_all(&p, SERVER, HELPER, &[], &repo, Agreed::default()).unwrap();
         assert_eq!(std::fs::read(&cj).unwrap(), before);
 
-        // The owner changes the worktree's entry: kept, and let go there only.
+        // The owner changes one checkout's entry: kept, and let go there only.
         crate::claude_code::patch_json(&cj, |top| {
-            top["projects"]["/w/app/.claude/worktrees/fix"]["mcpServers"]["sentry"] =
-                json!({"command": "own"});
+            top["projects"]["/w/other"]["mcpServers"]["sentry"] = json!({"command": "own"});
             true
         })
         .unwrap();
-        let a = apply_all(&p, SERVER, HELPER, &[], &repo, None).unwrap();
+        let a = apply_all(&p, SERVER, HELPER, &[], &repo, Agreed::default()).unwrap();
         assert_eq!(
             a.projects_released,
-            vec![(
-                "/w/app/.claude/worktrees/fix".to_owned(),
-                "sentry".to_owned()
-            )]
+            vec![("/w/other".to_owned(), "sentry".to_owned())]
         );
-        assert_eq!(a.projects.len(), 2);
+        assert_eq!(a.projects.len(), 1);
 
-        // Signed out: the checkout's own entry comes back, the rest go, denials too.
-        let a = apply_all(&p, SERVER, HELPER, &[], &[], None).unwrap();
+        // Signed out: the checkout's own entry comes back, the owner's stays, denials go.
+        let a = apply_all(&p, SERVER, HELPER, &[], &[], Agreed::default()).unwrap();
         assert!(a.projects.is_empty());
         let v = read(&cj);
         assert_eq!(v["projects"]["/w/app"]["mcpServers"]["sentry"], mine);
-        assert!(v["projects"]["/w/other"]["mcpServers"]
-            .get("sentry")
-            .is_none());
         assert_eq!(
-            v["projects"]["/w/app/.claude/worktrees/fix"]["mcpServers"]["sentry"],
+            v["projects"]["/w/other"]["mcpServers"]["sentry"],
             json!({"command": "own"})
         );
         assert!(read(&st).get(DENIED_KEY).is_none());
         assert!(brokered_in_projects(&state, "claude-personal").is_empty());
     }
 
+    /// A plain folder's grant reaches the projects below it, except those in a git repo of their
+    /// own; the grant bound deepest wins; the repo roots folder's reaches only itself; a project
+    /// Claude Code forgot is forgotten; what the agent made goes again with its last entry.
     #[test]
-    fn a_project_claude_code_forgot_is_forgotten_and_a_checkout_without_one_gets_it() {
+    fn plain_folders_reach_their_subfolders_but_not_a_repo_inside() {
         let d = tempfile::tempdir().unwrap();
         let (cj, st, state) = (
             d.path().join(".claude.json"),
             d.path().join("settings.json"),
             d.path().join("fleet"),
         );
-        std::fs::write(&cj, r#"{"projects": {"/w/app/wt": {}}}"#).unwrap();
+        let roots = d.path().join("git");
+        let notes = roots.join("notes");
+        for sub in ["a/b", "inner/.git", "inner/x", "deep"] {
+            std::fs::create_dir_all(notes.join(sub)).unwrap();
+        }
+        let key = |p: &Path| p.to_string_lossy().into_owned();
+        let (a_b, inner, inner_x, deep) = (
+            key(&notes.join("a/b")),
+            key(&notes.join("inner")),
+            key(&notes.join("inner/x")),
+            key(&notes.join("deep")),
+        );
+        std::fs::write(
+            &cj,
+            serde_json::to_vec(&json!({"projects": {
+                &a_b: {"allowedTools": []},
+                &inner: {"allowedTools": []},
+                &inner_x: {"allowedTools": []},
+                &deep: {"allowedTools": []},
+                key(&roots.join("other")): {"allowedTools": []},
+            }}))
+            .unwrap(),
+        )
+        .unwrap();
         let p = place(&state, &cj, &st);
-        let repo = [rw("db", "https://db.example.com/mcp", APP, "/w/app")];
-        apply_all(&p, SERVER, HELPER, &[], &repo, None).unwrap();
+        let notes_s = key(&notes);
+        let repo = [
+            rw(
+                "db",
+                "https://db.example.com/mcp/a",
+                "path__notes",
+                &notes_s,
+            ),
+            rw(
+                "db",
+                "https://db.example.com/mcp/b",
+                "path__notes__deep",
+                &deep,
+            ),
+            rw(
+                "db",
+                "https://db.example.com/mcp/c",
+                "path__.",
+                &key(&roots),
+            ),
+        ];
+        let a = apply_all(&p, SERVER, HELPER, &[], &repo, Agreed::default()).unwrap();
+        let mut got: Vec<&str> = a.projects.iter().map(|(p, _)| p.as_str()).collect();
+        got.sort();
+        let mut want = vec![a_b.as_str(), deep.as_str(), notes_s.as_str()];
+        let roots_s = key(&roots);
+        want.push(&roots_s);
+        want.sort();
+        assert_eq!(got, want, "not the repo inside, nor below the roots folder");
         let v = read(&cj);
-        assert!(is_broker_entry(
-            &v["projects"]["/w/app"]["mcpServers"]["db"]
-        ));
-        assert!(is_broker_entry(
-            &v["projects"]["/w/app/wt"]["mcpServers"]["db"]
-        ));
-        // The worktree is gone from Claude Code's list.
+        let url = |p: &str| v["projects"][p]["mcpServers"]["db"]["url"].clone();
+        assert_eq!(url(&a_b), url(&notes_s));
+        assert!(url(&deep).as_str().unwrap().ends_with("path__notes__deep"));
+        assert!(v["projects"][&inner].get("mcpServers").is_none());
+        assert!(v["projects"][&inner_x].get("mcpServers").is_none());
+        assert_eq!(
+            v["projects"][&notes_s],
+            json!({"mcpServers": {"db": v["projects"][&notes_s]["mcpServers"]["db"].clone()}}),
+            "made by the agent: Claude Code hadn't opened it"
+        );
+
+        // A project Claude Code dropped is forgotten.
         crate::claude_code::patch_json(&cj, |top| {
-            top["projects"]
-                .as_object_mut()
-                .unwrap()
-                .shift_remove("/w/app/wt");
+            top["projects"].as_object_mut().unwrap().shift_remove(&a_b);
             true
         })
         .unwrap();
-        let a = apply_all(&p, SERVER, HELPER, &[], &repo, None).unwrap();
-        assert_eq!(a.projects, vec![("/w/app".to_owned(), "db".to_owned())]);
-        assert!(a.projects_released.is_empty());
-        assert!(read(&cj)["projects"].get("/w/app/wt").is_none());
+        let a = apply_all(&p, SERVER, HELPER, &[], &repo, Agreed::default()).unwrap();
+        assert!(!a.projects.iter().any(|(p, _)| p == &a_b));
+        assert!(read(&cj)["projects"].get(&a_b).is_none());
+
+        // Signed out: the entries it made go, with the project entries it made; the others stay.
+        apply_all(&p, SERVER, HELPER, &[], &[], Agreed::default()).unwrap();
+        let v = read(&cj);
+        assert!(v["projects"].get(&notes_s).is_none(), "{v}");
+        assert!(v["projects"].get(&roots_s).is_none(), "{v}");
+        assert_eq!(v["projects"][&deep], json!({"allowedTools": []}));
+    }
+
+    /// A name given back in a project takes the fleet's agreed entry there when config sync
+    /// shares one, else what it held before.
+    #[test]
+    fn give_back_in_a_project_takes_the_agreed_entry() {
+        let d = tempfile::tempdir().unwrap();
+        let (cj, st, state) = (
+            d.path().join(".claude.json"),
+            d.path().join("settings.json"),
+            d.path().join("fleet"),
+        );
+        let mine = json!({"type": "http", "url": "https://db.example.com/mcp", "timeout": 9});
+        std::fs::write(
+            &cj,
+            serde_json::to_vec(&json!({"projects": {
+                "/w/app": {"mcpServers": {"db": mine}},
+                "/w/other": {"mcpServers": {"db": mine}},
+            }}))
+            .unwrap(),
+        )
+        .unwrap();
+        let p = place(&state, &cj, &st);
+        let repo = [
+            rw("db", "https://db.example.com/mcp", APP, "/w/app"),
+            rw("db", "https://db.example.com/mcp", OTHER, "/w/other"),
+        ];
+        apply_all(&p, SERVER, HELPER, &[], &repo, Agreed::default()).unwrap();
+        let theirs = json!({"type": "http", "url": "https://db.example.com/mcp/v2"});
+        let lookup = |path: &str| {
+            (path == "/w/app").then(|| {
+                let mut m = Map::new();
+                m.insert("db".into(), theirs.clone());
+                m
+            })
+        };
+        apply_all(
+            &p,
+            SERVER,
+            HELPER,
+            &[],
+            &[],
+            Agreed {
+                user: None,
+                projects: Some(&lookup),
+            },
+        )
+        .unwrap();
+        let v = read(&cj);
+        let back = &v["projects"]["/w/app"]["mcpServers"]["db"];
+        assert_eq!(back["url"], "https://db.example.com/mcp/v2", "{v}");
+        assert_eq!(back["timeout"], 9, "this machine's own field kept");
+        assert_eq!(v["projects"]["/w/other"]["mcpServers"]["db"], mine);
+    }
+
+    /// Where Claude Code keys a checkout's local scope: its main worktree's root, physical.
+    #[test]
+    fn the_local_scope_root_is_the_main_checkouts_physical_root() {
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let app = base.join("App");
+        std::fs::create_dir_all(app.join("sub")).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{o:?}");
+        };
+        git(&app, &["init", "-q"]);
+        git(&app, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        git(&app, &["worktree", "add", "-q", "../wt"]);
+        std::os::unix::fs::symlink(&app, base.join("link")).unwrap();
+        let k = "git__github.com__acme__app";
+        assert_eq!(local_scope_root(&app, k), Some(app.clone()));
+        assert_eq!(local_scope_root(&base.join("wt"), k), Some(app.clone()));
+        assert_eq!(local_scope_root(&app.join("sub"), k), Some(app.clone()));
+        assert_eq!(local_scope_root(&base.join("link"), k), Some(app.clone()));
+        // A plain folder: itself; inside a repo, none (it would bind the whole repo).
+        std::fs::create_dir(base.join("notes")).unwrap();
+        assert_eq!(
+            local_scope_root(&base.join("notes"), "path__notes"),
+            Some(base.join("notes"))
+        );
+        assert_eq!(local_scope_root(&app.join("sub"), "path__App__sub"), None);
+        assert_eq!(local_scope_root(&base.join("gone"), k), None);
     }
 
     #[test]
@@ -1743,7 +2048,7 @@ mod tests {
             APP,
             "/w/app",
         )];
-        apply_all(&p, SERVER, HELPER, &user, &repo, None).unwrap();
+        apply_all(&p, SERVER, HELPER, &user, &repo, Agreed::default()).unwrap();
         // The plain `apply` (an older caller, uninstall) gives the repo-bound one back.
         let a = apply(&p, SERVER, HELPER, &user, None).unwrap();
         assert_eq!(a.names, vec!["linear"]);
@@ -1845,13 +2150,13 @@ mod tests {
         let pool = pool_entry(SERVER, HELPER);
         // No temp file can be made beside .claude.json: the writes fail after the pre-save.
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let r = apply_all(&p, SERVER, HELPER, &[], &repo, None);
+        let r = apply_all(&p, SERVER, HELPER, &[], &repo, Agreed::default());
         let rp = apply_pool(&p, Some(pool.clone()), None);
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
         if r.is_ok() || rp.is_ok() {
             return; // running as root: permissions don't stop the write
         }
-        let a = apply_all(&p, SERVER, HELPER, &[], &repo, None).unwrap();
+        let a = apply_all(&p, SERVER, HELPER, &[], &repo, Agreed::default()).unwrap();
         assert!(a.projects_released.is_empty(), "{a:?}");
         assert!(is_broker_entry(
             &read(&cj)["projects"]["/w/app"]["mcpServers"]["sentry"]
@@ -1860,7 +2165,7 @@ mod tests {
         assert!(!s.released);
         assert_eq!(read(&cj)["mcpServers"]["pooltime"], pool);
         // And the owner's entry is still what giving it back restores.
-        apply_all(&p, SERVER, HELPER, &[], &[], None).unwrap();
+        apply_all(&p, SERVER, HELPER, &[], &[], Agreed::default()).unwrap();
         assert_eq!(
             read(&cj)["projects"]["/w/app"]["mcpServers"]["sentry"],
             mine

@@ -510,7 +510,7 @@ fn the_script_starts_with_its_settings_quoted() {
         ..Default::default()
     };
     let s = script(NAME, "<join code>", &o, &Render::default(), None);
-    let head: Vec<&str> = s.lines().take(20).collect();
+    let head: Vec<&str> = s.lines().take(21).collect();
     assert_eq!(
         head.join("\n"),
         r#"#!/bin/sh
@@ -526,6 +526,7 @@ P_GUI='1'
 P_SSH='me@mini-1.example.lan'
 P_SHARE='1'
 P_SECRETS='claude-personal'
+P_OFF=''
 P_REPOS='app https://github.com/example/app.git
 web https://github.com/example/web.git'
 P_FORMULA='chrisjenx/tap/pooltime'
@@ -1205,6 +1206,11 @@ fn sync_and_secrets_can_be_left_off() {
     assert!(off.sync_summary().contains("leaves secrets delivery off"));
     let s = script(NAME, &code(), &off, &Render::default(), None);
     assert!(s.contains("P_SHARE='0'\n") && s.contains("P_SECRETS=''\n"));
+    assert!(s.contains("P_OFF='share secrets'\n"), "{s}");
+    let (status, out) = sb.run(&off);
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
+    assert!(out.contains("config sync left off (as asked)"), "{out}");
 
     // Or on the machine, before `sh`.
     let sb = Sandbox::new("Darwin");
@@ -1221,13 +1227,60 @@ fn sync_and_secrets_can_be_left_off() {
     assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
     let left = &out[out.find("Left for you").expect(&out)..];
     assert!(
-        left.contains("config sync is off (POOLTIME_SETUP_NO_SHARE=1)"),
+        left.contains("config sync is off: ") && left.contains("agent share --server --join"),
         "{left}"
     );
     assert!(
         left.contains("pooltime agent share --secrets-profile claude-personal"),
         "{left}"
     );
+
+    // The opt-out is kept: running setup again without the variables doesn't turn them on.
+    sb.clear_log();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
+    assert!(out.contains("config sync is off here"), "{out}");
+    assert!(out.contains("secrets delivery is off here"), "{out}");
+}
+
+/// Sync turned off on the machine after setup turned it on stays off when setup runs again.
+#[test]
+fn a_rerun_never_undoes_turning_sync_off_on_the_machine() {
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    sb.flag("share");
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent share --server --join"), 1);
+    // `agent share --off`, `agent share --secrets-profile ""`.
+    let cfg = sb.home.join(".pooltime/fleet/agent.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("server = true", "server = false").replace(
+            "secrets_profile = \"claude-personal\"",
+            "secrets_profile = \"\"",
+        ),
+    )
+    .unwrap();
+    sb.clear_log();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
+    assert!(out.contains("config sync is off here"), "{out}");
+    assert!(out.contains("secrets delivery is off here"), "{out}");
+
+    // An older pooltime that couldn't turn it on records nothing: the next run (updated) does.
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    let (status, _) = sb.run(&opts());
+    assert_eq!(status, 0);
+    sb.flag("share");
+    sb.clear_log();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent share --server --join"), 1, "{out}");
 }
 
 #[test]

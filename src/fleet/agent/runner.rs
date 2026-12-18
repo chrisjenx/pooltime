@@ -873,12 +873,20 @@ async fn deliver_broker(
     );
     let folders = (!bound.is_empty()).then(|| cfg.sync_folders());
     let r = tokio::task::spawn_blocking(move || {
-        // This machine's checkouts of each repo a sign-in is bound to, by config sync's key.
+        // This machine's checkouts of each repo a sign-in is bound to, by config sync's key,
+        // each where Claude Code keys its local scope (a git checkout's main worktree root).
         let mut checkouts: HashMap<String, Vec<PathBuf>> = HashMap::new();
         if let Some((folders, roots)) = &folders {
             for f in folders {
-                if let Some(k) = super::sync::repo_key(f, roots) {
-                    checkouts.entry(k).or_default().push(f.clone());
+                let Some(k) = super::sync::repo_key(f, roots) else {
+                    continue;
+                };
+                let Some(root) = super::mcp::local_scope_root(f, &k) else {
+                    continue;
+                };
+                let list = checkouts.entry(k).or_default();
+                if !list.contains(&root) {
+                    list.push(root);
                 }
             }
         }
@@ -907,7 +915,11 @@ async fn deliver_broker(
             &helper,
             &wanted,
             &repo_wanted,
-            agreed.as_ref(),
+            // Project entries' agreed copies: wired once config sync shares them.
+            super::mcp::Agreed {
+                user: agreed.as_ref(),
+                projects: None,
+            },
         );
         // A newly brokered URL no installed plugin uses: its deny entry may miss the server meant.
         if let Ok(a) = &r {

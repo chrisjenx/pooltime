@@ -1655,6 +1655,7 @@ async fn an_admin_reaches_the_pools_status_and_sign_in_through_the_fleet() {
         booted.app.mgmt_key.clone(),
         booted.addr.port(),
         Some(booted.app.mcp_key.clone()),
+        false,
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!(
@@ -1724,6 +1725,7 @@ async fn a_machine_reaches_the_pools_mcp_through_the_fleet() {
         booted.app.mgmt_key.clone(),
         booted.addr.port(),
         Some(booted.app.mcp_key.clone()),
+        false,
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!(
@@ -1778,6 +1780,46 @@ async fn a_machine_reaches_the_pools_mcp_through_the_fleet() {
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert!(tools.contains(&"pool_health"), "{tools:?}");
+    assert!(tools.contains(&"usage_by_project"), "{tools:?}");
+    // Read-only by default; start_relogin never (its callback is the pool host's loopback).
+    assert!(!tools.contains(&"set_weight"), "{tools:?}");
+    assert!(!tools.contains(&"start_relogin"), "{tools:?}");
+    for name in ["set_weight", "start_relogin", "a_later_tool"] {
+        let r = call(
+            Some(mini.clone()),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                   "params": {"name": name, "arguments": {}}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["id"], 7, "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("isn't available through the fleet server"),
+            "{v}"
+        );
+    }
+    let r = call(
+        Some(mini.clone()),
+        json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+               "params": {"name": "pool_health", "arguments": {}}}),
+    )
+    .await
+    .unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert!(v["result"]["content"].is_array(), "{v}");
+    let r = call(
+        Some(mini.clone()),
+        json!([{"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": {"name": "set_weight"}}]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 400, "no batches");
     let list = http
         .get(format!("{base}/fleet/v1/mcp-broker"))
         .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
@@ -1907,6 +1949,7 @@ async fn an_admin_streams_chat_through_the_pool_passthrough() {
         booted.app.mgmt_key.clone(),
         booted.addr.port(),
         Some(booted.app.mcp_key.clone()),
+        false,
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!(

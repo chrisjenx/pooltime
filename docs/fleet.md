@@ -106,7 +106,8 @@ views attach with the machine's own `user@hostname`, and `add-machine` warns). O
 isn't `--role light` the script also turns [config sync through the fleet server](#through-the-fleet-server)
 on as a joining machine and has the server's [secrets](#secrets-for-mcp-servers) put into the
 profile it set up; `--no-share` and `--no-secrets` leave either off, and `add-machine` says which
-the script will do. Only an unused,
+the script will do. Each is decided once per machine: running the script again never turns on
+what was left off then or turned off since (`agent share --off`). Only an unused,
 unexpired machine code opens that URL; fetching does not use it up, and anything else gets a bare 404.
 `DELETE` on `/fleet/v1/join/<secret>` drops an unused machine code by its secret (the script does
 that when its machine has joined already under that name).
@@ -1979,19 +1980,28 @@ pooltime server mcp logout sentry --repo git__github.com__acme__app
   `pooltime agent mcp login NAME --repo …` signs a machine's one in again, as above.
 - **On each machine** the agent finds that repo among its checkouts (the same matching as
   [project memory](#through-the-fleet-server): its repos, its repo roots' folders, by origin URL)
-  and writes the entry into the profile's `.claude.json` under `projects[<checkout>].mcpServers`,
-  Claude Code's *local* scope for that folder, which outranks project (`.mcp.json`) and user scope
-  for the same name. It goes into the checkout's own path and into every folder below it Claude
-  Code already knows (worktrees under it, subfolders a session started in), so a new worktree gets
-  it on the next pass after Claude Code first opens there. The URL is
+  and writes the entry into the profile's `.claude.json` under `projects[<key>].mcpServers`,
+  Claude Code's *local* scope, which outranks project (`.mcp.json`) and user scope for the same
+  name. Claude Code keys (and trusts) a git checkout's local scope by its main worktree's root
+  only: a session in a linked worktree or a subfolder uses that key too, and a key for the
+  worktree's or subfolder's own path is never read. So the entry goes into that one key, as a
+  physical path (symlinks resolved, case as on disk). Outside git the key is the session's
+  folder exactly, so a sign-in bound to a plain folder (`path__…`) also goes into the folders
+  below it Claude Code already knows, except those in a git repo of their own; one bound to the
+  repo roots folder itself (`path__.`) only into that folder. Where two plain-folder sign-ins of
+  one name reach a folder, the one bound deepest wins. The URL is
   `/fleet/v1/mcp/<profile>/<name>/repo/<key>`.
 - Everything about the user-wide entries holds per checkout: what it held before is given back,
   an edit by hand releases the name there, a `.claude.json` that doesn't parse skips the pass, and
-  a project Claude Code forgot is forgotten. Claude Code runs a local-scope `headersHelper` only in
-  a folder whose trust prompt was accepted (`pooltime agent trust`).
+  a project Claude Code forgot is forgotten. A `projects` entry (or its `mcpServers`) the agent had
+  to make, for a checkout Claude Code hasn't opened yet, goes again with the last entry. Claude
+  Code lists a local-scope server in a folder whose trust prompt nobody accepted, but never runs
+  its `headersHelper` there: trust the repo (`pooltime agent trust`).
 - The upstream URL is denied in `settings.json` as for user-wide entries, which applies to the
-  whole machine: a `.mcp.json` in another repo naming the same URL is blocked too (Claude Code
-  checks the deny list before loading any server, from every scope). Give that repo its own
+  whole machine: a `.mcp.json` in another repo naming the same URL is dropped without a word
+  (Claude Code checks the deny list before loading any server, from every scope), while a
+  local-scope entry of the same name at another URL connects. `pooltime agent doctor` names the
+  `.mcp.json` servers of this machine's repos that the deny drops. Give that repo its own
   sign-in, or don't broker that server.
 - Per-repo entries are machine-local: config sync never shares a repo's `.claude.json` entries.
   Agents older than this release don't ask for per-repo sign-ins, so they never get one.
@@ -2018,15 +2028,25 @@ entry pointing there, with the same `headersHelper` as brokered servers:
   no pool (a standalone `pooltime server run`), when it is turned off there
   (`[fleet] pool_mcp = false` in the pool's `config.toml`), or when the fleet server is pinned
   (Claude Code needs system trust, as above).
-- Its tools act on the fleet server's pool: `set_weight` and `start_relogin` included.
+- **Which tools.** Machines get the read-only tools by default (`[fleet] pool_mcp = "read"`):
+  `pool_health`, `pool_usage`, `usage_by_project`, `recent_errors`, `explain_request` and
+  `explain_routing`. `pool_mcp = "full"` adds `set_weight`, which steers the pool's routing for
+  everyone. `start_relogin` is never offered: its sign-in comes back to the pool host's
+  loopback, which no other machine's browser reaches. The fleet server filters `tools/list` and
+  refuses any other `tools/call`; a tool added to the pool later stays off until it is allowed.
+- The read tools show the whole pool: `usage_by_project` and `recent_errors` include every
+  machine's projects and failed requests. That is the owner's own fleet; set `pool_mcp = false`
+  where machines shouldn't see each other's.
 
 #### MCP servers kept on one machine
 
-An MCP server whose entry holds a literal credential (see [Through the fleet server](#through-the-fleet-server))
-stays on its machine. `pooltime agent mcp list` and `agent doctor` name them (only the name, and
-the project for a local-scope one) with the fix: write the value as `${VAR}` in the entry and set
-it once with `pooltime server secret set VAR` on the fleet server; then the entry is shared like
-any other.
+A user-scope MCP server whose entry holds a literal credential (see
+[Through the fleet server](#through-the-fleet-server)) stays on its machine.
+`pooltime agent mcp list` and `agent doctor` name them (only the name) with the fix: write the
+value as `${VAR}` in the entry and set it once with `pooltime server secret set VAR` on the fleet
+server; then the entry is shared like any other. Project (local-scope) entries with a credential
+are named too, with their project, but get no fix: config sync doesn't share a project's local
+scope.
 
 #### Signing each machine in
 

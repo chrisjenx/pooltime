@@ -491,6 +491,11 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
                  DROP TABLE mcp_grants;
                  ALTER TABLE mcp_grants_new RENAME TO mcp_grants;",
             )?;
+            // A restart's overlap: the old process, still running, saves with its own key and
+            // now fails until it exits (its sign-ins and refreshes in that window are lost).
+            tracing::warn!(
+                "mcp.db upgraded for per-repo sign-ins: a pooltime from before that is still running (a restart's overlap) can't save MCP sign-ins or refreshed tokens into it until it exits; sign in again if one fails meanwhile"
+            );
         }
         Ok(())
     };

@@ -354,12 +354,19 @@ What changed:
   (server or folder) or already taking secrets into a profile is left alone; an older pooltime
   without those flags is told what to run. `--no-share` / `--no-secrets` on `add-machine` and
   `fleet onboard`, or `POOLTIME_SETUP_NO_SHARE=1` / `POOLTIME_SETUP_NO_SECRETS=1`, opt out.
+  Each is decided once per machine: once the script has turned it on, found it set or been told
+  to leave it off, a marker beside `agent.toml` (`setup-share.done`, `setup-secrets.done`)
+  records that and later runs only report, so neither an opt-out nor `agent share --off` since
+  is undone. A run that couldn't turn it on (an older pooltime, a failure) records nothing.
   `agent doctor` warns on a non-light machine with sync or secrets off.
 - **Held-local entries.** `agent mcp list` and `agent doctor` name the MCP entries kept on this
   machine because they hold a literal credential (names and project only, never values), with
   the fix: a `${VAR}` reference and `pooltime server secret set VAR`.
 - **Broker entries per repo** (`projects[<path>].mcpServers`) are machine-local through the same
-  `is_broker_entry` rule as user-scope broker entries.
+  `is_broker_entry` rule as user-scope broker entries. When project entries sync, the agent's
+  give-back should take the agreed project entry: `agent::mcp::Agreed::projects` is the hook.
+- **Held-local listing** names project entries with a credential without the `${VAR}` advice,
+  until a project's local scope syncs.
 
 ## Testing
 

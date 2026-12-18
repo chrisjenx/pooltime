@@ -54,7 +54,9 @@ same on macOS and Linux and safe to re-run. It:
    put into that profile (`pooltime agent share --secrets-profile <profile id>`). A machine already
    syncing, through the server or a folder, or already taking secrets into a profile, is left as it
    is. `--no-share` / `--no-secrets` on `add-machine` or `fleet onboard` (or the variables below)
-   leave either off;
+   leave either off. Each is decided once per machine (a marker beside `agent.toml` records it):
+   running the script again never turns on what was left off, or turned off since; only when it
+   couldn't (an older pooltime, a failure) does a later run try again;
 5. installs the service (a LaunchDaemon on macOS, `--gui` for a LaunchAgent in the login session;
    a systemd user unit on Linux). Before anything runs as root it says what will be installed and
    asks `Go ahead? [y/N]` on the terminal (`/dev/tty`), and `sudo` asks for the password there.

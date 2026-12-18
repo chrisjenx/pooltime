@@ -5,7 +5,8 @@
 //!   `Authorization` is dropped and the broker's own access token sent upstream.
 //!   `/fleet/v1/mcp/{profile}/{name}/repo/{repo}` is the same for a sign-in bound to one repo.
 //! - `/fleet/v1/pool-mcp`: the pool's own MCP (`pool_health`, …), when this server runs inside
-//!   the pool, called in-process with the pool's MCP token. Machine tokens only.
+//!   the pool, called in-process with the pool's MCP token. Machine tokens only, and only the
+//!   tools [`pool_tool_allowed`] lets through (`tools/list` filtered, `tools/call` refused).
 //! - `GET /fleet/v1/mcp-callback`: where the browser comes back after a sign-in (no token, no
 //!   protocol header: a browser). Takes only a `state` it issued, once.
 //! - `/fleet/v1/mcp-broker…`: list, start a sign-in, sign out (protocol header, machine or admin
@@ -479,6 +480,55 @@ async fn proxy_to(
 /// `/fleet/v1/pool-mcp`: a machine's call to the pool's own MCP, made in-process on the pool's
 /// router with its MCP token (never the management key) and the `Host` its guard expects. Only
 /// the MCP request headers go in and only the MCP response headers come back.
+/// The pool's read-only MCP tools: what machines reach by default (`[fleet] pool_mcp = "read"`).
+/// `usage_by_project` and `recent_errors` show every machine's projects and failed requests:
+/// fine within one owner's fleet, and documented.
+pub const POOL_MCP_READ: &[&str] = &[
+    "pool_health",
+    "pool_usage",
+    "usage_by_project",
+    "recent_errors",
+    "explain_request",
+    "explain_routing",
+];
+
+/// Whether machines may call the pool's MCP tool `name` (`full`: `[fleet] pool_mcp = "full"`).
+/// An allow-list, so a tool added later stays off until it is put here. `start_relogin` never:
+/// its sign-in comes back to the pool host's loopback, which no machine's browser reaches.
+pub fn pool_tool_allowed(name: &str, full: bool) -> bool {
+    POOL_MCP_READ.contains(&name) || (full && name == "set_weight")
+}
+
+/// A JSON-RPC error answer for a pool tool machines may not call.
+fn pool_tool_refused(id: serde_json::Value, name: &str) -> Response {
+    let message = if name == "start_relogin" {
+        format!("{name} isn't available through the fleet server: its sign-in comes back to the pool's own machine; run it there")
+    } else {
+        format!("{name} isn't available through the fleet server ([fleet] pool_mcp on the pool)")
+    };
+    Json(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": -32602, "message": message},
+    }))
+    .into_response()
+}
+
+/// `tools/list`'s answer with only the tools machines may call.
+fn filter_pool_tools(body: &[u8], full: bool) -> Option<Vec<u8>> {
+    let mut v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let tools = v.get_mut("result")?.get_mut("tools")?.as_array_mut()?;
+    tools.retain(|t| {
+        t.get("name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|n| pool_tool_allowed(n, full))
+    });
+    serde_json::to_vec(&v).ok()
+}
+
+/// The largest `tools/list` answer filtered (the pool's is a few KiB).
+const POOL_LIST_LIMIT: usize = 1 << 20;
+
 async fn pool_mcp(
     State(state): State<Shared>,
     method: Method,
@@ -494,6 +544,35 @@ async fn pool_mcp(
         )
     })?;
     let key = pool.mcp_key.as_deref().unwrap_or_default();
+    // The pool's MCP is one JSON-RPC message per POST. The message as parsed here is what is
+    // passed on, so the pool sees the very tool name checked; anything that isn't one JSON
+    // object goes on unparsed for the pool to refuse.
+    let mut list = false;
+    let body = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(serde_json::Value::Object(m)) => {
+            let method = m.get("method").and_then(serde_json::Value::as_str);
+            if method == Some("tools/call") {
+                let name = m
+                    .get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if !pool_tool_allowed(name, pool.mcp_full) {
+                    let id = m.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    return Ok(pool_tool_refused(id, name));
+                }
+            }
+            list = method == Some("tools/list");
+            Bytes::from(serde_json::to_vec(&m).map_err(|e| internal(e.into()))?)
+        }
+        Ok(serde_json::Value::Array(_)) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "one JSON-RPC message per request",
+            ))
+        }
+        _ => body,
+    };
     let bad = |_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "bad pool address or key");
     let mut req = axum::http::Request::builder()
         .method(method)
@@ -520,6 +599,20 @@ async fn pool_mcp(
             out = out.header(*h, v);
         }
     }
+    if list && resp.status() == StatusCode::OK {
+        let full = pool.mcp_full;
+        let bytes = axum::body::to_bytes(resp.into_body(), POOL_LIST_LIMIT)
+            .await
+            .map_err(|_| {
+                ApiError::new(StatusCode::BAD_GATEWAY, "the pool's tool list is too big")
+            })?;
+        let filtered = filter_pool_tools(&bytes, full).ok_or_else(|| {
+            ApiError::new(StatusCode::BAD_GATEWAY, "the pool's tool list didn't parse")
+        })?;
+        return out
+            .body(Body::from(filtered))
+            .map_err(|e| internal(e.into()));
+    }
     out.body(resp.into_body()).map_err(|e| internal(e.into()))
 }
 
@@ -543,4 +636,40 @@ fn token_error(name: &str, e: TokenError) -> ApiError {
 fn upstream_down(profile: &str, name: &str, why: &str) -> ApiError {
     tracing::warn!(profile = %profile, server = %name, error = %why, "mcp broker: upstream unreachable");
     ApiError::new(StatusCode::BAD_GATEWAY, format!("{name}: {why}"))
+}
+
+#[cfg(test)]
+mod pool_tool_tests {
+    use super::*;
+
+    #[test]
+    fn machines_get_the_read_only_tools_and_full_adds_only_set_weight() {
+        for t in POOL_MCP_READ {
+            assert!(pool_tool_allowed(t, false), "{t}");
+        }
+        assert!(!pool_tool_allowed("set_weight", false));
+        assert!(pool_tool_allowed("set_weight", true));
+        for full in [false, true] {
+            assert!(!pool_tool_allowed("start_relogin", full));
+            assert!(!pool_tool_allowed("a_tool_added_later", full));
+            assert!(!pool_tool_allowed("", full));
+        }
+        let list = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
+            {"name": "pool_health"}, {"name": "set_weight"}, {"name": "start_relogin"}, {"x": 1}
+        ]}});
+        let names = |full| {
+            let v: serde_json::Value = serde_json::from_slice(
+                &filter_pool_tools(list.to_string().as_bytes(), full).unwrap(),
+            )
+            .unwrap();
+            v["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(false), ["pool_health"]);
+        assert_eq!(names(true), ["pool_health", "set_weight"]);
+    }
 }
