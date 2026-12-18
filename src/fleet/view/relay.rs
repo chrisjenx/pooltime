@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::escapes::{early_query, pieces, reply_kind, whole_len, Queries, Replies};
+use super::links::{tail_len, Rewrite, Target};
 use crate::util::shell_quote;
 
 pub const DETACH_KEY: u8 = 0x1d;
@@ -170,27 +171,31 @@ pub fn ssh_target_ok(target: &str) -> bool {
 /// so opening a session skips the ssh handshake. Empty when the socket folder can't be made
 /// private, which falls back to a fresh connection each time.
 pub fn ssh_mux_opts() -> Vec<String> {
-    static OPTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    OPTS.get_or_init(|| {
-        // Short and fixed: a control socket's path must fit in 104 bytes.
-        let dir = PathBuf::from(format!("/tmp/pooltime-ssh-{}", crate::fsutil::uid()));
-        if !crate::fsutil::ensure_private_dir(&dir) {
-            return Vec::new();
-        }
-        // Keepalives: a connection lost to sleep or a network change is noticed in about
-        // 20 s, ending everything on it (spares included) instead of hanging for hours.
-        [
-            "ControlMaster=auto".to_string(),
-            format!("ControlPath={}/%C", dir.display()),
-            "ControlPersist=10m".into(),
-            "ServerAliveInterval=10".into(),
-            "ServerAliveCountMax=2".into(),
-        ]
-        .into_iter()
-        .flat_map(|o| ["-o".to_string(), o])
-        .collect()
-    })
-    .clone()
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    // Short and fixed: a control socket's path must fit in 104 bytes.
+    let dir =
+        DIR.get_or_init(|| PathBuf::from(format!("/tmp/pooltime-ssh-{}", crate::fsutil::uid())));
+    mux_opts_in(dir)
+}
+
+/// [`ssh_mux_opts`] with the sockets in `dir`, made again (private) when it is gone: the
+/// system's temp cleanup may remove it while a view runs.
+fn mux_opts_in(dir: &Path) -> Vec<String> {
+    if !crate::fsutil::ensure_private_dir(dir) {
+        return Vec::new();
+    }
+    // Keepalives: a connection lost to sleep or a network change is noticed in about
+    // 20 s, ending everything on it (spares included) instead of hanging for hours.
+    [
+        "ControlMaster=auto".to_string(),
+        format!("ControlPath={}/%C", dir.display()),
+        "ControlPersist=10m".into(),
+        "ServerAliveInterval=10".into(),
+        "ServerAliveCountMax=2".into(),
+    ]
+    .into_iter()
+    .flat_map(|o| ["-o".to_string(), o])
+    .collect()
 }
 
 /// Open the shared ssh connection to `target` in the background, so the first attach there is
@@ -742,13 +747,13 @@ fn wait_readable(fds: &mut [libc::pollfd], timeout_ms: i32) {
 /// Run `argv` in a fresh PTY, copying `input` to it and its output to `output` until the user
 /// detaches, `←` returns to agent view, or the child ends. `size_from` is the terminal whose size
 /// the PTY follows (re-read when `winch` is set). `links` is where a remote session's file paths
-/// point ([`super::links::rewrite`]).
+/// point ([`super::links::Rewrite`]).
 pub fn run_pty(
     argv: &[String],
     cwd: Option<&Path>,
     io: PtyIo,
     hold: bool,
-    links: Option<&str>,
+    links: Option<&Target>,
 ) -> io::Result<End> {
     let run = spawn_pty(argv, cwd, io.size_from.and_then(winsize))?;
     let hold = hold.then_some(Hold {
@@ -913,7 +918,7 @@ fn relay(
     run: Spawned,
     io: PtyIo,
     hold: Option<Hold>,
-    links: Option<&str>,
+    links: Option<&Target>,
     session: &str,
 ) -> io::Result<End> {
     let Spawned { master, mut child } = run;
@@ -1256,7 +1261,7 @@ fn pump(
     m: RawFd,
     io: PtyIo,
     hold: Option<Hold>,
-    links: Option<&str>,
+    links: Option<&Target>,
     screen: &mut vt100::Parser,
     mut keeper: Option<&mut Keeper>,
 ) -> io::Result<(End, bool)> {
@@ -1322,12 +1327,13 @@ fn pump(
         ];
         let busy = reveal.busy() || nudge.busy();
         let mut wait = if busy { 10 } else { 200 };
-        if let Some(due) = replies.due() {
+        for due in [replies.due(), out.word_due()].into_iter().flatten() {
             let ms = due.saturating_duration_since(Instant::now()).as_millis();
             wait = wait.min(ms.max(1) as i32);
         }
         wait_readable(&mut fds, wait);
         let now = Instant::now();
+        out.flush_word(Some(now))?;
         // An unfinished sequence typed in that waited long enough (a lone Esc) goes on.
         if let Some(keys) = replies.flush(now, &queries) {
             match gate.judge(&keys, waiting || out.waiting(), now) {
@@ -1615,36 +1621,59 @@ impl LeftWatch {
 /// a synchronized frame of ours is open, the child's own frame markers dropped (they would end
 /// ours early). Only whole escape sequences and UTF-8 characters are passed on: a read that
 /// ends inside one keeps that tail for the next, so a marker of ours always lands between
-/// two (inside one, the terminal would cut it short and print the rest as text).
-struct Shown<'a> {
+/// two (inside one, the terminal would cut it short and print the rest as text). With links,
+/// the word a read ends in is held back too, for [`WORD_WAIT`] at most, so a path cut by a read
+/// is linked whole.
+struct Shown {
     fd: RawFd,
     holding: bool,
     /// While the session is not shown yet: our frame's start and its output so far, written
     /// all at once when the first hold ends.
     pending: Option<Vec<u8>>,
-    /// An unfinished escape sequence or UTF-8 character held back from the last read.
+    /// An unfinished escape sequence or UTF-8 character held back from the last read, or the
+    /// word it ended in (see `word_since`).
     carry: Vec<u8>,
+    /// Since when `carry` is a word held back for the links.
+    word_since: Option<Instant>,
     cap: Capture,
-    links: Option<&'a str>,
+    links: Option<Rewrite>,
 }
 
-impl<'a> Shown<'a> {
+impl Shown {
     /// `hold`: the session is not shown until the first hold ends, then after these bytes.
-    fn new(fd: RawFd, hold: Option<&[u8]>, links: Option<&'a str>) -> Shown<'a> {
+    fn new(fd: RawFd, hold: Option<&[u8]>, links: Option<&Target>) -> Shown {
         Shown {
             fd,
             holding: hold.is_some(),
             pending: hold.map(|lead| [SYNC_BEGIN, lead].concat()),
             carry: Vec::new(),
+            word_since: None,
             cap: Capture::open(),
-            links,
+            links: links.cloned().map(Rewrite::new),
         }
     }
 
-    fn point(&self, b: &[u8]) -> Vec<u8> {
-        match self.links {
-            Some(base) => super::links::rewrite(b, base),
+    fn point(&mut self, b: &[u8]) -> Vec<u8> {
+        match self.links.as_mut() {
+            Some(r) => r.apply(b),
             None => b.to_vec(),
+        }
+    }
+
+    /// When a word held back must go out unfinished.
+    fn word_due(&self) -> Option<Instant> {
+        self.word_since.map(|t| t + WORD_WAIT)
+    }
+
+    /// Show a held-back word that no read finished in time (`now` none: whatever its age).
+    fn flush_word(&mut self, now: Option<Instant>) -> io::Result<()> {
+        match self.word_due() {
+            Some(due) if now.is_none_or(|now| now >= due) => {
+                self.word_since = None;
+                let word = std::mem::take(&mut self.carry);
+                self.show(word)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -1681,6 +1710,21 @@ impl<'a> Shown<'a> {
         if buf.len() - whole <= CARRY_MAX {
             self.carry = buf.split_off(whole);
         }
+        // A word still growing keeps the time it was first held: output that dribbles in
+        // without a space waits [`WORD_WAIT`] at most, not until it stops.
+        let held = self.word_since.take();
+        if self.carry.is_empty() && self.links.is_some() {
+            let word = tail_len(&buf);
+            if word > 0 {
+                let growing = held.is_some() && word == buf.len();
+                self.carry = buf.split_off(buf.len() - word);
+                self.word_since = Some(held.filter(|_| growing).unwrap_or_else(Instant::now));
+            }
+        }
+        self.show(buf)
+    }
+
+    fn show(&mut self, buf: Vec<u8>) -> io::Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
@@ -1716,8 +1760,17 @@ impl<'a> Shown<'a> {
     }
 }
 
+impl Drop for Shown {
+    /// However the relay ends (the child leaving, a detach, `←`), a word held back is shown.
+    fn drop(&mut self) {
+        let _ = self.flush_word(None);
+    }
+}
+
 /// Longest unfinished escape sequence [`Shown`] holds back for the next read.
 const CARRY_MAX: usize = 64 * 1024;
+/// Longest [`Shown`] holds back the word a read ended in, waiting for the rest of it.
+const WORD_WAIT: Duration = Duration::from_millis(15);
 
 /// Whether a synchronized frame was open and `until` no longer keeps it open; records the close.
 fn hold_ended(holding: &mut bool, until: Option<Instant>) -> bool {
@@ -1923,7 +1976,7 @@ pub fn settle_input() {
 pub fn attach(
     launch: Launch,
     session: &str,
-    links: Option<&str>,
+    links: Option<&Target>,
     mut interstitial: Option<Interstitial>,
 ) -> io::Result<End> {
     // SAFETY: plain termios/sigaction calls on fd 0 with zeroed, then filled, structs.
@@ -3008,6 +3061,116 @@ mod tests {
         let w = o.waiting(first + INTERSTITIAL_EVERY, Phase::Attaching);
         assert_eq!(w.since, INTERSTITIAL_AFTER + INTERSTITIAL_EVERY);
         assert_eq!(w.phase, Phase::Attaching);
+    }
+
+    /// A remote session's path cut by a read is linked whole: the word a read ends in waits for
+    /// the next read, or goes out as it is after [`WORD_WAIT`]. A local session's output (no
+    /// links) is never held back or changed.
+    #[test]
+    fn a_path_cut_between_reads_is_linked_whole() {
+        let p = pipe();
+        let target = Target {
+            base: Some("http://127.0.0.1:9/t/mini/s".into()),
+            cwd: "/Users/me/app".into(),
+        };
+        let mut out = Shown::new(p.w.as_raw_fd(), None, Some(&target));
+        out.pass(b"see /Users/me/no").unwrap();
+        assert!(out.word_due().is_some());
+        out.pass(b"tes.md and \x1b]8;id=1;docs/").unwrap();
+        out.pass(b"x.md\x07x\x1b]8;;\x07 then ").unwrap();
+        out.pass(b"to\x1b[3Gsummary.m").unwrap();
+        out.flush_word(Some(Instant::now())).unwrap();
+        assert!(out.word_due().is_some(), "not yet due");
+        out.flush_word(Some(Instant::now() + WORD_WAIT)).unwrap();
+        assert!(out.word_due().is_none());
+        drop(out);
+        drop(p.w);
+        assert_eq!(
+            String::from_utf8(read_all(p.r)).unwrap(),
+            "see \x1b]8;;http://127.0.0.1:9/t/mini/s/Users/me/notes.md\x1b\\/Users/me/notes.md\
+             \x1b]8;;\x1b\\ and \x1b]8;id=1;http://127.0.0.1:9/t/mini/s/Users/me/app/docs/x.md\x07x\
+             \x1b]8;;\x07 then to\x1b[3Gsummary.m"
+        );
+
+        let p = pipe();
+        let mut out = Shown::new(p.w.as_raw_fd(), None, None);
+        let raw = b"see /Users/me/no\x1b]8;;file:///Users/me/x.md\x1b\\x\x1b]8;;\x1b\\ docs/a.md";
+        out.pass(&raw[..16]).unwrap();
+        assert!(out.word_due().is_none(), "nothing held back without links");
+        out.pass(&raw[16..]).unwrap();
+        drop(out);
+        drop(p.w);
+        assert_eq!(
+            read_all(p.r),
+            raw.to_vec(),
+            "a local session's links stay as they are"
+        );
+    }
+
+    /// Output that dribbles in without a space is held [`WORD_WAIT`] from its first byte, not
+    /// from its latest.
+    #[test]
+    fn a_word_that_keeps_growing_is_not_held_longer() {
+        let p = pipe();
+        let target = Target {
+            base: Some("http://127.0.0.1:9/t/mini/s".into()),
+            cwd: "/Users/me/app".into(),
+        };
+        let mut out = Shown::new(p.w.as_raw_fd(), None, Some(&target));
+        out.pass(b"progress .").unwrap();
+        let first = out.word_due().unwrap();
+        out.pass(b"..").unwrap();
+        assert_eq!(out.word_due(), Some(first), "still growing: same deadline");
+        out.pass(b" a.b").unwrap();
+        assert!(out.word_due().unwrap() >= first, "a new word: held anew");
+        drop(out);
+        drop(p.w);
+        assert_eq!(
+            read_all(p.r),
+            b"progress ... a.b",
+            "the drop shows what was held"
+        );
+    }
+
+    /// End to end through a PTY: a path the child prints and then stops on is shown within a
+    /// moment, with nothing more from the child or the user.
+    #[test]
+    fn a_held_word_reaches_the_terminal_without_more_output() {
+        let target = Target {
+            base: Some("http://127.0.0.1:9/t/mini/s".into()),
+            cwd: "/Users/me/app".into(),
+        };
+        let script = "printf 'go\\n'; sleep 0.3; printf 'see /Users/x/no'; sleep 5";
+        let ((in_r, in_w), (out_r, out_w)) = (cloexec_pipe().unwrap(), cloexec_pipe().unwrap());
+        let (i, o) = (in_r.as_raw_fd(), out_w.as_raw_fd());
+        let h = std::thread::spawn(move || {
+            run_pty(&sh(script), None, plain_io(i, o), false, Some(&target))
+        });
+        read_until(out_r.as_raw_fd(), "go");
+        let t = Instant::now();
+        let got = read_until(out_r.as_raw_fd(), "/Users/x/no");
+        assert!(got.contains("see /Users/x/no"), "{got:?}");
+        let took = t.elapsed();
+        assert!(
+            took < Duration::from_millis(300) + Duration::from_millis(400),
+            "shown after {took:?}"
+        );
+        drop(in_w);
+        let _ = joined(h);
+    }
+
+    /// The ssh socket folder is made again when it disappears under a running view.
+    #[test]
+    fn the_ssh_socket_folder_is_made_again_when_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("mux");
+        let opts = mux_opts_in(&dir);
+        assert!(opts.contains(&format!("ControlPath={}/%C", dir.display())));
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(mux_opts_in(&dir), opts);
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
