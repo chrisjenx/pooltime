@@ -357,7 +357,8 @@ What changed:
   Each is decided once per machine: once the script has turned it on, found it set or been told
   to leave it off, a marker beside `agent.toml` (`setup-share.done`, `setup-secrets.done`)
   records that and later runs only report, so neither an opt-out nor `agent share --off` since
-  is undone. A run that couldn't turn it on (an older pooltime, a failure) records nothing.
+  is undone. A run that couldn't turn it on (an older pooltime, a failure) records nothing, and
+  the markers are cleared when the script finds no `agent.toml` (the machine joins afresh).
   `agent doctor` warns on a non-light machine with sync or secrets off.
 - **Held-local entries.** `agent mcp list` and `agent doctor` name the MCP entries kept on this
   machine because they hold a literal credential (names and project only, never values), with
