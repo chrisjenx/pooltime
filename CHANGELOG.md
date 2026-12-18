@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.16.0](https://github.com/chrisjenx/pooltime/compare/v1.15.0...v1.16.0) (2026-12-18)
+
+
+### Features
+
+* **fleet:** clean merged worktrees' build output, cap Xcode/Gradle/cargo caches, and clean up at once on low disk ([89d3410](https://github.com/chrisjenx/pooltime/commit/89d34104e9486108c1e1e4c80bf8fb680ad5fe2e))
+* **fleet:** load-aware placement by project weight, machine role, capacity and memory pressure, with the reason shown in the view and app ([89d3410](https://github.com/chrisjenx/pooltime/commit/89d34104e9486108c1e1e4c80bf8fb680ad5fe2e))
+* **fleet:** one-command SSH onboarding with a server-made setup script ([#120](https://github.com/chrisjenx/pooltime/issues/120)) ([90c1fe3](https://github.com/chrisjenx/pooltime/commit/90c1fe357952c53aebf69add6d4ddcaecaf9ce87))
+* **fleet:** suggested project weights from observed cost, with `pooltime server weights` and Apply in the app ([89d3410](https://github.com/chrisjenx/pooltime/commit/89d34104e9486108c1e1e4c80bf8fb680ad5fe2e))
+* **view:** start, reply to, peek at and stop sessions from the command line ([#121](https://github.com/chrisjenx/pooltime/issues/121)) ([674f846](https://github.com/chrisjenx/pooltime/commit/674f84600f42612c55916c1c36cc40ffbca8584d))
+
+
+### Bug Fixes
+
+* **assistant:** honest shadow figures, accurate needs-you, keyword screen at safe ([#125](https://github.com/chrisjenx/pooltime/issues/125)) ([c6b8fb8](https://github.com/chrisjenx/pooltime/commit/c6b8fb8f048d403781706c8aafc6e2b725a52027))
+* **fleet:** count a profile agent setup pointed at a pool as pooled ([#117](https://github.com/chrisjenx/pooltime/issues/117)) ([b0a7a84](https://github.com/chrisjenx/pooltime/commit/b0a7a842bcad9b25e2e290bbeeaf56a55ed0ca2c))
+* **fleet:** never copy credential keys into the share, whatever [share] machine_keys says ([#116](https://github.com/chrisjenx/pooltime/issues/116)) ([a2e8bc4](https://github.com/chrisjenx/pooltime/commit/a2e8bc4e0e4421b87365662af897f6d7e79f39f1))
+* **fleet:** say when a working session can't reach the model API ([#118](https://github.com/chrisjenx/pooltime/issues/118)) ([3decad6](https://github.com/chrisjenx/pooltime/commit/3decad6da679ca5a5a216f4d7020350f6038fdc6))
+* **fleet:** tidy rough edges found in an onboarding rehearsal ([#122](https://github.com/chrisjenx/pooltime/issues/122)) ([70b45e5](https://github.com/chrisjenx/pooltime/commit/70b45e5c042f6357d59235e9af23ade97666c0ea))
+* **view:** place a session elsewhere when the chosen machine lacks its repo, and flag an unserved profile before Enter ([#119](https://github.com/chrisjenx/pooltime/issues/119)) ([8dba84f](https://github.com/chrisjenx/pooltime/commit/8dba84ff6dceaa123c1b1909b6c8b41b7ca25aca))
+
 ## [1.15.0](https://github.com/chrisjenx/pooltime/compare/v1.14.0...v1.15.0) (2026-12-17)
 
 
