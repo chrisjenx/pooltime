@@ -7,7 +7,9 @@
 //! `pooltime open` prints `http://127.0.0.1:<port>/?k=<management key>`. A valid `k` is traded for
 //! the management session cookie ([`mgmt::session_cookie_header`], the same cookie
 //! `POST /api/v1/session` sets) with a `303` to `/`, so the key leaves the address bar and the
-//! history at once. Without a valid cookie (or bearer key) the page renders read-only: it shows
+//! history at once. For a pool on another machine `pooltime open` prints `/?code=<one-time
+//! unlock code>` instead (never the remote admin key in a URL): a live code
+//! ([`super::unlock`]) is traded the same way, and is used up by it. Without a valid cookie (or bearer key) the page renders read-only: it shows
 //! only what `GET /api/v1/status` already serves unauthenticated, plus a "paste key / run
 //! `pooltime open`" hint. An invalid `k` sets nothing and is not echoed. The page learns its mode
 //! from the server (`data-mode` on `<body>`), because the cookie is `HttpOnly`.
@@ -125,11 +127,18 @@ async fn index(
     query: Result<Query<HashMap<String, String>>, axum::extract::rejection::QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
-    let presented = query.ok().and_then(|Query(mut q)| q.remove("k"));
+    let (presented, code) = match query {
+        Ok(Query(mut q)) => (q.remove("k"), q.remove("code")),
+        Err(_) => (None, None),
+    };
     let key_ok = !app.mgmt_key.is_empty()
-        && presented
+        && (presented
             .as_deref()
-            .is_some_and(|k| keys_match(k, &app.mgmt_key));
+            .is_some_and(|k| keys_match(k, &app.mgmt_key))
+            // A one-time unlock code (`pooltime open` for a pool on another machine).
+            || code
+                .as_deref()
+                .is_some_and(|c| app.unlock.redeem(c, std::time::Instant::now())));
     let mut r = if key_ok {
         let mut r = StatusCode::SEE_OTHER.into_response();
         r.headers_mut()

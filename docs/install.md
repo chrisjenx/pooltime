@@ -220,6 +220,8 @@ Everything lives in `~/.pooltime` (override with `POOLTIME_HOME`), mode 0700:
 | `pooltime.db` | SQLite: journal, account timeline, usage history, alert de-dup |
 | `logs/` | `pooltime.log.<date>` JSON lines ([Retention](retention.md)) |
 | `run/` | `mgmt.key`, `mcp.key`, `status-cache.json`, per-profile snapshots in `profiles/`, `remote-profiles.json` and `remote-health.json` (profiles pointed at a pool on another machine, see [Profiles](profiles.md#switch-between-pools)) |
+| `remote-admin.toml` | on a pool other machines manage: the remote admin key and who may use it, 0600 (`pooltime remote-admin enable`, [Remote access](remote-access.md#manage-a-pool-on-another-machine)) |
+| `remote-pool.toml` | on a machine that manages a pool elsewhere: its URL and remote admin key, 0600 (`pooltime pool use-remote`) |
 | `transferred/<time>/` | accounts taken out of this pool by `accounts export --transfer`, until `accounts reclaim` or a later import ([Accounts](accounts.md#move-the-pool-to-a-new-machine)); unfinished exports leave `FILE.partial` next to the export, never a valid file |
 | `superseded/<time>/` | copies from `transferred/` that a newer import replaced with a working sign-in; never deleted by pooltime |
 

@@ -145,7 +145,7 @@ pub enum ChainLookup {
 
 /// Ask the running daemon for request `id`'s journal entry.
 pub async fn lookup(paths: &Paths, id: &str) -> anyhow::Result<ChainLookup> {
-    let Some(client) = client::find(paths).await? else {
+    let Some(client) = client::find_managed(paths).await? else {
         return Ok(ChainLookup::NoDaemon);
     };
     Ok(
@@ -268,6 +268,17 @@ fn log_lines(paths: &Paths, args: LogsArgs) -> anyhow::Result<i32> {
     let files = log_files(&paths.logs);
     if files.is_empty() && !args.follow {
         eprintln!("no log files yet in {}", paths.logs.display());
+        if let Some(url) = crate::remote_admin::load_client(paths)
+            .ok()
+            .flatten()
+            .map(|c| c.url)
+            .or_else(|| client::remote_pool_in_use(paths))
+        {
+            eprintln!(
+                "the pool runs at {url}: its logs are on that machine (`pooltime logs` there; \
+                 `pooltime logs --request ID` here reads its journal)"
+            );
+        }
         return Ok(0);
     }
     let mut tail: Option<Tail> = None;

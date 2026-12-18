@@ -589,6 +589,16 @@ async fn route_remote(
             "New Claude Code sessions use the remote pool; restart running ones. Back: \
              `pooltime connect --local <profile>` (this machine's pool) or `--direct` (own login)."
         );
+        let managed = crate::remote_admin::load_client(paths)
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.url == url);
+        if !managed {
+            println!(
+                "Accounts, sign-ins and the dashboard unlock are managed on that machine. {}",
+                client::setup_remote_hint(url)
+            );
+        }
     }
     Ok(code)
 }

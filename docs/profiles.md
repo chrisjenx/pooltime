@@ -95,6 +95,13 @@ pooltime connect --remote http://pool-host:3460 --dry-run --all
 Needs no pool on this machine. Sessions already running keep the settings they started with;
 restart them.
 
+The key `--remote` sends only buys inference. To manage that pool from this machine too
+(`pooltime status`, `pooltime accounts ...`, `pooltime unlock`, the dashboard), set up its remote
+admin key: `pooltime remote-admin enable` on the pool's machine, then here
+`ssh pool-host pooltime remote-admin key | pooltime pool use-remote http://pool-host:3460 --key-file -`
+([details](remote-access.md#manage-a-pool-on-another-machine)). `connect --remote` prints this
+when it is not set up yet.
+
 `--local` is a plain `connect` (it needs the pool here). It does not bring the MCP entry back
 unless you add `--mcp` (it says so). A plain `connect` or `disconnect` of a remote-pointed profile
 also forgets its remote record (`disconnect` restores the profile's own settings, like

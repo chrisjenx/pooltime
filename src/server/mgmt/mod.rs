@@ -12,6 +12,12 @@
 //! managing across browser restarts; `pooltime open` renews it. There is no CORS: a foreign page cannot
 //! read a response, and the Host/Origin guard refuses it before auth is even consulted.
 //!
+//! Wherever the key is accepted, the pool's remote admin key ([`crate::remote_admin`]) is too,
+//! when remote admin is on and the caller's address is in its `allow_from` ([`is_admin`]); it
+//! also passes the Host guard under any `Host` when no `Origin` is sent. It never opens a
+//! dashboard session by itself: `pooltime open` on the other machine mints a one-time code.
+//! `GET /api/v1/session` says whether the caller may manage (the CLI asks before prompting).
+//!
 //! The debugging views (`/requests`, `/timeline`, `/stats`, `/debug`) live in
 //! [`super::journal_api`], the weekly burn (`/analytics/burn`) and usage by project
 //! (`/analytics/projects`) in [`super::analytics_api`]; all need the key for reads too.
@@ -51,7 +57,7 @@ use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use super::auth::{bearer_of, keys_match};
+use super::auth::{bearer_of, keys_match, Peer};
 use super::journal_api;
 use super::router::{method_not_allowed, read_json_limited};
 use super::AppState;
@@ -158,19 +164,30 @@ pub(crate) fn authorized(h: &HeaderMap, key: &str) -> bool {
         .any(|(name, value)| name == SESSION_COOKIE && keys_match(value, &token))
 }
 
+/// Whether the request may manage the pool: [`authorized`] (this machine's key or a dashboard
+/// session), or the remote admin key from an allowed source ([`crate::remote_admin`]).
+pub(crate) fn is_admin(app: &AppState, h: &HeaderMap, peer: Peer) -> bool {
+    authorized(h, &app.mgmt_key) || super::auth::remote_admin(app, h, peer)
+}
+
+/// The 401 every management check answers.
+fn mgmt_required() -> Response {
+    anthropic_error(
+        401,
+        "authentication_error",
+        "pooltime: management key required (Authorization: Bearer <key> or a dashboard session)",
+    )
+}
+
 pub(super) async fn require_mgmt(
     State(app): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
-    if authorized(req.headers(), &app.mgmt_key) {
+    if is_admin(&app, req.headers(), Peer::of(req.extensions())) {
         next.run(req).await
     } else {
-        anthropic_error(
-            401,
-            "authentication_error",
-            "pooltime: management key required (Authorization: Bearer <key> or a dashboard session)",
-        )
+        mgmt_required()
     }
 }
 
@@ -189,7 +206,9 @@ pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         // The key is the credential here, so this one is not behind `require_mgmt`.
         .route(
             "/api/v1/session",
-            post(session).fallback(|| async { method_not_allowed("POST") }),
+            post(session)
+                .get(session_check)
+                .fallback(|| async { method_not_allowed("GET, POST") }),
         )
         .route("/api/v1/session/code", write(post(session_code), "POST"))
         .route("/api/v1/accounts", write(post(create_account), "POST"))
@@ -349,6 +368,23 @@ async fn session(State(app): State<Arc<AppState>>, headers: HeaderMap, body: Bod
         r.headers_mut().insert(SET_COOKIE, v);
     }
     r
+}
+
+/// `GET /api/v1/session`: whether the caller may manage the pool (200 `{"ok":true,"via"}`, `via`
+/// being `local` for this machine's key or a dashboard session and `remote` for the remote admin
+/// key), else the usual 401. The CLI asks this before it prompts for anything.
+async fn session_check(
+    State(app): State<Arc<AppState>>,
+    peer: Peer,
+    headers: HeaderMap,
+) -> Response {
+    if authorized(&headers, &app.mgmt_key) {
+        ok(json!({ "ok": true, "via": "local" }))
+    } else if super::auth::remote_admin(&app, &headers, peer) {
+        ok(json!({ "ok": true, "via": "remote" }))
+    } else {
+        mgmt_required()
+    }
 }
 
 /// `POST /api/v1/session/code` (key required): a one-time code that unlocks an open dashboard

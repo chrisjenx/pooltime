@@ -262,7 +262,17 @@ pub async fn run(paths: &Paths, cmd: AccountsCmd) -> anyhow::Result<i32> {
                 .name
                 .as_deref()
                 .context("an account name is required")?;
-            let c = client::find(paths).await?;
+            let c = client::find_managed(paths).await?;
+            if c.is_none() {
+                // Signing in here would make an account in a pool nothing here uses.
+                if let Some(url) = client::remote_pool_in_use(paths) {
+                    bail!(
+                        "not signing in here: no pool runs on this machine, and your Claude \
+                         Code profiles use the pool at {url}. {}",
+                        client::setup_remote_hint(&url)
+                    );
+                }
+            }
             let saved = login(paths, c.as_ref(), name, args.email.as_deref(), &args.signin).await?;
             Ok(if saved { 0 } else { 1 })
         }
@@ -277,6 +287,8 @@ pub async fn run(paths: &Paths, cmd: AccountsCmd) -> anyhow::Result<i32> {
         }
         AccountsCmd::Remove { name, yes } => {
             let c = client::require(paths).await?;
+            // Never ask a question whose answer the pool would then refuse.
+            c.check_manage().await?;
             if !yes
                 && !client::confirm(&format!(
                     "Remove account '{name}' and its saved credentials?"
@@ -396,12 +408,19 @@ fn save_codex_import(paths: &Paths, name: &str, imp: CodexAuthImport) -> anyhow:
     Ok(())
 }
 
-fn mode_of(flags: &SignInFlags) -> Mode {
-    flags.mode.unwrap_or(if client::headless() {
-        Mode::Paste
-    } else {
-        Mode::Callback
-    })
+/// The sign-in mode: `--mode`, else paste when headless or the pool is on another machine (its
+/// callback listener is on that machine's loopback, which this machine's browser cannot reach),
+/// else callback.
+fn mode_of(flags: &SignInFlags, remote: bool) -> anyhow::Result<Mode> {
+    match flags.mode {
+        Some(Mode::Callback) if remote => bail!(
+            "--mode callback cannot finish for a pool on another machine (its sign-in callback \
+             listens on that machine only); use --mode paste"
+        ),
+        Some(m) => Ok(m),
+        None if remote || client::headless() => Ok(Mode::Paste),
+        None => Ok(Mode::Callback),
+    }
 }
 
 fn signin_mode(m: Mode) -> SignInMode {
@@ -553,7 +572,7 @@ pub async fn login(
     flags: &SignInFlags,
 ) -> anyhow::Result<bool> {
     let account: AccountId = name.parse()?;
-    let mode = mode_of(flags);
+    let mode = mode_of(flags, client.is_some_and(Client::is_remote))?;
     match client {
         Some(c) => {
             let mut body = json!({
@@ -714,7 +733,7 @@ async fn spike_login_hint(paths: &Paths, hint: &str, flags: &SignInFlags) -> any
     registry.upsert(AccountMeta::new(id.clone(), ProviderId::Anthropic))?;
     let state = Arc::new(StateBook::load(Arc::new(Store::open(&sp.db)?))?);
     let flow = ClaudeSignIn::new(cfg.anthropic, registry, state, Arc::new(Upstream::new()));
-    let mode = mode_of(flags);
+    let mode = mode_of(flags, false)?;
     let pending = flow.start(&id, Some(hint), signin_mode(mode))?;
     println!("Spike: login_hint={hint} (nothing will be saved)");
     present(&pending.authorize_url, mode);

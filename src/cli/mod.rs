@@ -12,7 +12,9 @@ pub mod import;
 pub mod logs;
 pub mod models;
 pub mod open;
+pub mod overview;
 pub mod plugin;
+pub mod remote;
 pub mod server;
 pub mod service;
 pub mod setup;
@@ -147,6 +149,14 @@ pub enum Command {
     /// Install the latest release (Homebrew or the install script) and move the running service
     /// onto it without closing the port.
     Update(update::UpdateArgs),
+    /// On the pool's machine: let `pooltime` on other machines manage this pool (a remote admin
+    /// key, full admin).
+    #[command(subcommand)]
+    RemoteAdmin(remote::RemoteAdminCmd),
+    /// Which pool management commands act on: this machine's, or one on another machine
+    /// (`pool use-remote`).
+    #[command(subcommand)]
+    Pool(remote::PoolCmd),
 }
 
 /// `pooltime serve` flags. `--port`/`--host` override `config.toml` and `POOLTIME_PORT`/`POOLTIME_HOST`.
@@ -203,10 +213,16 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
             return Ok(e.exit_code());
         }
     };
-    let Some(command) = cli.command else {
-        return Ok(0);
-    };
     let paths = Paths::resolve();
+    let Some(command) = cli.command else {
+        // Bare `pooltime`: a short, bounded status (never hangs on an unreachable pool).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let code = rt.block_on(overview::run(&paths));
+        rt.shutdown_timeout(std::time::Duration::from_millis(100));
+        return code;
+    };
     // Runs on every status line refresh: no runtime, no network.
     if let Command::Statusline { wrap, probe_remote } = command {
         if probe_remote {
@@ -308,6 +324,8 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
             Command::Fleet(cmd) => fleet::run(&paths, cmd).await,
             Command::Update(args) => update::run(&paths, args).await,
             Command::Plugin(cmd) => plugin::run(&paths, cmd).await,
+            Command::RemoteAdmin(cmd) => remote::run_admin(&paths, cmd).await,
+            Command::Pool(cmd) => remote::run_pool(&paths, cmd).await,
             Command::Statusline { .. } => unreachable!("handled before the runtime starts"),
         }
     })

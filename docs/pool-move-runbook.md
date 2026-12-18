@@ -318,10 +318,24 @@ their own. New joins get their own proxy key; an existing machine gets one by jo
 
 ## After the move
 
-- `pooltime doctor` on the laptop now and then: it checks the remote pool and the key.
-- Re-logins happen on the host: `ssh pool-host`, `pooltime accounts login <name> --mode paste`.
-  The dashboard: `ssh -L 3460:127.0.0.1:3460 pool-host`, then `http://127.0.0.1:3460` (only while
-  the laptop's pool is stopped: the port must be 3460).
+- Plain `pooltime` on the laptop prints where the pool is, whether it is up, accounts ready,
+  alerts, where each profile points, and the fleet agent and view.
+- Manage the pool from the laptop (once): on the host `pooltime remote-admin enable`, then on the
+  laptop
+  `ssh pool-host pooltime remote-admin key | pooltime pool use-remote http://pool-host:3460 --key-file -`.
+  The key is full admin, separate from the proxy key the minis hold, and never shown on screen
+  ([details](remote-access.md#manage-a-pool-on-another-machine)). Then `pooltime status`,
+  `pooltime accounts login <name>` (paste mode), `pooltime accounts remove`/`set`,
+  `pooltime unlock` and `pooltime open` work from the laptop against the host's pool.
+- `pooltime doctor` on the laptop now and then: it checks the remote pool, each profile's key and
+  the remote admin key.
+- The dashboard: `ssh -N -L 3460:127.0.0.1:3460 pool-host` (or the temporary relay), then
+  `pooltime open` on the laptop (it opens `http://127.0.0.1:3460` with a one-time code), or open
+  it yourself and type the code from `pooltime unlock`. The dashboard does not answer at
+  `http://pool-host:3460/` (it only takes a loopback `Host`); the forwarded port must be free on
+  the laptop (no local pool on 3460).
+- Without remote admin, re-logins happen on the host: `ssh pool-host`,
+  `pooltime accounts login <name> --mode paste`.
 - Model pins on remote-pointed profiles: re-run `pooltime connect --remote URL <profile>` after a
   new Claude model ships.
 - Importing a newer export later moves any kept copy of the same account aside to

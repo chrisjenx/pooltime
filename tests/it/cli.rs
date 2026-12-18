@@ -867,3 +867,236 @@ fn installed_wrapper_finds_its_pool_without_pooltime_home() {
     let s: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
     assert_eq!(s["statusLine"], original);
 }
+
+/// Run `args` in `h` with `input` on stdin; (success, stdout, stderr).
+fn cli_with_input(h: &Home, args: &[&str], input: &str) -> (bool, String, String) {
+    let mut child = procs::spawn(
+        h.command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    // The command may exit before reading (that is the point of some tests).
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// A raw `GET path` to `port` with these headers; the status code.
+fn raw_get(port: u16, path: &str, headers: &[(&str, &str)]) -> u16 {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut req = format!("GET {path} HTTP/1.1\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).unwrap();
+    let mut buf = String::new();
+    let _ = s.read_to_string(&mut buf);
+    buf.split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The pool machine's remote admin key, through the pipe `remote-admin key` insists on.
+fn remote_admin_key(host: &Home) -> String {
+    let out = stdout_of(&host.cli(&["remote-admin", "key"]).success());
+    out.trim().to_string()
+}
+
+#[test]
+fn a_pool_on_another_machine_is_managed_with_its_remote_admin_key() {
+    let host = Home::new();
+    let _d = host.serve();
+    host.cli(&["accounts", "add", "alpha"]).success();
+    host.cli(&["accounts", "add", "beta"]).success();
+    let url = format!("http://127.0.0.1:{}", host.port);
+
+    // Off until enabled: `key` says so, and no key works.
+    host.cli(&["remote-admin", "key"])
+        .failure()
+        .stderr(predicate::str::contains("remote-admin enable"));
+    host.cli(&["remote-admin", "enable"])
+        .success()
+        .stdout(predicate::str::contains("FULL admin"));
+    let key = remote_admin_key(&host);
+    assert_eq!(key.len(), 64);
+    host.cli(&["remote-admin", "status"])
+        .success()
+        .stdout(predicate::str::contains("on, for private LAN"));
+
+    // The laptop: no pool of its own.
+    let laptop = Home::new();
+    let key_file = laptop.dir.path().join("key");
+    std::fs::write(&key_file, format!("{key}\n")).unwrap();
+    laptop
+        .cli(&["pool", "use-remote", &url, "--key-file", "/nonexistent"])
+        .failure();
+    std::fs::write(laptop.dir.path().join("bad"), "0".repeat(64)).unwrap();
+    laptop
+        .cli(&[
+            "pool",
+            "use-remote",
+            &url,
+            "--key-file",
+            laptop.dir.path().join("bad").to_str().unwrap(),
+        ])
+        .failure()
+        .stderr(predicate::str::contains(
+            "refused this machine's remote admin key",
+        ));
+    let (ok, out, err) = cli_with_input(
+        &laptop,
+        &["pool", "use-remote", &url, "--key-file", "-"],
+        &format!("{key}\n"),
+    );
+    assert!(ok, "{out}{err}");
+    assert!(!out.contains(&key) && !err.contains(&key), "never printed");
+    let saved = laptop.pt().join("remote-pool.toml");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&saved).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Management commands now go to the host's pool.
+    let out = stdout_of(&laptop.cli(&["accounts", "list"]).success());
+    assert!(out.contains("alpha") && out.contains("beta"), "{out}");
+    laptop
+        .cli(&["pool", "show"])
+        .success()
+        .stdout(predicate::str::contains(format!("the pool at {url}")));
+    let code = stdout_of(&laptop.cli(&["unlock"]).success());
+    assert_eq!(code.trim().len(), 9, "{code}");
+    // The dashboard trades a one-time code for its session, once.
+    let local_host = format!("127.0.0.1:{}", host.port);
+    let with_code = format!("/?code={}", code.trim());
+    assert_eq!(
+        raw_get(host.port, &with_code, &[("Host", &local_host)]),
+        303
+    );
+    assert_eq!(
+        raw_get(host.port, &with_code, &[("Host", &local_host)]),
+        200
+    );
+    // `open`: a code in the URL (never the key), and how to tunnel to the dashboard.
+    let a = laptop.cli(&["open"]).success();
+    let (out, err) = (
+        stdout_of(&a),
+        String::from_utf8_lossy(&a.get_output().stderr).into_owned(),
+    );
+    assert!(out.contains("/?code=") && !out.contains(&key), "{out}");
+    assert!(err.contains("ssh -N -L"), "{err}");
+    laptop
+        .cli(&["accounts", "set", "beta", "--weight", "2"])
+        .success();
+    laptop
+        .cli(&["accounts", "remove", "alpha", "--yes"])
+        .success()
+        .stdout(predicate::str::contains("removed account 'alpha'"));
+    assert!(!stdout_of(&host.cli(&["accounts", "list"]).success()).contains("alpha"));
+    let out = stdout_of(&laptop.cli(&[]).success());
+    assert!(
+        out.contains("managed from here (remote admin key)"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("{url} (another machine): up")),
+        "{out}"
+    );
+    assert!(out.contains("0 of 1 accounts ready"), "{out}");
+    assert!(out.contains("beta needs login"), "alerts: {out}");
+    assert!(out.contains("run `pooltime --help` for commands"), "{out}");
+
+    // The Host guard lets the key through under a foreign name, never a browser or no key.
+    let bearer = format!("Bearer {key}");
+    let session = "/api/v1/session";
+    assert_eq!(
+        raw_get(host.port, session, &[("Host", "pool-host:3460")]),
+        403
+    );
+    let named = [
+        ("Host", "pool-host:3460"),
+        ("Authorization", bearer.as_str()),
+    ];
+    assert_eq!(raw_get(host.port, session, &named), 200);
+    let browser = [
+        ("Host", "pool-host:3460"),
+        ("Authorization", bearer.as_str()),
+        ("Origin", "http://pool-host:3460"),
+    ];
+    assert_eq!(raw_get(host.port, session, &browser), 403);
+    assert_eq!(raw_get(host.port, "/", &named), 403, "not the dashboard");
+
+    // A rotated key: refused before any question, with the way to fix it.
+    host.cli(&["remote-admin", "enable", "--rotate"]).success();
+    let (ok, out, err) = cli_with_input(&laptop, &["accounts", "remove", "beta"], "y\n");
+    assert!(!ok);
+    assert!(!out.contains("Remove account"), "asked first: {out}");
+    assert!(
+        err.contains("refused this machine's remote admin key"),
+        "{err}"
+    );
+    assert!(err.contains("pooltime pool use-remote"), "{err}");
+    assert!(stdout_of(&host.cli(&["accounts", "list"]).success()).contains("beta"));
+
+    // Disabled: the key is not accepted at all, under any name.
+    let key2 = remote_admin_key(&host);
+    host.cli(&["remote-admin", "disable"]).success();
+    let named = [
+        ("Host", "pool-host:3460"),
+        ("Authorization", &*format!("Bearer {key2}")),
+    ];
+    assert_eq!(raw_get(host.port, session, &named), 403);
+    let loopback = [
+        ("Host", &*format!("127.0.0.1:{}", host.port)),
+        ("Authorization", &*format!("Bearer {key2}")),
+    ];
+    assert_eq!(raw_get(host.port, session, &loopback), 401);
+
+    laptop
+        .cli(&["pool", "forget-remote"])
+        .success()
+        .stdout(predicate::str::contains("forgot"));
+    assert!(!saved.exists());
+}
+
+/// The owner's report: through a relay (a pool answers here, but not this machine's), `accounts
+/// remove` asked "Remove account ...?" and only then failed. It must fail first, and say why.
+#[test]
+fn a_pool_that_refuses_this_machines_key_fails_before_any_question() {
+    let host = Home::new();
+    let _d = host.serve();
+    host.cli(&["accounts", "add", "alpha"]).success();
+    // The "laptop" probes the host's port (as through the relay) but has no key of its own.
+    let laptop = Home::new();
+    std::fs::write(
+        laptop.pt().join("config.toml"),
+        format!("port = {}\n", host.port),
+    )
+    .unwrap();
+    let (ok, out, err) = cli_with_input(&laptop, &["accounts", "remove", "alpha"], "y\n");
+    assert!(!ok);
+    assert!(!out.contains("Remove account"), "asked first: {out}");
+    assert!(err.contains("management key"), "{err}");
+    assert!(
+        err.contains("remote-admin enable"),
+        "says how to fix it: {err}"
+    );
+    assert!(
+        !err.contains("Authorization: Bearer"),
+        "not the raw 401: {err}"
+    );
+    assert!(stdout_of(&host.cli(&["accounts", "list"]).success()).contains("alpha"));
+    // A stale key too (a pool restarted elsewhere): still before the question.
+    std::fs::create_dir_all(laptop.pt().join("run")).unwrap();
+    std::fs::write(laptop.pt().join("run/mgmt.key"), "ab".repeat(32)).unwrap();
+    let (ok, out, _) = cli_with_input(&laptop, &["accounts", "remove", "alpha"], "y\n");
+    assert!(!ok && !out.contains("Remove account"), "{out}");
+}
