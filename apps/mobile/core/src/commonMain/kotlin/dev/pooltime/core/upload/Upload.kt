@@ -1,9 +1,10 @@
 package dev.pooltime.core.upload
 
-import dev.pooltime.core.drafts.Draft
 import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.drafts.DraftStore
-import dev.pooltime.core.drafts.insertOnOwnLine
+import dev.pooltime.core.drafts.withUpload
+import dev.pooltime.core.drafts.withUploadDone
+import dev.pooltime.core.drafts.withUploadFailed
 import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.proto.Capability
@@ -21,6 +22,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -28,7 +30,8 @@ import kotlinx.coroutines.withContext
  * Files (videos, say) uploaded from the phone to a session's folder on its machine, for Claude to
  * use with its tools (`docs/fleet.md`, Uploads). The file is read twice as a stream, never held in
  * memory: once to hash it, once to send it in the server's chunks. A dropped connection resumes
- * with the chunks the server lacks; the finished upload's path goes in the composer as a line.
+ * with the chunks the server lacks. Each upload is a tag in the composer's text (`[File #2: notes.pdf]`)
+ * from the moment it is picked; the finished upload's path goes in its place when the reply is sent.
  */
 
 /** The largest file uploaded: 100 MiB (the server and the machine refuse more too). */
@@ -67,16 +70,14 @@ interface UploadSource {
 /** An upload that can't go on (too big, refused, expired): [message] says why. */
 class UploadFailed(message: String) : Exception(message)
 
-enum class UploadPhase { Hashing, Uploading, Waiting, Finishing, Failed }
+enum class UploadPhase { Queued, Hashing, Uploading, Waiting, Finishing, Failed }
 
-/** The composer's upload chip. [fraction]: sent so far (0..1) when known. */
+/** How an upload under way (or one that failed) is doing, for its tag. [fraction]: sent so far (0..1) when known. */
 data class UploadUi(
     val name: String,
     val phase: UploadPhase,
     val fraction: Float? = null,
     val error: String? = null,
-    /** More files waiting after this one. */
-    val queued: Int = 0,
 )
 
 /** Whether a view may upload to sessions on [machine]: the machine and the server both take uploads. */
@@ -88,10 +89,6 @@ fun uploadTargets(snapshot: Snapshot?): List<dev.pooltime.core.proto.FleetSessio
     val snap = snapshot ?: return emptyList()
     return snap.sessions.filter { s -> canUpload(snap.machines.firstOrNull { it.name == s.machine }, snap) }
 }
-
-/** The line a finished upload puts in the composer: `Uploaded <path> (<mime>, <size>)`. */
-fun uploadedLine(path: String, mime: String, size: Long): String =
-    "Uploaded $path (${mime.ifBlank { DEFAULT_MIME }}, ${sizeLabel(size)})"
 
 /** Decimal units with one decimal: `512 bytes`, `4.2 KB`, `42.1 MB`. */
 fun sizeLabel(bytes: Long): String {
@@ -128,15 +125,22 @@ internal fun hashOf(source: UploadSource, max: Long): Pair<String, Long> {
 private fun tooBig(name: String, size: Long?, max: Long) =
     "$name is ${if (size != null) sizeLabel(size) else "over ${sizeLabel(max)}"}: files over ${max / (1024 * 1024)} MiB can't be uploaded."
 
-/** Where an upload goes from here: the open session screen's composer, or the session's draft. */
-fun interface UploadComposer {
-    /** Put [line] in on a line of its own at the cursor. */
-    fun insert(line: String)
+/** Where an upload's tag lives: the open session screen's composer, or the session's draft. */
+interface UploadComposer {
+    /** Put a tag for a new upload of [name] in at the cursor; the upload's id (its tag's number). */
+    fun add(name: String, mime: String, size: Long?): Int
+
+    /** Upload [id] is done: the file is at [path] (relative to the session's folder). */
+    fun done(id: Int, path: String, size: Long)
+
+    /** Upload [id] failed for [error]. */
+    fun failed(id: Int, error: String)
 }
 
 /**
  * One session's uploads, for the app's lifetime (in [Uploads]): leaving the screen (or the app)
- * neither stops an upload nor loses its line. One file goes at a time; more wait their turn.
+ * neither stops an upload nor loses its tag. One file goes at a time; more wait their turn, and a
+ * failed one does not hold up the rest.
  */
 class SessionUploads(
     val sessionId: String,
@@ -150,79 +154,129 @@ class SessionUploads(
     /** Show a chunk's progress while it goes, not only once it is in (off in tests: it runs on its own threads). */
     private val liveProgress: Boolean = true,
 ) {
-    private val _ui = MutableStateFlow<UploadUi?>(null)
-    val ui: StateFlow<UploadUi?> = _ui.asStateFlow()
+    private val _live = MutableStateFlow<Map<Int, UploadUi>>(emptyMap())
+
+    /** The uploads going or waiting, and those that failed this run (retryable), by id. */
+    val live: StateFlow<Map<Int, UploadUi>> = _live.asStateFlow()
 
     /** The open session screen's composer; null when the screen is gone (the draft is used). */
     var composer: UploadComposer? = null
 
-    private val queue = ArrayDeque<UploadSource>()
+    private class Pending(val id: Int, val source: UploadSource)
+
+    private val queue = ArrayDeque<Pending>()
+    private var current: Pending? = null
     private var job: Job? = null
     private var uploadId: String? = null
 
+    /** Failed uploads' files, for a retry. */
+    private val failedSources = HashMap<Int, UploadSource>()
+
     private val draft: UploadComposer? = drafts?.let { d ->
-        UploadComposer { line ->
-            val key = DraftKeys.session(sessionId)
-            val cur = d.load(key)
-            val put = insertOnOwnLine(cur.text, cur.selStart, cur.selEnd, line)
-            d.update(key, Draft(put.text, cur.images, put.cursor, put.cursor))
-            d.flush()
+        val key = DraftKeys.session(sessionId)
+        object : UploadComposer {
+            override fun add(name: String, mime: String, size: Long?): Int {
+                val (put, id) = d.load(key).withUpload(name, mime, size)
+                d.update(key, put)
+                d.flush()
+                return id
+            }
+
+            override fun done(id: Int, path: String, size: Long) {
+                d.update(key, d.load(key).withUploadDone(id, path, size))
+                d.flush()
+            }
+
+            override fun failed(id: Int, error: String) {
+                d.update(key, d.load(key).withUploadFailed(id, error))
+                d.flush()
+            }
         }
     }
 
-    /** Upload [source] (after the one going now, if any). */
-    fun start(source: UploadSource) {
-        queue.addLast(source)
-        if (job?.isActive == true || _ui.value?.phase == UploadPhase.Failed) {
-            _ui.value = _ui.value?.copy(queued = queue.size)
-            return
-        }
-        next()
+    private fun target(): UploadComposer? = composer ?: draft
+
+    /** Upload [source] (after the ones going or waiting), its tag put in at the composer's cursor; its id. */
+    fun start(source: UploadSource): Int? {
+        val id = target()?.add(source.name, source.mime, source.size) ?: return null
+        enqueue(id, source)
+        return id
     }
 
-    /** Stop the upload (and drop the waiting ones); the server is told to drop what it has. */
-    fun cancel() {
+    /** Whether upload [id] is going, waiting or failed this run (and so can be retried or cancelled here). */
+    fun knows(id: Int): Boolean = id in _live.value
+
+    /** Whether failed upload [id] can go again (its file is still at hand). */
+    fun canRetry(id: Int): Boolean = id in failedSources
+
+    /** Send failed upload [id] again; false when its file is gone (the app was restarted). */
+    fun retry(id: Int): Boolean {
+        val source = failedSources.remove(id) ?: return false
+        enqueue(id, source)
+        return true
+    }
+
+    /** Stop upload [id] (or drop it from the queue, or forget its failure); the server drops what it has. */
+    fun cancel(id: Int) {
+        failedSources.remove(id)
+        queue.removeAll { it.id == id }
+        _live.update { it - id }
+        if (current?.id != id) return
         job?.cancel()
         job = null
-        queue.clear()
-        _ui.value = null
-        val id = uploadId ?: return
-        uploadId = null
-        scope.launch(NonCancellable) { runCatching { api()?.deleteUpload(id) } }
+        current = null
+        uploadId?.let { up ->
+            uploadId = null
+            scope.launch(NonCancellable) { runCatching { api()?.deleteUpload(up) } }
+        }
+        next()
     }
 
-    /** Hide a failed upload's error; the next file waiting (if any) starts. */
-    fun dismiss() {
-        if (_ui.value?.phase != UploadPhase.Failed) return
-        _ui.value = null
-        next()
+    private fun enqueue(id: Int, source: UploadSource) {
+        queue.addLast(Pending(id, source))
+        _live.update { it + (id to UploadUi(source.name, UploadPhase.Queued)) }
+        if (job?.isActive != true) next()
     }
 
     private fun next() {
-        val source = queue.removeFirstOrNull() ?: return
-        _ui.value = UploadUi(source.name, UploadPhase.Hashing, queued = queue.size)
+        val p = queue.removeFirstOrNull() ?: return
+        current = p
+        val source = p.source
+        val id = p.id
+        _live.update { it + (id to UploadUi(source.name, UploadPhase.Hashing)) }
         job = scope.launch {
             try {
                 val (path, size) = run(source)
-                uploadId = null
-                val line = uploadedLine(path, source.mime, size)
-                withContext(main) { (composer ?: draft)?.insert(line) }
-                _ui.value = null
-                next()
+                // The queue's bookkeeping happens on the main thread, as start and cancel do.
+                withContext(main) {
+                    uploadId = null
+                    _live.update { it - id }
+                    current = null
+                    target()?.done(id, path, size)
+                    next()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val id = uploadId
+                val up = uploadId
                 uploadId = null
                 // A refused upload is dropped on the server too (an expired one is gone already).
-                if (id != null) runCatching { api()?.deleteUpload(id) }
-                _ui.value = UploadUi(source.name, UploadPhase.Failed, error = e.message ?: "The upload failed.", queued = queue.size)
+                if (up != null) runCatching { api()?.deleteUpload(up) }
+                val why = e.message ?: "The upload failed."
+                withContext(main) {
+                    failedSources[id] = source
+                    _live.update { it + (id to UploadUi(source.name, UploadPhase.Failed, error = why)) }
+                    current = null
+                    target()?.failed(id, why)
+                    next()
+                }
             }
         }
     }
 
     private fun show(phase: UploadPhase, fraction: Float?) {
-        _ui.value = _ui.value?.copy(phase = phase, fraction = fraction)
+        val id = current?.id ?: return
+        _live.update { m -> m[id]?.let { m + (id to it.copy(phase = phase, fraction = fraction)) } ?: m }
     }
 
     private suspend fun client(): FleetApi = api() ?: throw UploadFailed("Not joined to a fleet.")
@@ -232,7 +286,7 @@ class SessionUploads(
         source.size?.let { if (it > max) throw UploadFailed(tooBig(source.name, it, max)) }
         val (sha, size) = withContext(io) { hashOf(source, max) }
         if (size == 0L) throw UploadFailed("${source.name} is empty.")
-        val backoff = Backoff(sleep) { show(UploadPhase.Waiting, _ui.value?.fraction) }
+        val backoff = Backoff(sleep) { show(UploadPhase.Waiting, current?.let { _live.value[it.id] }?.fraction) }
         var status = backoff.retrying { client().createUpload(sessionId, source.name, size, sha, source.mime.ifBlank { DEFAULT_MIME }) }
         uploadId = status.uploadId
         val id = status.uploadId
@@ -392,7 +446,7 @@ internal fun retryable(e: ApiError, finish: Boolean): Boolean = when (e) {
     else -> false
 }
 
-/** A refusal in words for the chip. [created]: the upload exists (a 404 means it expired). */
+/** A refusal in words for the tag. [created]: the upload exists (a 404 means it expired). */
 internal fun explain(e: ApiError, created: Boolean): String {
     val detail = e.message.orEmpty()
     return when {

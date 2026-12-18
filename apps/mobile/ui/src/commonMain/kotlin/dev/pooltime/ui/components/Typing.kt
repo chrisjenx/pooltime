@@ -64,6 +64,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -193,6 +194,8 @@ fun ComposerField(
     onExpand: (() -> Unit)?,
     modifier: Modifier = Modifier,
     focus: ComposerFocus? = null,
+    /** How the text is drawn (attachments' tags as chips, say); the text itself is unchanged. */
+    visualTransformation: VisualTransformation = VisualTransformation.None,
 ) {
     // Of the height above the keyboard: with the keyboard up (and large fonts) 40 % of the whole
     // window left the conversation a sliver.
@@ -208,6 +211,7 @@ fun ComposerField(
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
             onTextLayout = { lines = it.lineCount },
+            visualTransformation = visualTransformation,
             modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp, max = maxHeight).composerFocus(focus).testTag(COMPOSER_FIELD)
                 .padding(start = Spacing.l, end = if (expand) 44.dp else Spacing.l, top = 10.dp, bottom = 2.dp),
             decorationBox = { inner ->
@@ -262,6 +266,7 @@ fun FullScreenEditor(
     canSend: Boolean,
     onSend: () -> Unit,
     onClose: () -> Unit,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
 ) {
     Dialog(onDismissRequest = onClose, properties = fullScreenDialogProperties()) {
         dev.pooltime.ui.platform.SystemBarsEffect(dark = MaterialTheme.colorScheme.background.luminance() < 0.5f)
@@ -281,6 +286,7 @@ fun FullScreenEditor(
                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                    visualTransformation = visualTransformation,
                     modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp).focusRequester(focus),
                 )
             }

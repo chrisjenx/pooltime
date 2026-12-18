@@ -1,0 +1,2 @@
+-- v4 -> v5: a draft keeps its uploads (their inline tags' state and paths).
+ALTER TABLE draft ADD COLUMN files TEXT NOT NULL DEFAULT '[]';

@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -14,11 +15,24 @@ import androidx.compose.ui.unit.dp
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.Snapshot
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performTextInputSelection
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
+import androidx.compose.ui.text.TextRange
+import dev.pooltime.core.drafts.AttachmentState
+import dev.pooltime.core.drafts.AttachmentUi
 import dev.pooltime.core.upload.UploadPhase
-import dev.pooltime.core.upload.UploadUi
 import dev.pooltime.core.upload.canUpload
+import dev.pooltime.ui.components.COMPOSER_FIELD
 import dev.pooltime.ui.screens.transcript.Composer
-import dev.pooltime.ui.screens.transcript.UPLOAD_CHIP
+import dev.pooltime.ui.screens.transcript.SEND_BLOCKED
 import dev.pooltime.ui.theme.PooltimeTheme
 import dev.pooltime.core.repo.ThemeMode
 import org.junit.Assert.assertEquals
@@ -29,7 +43,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/** The composer's "+" offers File only when the machine and the server take uploads; the upload's chip. */
+/** The composer's "+" offers File only when the machine and the server take uploads; attachments as tags in the text. */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
@@ -39,26 +53,35 @@ class ComposerUploadTest {
 
     private var photos = 0
     private var files = 0
-    private var cancels = 0
-    private var dismissals = 0
+    private var tapped = mutableListOf<Int>()
+    private var text = ""
 
     private val machine = MachineInfo(name = "mini-1", capabilities = listOf(Capability.REPLY, Capability.IMAGES, Capability.UPLOADS))
     private val server = Snapshot(serverCapabilities = listOf(Capability.UPLOADS))
 
     /** The composer as the session screen sets it up for [m] on [snap]. */
-    private fun show(m: MachineInfo = machine, snap: Snapshot = server, upload: UploadUi? = null) = rule.setContent {
+    private fun show(
+        m: MachineInfo = machine,
+        snap: Snapshot = server,
+        start: String = "",
+        attachments: List<AttachmentUi> = emptyList(),
+        sendBlocked: String? = null,
+    ) = rule.setContent {
         PooltimeTheme(ThemeMode.Light) {
             Box(Modifier.width(411.dp)) {
+                var value by remember { mutableStateOf(TextFieldValue(start, TextRange(start.length))) }
                 Composer(
-                    value = TextFieldValue(""), onValue = {}, suggestions = emptyList(), onPick = {}, images = emptyList(), onRemoveImage = {},
+                    value = value, onValue = { value = it; text = it.text }, suggestions = emptyList(), onPick = {},
                     onAttach = if (Capability.IMAGES in m.capabilities) ({ photos++ }) else null,
                     busy = false, enabled = true, hint = "Message", onSend = {},
                     onAttachFile = if (canUpload(m, snap)) ({ files++ }) else null,
-                    upload = upload, onCancelUpload = { cancels++ }, onDismissUpload = { dismissals++ },
+                    attachments = attachments, onAttachment = { tapped += it }, sendBlocked = sendBlocked,
                 )
             }
         }
     }
+
+    private val clip = AttachmentUi(2, "[File #2: clip.mp4]", "clip.mp4", image = false, state = AttachmentState.Uploading, phase = UploadPhase.Uploading, fraction = 0.42f)
 
     @Test
     fun withoutAMachineThatTakesUploadsPlusPicksAPhotoAtOnce() {
@@ -96,20 +119,37 @@ class ComposerUploadTest {
     }
 
     @Test
-    fun theChipShowsProgressAndCancels() {
-        show(upload = UploadUi("clip.mp4", UploadPhase.Uploading, fraction = 0.42f))
-        rule.onNodeWithTag(UPLOAD_CHIP).assertIsDisplayed()
-        rule.onNodeWithText("clip.mp4").assertIsDisplayed()
-        rule.onNodeWithText("Uploading 42%").assertIsDisplayed()
-        rule.onNodeWithContentDescription("Cancel upload").performClick()
-        assertEquals(1, cancels)
+    fun anUploadIsOneTagInTheTextShowingItsProgressAndSendWaits() {
+        show(start = "look [File #2: clip.mp4] ", attachments = listOf(clip), sendBlocked = "Waiting for the upload to finish…")
+        // Drawn once, in line, with how far it is; no chip row besides the field.
+        rule.onNodeWithTag(COMPOSER_FIELD).assertTextEquals("look [File #2: clip.mp4 · 42%] ")
+        rule.onNodeWithText("clip.mp4").assertDoesNotExist()
+        rule.onNodeWithTag(SEND_BLOCKED).assertIsDisplayed()
+        rule.onNodeWithContentDescription("Send").assertIsNotEnabled()
     }
 
     @Test
-    fun aFailedUploadSaysWhyAndIsDismissed() {
-        show(upload = UploadUi("clip.mp4", UploadPhase.Failed, error = "The fleet server's upload space is full: try again later."))
-        rule.onNodeWithText("The fleet server's upload space is full: try again later.").assertIsDisplayed()
-        rule.onNodeWithContentDescription("Dismiss").performClick()
-        assertEquals(1, dismissals)
+    fun aFailedOrReadyTagReadsAsSuch() {
+        show(start = "[File #2: clip.mp4] ", attachments = listOf(clip.copy(state = AttachmentState.Failed, phase = UploadPhase.Failed, error = "full")))
+        rule.onNodeWithTag(COMPOSER_FIELD).assertTextEquals("[File #2: clip.mp4 · failed] ")
+    }
+
+    @Test
+    fun aTapOnATagIsSeenAndTheCursorStaysOutOfIt() {
+        show(start = "look [File #2: clip.mp4] ok", attachments = listOf(clip.copy(state = AttachmentState.Ready)))
+        rule.onNodeWithTag(COMPOSER_FIELD).performTextInputSelection(TextRange(10))
+        rule.waitForIdle()
+        assertEquals(listOf(2), tapped)
+    }
+
+    @Test
+    fun oneBackspaceTakesTheWholeTag() {
+        show(start = "look [File #2: clip.mp4]", attachments = listOf(clip.copy(state = AttachmentState.Ready)))
+        val field = rule.onNodeWithTag(COMPOSER_FIELD)
+        field.requestFocus()
+        field.performTextInputSelection(TextRange("look [File #2: clip.mp4]".length))
+        field.performKeyInput { pressKey(Key.Backspace) }
+        rule.waitForIdle()
+        assertEquals("look ", text)
     }
 }

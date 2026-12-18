@@ -2,7 +2,10 @@ package dev.pooltime.core
 
 import dev.pooltime.core.drafts.Draft
 import dev.pooltime.core.drafts.DraftImage
+import dev.pooltime.core.drafts.imageToken
+import dev.pooltime.core.drafts.insertInline
 import dev.pooltime.core.drafts.insertOnOwnLine
+import dev.pooltime.core.drafts.nextAttachmentId
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -77,21 +80,34 @@ fun sharedText(subject: String?, text: String?): String =
 fun sharedJpeg(base64: String, n: Int) = DraftImage(n, "image/jpeg", base64)
 
 /**
- * A share placed into a composer's draft: its text and image tags go where the draft's cursor was
- * left (the end when unknown), on lines of their own; its images after the draft's, numbered on from
- * them. A session prompt refers to its images as `[Image #n]` and names them by extension; a chat
- * keeps media types.
+ * A share placed into a composer's draft where its cursor was left (the end when unknown): its text
+ * on a line of its own; its images after the draft's, numbered on from its attachments. A session
+ * prompt refers to its images as `[Image #n]` tags, in line after the text in the order shared, and
+ * names them by extension; a chat keeps media types.
  */
 fun Draft.withShared(s: Shared, session: Boolean): Draft {
-    var next = (images.maxOfOrNull { it.id } ?: 0) + 1
+    var next = nextAttachmentId(images.map { it.id }, files.map { it.id })
     val added = s.images.map { it.copy(id = next++, type = if (session) "jpg" else "image/jpeg") }
-    val refs = if (session) added.map { "[Image #${it.id}]" } else emptyList()
-    val insert = (listOf(s.text.trim()).filter { it.isNotEmpty() } + refs).joinToString("\n")
-    if (insert.isEmpty()) return copy(images = images + added)
-    val start = if (selStart in 0..text.length) selStart else text.length
-    val end = if (selEnd in start..text.length) selEnd else start
-    val out = insertOnOwnLine(text, start, end, insert)
-    return Draft(out.text, images + added, out.cursor, out.cursor)
+    val shared = s.text.trim()
+    var start = if (selStart in 0..text.length) selStart else text.length
+    var end = if (selEnd in start..text.length) selEnd else start
+    var out = text
+    if (shared.isNotEmpty()) {
+        val put = insertOnOwnLine(out, start, end, shared)
+        out = put.text
+        start = put.cursor
+        end = put.cursor
+    }
+    if (session) {
+        for (img in added) {
+            val put = insertInline(out, start, end, imageToken(img.id))
+            out = put.text
+            start = put.cursor
+            end = put.cursor
+        }
+    }
+    if (out == text) return copy(images = images + added)
+    return copy(text = out, images = images + added, selStart = start, selEnd = end)
 }
 
 /**

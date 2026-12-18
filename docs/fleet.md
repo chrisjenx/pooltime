@@ -786,9 +786,11 @@ take images but not video, so a video has to land on the machine as a file. Imag
 prompt still travel inline with it.
 
 The file lands in `<session folder>/.pooltime-uploads/<name>`, where the session folder is where
-the session runs now (its worktree, say), in whatever profile it belongs to. The app puts a plain
-line in the composer, `Uploaded .pooltime-uploads/clip.mp4 (video/mp4, 42.1 MB)`, which you send
-with your message (it is not an `@` mention: Claude Code would try to attach the file itself).
+the session runs now (its worktree, say), in whatever profile it belongs to. In the composer the
+file is one tag in line with your text, `[File #2: clip.mp4]` (`[Image #1]` for an image); sent,
+the tag names the file where it landed, `[File #2: .pooltime-uploads/clip.mp4 (video/mp4, 42.1 MB)]`
+or `[Image #1: .pooltime-uploads/shot.png]` (it is not an `@` mention: Claude Code would try to
+attach the file itself).
 
 How it travels, so a reverse proxy that cuts requests at 60 s and a slow phone uplink both work:
 
