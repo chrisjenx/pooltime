@@ -13,7 +13,14 @@ use crate::fleet::service;
 #[derive(Debug, Subcommand)]
 pub enum AgentCmd {
     /// Join a fleet server with a code from `pooltime server add-machine`.
-    Join { code: String },
+    Join {
+        #[arg(required_unless_present = "code_file", conflicts_with = "code_file")]
+        code: Option<String>,
+        /// Read the code from this file (`-`: stdin) instead, so it never shows in a process
+        /// list (what `pooltime fleet onboard` does).
+        #[arg(long, value_name = "FILE")]
+        code_file: Option<PathBuf>,
+    },
     /// Run the agent in the foreground: report this machine and run the server's commands.
     Run,
     /// Share Claude Code's own files (settings, CLAUDE.md, skills, rules, hooks, project memory
@@ -89,7 +96,23 @@ pub enum AgentCmd {
         /// `--role light`.
         #[arg(long, value_name = "N|auto", value_parser = parse_capacity)]
         capacity: Option<Capacity>,
+        /// Also mark the `--repo` repos trusted in Claude Code (as `pooltime agent trust`).
+        #[arg(long, requires = "repos")]
+        trust: bool,
     },
+    /// Mark repos trusted in Claude Code, in every profile the agent serves: a session refuses
+    /// to start in a folder whose trust prompt nobody accepted.
+    Trust {
+        /// Repo names (from `agent set --repo` or a repo root) or folders.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        repos: Vec<String>,
+        /// Every repo the agent offers by name (`--repo`).
+        #[arg(long)]
+        all: bool,
+    },
+    /// Check this machine's agent: its settings, the fleet server and its token, `claude`, each
+    /// repo's trust, inference, and the profile against the fleet's. Exit 1 on any ✗.
+    Doctor,
     /// Remove merged, clean, pushed worktrees idle past `[cleanup] worktree_idle_hours` and trim
     /// configured caches over their cap, once, now.
     Cleanup {
@@ -380,6 +403,25 @@ fn describe_placement(cfg: &AgentConfig) -> String {
     )
 }
 
+/// The join code in `path` (`-`: stdin), trimmed.
+fn read_code_file(path: &std::path::Path) -> anyhow::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    if path.as_os_str() == "-" {
+        std::io::stdin()
+            .take(64 << 10)
+            .read_to_string(&mut text)
+            .context("read the join code from stdin")?;
+    } else {
+        text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    }
+    let code = text.trim();
+    if code.is_empty() {
+        bail!("no join code in {}", path.display());
+    }
+    Ok(code.to_owned())
+}
+
 fn split_command(s: &str) -> Vec<String> {
     s.split_whitespace().map(str::to_owned).collect()
 }
@@ -394,7 +436,12 @@ fn parse_repo(s: &str) -> Result<(String, String), String> {
 pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
     let dir = paths.fleet_dir();
     match cmd {
-        AgentCmd::Join { code } => {
+        AgentCmd::Join { code, code_file } => {
+            let code = match (code, code_file) {
+                (Some(c), _) => c,
+                (None, Some(f)) => read_code_file(&f)?,
+                (None, None) => bail!("give a join code, or --code-file"),
+            };
             let (mut cfg, inference) = agent::join(&dir, &code).await?;
             println!("joined {} as machine {}", cfg.server, cfg.machine);
             // Profiles first, so the pool lands in the default profile actually served.
@@ -509,8 +556,10 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             project_colors,
             role,
             capacity,
+            trust,
         } => {
             let mut cfg = AgentConfig::load(&dir)?;
+            let new_repos: Vec<String> = repos.iter().map(|(n, _)| n.clone()).collect();
             let placing = role.is_some() || capacity.is_some();
             if let Some(r) = role {
                 cfg.role = r;
@@ -580,7 +629,59 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             if placing {
                 println!("{}", describe_placement(&cfg));
             }
+            if !new_repos.is_empty() {
+                let home = crate::config::home_dir().unwrap_or_default();
+                let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+                let named = new_repos
+                    .iter()
+                    .map(|n| agent::trust::resolve_repo(&cfg, n))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                if trust {
+                    for line in agent::trust::trust_repos(&cfg, &named, &home, env_dir)? {
+                        println!("{line}");
+                    }
+                } else {
+                    for name in agent::trust::untrusted(&cfg, &named, &home, env_dir) {
+                        println!("not trusted yet in Claude Code: pooltime agent trust {name}");
+                    }
+                }
+            }
             Ok(0)
+        }
+        AgentCmd::Trust { repos, all } => {
+            let cfg = AgentConfig::load(&dir)?;
+            let names: Vec<String> = if all {
+                cfg.repos.keys().cloned().collect()
+            } else {
+                repos
+            };
+            if names.is_empty() {
+                bail!("no repos: add them with `pooltime agent set --repo NAME=PATH`");
+            }
+            let named = names
+                .iter()
+                .map(|n| agent::trust::resolve_repo(&cfg, n))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let home = crate::config::home_dir().unwrap_or_default();
+            let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+            for line in agent::trust::trust_repos(&cfg, &named, &home, env_dir)? {
+                println!("{line}");
+            }
+            Ok(0)
+        }
+        AgentCmd::Doctor => {
+            let cfg = match AgentConfig::load(&dir) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("✗ agent.toml: {e:#}");
+                    return Ok(1);
+                }
+            };
+            let report = agent::doctor::run(&cfg).await;
+            for line in &report.lines {
+                println!("{line}");
+            }
+            Ok(if report.failed() { 1 } else { 0 })
         }
         AgentCmd::Cleanup { dry_run } => {
             init_logging();

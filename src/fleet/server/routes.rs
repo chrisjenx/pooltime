@@ -80,7 +80,9 @@ pub fn router(state: Shared) -> Router {
         }) as usize;
     Router::new()
         .route("/fleet/v1/join", post(join))
+        .route("/fleet/v1/machines/join-code", post(machine_join_code))
         .route("/fleet/v1/report", post(report))
+        .route("/fleet/v1/whoami", get(whoami))
         .route("/fleet/v1/commands", get(poll_commands))
         .route(
             "/fleet/v1/commands/{id}/result",
@@ -136,6 +138,8 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/pool/{*rest}", any(pool))
         .merge(assistant::routes())
         .layer(middleware::from_fn(version_gate))
+        // Fetched by plain `curl` on a machine being set up: no protocol header.
+        .route("/fleet/v1/join/{secret}/install.sh", get(setup_script))
         .with_state(state)
 }
 
@@ -162,14 +166,19 @@ async fn version_gate(req: Request, next: Next) -> Response {
     resp
 }
 
+/// The principal behind the request's token, whatever its role.
+pub(super) fn authenticate(state: &FleetState, headers: &HeaderMap) -> Result<Principal, ApiError> {
+    bearer_of(headers)
+        .and_then(|t| state.auth.verify(t))
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "missing or invalid token"))
+}
+
 pub(super) fn authorize(
     state: &FleetState,
     headers: &HeaderMap,
     needed: Role,
 ) -> Result<Principal, ApiError> {
-    let principal = bearer_of(headers)
-        .and_then(|t| state.auth.verify(t))
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "missing or invalid token"))?;
+    let principal = authenticate(state, headers)?;
     if principal.role.allows(needed) {
         Ok(principal)
     } else {
@@ -200,12 +209,24 @@ struct JoinResponse {
 
 async fn join(
     State(state): State<Shared>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     Json(req): Json<JoinRequest>,
 ) -> Result<Json<JoinResponse>, ApiError> {
     let (token, p) = state
         .auth
         .redeem(&req.code)
         .map_err(|e| ApiError::new(StatusCode::FORBIDDEN, e.to_string()))?;
+    // How it reached us, so `add-machine` can tell when a code points somewhere else.
+    // HTTP/1 sends `Host`; HTTP/2 the URI's authority.
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| uri.authority().map(|a| a.to_string()));
+    if let Some(host) = host.filter(|h| h.len() <= 255) {
+        let _ = state.auth.record_join_host(&host);
+    }
     let inference_url = state
         .settings
         .inference_url
@@ -224,6 +245,197 @@ async fn join(
         inference_url,
         proxy_key,
     }))
+}
+
+#[derive(Deserialize)]
+struct MachineCodeRequest {
+    name: String,
+    /// The server URL the machine reaches; default: the server's own ([`super::JoinTarget`]).
+    #[serde(default)]
+    url: Option<String>,
+    /// `pinned` or `system` (needs a URL); default: the server's.
+    #[serde(default)]
+    trust: Option<String>,
+    /// What the machine's setup script does ([`crate::fleet::setup`]).
+    #[serde(default)]
+    setup: crate::fleet::setup::SetupOptions,
+    /// Only check that a code could be made (the caller is an admin, the request is valid):
+    /// make none, and count none against the limit.
+    #[serde(default)]
+    check: bool,
+}
+
+/// The URL and trust a machine join code gets: the request's, else the server's
+/// ([`super::JoinTarget`]).
+fn code_target<'a>(
+    state: &'a FleetState,
+    req: &MachineCodeRequest,
+) -> Result<(String, super::auth::CodeTrust<'a>), ApiError> {
+    use super::auth::CodeTrust;
+    let bad = |m: String| ApiError::new(StatusCode::BAD_REQUEST, m);
+    let target = state.settings.join.as_ref();
+    let current = target.map(|t| t.current());
+    let system = match req.trust.as_deref() {
+        None => match (&req.url, &current) {
+            (None, Some((_, system))) => *system,
+            _ => false,
+        },
+        Some("pinned") => false,
+        Some("system") => true,
+        Some(other) => return Err(bad(format!("unknown trust {other:?} (pinned or system)"))),
+    };
+    let url = req.url.clone().or_else(|| current.map(|(url, _)| url));
+    if system {
+        let url = url.ok_or_else(|| bad("system trust needs a url".into()))?;
+        super::check_system_url(&url).map_err(|e| bad(e.to_string()))?;
+        return Ok((url, CodeTrust::System));
+    }
+    let (Some(url), Some(t)) = (url, target) else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this fleet server can't make pinned join codes; ask for system trust with a url",
+        ));
+    };
+    if !url.starts_with("https://") {
+        return Err(bad("url must be https://".into()));
+    }
+    Ok((url, CodeTrust::Pinned(t.fingerprint.as_str())))
+}
+
+/// `POST /fleet/v1/machines/join-code` (admin): a single-use machine join code, as
+/// `pooltime server add-machine NAME` prints, valid for the usual 10 minutes, with the machine's
+/// setup options kept for its setup script, and the one-liner that runs that script. Rate
+/// limited per admin and logged (who asked, for which name; never the code).
+async fn machine_join_code(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<MachineCodeRequest>,
+) -> Result<Response, ApiError> {
+    use super::auth::{valid_name, CodeTrust, JoinCode, JOIN_TTL};
+    let p = authorize(&state, &headers, Role::Admin)?;
+    // The daemon's own (plugin) tokens never enroll machines.
+    if p.is_internal() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "this needs a joined admin view",
+        ));
+    }
+    if !valid_name(&req.name) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "name must be 1-64 characters of letters, digits, `-`, `_` or `.`",
+        ));
+    }
+    req.setup
+        .validate()
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let (url, trust) = code_target(&state, &req)?;
+    if req.check {
+        return Ok(Json(json!({ "name": req.name, "url": url })).into_response());
+    }
+    if let Err(wait) = state.take_join_code(&p.name, Instant::now()) {
+        tracing::warn!(admin = %p.name, machine = %req.name, "fleet audit: machine join code refused (rate limited)");
+        let mut resp = ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "too many join codes: at most {} every {} minutes",
+                super::JOIN_CODE_LIMIT,
+                super::JOIN_CODE_WINDOW.as_secs() / 60
+            ),
+        )
+        .into_response();
+        if let Ok(v) = HeaderValue::from_str(&wait.as_secs().max(1).to_string()) {
+            resp.headers_mut().insert("retry-after", v);
+        }
+        return Ok(resp);
+    }
+    let setup = serde_json::to_string(&req.setup)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let code = state
+        .auth
+        .create_join_code_with(
+            Role::Machine,
+            &req.name,
+            JOIN_TTL,
+            &url,
+            trust,
+            Some(&setup),
+        )
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let secret = JoinCode::decode(&code)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .code;
+    let spki = match trust {
+        CodeTrust::Pinned(_) => state.settings.join.as_ref().map(|t| t.spki.as_str()),
+        CodeTrust::System => None,
+    };
+    tracing::info!(admin = %p.name, machine = %req.name, url = %url, "fleet audit: machine join code made");
+    Ok(Json(json!({
+        "name": req.name,
+        "url": url,
+        "code": code,
+        "expires_in": JOIN_TTL.as_secs(),
+        "script_path": crate::fleet::setup::script_path(&secret),
+        "one_liner": crate::fleet::setup::one_liner(&url, &secret, spki.filter(|s| !s.is_empty())),
+    }))
+    .into_response())
+}
+
+/// `GET /fleet/v1/join/{secret}/install.sh`: the setup script of an unused, unexpired machine
+/// join code, the secret being the only authority. Fetching it doesn't use the code (the
+/// script's `agent join` does). Anything else is a bare 404 that says nothing about why.
+async fn setup_script(State(state): State<Shared>, Path(secret): Path<String>) -> Response {
+    let not_found = || StatusCode::NOT_FOUND.into_response();
+    // A secret is 32 hex digits; nothing else is looked up.
+    if secret.len() != 32 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return not_found();
+    }
+    let Some(pending) = state.auth.pending_setup(&secret) else {
+        return not_found();
+    };
+    let opts: crate::fleet::setup::SetupOptions = pending
+        .setup
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    tracing::info!(machine = %pending.name, "fleet audit: machine setup script fetched");
+    let script = crate::fleet::setup::script(
+        &pending.name,
+        &pending.join_code,
+        &opts,
+        &crate::fleet::setup::Render::default(),
+    );
+    (
+        [
+            ("content-type", "text/x-shellscript; charset=utf-8"),
+            ("cache-control", "no-store"),
+        ],
+        script,
+    )
+        .into_response()
+}
+
+/// `GET /fleet/v1/whoami` (any token): who the token is, and the Claude Code profile ids the
+/// other machines serve, so a machine can check its own profile groups with theirs.
+async fn whoami(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let p = authenticate(&state, &headers)?;
+    let mut ids: Vec<String> = state
+        .snapshot()
+        .machines
+        .into_iter()
+        .filter(|m| m.name != p.name)
+        .flat_map(|m| m.profiles.into_iter().map(|pr| pr.id))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(Json(json!({
+        "name": p.name,
+        "role": p.role,
+        "fleet_profiles": ids,
+    })))
 }
 
 /// Record a machine's report. With the assistant off the answer is `204` as ever; with it on,

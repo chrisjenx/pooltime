@@ -4,6 +4,7 @@
 pub mod cleanup;
 pub mod colors;
 pub mod config;
+pub mod doctor;
 pub mod files;
 pub mod images;
 pub mod inbox;
@@ -16,6 +17,7 @@ pub mod runner;
 pub mod share;
 pub mod status_cache;
 pub mod tail;
+pub mod trust;
 pub mod update;
 pub mod uploads;
 pub mod watch;

@@ -89,6 +89,22 @@ pooltime server weights           # project weights, what projects cost, suggest
 A join code is one string. It carries the server URL, the certificate fingerprint and a secret. It
 works once and expires after 10 minutes. The URL defaults to `https://<first advertised host>:3470`;
 `--url URL` sets it, `--port` changes the port in the default.
+`pooltime server join-url URL [--trust system]` saves a default URL (and trust) for every later
+code; with no argument it shows the current one, `--clear` goes back to the advertised host.
+`add-machine` warns when the URL is a loopback address or a host no machine has joined through yet.
+
+`add-machine` also prints (on stderr) a one-liner that sets the whole machine up:
+`{ curl -fsSL https://<server>/fleet/v1/join/<secret>/install.sh || echo …; } | sh` (pinned codes
+add `-k --pinnedpubkey sha256//…`, the server key's hash; the `|| echo` makes a failed fetch fail
+with a reason instead of running nothing). The link is the secret, so it is printed with a leading
+space that keeps it out of shell history where the shell ignores such lines. The options `--role`, `--capacity`,
+`--repo NAME=GIT_URL`, `--profile DIR`, `--gui` and `--ssh` go into the script. Only an unused,
+unexpired machine code opens that URL; fetching does not use it up, and anything else gets a bare 404.
+[Fleet rollout](fleet-rollout.md#one-command) lists what the script does. From a laptop with an
+`--admin` view, `pooltime fleet onboard [user@]host` asks the server for such a code
+(`POST /fleet/v1/machines/join-code`, admins only, at most 10 per admin per 10 minutes, logged
+without the code) and runs the same script over SSH. `pooltime server promote NAME` makes an
+existing view an admin.
 
 **Behind a reverse proxy with a public certificate.** A proxy that terminates TLS presents its own
 certificate, not the server's, so a pinned code can't verify it. For that setup make the code with
@@ -127,13 +143,15 @@ with Ansible playbooks):
 
 ```sh
 pooltime agent join <code from add-machine>
-pooltime agent set --repo app=/Users/me/git/app --repo-root ~/git --ssh me@mini-1
+pooltime agent set --repo app=/Users/me/git/app --repo-root ~/git --ssh me@mini-1 --trust
+pooltime agent doctor
 pooltime agent run
 ```
 
 `agent join` checks the server certificate against the fingerprint in the code and saves it; after
 that the agent trusts only that certificate. On a terminal it also asks whether to share Claude Code
-files (see [Shared Claude files](#shared-claude-files)).
+files (see [Shared Claude files](#shared-claude-files)). `--code-file FILE` reads the code from a
+file instead, and `--code-file -` from stdin, so it stays out of the process list and shell history.
 
 `pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts.
 
@@ -148,8 +166,21 @@ files (see [Shared Claude files](#shared-claude-files)).
 | `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (a laptop). Heavy projects stay off light machines while a heavy one has room; light projects prefer a light machine. See [Placement](#placement-and-resources) |
 | `--capacity N\|auto` | how much work the machine carries, in project weight units (heavy project 3, medium 2, light 1). `auto` (the default) derives it from the hardware: `min(cores / 1.5, memory GB / 5)`, halved for `--role light`; an 18-core 64 GB mini gets 12, a 16-core 128 GB laptop 10, or 5 as `light`. A number is used as is, never halved |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
+| `--trust` | also mark the `--repo` repos trusted in Claude Code (as `agent trust`). Without it, `agent set` names the repos still untrusted |
 | `--share-hidden DIR` | a hidden folder directly in your home, e.g. `~/.mytool`, whose files a session's references open as if it weren't hidden (repeatable; replaces the list; `""` clears it). See [Files a session names](#files-from-remote-sessions). Credentials and settings folders are refused |
 | `--project-color DIR=COLOR` | the colour new sessions in a folder, or anywhere under it, get: red, blue, green, yellow, purple, orange, pink or cyan (repeatable; replaces the list; `""` clears it). See [Default colours by folder](#default-colours-by-folder) |
+
+A session refuses to start in a folder whose Claude Code trust prompt nobody accepted.
+`pooltime agent trust NAME ...` (or `--all` for every `--repo`) accepts it for each repo in every
+profile the agent serves: it sets `projects[<path>].hasTrustDialogAccepted` in the profile's
+`.claude.json` and leaves the rest of the file as it was.
+
+`pooltime agent doctor` checks the machine: `agent.toml`, the fleet server and the agent's token,
+that `claude` resolves (a bare `claude` gets a `!`: a service's `PATH` may lack `~/.local/bin`, so
+pin it with `pooltime agent set --claude "$(command -v claude)"`), each repo's folder and trust,
+inference from the default profile's `settings.json`, and that the default profile's id is one the
+other machines serve. It exits 1 on any `✗`. On a machine that runs only an agent, `pooltime
+doctor` skips the pool's checks.
 
 `pooltime agent run` runs in the foreground. It reports every 2 seconds when something changed,
 takes commands from the server, and never exits on server errors (it retries with backoff). To run it

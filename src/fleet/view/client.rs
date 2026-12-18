@@ -172,6 +172,46 @@ pub struct PushConfig {
     pub devices: usize,
 }
 
+/// A machine join code from [`Client::machine_join_code`]: a secret until used, so its `Debug`
+/// hides it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MachineCode(String);
+
+impl MachineCode {
+    pub fn new(code: String) -> MachineCode {
+        MachineCode(code)
+    }
+
+    /// The code itself, to hand to the machine (never to print or log).
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for MachineCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MachineCode(<redacted>)")
+    }
+}
+
+/// What [`Client::machine_join_code`] got: the server URL the code carries (or would), and
+/// the code unless only checking.
+pub struct JoinCodeAnswer {
+    pub url: String,
+    pub code: Option<MachineCode>,
+    /// Where the code's setup script is (`/fleet/v1/join/<secret>/install.sh`): a secret too.
+    pub script_path: Option<String>,
+}
+
+impl std::fmt::Debug for JoinCodeAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinCodeAnswer")
+            .field("url", &self.url)
+            .field("code", &self.code)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A field of a level or care change: leave it, clear it (back to the default), or set it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field<T> {
@@ -266,6 +306,82 @@ impl Client {
             Self::decode(resp).await
         })
         .await
+    }
+
+    /// `POST /machines/join-code` (an admin view): a single-use join code for machine `name`,
+    /// carrying `url` (default: the server's own) and system trust when `system`. With `check`
+    /// the server makes none, only says whether it would and with which URL. A refusal is a
+    /// [`crate::fleet::retry::Refused`] with the server's status and message.
+    pub async fn machine_join_code(
+        &self,
+        name: &str,
+        check: bool,
+        url: Option<&str>,
+        system: bool,
+        setup: &crate::fleet::setup::SetupOptions,
+    ) -> anyhow::Result<JoinCodeAnswer> {
+        let mut body = json!({ "name": name, "check": check, "setup": setup });
+        if let Some(u) = url {
+            body["url"] = json!(u);
+        }
+        if system {
+            body["trust"] = json!("system");
+        }
+        let resp = self
+            .request(reqwest::Method::POST, "/machines/join-code")
+            .timeout(Duration::from_secs(15))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&body)?)
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        let status = resp.status();
+        if !status.is_success() {
+            // Not [`Self::check`]: this route's own 429 is a real limit, not a busy proxy.
+            let mut refused = crate::fleet::retry::Refused::of(&resp, String::new());
+            refused.message = resp
+                .bytes()
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v["error"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| status.to_string());
+            return Err(refused.into());
+        }
+        let v: Value =
+            serde_json::from_slice(&resp.bytes().await?).context("decode the server's answer")?;
+        let code = v["code"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(|c| MachineCode(c.to_owned()));
+        if !check && code.is_none() {
+            bail!("the server sent no join code");
+        }
+        Ok(JoinCodeAnswer {
+            url: v["url"].as_str().unwrap_or_default().to_owned(),
+            code,
+            script_path: v["script_path"].as_str().map(str::to_owned),
+        })
+    }
+
+    /// `GET <path>` on the server: a machine's setup script ([`JoinCodeAnswer::script_path`]).
+    /// Fetching it doesn't use the code in it.
+    pub async fn setup_script(&self, path: &str) -> anyhow::Result<String> {
+        if !path.starts_with("/fleet/v1/join/") {
+            bail!("the server named an odd script path");
+        }
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.server))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("the fleet server has no setup script for that code ({status}): update pooltime on the server");
+        }
+        String::from_utf8(resp.bytes().await?.to_vec()).context("the setup script isn't text")
     }
 
     /// The file at `path` on `machine` (only what its agent shares: repos and temp folders, plus

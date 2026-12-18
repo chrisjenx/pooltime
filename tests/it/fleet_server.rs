@@ -42,12 +42,22 @@ pub(crate) async fn start(settings: Settings) -> Fleet {
 /// [`start`] with settings that may use the server's own data dir (an uploads folder).
 pub(crate) async fn start_in(settings: impl FnOnce(&std::path::Path) -> Settings) -> Fleet {
     let dir = tempfile::tempdir().unwrap();
-    let settings = settings(dir.path());
+    let mut settings = settings(dir.path());
     let material = tls::load_or_create(&dir.path().join("tls"), None).unwrap();
     let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
-    let state = FleetState::new(auth, settings);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    // Machine join codes an admin asks for point here, as `Hosted` would set it.
+    if settings.join.is_none() {
+        settings.join = Some(server::JoinTarget {
+            url: format!("https://127.0.0.1:{port}"),
+            system: false,
+            fingerprint: material.fingerprint.clone(),
+            spki: tls::spki_pin(&material).unwrap(),
+            saved_in: None,
+        });
+    }
+    let state = FleetState::new(auth, settings);
     let router = server::router(state.clone());
     let cfg = tls::server_config(&material).unwrap();
     let server = tokio::spawn(async move {
@@ -186,6 +196,66 @@ async fn join_report_and_sessions_are_visible_to_a_view() {
     assert!(snap.machines[0].online);
     assert_eq!(snap.sessions.len(), 2);
     assert_eq!(snap.sessions[0].machine, "mini");
+}
+
+#[tokio::test]
+async fn whoami_names_the_token_and_the_profiles_other_machines_serve() {
+    let f = start(Settings::default()).await;
+    let a = f.join(Role::Machine, "a").await;
+    let b = f.join(Role::Machine, "b").await;
+    let view = f.join(Role::View, "laptop").await;
+    let with = |name: &str, ids: &[&str]| {
+        let mut r = machine(name, &[], 0);
+        r.profiles = ids
+            .iter()
+            .map(|id| pooltime::fleet::proto::ProfileInfo {
+                id: id.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        r
+    };
+    assert_eq!(
+        f.report(&a, &with("a", &["claude-work", "only-a"]))
+            .await
+            .status(),
+        204
+    );
+    assert_eq!(
+        f.report(&b, &with("b", &["claude-personal", "claude-work"]))
+            .await
+            .status(),
+        204
+    );
+    let path = "/fleet/v1/whoami";
+    let v: Value = f
+        .req("GET", path, Some(&a), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["name"], "a");
+    assert_eq!(v["role"], "machine");
+    assert_eq!(
+        v["fleet_profiles"],
+        json!(["claude-personal", "claude-work"])
+    );
+    let v: Value = f
+        .req("GET", path, Some(&view), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["role"], "view");
+    assert_eq!(
+        v["fleet_profiles"],
+        json!(["claude-personal", "claude-work", "only-a"])
+    );
+    assert_eq!(f.req("GET", path, None, None).await.status(), 401);
+    assert_eq!(
+        f.req("GET", path, Some("ptf_nope"), None).await.status(),
+        401
+    );
 }
 
 #[tokio::test]
@@ -1072,6 +1142,277 @@ async fn a_waiting_poll_wakes_on_dispatch_and_the_answer_lists_the_session_at_on
     assert_eq!(snap.sessions[0].machine, "mini");
 }
 
+async fn ask(f: &Fleet, token: &str, body: Value) -> reqwest::Response {
+    f.req(
+        "POST",
+        "/fleet/v1/machines/join-code",
+        Some(token),
+        Some(body),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn only_admins_make_machine_join_codes_and_each_works_once() {
+    let f = start(Settings::default()).await;
+    let view = f.join(Role::View, "laptop").await;
+    let admin = f.join(Role::Admin, "boss").await;
+    let machine = f.join(Role::Machine, "m0").await;
+    let path = "/fleet/v1/machines/join-code";
+
+    // A view or a machine may not; nor may no token.
+    for token in [&view, &machine] {
+        let r = ask(&f, token, json!({"name": "mini-1"})).await;
+        assert_eq!(r.status(), 403);
+    }
+    let r = f
+        .req("POST", path, None, Some(json!({"name": "mini-1"})))
+        .await;
+    assert_eq!(r.status(), 401);
+    assert!(f.auth.auth.pending_codes().unwrap().is_empty());
+
+    // A bad name or trust is refused; `check` answers without making a code.
+    for body in [
+        json!({"name": "mini 1"}),
+        json!({"name": "mini-1", "trust": "nope"}),
+        json!({"name": "mini-1", "trust": "system"}),
+        json!({"name": "mini-1", "trust": "system", "url": "http://fleet.example.com"}),
+        json!({"name": "mini-1", "url": "http://10.0.0.5:3470"}),
+    ] {
+        assert_eq!(ask(&f, &admin, body.clone()).await.status(), 400, "{body}");
+    }
+    let r = ask(&f, &admin, json!({"name": "mini-1", "check": true})).await;
+    assert_eq!(r.status(), 200);
+    assert!(f.auth.auth.pending_codes().unwrap().is_empty());
+
+    // An admin gets a pinned code for this server, valid for the usual 10 minutes.
+    let r = ask(&f, &admin, json!({"name": "mini-1"})).await;
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["name"], "mini-1");
+    assert_eq!(v["expires_in"], JOIN_TTL.as_secs());
+    let code = v["code"].as_str().unwrap().to_string();
+    let jc = JoinCode::decode(&code).unwrap();
+    assert_eq!(jc.url, f.base);
+    assert_eq!(jc.fingerprint, f.fingerprint);
+    let pending = f.auth.auth.pending_codes().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        (pending[0].name.as_str(), pending[0].role),
+        ("mini-1", Role::Machine)
+    );
+    let ttl = pending[0].expires_at - pooltime::util::now_secs();
+    assert!((590..=600).contains(&ttl), "{ttl}");
+
+    // It joins a machine, once.
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, _) = agent::join(dir.path(), &code).await.unwrap();
+    assert_eq!(cfg.machine, "mini-1");
+    let again = f
+        .req(
+            "POST",
+            "/fleet/v1/join",
+            None,
+            Some(json!({"code": jc.code})),
+        )
+        .await;
+    assert_eq!(again.status(), 403);
+
+    // Revoking a name drops its unused code.
+    let r = ask(&f, &admin, json!({"name": "mini-2"})).await;
+    let code2: Value = r.json().await.unwrap();
+    let secret2 = JoinCode::decode(code2["code"].as_str().unwrap())
+        .unwrap()
+        .code;
+    f.auth.auth.revoke("mini-2").unwrap();
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/join",
+            None,
+            Some(json!({"code": secret2})),
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+
+    // System trust carries the URL asked for.
+    let r = ask(
+        &f,
+        &admin,
+        json!({"name": "mini-3", "trust": "system", "url": "https://fleet.example.com"}),
+    )
+    .await;
+    let v: Value = r.json().await.unwrap();
+    assert!(v["code"].as_str().unwrap().starts_with("ptj2."), "{v}");
+
+    // A promoted view may too, with the token it has.
+    f.auth.auth.promote("laptop").unwrap();
+    assert_eq!(
+        ask(&f, &view, json!({"name": "mini-4"})).await.status(),
+        200
+    );
+
+    // The code's setup script: fetched with nothing but the secret in the path (no token, no
+    // protocol header), carrying the options asked for; fetching doesn't use the code.
+    let r = ask(
+        &f,
+        &admin,
+        json!({"name": "mini-6", "setup": {"role": "heavy", "gui": true,
+            "repos": [{"name": "app", "url": "https://github.com/example/app.git"}]}}),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    let code6 = v["code"].as_str().unwrap().to_string();
+    let secret6 = JoinCode::decode(&code6).unwrap().code;
+    let path6 = v["script_path"].as_str().unwrap().to_string();
+    assert_eq!(path6, format!("/fleet/v1/join/{secret6}/install.sh"));
+    let one_liner = v["one_liner"].as_str().unwrap();
+    assert!(
+        one_liner.starts_with("{ curl -fsSLk --pinnedpubkey 'sha256//"),
+        "{one_liner}"
+    );
+    assert!(
+        one_liner.contains(&format!("{}{path6}' || echo ", f.base))
+            && one_liner.ends_with("; } | sh"),
+        "{one_liner}"
+    );
+    let get = |path: String| f.client.get(format!("{}{path}", f.base)).send();
+    for _ in 0..2 {
+        let r = get(path6.clone()).await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        let script = r.text().await.unwrap();
+        assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(script.contains("P_NAME='mini-6'\n"));
+        assert!(script.contains(&format!("P_CODE='{code6}'\n")));
+        assert!(script.contains("P_ROLE='heavy'\n"));
+        assert!(script.contains("P_GUI='1'\n"));
+        assert!(script.contains("P_REPOS='app https://github.com/example/app.git'\n"));
+        assert!(script.contains("P_PROFILE='~/.claude-personal'\n"));
+    }
+    // Unknown, malformed, a view's, used or revoked: a bare 404 either way.
+    let view_code = f.code(Role::View, "tablet");
+    for path in [
+        format!("/fleet/v1/join/{}/install.sh", "0".repeat(32)),
+        "/fleet/v1/join/not-hex/install.sh".to_string(),
+        format!("/fleet/v1/join/{view_code}/install.sh"),
+        format!("/fleet/v1/join/{}/install.sh", jc.code),
+        format!("/fleet/v1/join/{secret2}/install.sh"),
+    ] {
+        let r = get(path.clone()).await.unwrap();
+        assert_eq!(r.status(), 404, "{path}");
+        assert!(r.bytes().await.unwrap().is_empty(), "{path}");
+    }
+    // The same code still joins; then its script is gone.
+    let dir6 = tempfile::tempdir().unwrap();
+    agent::join(dir6.path(), &code6).await.unwrap();
+    assert_eq!(get(path6.clone()).await.unwrap().status(), 404);
+    // Bad setup options are refused before any code is made.
+    for setup in [
+        json!({"role": "huge"}),
+        json!({"repos": [{"name": "../x", "url": "https://x"}]}),
+        json!({"repos": [{"name": "app", "url": "https://x/$(id)"}]}),
+        json!({"profile": "a b"}),
+    ] {
+        let r = ask(&f, &admin, json!({"name": "mini-7", "setup": setup})).await;
+        assert_eq!(r.status(), 400, "{setup}");
+    }
+    assert!(f
+        .auth
+        .auth
+        .pending_codes()
+        .unwrap()
+        .iter()
+        .all(|c| c.name != "mini-7"));
+
+    // Each admin makes only so many in a while; `check` doesn't count.
+    let made = 4; // mini-1, mini-2, mini-3 and mini-6 (mini-4 was laptop's)
+    for i in made..server::JOIN_CODE_LIMIT {
+        let r = ask(&f, &admin, json!({"name": format!("x-{i}")})).await;
+        assert_eq!(r.status(), 200, "code {i}");
+    }
+    let r = ask(&f, &admin, json!({"name": "one-too-many"})).await;
+    assert_eq!(r.status(), 429);
+    assert!(r.headers().get("retry-after").is_some());
+    assert_eq!(
+        ask(&f, &admin, json!({"name": "x", "check": true}))
+            .await
+            .status(),
+        200
+    );
+    // Another admin has its own allowance.
+    assert_eq!(
+        ask(&f, &view, json!({"name": "mini-5"})).await.status(),
+        200
+    );
+}
+
+/// The one-liner's `curl` trusts exactly this server's key (`--pinnedpubkey`), though its
+/// certificate is self-signed; another key is refused. Loopback only.
+#[tokio::test]
+async fn the_one_liner_fetches_the_script_pinned_to_the_servers_key() {
+    if Command::new("curl").arg("--version").output().is_err() {
+        return;
+    }
+    let f = start(Settings::default()).await;
+    let admin = f.join(Role::Admin, "boss").await;
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/machines/join-code",
+            Some(&admin),
+            Some(json!({"name": "mini-1"})),
+        )
+        .await;
+    let v: Value = r.json().await.unwrap();
+    let one_liner = v["one_liner"].as_str().unwrap();
+    // Print the script instead of running it.
+    let fetch = one_liner
+        .replacen("curl ", "curl --max-time 20 ", 1)
+        .replace(" | sh", " | cat");
+    // Off the runtime's thread: the server answers on it.
+    let run = |cmd: String| {
+        tokio::task::spawn_blocking(move || {
+            Command::new("/bin/sh").args(["-c", &cmd]).output().unwrap()
+        })
+    };
+    let out = run(fetch.clone()).await.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let script = String::from_utf8(out.stdout).unwrap();
+    assert!(script.starts_with("#!/bin/sh\n"), "{script}");
+    assert!(script.contains("P_NAME='mini-1'"));
+    // Another key: refused, and the one-liner fails saying so rather than running nothing.
+    let out = run(one_liner
+        .replacen("curl ", "curl --max-time 20 ", 1)
+        .replace("sha256//", "sha256//AAAA"))
+    .await
+    .unwrap();
+    assert!(!out.status.success(), "a wrong pin was accepted");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("pooltime: no setup script at that link"),
+        "{err}"
+    );
+    // So does a link whose code is unknown (or used, or expired): a bare 404.
+    let secret = one_liner.split("/fleet/v1/join/").nth(1).unwrap()[..32].to_string();
+    let out = run(one_liner
+        .replacen("curl ", "curl --max-time 20 ", 1)
+        .replace(&secret, &"0".repeat(32)))
+    .await
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("pooltime: no setup script at that link"),
+        "{err}"
+    );
+}
+
 #[test]
 fn server_commands_print_join_codes_and_list_tokens() {
     let home = tempfile::tempdir().unwrap();
@@ -1107,6 +1448,57 @@ fn server_commands_print_join_codes_and_list_tokens() {
         "{tokens}"
     );
     assert_eq!(run(&["server", "revoke", "mini"]).status.code(), Some(1));
+    // A saved join URL is what codes carry from then on, with its trust.
+    let out = run(&[
+        "server",
+        "join-url",
+        "https://fleet.example.com",
+        "--trust",
+        "system",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(&[
+        "server",
+        "add-machine",
+        "mini-2",
+        "--repo",
+        "app=https://github.com/example/app.git",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let code = JoinCode::decode(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(code.url, "https://fleet.example.com");
+    assert!(code.fingerprint.is_empty());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains(&format!(
+            "{{ curl -fsSL 'https://fleet.example.com/fleet/v1/join/{}/install.sh' || echo ",
+            code.code
+        )),
+        "{err}"
+    );
+    let shown = String::from_utf8(run(&["server", "join-url"]).stdout).unwrap();
+    assert!(
+        shown.contains("https://fleet.example.com (system trust; saved)"),
+        "{shown}"
+    );
+    assert!(run(&["server", "join-url", "--clear"]).status.success());
+    let shown = String::from_utf8(run(&["server", "join-url"]).stdout).unwrap();
+    assert!(
+        shown.contains("pinned trust; the first advertised host"),
+        "{shown}"
+    );
+    // Only a joined view can be promoted.
+    let out = run(&["server", "promote", "me"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no active view token"));
 
     // System trust: a `ptj2.` code with no fingerprint, only for an https host name.
     let out = run(&[

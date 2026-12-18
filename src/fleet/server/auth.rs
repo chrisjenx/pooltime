@@ -245,6 +245,40 @@ pub struct PendingCode {
     pub expires_at: i64,
 }
 
+/// A join code's row: role, name, expiry, use, URL, trust and setup options.
+type CodeRow = (
+    String,
+    String,
+    i64,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// An unused machine join code, as the setup script carries it ([`FleetAuth::pending_setup`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PendingSetup {
+    pub name: String,
+    /// The server URL in the code.
+    pub url: String,
+    /// The code trusts the system's certificate authorities (else it pins the certificate).
+    pub system: bool,
+    /// The whole code (`ptj1.`/`ptj2.`): a secret.
+    pub join_code: String,
+    /// The setup options it was made with (JSON).
+    pub setup: Option<String>,
+}
+
+impl std::fmt::Debug for PendingSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingSetup")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Cheap to clone: every clone shares the one connection.
 #[derive(Clone)]
 pub struct FleetAuth {
@@ -255,7 +289,8 @@ fn hash(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 
-fn valid_name(name: &str) -> bool {
+/// Whether `name` may name a machine or view: 1-64 letters, digits, `-`, `_` or `.`.
+pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
@@ -323,6 +358,24 @@ impl FleetAuth {
         if !has_prefs {
             conn.execute_batch("ALTER TABLE push_tokens ADD COLUMN prefs TEXT")?;
         }
+        // Machine setup scripts came later: a code's server URL, trust (the certificate's
+        // fingerprint, or `system`) and setup options (JSON). NULL: a code made without them.
+        for col in ["url", "trust", "setup"] {
+            let has = conn
+                .prepare("SELECT 1 FROM pragma_table_info('join_codes') WHERE name = ?1")?
+                .exists([col])?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE join_codes ADD COLUMN {col} TEXT"))?;
+            }
+        }
+        // The hosts machines and views reached the server by when they joined (their `Host`),
+        // so `add-machine` can say when a code points somewhere else.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS join_hosts (
+                 host TEXT PRIMARY KEY,
+                 last_at INTEGER NOT NULL
+             );",
+        )?;
         Ok(FleetAuth {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -341,17 +394,39 @@ impl FleetAuth {
         url: &str,
         trust: CodeTrust<'_>,
     ) -> anyhow::Result<String> {
+        self.create_join_code_with(role, name, ttl, url, trust, None)
+    }
+
+    /// [`FleetAuth::create_join_code`], keeping `setup` (a machine's setup options, JSON) with
+    /// it for the setup script ([`FleetAuth::pending_setup`]).
+    pub fn create_join_code_with(
+        &self,
+        role: Role,
+        name: &str,
+        ttl: Duration,
+        url: &str,
+        trust: CodeTrust<'_>,
+        setup: Option<&str>,
+    ) -> anyhow::Result<String> {
         if !valid_name(name) {
             bail!("name must be 1-64 characters of letters, digits, `-`, `_` or `.`");
         }
         let code = random_hex(16);
+        let trust_col = match trust {
+            CodeTrust::Pinned(fp) => fp.to_string(),
+            CodeTrust::System => TRUST_SYSTEM.to_string(),
+        };
         self.conn().execute(
-            "INSERT INTO join_codes (code_hash, role, name, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO join_codes (code_hash, role, name, expires_at, url, trust, setup)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 hash(&code),
                 role.as_str(),
                 name,
-                now_secs() + ttl.as_secs() as i64
+                now_secs() + ttl.as_secs() as i64,
+                url,
+                trust_col,
+                setup
             ],
         )?;
         Ok(match trust {
@@ -415,6 +490,76 @@ impl FleetAuth {
                 name: name.clone(),
             },
         ))
+    }
+
+    /// The machine join code whose secret is `secret`, rebuilt whole, with the name and setup
+    /// options it was made with: only while it is unused and unexpired, and only for a code made
+    /// with its URL kept (any machine code this version makes). Looking it up never uses it.
+    pub fn pending_setup(&self, secret: &str) -> Option<PendingSetup> {
+        self.pending_setup_at(secret, now_secs())
+    }
+
+    fn pending_setup_at(&self, secret: &str, now: i64) -> Option<PendingSetup> {
+        use rusqlite::OptionalExtension;
+        // By hash: the lookup's timing says nothing about the secret.
+        let row: CodeRow = self
+            .conn()
+            .query_row(
+                "SELECT role, name, expires_at, used_at, url, trust, setup FROM join_codes
+                     WHERE code_hash = ?1",
+                [hash(secret)],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        let (role, name, expires_at, used_at, url, trust, setup) = row;
+        if role != Role::Machine.as_str() || used_at.is_some() || now >= expires_at {
+            return None;
+        }
+        let (url, trust) = (url?, trust?);
+        let code = if trust == TRUST_SYSTEM {
+            JoinCode::system(&url, secret)
+        } else {
+            JoinCode::pinned(&url, &trust, secret)
+        };
+        Some(PendingSetup {
+            name,
+            url,
+            system: trust == TRUST_SYSTEM,
+            join_code: code.encode(),
+            setup,
+        })
+    }
+
+    /// Remember that a client joined through `host` (its `Host` header).
+    pub fn record_join_host(&self, host: &str) -> anyhow::Result<()> {
+        self.conn().execute(
+            "INSERT INTO join_hosts (host, last_at) VALUES (?1, ?2)
+             ON CONFLICT(host) DO UPDATE SET last_at = excluded.last_at",
+            params![host, now_secs()],
+        )?;
+        Ok(())
+    }
+
+    /// The hosts clients joined through, most recent first.
+    pub fn join_hosts(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT host FROM join_hosts ORDER BY last_at DESC, host")?;
+        let rows = st
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
     }
 
     /// A token for a principal of this process (the daemon's plugin host), issued without a join
@@ -546,6 +691,39 @@ impl FleetAuth {
             params![name, role],
         )?;
         Ok(roles)
+    }
+
+    /// Make `name`'s active view token an admin token, so the view it belongs to may also manage
+    /// the fleet (mint machine join codes). The token itself is unchanged: the view keeps working
+    /// without re-joining. An error when `name` already holds an active admin token or has no
+    /// active view token.
+    pub fn promote(&self, name: &str) -> anyhow::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let count = |role: Role| -> rusqlite::Result<i64> {
+            tx.query_row(
+                "SELECT COUNT(*) FROM tokens WHERE name = ?1 AND role = ?2 AND revoked_at IS NULL",
+                params![name, role.as_str()],
+                |r| r.get(0),
+            )
+        };
+        if count(Role::Admin)? > 0 {
+            bail!("{name} is already an admin");
+        }
+        if count(Role::View)? == 0 {
+            bail!("no active view token named {name} (join it first with `pooltime server add-view {name}`)");
+        }
+        tx.execute(
+            "UPDATE tokens SET role = ?1 WHERE name = ?2 AND role = ?3 AND revoked_at IS NULL",
+            params![Role::Admin.as_str(), name, Role::View.as_str()],
+        )?;
+        // Its phones' push tokens follow it: they are keyed by name and role.
+        tx.execute(
+            "UPDATE push_tokens SET role = ?1 WHERE name = ?2 AND role = ?3",
+            params![Role::Admin.as_str(), name, Role::View.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Store the push `token` of a view's device (`p`) with its notification settings (`None`:
@@ -924,6 +1102,103 @@ mod tests {
         assert!(!Role::View.allows(Role::Machine));
         assert!(!Role::Machine.allows(Role::View));
         assert!(!Role::View.allows(Role::Admin));
+    }
+
+    #[test]
+    fn a_pending_setup_is_found_until_its_code_is_used_or_expires() {
+        let (_d, a) = auth();
+        let code = a
+            .create_join_code_with(
+                Role::Machine,
+                "mini",
+                JOIN_TTL,
+                "https://fleet.example.lan:3470",
+                CodeTrust::Pinned("f00d"),
+                Some(r#"{"gui":true}"#),
+            )
+            .unwrap();
+        let secret = code_of(&code);
+        let p = a.pending_setup(&secret).unwrap();
+        assert_eq!(p.name, "mini");
+        assert_eq!(p.join_code, code, "the same code, rebuilt");
+        assert_eq!(p.setup.as_deref(), Some(r#"{"gui":true}"#));
+        assert!(!p.system);
+        assert!(!format!("{p:?}").contains(&secret));
+        // Looking it up doesn't use it.
+        assert!(a.pending_setup(&secret).is_some());
+        let now = now_secs();
+        assert!(a.pending_setup_at(&secret, now + 601).is_none(), "expired");
+        assert!(a.pending_setup("0123").is_none());
+        a.redeem(&secret).unwrap();
+        assert!(a.pending_setup(&secret).is_none(), "used");
+        // A view's code, or one made without a URL kept (an older server), has no script.
+        let view = make(&a, Role::View, "laptop");
+        assert!(a.pending_setup(&view).is_none());
+        a.conn()
+            .execute("UPDATE join_codes SET url = NULL", [])
+            .unwrap();
+        let older = a
+            .create_join_code(
+                Role::Machine,
+                "m2",
+                JOIN_TTL,
+                "https://fleet.example.com",
+                CodeTrust::System,
+            )
+            .unwrap();
+        let older_secret = code_of(&older);
+        a.conn()
+            .execute("UPDATE join_codes SET url = NULL", [])
+            .unwrap();
+        assert!(a.pending_setup(&older_secret).is_none());
+        // A system-trust code comes back as one.
+        let sys = a
+            .create_join_code(
+                Role::Machine,
+                "m3",
+                JOIN_TTL,
+                "https://fleet.example.com",
+                CodeTrust::System,
+            )
+            .unwrap();
+        let p = a.pending_setup(&code_of(&sys)).unwrap();
+        assert!(p.system);
+        assert_eq!(p.join_code, sys);
+    }
+
+    #[test]
+    fn join_hosts_are_remembered_newest_first() {
+        let (_d, a) = auth();
+        assert!(a.join_hosts().unwrap().is_empty());
+        a.record_join_host("fleet.example.com").unwrap();
+        a.record_join_host("10.0.0.5:3470").unwrap();
+        a.record_join_host("fleet.example.com").unwrap();
+        let hosts = a.join_hosts().unwrap();
+        assert_eq!(hosts.len(), 2);
+        assert!(hosts.contains(&"10.0.0.5:3470".to_string()));
+    }
+
+    #[test]
+    fn promote_turns_a_view_token_into_an_admin_token_in_place() {
+        let (_d, a) = auth();
+        assert!(a.promote("laptop").is_err(), "no view yet");
+        let (token, _) = a.redeem(&make(&a, Role::View, "laptop")).unwrap();
+        a.push_register(
+            &principal(Role::View, "laptop"),
+            "push-1",
+            Platform::Ios,
+            None,
+        )
+        .unwrap();
+        a.promote("laptop").unwrap();
+        assert_eq!(a.verify(&token).map(|p| p.role), Some(Role::Admin));
+        assert_eq!(a.push_count(&principal(Role::Admin, "laptop")).unwrap(), 1);
+        let err = a.promote("laptop").unwrap_err().to_string();
+        assert!(err.contains("already an admin"), "{err}");
+        // Revoking takes the promoted token away like any other.
+        assert!(a.revoke("laptop").unwrap());
+        assert_eq!(a.verify(&token), None);
+        assert!(a.promote("laptop").is_err());
     }
 
     #[test]

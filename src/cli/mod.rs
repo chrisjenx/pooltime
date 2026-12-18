@@ -7,6 +7,7 @@ pub mod agent;
 pub mod client;
 pub mod connect;
 pub mod doctor;
+pub mod fleet;
 pub mod import;
 pub mod logs;
 pub mod models;
@@ -109,6 +110,9 @@ pub enum Command {
     Agent(agent::AgentCmd),
     /// Fleet view: every machine's Claude Code sessions in one terminal screen.
     View(view::ViewArgs),
+    /// Manage the fleet from a joined admin view: onboard a machine over SSH in one command.
+    #[command(subcommand)]
+    Fleet(fleet::FleetCmd),
     /// Plugins: list, install, enable or disable them, read their logs, run one in the foreground.
     #[command(subcommand)]
     Plugin(plugin::PluginCmd),
@@ -233,6 +237,7 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
             Command::Server(cmd) => server::run(&paths, cmd).await,
             Command::Agent(cmd) => agent::run(&paths, cmd).await,
             Command::View(args) => view::run(&paths, args).await,
+            Command::Fleet(cmd) => fleet::run(&paths, cmd).await,
             Command::Update(args) => update::run(&paths, args).await,
             Command::Plugin(cmd) => plugin::run(&paths, cmd).await,
             Command::Statusline { .. } => unreachable!("handled before the runtime starts"),

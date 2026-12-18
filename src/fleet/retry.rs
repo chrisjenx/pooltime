@@ -1,7 +1,8 @@
 //! A busy fleet server: its answers as typed errors (so a 429 and its `Retry-After` can be seen),
 //! and which failed calls are worth making again.
 //!
-//! pooltime itself never rate limits; a 429 comes from a reverse proxy in front of the server.
+//! pooltime itself rate limits only admins' machine join codes (`POST /fleet/v1/machines/join-code`);
+//! any other 429 comes from a reverse proxy in front of the server.
 
 use std::time::Duration;
 

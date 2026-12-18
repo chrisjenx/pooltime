@@ -42,6 +42,18 @@ pub fn fingerprint(der: &[u8]) -> String {
     hex::encode(Sha256::digest(der))
 }
 
+/// curl's `--pinnedpubkey` for this certificate's key: `sha256//` and the base64 SHA-256 of its
+/// SubjectPublicKeyInfo. Lets `curl -k` trust exactly this self-signed server.
+pub fn spki_pin(m: &TlsMaterial) -> anyhow::Result<String> {
+    use rcgen::PublicKeyData;
+    let key = rcgen::KeyPair::from_pem(&m.key_pem).context("parse the key PEM")?;
+    Ok(format!(
+        "sha256//{}",
+        base64::engine::general_purpose::STANDARD
+            .encode(Sha256::digest(key.subject_public_key_info()))
+    ))
+}
+
 pub fn der_to_pem(der: &[u8]) -> String {
     let b64 = base64::engine::general_purpose::STANDARD.encode(der);
     let mut out = String::from("-----BEGIN CERTIFICATE-----\n");

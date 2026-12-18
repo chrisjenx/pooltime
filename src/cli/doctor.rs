@@ -220,9 +220,21 @@ pub async fn checks(paths: &Paths, opts: &Options) -> Vec<Check> {
             Config::default()
         }
     };
+    let addr = probe_addr(cfg.host, cfg.port);
+    if agent_only(paths, addr).await {
+        out.push(Check::new(
+            Level::Info,
+            "pool",
+            "agent-only machine: pool checks skipped (see pooltime agent doctor)",
+        ));
+        let (version, release_date) = version_check(opts).await;
+        out.push(version);
+        out.push(clock_check(release_date, OffsetDateTime::now_utc()));
+        out.extend(permission_checks(paths));
+        return out;
+    }
     out.push(service_check(paths));
 
-    let addr = probe_addr(cfg.host, cfg.port);
     let located = client::locate(paths).await.ok();
     let daemon = match &located {
         Some(Located::Daemon(c)) => Some(c),
@@ -304,6 +316,27 @@ pub async fn checks(paths: &Paths, opts: &Options) -> Vec<Check> {
     out.push(storage_check(paths, &cfg.retention, journal_rows));
     out.push(retention_check(&cfg.retention));
     out
+}
+
+/// A fleet agent with no pool here: `agent.toml` exists, no account was ever added, no pool
+/// service is installed and none answers on the pool's port.
+async fn agent_only(paths: &Paths, addr: SocketAddr) -> bool {
+    agent_only_by(paths, pool_service_installed(paths))
+        && crate::server::health::probe(addr).await != Probe::Pooltime
+}
+
+fn agent_only_by(paths: &Paths, service_installed: bool) -> bool {
+    let no_accounts = std::fs::read_dir(&paths.accounts)
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(true);
+    paths.fleet_dir().join("agent.toml").is_file() && no_accounts && !service_installed
+}
+
+fn pool_service_installed(paths: &Paths) -> bool {
+    Backend::native()
+        .and_then(|b| Ok((b, Env::from_process(paths)?)))
+        .and_then(|(b, env)| b.status(&env, &SystemRunner))
+        .is_ok_and(|s| s.installed)
 }
 
 /// `$HOME/.pooltime`, the data dir a status line wrapper without `POOLTIME_HOME=` reads.
@@ -1440,6 +1473,19 @@ fn retention_check(ret: &RetentionCfg) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_machine_with_only_an_agent_is_agent_only() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        assert!(!agent_only_by(&paths, false), "no agent.toml");
+        std::fs::create_dir_all(paths.fleet_dir()).unwrap();
+        std::fs::write(paths.fleet_dir().join("agent.toml"), "").unwrap();
+        assert!(agent_only_by(&paths, false));
+        assert!(!agent_only_by(&paths, true), "a pool service is installed");
+        std::fs::create_dir_all(paths.accounts.join("acct-a")).unwrap();
+        assert!(!agent_only_by(&paths, false), "an account exists");
+    }
 
     #[test]
     fn http_date_parses() {

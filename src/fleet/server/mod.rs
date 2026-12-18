@@ -63,6 +63,97 @@ pub struct Settings {
     /// The pool's paths, whose `config.toml` holds `[fleet.weights]` (re-read when it changes,
     /// written by an Apply). `None`: the weights above, fixed.
     pub config: Option<crate::config::Paths>,
+    /// Where the machine join codes an admin asks for (`POST /fleet/v1/machines/join-code`) tell
+    /// the machine to connect, and the certificate they pin. `None`: only codes whose request
+    /// names a URL can be made.
+    pub join: Option<JoinTarget>,
+}
+
+/// The default server URL and trust a join code made by the server itself carries, the same
+/// `pooltime server add-machine` puts in one: the saved join URL ([`SavedJoin`]), else the first
+/// advertised host, pinned to this server's certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinTarget {
+    pub url: String,
+    /// Codes trust the system's certificate authorities (a server behind a proxy with a public
+    /// certificate); else they pin `fingerprint`.
+    pub system: bool,
+    pub fingerprint: String,
+    /// curl's `--pinnedpubkey` for this server's own key ([`tls::spki_pin`]), for setup
+    /// one-liners under pinned trust.
+    pub spki: String,
+    /// The fleet dir whose saved join URL ([`SavedJoin`]) overrides `url` and `system` as it is
+    /// now, so `pooltime server join-url` applies without a restart.
+    pub saved_in: Option<std::path::PathBuf>,
+}
+
+impl JoinTarget {
+    /// The target under `fleet_dir` for a server with `material`, advertising `advertise` on
+    /// `port` (as `Hosted` and `add-machine` see them).
+    pub fn under(
+        fleet_dir: &Path,
+        advertise: &[String],
+        port: Option<u16>,
+        material: &tls::TlsMaterial,
+    ) -> JoinTarget {
+        JoinTarget {
+            url: default_join_url(fleet_dir, advertise, port),
+            system: false,
+            fingerprint: material.fingerprint.clone(),
+            spki: tls::spki_pin(material).unwrap_or_default(),
+            saved_in: Some(fleet_dir.to_path_buf()),
+        }
+    }
+
+    /// The URL and whether codes trust the system's authorities, the saved join URL first.
+    pub fn current(&self) -> (String, bool) {
+        match self.saved_in.as_deref().and_then(SavedJoin::load) {
+            Some(saved) => (saved.url, saved.trust == SavedTrust::System),
+            None => (self.url.clone(), self.system),
+        }
+    }
+}
+
+/// The join URL and trust an operator saved (`pooltime server join-url`), for when the
+/// advertised host isn't how machines reach the server (a reverse proxy with a public URL).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedJoin {
+    pub url: String,
+    pub trust: SavedTrust,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedTrust {
+    Pinned,
+    System,
+}
+
+const JOIN_FILE: &str = "join.json";
+
+impl SavedJoin {
+    pub fn load(fleet_dir: &Path) -> Option<SavedJoin> {
+        let bytes = std::fs::read(fleet_dir.join(JOIN_FILE)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn save(&self, fleet_dir: &Path) -> anyhow::Result<()> {
+        tls::create_private_dir(fleet_dir)?;
+        crate::fsutil::atomic_write(
+            &fleet_dir.join(JOIN_FILE),
+            &serde_json::to_vec_pretty(self)?,
+            0o600,
+        )?;
+        Ok(())
+    }
+
+    pub fn clear(fleet_dir: &Path) -> anyhow::Result<bool> {
+        match std::fs::remove_file(fleet_dir.join(JOIN_FILE)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 /// Default [`Settings::sse_keepalive`].
@@ -82,6 +173,7 @@ impl Default for Settings {
             weights: placement::Weights::new(),
             fleet_db: None,
             config: None,
+            join: None,
         }
     }
 }
@@ -111,7 +203,15 @@ pub struct FleetState {
     pub weight_store: Option<weights::WeightStore>,
     /// When each machine was last sampled for it.
     sampled: Mutex<std::collections::HashMap<String, Instant>>,
+    /// Machine join codes each admin made lately ([`JOIN_CODE_LIMIT`]).
+    join_codes: Mutex<std::collections::HashMap<String, Vec<Instant>>>,
 }
+
+/// How many machine join codes one admin may make per [`JOIN_CODE_WINDOW`] through the API.
+/// Onboarding makes one per machine (and one again after a failed join); more means something
+/// is looping, or a token is being misused.
+pub const JOIN_CODE_LIMIT: usize = 10;
+pub const JOIN_CODE_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// A snapshot's JSON with the assistant's brief: the registry's JSON it was made from, the
 /// brief's version, and the result.
@@ -199,6 +299,7 @@ impl FleetState {
             registry: Mutex::new(registry),
             assistant: Assistant::from_settings(&settings).map(Arc::new),
             assistant_json: Mutex::new(None),
+            join_codes: Mutex::default(),
             settings,
             changed: watch::channel(0).0,
             transcripts: Default::default(),
@@ -349,6 +450,23 @@ impl FleetState {
         });
     }
 
+    /// Count a machine join code `admin` makes at `now`: `Err(wait)` when it is over
+    /// [`JOIN_CODE_LIMIT`] in the last [`JOIN_CODE_WINDOW`] (then nothing is counted).
+    pub(crate) fn take_join_code(&self, admin: &str, now: Instant) -> Result<(), Duration> {
+        let mut all = self.join_codes.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|_, times| {
+            times.retain(|t| now.saturating_duration_since(*t) < JOIN_CODE_WINDOW);
+            !times.is_empty()
+        });
+        let times = all.entry(admin.to_owned()).or_default();
+        if times.len() >= JOIN_CODE_LIMIT {
+            let oldest = times.iter().min().copied().unwrap_or(now);
+            return Err(JOIN_CODE_WINDOW.saturating_sub(now.saturating_duration_since(oldest)));
+        }
+        times.push(now);
+        Ok(())
+    }
+
     fn registry(&self) -> MutexGuard<'_, Registry> {
         self.registry.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -488,6 +606,58 @@ const PORT_FILE: &str = "port";
 /// How often a running server looks for machines revoked by `pooltime server revoke`.
 const REVOKED_SWEEP: Duration = Duration::from_secs(15);
 
+/// The fleet server's port when none was ever recorded.
+pub const DEFAULT_PORT: u16 = 3470;
+
+/// `https://host:port`, bracketing a bare IPv6 address.
+pub fn join_url(host: &str, port: u16) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("https://[{host}]:{port}")
+    } else {
+        format!("https://{host}:{port}")
+    }
+}
+
+/// The persisted `--advertise` list under `fleet_dir`, in the order given on the command line.
+pub fn advertised_hosts(fleet_dir: &Path) -> Vec<String> {
+    std::fs::read(fleet_dir.join("tls").join("advertise.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// The URL a join code carries by default: the first advertised host (`advertise`, else the
+/// persisted list, else `127.0.0.1`) on `port` (else the last port, else [`DEFAULT_PORT`]).
+pub fn default_join_url(fleet_dir: &Path, advertise: &[String], port: Option<u16>) -> String {
+    let host = advertise
+        .first()
+        .cloned()
+        .or_else(|| advertised_hosts(fleet_dir).into_iter().next());
+    let port = port
+        .filter(|p| *p != 0)
+        .or_else(|| Hosted::last_port(fleet_dir))
+        .unwrap_or(DEFAULT_PORT);
+    join_url(host.as_deref().unwrap_or("127.0.0.1"), port)
+}
+
+/// A system-trust URL must be https with a host name: public certificate authorities don't
+/// certify bare IPs in practice, and host name verification is the whole check.
+pub fn check_system_url(url: &str) -> anyhow::Result<()> {
+    let u = reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("invalid URL {url:?}: {e}"))?;
+    if u.scheme() != "https" {
+        anyhow::bail!("system trust needs an https:// URL");
+    }
+    if u.host_str().is_none() {
+        anyhow::bail!("the URL has no host");
+    }
+    if u.domain().is_none() {
+        anyhow::bail!(
+            "system trust needs a host name in the URL, not an IP address (use the default pinned trust for an IP)"
+        );
+    }
+    Ok(())
+}
+
 /// A fleet server ready to run: its tokens and keys, certificate and address.
 #[derive(Clone)]
 pub struct Hosted {
@@ -526,6 +696,12 @@ impl Hosted {
                 ))),
                 weights: crate::config::weight_map(&cfg.weights),
                 fleet_db: Some(fleet_dir.join("fleet.db")),
+                join: Some(JoinTarget::under(
+                    fleet_dir,
+                    &cfg.advertise,
+                    Some(cfg.port),
+                    &material,
+                )),
                 ..Settings::default()
             },
             pool: Arc::default(),
