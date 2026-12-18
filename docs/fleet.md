@@ -323,6 +323,24 @@ pooltime view
 `pooltime view --json` prints the fleet snapshot (machines and sessions) as JSON and exits. It
 shows the same profile's sessions as the view would (below).
 
+Scripts (smoke tests, an Ansible verify step) can drive sessions without the TUI, through the
+same fleet API:
+
+```sh
+pooltime view start app "run the test suite" --machine mini-1 --json   # prints the new session's id
+pooltime view reply SESSION-ID "yes, go ahead"
+pooltime view peek SESSION-ID --json        # open question, latest text, recent tool calls
+pooltime view stop SESSION-ID
+```
+
+`start` takes a repo name or GitHub project, and `--machine M`, `--profile P`, `--name` and
+`--subdir` as needed; without `--machine` the server places the session. `--profile` is refused
+when the server or the machine is too old to pass a profile on, rather than starting the session
+in the machine's default profile. `reply`, `peek` and
+`stop` take a session id or a unique start of one. Each prints a line, or with `--json` the
+server's answer (`ok`, `machine`, `session_id`, `error`, and `peek` for peek). The exit code is 1
+when the machine refuses.
+
 The view follows the Claude Code profile it is started in, like `claude` does: with
 `CLAUDE_CONFIG_DIR=~/.claude-work` (set by direnv, say) it shows the work profile's sessions and
 starts new ones there. With `CLAUDE_CONFIG_DIR` unset it shows every profile. `--profile ID`
