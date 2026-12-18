@@ -17,35 +17,59 @@ Step 1 for every new machine is one line. On the fleet server:
 
 ```sh
 pooltime server join-url https://fleet.example.lan:3470   # once: the URL machines join (shown with no argument)
-pooltime server add-machine mini-1 --role heavy --repo app=https://github.com/me/app.git
+pooltime server add-machine mini-1 --ssh me@mini-1.example.lan --role heavy --repo app=https://github.com/me/app.git
 ```
+
+`--ssh` is the `[user@]host` views attach to the mini's sessions with. Without it the script sets
+the mini's own `user@hostname` (and `add-machine` warns), which only works where that name
+resolves from every view; change it later on the mini with `pooltime agent set --ssh TARGET`.
+`add-machine` also warns when the name is already an active machine (see below).
 
 `add-machine` prints the join code on stdout and, on stderr, a one-liner valid for 10 minutes:
 
 ```
- { curl -fsSLk --pinnedpubkey 'sha256//…' 'https://fleet.example.lan:3470/fleet/v1/join/<secret>/install.sh' || echo '…'; } | sh
+ { curl -fsLk --pinnedpubkey 'sha256//…' 'https://fleet.example.lan:3470/fleet/v1/join/<secret>/install.sh' || echo …; } | sh
 ```
 
 Paste it into a terminal on the mini (at the console, or over `ssh -t`), with its leading space:
 the link is the join secret until the machine joins, and shells set to ignore lines starting with a
 space (bash `HISTCONTROL=ignorespace`, zsh `HIST_IGNORE_SPACE`) keep it out of history. If the
-script can't be fetched (the code is used, expired or wrong) the line fails saying so, rather than
-running nothing. The script it fetches is the
+script can't be fetched (the code is used, expired or wrong, or the server can't be reached) the
+line fails saying which, rather than running nothing. The script it fetches is the
 same on macOS and Linux and safe to re-run. It:
 
 1. checks the Command Line Tools, git, curl and tar;
-2. installs pooltime (with Homebrew if it is there, else the release tarball, checksum verified)
-   and Claude Code if missing;
-3. joins the fleet as `mini-1` (skipped when already joined under that name);
+2. installs pooltime (with Homebrew if it is there, else the release tarball, checksum verified,
+   into `~/.local/bin`) and Claude Code if missing; when either went into `~/.local/bin` it puts
+   that on `PATH` for new shells, once (`~/.zprofile` for zsh, else `~/.profile`), and the
+   commands it prints are absolute paths, so they work before a new shell does;
+3. joins the fleet as `mini-1` (skipped when already joined under that name, and then the code it
+   carried is dropped on the server, so it can't join another machine as `mini-1`);
 4. sets the profile (`~/.claude-personal` unless `--profile`), role, capacity, the `claude` path,
-   clones the repos, trusts them in Claude Code (`pooltime agent trust`), and checks inference;
+   the `--ssh` target (and prints it, with how to change it), clones the repos, trusts them in
+   Claude Code (`pooltime agent trust`), and checks inference;
 5. installs the service (a LaunchDaemon on macOS, `--gui` for a LaunchAgent in the login session;
-   a systemd user unit on Linux), asking for `sudo` on the terminal (`/dev/tty`) when it needs it;
-6. runs `pooltime agent doctor`, then lists what is left to do at the console (Energy settings,
-   FileVault or auto-login, Xcode, Android Studio, `gh auth login`).
+   a systemd user unit on Linux). Before anything runs as root it says what will be installed and
+   asks `Go ahead? [y/N]` on the terminal (`/dev/tty`), and `sudo` asks for the password there.
+   With no terminal (`curl … | sh` from a script or a non-interactive `ssh`) it never runs `sudo`,
+   even where `sudo` needs no password: it stops and says how to finish;
+6. runs `pooltime agent doctor` (which also checks the service is installed and running), then
+   lists what is left to do at the console (Energy settings, FileVault or auto-login, Xcode,
+   Android Studio, `gh auth login`).
+
+Settings for the script go before `sh` in the one-liner (`… | POOLTIME_SETUP_YES=1 sh`):
+
+| Variable | Effect |
+|---|---|
+| `POOLTIME_SETUP_YES=1` | approve the service step without the y/N question (a terminal is still needed for `sudo`) |
+| `POOLTIME_SETUP_NO_SERVICE=1` | skip the service step: no `sudo` at all; install it later with `pooltime agent service install --headless` |
+| `POOLTIME_SETUP_NO_BREW=1` | never use Homebrew, even when it is there: pooltime goes into `~/.local/bin` (a shared machine whose Homebrew is someone else's) |
 
 The URL holds the join secret: fetching it does not use the code up, joining does. Once the code is
 used, revoked or expired the URL answers a bare 404. The script never prints the code or any key.
+A new code for a machine already joined under that name is safe to run there: the script skips the
+join and drops the code (`DELETE /fleet/v1/join/<secret>`, by the secret alone, as the script is
+fetched).
 If it stops after joining, it says how to finish: the step's `pooltime` command by hand, then
 `pooltime agent doctor`, or a new code from `pooltime server add-machine` for the same name, whose
 one-liner skips the join and carries on.
@@ -246,9 +270,13 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/dev.pooltime.fleet-agent.
 ```
 
 (Without `--print`, `install --headless` runs them through `sudo` itself and asks for the
+password. It does that only on a terminal: with no terminal on stdin it runs no `sudo` and says
+how to finish, unless `--yes` lets it run `sudo -n`, which works only where `sudo` needs no
 password.) The agent then starts at boot with nobody logged in, restarts when it exits and logs
 to `~/.pooltime/logs/fleet-agent.log`. `sudo launchctl print system/dev.pooltime.fleet-agent`
-shows the job's state.
+shows the job's state, and `pooltime agent doctor` checks the service is installed and running.
+Only one `pooltime agent run` runs per `POOLTIME_HOME` (it holds `fleet/agent.lock`): a second one
+refuses with the first one's pid, and `agent doctor` warns when it sees more than one.
 
 - The service keeps the `PATH` of the shell that ran the install, so run it from a shell where
   `claude`, `git`, `gh` and `ssh` resolve (over SSH, a non-login shell may lack
@@ -350,4 +378,6 @@ In Ansible, set `pooltime_home`, `pooltime_claude_config_dir` and `pooltime_serv
 | `gh` or `git push` fail in sessions, but work over SSH | they use the Keychain: `gh auth login --insecure-storage`, `gh auth setup-git`, a key without a passphrase |
 | machine offline in the view | `tail ~/.pooltime/logs/fleet-agent.log` on the mini; `pooltime server tokens` shows it active |
 | sessions don't start | the repo is trusted in that Claude config dir, and `claude` resolves in the service's `PATH` |
-| a view can't open sessions | `--ssh` target set and reachable from the view's machine with your keys |
+| a view can't open sessions | `--ssh` target set and reachable from the view's machine with your keys (`pooltime agent set --ssh TARGET` on the mini) |
+| `pooltime: command not found` in a new shell after setup | the setup put `~/.local/bin` on `PATH` in `~/.zprofile` or `~/.profile`: open a new login shell, or use the absolute path it printed |
+| `agent run`: another `pooltime agent run` is already running | stop the other one (the service, or a foreground run), or give this one its own `POOLTIME_HOME` |

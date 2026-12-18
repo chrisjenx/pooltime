@@ -542,6 +542,18 @@ impl FleetAuth {
         })
     }
 
+    /// Drop the unused machine join code whose secret is `secret`, the secret being the only
+    /// authority (as for its setup script): a setup script that finds its machine already
+    /// joined says its code isn't needed. Whether one was dropped; a used code, a view's or an
+    /// unknown one is left alone.
+    pub fn cancel_setup(&self, secret: &str) -> anyhow::Result<bool> {
+        let n = self.conn().execute(
+            "DELETE FROM join_codes WHERE code_hash = ?1 AND role = ?2 AND used_at IS NULL",
+            params![hash(secret), Role::Machine.as_str()],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Remember that a client joined through `host` (its `Host` header).
     pub fn record_join_host(&self, host: &str) -> anyhow::Result<()> {
         self.conn().execute(

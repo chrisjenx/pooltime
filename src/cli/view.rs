@@ -92,6 +92,13 @@ pub enum ViewCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Remove a session from the fleet's list (as the view's remove does).
+    Remove {
+        /// The session id (or a unique start of one).
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -186,7 +193,8 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
             cmd @ (ViewCmd::Start { .. }
             | ViewCmd::Reply { .. }
             | ViewCmd::Peek { .. }
-            | ViewCmd::Stop { .. }),
+            | ViewCmd::Stop { .. }
+            | ViewCmd::Remove { .. }),
         ) => return run_session(&Client::new(&cfg)?, args.profile.as_deref(), cmd).await,
         cmd => cmd,
     };
@@ -263,7 +271,7 @@ async fn run_assistant(
     Ok(0)
 }
 
-/// `pooltime view start|reply|peek|stop`, through the same fleet API the view uses. `profile`
+/// `pooltime view start|reply|peek|stop|remove`, through the same fleet API the view uses. `profile`
 /// is `--profile` as given (never the one `CLAUDE_CONFIG_DIR` implies). Exits 1 when the
 /// machine refuses.
 async fn run_session(client: &Client, profile: Option<&str>, cmd: ViewCmd) -> anyhow::Result<i32> {
@@ -341,7 +349,14 @@ async fn run_session(client: &Client, profile: Option<&str>, cmd: ViewCmd) -> an
             let said = format!("stopped {id} on {machine}");
             (json, Answer::of(r.ok, r.error, said, v))
         }
-        _ => unreachable!("run_session takes start, reply, peek and stop"),
+        ViewCmd::Remove { id, json } => {
+            let id = resolve_session(client, &id).await?;
+            let (machine, r) = client.session_action(&id, "remove").await?;
+            let v = json!({ "ok": r.ok, "machine": machine, "session_id": id, "error": r.error });
+            let said = format!("removed {id} on {machine}");
+            (json, Answer::of(r.ok, r.error, said, v))
+        }
+        _ => unreachable!("run_session takes start, reply, peek, stop and remove"),
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&answer.json)?);
@@ -396,7 +411,7 @@ fn profile_refusal(
     }
 }
 
-/// What one of `start|reply|peek|stop` answers.
+/// What one of `start|reply|peek|stop|remove` answers.
 struct Answer {
     ok: bool,
     error: Option<String>,
@@ -668,7 +683,7 @@ mod tests {
             Some(ViewCmd::Start { ref repo, ref prompt, machine: Some(ref m), json: true, .. })
                 if repo == "app" && prompt == "fix it" && m == "mini-1"
         ));
-        for sub in ["reply", "peek", "stop"] {
+        for sub in ["reply", "peek", "stop", "remove"] {
             let mut argv = vec!["pooltime", sub, "abc"];
             if sub == "reply" {
                 argv.push("ok");

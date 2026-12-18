@@ -94,12 +94,15 @@ code; with no argument it shows the current one, `--clear` goes back to the adve
 `add-machine` warns when the URL is a loopback address or a host no machine has joined through yet.
 
 `add-machine` also prints (on stderr) a one-liner that sets the whole machine up:
-`{ curl -fsSL https://<server>/fleet/v1/join/<secret>/install.sh || echo …; } | sh` (pinned codes
+`{ curl -fsL https://<server>/fleet/v1/join/<secret>/install.sh || echo …; } | sh` (pinned codes
 add `-k --pinnedpubkey sha256//…`, the server key's hash; the `|| echo` makes a failed fetch fail
 with a reason instead of running nothing). The link is the secret, so it is printed with a leading
 space that keeps it out of shell history where the shell ignores such lines. The options `--role`, `--capacity`,
-`--repo NAME=GIT_URL`, `--profile DIR`, `--gui` and `--ssh` go into the script. Only an unused,
+`--repo NAME=GIT_URL`, `--profile DIR`, `--gui` and `--ssh` go into the script (without `--ssh`
+views attach with the machine's own `user@hostname`, and `add-machine` warns). Only an unused,
 unexpired machine code opens that URL; fetching does not use it up, and anything else gets a bare 404.
+`DELETE` on `/fleet/v1/join/<secret>` drops an unused machine code by its secret (the script does
+that when its machine has joined already under that name).
 [Fleet rollout](fleet-rollout.md#one-command) lists what the script does. From a laptop with an
 `--admin` view, `pooltime fleet onboard [user@]host` asks the server for such a code
 (`POST /fleet/v1/machines/join-code`, admins only, at most 10 per admin per 10 minutes, logged
@@ -370,13 +373,14 @@ pooltime view start app "run the test suite" --machine mini-1 --json   # prints 
 pooltime view reply SESSION-ID "yes, go ahead"
 pooltime view peek SESSION-ID --json        # open question, latest text, recent tool calls
 pooltime view stop SESSION-ID
+pooltime view remove SESSION-ID             # take it off the fleet's list, as the view's remove does
 ```
 
 `start` takes a repo name or GitHub project, and `--machine M`, `--profile P`, `--name` and
 `--subdir` as needed; without `--machine` the server places the session. `--profile` is refused
 when the server or the machine is too old to pass a profile on, rather than starting the session
-in the machine's default profile. `reply`, `peek` and
-`stop` take a session id or a unique start of one. Each prints a line, or with `--json` the
+in the machine's default profile. `reply`, `peek`,
+`stop` and `remove` take a session id or a unique start of one. Each prints a line, or with `--json` the
 server's answer (`ok`, `machine`, `session_id`, `error`, and `peek` for peek). The exit code is 1
 when the machine refuses.
 

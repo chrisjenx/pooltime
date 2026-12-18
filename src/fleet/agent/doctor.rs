@@ -305,9 +305,110 @@ pub fn check_profile(id: &str, fleet: &[String]) -> Option<Check> {
     })
 }
 
+/// The agent's service (installed, running) and how many `pooltime agent run` processes there
+/// are: checks on this machine only, no network.
+pub fn local_checks(paths: &crate::config::Paths) -> Vec<Check> {
+    use crate::fleet::service;
+    let job = service::Job::new(service::Role::Agent);
+    let log = paths.logs.join("fleet-agent.log");
+    let mut lines = vec![match service::status(&job, paths) {
+        Ok(s) => check_service(&s, &log),
+        Err(e) => Check::warn(format!("agent service: couldn't tell ({e:#})")),
+    }];
+    let ps = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=", "-o", "args="])
+        .output();
+    if let Some(out) = ps.ok().filter(|o| o.status.success()) {
+        if let Some(c) = check_processes(&agent_processes(&String::from_utf8_lossy(&out.stdout))) {
+            lines.push(c);
+        }
+    }
+    lines
+}
+
+/// The service check: installed and running is fine; installed but stopped is broken; not
+/// installed is worth a look (the agent may run in a terminal on purpose).
+pub fn check_service(status: &crate::fleet::service::Status, log: &Path) -> Check {
+    use crate::fleet::service::Status;
+    match status {
+        Status::NotInstalled => Check::warn(
+            "agent service not installed: nothing runs the agent after a restart (pooltime agent service install --headless)",
+        ),
+        Status::Installed {
+            kind,
+            running: Some(true),
+            ..
+        } => Check::ok(format!("agent service running ({kind})")),
+        Status::Installed {
+            kind,
+            at,
+            running: Some(false),
+        } => Check::fail(format!(
+            "agent service installed ({kind}, {}) but not running: see {}",
+            at.display(),
+            log.display()
+        )),
+        Status::Installed {
+            kind, running: None, ..
+        } => Check::warn(format!(
+            "agent service installed ({kind}); couldn't ask whether it runs"
+        )),
+    }
+}
+
+/// The pids of `pooltime agent run` processes in `ps -A -o pid= -o args=` output.
+pub fn agent_processes(ps: &str) -> Vec<u32> {
+    ps.lines()
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            let prog = words.next()?;
+            let is_pooltime = prog.rsplit('/').next() == Some("pooltime");
+            (is_pooltime && words.next() == Some("agent") && words.next() == Some("run"))
+                .then_some(pid)
+        })
+        .collect()
+}
+
+/// More than one agent running: each would take the server's commands.
+pub fn check_processes(pids: &[u32]) -> Option<Check> {
+    (pids.len() > 1).then(|| {
+        let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+        Check::warn(format!(
+            "{} `pooltime agent run` processes are running (pids {}): one per POOLTIME_HOME is expected; a second copy (a service plus a foreground run, or a stale one) can run commands twice",
+            pids.len(),
+            list.join(", ")
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_service_and_extra_agents_are_checked() {
+        use crate::fleet::service::Status;
+        let log = Path::new("/Users/me/.pooltime/logs/fleet-agent.log");
+        assert_eq!(check_service(&Status::NotInstalled, log).mark, Mark::Warn);
+        let installed = |running| Status::Installed {
+            kind: "headless launchd daemon",
+            at: "/Library/LaunchDaemons/dev.pooltime.fleet-agent.plist".into(),
+            running,
+        };
+        assert_eq!(check_service(&installed(Some(true)), log).mark, Mark::Ok);
+        let stopped = check_service(&installed(Some(false)), log);
+        assert_eq!(stopped.mark, Mark::Fail);
+        assert!(stopped.text.contains("fleet-agent.log"), "{}", stopped.text);
+        assert_eq!(check_service(&installed(None), log).mark, Mark::Warn);
+
+        let ps = "  101 /opt/homebrew/bin/pooltime agent run\n  102 pooltime agent doctor\n  103 /Users/me/.local/bin/pooltime agent run\n  104 vim pooltime agent run\n  105 /bin/sh -c pooltime agent run\n";
+        assert_eq!(agent_processes(ps), vec![101, 103]);
+        assert_eq!(check_processes(&[101]), None);
+        let two = check_processes(&[101, 103]).unwrap();
+        assert_eq!(two.mark, Mark::Warn);
+        assert!(two.text.contains("101, 103"), "{}", two.text);
+    }
 
     fn exe(dir: &Path, name: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;

@@ -140,6 +140,10 @@ pub fn router(state: Shared) -> Router {
         .layer(middleware::from_fn(version_gate))
         // Fetched by plain `curl` on a machine being set up: no protocol header.
         .route("/fleet/v1/join/{secret}/install.sh", get(setup_script))
+        .route(
+            "/fleet/v1/join/{secret}",
+            axum::routing::delete(cancel_setup),
+        )
         .with_state(state)
 }
 
@@ -376,7 +380,7 @@ async fn machine_join_code(
         "code": code,
         "expires_in": JOIN_TTL.as_secs(),
         "script_path": crate::fleet::setup::script_path(&secret),
-        "one_liner": crate::fleet::setup::one_liner(&url, &secret, spki.filter(|s| !s.is_empty())),
+        "one_liner": crate::fleet::setup::one_liner(&url, &secret, spki.filter(|s| !s.is_empty()), &req.name),
     }))
     .into_response())
 }
@@ -399,11 +403,16 @@ async fn setup_script(State(state): State<Shared>, Path(secret): Path<String>) -
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
     tracing::info!(machine = %pending.name, "fleet audit: machine setup script fetched");
+    let spki = (!pending.system)
+        .then(|| state.settings.join.as_ref().map(|t| t.spki.as_str()))
+        .flatten()
+        .filter(|s| !s.is_empty());
     let script = crate::fleet::setup::script(
         &pending.name,
         &pending.join_code,
         &opts,
         &crate::fleet::setup::Render::default(),
+        spki,
     );
     (
         [
@@ -413,6 +422,28 @@ async fn setup_script(State(state): State<Shared>, Path(secret): Path<String>) -
         script,
     )
         .into_response()
+}
+
+/// `DELETE /fleet/v1/join/{secret}`: drop an unused machine join code, by its secret alone (as
+/// its setup script is fetched). The setup script calls it when its machine has joined already
+/// under that name, so the code it carried can't join a second machine as this one. 204 when
+/// one was dropped, else a bare 404.
+async fn cancel_setup(State(state): State<Shared>, Path(secret): Path<String>) -> Response {
+    if secret.len() != 32 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let name = state.auth.pending_setup(&secret).map(|p| p.name);
+    match state.auth.cancel_setup(&secret) {
+        Ok(true) => {
+            tracing::info!(machine = %name.unwrap_or_default(), "fleet audit: unused machine join code dropped by its setup script");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, "dropping a machine join code failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// `GET /fleet/v1/whoami` (any token): who the token is, and the Claude Code profile ids the

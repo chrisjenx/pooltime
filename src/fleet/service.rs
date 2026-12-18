@@ -85,6 +85,10 @@ pub struct Options {
     pub headless: bool,
     /// Only print the privileged steps instead of running them through `sudo`.
     pub print_only: bool,
+    /// Without a terminal, run `sudo -n` anyway (works only where sudo needs no password).
+    /// Without it and without a terminal, sudo is never run: installing stops and says how to
+    /// finish.
+    pub yes: bool,
 }
 
 /// Where the (unprivileged) service definition lives.
@@ -281,12 +285,50 @@ pub fn sudo_line(step: &[String]) -> String {
     format!("sudo {}", quoted.join(" "))
 }
 
+/// How `sudo` may run: asking for a password on this terminal, non-interactively (`sudo -n`,
+/// approved with `--yes`), or not at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SudoMode {
+    Ask,
+    NonInteractive,
+    Refuse,
+}
+
+/// sudo asks on a terminal; without one only `--yes` lets it run, as `sudo -n`. A script piped
+/// into `sh` (`curl … | sh`) must not get root just because sudo happens to need no password.
+pub fn sudo_mode(terminal: bool, yes: bool) -> SudoMode {
+    match (terminal, yes) {
+        (true, _) => SudoMode::Ask,
+        (false, true) => SudoMode::NonInteractive,
+        (false, false) => SudoMode::Refuse,
+    }
+}
+
+/// Why sudo wasn't run, with the steps to run by hand.
+pub fn refused_sudo(steps: &[Vec<String>]) -> anyhow::Error {
+    let lines: Vec<String> = steps
+        .iter()
+        .map(|s| format!("  {}", sudo_line(s)))
+        .collect();
+    anyhow::anyhow!(
+        "this needs sudo and there is no terminal to ask on, so nothing was run as root: run it \
+         again on a terminal, pass --yes to let sudo run without one (only where sudo needs no \
+         password), or run these as an administrator:\n{}",
+        lines.join("\n")
+    )
+}
+
 /// Run `steps` through `sudo` (asking for a password on a terminal), printing each first.
+/// Without a terminal sudo runs only with `yes` ([`sudo_mode`]).
 /// `launchctl bootout` may fail (nothing loaded yet); `launchctl bootstrap` is retried briefly
 /// because it can race the teardown of the job it replaces.
-fn run_sudo(steps: &[Vec<String>]) -> anyhow::Result<()> {
+fn run_sudo(steps: &[Vec<String>], yes: bool) -> anyhow::Result<()> {
     use std::io::IsTerminal;
-    let interactive = std::io::stdin().is_terminal();
+    let interactive = match sudo_mode(std::io::stdin().is_terminal(), yes) {
+        SudoMode::Ask => true,
+        SudoMode::NonInteractive => false,
+        SudoMode::Refuse => return Err(refused_sudo(steps)),
+    };
     for step in steps {
         println!("  {}", sudo_line(step));
         let tolerate = step.get(1).is_some_and(|a| a == "bootout");
@@ -394,7 +436,7 @@ pub fn install(
                 });
             }
             println!("installing {} (needs sudo):", daemon_path(job).display());
-            run_sudo(&steps)?;
+            run_sudo(&steps, opts.yes)?;
             return Ok(Installed::Started(daemon_path(job)));
         }
         if daemon_path(job).exists() {
@@ -431,7 +473,7 @@ pub fn install(
         }
         atomic_write(&path, render_unit(job, &bin, args, paths).as_bytes(), 0o644)?;
         if opts.headless && !opts.print_only {
-            enable_linger()?;
+            enable_linger(opts.yes)?;
         }
         run("systemctl", &["--user", "daemon-reload"])?;
         let out = run("systemctl", &["--user", "enable", "--now", &job.unit()])?;
@@ -458,14 +500,14 @@ pub fn linger_step(user: &str) -> Vec<String> {
 }
 
 /// Enable lingering for this user: without sudo when polkit allows it, else through sudo.
-fn enable_linger() -> anyhow::Result<()> {
+fn enable_linger(yes: bool) -> anyhow::Result<()> {
     let user = current_user()?;
     let out = run("loginctl", &["enable-linger", &user])?;
     if out.status.success() {
         return Ok(());
     }
     println!("enabling lingering for {user} (needs sudo):");
-    run_sudo(&[linger_step(&user)])
+    run_sudo(&[linger_step(&user)], yes)
 }
 
 /// Stop the service and remove its definition (a headless one through `sudo`, or with
@@ -492,7 +534,7 @@ pub fn uninstall(
                 pending = steps;
             } else {
                 println!("removing {} (needs sudo):", daemon.display());
-                run_sudo(&steps)?;
+                run_sudo(&steps, opts.yes)?;
             }
         }
         let staged = paths.fleet_dir().join(format!("{}.plist", job.label()));
@@ -508,9 +550,93 @@ pub fn uninstall(
     Ok((had, pending))
 }
 
+/// Whether a service is installed, and running, as `agent doctor` reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    NotInstalled,
+    Installed {
+        /// What kind: a headless launchd daemon, a login-session agent, a systemd user unit.
+        kind: &'static str,
+        /// Its definition.
+        at: PathBuf,
+        /// `None`: couldn't ask launchd or systemd.
+        running: Option<bool>,
+    },
+}
+
+/// Whether `launchctl print` output says the job runs now.
+pub fn launchd_running(print: &str) -> bool {
+    print.lines().any(|l| l.trim() == "state = running")
+}
+
+/// The service's [`Status`], from its definition and launchd or systemd.
+pub fn status(job: &Job, paths: &Paths) -> anyhow::Result<Status> {
+    let env = Env::from_process(paths)?;
+    let path = definition_path(job, &env);
+    if cfg!(target_os = "macos") {
+        let daemon = daemon_path(job);
+        let (kind, at, target) = if daemon.exists() {
+            (
+                "headless launchd daemon",
+                daemon,
+                format!("system/{}", job.label()),
+            )
+        } else if path.exists() {
+            (
+                "login-session launchd agent",
+                path,
+                format!("gui/{}/{}", env.uid, job.label()),
+            )
+        } else {
+            return Ok(Status::NotInstalled);
+        };
+        let running = run("launchctl", &["print", &target])
+            .ok()
+            .map(|o| o.status.success() && launchd_running(&String::from_utf8_lossy(&o.stdout)));
+        return Ok(Status::Installed { kind, at, running });
+    }
+    if !path.exists() {
+        return Ok(Status::NotInstalled);
+    }
+    let running = run("systemctl", &["--user", "is-active", &job.unit()])
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active");
+    Ok(Status::Installed {
+        kind: "systemd user unit",
+        at: path,
+        running,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sudo_runs_without_a_terminal_only_when_approved() {
+        assert_eq!(sudo_mode(true, false), SudoMode::Ask);
+        assert_eq!(sudo_mode(true, true), SudoMode::Ask);
+        assert_eq!(sudo_mode(false, true), SudoMode::NonInteractive);
+        assert_eq!(sudo_mode(false, false), SudoMode::Refuse);
+        let job = Job::new(Role::Agent);
+        let e = refused_sudo(&daemon_uninstall_steps(&job)).to_string();
+        assert!(e.contains("no terminal"), "{e}");
+        assert!(e.contains("--yes"), "{e}");
+        assert!(
+            e.contains("sudo rm -f /Library/LaunchDaemons/dev.pooltime.fleet-agent.plist"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn launchd_print_says_whether_it_runs() {
+        assert!(launchd_running(
+            "system/dev.pooltime.fleet-agent = {\n\tactive count = 1\n\tstate = running\n"
+        ));
+        assert!(!launchd_running(
+            "gui/501/dev.pooltime.fleet-agent = {\n\tstate = not running\n"
+        ));
+    }
 
     fn paths() -> Paths {
         Paths::under(Path::new("/h/.pooltime"))

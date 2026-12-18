@@ -143,6 +143,7 @@ impl FleetApi for FakeApi {
             CODE,
             opts,
             &setup::Render::default(),
+            None,
         )))
     }
 

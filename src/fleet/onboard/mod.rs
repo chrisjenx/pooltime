@@ -282,6 +282,7 @@ impl<R: Remote, A: FleetApi> Run<'_, R, A> {
             "<join code>",
             &plan.opts,
             &setup::Render::default(),
+            None,
         );
         // The install.sh it inlines is long and always the same: show where it goes.
         let open = "sh <<'POOLTIME_INSTALL_SH'\n";
