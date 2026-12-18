@@ -553,6 +553,7 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
                 current: crate::version::Version::parse(env!("CARGO_PKG_VERSION"))
                     .context("own version")?,
                 method,
+                policy: crate::fleet::server::update::load(&dir)?,
                 tty: std::io::stdin().is_terminal(),
                 now_ms: crate::util::now_ms(),
             };

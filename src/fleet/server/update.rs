@@ -17,10 +17,10 @@ use crate::version::Version;
 
 pub const POLICY_FILE: &str = "update-policy.json";
 pub const VERSIONS_FILE: &str = "machine-versions.json";
-/// The first release whose agents follow their fleet server's version. A pin below it would put
-/// machines on a release that goes back to installing the newest release, and then back to the
-/// pin, over and over, so it is refused.
-pub const FIRST_FOLLOWING_RELEASE: &str = "1.19.0";
+/// The first release whose agents follow their fleet server's version. A pin below it (1.19.0
+/// and older follow GitHub's newest release) would put machines on a release that goes back to
+/// installing the newest release, and then back to the pin, over and over, so it is refused.
+pub const FIRST_FOLLOWING_RELEASE: &str = "1.20.0";
 /// An unchanged machine's entry is written again at most this often (its `seen` time).
 const SEEN_EVERY_MS: u64 = 60 * 60 * 1000;
 
@@ -37,7 +37,7 @@ pub enum Policy {
 }
 
 impl Policy {
-    /// `server`, `latest` or a version (`1.19.0`, `v1.19.0`) no older than
+    /// `server`, `latest` or a version (`1.20.0`, `v1.20.0`) no older than
     /// [`FIRST_FOLLOWING_RELEASE`].
     pub fn parse(s: &str) -> Result<Policy, String> {
         match s.trim() {
@@ -290,9 +290,13 @@ mod tests {
         assert_eq!(Policy::parse("server"), Ok(Policy::Server));
         assert_eq!(Policy::parse("latest"), Ok(Policy::Latest));
         assert_eq!(
-            Policy::parse("v1.19.0"),
-            Ok(Policy::Pinned(Version::parse("1.19.0").unwrap()))
+            Policy::parse("v1.20.0"),
+            Ok(Policy::Pinned(Version::parse("1.20.0").unwrap()))
         );
+        // 1.19.0 is the release before this code: its agents follow GitHub's newest release.
+        assert!(Policy::parse("1.19.0")
+            .unwrap_err()
+            .contains("older than 1.20.0"));
         assert!(Policy::parse("1.18.0").unwrap_err().contains("older than"));
         assert!(Policy::parse("newest").is_err());
         assert_eq!(Policy::parse("2.0.1").unwrap().label(), "2.0.1");

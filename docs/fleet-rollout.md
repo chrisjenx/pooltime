@@ -374,8 +374,10 @@ The pooltime MCP server stays on the laptop (it answers on loopback only).
   -e pooltime_service_reinstall=true -K`, or on each mini `pooltime update --yes`, then
   `sudo launchctl kickstart -k system/dev.pooltime.fleet-agent` to restart the agent onto the new
   binary.
-- **Hold a version:** pin it on the server (`pooltime server update-policy --target 1.20.0`), or
-  per machine `pooltime agent set --auto-update off` (`pooltime_auto_update: false`).
+- **Hold a version:** pin it on the server (`pooltime server update-policy --target 1.20.0`): the
+  agents go to the pin (back to it, where they can), and `pooltime server self-update` goes up to
+  the pin and never past it. Or per machine `pooltime agent set --auto-update off`
+  (`pooltime_auto_update: false`).
 - Claude Code updates itself; the daily compat job in CI warns when a release breaks fleet mode.
 
 ## Revoke and tear down

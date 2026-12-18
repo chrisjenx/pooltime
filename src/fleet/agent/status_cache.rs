@@ -16,6 +16,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use super::update::Heard;
 use crate::config::{Care, Level};
 use crate::fleet::proto::{MachineAssistant, ReportAnswer, SessionSetting};
 
@@ -68,22 +69,24 @@ pub fn write(
 }
 
 /// What a report's answer body says: the assistant (`None`, and the file goes away, for an empty
-/// body, `{}` or a body that is not a [`ReportAnswer`]) and the fleet's version target.
-pub fn decode_answer(
-    body: &[u8],
-) -> (
-    Option<MachineAssistant>,
-    Option<crate::fleet::proto::FleetUpdate>,
-) {
+/// body, `{}` or a body that is not a [`ReportAnswer`]) and what it says about the fleet's
+/// version ([`Heard`]): a body that can't be read says nothing, so the last target stays.
+pub fn decode_answer(body: &[u8]) -> (Option<MachineAssistant>, Heard) {
     if body.is_empty() {
-        return (None, None);
+        return (None, Heard::Unreadable);
     }
     match serde_json::from_slice::<ReportAnswer>(body) {
-        Ok(answer) => (answer.assistant, answer.update),
+        Ok(answer) => (
+            answer.assistant,
+            match answer.update {
+                Some(u) => Heard::Target(u),
+                None => Heard::Older,
+            },
+        ),
         Err(_) => {
             // Not the error itself: serde's can quote a piece of the body.
             tracing::debug!("report answer not decodable");
-            (None, None)
+            (None, Heard::Unreadable)
         }
     }
 }
@@ -424,15 +427,20 @@ mod tests {
             assistant: Some(a.clone()),
         })
         .unwrap();
-        assert_eq!(decode_answer(&body), (Some(a), Some(update.clone())));
-        // Off: an empty body (a 204), `{}`, and something that is not a ReportAnswer.
-        for body in [&b""[..], b"{}", b"not json", b"[1,2]", b"{\"assistant\":3}"] {
-            assert_eq!(decode_answer(body), (None, None), "{body:?}");
+        assert_eq!(
+            decode_answer(&body),
+            (Some(a), Heard::Target(update.clone()))
+        );
+        // Off: an empty body (a 204), `{}`, and something that is not a ReportAnswer. Only a
+        // decoded body without `update` is an older server; the rest says nothing about it.
+        assert_eq!(decode_answer(b"{}"), (None, Heard::Older));
+        for body in [&b""[..], b"not json", b"[1,2]", b"{\"assistant\":3}"] {
+            assert_eq!(decode_answer(body), (None, Heard::Unreadable), "{body:?}");
         }
         // The assistant off on a newer server: only the version target.
         let body =
             br#"{"update":{"policy":"server","version":"1.20.0","server_version":"1.20.0"}}"#;
-        assert_eq!(decode_answer(body), (None, Some(update)));
+        assert_eq!(decode_answer(body), (None, Heard::Target(update)));
     }
 
     #[test]

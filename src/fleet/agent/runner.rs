@@ -321,7 +321,7 @@ async fn report_loop(
                     report.load = sampler.sample().await;
                     match post_report(link, &report).await {
                         Ok((assistant, update)) => {
-                            updates.heard(update);
+                            updates.answer(update);
                             // Never fails or delays the loop: a write that fails is tried again
                             // with the next answer.
                             if let Err(e) = status_cache
@@ -1056,7 +1056,7 @@ async fn post_report(
     report: &MachineReport,
 ) -> anyhow::Result<(
     Option<crate::fleet::proto::MachineAssistant>,
-    Option<crate::fleet::proto::FleetUpdate>,
+    super::update::Heard,
 )> {
     let resp = link
         .send(
@@ -1066,12 +1066,16 @@ async fn post_report(
             CALL_TIMEOUT,
         )
         .await?;
+    // An older server, with the assistant off.
     if resp.status() == reqwest::StatusCode::NO_CONTENT {
-        return Ok((None, None));
+        return Ok((None, super::update::Heard::Older));
     }
-    // The report itself went through: a body that cannot be read is only "no summary".
-    let body = resp.bytes().await.unwrap_or_default();
-    Ok(super::status_cache::decode_answer(&body))
+    // The report itself went through: a body that cannot be read is only "no summary", and says
+    // nothing about the fleet's version (the last target stays).
+    match resp.bytes().await {
+        Ok(body) => Ok(super::status_cache::decode_answer(&body)),
+        Err(_) => Ok((None, super::update::Heard::Unreadable)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

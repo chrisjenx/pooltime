@@ -114,7 +114,10 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     if let Some(c) = check_claude_version(
         cc_version.as_deref(),
         fleet_update.as_ref(),
-        super::update::claude_updates_off(&cc_dir),
+        super::update::claude_hold(
+            &cc_dir,
+            super::update::resolve_program(&cfg.claude).as_deref(),
+        ),
     ) {
         lines.push(c);
     }
@@ -264,31 +267,42 @@ pub fn check_pooltime_update(
 pub fn check_claude_version(
     mine: Option<&str>,
     fleet: Option<&FleetUpdate>,
-    updates_off: Option<&str>,
+    hold: Option<super::update::ClaudeHold>,
 ) -> Option<Check> {
+    use super::update::ClaudeHold;
     let newest = fleet.and_then(|f| f.claude_code_newest.as_deref());
-    let off = updates_off
-        .map(|v| format!("; its own updates are off ({v} is set), so it won't keep up by itself"))
-        .unwrap_or_default();
-    match (mine, newest) {
-        (None, _) => Some(Check::warn("Claude Code: `claude --version` failed")),
-        (Some(m), Some(n))
-            if Version::parse(m)
-                .zip(Version::parse(n))
-                .is_some_and(|(m, n)| m < n) =>
-        {
-            Some(Check::warn(format!(
-                "Claude Code {m}, older than the fleet's newest {n}: claude update{off}"
-            )))
-        }
-        (Some(m), _) if updates_off.is_some() => Some(Check::warn(format!("Claude Code {m}{off}"))),
-        (Some(m), Some(_)) => Some(Check::ok(format!("Claude Code {m} (the fleet's newest)"))),
-        (Some(m), None) => Some(Check::ok(format!("Claude Code {m}"))),
-    }
+    let Some(m) = mine else {
+        return Some(Check::warn("Claude Code: `claude --version` failed"));
+    };
+    let older = newest.filter(|n| {
+        Version::parse(m)
+            .zip(Version::parse(n))
+            .is_some_and(|(m, n)| m < n)
+    });
+    Some(match (older, hold) {
+        // The owner turned its updates off: worth a look every time.
+        (_, Some(h @ ClaudeHold::Off(_))) => Check::warn(format!(
+            "Claude Code {m}{}; {}, so it won't keep up by itself",
+            older
+                .map(|n| format!(", older than the fleet's newest {n}"))
+                .unwrap_or_default(),
+            h.why()
+        )),
+        // It updates on its own schedule: said, not warned about.
+        (Some(n), Some(h)) => Check::ok(format!(
+            "Claude Code {m} (the fleet's newest is {n}; {})",
+            h.why()
+        )),
+        (Some(n), None) => Check::warn(format!(
+            "Claude Code {m}, older than the fleet's newest {n}: claude update"
+        )),
+        (None, _) if newest.is_some() => Check::ok(format!("Claude Code {m} (the fleet's newest)")),
+        (None, _) => Check::ok(format!("Claude Code {m}")),
+    })
 }
 
 /// The program of a `claude` command line: past a leading `env` and its `VAR=value` words.
-fn program(argv: &[String]) -> Option<&str> {
+pub(crate) fn program(argv: &[String]) -> Option<&str> {
     let mut words = argv.iter().map(String::as_str);
     let first = words.next()?;
     if first.rsplit('/').next() != Some("env") {
@@ -716,10 +730,19 @@ mod tests {
         );
         let c = check_claude_version(Some("2.1.400"), Some(&fleet), None).unwrap();
         assert_eq!(c.mark, Mark::Ok, "{c}");
-        let c = check_claude_version(Some("2.1.400"), Some(&fleet), Some("DISABLE_AUTOUPDATER"))
-            .unwrap();
+        let off = Some(super::super::update::ClaudeHold::Off("DISABLE_AUTOUPDATER"));
+        let c = check_claude_version(Some("2.1.400"), Some(&fleet), off).unwrap();
         assert_eq!(c.mark, Mark::Warn);
         assert!(c.text.contains("DISABLE_AUTOUPDATER is set"), "{c}");
+        // Behind, but on the stable channel or a Homebrew cask: said, not warned about.
+        for hold in [
+            super::super::update::ClaudeHold::Stable,
+            super::super::update::ClaudeHold::Homebrew,
+        ] {
+            let c = check_claude_version(Some("2.1.390"), Some(&fleet), Some(hold)).unwrap();
+            assert_eq!(c.mark, Mark::Ok, "{c}");
+            assert!(c.text.contains("the fleet's newest is 2.1.400"), "{c}");
+        }
         assert_eq!(
             check_claude_version(None, None, None).unwrap().mark,
             Mark::Warn

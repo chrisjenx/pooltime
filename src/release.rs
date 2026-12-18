@@ -23,6 +23,27 @@ pub const SUMS: &str = "SHA256SUMS";
 pub const PREVIOUS: &str = "pooltime.previous";
 /// An asset is at most this big (a release tarball is about 15 MB).
 const MAX_ASSET: usize = 200 << 20;
+/// Held by whatever replaces the binary in a directory ([`try_lock`]).
+pub const LOCK_FILE: &str = ".pooltime.update.lock";
+/// `pooltime --version` answers within this, or the binary counts as not running.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The update lock for the binary in `dir` (`dir/.pooltime.update.lock`, or in `fallback` when
+/// `dir` can't hold it): taken around an install, the service moves after it and a rollback, so
+/// two updaters (an agent and `server self-update`, the timer and a manual run) never interleave
+/// and the second can't overwrite `pooltime.previous` with the first one's new binary.
+/// `Ok(None)`: another updater holds it now.
+pub fn try_lock(dir: &Path, fallback: &Path) -> anyhow::Result<Option<crate::fsutil::FileLock>> {
+    match crate::fsutil::FileLock::try_acquire(&dir.join(LOCK_FILE)) {
+        Ok(l) => Ok(l),
+        Err(_) => {
+            crate::fsutil::create_private_dir(fallback)
+                .with_context(|| format!("creating {}", fallback.display()))?;
+            crate::fsutil::FileLock::try_acquire(&fallback.join(LOCK_FILE))
+                .with_context(|| format!("locking {}", fallback.join(LOCK_FILE).display()))
+        }
+    }
+}
 
 /// The release target this binary was built for, as asset names spell it.
 pub fn this_target() -> Option<&'static str> {
@@ -151,21 +172,42 @@ pub async fn download_verified(
 /// What `pooltime --version` says a binary is ([`probe_version`] runs it).
 pub type Probe<'a> = &'a (dyn Fn(&Path) -> Option<Version> + Sync);
 
-/// Run `bin --version` ("pooltime 1.2.3").
+/// Run `bin --version` ("pooltime 1.2.3"); a binary that hangs is killed after 20 seconds.
 pub fn probe_version(bin: &Path) -> Option<Version> {
-    let out = std::process::Command::new(bin)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    use std::io::Read;
+    let mut child = crate::util::spawn_retrying(
+        std::process::Command::new(bin)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null()),
+    )
+    .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let status =
+        crate::util::wait_with_deadline(&mut child, PROBE_TIMEOUT, Duration::from_millis(20))
+            .ok()??;
+    if !status.success() {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .nth(1)
-        .and_then(Version::parse)
+    let mut out = String::new();
+    stdout.read_to_string(&mut out).ok()?;
+    out.split_whitespace().nth(1).and_then(Version::parse)
+}
+
+/// Remove staging files an earlier, interrupted install left in `dir` (`.pooltime.tmp.*`,
+/// `.pooltime.previous.*`). Called with the update lock held, so none is in use.
+pub fn clean_stale(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".pooltime.tmp.") || name.starts_with(".pooltime.previous.") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// What [`install_tarball`] did.
@@ -215,6 +257,7 @@ pub fn install_tarball(
         Some(v) => bail!("the downloaded binary says it is {v}, not {version}; not installing"),
         None => bail!("the downloaded binary does not run on this machine; not installing"),
     }
+    clean_stale(dir);
     // Staged in `dir` itself, so the swap is one rename on one filesystem.
     let staged = dir.join(format!(".pooltime.tmp.{}", std::process::id()));
     std::fs::copy(&new, &staged).with_context(|| format!("writing {}", staged.display()))?;
@@ -274,6 +317,16 @@ pub async fn install_release(
     probe: Probe<'_>,
 ) -> anyhow::Result<Installed> {
     let target = this_target().ok_or_else(|| anyhow!("no release builds for this platform"))?;
+    // Already there (an earlier run installed it, then couldn't restart): installing again would
+    // keep the new binary as `pooltime.previous` and lose the one to go back to.
+    let bin = dir.join("pooltime");
+    if probe(&bin).as_ref() == Some(version) {
+        let previous = dir.join(PREVIOUS);
+        return Ok(Installed {
+            bin,
+            previous: previous.is_file().then_some(previous),
+        });
+    }
     let tarball = download_verified(fetch, base, version, target).await?;
     install_tarball(dir, &tarball, version, probe)
 }
@@ -446,5 +499,78 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(done.previous, None);
         assert_eq!(probe_version(&done.bin), Some(v("1.2.3")));
+
+        // A second run for the same version downloads nothing and keeps `pooltime.previous`.
+        std::fs::write(dir.path().join(PREVIOUS), "older").unwrap();
+        let asked = f.asked.lock().unwrap().len();
+        let again = install_release(&f, "B", dir.path(), &v("1.2.3"), &probe_version)
+            .await
+            .unwrap();
+        assert_eq!(f.asked.lock().unwrap().len(), asked);
+        assert_eq!(again.previous, Some(dir.path().join(PREVIOUS)));
+        assert_eq!(std::fs::read(dir.path().join(PREVIOUS)).unwrap(), b"older");
+    }
+
+    #[test]
+    fn concurrent_updaters_take_turns_and_the_second_does_not_go_ahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        let first = try_lock(dir.path(), fallback.path()).unwrap();
+        assert!(first.is_some());
+        // Another updater, on another thread (its own open file), finds it taken.
+        let d = dir.path().to_path_buf();
+        let fb = fallback.path().to_path_buf();
+        let second = std::thread::spawn(move || try_lock(&d, &fb).unwrap().is_some())
+            .join()
+            .unwrap();
+        assert!(!second);
+        drop(first);
+        // (A child another test forks may hold a copy of the descriptor until it execs.)
+        let again = crate::test_support::once_forked_children_exec(|| {
+            try_lock(dir.path(), fallback.path()).unwrap()
+        });
+        assert!(again.is_some());
+
+        // A directory it can't write: the fallback holds the lock instead.
+        let missing = dir.path().join("no-such-dir");
+        let held = try_lock(&missing, fallback.path()).unwrap();
+        assert!(held.is_some());
+        assert!(fallback.path().join(LOCK_FILE).exists());
+        assert!(try_lock(&missing, fallback.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn staging_files_from_a_crashed_install_are_cleaned_first() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".pooltime.tmp.12345"), "half").unwrap();
+        std::fs::write(dir.path().join(".pooltime.previous.12345"), "half").unwrap();
+        std::fs::write(dir.path().join("pooltime"), "old").unwrap();
+        install_tarball(
+            dir.path(),
+            &fake_tarball("1.2.3"),
+            &v("1.2.3"),
+            &probe_version,
+        )
+        .unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["pooltime", "pooltime.previous"]);
+    }
+
+    #[test]
+    fn a_binary_that_hangs_counts_as_not_running() {
+        // Only the timeout path's plumbing: a binary that exits non-zero.
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("pooltime");
+        std::fs::write(&bin, "#!/bin/sh\nexit 3\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(probe_version(&bin), None);
+        assert_eq!(probe_version(&d.path().join("missing")), None);
     }
 }

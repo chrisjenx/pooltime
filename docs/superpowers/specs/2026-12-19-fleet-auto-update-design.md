@@ -22,7 +22,7 @@ The owner wants the minis to update by themselves and stay in step with the flee
    - a version: pinned; machines newer than the pin go back where they can.
 
    The policy lives in `<fleet dir>/update-policy.json`, read again when its mtime changes, so a
-   running server applies a change at once. Pins below 1.19.0 are refused: agents before this
+   running server applies a change at once. Pins below 1.20.0 (the first release with this change) are refused: agents before it
    change follow GitHub's newest release, so they would update past the pin, then back, forever.
 
    The report answer used to be `204` with the assistant off; it is now always `200` with a body.
@@ -34,7 +34,7 @@ The owner wants the minis to update by themselves and stay in step with the flee
    - `plan(method, current, target, pinned)`: `Current` when equal, or ahead and not pinned
      (never downgrade); `Install`; or `Blocked` with a reason (a source build, a binary this
      user can't write — "needs root", never `sudo` — Homebrew asked to go back, a target below
-     1.19.0).
+     1.20.0).
    - **Homebrew:** `brew update` (left out when `HOMEBREW_NO_AUTO_UPDATE` is set in the agent's
      environment; the state then says Homebrew still offers the old version), then `brew upgrade
      chrisjenx/tap/pooltime` with `NONINTERACTIVE=1` and `HOMEBREW_NO_AUTO_UPDATE=1`. Homebrew
@@ -53,11 +53,21 @@ The owner wants the minis to update by themselves and stay in step with the flee
      are Claude Code background sessions owned by Claude Code's own supervisor, not children of
      the agent; they keep running. What an agent restart does interrupt is its own in-flight
      work: open tunnels, a command being executed.
+   - **Answers.** Only a `204`, or a decoded answer without `update`, means an older server
+     (follow the newest release). A body that can't be read or decoded changes nothing: the last
+     target, a pin included, stays.
+   - **One updater at a time.** The agent and `server self-update` take `.pooltime.update.lock`
+     beside the binary (falling back to the fleet dir) around install, pool move, rollback and
+     restart; a second updater defers. Stale `.pooltime.tmp.*` staging files are cleaned first,
+     and an already-installed target isn't installed again, so `pooltime.previous` is never
+     overwritten with the new binary.
    - **Timing.** A minute after start, whenever the target changes (the report loop wakes the
      update loop), and every hour. It waits while a session runs a turn (`activity.kind ==
      active`, else Claude Code's `working` + `busy`) or a session-changing command runs (a guard
      in the command loop), re-checking every 5 minutes, for at most 6 hours; then it goes ahead,
-     because sessions survive the restart.
+     because sessions survive the restart. `busy()` is checked again just before the restart:
+     a turn that started during the install holds the restart (the next check finds the target
+     installed and only restarts). `--version` probes, brew and `claude update` have timeouts.
    - The last attempt is saved in `<fleet dir>/update.json` before the restart, so the restarted
      agent reports "current, last result: updated A → B", and `agent doctor` can show it.
 
@@ -65,7 +75,11 @@ The owner wants the minis to update by themselves and stay in step with the flee
    systemd user `.timer` + oneshot `.service`, or a launchd `StartInterval` job, every 6 hours).
    The timer's oneshot runs in its own cgroup, so restarting the fleet server's unit does not kill
    it. The flow (`fleet::selfupdate::self_update`, effects behind `SelfSys`):
-   1. tarball installs only (Homebrew: use `pooltime update`; read-only: "needs root");
+   1. tarball installs only (Homebrew: use `pooltime update`; read-only: "needs root", with the
+      by-hand procedure: root installs the binary, the service user runs `pooltime update
+      --service-only --yes` and restarts the fleet server unit). `--timer on` refuses installs it
+      could never update. The target is the newest release, or with a pinned policy the pin (never
+      past it, never back);
    2. install the newest release as above (verified and run before the swap, old binary kept);
    3. move the pool with the new binary's `update --service-only --yes` (supervisor re-exec in
       place, port kept). If that fails, `rollback` puts `pooltime.previous` back; the pool keeps
@@ -73,17 +87,20 @@ The owner wants the minis to update by themselves and stay in step with the flee
    4. restart the fleet server's service (`systemctl --user restart` / `launchctl kickstart -k`;
       a headless macOS daemon needs root, so it only says how). No service: a server inside
       `pooltime serve` moved with the pool.
-   The attempt is saved in `<fleet dir>/self-update.json`.
+   With no pool service and no fleet server service to move it says what's left and doesn't
+   record the attempt as done. The attempt is saved in `<fleet dir>/self-update.json`.
 
 4. **Claude Code.** Per the current docs (code.claude.com/docs/en/setup): native installs update
    themselves in the background; `claude update` applies one now; `DISABLE_AUTOUPDATER` stops the
    background check, `DISABLE_UPDATES` blocks every path; `autoUpdatesChannel` picks latest or
    stable; Homebrew casks update with `brew upgrade` and `claude update` defers to it. The server
    tells agents the newest Claude Code any online machine reports (`claude_code_newest`). An agent
-   behind it runs `claude update` at most every 6 hours, only with `auto_update` on and neither
-   variable set (in the environment or the default profile's `settings.json` `env`).
-   `agent doctor` reports this machine's Claude Code against the fleet's newest and warns when
-   its updates are off.
+   behind it runs `claude update` at most every 6 hours, never while a turn runs, only with
+   `auto_update` on, and not when it can't help: either variable set (environment or the default
+   profile's `settings.json` `env`), `autoUpdatesChannel: "stable"`, or a Homebrew install (the
+   resolved `claude` under `Caskroom`/`Cellar`). Then it logs why once. `agent doctor` reports
+   this machine's Claude Code against the fleet's newest: a warning when it could update or its
+   updates are off, a plain note on the stable channel or a cask.
 
 5. **Visibility.** Reports carry `MachineUpdate` (auto_update, state `current|behind|deferred|
    updated|failed|blocked|off`, target, detail, last attempt time and result). The server shows
