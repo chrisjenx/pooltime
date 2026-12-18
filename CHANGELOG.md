@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.16.1](https://github.com/chrisjenx/pooltime/compare/v1.16.0...v1.16.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **fleet:** a background session keeps one id across resumes ([#126](https://github.com/chrisjenx/pooltime/issues/126)) ([dab4192](https://github.com/chrisjenx/pooltime/commit/dab4192eb851d0545d9eb94fd11706be15add2cc))
+* **fleet:** setup asks before sudo and works on shared machines ([#128](https://github.com/chrisjenx/pooltime/issues/128)) ([97bcebf](https://github.com/chrisjenx/pooltime/commit/97bcebfd548d1ee4fcc20c8034b9eef2c117f4d7))
+
 ## [1.16.0](https://github.com/chrisjenx/pooltime/compare/v1.15.0...v1.16.0) (2026-12-18)
 
 
