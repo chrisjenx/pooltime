@@ -1710,6 +1710,55 @@ fn local_entry(name: &str, v: &Value) -> bool {
         || inline_secret(v)
 }
 
+/// The shared `mcpServers` this machine and the fleet last agreed on for `profile` (home paths
+/// put back for `home`), from the sync state in `state_dir`. `None`: config sync never agreed
+/// on them here (off, or not yet), so it has no opinion about any server.
+pub fn agreed_mcp_servers(
+    state_dir: &Path,
+    profile: &str,
+    home: &Path,
+) -> Option<Map<String, Value>> {
+    let home = normalize_home(home)?;
+    let b = std::fs::read(state_dir.join(format!("sync-state-{profile}.json"))).ok()?;
+    let state: State = serde_json::from_slice(&b).ok()?;
+    let a = state.files.get(MCP)?;
+    if a.deleted {
+        return Some(Map::new());
+    }
+    serde_json::from_str(&a.base.as_deref()?.replace(HOME_MARK, &home)).ok()
+}
+
+/// What `name` becomes when the fleet MCP broker gives it back on this machine (`prior`: what
+/// it held before the broker's entry; `agreed`: [`agreed_mcp_servers`]):
+///
+/// - the fleet has an entry for it: that one, over `prior`'s fields that don't sync (exactly
+///   what applying the shared copy would give), so a newer edit elsewhere is never rolled back
+///   and never looks like a deletion here;
+/// - the fleet has none: `prior` only if it was this machine's own (local) entry, else nothing
+///   (the fleet removed it meanwhile);
+/// - sync has no opinion: `prior`, or nothing.
+pub fn unbroker_entry(
+    name: &str,
+    prior: Option<&Value>,
+    agreed: Option<&Map<String, Value>>,
+) -> Option<Value> {
+    let Some(agreed) = agreed else {
+        return prior.cloned();
+    };
+    match agreed.get(name) {
+        Some(theirs) => {
+            let mut current = Map::new();
+            if let Some(p) = prior {
+                current.insert(name.to_owned(), p.clone());
+            }
+            let mut shared = Map::new();
+            shared.insert(name.to_owned(), theirs.clone());
+            merge_servers(&current, &shared).remove(name)
+        }
+        None => prior.filter(|p| local_entry(name, p)).cloned(),
+    }
+}
+
 /// Fields of an MCP server entry that sync; any other stays on its machine.
 const MCP_FIELDS: &[&str] = &["type", "command", "args", "url"];
 /// Fields whose values sync only when made of `${VAR}` references.

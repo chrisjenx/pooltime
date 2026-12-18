@@ -577,6 +577,7 @@ fn public_base(dir: &std::path::Path) -> anyhow::Result<String> {
 async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
     use crate::fleet::server::mcp as broker;
     let store = broker::McpStore::open(dir)?;
+    keep_owner(dir);
     match cmd {
         McpCmd::Login {
             name,
@@ -604,18 +605,11 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
                 client_secret,
                 scope,
             };
-            let http = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?;
-            let (link, expires) = broker::start_login(
-                &store,
-                &http,
-                &profile,
-                &name,
-                &req,
-                &broker::redirect_uri(&base),
-            )
-            .await?;
+            let b = broker::Broker::open(dir)?;
+            keep_owner(dir);
+            let (link, expires) =
+                broker::start_login(&b, &profile, &name, &req, &broker::redirect_uri(&base))
+                    .await?;
             print_login_link(&name, &link, expires);
             Ok(0)
         }
@@ -635,6 +629,35 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
         McpCmd::CallbackUrl => {
             println!("{}", broker::redirect_uri(&public_base(dir)?));
             Ok(0)
+        }
+    }
+}
+
+/// Keep `mcp.db` (and the refresh locks) owned by whoever owns the fleet dir, the server's
+/// service user: a `sudo pooltime server mcp …` would otherwise leave a root-owned file the
+/// running server can't write. Not root: warn when it differs.
+fn keep_owner(dir: &std::path::Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(d) = std::fs::metadata(dir) else {
+        return;
+    };
+    for f in [
+        dir.join(crate::fleet::server::mcp::DB_FILE),
+        dir.join("mcp-locks"),
+    ] {
+        let Ok(m) = std::fs::metadata(&f) else {
+            continue;
+        };
+        if m.uid() == d.uid() {
+            continue;
+        }
+        if crate::fsutil::uid() == 0 {
+            let _ = std::os::unix::fs::chown(&f, Some(d.uid()), Some(d.gid()));
+        } else {
+            eprintln!(
+                "warning: {} isn't owned by the fleet dir's owner; the server may not be able to use it",
+                f.display()
+            );
         }
     }
 }

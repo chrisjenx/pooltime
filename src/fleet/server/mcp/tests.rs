@@ -41,14 +41,27 @@ struct Fake {
     seen_auth: Mutex<Vec<String>>,
     /// SSE events the GET stream sends, fed by the test.
     sse: Mutex<Option<tokio::sync::mpsc::Receiver<String>>>,
+    /// What a misbehaving server says instead: the 401's resource metadata URL, the metadata's
+    /// `resource`, the authorization server's `issuer`.
+    prm_at: Mutex<Option<String>>,
+    resource: Mutex<Option<String>>,
+    issuer: Mutex<Option<String>>,
+    /// The refresh answer waits this long (to drop a caller mid-refresh).
+    refresh_delay: Mutex<Duration>,
 }
 
 type F = Arc<Fake>;
 
 async fn prm(State(f): State<F>) -> Response {
     let base = f.base.lock().unwrap().clone();
+    let resource = f
+        .resource
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or(format!("{base}/mcp"));
     axum::Json(json!({
-        "resource": format!("{base}/mcp"),
+        "resource": resource,
         "authorization_servers": [format!("{base}/as")],
         "scopes_supported": ["read", "write"],
     }))
@@ -57,8 +70,14 @@ async fn prm(State(f): State<F>) -> Response {
 
 async fn as_meta(State(f): State<F>) -> Response {
     let base = f.base.lock().unwrap().clone();
+    let issuer = f
+        .issuer
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or(format!("{base}/as"));
     axum::Json(json!({
-        "issuer": format!("{base}/as"),
+        "issuer": issuer,
         "authorization_endpoint": format!("{base}/as/authorize"),
         "token_endpoint": format!("{base}/as/token"),
         "registration_endpoint": format!("{base}/as/register"),
@@ -106,7 +125,8 @@ async fn token(State(f): State<F>, body: Bytes) -> Response {
         }
         "refresh_token" => {
             // Slow, so concurrent callers overlap; a rotated-out token is refused.
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            let wait = *f.refresh_delay.lock().unwrap();
+            tokio::time::sleep(wait).await;
             if q["refresh_token"] != *f.refresh.lock().unwrap() {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -143,10 +163,16 @@ fn authorized(f: &Fake, h: &HeaderMap) -> bool {
 
 fn unauthorized(f: &Fake) -> Response {
     let base = f.base.lock().unwrap().clone();
+    let at = f
+        .prm_at
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or(format!("{base}/.well-known/oauth-protected-resource/mcp"));
     let mut r = StatusCode::UNAUTHORIZED.into_response();
     r.headers_mut().insert(
         "www-authenticate",
-        format!(r#"Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp""#)
+        format!(r#"Bearer resource_metadata="{at}""#)
             .parse()
             .unwrap(),
     );
@@ -195,6 +221,7 @@ async fn mcp_get(State(f): State<F>, h: HeaderMap) -> Response {
 async fn fake_upstream() -> F {
     let f: F = Arc::default();
     *f.expires_in.lock().unwrap() = 3600;
+    *f.refresh_delay.lock().unwrap() = Duration::from_millis(150);
     let app = Router::new()
         .route("/.well-known/oauth-protected-resource/mcp", get(prm))
         .route("/.well-known/oauth-authorization-server/as", get(as_meta))
@@ -216,6 +243,7 @@ struct Fx {
     state: Arc<FleetState>,
     machine: String,
     view: String,
+    admin: String,
 }
 
 fn token_for(auth: &FleetAuth, role: Role, name: &str) -> String {
@@ -232,6 +260,7 @@ fn fleet() -> Fx {
     let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
     let machine = token_for(&auth, Role::Machine, "mini-1");
     let view = token_for(&auth, Role::View, "phone");
+    let admin = token_for(&auth, Role::Admin, "owner");
     let state = FleetState::new(
         auth,
         Settings {
@@ -252,6 +281,7 @@ fn fleet() -> Fx {
         state,
         machine,
         view,
+        admin,
     }
 }
 
@@ -289,17 +319,22 @@ impl Fx {
             .unwrap()
     }
 
+    async fn start(&self, token: &str, url: &str) -> Response {
+        self.call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-personal/linear/login",
+            Some(token),
+            true,
+            &[],
+            Some(json!({ "url": url })),
+        )
+        .await
+    }
+
     /// Sign in through the API and the callback, as the owner would from a phone.
     async fn sign_in(&self, f: &Fake) -> String {
         let r = self
-            .call(
-                "POST",
-                "/fleet/v1/mcp-broker/claude-personal/linear/login",
-                Some(&self.machine),
-                true,
-                &[],
-                Some(json!({"url": format!("{}/mcp", f.base.lock().unwrap())})),
-            )
+            .start(&self.machine, &format!("{}/mcp", f.base.lock().unwrap()))
             .await;
         assert_eq!(r.status(), 200);
         let a: Value = serde_json::from_slice(&text(r).await).unwrap();
@@ -722,4 +757,166 @@ fn a_short_lived_token_is_not_refreshed_on_every_request() {
     assert!(fresh(&g, 1_000_000 + 3_500_000));
     assert!(!fresh(&g, 1_000_000 + 3_545_000));
     assert!(!format!("{g:?}").contains("\"a\""), "Debug hides tokens");
+}
+
+async fn login_error(fx: &Fx, f: &Fake) -> String {
+    let r = fx
+        .start(&fx.machine, &format!("{}/mcp", f.base.lock().unwrap()))
+        .await;
+    assert_eq!(r.status(), 400);
+    let v: Value = serde_json::from_slice(&text(r).await).unwrap();
+    v["error"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn metadata_for_another_origin_resource_or_issuer_is_refused() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    let base = f.base.lock().unwrap().clone();
+    // The 401 points at metadata on another origin.
+    *f.prm_at.lock().unwrap() =
+        Some("http://localhost:1/.well-known/oauth-protected-resource".into());
+    assert!(login_error(&fx, &f).await.contains("another origin"));
+    *f.prm_at.lock().unwrap() = None;
+    // The metadata is for another resource.
+    *f.resource.lock().unwrap() = Some(format!("{base}/other"));
+    assert!(login_error(&fx, &f).await.contains("different resource"));
+    // A prefix of the URL (or its origin) covers it.
+    *f.resource.lock().unwrap() = Some(format!("{base}/"));
+    assert_eq!(
+        fx.start(&fx.machine, &format!("{base}/mcp")).await.status(),
+        200
+    );
+    *f.resource.lock().unwrap() = None;
+    // The authorization server's metadata names another issuer.
+    *f.issuer.lock().unwrap() = Some("https://evil.example".into());
+    assert!(login_error(&fx, &f).await.contains("another issuer"));
+    assert!(resource_covers(
+        "https://h.example/mcp",
+        "https://H.example:443/mcp/"
+    ));
+    assert!(!resource_covers(
+        "https://h.example/mc",
+        "https://h.example/mcp"
+    ));
+    assert!(same_issuer("https://a.example/as/", "https://a.example/as"));
+    assert!(!same_issuer("https://a.example/as", "https://a.example/bs"));
+}
+
+#[tokio::test]
+async fn a_machine_may_only_sign_the_same_url_in_again() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    let base = f.base.lock().unwrap().clone();
+    assert_eq!(
+        fx.start(&fx.machine, &format!("{base}/mcp/"))
+            .await
+            .status(),
+        200,
+        "the same URL (a trailing slash aside)"
+    );
+    // Another URL under the same name: an admin's call.
+    let other = format!("{base}/mcp?tenant=2");
+    assert_eq!(fx.start(&fx.machine, &other).await.status(), 403);
+    assert_ne!(fx.start(&fx.admin, &other).await.status(), 403);
+}
+
+#[tokio::test]
+async fn a_refresh_whose_caller_goes_away_still_stores_the_rotated_token() {
+    let f = fake_upstream().await;
+    *f.expires_in.lock().unwrap() = 1;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    *f.expires_in.lock().unwrap() = 3600;
+    *f.refresh_delay.lock().unwrap() = Duration::from_millis(400);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let b = fx.state.mcp.as_ref().unwrap();
+    // The caller gives up while the token endpoint is still answering.
+    let gone = tokio::time::timeout(
+        Duration::from_millis(100),
+        b.access_token("claude-personal", "linear", None),
+    )
+    .await;
+    assert!(gone.is_err(), "dropped mid-refresh");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(
+        g.refresh_token.as_deref(),
+        Some("RT-SECRET-1"),
+        "the rotated refresh token was stored"
+    );
+    // And the next request uses it without another refresh.
+    assert_eq!(fx.proxy_post(1).await.status(), 200);
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_signed_out_server_is_not_brought_back_by_a_refresh() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    let b = fx.state.mcp.as_ref().unwrap();
+    let mut g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert!(b.store.remove("claude-personal", "linear").unwrap());
+    g.access_token = "late".into();
+    assert!(!b.store.update_tokens(&g).unwrap());
+    assert!(b
+        .store
+        .grant("claude-personal", "linear")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn refreshes_back_off_while_the_authorization_server_is_down() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    let b = fx.state.mcp.as_ref().unwrap();
+    let mut g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    g.access_token = "stale".into();
+    g.client.token_endpoint = "http://127.0.0.1:9/token".into();
+    b.store.save(&g).unwrap();
+    assert_eq!(fx.proxy_post(1).await.status(), 502);
+    // The next caller fails at once instead of trying the dead server again.
+    let t = std::time::Instant::now();
+    let r = fx.proxy_post(2).await;
+    assert_eq!(r.status(), 502);
+    assert!(String::from_utf8_lossy(&text(r).await).contains("trying again in"));
+    assert!(t.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn the_broker_never_reaches_private_or_local_addresses_for_a_public_server() {
+    let b = Broker::open(tempfile::tempdir().unwrap().path()).unwrap();
+    let public = b.net_for("https://mcp.example.com/mcp");
+    for u in [
+        "https://10.1.2.3/mcp",
+        "https://192.168.1.10/mcp",
+        "https://172.16.0.1/mcp",
+        "https://100.64.0.1/mcp",
+        "https://169.254.169.254/latest",
+        "https://[fd00::1]/mcp",
+        "https://[fe80::1]/mcp",
+        "https://[::ffff:10.0.0.1]/mcp",
+        "https://127.0.0.1/mcp",
+        "https://localhost/mcp",
+        "https://0.0.0.0/mcp",
+    ] {
+        assert!(public.to(u).is_err(), "{u}");
+    }
+    assert!(public.to("https://93.184.215.14/mcp").is_ok());
+    // A loopback MCP server may use loopback (a server on the fleet server's own machine).
+    let local = b.net_for("http://127.0.0.1:8123/mcp");
+    assert!(local.to("http://127.0.0.1:8123/token").is_ok());
+    assert!(local.to("https://10.0.0.1/token").is_err());
+    // A name resolving to loopback is refused when connecting, with a coarse error only.
+    let e = discover(public, "https://localhost/mcp", None)
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("public servers"), "{e:#}");
+    let (client, u) = local.to("http://127.0.0.1:9/x").unwrap();
+    let _ = (client, u);
 }

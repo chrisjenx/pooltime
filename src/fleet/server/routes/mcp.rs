@@ -139,11 +139,25 @@ async fn login(
     let p = machine_or_admin(&state, &headers)?;
     let b = broker(&state)?;
     let req: McpLoginRequest = json_body(&body, r#"{"url": "https://…"}"#)?;
+    // Pointing a signed-in name at another server is an admin's call: a machine may only sign
+    // the same server in again.
+    let (store, pr, n) = (b.store.clone(), profile.clone(), name.clone());
+    let existing = tokio::task::spawn_blocking(move || store.grant(&pr, &n))
+        .await
+        .map_err(|e| internal(e.into()))?
+        .map_err(internal)?;
+    if let Some(g) = existing {
+        if !mcp::same_url(&g.url, &req.url) && p.role != Role::Admin {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!("{name} is signed in to another URL: only an admin (or pooltime server mcp on the server) may change it"),
+            ));
+        }
+    }
     let redirect = mcp::redirect_uri(&public_base(&state)?);
-    let (authorize_url, expires_ms) =
-        mcp::start_login(&b.store, &b.http, &profile, &name, &req, &redirect)
-            .await
-            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let (authorize_url, expires_ms) = mcp::start_login(b, &profile, &name, &req, &redirect)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     tracing::info!(by = %p.name, profile = %profile, server = %name, "mcp broker: sign-in started");
     Ok(Json(McpLoginAnswer {
         authorize_url,
@@ -196,14 +210,7 @@ async fn callback(State(state): State<Shared>, Query(q): Query<CallbackQuery>) -
             "This link carries no sign-in state.",
         );
     };
-    match mcp::finish_login(
-        &b.store,
-        &b.http,
-        &st,
-        q.code.as_deref(),
-        q.error.as_deref(),
-    )
-    .await
+    match mcp::finish_login(b, &st, q.code.as_deref(), q.error.as_deref()).await
     {
         Callback::SignedIn { profile, name } => page(
             StatusCode::OK,
@@ -280,7 +287,10 @@ async fn proxy(
                 format!("{name} is not signed in on the fleet server for {profile}"),
             )
         })?;
-    let mut target = mcp::check_url(&url).map_err(internal)?;
+    let net = b.net_for(&url);
+    let (http, mut target) = net
+        .to(&url)
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{name}: {e:#}")))?;
     if let Some(q) = uri.query().filter(|q| !q.is_empty()) {
         let joined = match target.query() {
             Some(t) if !t.is_empty() => format!("{t}&{q}"),
@@ -289,8 +299,7 @@ async fn proxy(
         target.set_query(Some(&joined));
     }
     let send = |token: String| {
-        let mut rb = b
-            .http
+        let mut rb = http
             .request(method.clone(), target.clone())
             .bearer_auth(token);
         for h in FORWARD_REQUEST {

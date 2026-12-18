@@ -1841,14 +1841,30 @@ that way.
   with it, whose redirect URL is what `pooltime server mcp callback-url` prints:
   `pooltime server mcp login slack --url https://mcp.slack.com/mcp --client-id ID [--client-secret]`
   (the secret is read from stdin, never an argument).
+- **Checks.** A sign-in is refused when the resource metadata is on another origin than the MCP
+  server, names a resource that doesn't cover its URL (the same URL, a path prefix or the
+  origin), or when the authorization server's metadata names another issuer than the one it was
+  found as. The broker never connects to a private, link-local, shared (CGNAT) or local address
+  (checked after DNS, at every connection), except loopback for an MCP server on the fleet
+  server's own machine; so a server on your LAN can't be brokered. A URL with a `*` or a
+  fragment is refused. Errors name a coarse class (`could not connect`, `timed out`), never the
+  system's text.
+- **Changing a name's URL.** Signing a name in again from a machine works only for the same URL;
+  pointing it at another server takes an admin token (or `pooltime server mcp` on the server).
 - **Refresh.** An access token is refreshed a minute before it expires (or at half its lifetime,
   when that is shorter), or when the server refuses it, under one lock per server (plus a file
   lock, so a restart's overlapping process can't refresh at once). A refused refresh
   (`invalid_grant`) marks the server `needs_login`: sign in again. A network error or 5xx is
-  `error` and the refresh token is kept.
+  `error` and the refresh token is kept; refreshes then back off (5 seconds, doubling up to 5
+  minutes), and meanwhile requests fail at once (or use the old token while it is still valid)
+  instead of each waiting on the dead server. A refresh runs to the end, and stores the rotated
+  refresh token (retried; a failure is logged as an error), even when the request that started
+  it goes away. A sign-in finishing meanwhile takes the same lock, so a refresh can't write an
+  older sign-in's tokens over it, and a refresh never brings back a server signed out meanwhile.
 - **Storage.** `~/.pooltime/fleet/mcp.db` (mode 0600, beside `fleet.db`): tokens, client
   registrations and pending sign-ins (only a hash of each `state`). Nothing in it is ever served,
-  logged or printed.
+  logged or printed. `pooltime server mcp` run as root gives the file back to the fleet dir's
+  owner (the service user); run as another user it warns.
 - **Profiles.** A sign-in belongs to a profile id (`--profile`, default `claude-personal`; from a
   machine, its agent's default profile). Machines use the ones of their default profile.
 
@@ -1867,8 +1883,22 @@ Claude Code runs the `headersHelper` on each connection and sends the `Authoriza
 prints: the machine's own fleet token, which never lands in `.claude.json`. (The helper answers
 only for its own fleet server's proxy URL, from `CLAUDE_CODE_MCP_SERVER_URL`, and never on a
 terminal.) An `Authorization` header from a helper also keeps Claude Code from starting its own
-OAuth for the server. Whatever the name held before is kept in
-`~/.pooltime/fleet/mcp-broker-<profile>.json` and put back when the name stops being brokered.
+OAuth for the server.
+
+- **Giving a name back** (signed out on the server, `use off`, `--skip`, a revoked token,
+  `pooltime agent service uninstall`): with config sync through the fleet server on, the name
+  takes the fleet's agreed entry (with this machine's own fields from before), so a server the
+  laptop added or changed meanwhile is neither deleted nor rolled back. Without it, it takes what
+  it held before (kept in `~/.pooltime/fleet/mcp-broker-<profile>.json`), or goes.
+- **Your edits win.** An entry you change by hand while it is brokered (anything but the entry
+  the agent last wrote) is never overwritten: the agent lets that name go on this machine and
+  logs why; `pooltime agent mcp use` (any form) takes it back, keeping your entry as what is put
+  back later.
+- **When the helper fails** Claude Code shows nothing (it tries its own OAuth), so every refusal
+  is appended to `~/.pooltime/fleet/mcp-helper.log` (no tokens, capped at 64 KiB), and
+  `pooltime agent mcp list` runs each entry's helper as Claude Code would and shows
+  `helper OK` or why not, which installed plugin's server each one replaces, names let go after
+  an edit, and the helper's last refusals.
 
 **Plugin servers** (the slack and linear plugins' `.mcp.json`) are a separate source: Claude Code
 connects to one server once per endpoint, preferring user scope over plugins, but it matches
@@ -1876,6 +1906,12 @@ plugins by URL, not name, so the broker's entry (a different URL) doesn't hide t
 agent therefore also adds `{"serverUrl": "<upstream URL>"}` to the profile's `settings.json`
 `deniedMcpServers`, which Claude Code honours from user settings: nothing on the machine talks to
 the upstream directly, the plugin's copy included, and the plugin's skills and commands stay. The
+URL is normalised (lower-case scheme and host, no default port, query or trailing slash; Claude
+Code matches the scheme and a trailing slash loosely but the host literally, and a pattern
+without a port only on the default port). A deny entry you already had is left yours: never
+taken over or removed. When no installed plugin's `.mcp.json` uses the brokered URL, the agent
+logs a warning (`agent mcp list` shows it too): a plugin spelling it differently would still
+connect. The
 tools then appear as `mcp__linear__*` rather than `mcp__plugin_linear_linear__*`. Disabling one
 server in `/mcp` works too, but it is stored per project, so the agent doesn't use it.
 

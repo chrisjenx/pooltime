@@ -544,6 +544,8 @@ async fn share_loop(
                     state_dir: &state_dir,
                     profile: &profile,
                     home: &home,
+                    config_dir: &default.dir,
+                    sync_on: current.server,
                 };
                 deliver_broker(link, cfg, &broker_cfg, &place, &mut broker_warned).await;
             }
@@ -767,6 +769,10 @@ struct BrokerPlace<'a> {
     state_dir: &'a Path,
     profile: &'a str,
     home: &'a Path,
+    config_dir: &'a Path,
+    /// Config sync through the fleet server is on: its agreed `mcpServers` decide what a name
+    /// given back becomes.
+    sync_on: bool,
 }
 
 /// Point the fleet server's brokered MCP servers at its proxy in the default profile (or, when
@@ -791,7 +797,10 @@ async fn deliver_broker(
         }
         Vec::new()
     } else {
-        let path = format!("/fleet/v1/mcp-broker?profile={}", place.profile);
+        let path = format!(
+            "/fleet/v1/mcp-broker?profile={}",
+            crate::fleet::server::mcp::form_value(place.profile)
+        );
         match link
             .send(reqwest::Method::GET, &path, None::<&()>, SYNC_TIMEOUT)
             .await
@@ -831,14 +840,21 @@ async fn deliver_broker(
             return;
         }
     };
-    let (cj, st, profile, server) = (
+    let (cj, st, profile, server, home, config_dir, sync_on) = (
         place.claude_json.to_path_buf(),
         place.settings.to_path_buf(),
         place.profile.to_owned(),
         link.server.clone(),
+        place.home.to_path_buf(),
+        place.config_dir.to_path_buf(),
+        place.sync_on,
     );
     let r = tokio::task::spawn_blocking(move || {
-        super::mcp::apply(
+        let agreed = sync_on
+            .then(|| super::sync::agreed_mcp_servers(&state_dir, &profile, &home))
+            .flatten();
+        let first = super::mcp::brokered_here(&state_dir, &profile);
+        let r = super::mcp::apply(
             &super::mcp::Place {
                 claude_json: &cj,
                 settings: &st,
@@ -848,7 +864,19 @@ async fn deliver_broker(
             &server,
             &helper,
             &wanted,
-        )
+            agreed.as_ref(),
+        );
+        // A newly brokered URL no installed plugin uses: its deny entry may miss the server meant.
+        if let Ok(a) = &r {
+            let plugins = super::mcp::plugin_urls(&config_dir);
+            for w in wanted.iter().filter(|w| a.names.contains(&w.name) && !first.contains(&w.name)) {
+                let u = super::mcp::deny_url(&w.upstream).unwrap_or_default();
+                if !plugins.iter().any(|(_, p)| *p == u) {
+                    tracing::warn!(server = %w.name, "mcp broker: no installed plugin's MCP server uses this URL; if a plugin provides the server, check its .mcp.json URL matches the one signed in");
+                }
+            }
+        }
+        r
     })
     .await;
     if let Ok(Err(e)) = r {

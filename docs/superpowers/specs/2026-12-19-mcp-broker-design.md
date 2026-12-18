@@ -143,6 +143,47 @@ machine-local in sync (`local_entry`): their URL names the proxy. The fleet's en
 name (the laptop's direct one) is carried through the shared copy and never applied on top of the
 broker entry.
 
+## After review (overrides the sections above where they differ)
+
+- **Giving a name back follows the fleet.** With config sync through the server on, a name the
+  broker gives back takes the agreed shared entry (`sync::agreed_mcp_servers`), merged over the
+  saved prior's local-only fields (`sync::unbroker_entry`, the same as applying the shared copy).
+  If the fleet has no entry, a local prior comes back, or nothing. Without sync the prior comes
+  back, or nothing. So a mini un-brokering after the laptop added or edited the name neither
+  pushes a deletion nor rolls the edit back (two-engine test).
+- **Owner edits.** The agent records the entry it last wrote for each name. A current entry that
+  is neither that nor the entry it would write now is the owner's: never overwritten. The name is
+  *released* on this machine (its denial goes) until `pooltime agent mcp use`, which re-brokers
+  it with the owner's entry as the prior.
+- **Deny entries** are the normalised upstream URL (lower-case scheme and host, no default port,
+  query, fragment or trailing slash). A URL with `*` (Claude Code's deny wildcard) or a fragment
+  is never brokered. An identical deny entry the owner already had is not taken over, so it is
+  never removed. Agents warn when no installed plugin's `.mcp.json` uses the URL.
+- **Discovery checks** (RFC 9728 §3.3, RFC 8414 §3.3):
+  - the `resource_metadata` from `WWW-Authenticate` must be on the MCP server's origin;
+  - the metadata's `resource` must equal the URL or be a path prefix or the origin of it;
+  - the authorization server's `issuer` must equal the URL it was derived from.
+- **Addresses.** Every connection goes through a resolver that drops private, link-local, CGNAT,
+  unspecified, multicast and broadcast addresses (IPv4-mapped IPv6 included). Loopback is
+  dropped too, unless the MCP URL itself is loopback. Literal IPs are checked the same way.
+  Login preflights DNS for a clear error; transport errors stay coarse classes.
+- **Refresh.**
+  - The refresh and its save run in a detached task holding both locks, so a dropped request
+    can't lose a rotated refresh token.
+  - The save is an `UPDATE` (a sign-out meanwhile isn't undone), retried 5 times, then logged as
+    an error.
+  - A non-refused failure backs off for 5 s, doubling to 5 min. Meanwhile callers fail at once,
+    or keep a still-valid token.
+  - The callback saves under the same locks.
+- **Authority.** Re-signing a name to a different URL (`same_url`: the whole URL, query
+  included) needs an admin token; a machine token may only sign the same URL in again.
+- **Helper visibility.** Refusals go to `<fleet dir>/mcp-helper.log` (capped, no tokens).
+  `agent mcp list` runs each entry's helper as Claude Code would and reports `helper OK` or the
+  reason.
+- **Uninstall.** `pooltime agent service uninstall` runs the same give-back path.
+- **Ownership.** The CLI chowns `mcp.db` and `mcp-locks` back to the fleet dir's owner when run
+  as root, and warns otherwise.
+
 ## Trade-offs
 
 - **Availability.** While the fleet server is down, brokered MCP servers are down on every machine

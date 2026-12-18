@@ -294,6 +294,27 @@ impl McpStore {
         Ok(())
     }
 
+    /// Write refreshed tokens over an existing grant only (a sign-out meanwhile stays one).
+    /// Whether there was a grant to write over.
+    pub fn update_tokens(&self, g: &Grant) -> anyhow::Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE mcp_grants SET access_token = ?3, refresh_token = ?4, expires_ms = ?5,
+                 status = ?6, error = ?7, updated_ms = ?8
+             WHERE profile = ?1 AND name = ?2 AND client_id = ?9",
+            params![
+                g.profile,
+                g.name,
+                g.access_token,
+                g.refresh_token,
+                g.expires_ms as i64,
+                g.status.as_str(),
+                g.error,
+                g.updated_ms as i64,
+                g.client.client_id,
+            ],
+        )? > 0)
+    }
+
     pub fn grant(&self, profile: &str, name: &str) -> anyhow::Result<Option<Grant>> {
         Ok(self
             .conn()
@@ -383,39 +404,192 @@ pub fn valid_name(name: &str) -> bool {
         && !name.starts_with('.')
 }
 
-/// An upstream URL the broker talks to: https, or http on loopback (a local server, tests).
+/// An upstream URL the broker talks to: https, or http on loopback (a local server, tests); no
+/// user info, no fragment, no `*` (deny patterns in Claude Code treat it as a wildcard).
 pub fn check_url(url: &str) -> anyhow::Result<reqwest::Url> {
     let u = reqwest::Url::parse(url).map_err(|e| anyhow!("not a URL ({e})"))?;
-    let Some(host) = u.host_str() else {
+    if u.host_str().is_none() {
         bail!("the URL has no host");
-    };
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || bare
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
+    }
     match u.scheme() {
         "https" => {}
-        "http" if loopback => {}
+        "http" if is_loopback_url(&u) => {}
         _ => bail!("the URL must be https:// (or http:// on this machine)"),
     }
     if !u.username().is_empty() || u.password().is_some() {
         bail!("the URL must not carry a user name or password");
     }
+    if u.fragment().is_some() || url.contains('*') {
+        bail!("the URL must not carry a fragment or a '*'");
+    }
     Ok(u)
+}
+
+/// Whether `u` names this machine (`localhost` or a loopback address).
+pub fn is_loopback_url(u: &reqwest::Url) -> bool {
+    let host = u.host_str().unwrap_or("");
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// `url` in the one spelling machines compare and deny: scheme and host lower-case, no default
+/// port, no query or fragment, no trailing slash. `None` for a URL [`check_url`] refuses.
+pub fn normalize_url(url: &str) -> Option<String> {
+    let mut u = check_url(url).ok()?;
+    u.set_query(None);
+    u.set_fragment(None);
+    // `Url` already lower-cases the scheme and host and drops a default port.
+    Some(u.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Whether `a` and `b` name the same MCP server: the whole URL (query included) compared,
+/// scheme and host case, a default port and a trailing slash on the path aside.
+pub fn same_url(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        let mut u = check_url(s).ok()?;
+        let path = u.path().trim_end_matches('/').to_owned();
+        u.set_path(&path);
+        Some(u.to_string())
+    };
+    norm(a).is_some() && norm(a) == norm(b)
+}
+
+/// Whether the broker may connect to `ip`: never a private, link-local, shared (CGNAT),
+/// unspecified, multicast or broadcast address; a loopback one only when `loopback`.
+pub fn allowed_ip(ip: std::net::IpAddr, loopback: bool) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if v4.is_loopback() {
+                return loopback;
+            }
+            !(v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || o[0] == 0
+                || (o[0] == 100 && (64..128).contains(&o[1])))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return allowed_ip(IpAddr::V4(v4), loopback);
+            }
+            if v6.is_loopback() {
+                return loopback;
+            }
+            let seg = v6.segments()[0];
+            !(v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg & 0xfe00) == 0xfc00
+                || (seg & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// Resolves names to the addresses [`allowed_ip`] lets through only, so a host name can't
+/// point the broker at the server's own network (checked at connect time, not just once).
+struct Guarded {
+    loopback: bool,
+}
+
+impl reqwest::dns::Resolve for Guarded {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let loopback = self.loopback;
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|a| allowed_ip(a.ip(), loopback))
+                .collect();
+            if addrs.is_empty() {
+                return Err("refused: the name resolves only to local or private addresses".into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// An HTTP client for upstreams with its address policy. No redirects (a token must not follow
+/// one), no total timeout (an SSE stream lasts), a connect timeout.
+#[derive(Clone)]
+pub struct Net {
+    client: reqwest::Client,
+    loopback: bool,
+}
+
+impl Net {
+    fn new(loopback: bool) -> anyhow::Result<Net> {
+        Ok(Net {
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .dns_resolver(Arc::new(Guarded { loopback }))
+                .build()
+                .context("build the MCP broker's HTTP client")?,
+            loopback,
+        })
+    }
+
+    /// The client for `url`, after [`check_url`] and the address policy for a literal IP (names
+    /// are checked by the resolver).
+    pub fn to(&self, url: &str) -> anyhow::Result<(&reqwest::Client, reqwest::Url)> {
+        let u = check_url(url)?;
+        let host = u.host_str().unwrap_or("");
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        let ok = match bare.parse::<std::net::IpAddr>() {
+            Ok(ip) => allowed_ip(ip, self.loopback),
+            Err(_) => self.loopback || !host.eq_ignore_ascii_case("localhost"),
+        };
+        anyhow::ensure!(
+            ok,
+            "{host}: the broker only reaches public servers (and this machine only for a server on it)"
+        );
+        Ok((&self.client, u))
+    }
+
+    /// Fail early, with a clear reason, when `u`'s host resolves to no address the policy allows.
+    async fn preflight(&self, u: &reqwest::Url) -> anyhow::Result<()> {
+        let host = u.host_str().unwrap_or("").to_owned();
+        let bare = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned();
+        if bare.parse::<std::net::IpAddr>().is_ok() {
+            return Ok(());
+        }
+        let port = u.port_or_known_default().unwrap_or(443);
+        let addrs: Vec<_> = tokio::net::lookup_host((bare.as_str(), port))
+            .await
+            .map_err(|_| anyhow!("{host}: the name doesn't resolve"))?
+            .collect();
+        anyhow::ensure!(
+            addrs.iter().any(|a| allowed_ip(a.ip(), self.loopback)),
+            "{host} resolves only to local or private addresses: the broker only reaches public servers"
+        );
+        Ok(())
+    }
 }
 
 /// One server's refresh lock.
 type RefreshLock = Arc<tokio::sync::Mutex<()>>;
+type Key = (String, String);
 
-/// The broker as the running server holds it: the store, one lock per server for refreshes
-/// (plus a file lock across processes: a seamless restart briefly runs two), and an HTTP client
-/// for the upstreams.
+/// The broker as the running server holds it: the store, one lock per server for refreshes and
+/// sign-ins (plus a file lock across processes: a seamless restart briefly runs two), the HTTP
+/// clients for the upstreams, and how long each server's refreshes back off after a failure.
 #[derive(Clone)]
 pub struct Broker {
     pub store: McpStore,
-    locks: Arc<Mutex<HashMap<(String, String), RefreshLock>>>,
-    pub http: reqwest::Client,
+    locks: Arc<Mutex<HashMap<Key, RefreshLock>>>,
+    backoff: Arc<Mutex<HashMap<Key, (std::time::Instant, Duration)>>>,
+    public: Net,
+    local: Net,
     lock_dir: PathBuf,
 }
 
@@ -430,23 +604,68 @@ pub enum TokenError {
     Failed(String),
 }
 
+/// After a refresh failed for a reason that may pass, the next try waits this long, doubling
+/// up to [`BACKOFF_MAX`], so queued requests fail fast instead of each waiting on a dead server.
+const BACKOFF_START: Duration = Duration::from_secs(5);
+const BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// A rotated refresh token is the only copy: its save is tried this many times.
+const SAVE_TRIES: u32 = 5;
+
+/// Both locks of one server, held together.
+pub struct Held {
+    _task: tokio::sync::OwnedMutexGuard<()>,
+    _file: crate::fsutil::FileLock,
+}
+
+fn usable(g: &Grant, refused: Option<&str>, now: u64) -> bool {
+    g.status != Status::NeedsLogin && refused != Some(g.access_token.as_str()) && fresh(g, now)
+}
+
 impl Broker {
     pub fn open(fleet_dir: &Path) -> anyhow::Result<Broker> {
         Ok(Broker {
             store: McpStore::open(fleet_dir)?,
             locks: Arc::default(),
-            http: http_client()?,
+            backoff: Arc::default(),
+            public: Net::new(false)?,
+            local: Net::new(true)?,
             lock_dir: fleet_dir.join(LOCKS_DIR),
         })
     }
 
-    fn lock_of(&self, profile: &str, name: &str) -> RefreshLock {
-        self.locks
+    /// The client for everything a server at `mcp_url` needs: loopback is allowed only when the
+    /// MCP server itself is on this machine.
+    pub fn net_for(&self, mcp_url: &str) -> &Net {
+        match reqwest::Url::parse(mcp_url) {
+            Ok(u) if is_loopback_url(&u) => &self.local,
+            _ => &self.public,
+        }
+    }
+
+    /// Take `profile`/`name`'s lock in this process, then its file lock.
+    pub async fn hold(&self, profile: &str, name: &str) -> anyhow::Result<Held> {
+        let lock = self
+            .locks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry((profile.to_owned(), name.to_owned()))
             .or_default()
-            .clone()
+            .clone();
+        let task = lock.lock_owned().await;
+        let path = self.lock_dir.join(format!(
+            "{}.lock",
+            crate::fleet::sync::sha256_hex(format!("{profile}\n{name}").as_bytes())
+        ));
+        let dir = self.lock_dir.clone();
+        let file = tokio::task::spawn_blocking(move || {
+            crate::fsutil::create_private_dir(&dir)?;
+            crate::fsutil::FileLock::acquire(&path)
+        })
+        .await??;
+        Ok(Held {
+            _task: task,
+            _file: file,
+        })
     }
 
     async fn read(&self, profile: &str, name: &str) -> Result<Grant, TokenError> {
@@ -459,45 +678,87 @@ impl Broker {
         }
     }
 
-    /// The access token for `profile`/`name`, refreshed first when it expires within a minute
-    /// or when `refused` (the token the upstream just turned down) is still the current one.
-    /// Concurrent callers share one refresh: the second finds the new token after the lock.
+    fn key(profile: &str, name: &str) -> Key {
+        (profile.to_owned(), name.to_owned())
+    }
+
+    /// When refreshes of this server may be tried again, if they are backing off.
+    fn backing_off(&self, profile: &str, name: &str) -> Option<std::time::Instant> {
+        let b = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
+        b.get(&Self::key(profile, name))
+            .map(|(until, _)| *until)
+            .filter(|u| *u > std::time::Instant::now())
+    }
+
+    fn set_backoff(&self, profile: &str, name: &str, failed: bool) {
+        let mut b = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
+        let k = Self::key(profile, name);
+        if failed {
+            let wait = b
+                .get(&k)
+                .map_or(BACKOFF_START, |(_, w)| (*w * 2).min(BACKOFF_MAX));
+            b.insert(k, (std::time::Instant::now() + wait, wait));
+        } else {
+            b.remove(&k);
+        }
+    }
+
+    /// The access token for `profile`/`name`, refreshed first when it expires soon or when
+    /// `refused` (the token the upstream just turned down) is still the current one. Concurrent
+    /// callers share one refresh. The refresh runs in a task of its own that finishes (and
+    /// stores the rotated refresh token) even if the caller goes away.
     pub async fn access_token(
         &self,
         profile: &str,
         name: &str,
         refused: Option<&str>,
     ) -> Result<String, TokenError> {
-        let usable = |g: &Grant| {
-            g.status != Status::NeedsLogin
-                && refused != Some(g.access_token.as_str())
-                && fresh(g, crate::util::now_ms())
-        };
         let g = self.read(profile, name).await?;
-        if usable(&g) {
+        let now = crate::util::now_ms();
+        if usable(&g, refused, now) {
             return Ok(g.access_token);
         }
         if g.status == Status::NeedsLogin {
             return Err(TokenError::NeedsLogin);
         }
-        let lock = self.lock_of(profile, name);
-        let _held = lock.lock().await;
-        // Across processes too; the file lock is taken off the async threads.
-        let path = self.lock_dir.join(format!(
-            "{}.lock",
-            crate::fleet::sync::sha256_hex(format!("{profile}\n{name}").as_bytes())
-        ));
-        let dir = self.lock_dir.clone();
-        let _file = tokio::task::spawn_blocking(move || {
-            crate::fsutil::create_private_dir(&dir)?;
-            crate::fsutil::FileLock::acquire(&path)
-        })
-        .await
-        .map_err(|e| TokenError::Failed(e.to_string()))?
-        .map_err(|e| TokenError::Failed(format!("refresh lock: {e}")))?;
-        // Someone else may have refreshed while this waited.
+        if let Some(until) = self.backing_off(profile, name) {
+            // Still valid (only due early) and not refused: use it while the server is down.
+            if refused != Some(g.access_token.as_str()) && (g.expires_ms == 0 || g.expires_ms > now)
+            {
+                return Ok(g.access_token);
+            }
+            let secs = until
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs()
+                + 1;
+            return Err(TokenError::Failed(format!(
+                "its authorization server failed lately; trying again in {secs} s"
+            )));
+        }
+        let this = self.clone();
+        let (p, n, r) = (
+            profile.to_owned(),
+            name.to_owned(),
+            refused.map(str::to_owned),
+        );
+        tokio::spawn(async move { this.refresh_locked(&p, &n, r.as_deref()).await })
+            .await
+            .unwrap_or_else(|e| Err(TokenError::Failed(e.to_string())))
+    }
+
+    async fn refresh_locked(
+        &self,
+        profile: &str,
+        name: &str,
+        refused: Option<&str>,
+    ) -> Result<String, TokenError> {
+        let _held = self
+            .hold(profile, name)
+            .await
+            .map_err(|e| TokenError::Failed(format!("refresh lock: {e}")))?;
+        // Someone else may have refreshed, or signed in again, while this waited.
         let g = self.read(profile, name).await?;
-        if usable(&g) {
+        if usable(&g, refused, crate::util::now_ms()) {
             return Ok(g.access_token);
         }
         if g.status == Status::NeedsLogin {
@@ -519,8 +780,9 @@ impl Broker {
         if let Some(s) = &g.client.scope {
             form.push(("scope", s.clone()));
         }
-        match token_request(&self.http, &g.client, form).await {
+        match token_request(self.net_for(&g.url), &g.client, form).await {
             Ok(t) => {
+                self.set_backoff(&g.profile, &g.name, false);
                 let now = crate::util::now_ms();
                 let mut next = g.clone();
                 next.access_token = t.access_token.clone();
@@ -532,15 +794,7 @@ impl Broker {
                 next.status = Status::Ok;
                 next.error = None;
                 next.updated_ms = now;
-                let store = self.store.clone();
-                let saved = next.clone();
-                match tokio::task::spawn_blocking(move || store.save(&saved)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        tracing::warn!(profile = %g.profile, server = %g.name, error = %format!("{e:#}"), "mcp broker: could not store a refreshed token")
-                    }
-                    Err(_) => {}
-                }
+                self.store_refreshed(&next).await;
                 tracing::info!(profile = %g.profile, server = %g.name, "mcp broker: token refreshed");
                 Ok(t.access_token)
             }
@@ -551,8 +805,31 @@ impl Broker {
             }
             Err(OAuthError::Other(why)) => {
                 tracing::warn!(profile = %g.profile, server = %g.name, error = %why, "mcp broker: refresh failed");
+                self.set_backoff(&g.profile, &g.name, true);
                 self.mark(&g, Status::Error, &why).await;
                 Err(TokenError::Failed(why))
+            }
+        }
+    }
+
+    /// Store refreshed tokens (the rotated refresh token is now the only valid one): retried,
+    /// and only over the grant that was refreshed, so a sign-out meanwhile isn't undone.
+    async fn store_refreshed(&self, next: &Grant) {
+        for attempt in 1..=SAVE_TRIES {
+            let (store, g) = (self.store.clone(), next.clone());
+            match tokio::task::spawn_blocking(move || store.update_tokens(&g)).await {
+                Ok(Ok(true)) => return,
+                Ok(Ok(false)) => {
+                    tracing::info!(profile = %next.profile, server = %next.name, "mcp broker: signed out during a refresh; its tokens are dropped");
+                    return;
+                }
+                Ok(Err(e)) if attempt == SAVE_TRIES => {
+                    tracing::error!(profile = %next.profile, server = %next.name, error = %format!("{e:#}"), "mcp broker: a rotated refresh token could not be stored; the next refresh will fail and the server needs a new sign-in");
+                }
+                Err(_) if attempt == SAVE_TRIES => {
+                    tracing::error!(profile = %next.profile, server = %next.name, "mcp broker: a rotated refresh token could not be stored; the next refresh will fail and the server needs a new sign-in");
+                }
+                _ => tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await,
             }
         }
     }
@@ -579,17 +856,6 @@ fn fresh(g: &Grant, now: u64) -> bool {
     g.expires_ms > now.saturating_add(early)
 }
 
-/// The client for upstreams: no redirects (a token must not follow one), no total timeout (an
-/// SSE stream lasts), a connect timeout.
-fn http_client() -> anyhow::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .build()
-        .context("build the MCP broker's HTTP client")
-}
-
 /// The callback URL under the server's public `base` (`https://fleet.example.com`).
 pub fn redirect_uri(base: &str) -> String {
     format!("{}{CALLBACK_PATH}", base.trim_end_matches('/'))
@@ -608,8 +874,7 @@ pub struct Discovered {
 /// Start a sign-in to `req.url` as `profile`/`name`: discover, register (unless a client id is
 /// given), and store the pending sign-in. The link to open.
 pub async fn start_login(
-    store: &McpStore,
-    http: &reqwest::Client,
+    b: &Broker,
     profile: &str,
     name: &str,
     req: &McpLoginRequest,
@@ -625,7 +890,8 @@ pub async fn start_login(
     );
     check_url(&req.url)?;
     check_url(redirect_uri).context("the callback URL")?;
-    let found = discover(http, &req.url, req.scope.clone()).await?;
+    let net = b.net_for(&req.url);
+    let found = discover(net, &req.url, req.scope.clone()).await?;
     let client = match &req.client_id {
         Some(id) => Client {
             client_id: id.clone(),
@@ -644,7 +910,7 @@ pub async fn start_login(
                 "the server offers no dynamic client registration: register an OAuth app with it \
                  (redirect URL as printed by `pooltime server mcp callback-url`) and pass --client-id",
             )?;
-            register(http, reg, redirect_uri, &found).await?
+            register(net, reg, redirect_uri, &found).await?
         }
     };
     let pkce = Pkce::generate();
@@ -673,7 +939,7 @@ pub async fn start_login(
         client,
         expires_ms,
     };
-    let s = store.clone();
+    let s = b.store.clone();
     tokio::task::spawn_blocking(move || s.put_pending(&state, &pending, crate::util::now_ms()))
         .await??;
     Ok((link.to_string(), expires_ms))
@@ -692,15 +958,15 @@ pub enum Callback {
     Failed(String),
 }
 
-/// Finish the sign-in `state` names with `code`: exchange it and store the tokens.
+/// Finish the sign-in `state` names with `code`: exchange it and store the tokens, under the
+/// server's lock (a refresh in flight can't then write the old sign-in's tokens over these).
 pub async fn finish_login(
-    store: &McpStore,
-    http: &reqwest::Client,
+    b: &Broker,
     state: &str,
     code: Option<&str>,
     error: Option<&str>,
 ) -> Callback {
-    let (s, st) = (store.clone(), state.to_owned());
+    let (s, st) = (b.store.clone(), state.to_owned());
     let pending =
         match tokio::task::spawn_blocking(move || s.take_pending(&st, crate::util::now_ms())).await
         {
@@ -722,7 +988,7 @@ pub async fn finish_login(
         ("code_verifier", pending.verifier.clone()),
         ("resource", pending.client.resource.clone()),
     ];
-    let t = match token_request(http, &pending.client, form).await {
+    let t = match token_request(b.net_for(&pending.url), &pending.client, form).await {
         Ok(t) => t,
         Err(OAuthError::Refused(c)) | Err(OAuthError::Other(c)) => {
             tracing::warn!(profile = %pending.profile, server = %pending.name, error = %c, "mcp broker: code exchange failed");
@@ -742,7 +1008,12 @@ pub async fn finish_login(
         error: None,
         updated_ms: now,
     };
-    let s = store.clone();
+    let _held = match b.hold(&g.profile, &g.name).await {
+        Ok(h) => h,
+        Err(e) => return Callback::Failed(format!("{e:#}")),
+    };
+    b.set_backoff(&g.profile, &g.name, false);
+    let s = b.store.clone();
     match tokio::task::spawn_blocking(move || s.save(&g)).await {
         Ok(Ok(())) => {
             tracing::info!(profile = %pending.profile, server = %pending.name, "mcp broker: signed in");
@@ -792,10 +1063,10 @@ fn well_known(u: &reqwest::Url, what: &str, with_path: bool) -> String {
     }
 }
 
-async fn get_json(http: &reqwest::Client, url: &str) -> anyhow::Result<Option<Value>> {
-    check_url(url)?;
+async fn get_json(net: &Net, url: &str) -> anyhow::Result<Option<Value>> {
+    let (http, u) = net.to(url)?;
     let r = http
-        .get(url)
+        .get(u)
         .header("accept", "application/json")
         .timeout(OAUTH_TIMEOUT)
         .send()
@@ -822,7 +1093,8 @@ async fn read_capped(r: reqwest::Response) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// A transport error without the URL (it may carry a query).
+/// A transport error as a coarse class: never the URL (it may carry a query) or the system's
+/// text (it may name internal addresses).
 fn transport(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "timed out".into()
@@ -833,13 +1105,27 @@ fn transport(e: &reqwest::Error) -> String {
     }
 }
 
+/// Whether the resource metadata's `resource` covers the MCP server at `url` (RFC 9728 §3.3):
+/// the same URL, a path prefix of it, or its origin.
+fn resource_covers(resource: &str, url: &str) -> bool {
+    let (Some(r), Some(u)) = (normalize_url(resource), normalize_url(url)) else {
+        return false;
+    };
+    u == r || u.starts_with(&format!("{r}/"))
+}
+
+/// Two URLs naming the same issuer (RFC 8414 §3.3), a trailing slash aside.
+fn same_issuer(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(x), Ok(y)) => x.as_str().trim_end_matches('/') == y.as_str().trim_end_matches('/'),
+        _ => false,
+    }
+}
+
 /// Find the authorization server of the MCP server at `url`.
-pub async fn discover(
-    http: &reqwest::Client,
-    url: &str,
-    scope: Option<String>,
-) -> anyhow::Result<Discovered> {
-    let u = check_url(url)?;
+pub async fn discover(net: &Net, url: &str, scope: Option<String>) -> anyhow::Result<Discovered> {
+    let (http, u) = net.to(url)?;
+    net.preflight(&u).await?;
     // 1. An unauthenticated request: a 401 names the resource metadata.
     let probe = http
         .post(u.clone())
@@ -863,9 +1149,15 @@ pub async fn discover(
         }
     }
     drop(probe);
-    // 2. The resource metadata: from the header, else the well-known places.
+    // 2. The resource metadata: from the header (on the MCP server's own origin only), else the
+    //    well-known places.
     let mut candidates = Vec::new();
     if let Some(p) = prm_url {
+        let same = reqwest::Url::parse(&p).is_ok_and(|x| x.origin() == u.origin());
+        anyhow::ensure!(
+            same,
+            "{url}: its resource metadata is on another origin; refusing to sign in"
+        );
         candidates.push(p);
     }
     candidates.push(well_known(&u, "oauth-protected-resource", true));
@@ -873,7 +1165,7 @@ pub async fn discover(
     candidates.dedup();
     let mut prm = None;
     for c in &candidates {
-        if let Ok(Some(v)) = get_json(http, c).await {
+        if let Ok(Some(v)) = get_json(net, c).await {
             prm = Some(v);
             break;
         }
@@ -885,12 +1177,20 @@ pub async fn discover(
         .and_then(|a| a.first())
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let resource = prm
+    let resource = match prm
         .as_ref()
         .and_then(|p| p.get("resource"))
         .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| url.to_owned());
+    {
+        Some(r) => {
+            anyhow::ensure!(
+                resource_covers(r, url),
+                "{url}: its resource metadata names a different resource ({r}); refusing to sign in"
+            );
+            r.to_owned()
+        }
+        None => url.to_owned(),
+    };
     let prm_scope = prm
         .as_ref()
         .and_then(|p| p.get("scopes_supported"))
@@ -926,7 +1226,7 @@ pub async fn discover(
     }
     let mut meta = None;
     for m in &meta_urls {
-        if let Ok(Some(v)) = get_json(http, m).await {
+        if let Ok(Some(v)) = get_json(net, m).await {
             meta = Some(v);
             break;
         }
@@ -937,6 +1237,13 @@ pub async fn discover(
             .and_then(Value::as_str)
             .map(str::to_owned)
     };
+    if meta.is_some() {
+        let got = field("issuer").unwrap_or_default();
+        anyhow::ensure!(
+            same_issuer(&got, as_url.as_str()),
+            "{url}: its authorization server's metadata names another issuer; refusing to sign in"
+        );
+    }
     let origin = as_url.origin().ascii_serialization();
     let (authorization_endpoint, token_endpoint, registration_endpoint) = if meta.is_some() {
         (
@@ -968,7 +1275,7 @@ pub async fn discover(
         .into_iter()
         .chain(registration_endpoint.as_ref())
     {
-        check_url(e)?;
+        net.to(e)?;
     }
     Ok(Discovered {
         authorization_endpoint,
@@ -981,7 +1288,7 @@ pub async fn discover(
 
 /// Dynamic client registration (RFC 7591): a public client with this server's redirect.
 async fn register(
-    http: &reqwest::Client,
+    net: &Net,
     endpoint: &str,
     redirect_uri: &str,
     found: &Discovered,
@@ -996,6 +1303,7 @@ async fn register(
     if let Some(s) = &found.scope {
         body["scope"] = Value::String(s.clone());
     }
+    let (http, endpoint) = net.to(endpoint)?;
     let r = http
         .post(endpoint)
         .header("content-type", "application/json")
@@ -1060,7 +1368,7 @@ enum OAuthError {
 }
 
 /// One `application/x-www-form-urlencoded` value.
-fn form_value(s: &str) -> String {
+pub(crate) fn form_value(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -1085,13 +1393,16 @@ fn form_encode(pairs: &[(&str, String)]) -> String {
 }
 
 async fn token_request(
-    http: &reqwest::Client,
+    net: &Net,
     client: &Client,
     mut form: Vec<(&'static str, String)>,
 ) -> Result<TokenAnswer, OAuthError> {
     use base64::Engine;
+    let (http, endpoint) = net
+        .to(&client.token_endpoint)
+        .map_err(|e| OAuthError::Other(format!("{e:#}")))?;
     let mut req = http
-        .post(&client.token_endpoint)
+        .post(endpoint)
         .header("content-type", "application/x-www-form-urlencoded")
         .header("accept", "application/json")
         .timeout(OAUTH_TIMEOUT);

@@ -553,6 +553,40 @@ async fn fleet_call(
     Ok(bytes)
 }
 
+/// Give back every brokered MCP entry and deny entry the agent wrote in its default profile (as
+/// when the broker is turned off). Nothing to do for an agent that never joined.
+fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
+    let Ok(cfg) = AgentConfig::load(dir) else {
+        return Ok(());
+    };
+    let home = crate::config::home_dir().unwrap_or_default();
+    let set = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
+    let p = set.default();
+    let agreed = cfg
+        .share
+        .server
+        .then(|| agent::sync::agreed_mcp_servers(dir, &p.id, &home))
+        .flatten();
+    let cj = crate::claude_code::Profile::from_dir(&p.dir, &home).claude_json;
+    let had = agent::mcp::brokered_here(dir, &p.id);
+    agent::mcp::apply(
+        &agent::mcp::Place {
+            claude_json: &cj,
+            settings: &p.dir.join("settings.json"),
+            state_dir: dir,
+            profile: &p.id,
+        },
+        &cfg.server,
+        "",
+        &[],
+        agreed.as_ref(),
+    )?;
+    if !had.is_empty() {
+        println!("brokered MCP servers given back: {}", had.join(", "));
+    }
+    Ok(())
+}
+
 /// The id of the profile the agent writes to.
 fn default_profile_id(cfg: &AgentConfig) -> anyhow::Result<String> {
     let home = crate::config::home_dir().unwrap_or_default();
@@ -572,13 +606,22 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             !std::io::stdout().is_terminal(),
             "this prints a credential for Claude Code's headersHelper; it never writes to a terminal"
         );
-        let cfg = AgentConfig::load(fleet_dir.as_deref().unwrap_or(dir))?;
+        let fdir = fleet_dir.as_deref().unwrap_or(dir);
         let url = std::env::var("CLAUDE_CODE_MCP_SERVER_URL").ok();
-        println!(
-            "{}",
-            agent::mcp::header_json(&cfg.server, &cfg.token, url.as_deref())?
-        );
-        return Ok(0);
+        // Claude Code shows nothing when a helper fails (it falls back to OAuth): every refusal
+        // is logged for `pooltime agent mcp list`.
+        let answer = AgentConfig::load(fdir)
+            .and_then(|cfg| agent::mcp::header_json(&cfg.server, &cfg.token, url.as_deref()));
+        return match answer {
+            Ok(h) => {
+                println!("{h}");
+                Ok(0)
+            }
+            Err(e) => {
+                agent::mcp::log_helper_refusal(fdir, &format!("{e:#}"));
+                Err(e)
+            }
+        };
     }
     let mut cfg = AgentConfig::load(dir)?;
     match cmd {
@@ -635,6 +678,47 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 )
             };
             println!("{here}");
+            // Each brokered entry here, its helper tried as Claude Code runs it.
+            let home = crate::config::home_dir().unwrap_or_default();
+            let set = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
+            let profile = set.default();
+            let cj = crate::claude_code::Profile::from_dir(&profile.dir, &home).claude_json;
+            let servers = crate::claude_code::read_top_key(&cj, "mcpServers")
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            let plugins = agent::mcp::plugin_urls(&profile.dir);
+            for name in agent::mcp::brokered_here(dir, &profile.id) {
+                let Some(e) = servers.get(&name) else {
+                    println!("  {name}: no entry in {}", cj.display());
+                    continue;
+                };
+                let helper = match agent::mcp::self_test(e) {
+                    Ok(()) => "helper OK".to_owned(),
+                    Err(why) => format!("helper FAILS: {why}"),
+                };
+                let up = l
+                    .servers
+                    .iter()
+                    .find(|s| s.name == name && s.profile == profile.id)
+                    .and_then(|s| agent::mcp::deny_url(&s.url));
+                let plugin = match up.and_then(|u| plugins.iter().find(|(_, p)| *p == u)) {
+                    Some((p, _)) => format!("replaces the {p} plugin's server"),
+                    None => "no installed plugin uses its URL".to_owned(),
+                };
+                println!("  {name}: {helper}; {plugin}");
+            }
+            for name in agent::mcp::released_here(dir, &profile.id) {
+                println!(
+                    "  {name}: not used here, its entry was changed on this machine (pooltime agent mcp use takes it back)"
+                );
+            }
+            let refusals = agent::mcp::helper_refusals(dir, 5);
+            if !refusals.is_empty() {
+                println!("recent helper refusals ({}):", agent::mcp::HELPER_LOG);
+                for r in refusals {
+                    println!("  {r}");
+                }
+            }
             Ok(0)
         }
         AgentMcpCmd::Logout { name, profile } => {
@@ -660,6 +744,9 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 cfg.mcp_broker.skip = s.into_iter().filter(|n| !n.is_empty()).collect();
             }
             cfg.save(dir)?;
+            if let Ok(id) = default_profile_id(&cfg) {
+                agent::mcp::clear_released(dir, &id)?;
+            }
             println!(
                 "brokered MCP servers: {} here{}",
                 if cfg.mcp_broker.enabled(cfg.role) {
@@ -1057,6 +1144,10 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 yes,
             };
             let (had, pending) = service::uninstall(&job, paths, opts)?;
+            // Without the agent nothing keeps the broker's entries working: give them back.
+            if let Err(e) = unbroker_all(&dir) {
+                eprintln!("warning: brokered MCP servers not given back: {e:#}");
+            }
             if !pending.is_empty() {
                 println!("to finish removing the headless service, run as an administrator:");
                 for step in &pending {
