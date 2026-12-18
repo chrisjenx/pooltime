@@ -1,4 +1,40 @@
 ---
+# A profile pointed at the pool (by `agent setup` or a join that handed out inference): its
+# wrapped status line reports the pool. The status line reads a cache a background probe keeps,
+# so run that probe here first and fail on its exit code: a broken probe otherwise only shows as
+# `remote pool ?` on the mini's screen, forever.
+- name: Look for profiles pointed at a remote pool
+  ansible.builtin.stat:
+    path: "{{ pooltime_home }}/run/remote-profiles.json"
+  register: pooltime_remote_records
+
+- name: Check the status line reports the pool
+  when: pooltime_remote_records.stat.exists
+  block:
+    - name: Run the remote pool probe
+      ansible.builtin.command: pooltime statusline --probe-remote
+      environment: "{{ pooltime_env }}"
+      changed_when: false
+
+    # The served profile's id, as pooltime names it: `default` for ~/.claude, else the config
+    # dir's name without its leading dot.
+    - name: Render the status line segment
+      ansible.builtin.shell: |
+        d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+        d="${d%/}"
+        if [ "$d" = "$HOME/.claude" ]; then id=default; else id=$(basename "$d"); id="${id#.}"; fi
+        pooltime statusline --wrap "$id" </dev/null
+      environment: "{{ pooltime_env }}"
+      register: pooltime_statusline
+      changed_when: false
+      failed_when: >-
+        pooltime_statusline.rc != 0
+        or pooltime_statusline.stdout is not search('pool [0-9]+/[0-9]+ · remote')
+
+    - name: Show the status line
+      ansible.builtin.debug:
+        msg: "{{ pooltime_statusline.stdout }}"
+
 # The machine shows online in `pooltime view --json`, from a host with a joined view.
 - name: Wait for the machine to show online in the fleet
   ansible.builtin.command: pooltime view --json

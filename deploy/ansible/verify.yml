@@ -1,5 +1,6 @@
 ---
-# Each mini shows online in `pooltime view --json` (run on pooltime_view_host).
+# Each mini's status line reports the pool, and it shows online in `pooltime view --json`
+# (run on pooltime_view_host).
 - name: Verify the agents
   hosts: fleet_agents
   tasks:

@@ -874,7 +874,11 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             if let Some((url, key)) = inference {
                 let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+                let url = crate::claude_code::remote::normalize_url(&url).unwrap_or(url);
                 let settings = agent::point_at_pool(&cfg, env_dir, &url, &key)?;
+                if let Some(dir) = settings.parent() {
+                    record_remote_profile(paths, dir, &url);
+                }
                 println!(
                     "Claude Code here now uses the pool (its own key, in {})",
                     settings.display()
@@ -1298,13 +1302,43 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             let config_dir = claude_config_dir
                 .unwrap_or_else(|| resolve_config_dir(None, |k| std::env::var(k).ok()));
+            // A pool root URL is written in its normal form (`scheme://host[:port]`), so the
+            // status line's record below matches the profile and its probe hits `<url>/health`.
+            let base_url = crate::claude_code::remote::normalize_url(&base_url).unwrap_or(base_url);
             let changed = agent::setup_claude_env(&config_dir, &base_url, token)?;
             // So the agent counts a profile using this pool as pooled.
             agent::profiles::record_setup_endpoint(&paths.fleet_dir(), &base_url)?;
+            // So a wrapped status line in this profile reports that pool (as after
+            // `connect --remote`), not this machine's (absent) one as `pool down`.
+            record_remote_profile(paths, &config_dir, &base_url);
             let verb = if changed { "updated" } else { "already set in" };
             println!("{verb} {}", config_dir.join("settings.json").display());
             Ok(0)
         }
+    }
+}
+
+/// Record the profile at `config_dir` as pointed at the pool at `base_url`
+/// (`run/remote-profiles.json`). Best effort: a URL that is not a pool root, or a failed write,
+/// only costs the status line its pool segment.
+fn record_remote_profile(paths: &Paths, config_dir: &std::path::Path, base_url: &str) {
+    use crate::claude_code::remote;
+    if remote::normalize_url(base_url).ok().as_deref() != Some(base_url) {
+        return;
+    }
+    let home = crate::config::home_dir();
+    let p = crate::claude_code::Profile::from_dir(
+        config_dir,
+        home.as_deref()
+            .unwrap_or(std::path::Path::new("/nonexistent")),
+    );
+    let r = remote::RemoteProfile {
+        id: p.id,
+        settings_dir: p.settings_dir,
+        base_url: base_url.to_string(),
+    };
+    if let Err(e) = remote::record(paths, r) {
+        eprintln!("warning: status line not pointed at the pool: {e:#}");
     }
 }
 

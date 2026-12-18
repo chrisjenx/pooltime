@@ -320,6 +320,18 @@ pooltime view --json | jq '.machines[] | select(.name == "mini-1") | {online, po
 `online: true` means the agent reported in the last 15 seconds. Then open `pooltime view`, start a
 session with `@mini-1`, open it (that tests `--ssh`) and remove it.
 
+On the mini, when its profile points at the pool, check the status line reports that pool:
+
+```sh
+pooltime statusline --probe-remote && echo probe ok
+pooltime statusline --wrap <profile-id> </dev/null   # ends with `pool N/M · remote`
+```
+
+`<profile-id>` is `default` for `~/.claude`, else the config dir's name without its dot
+(`claude-personal`). `remote pool ?` that never clears means the probe is not writing
+`run/remote-health.json`; `pool down` means the profile is not recorded as pointed at a remote
+pool (re-run `pooltime agent setup`). `verify.yml` does both checks.
+
 ## 8. Claude config and MCP sign-ins
 
 The minis get your Claude Code settings, skills, rules, user MCP servers, plugins and project
