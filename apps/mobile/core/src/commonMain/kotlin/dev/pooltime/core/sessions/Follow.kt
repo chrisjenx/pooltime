@@ -10,12 +10,19 @@ const val FOLLOW_GRACE_MS = 5_000L
  * The open session in [sessions]: by [id], else the session [last] (how it was last seen) turned
  * into under another id. An older agent reports a resumed background session under a new id once
  * a reply wakes it. That is the same job on the same machine and profile, or, when the server
- * sends no job id, the only session on that machine with its name.
+ * sends no job id, the only session on that machine with its name. Only a session new since the
+ * previous snapshot ([previous], its ids) is taken: one that was listed already is another
+ * session, and following it would send replies, stops and removals there.
  */
-fun followSession(sessions: List<FleetSession>, id: String, last: FleetSession?): FleetSession? {
+fun followSession(
+    sessions: List<FleetSession>,
+    id: String,
+    last: FleetSession?,
+    previous: Set<String> = emptySet(),
+): FleetSession? {
     sessions.firstOrNull { it.sessionId == id }?.let { return it }
     last ?: return null
-    val here = sessions.filter { it.machine == last.machine && it.profile == last.profile }
+    val here = sessions.filter { it.machine == last.machine && it.profile == last.profile && it.sessionId !in previous }
     return if (last.jobId.isNotEmpty()) {
         here.firstOrNull { it.jobId == last.jobId }
     } else {
@@ -40,6 +47,11 @@ class SessionFollower(openId: String, private val graceMs: Long = FOLLOW_GRACE_M
         private set
     private var missingSince: Long? = null
 
+    /** The ids of the snapshot [find] saw before the current one. */
+    @Volatile
+    private var previous: Set<String> = emptySet()
+    private var current: Set<String> = emptySet()
+
     data class Found(
         val session: FleetSession?,
         /** Missing for longer than the grace. */
@@ -51,7 +63,13 @@ class SessionFollower(openId: String, private val graceMs: Long = FOLLOW_GRACE_M
     /** Find the session in [sessions] (null: no snapshot yet), at time [now] (ms). */
     fun find(sessions: List<FleetSession>?, now: Long): Found {
         if (sessions == null) return Found(null, gone = false)
-        val s = followSession(sessions, id, last)
+        val ids = sessions.mapTo(HashSet()) { it.sessionId }
+        // The same snapshot again (another input changed): the one before it stays "previous".
+        if (ids != current) {
+            previous = current
+            current = ids
+        }
+        val s = followSession(sessions, id, last, previous)
         if (s != null) {
             id = s.sessionId
             last = s
@@ -64,5 +82,5 @@ class SessionFollower(openId: String, private val graceMs: Long = FOLLOW_GRACE_M
     }
 
     /** [find] without changing anything: for readers on other threads. */
-    fun peek(sessions: List<FleetSession>?): FleetSession? = sessions?.let { followSession(it, id, last) }
+    fun peek(sessions: List<FleetSession>?): FleetSession? = sessions?.let { followSession(it, id, last, previous) }
 }

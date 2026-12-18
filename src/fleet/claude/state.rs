@@ -118,6 +118,18 @@ impl JobState {
     }
 }
 
+/// Of the jobs whose `sessionId` is `session_id` (`jobs`), the one it belongs to: the job whose
+/// id begins it (Claude Code names a job after its session), else the smallest job id. Another
+/// job naming the same id (a copy, a fork) is reported under the id `claude agents` lists it by.
+pub fn owner<'a>(session_id: &str, jobs: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut all: Vec<&str> = jobs.collect();
+    all.sort_unstable();
+    all.iter()
+        .copied()
+        .find(|j| session_id.starts_with(j))
+        .or_else(|| all.first().copied())
+}
+
 /// `None` when the file is absent, unreadable or not a JSON object.
 pub fn read(config_dir: &Path, job_id: &str) -> Option<JobState> {
     let job = super::jobfiles::job_path(config_dir, job_id)?;

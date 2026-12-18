@@ -59,6 +59,25 @@ class FollowTest {
     }
 
     @Test
+    fun aRemovedSessionIsNeverSwappedForOneThatWasListedAlready() {
+        // A is removed; B, another session with the same name, was listed all along: replies,
+        // stops and removals must not go to B.
+        val f = SessionFollower("a", graceMs = 5_000)
+        val a = s("a", job = "")
+        val b = s("b", job = "")
+        f.find(listOf(a, b), 0)
+        f.find(listOf(a, b), 500) // the same snapshot again
+        val after = f.find(listOf(b), 1_000)
+        assertNull(after.session)
+        assertEquals("a", f.id)
+        assertTrue(f.find(listOf(b), 7_000).gone)
+        // The same with job ids: another job's row listed before is never taken either.
+        val g = SessionFollower("x")
+        g.find(listOf(s("x", job = "j1"), s("y", job = "j1", profile = "other")), 0)
+        assertNull(g.find(listOf(s("y", job = "j1", profile = "other")), 1_000).session)
+    }
+
+    @Test
     fun withoutJobIdsOnlyASingleSessionWithTheNameIsTaken() {
         val last = s("a", job = "")
         assertEquals("b", followSession(listOf(s("b", job = "")), "a", last)?.sessionId)

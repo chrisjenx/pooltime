@@ -318,6 +318,7 @@ class SessionDetailViewModel(
     val ui: StateFlow<SessionDetailUi> = combine(repo.state, local, recheck) { s, l, _ ->
         val found = follower.find(s.snapshot?.sessions, nowMs())
         found.recheckInMs?.let(::recheckAfter)
+        transcriptRepo.retarget(follower.id)
         // Missing but not gone yet: still shown as last seen (its new id may come next snapshot).
         val session = found.session ?: follower.last.takeUnless { found.gone }
         val machine = session?.let { ss -> s.snapshot?.machines?.firstOrNull { it.name == ss.machine } }
@@ -443,7 +444,10 @@ class SessionDetailViewModel(
                 throw e
             } catch (e: Exception) {
                 failed?.invoke()
-                _messages.tryEmit(e.message ?: "failed")
+                // Missing from the fleet (not gone yet, its new id may come): say so, not the
+                // server's "unknown session".
+                val missing = repo.state.value.snapshot != null && follower.peek(repo.state.value.snapshot?.sessions) == null
+                _messages.tryEmit(if (missing) GONE_MESSAGE else e.message ?: "failed")
             } finally {
                 local.update { it.copy(busy = false) }
             }
@@ -553,5 +557,8 @@ class SessionDetailViewModel(
 }
 
 /** [reply] with [choice] put in: the choice alone in an empty reply, else on a new line after it. */
+/** What a command that failed while its session was missing from the fleet says. */
+const val GONE_MESSAGE = "This session is no longer in the fleet: it was removed or its machine went offline."
+
 fun withChoice(reply: String, choice: String): String =
     if (reply.isBlank()) choice else reply.trimEnd() + "\n" + choice

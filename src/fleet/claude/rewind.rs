@@ -828,7 +828,7 @@ impl ClaudeCli {
         let lock = if req.dry_run {
             None
         } else {
-            Some(super::lock::take(session_id)?)
+            Some(super::lock::take(&self.canonical_id(session_id).await)?)
         };
         let (_, _, cwd, transcript) = self.rewind_target(session_id).await?;
         let point = self

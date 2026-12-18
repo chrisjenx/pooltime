@@ -137,14 +137,26 @@ impl ClaudeCli {
         self.job_command("rm", job_id).await
     }
 
+    /// The id `session_id` is reported under ([`super::peek::canonical_session`]); itself when no
+    /// job file here names it. Session locks key on it, so a command naming a resumed session by
+    /// another of its ids waits for the same rewind.
+    pub(crate) async fn canonical_id(&self, session_id: &str) -> String {
+        let (dir, sid) = (self.resolved_config_dir(), session_id.to_owned());
+        tokio::task::spawn_blocking(move || super::peek::canonical_session(&dir, &sid))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| session_id.to_owned())
+    }
+
     pub async fn stop_session(&self, session_id: &str) -> Result<()> {
-        let _turn = super::lock::wait(session_id).await?;
+        let _turn = super::lock::wait(&self.canonical_id(session_id).await).await?;
         let job_id = self.job_id_for_session(session_id).await?;
         self.stop(&job_id).await
     }
 
     pub async fn remove_session(&self, session_id: &str) -> Result<()> {
-        let _turn = super::lock::wait(session_id).await?;
+        let _turn = super::lock::wait(&self.canonical_id(session_id).await).await?;
         let job_id = self.job_id_for_session(session_id).await?;
         self.remove(&job_id).await
     }
@@ -243,7 +255,8 @@ impl ClaudeCli {
         let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
         // Not while a rewind has the session stopped: the reply would wake it before the cut.
         let step = tokio::time::Instant::now();
-        let _turn = super::lock::wait_for(session_id, super::lock::WAIT.min(left())).await?;
+        let key = self.canonical_id(session_id).await;
+        let _turn = super::lock::wait_for(&key, super::lock::WAIT.min(left())).await?;
         timing.lock = Some(step.elapsed());
         // The job from its files (no `claude` to start, nothing asked of the service), else from
         // the listing.

@@ -130,6 +130,8 @@ struct Row {
     aliases: Vec<String>,
     /// Whether its job has a live process now.
     running: bool,
+    /// The id `claude agents` listed it under.
+    listed: String,
 }
 
 impl Row {
@@ -146,10 +148,37 @@ fn parse_rows(json: &str, config_dir: &Path) -> Result<Vec<Row>> {
     let items = v
         .as_array()
         .context("claude agents output is not an array")?;
-    Ok(items
+    let mut rows: Vec<Row> = items
         .iter()
         .filter_map(|item| entry(item, config_dir, &pinned))
-        .collect())
+        .collect();
+    one_row_per_id(&mut rows);
+    Ok(rows)
+}
+
+/// Two jobs whose files name the same `sessionId` (a copied or forked job) would be reported
+/// under one id: it stays with the job it belongs to ([`state::owner`], as the job-files lookup
+/// decides), and the other is reported under the id `claude agents` lists it by.
+fn one_row_per_id(rows: &mut [Row]) {
+    let mut by_id: std::collections::HashMap<String, Vec<usize>> = Default::default();
+    for (i, r) in rows.iter().enumerate() {
+        by_id.entry(r.info.session_id.clone()).or_default().push(i);
+    }
+    for (sid, idx) in by_id {
+        if idx.len() < 2 {
+            continue;
+        }
+        let owner = state::owner(&sid, idx.iter().map(|&i| rows[i].info.job_id.as_str()))
+            .map(str::to_owned);
+        for i in idx {
+            let r = &mut rows[i];
+            if Some(&r.info.job_id) == owner.as_ref() || r.listed == sid {
+                continue;
+            }
+            r.info.session_id = r.listed.clone();
+            r.aliases.retain(|a| *a != sid && *a != r.listed);
+        }
+    }
 }
 
 fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
@@ -172,7 +201,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         .and_then(|j| j.session_id.clone())
         .unwrap_or_else(|| listed_id.clone());
     let aliases: Vec<String> = [
-        Some(listed_id),
+        Some(listed_id.clone()),
         job.as_ref().and_then(|j| j.resume_session_id.clone()),
     ]
     .into_iter()
@@ -260,6 +289,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         info,
         transcript,
         aliases,
+        listed: listed_id,
     })
 }
 
@@ -502,6 +532,50 @@ mod tests {
         let since = list[2].activity.as_ref().unwrap().since.unwrap();
         assert!(since <= now_ms() - 590_000);
         assert_eq!(list[3].activity.as_ref().unwrap().since, None);
+    }
+
+    #[test]
+    fn two_jobs_naming_one_session_id_are_reported_apart() {
+        // A copied job: its file names the first job's `sessionId`, and it runs a transcript of
+        // its own. The id stays with the job named after it; the copy keeps its listed id.
+        let first = "ae219ff6-0000-0000-0000-000000000001";
+        let copy_now = "c0bb1e55-0000-0000-0000-000000000002";
+        let dir = config_with_job("ae219ff6", &format!(r#"{{"sessionId":"{first}"}}"#));
+        let copy = dir.path().join("jobs/c0bb1e55");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(
+            copy.join("state.json"),
+            format!(r#"{{"sessionId":"{first}","resumeSessionId":"{copy_now}"}}"#),
+        )
+        .unwrap();
+        let json = format!(
+            r#"[{{"pid":2,"id":"c0bb1e55","sessionId":"{copy_now}","kind":"background","state":"working"}},
+               {{"id":"ae219ff6","sessionId":"{first}","kind":"background","state":"idle"}}]"#
+        );
+        let rows = parse_rows(&json, dir.path()).unwrap();
+        let ids: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|r| (r.info.job_id.as_str(), r.info.session_id.as_str()))
+            .collect();
+        assert_eq!(ids, [("c0bb1e55", copy_now), ("ae219ff6", first)]);
+        assert!(!rows[0].is(first), "the first id finds only its own job");
+        // The job files agree: each id finds its own job and is reported as listed.
+        assert_eq!(
+            super::super::peek::canonical_session(dir.path(), first).as_deref(),
+            Some(first)
+        );
+        assert_eq!(
+            super::super::peek::job_for_session(dir.path(), first).as_deref(),
+            Some("ae219ff6")
+        );
+        assert_eq!(
+            super::super::peek::canonical_session(dir.path(), copy_now).as_deref(),
+            Some(copy_now)
+        );
+        assert_eq!(
+            super::super::peek::job_for_session(dir.path(), copy_now).as_deref(),
+            Some("c0bb1e55")
+        );
     }
 
     #[test]

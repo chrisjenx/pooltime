@@ -3601,11 +3601,15 @@ fn the_cursor_follows_a_session_listed_under_a_new_id() {
         Some("laptop-api refactor-resumed")
     );
     assert!(app.peek);
-    // A different job with a different id is never taken for it.
+    // Gone for good, with the same job on another machine (a different session): the cursor
+    // moves to a neighbour, not to that one.
     snap.sessions.retain(|s| s.info.job_id != "api refactor");
+    let mut decoy = sess("mini-1", "api refactor", SessionState::Failed, 60, "");
+    decoy.info.session_id = "mini-1-decoy".into();
+    snap.sessions.push(decoy);
     app.set_snapshot(snap);
-    assert_ne!(
-        app.selected_session().map(|s| s.info.job_id.as_str()),
-        Some("api refactor")
-    );
+    let now = app.selected_session().map(|s| s.info.session_id.clone());
+    assert!(now.is_some());
+    assert_ne!(now.as_deref(), Some("mini-1-decoy"));
+    assert_ne!(now.as_deref(), Some("laptop-api refactor-resumed"));
 }

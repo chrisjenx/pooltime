@@ -19,6 +19,9 @@ const CONFIG_DIR_VAR: &str = "CLAUDE_CONFIG_DIR";
 /// How long a session a dispatch just started routes by its record while listings don't show
 /// it yet.
 const RECORD_TTL: Duration = Duration::from_secs(120);
+/// How long an alias found in the job files is reused ([`ProfileSet::canonical`]).
+const ALIAS_TTL: Duration = Duration::from_secs(60);
+const MAX_ALIASES: usize = 256;
 
 /// One profile and the only way the agent runs Claude Code in it.
 #[derive(Clone, Debug)]
@@ -59,6 +62,9 @@ pub struct ProfileSet {
     recorded: Mutex<HashMap<String, (String, Instant)>>,
     /// Each profile's last good listing (and its generation), for when one fails.
     last_good: Mutex<HashMap<String, (u64, Vec<SessionInfo>)>>,
+    /// Other ids of resumed sessions seen lately (id → the reported one, when), so a view that
+    /// keeps naming one doesn't scan the job files every time.
+    aliases: Mutex<HashMap<String, (String, Instant)>>,
 }
 
 /// The route table of one listing, kept whole: a listing that started earlier but finishes
@@ -129,6 +135,7 @@ impl ProfileSet {
             next_gen: AtomicU64::new(1),
             recorded: Mutex::default(),
             last_good: Mutex::default(),
+            aliases: Mutex::default(),
         })
     }
 
@@ -345,16 +352,32 @@ impl ProfileSet {
         if known || session_id.is_empty() {
             return session_id.to_owned();
         }
+        if let Some((id, _)) = locked(&self.aliases)
+            .get(session_id)
+            .filter(|(_, at)| at.elapsed() < ALIAS_TTL)
+        {
+            return id.clone();
+        }
         let dirs: Vec<PathBuf> = self.profiles.iter().map(|p| p.dir.clone()).collect();
         let sid = session_id.to_owned();
-        tokio::task::spawn_blocking(move || {
+        let found = tokio::task::spawn_blocking(move || {
             dirs.iter()
                 .find_map(|d| crate::fleet::claude::peek::canonical_session(d, &sid))
         })
         .await
         .ok()
-        .flatten()
-        .unwrap_or_else(|| session_id.to_owned())
+        .flatten();
+        match found {
+            Some(id) if id != session_id => {
+                let mut a = locked(&self.aliases);
+                a.retain(|_, (_, at)| at.elapsed() < ALIAS_TTL);
+                if a.len() < MAX_ALIASES {
+                    a.insert(session_id.to_owned(), (id.clone(), Instant::now()));
+                }
+                id
+            }
+            _ => session_id.to_owned(),
+        }
     }
 
     /// `session_id` (a session a dispatch just started) is in profile `profile_id`.
