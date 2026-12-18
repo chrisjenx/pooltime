@@ -45,6 +45,8 @@ struct Fix {
     pool: Pool,
     srv: Booted,
     newer: Arc<AtomicBool>,
+    /// Answer the catalog slowly (a sync pass then waits on it).
+    slow: Arc<AtomicBool>,
     /// Stand-in for the user's `$HOME`.
     home: tempfile::TempDir,
     _fake: FakeAnthropic,
@@ -59,8 +61,15 @@ impl Fix {
         let fake = FakeAnthropic::start().await;
         let newer = Arc::new(AtomicBool::new(false));
         let flag = newer.clone();
+        let slow = Arc::new(AtomicBool::new(false));
+        let slow_flag = slow.clone();
         fake.route(MODELS, move |_, _| {
-            Reply::json(200, &catalog_body(flag.load(Ordering::SeqCst)))
+            let r = Reply::json(200, &catalog_body(flag.load(Ordering::SeqCst)));
+            if slow_flag.load(Ordering::SeqCst) {
+                r.delay_headers(Duration::from_millis(600))
+            } else {
+                r
+            }
         });
         let pool = Pool::new();
         let (policy, _) = fast_policy();
@@ -74,6 +83,7 @@ impl Fix {
             pool,
             srv,
             newer,
+            slow,
             home: tempfile::tempdir().unwrap(),
             _fake: fake,
         }
@@ -811,4 +821,32 @@ async fn state_change_rewrites_the_status_cache_promptly() {
     assert!(!path.exists());
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!path.exists());
+}
+
+/// `connect --remote` lands while a sync pass is waiting on the catalog: the pass must not pull
+/// the profile back to this pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_in_flight_does_not_undo_a_switch_to_a_remote_pool() {
+    let fx = Arc::new(Fix::new().await);
+    let p = fx.profile(".claude-moving");
+    connect(fx.app(), std::slice::from_ref(&p)).await.unwrap();
+    fx.slow.store(true, Ordering::SeqCst);
+    let sync = {
+        let fx = fx.clone();
+        tokio::spawn(async move { sync_once(fx.app()).await })
+    };
+    // The pass has read config.toml and is waiting on the catalog.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    pooltime::claude_code::remote::point_remote(
+        &fx.paths(),
+        &p,
+        "http://pool-host:3460",
+        "REMOTE-KEY",
+        None,
+    )
+    .unwrap();
+    let synced = sync.await.unwrap().unwrap();
+    assert!(synced.is_empty(), "{synced:?}");
+    assert_eq!(env_of(&p)["ANTHROPIC_BASE_URL"], "http://pool-host:3460");
+    assert_eq!(env_of(&p)["ANTHROPIC_AUTH_TOKEN"], "REMOTE-KEY");
 }

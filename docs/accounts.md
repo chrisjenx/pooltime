@@ -126,12 +126,17 @@ two pools sharing accounts log each other out. And a running pool refreshes even
 usage check and expiry probe use the sign-in). So:
 
 - `--transfer` takes every account out of the old pool *while* it writes the file: it waits for any
-  refresh in flight, exports, then moves each account to `~/.pooltime/transferred/<time>/`, where
-  nothing refreshes it. The old pool keeps running with no accounts (profiles still connected to it
+  refresh in flight and holds every account's refresh lock while it writes `FILE.partial`, moves
+  each account to `~/.pooltime/transferred/<time>/` (where nothing refreshes it), and only then
+  renames the file to `FILE`. If the move fails partway (or `transferred/` would be on another
+  disk), it moves every account back, deletes the partial file and exits non-zero with `nothing
+  was transferred`. A `FILE.partial` left by a crash is never a valid export: the accounts are
+  still in the pool; delete it. The old pool keeps running with no accounts (profiles still connected to it
   get errors: point them at the new pool first, see
   [Profiles](profiles.md#switch-between-pools)). The export and the move happen under the
   accounts' refresh locks, so the file always has the newest sign-ins.
-- While the old pool runs, a plain export is refused: pass `--transfer`, or `--copy` for a backup
+- While the old pool runs (or when export cannot tell whether a pool answers), a plain export is
+  refused: pass `--transfer`, or `--copy` for a backup
   you will not import while this pool runs. With the pool stopped (`pooltime service uninstall`, or
   Ctrl-C a foreground `pooltime serve`), a plain export works as before; then do not start it again,
   or remove the accounts there with `pooltime accounts remove <name>` after the import.
@@ -143,10 +148,14 @@ pooltime accounts reclaim --dry-run        # what would come back
 pooltime accounts reclaim                  # the newest transfer (--from NAME for another)
 ```
 
+Reclaim first says what goes wrong if the new machine already runs these accounts (the two pools
+log each other out) and asks; `--yes` skips the question (and is needed without a terminal). It
+skips any account whose name already exists here.
+
 Once the new machine has served or refreshed an account, the copy kept by the old machine is
 logged out (it shows `needs login` after a reclaim). Move the pool back the normal way instead:
 `pooltime accounts export --transfer` on the new machine, `pooltime accounts import` on the old one
-(which also deletes the stale copies kept under `transferred/`).
+(which moves the stale copies kept under `transferred/` aside, see below).
 
 What moves and what does not:
 
@@ -176,11 +185,14 @@ Import:
 - checks everything (the file, every account, `config.toml`, `models.toml`) before the first
   write. If one account fails to import, the others still do, a replaced account is put back as
   it was, and the command exits non-zero;
-- restores the usage history (`--with-history` exports) only where pooltime is not running, and
+- restores the usage history (`--with-history` exports) only where pooltime is not running and
+  no pool service is installed, and
   keeps this machine's `pooltime.db` unless `--replace`. With pooltime running it says so and
   imports the rest; stop it and import again with `--replace` for the history;
-- says when the file was a transfer, and deletes stale copies of the imported accounts that this
-  machine kept from an earlier transfer of its own;
+- says when the file was a transfer. For each account it imported with a working sign-in, it moves
+  the copies this machine kept from an earlier transfer of its own (only from transfers older than
+  the export) to `~/.pooltime/superseded/<time>/`. Nothing is deleted: remove `superseded/` by
+  hand once the pool works;
 - works whether or not the daemon runs. A running daemon picks the accounts up at once (they are
   created through its management API, like `accounts add`); restart it (`pooltime service
   restart`) if `config.toml` or `models.toml` were restored. If a pooltime from another

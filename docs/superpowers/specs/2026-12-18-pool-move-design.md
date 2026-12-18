@@ -205,15 +205,28 @@ Ordered from least to most drastic:
 
 ## What changed in this PR
 
-- `accounts export --transfer`: lock every account (waits out a refresh in flight), export, move
-  each account directory to `~/.pooltime/transferred/<time>/`, release. The bundle is marked as a
-  transfer. `accounts reclaim [--from NAME] [--dry-run]` moves them back.
-- A plain `accounts export` while the pool runs is refused unless `--transfer` or `--copy`.
+- `accounts export --transfer`: lock every account (waits out a refresh in flight), check that
+  `transferred/` is on the same disk, write `FILE.partial`, move each account directory to
+  `~/.pooltime/transferred/<time>/`, rename the file to `FILE`, release. Any failure moves every
+  account back and removes the partial file ("nothing was transferred"); a crash leaves at most a
+  `.partial` file and the accounts in place. The bundle is marked as a transfer.
+  `accounts reclaim [--from NAME] [--dry-run] [--yes]` moves them back after naming the two-pools
+  risk and asking.
+- Refresh takes the account lock with `lock_existing`: a refresh waiting on the transfer's lock
+  finds the account gone and fails without posting (and without recreating a lock-only directory).
+- A plain `accounts export` while the pool runs (or when it cannot tell) is refused unless
+  `--transfer` or `--copy`.
 - `--with-history`: the bundle carries a consistent copy of `pooltime.db` (`VACUUM INTO`), restored
-  by `import` where pooltime is not running (and never over an existing DB without `--replace`).
-- `import` reports a transfer and deletes stale transferred copies of the accounts it imports.
+  by `import` where pooltime is not running and no pool service is installed (and never over an
+  existing DB without `--replace`).
+- `import` reports a transfer. For accounts it imported with a usable sign-in it moves stale copies
+  from transfers older than the bundle to `~/.pooltime/superseded/`; it never deletes them.
 - `connect --remote/--local/--direct/--dry-run`, remote checks in `doctor`, the remote status line
-  segment and its background probe.
+  segment (shown only while the profile still points at the recorded URL) and its background
+  probe. The daemon's minute-by-minute profile sync re-reads `config.toml` before applying, and
+  `connect --remote` re-checks the route afterwards while a local pool runs, so a sync in flight
+  cannot undo the switch. Plain `connect`/`disconnect` forget the remote record. `--all` in the
+  route modes skips `~/.claude-work`.
 
 The bundle stays format version 1 (the new fields are optional), so an older pooltime can still
 read it (ignoring the history and the transfer mark).

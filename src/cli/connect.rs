@@ -111,17 +111,65 @@ pub async fn connect(
         )
         .await?;
     print_profiles("connected", &v["profiles"]);
+    // Connected here now: no longer pointed at a remote pool.
+    forget_remote(paths, &v["profiles"])?;
     Ok(0)
 }
 
+/// Forget the remote records of the profiles in a connect/disconnect answer.
+fn forget_remote(paths: &Paths, list: &Value) -> anyhow::Result<()> {
+    for p in list.as_array().into_iter().flatten() {
+        if let Some(id) = p["id"].as_str() {
+            remote::forget(paths, id)?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn disconnect(paths: &Paths, profiles: Vec<String>) -> anyhow::Result<i32> {
-    let names = normalize(&profiles)?;
+    let mut names = normalize(&profiles)?;
+    // A named profile pointed at a remote pool is not this pool's to release: take it off the
+    // remote pool directly (its own settings back, record forgotten).
+    if !names.is_empty() {
+        let cfg = Config::load_file(paths).unwrap_or_default();
+        let records = remote::records(paths);
+        let home = crate::config::home_dir();
+        let mut rest = Vec::new();
+        for n in names {
+            let rec = records.iter().find(|r| {
+                (r.id == n || r.settings_dir.to_string_lossy() == n.as_str())
+                    && !cfg.profiles.iter().any(|c| c.id == r.id)
+            });
+            match rec {
+                Some(r) => {
+                    let p = Profile::from_dir(
+                        &r.settings_dir,
+                        home.as_deref().unwrap_or(Path::new("/nonexistent")),
+                    );
+                    let d = remote::point_direct(paths, &p)?;
+                    println!(
+                        "disconnected {} ({}) from the pool at {}: {}",
+                        p.id,
+                        p.settings_dir.display(),
+                        r.base_url,
+                        describe(outcome_str(d.outcome))
+                    );
+                }
+                None => rest.push(n),
+            }
+        }
+        if rest.is_empty() {
+            return Ok(0);
+        }
+        names = rest;
+    }
     match client::locate(paths).await? {
         client::Located::Daemon(c) => {
             let v = c
                 .post("/api/v1/profiles/disconnect", json!({ "profiles": names }))
                 .await?;
             print_profiles("disconnected", &v["profiles"]);
+            forget_remote(paths, &v["profiles"])?;
             return Ok(0);
         }
         client::Located::Absent { addr, probe } => eprintln!(
@@ -139,7 +187,9 @@ pub async fn disconnect(paths: &Paths, profiles: Vec<String>) -> anyhow::Result<
         resolve_profiles(&names, &cfg.profiles).map_err(anyhow::Error::msg)?
     };
     let outcomes = crate::claude_code::disconnect(paths, &targets)?;
-    print_profiles("disconnected", &profiles_json(&targets, &outcomes));
+    let list = profiles_json(&targets, &outcomes);
+    print_profiles("disconnected", &list);
+    forget_remote(paths, &list)?;
     Ok(0)
 }
 
@@ -170,6 +220,9 @@ pub struct RouteOpts {
     pub dry_run: bool,
 }
 
+/// The profile `--all` never switches (`--local`, `--remote`, `--direct`): name it to.
+const ALL_SKIPS: &str = "claude-work";
+
 /// How a route reads to the user.
 fn route_label(r: &Route, local_url: Option<&str>) -> String {
     match r {
@@ -189,7 +242,13 @@ fn resolve_offline(
 ) -> anyhow::Result<Vec<Profile>> {
     let found = home.map(discover).unwrap_or_default();
     if all {
-        return Ok(found);
+        // The work profile is switched only when named.
+        let (skip, keep): (Vec<Profile>, Vec<Profile>) =
+            found.into_iter().partition(|p| p.id == ALL_SKIPS);
+        if !skip.is_empty() {
+            eprintln!("note: --all leaves {ALL_SKIPS} alone; name it to switch it");
+        }
+        return Ok(keep);
     }
     let cfg = Config::load_file(paths).unwrap_or_default();
     let remote = remote::records(paths);
@@ -301,10 +360,25 @@ async fn route_local(
             1
         });
     }
-    let code = connect(paths, names, opts.all, opts.statusline, opts.mcp).await?;
+    // `--all` was resolved above (without the work profile): name the directories.
+    let names = if opts.all {
+        targets
+            .iter()
+            .map(|p| p.settings_dir.to_string_lossy().into_owned())
+            .collect()
+    } else {
+        names
+    };
+    let code = connect(paths, names, false, opts.statusline, opts.mcp).await?;
     if code == 0 {
         for p in targets {
             remote::forget(paths, &p.id)?;
+        }
+        if !opts.mcp {
+            println!(
+                "note: the MCP server is not registered again; add --mcp to register it (a \
+                 switch to a remote pool removed it)"
+            );
         }
     }
     Ok(code)
@@ -348,6 +422,51 @@ fn route_direct(
         );
     }
     Ok(code)
+}
+
+/// A local daemon that was in the middle of re-syncing a profile when it left this pool's list
+/// could still write this pool's URL over the switch. If one answers, look again a moment later
+/// and re-apply any profile that no longer points at `url`.
+async fn reverify_remote(
+    paths: &Paths,
+    plan: &[(&Profile, String)],
+    url: &str,
+    catalog: Option<&[Value]>,
+) -> anyhow::Result<i32> {
+    if !matches!(client::find(paths).await, Ok(Some(_))) {
+        return Ok(0);
+    }
+    for _ in 0..3 {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let off: Vec<&(&Profile, String)> = plan
+            .iter()
+            .filter(|(p, _)| current_route(p) != Route::Pool(url.to_string()))
+            .collect();
+        if off.is_empty() {
+            return Ok(0);
+        }
+        for (p, key) in off {
+            eprintln!(
+                "note: {} was pointed back at this machine's pool meanwhile; re-applying",
+                p.id
+            );
+            remote::point_remote(paths, p, url, key, catalog)?;
+        }
+    }
+    let still: Vec<&str> = plan
+        .iter()
+        .filter(|(p, _)| current_route(p) != Route::Pool(url.to_string()))
+        .map(|(p, _)| p.id.as_str())
+        .collect();
+    if still.is_empty() {
+        return Ok(0);
+    }
+    eprintln!(
+        "error: {} keep being pointed back at this machine's pool; stop it (`pooltime service \
+         uninstall`) and run this again",
+        still.join(", ")
+    );
+    Ok(1)
 }
 
 fn outcome_str(o: WriteOutcome) -> &'static str {
@@ -461,6 +580,9 @@ async fn route_remote(
             crate::claude_code::statusline::install(p, paths, &bin)
                 .context("installing the status line")?;
         }
+    }
+    if !opts.dry_run && code == 0 {
+        code = reverify_remote(paths, &plan, url, catalog.as_deref()).await?;
     }
     if !opts.dry_run && code == 0 {
         println!(

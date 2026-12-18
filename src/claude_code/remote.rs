@@ -111,6 +111,17 @@ pub fn record(paths: &Paths, r: RemoteProfile) -> anyhow::Result<()> {
     save_records(paths, list)
 }
 
+/// Whether the profile of record `r` still points at `r.base_url` (a record outlives a hand edit
+/// or an older pooltime's connect; then it says nothing about the profile).
+pub fn still_points_there(r: &RemoteProfile) -> bool {
+    let home = crate::config::home_dir();
+    let p = Profile::from_dir(
+        &r.settings_dir,
+        home.as_deref().unwrap_or(Path::new("/nonexistent")),
+    );
+    current_route(&p) == Route::Pool(r.base_url.clone())
+}
+
 /// Forget profile `id`'s remote record; whether there was one.
 pub fn forget(paths: &Paths, id: &str) -> anyhow::Result<bool> {
     let _one = crate::config::config_write_lock();

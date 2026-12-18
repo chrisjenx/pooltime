@@ -17,30 +17,38 @@ login (one subscription, `claude /login`).
 **1. With pooltime working** (no pool needs to run):
 
 ```sh
-pooltime connect --direct claude-personal       # or --all; --dry-run first if you like
+pooltime connect --direct claude-personal       # name each profile; --dry-run first if you like
 claude                                          # a NEW session; /login if it asks
 ```
 
 It restores the profile's own settings from the snapshot taken when it was first connected, and
 removes any pool key left over (saving `settings.json.pooltime-backup-<time>` first).
 
-**2. With pooltime itself broken**, edit `settings.json` directly. Either one-liner backs the file
-up next to itself (`settings.json.break-glass-<time>`, mode 0600) and removes only the pool keys
-(`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and the pool's context limit) from `env`:
+**2. With pooltime itself broken**, edit `settings.json` directly. Either one-liner removes only
+the pool keys from `env` (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, the pool's marker, and
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` only while it still holds the pool's value: a limit you set
+yourself stays). It leaves a file without pool keys alone. Otherwise it backs the file up next to
+itself first (`settings.json.break-glass-<time>`) and writes the new one beside it before moving
+it into place, so a failure never leaves a half-written file. The python backup is mode 0600; the
+jq one keeps the original's mode (`cp -p`).
 
 ```sh
 python3 -I -c 'import json,os,sys,time
-p=os.path.realpath(os.path.expanduser(sys.argv[1])); b=p+".break-glass-%d"%time.time()
-raw=open(p,"rb").read(); fd=os.open(b,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600); os.write(fd,raw); os.close(fd)
-d=json.loads(raw); e=d.get("env") or {}
-[e.pop(k,None) for k in ("ANTHROPIC_BASE_URL","ANTHROPIC_AUTH_TOKEN","CLAUDE_CODE_MAX_CONTEXT_TOKENS","POOLTIME_MANAGED_MAX_CONTEXT_TOKENS")]
+p=os.path.realpath(os.path.expanduser(sys.argv[1])); raw=open(p,"rb").read(); d=json.loads(raw); old=d.get("env") or {}; e=dict(old)
+m=e.pop("POOLTIME_MANAGED_MAX_CONTEXT_TOKENS",None)
+if m is not None and e.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")==m: e.pop("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+e.pop("ANTHROPIC_BASE_URL",None); e.pop("ANTHROPIC_AUTH_TOKEN",None)
+if e==old: sys.exit(print("unchanged: no pool keys in",p))
+b=p+".break-glass-%d"%time.time_ns(); fd=os.open(b,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600); os.write(fd,raw); os.close(fd)
 d["env"]=e
 if not e: d.pop("env")
 t=p+".tmp"; fd=os.open(t,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,os.stat(p).st_mode&0o777); os.write(fd,(json.dumps(d,indent=2,ensure_ascii=False)+"\n").encode()); os.fsync(fd); os.close(fd); os.replace(t,p); print("backup:",b)' ~/.claude-personal/settings.json
 ```
 
+Or with `jq` (it stops, changing nothing, if `jq` is not installed):
+
 ```sh
-P=~/.claude-personal/settings.json; B="$P.break-glass-$(date +%s)"; cp -p "$P" "$B" && jq '(.env // {}) as $e | ($e | del(.ANTHROPIC_BASE_URL, .ANTHROPIC_AUTH_TOKEN, .CLAUDE_CODE_MAX_CONTEXT_TOKENS, .POOLTIME_MANAGED_MAX_CONTEXT_TOKENS)) as $n | if $n == {} then del(.env) else .env = $n end' "$B" > "$P" && echo "backup: $B"
+P=~/.claude-personal/settings.json; command -v jq >/dev/null || { echo "no jq: use the python3 line"; false; } && if jq -e '(.env // {}) | has("ANTHROPIC_BASE_URL") or has("ANTHROPIC_AUTH_TOKEN") or has("POOLTIME_MANAGED_MAX_CONTEXT_TOKENS")' "$P" >/dev/null; then B="$P.break-glass-$(date +%s)"; cp -p "$P" "$B" && (umask 077; jq '(.env // {}) as $e | ($e | del(.ANTHROPIC_BASE_URL, .ANTHROPIC_AUTH_TOKEN, .POOLTIME_MANAGED_MAX_CONTEXT_TOKENS) | if $e.POOLTIME_MANAGED_MAX_CONTEXT_TOKENS != null and $e.POOLTIME_MANAGED_MAX_CONTEXT_TOKENS == $e.CLAUDE_CODE_MAX_CONTEXT_TOKENS then del(.CLAUDE_CODE_MAX_CONTEXT_TOKENS) else . end) as $n | if $n == {} then del(.env) else .env = $n end' "$B" > "$P.tmp") && mv "$P.tmp" "$P" && echo "backup: $B"; else echo "unchanged: no pool keys in $P"; fi
 ```
 
 For `~/.claude` the file is `~/.claude/settings.json`. Then:
@@ -144,11 +152,15 @@ from a Claude session** (that session loses Claude halfway). Read 3a to 3f once 
 pooltime accounts export ~/pool.age --transfer --with-history
 ```
 
-It asks for a passphrase twice. It waits for any token refresh in flight, writes the file, then
-moves every account to `~/.pooltime/transferred/<time>/`, where nothing refreshes it.
+It asks for a passphrase twice. It waits for any token refresh in flight and holds every account
+while it writes `~/pool.age.partial`, moves every account to `~/.pooltime/transferred/<time>/`
+(where nothing refreshes it), then renames the file to `~/pool.age`. If anything fails it puts the
+accounts back, removes the partial file and says `nothing was transferred`; a `~/pool.age.partial`
+left by a crash is never a valid export (delete it; the accounts are still in the pool).
 
 - **Check:** it prints `took N accounts out of this pool`; `pooltime accounts list` shows none.
-- **Rollback (under a minute):** `pooltime accounts reclaim`, then `pooltime service restart`.
+- **Rollback (under a minute):** `pooltime accounts reclaim` (it names the two-pools risk and
+  asks first; `--yes` skips the question), then `pooltime service restart`.
   Profiles never changed.
 
 **3b. Copy the file to the host over the tailnet.**
@@ -164,14 +176,14 @@ scp ~/pool.age pool-host:pool.age
 
 ```sh
 pooltime accounts import ~/pool.age --replace-network-settings   # add --replace if config.toml existed (step 2)
-sed -i 's/^host = .*/host = "0.0.0.0"/' ~/.pooltime/config.toml
-grep -q '^host = ' ~/.pooltime/config.toml || sed -i '1i host = "0.0.0.0"' ~/.pooltime/config.toml
+( umask 077; awk '!t && /^\[/ { if (!h) print "host = \"0.0.0.0\""; h=1; t=1 } !t && /^host *=/ { if (!h) print "host = \"0.0.0.0\""; h=1; next } { print } END { if (!h) print "host = \"0.0.0.0\"" }' ~/.pooltime/config.toml > ~/.pooltime/config.toml.new ) && mv ~/.pooltime/config.toml.new ~/.pooltime/config.toml
+grep -n '^host' ~/.pooltime/config.toml                          # the first match is the top-level one
 pooltime service install
 rm ~/pool.age
 ```
 
-(GNU `sed`; on a Mac host use `sed -i ''`, or edit `host` by hand: it must be a top-level key,
-above the first `[table]`.) `--replace-network-settings` takes the laptop's `proxy_key` (and
+(The `awk` line sets only the top-level `host`, above the first `[table]`, and adds it if missing;
+a `host` inside a table such as `[fleet]` is left alone. Or edit it by hand.) `--replace-network-settings` takes the laptop's `proxy_key` (and
 port 3460), so the laptop's profiles already send a key this pool accepts. A non-loopback `host`
 needs that key; the daemon refuses to start without one. Use `0.0.0.0`, not the tailnet address:
 with a specific address the `pooltime` commands on the host can no longer reach the management
@@ -197,9 +209,11 @@ pooltime connect --remote http://pool-host.example-tailnet.ts.net:3460 \
     --auth-token-file ~/.pooltime/pool-key ~/.claude-pooltest
 CLAUDE_CONFIG_DIR=~/.claude-pooltest claude -p "Reply with the single word OK"
 pooltime connect --direct ~/.claude-pooltest && rm -rf ~/.claude-pooltest
+rm ~/.pooltime/pool-key
 ```
 
-The key file holds the laptop's `proxy_key` (never print it):
+Make the key file first; it holds the laptop's `proxy_key` (never print it), and the last line
+above removes it again:
 
 ```sh
 ( umask 077; sed -n 's/^proxy_key = "\(.*\)"$/\1/p' ~/.pooltime/config.toml > ~/.pooltime/pool-key )
@@ -310,6 +324,8 @@ their own. New joins get their own proxy key; an existing machine gets one by jo
   the laptop's pool is stopped: the port must be 3460).
 - Model pins on remote-pointed profiles: re-run `pooltime connect --remote URL <profile>` after a
   new Claude model ships.
+- Importing a newer export later moves any kept copy of the same account aside to
+  `~/.pooltime/superseded/` (never deleted; only when the imported sign-in works).
 - Delete `~/.pooltime/transferred/` on the laptop once the host has run for a day (its sign-ins
   are dead by then anyway): `rm -rf ~/.pooltime/transferred`.
 

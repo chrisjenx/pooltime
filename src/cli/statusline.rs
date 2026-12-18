@@ -76,7 +76,7 @@ fn session_id(stdin: &[u8]) -> Option<String> {
 fn segment_for(paths: &Paths, profile: &str, session_id: Option<&str>) -> String {
     // A profile pointed at a pool on another machine reports that pool, from the cache a
     // background probe keeps (this process makes no network call).
-    let mut out = match remote::record_for(paths, profile) {
+    let mut out = match remote::record_for(paths, profile).filter(remote::still_points_there) {
         Some(r) => {
             remote::maybe_spawn_probe(paths, std::time::SystemTime::now());
             remote::segment(

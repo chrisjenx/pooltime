@@ -95,8 +95,14 @@ pooltime connect --remote http://pool-host:3460 --dry-run --all
 Needs no pool on this machine. Sessions already running keep the settings they started with;
 restart them.
 
-`--local` is a plain `connect` (it needs the pool here) that also forgets the remote record.
-Add `--mcp` to register the MCP server again.
+`--local` is a plain `connect` (it needs the pool here). It does not bring the MCP entry back
+unless you add `--mcp` (it says so). A plain `connect` or `disconnect` of a remote-pointed profile
+also forgets its remote record (`disconnect` restores the profile's own settings, like
+`--direct`), so the status line never reports a pool the profile no longer uses: it shows the
+remote segment only while the profile still points at the recorded URL.
+
+`--all` with `--local`, `--remote` or `--direct` skips `~/.claude-work` (a profile with its own
+owner); name it to include it.
 
 `--direct` is the break-glass: it works with every pool down and pooltime's daemon not running.
 It disconnects the profile (restoring its own values from the snapshot), and if an

@@ -487,6 +487,12 @@ pub fn disconnect(
     }
 }
 
+/// Whether profile `id` is still in `config.toml`'s `[[profiles]]`, read fresh from disk (an
+/// unreadable config counts as "no": never sync on a guess).
+pub(crate) fn still_registered(paths: &Paths, id: &str) -> bool {
+    Config::load_file(paths).is_ok_and(|c| c.profiles.iter().any(|r| r.id == id))
+}
+
 /// Forget `ids` in `config.toml`'s `[[profiles]]` (the profiles this machine's daemon keeps in
 /// sync and `service uninstall` releases). Their settings are not touched.
 pub(crate) fn deregister(paths: &Paths, ids: &[&str]) -> anyhow::Result<()> {
@@ -558,6 +564,11 @@ pub async fn sync_once(state: &AppState) -> anyhow::Result<Vec<(String, WriteOut
         let mut out = Vec::new();
         let mcp = mcp.as_ref().map(|(u, t)| (u.as_str(), t.as_str()));
         for p in connected {
+            // The catalog fetch above can take a while: a profile `connect --remote` (or a
+            // disconnect) took off the list meanwhile must not be pulled back here.
+            if !still_registered(&paths, &p.id) {
+                continue;
+            }
             match sync_profile(&paths, &p, &url, &key, catalog.as_deref(), mcp) {
                 Ok(WriteOutcome::GaveUp) => {
                     tracing::warn!(profile = %p.id, "profile sync gave up: settings kept changing");

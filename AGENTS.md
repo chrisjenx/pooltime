@@ -110,7 +110,11 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
   remote-pointed profile is never in `config.toml`'s `[[profiles]]` (a local daemon must not pull
   it back).
 - Never two live pools with the same accounts (refresh tokens rotate): moving accounts out of a
-  pool happens under each account's refresh lock (`accounts export --transfer`).
+  pool happens under each account's refresh lock (`accounts export --transfer`: write
+  `FILE.partial`, move the accounts out, rename; any failure moves them all back). Refresh takes
+  the lock with `lock_existing` so a moved account is never recreated. Import never deletes a kept
+  transfer copy; it moves it to `superseded/`. The daemon's profile sync re-reads `config.toml`
+  before applying, so it cannot undo `connect --remote`.
 - Header-less 429 from Anthropic is passed through (`x-pool-upstream-rejected: 1`): no bench,
   no failover, no cross-provider hop.
 - Management API and MCP are local-key protected; `Host`/`Origin` must be `127.0.0.1:<port>` or

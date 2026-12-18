@@ -299,14 +299,16 @@ impl<E: TokenEndpoint> Ctx<E> {
             return r;
         }
 
-        // flock blocks the thread: acquire it off the async workers.
+        // flock blocks the thread: acquire it off the async workers. `lock_existing` never
+        // recreates the account's directory: an account moved out of this pool meanwhile
+        // (`accounts export --transfer`) is gone, not resurrected as a lock-only directory.
         let flock = {
             let (reg, lock_id) = (self.reg.clone(), id.clone());
-            tokio::task::spawn_blocking(move || reg.lock(&lock_id))
+            tokio::task::spawn_blocking(move || reg.lock_existing(&lock_id))
                 .await
                 .map_err(|_| RefreshErrorKind::Other)?
-                .map_err(|e| {
-                    tracing::warn!(account = %id, error_kind = ?e.kind(), "{label} could not take the account lock");
+                .map_err(|_| {
+                    tracing::warn!(account = %id, "{label} could not take the account lock (account gone?)");
                     self.fail(id, RefreshErrorKind::Other, None)
                 })?
         };

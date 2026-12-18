@@ -348,9 +348,14 @@ fn agent_only_by(paths: &Paths, service_installed: bool) -> bool {
     paths.fleet_dir().join("agent.toml").is_file() && no_accounts(paths) && !service_installed
 }
 
+/// No account here. A directory without `account.toml` (say one holding only a lock file that a
+/// refresh recreated after a transfer) is not an account.
 fn no_accounts(paths: &Paths) -> bool {
     std::fs::read_dir(&paths.accounts)
-        .map(|mut d| d.next().is_none())
+        .map(|d| {
+            d.flatten()
+                .all(|e| !e.path().join("account.toml").is_file())
+        })
         .unwrap_or(true)
 }
 
@@ -492,7 +497,7 @@ async fn remote_checks(paths: &Paths) -> Vec<Check> {
     out
 }
 
-fn pool_service_installed(paths: &Paths) -> bool {
+pub(crate) fn pool_service_installed(paths: &Paths) -> bool {
     Backend::native()
         .and_then(|b| Ok((b, Env::from_process(paths)?)))
         .and_then(|(b, env)| b.status(&env, &SystemRunner))
@@ -1635,6 +1640,11 @@ mod tests {
         assert!(agent_only_by(&paths, false));
         assert!(!agent_only_by(&paths, true), "a pool service is installed");
         std::fs::create_dir_all(paths.accounts.join("acct-a")).unwrap();
+        assert!(
+            agent_only_by(&paths, false),
+            "a dir without account.toml is no account"
+        );
+        std::fs::write(paths.accounts.join("acct-a/account.toml"), "").unwrap();
         assert!(!agent_only_by(&paths, false), "an account exists");
     }
 
@@ -1656,6 +1666,7 @@ mod tests {
         assert!(client_only_by(&paths, false));
         assert!(!client_only_by(&paths, true), "a pool service is installed");
         std::fs::create_dir_all(paths.accounts.join("acct-a")).unwrap();
+        std::fs::write(paths.accounts.join("acct-a/account.toml"), "").unwrap();
         assert!(!client_only_by(&paths, false), "an account exists");
     }
 
