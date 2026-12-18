@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.17.0](https://github.com/chrisjenx/pooltime/compare/v1.16.1...v1.17.0) (2026-12-18)
+
+
+### Features
+
+* **app:** attachments show once, as an inline tag in the reply ([#129](https://github.com/chrisjenx/pooltime/issues/129)) ([571ec1e](https://github.com/chrisjenx/pooltime/commit/571ec1edfa41f3bff6f5c192cebcc322a046cb37))
+* move the pool to another machine safely (export --transfer, connect --remote/--direct) ([#131](https://github.com/chrisjenx/pooltime/issues/131)) ([dd0c94a](https://github.com/chrisjenx/pooltime/commit/dd0c94a652cd8d4469a7211fc70901e18a22b475))
+* **view:** open a remote session's file links on the view's machine ([#130](https://github.com/chrisjenx/pooltime/issues/130)) ([b47a2be](https://github.com/chrisjenx/pooltime/commit/b47a2be4289b8ec712c56e218906af6e465ef815))
+
 ## [1.16.1](https://github.com/chrisjenx/pooltime/compare/v1.16.0...v1.16.1) (2026-12-18)
 
 
