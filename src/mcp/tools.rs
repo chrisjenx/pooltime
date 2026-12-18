@@ -196,7 +196,7 @@ async fn answer(resp: Response) -> Result<Value, String> {
 
 /// The `/api/v1/status` document as the unauthenticated view sees it (no local paths).
 async fn status(app: &Arc<AppState>) -> Result<Value, String> {
-    answer(mgmt::status(State(app.clone()), HeaderMap::new()).await).await
+    answer(mgmt::status(State(app.clone()), Default::default(), HeaderMap::new()).await).await
 }
 
 fn query(pairs: &[(&str, String)]) -> Query<HashMap<String, String>> {

@@ -12,7 +12,7 @@ use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
-use super::{authorized, blocking, identity_json, internal, ok, ts, ts_opt};
+use super::{blocking, identity_json, internal, ok, ts, ts_opt};
 use crate::accounts::status::window_duration;
 use crate::accounts::{
     AccountId, AccountMeta, AccountState, AccountStatus, Counters, TimedOverride, Window,
@@ -455,7 +455,11 @@ pub async fn try_gather(
     })
 }
 
-pub(crate) async fn status(State(app): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub(crate) async fn status(
+    State(app): State<Arc<AppState>>,
+    peer: crate::server::auth::Peer,
+    headers: HeaderMap,
+) -> Response {
     if let Some(fixture) = &app.fixture_state {
         return ok(fixture.clone());
     }
@@ -472,7 +476,7 @@ pub(crate) async fn status(State(app): State<Arc<AppState>>, headers: HeaderMap)
         );
     }
     // Local paths (data dir, profile dirs) are for the key holder only; the pool view stays open.
-    if authorized(&headers, &app.mgmt_key) {
+    if super::is_admin(&app, &headers, peer) {
         let paths = app.paths.clone();
         let (profiles, storage) =
             match blocking(move || (profiles_on_file(&paths), storage_json(&paths))).await {

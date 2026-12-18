@@ -147,7 +147,7 @@ pub fn accounts_table(status: &Value) -> String {
 }
 
 /// Lines for every account that is not ready: `<id> <status words> (<reason>)`.
-fn alerts(status: &Value) -> Vec<String> {
+pub fn alerts(status: &Value) -> Vec<String> {
     let rfc = |v: &Value| {
         v.as_str()
             .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())

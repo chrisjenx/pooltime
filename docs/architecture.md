@@ -22,7 +22,7 @@ runs).
 
 | Module | Responsibility |
 |---|---|
-| `main.rs`, `cli/` | clap entry point; one file per command (`setup`, `doctor`, `accounts`, ...); `cli/client.rs` finds the daemon and talks to it |
+| `main.rs`, `cli/` | clap entry point; one file per command (`setup`, `doctor`, `accounts`, ...); `cli/client.rs` finds the daemon (or the remote pool set up with `pool use-remote`) and talks to it; `cli/overview.rs` is bare `pooltime` |
 | `config.rs` | `config.toml`, `POOLTIME_*` overlay, defaults, data-dir `Paths` |
 | `server/` | `daemon` (boot), `router` (routes + middleware), `auth`, `inference` (`/v1/messages` and the failover loop), `count_tokens`, `fallback` (cross-provider), `classifier`, `models_route`, `health`, `shutdown` (drain, handoff), `handoff` (a supervised worker's side), `mgmt` (management API), `journal_api`, `analytics_api`, `routing_preview`, `dashboard` |
 | `providers/` | the `Provider` trait; `anthropic/` (passthrough proxy, OAuth refresh, rate-limit headers, usage poll, catalog) and `openai/` (Codex: request/stream translation, OAuth, usage, catalog); `stream_guard` (shared stream pump) |
@@ -134,6 +134,7 @@ and asks before ([design](specs/2026-11-13-seamless-restart.md#service-install-o
 
 `~/.pooltime/`: `config.toml`, `models.toml`, `accounts/<name>/{account.toml,credentials.json,lock}`,
 `pooltime.db`, `logs/`, `run/{mgmt.key,mcp.key,status-cache.json,supervisor.json,profiles/,remote-profiles.json,remote-health.json}`,
+`remote-admin.toml` / `remote-pool.toml` (managing a pool from another machine, `src/remote_admin.rs`),
 `transferred/<time>/<name>/` (accounts an `export --transfer` took out). See
 [Install](install.md#data-directory).
 

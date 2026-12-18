@@ -1,17 +1,53 @@
 //! Request guards: the optional proxy key on inference routes and the Host/Origin check that
 //! stops DNS-rebinding on the dashboard and management API.
+//!
+//! The Host/Origin check has one exception: a management API call (`/api/*`) that sends no
+//! `Origin` and carries the pool's remote admin key ([`crate::remote_admin`]) from an allowed
+//! source passes with any `Host`, so `pooltime` on another machine can manage the pool by its
+//! LAN or tailnet name. A browser cannot use it: a page always sends `Origin` on the calls that
+//! matter and never knows the key.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 use http::header::{AUTHORIZATION, HOST, ORIGIN};
 use http::HeaderMap;
 use sha2::{Digest, Sha256};
 
+use super::shutdown::ClientAddr;
 use super::AppState;
 use crate::providers::anthropic::anthropic_error;
+
+/// The address a request came from, when the server recorded it (served sockets do; an
+/// in-process call through the router does not).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Peer(pub Option<IpAddr>);
+
+impl Peer {
+    pub fn of(ext: &http::Extensions) -> Peer {
+        Peer(ext.get::<ConnectInfo<ClientAddr>>().map(|c| c.0 .0.ip()))
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Peer {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Peer::of(&parts.extensions))
+    }
+}
+
+/// Whether the request carries the pool's remote admin key as a bearer token, from a source its
+/// `allow_from` admits ([`crate::remote_admin::accepts`]).
+pub(crate) fn remote_admin(app: &AppState, h: &HeaderMap, peer: Peer) -> bool {
+    bearer_of(h).is_some_and(|k| crate::remote_admin::accepts(&app.paths, k, peer.0))
+}
 
 /// The fleet machine an inference request came from (its own proxy key).
 #[derive(Clone, Debug)]
@@ -95,6 +131,11 @@ fn is_guarded(path: &str) -> bool {
         || path == "/mcp"
 }
 
+/// The management API (`/api/*`).
+fn is_api(path: &str) -> bool {
+    path == "/api" || path.starts_with("/api/")
+}
+
 /// Inference paths (`/v1/*`): what Claude Code calls. Claude Code sends no `Origin` and a
 /// loopback `Host`; a browser page always sends `Origin`, and a DNS-rebound page its own name
 /// as `Host`.
@@ -146,8 +187,13 @@ pub async fn host_origin_guard(
         let (host_ok, origin_ok) = if inference {
             inference_allowed(req.headers(), host.as_deref(), &app)
         } else {
-            let host_ok = host.as_deref().is_some_and(|h| host_allowed(h, port));
-            let origin_ok = match req.headers().get(ORIGIN) {
+            let origin = req.headers().get(ORIGIN);
+            let host_ok = host.as_deref().is_some_and(|h| host_allowed(h, port))
+                // `pooltime` on another machine: no browser, and the remote admin key.
+                || (is_api(path)
+                    && origin.is_none()
+                    && remote_admin(&app, req.headers(), Peer::of(req.extensions())));
+            let origin_ok = match origin {
                 None => true,
                 Some(o) => o.to_str().is_ok_and(|o| origin_allowed(o, port)),
             };

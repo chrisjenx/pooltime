@@ -4,6 +4,12 @@
 //! The daemon is found where `pooltime serve` would bind (config file, then `POOLTIME_PORT` /
 //! `POOLTIME_HOST`), and only counts when its `/health` says it is a pooltime. Mutations send the
 //! key from `run/mgmt.key` as `Authorization: Bearer`; it is never printed or logged here.
+//!
+//! Management commands ([`require`], [`find_managed`]) also reach a pool on another machine:
+//! when no pool here takes this machine's key and `pooltime pool use-remote` set one up
+//! (`remote-pool.toml`, [`crate::remote_admin`]), they call that pool with its remote admin
+//! key. A command that changes something calls [`Client::check_manage`] before it asks anything,
+//! and every refusal says how to fix it ([`manage_hint`]).
 
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
@@ -30,9 +36,29 @@ pub struct Client {
     /// The local home (for the management key); none for a pool reached through the fleet.
     paths: Option<Paths>,
     http: reqwest::Client,
-    /// A pool reached through its fleet server: the base URL and the admin token sent instead of
-    /// the management key.
-    fleet: Option<(String, String)>,
+    /// A pool not reached at `addr`: through its fleet server (the admin token is sent instead
+    /// of the management key), or on another machine (`pooltime pool use-remote`, its remote
+    /// admin key). Boxed: [`Located`] carries a `Client`.
+    via: Option<Box<Via>>,
+}
+
+/// What this machine's own key did at the pool answering here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyCheck {
+    Works,
+    Refused,
+    /// No usable answer (timeout, connection error, 5xx).
+    Failed,
+}
+
+/// Where a pool not at [`Client::addr`] is.
+struct Via {
+    /// The URL requests go under.
+    base: String,
+    /// The bearer token sent with every request.
+    token: String,
+    /// Through the fleet server (else a remote pool).
+    fleet: bool,
 }
 
 /// The daemon answering on the configured address, `None` when nothing listens there. Anything
@@ -69,26 +95,235 @@ pub async fn locate(paths: &Paths) -> anyhow::Result<Located> {
     })
 }
 
-/// [`find`], with "not running" as an error that says how to start it.
+/// The pool management commands act on: this machine's, or (when none here takes this machine's
+/// key) the remote pool set up with `pooltime pool use-remote`. `None` when there is neither.
+pub async fn find_managed(paths: &Paths) -> anyhow::Result<Option<Client>> {
+    // A broken `remote-pool.toml` must not stop managing a pool running here.
+    let remote = crate::remote_admin::load_client(paths).unwrap_or_else(|e| {
+        eprintln!("warning: {e:#}; ignoring the remote pool");
+        None
+    });
+    let located = locate(paths).await?;
+    let Some(cfg) = remote else {
+        return match located {
+            Located::Daemon(c) => Ok(Some(c)),
+            Located::Absent {
+                probe: Probe::Free, ..
+            } => Ok(None),
+            Located::Absent { addr, probe } => bail!(
+                "{addr} does not answer as a pooltime ({probe:?}); is another server using the \
+                 port?"
+            ),
+        };
+    };
+    if let Located::Daemon(local) = located {
+        // A pool here that takes this machine's key wins; one that refuses it is a relay or
+        // tunnel to the remote pool (or a pool of another POOLTIME_HOME).
+        let mut check = local.local_key_check().await;
+        if check == KeyCheck::Failed {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            check = local.local_key_check().await;
+        }
+        match check {
+            KeyCheck::Works => return Ok(Some(local)),
+            KeyCheck::Refused => {}
+            // Never switch pools silently on a hiccup.
+            KeyCheck::Failed => eprintln!(
+                "note: the pool at {} did not answer the key check; using the pool at {}",
+                local.label(),
+                cfg.url
+            ),
+        }
+    }
+    Ok(Some(Client::remote(&cfg.url, cfg.key)?))
+}
+
+/// [`find_managed`], with "no pool" as an error that says how to start one or reach the remote
+/// one.
 pub async fn require(paths: &Paths) -> anyhow::Result<Client> {
-    find(paths).await?.ok_or_else(|| anyhow!(START_HINT))
+    find_managed(paths)
+        .await?
+        .ok_or_else(|| anyhow!(not_running_hint(paths)))
+}
+
+/// What to say when no pool can be managed from here: start one, or, when this machine's Claude
+/// Code profiles use a pool on another machine, how to manage that one.
+pub fn not_running_hint(paths: &Paths) -> String {
+    match remote_pool_in_use(paths) {
+        Some(url) => format!(
+            "no pool runs on this machine; your Claude Code profiles use the pool at {url}. \
+             {}",
+            setup_remote_hint(&url)
+        ),
+        None => START_HINT.to_string(),
+    }
+}
+
+/// The remote pool this machine's profiles point at (`connect --remote`), if any.
+pub fn remote_pool_in_use(paths: &Paths) -> Option<String> {
+    crate::claude_code::remote::records(paths)
+        .into_iter()
+        .map(|r| r.base_url)
+        .next()
+}
+
+/// The command that hands this machine the remote admin key of the pool at `url` (fetched over
+/// SSH, never shown on screen).
+pub fn use_remote_cmd(url: &str) -> String {
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "<pool-host>".into());
+    format!("pooltime pool use-remote {url} --ssh {host}")
+}
+
+/// How to set up managing the pool at `url` from this machine.
+pub fn setup_remote_hint(url: &str) -> String {
+    format!(
+        "To manage it from here, run `pooltime remote-admin enable` on that machine, then here: \
+         `{}` (see docs/remote-access.md)",
+        use_remote_cmd(url)
+    )
+}
+
+/// What to say when the pool refused this machine's credential (see [`Client::check_manage`]).
+pub fn manage_hint(c: &Client, paths: Option<&Paths>) -> String {
+    if let Some(url) = c.remote_url() {
+        return format!(
+            "the pool at {url} refused this machine's remote admin key: it was rotated or \
+             disabled there, or this machine's address is not in its allow list. Run `pooltime \
+             remote-admin status` on that machine, then set the key up here again: `{}`",
+            use_remote_cmd(url)
+        );
+    }
+    if c.is_fleet() {
+        return "the fleet server refused this view's admin token".to_string();
+    }
+    if let Some(url) = paths.and_then(remote_pool_in_use) {
+        return format!(
+            "the pool answering at {} does not take this machine's management key: it is not \
+             this machine's pool (a relay or tunnel to the pool at {url}?). {}",
+            c.addr,
+            setup_remote_hint(&url)
+        );
+    }
+    format!(
+        "the pool at {} refused this machine's management key ({}): is it running with this \
+         POOLTIME_HOME? If it runs on another machine, set up remote management: run `pooltime \
+         remote-admin enable` there, then here `pooltime pool use-remote URL --ssh HOST`",
+        c.addr,
+        paths
+            .map(|p| mgmt_key_path(p).display().to_string())
+            .unwrap_or_else(|| "run/mgmt.key".into())
+    )
 }
 
 impl Client {
-    fn new(addr: SocketAddr, paths: Paths) -> anyhow::Result<Client> {
-        let http = reqwest::Client::builder()
+    fn http() -> anyhow::Result<reqwest::Client> {
+        reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(120))
             .build()
-            .context("building the HTTP client")?;
+            .context("building the HTTP client")
+    }
+
+    fn new(addr: SocketAddr, paths: Paths) -> anyhow::Result<Client> {
         Ok(Client {
             addr,
             paths: Some(paths),
-            http,
-            fleet: None,
+            http: Self::http()?,
+            via: None,
         })
+    }
+
+    /// The pool at `url` (its root URL), managed with its remote admin `key`.
+    pub fn remote(url: &str, key: String) -> anyhow::Result<Client> {
+        Ok(Client {
+            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            paths: None,
+            http: Self::http()?,
+            via: Some(Box::new(Via {
+                base: url.trim_end_matches('/').to_string(),
+                token: key,
+                fleet: false,
+            })),
+        })
+    }
+
+    /// Whether this is a pool on another machine (`pooltime pool use-remote`).
+    pub fn is_remote(&self) -> bool {
+        self.remote_url().is_some()
+    }
+
+    /// The remote pool's URL, for a pool on another machine.
+    fn remote_url(&self) -> Option<&str> {
+        self.via
+            .as_deref()
+            .filter(|v| !v.fleet)
+            .map(|v| v.base.as_str())
+    }
+
+    fn is_fleet(&self) -> bool {
+        self.via.as_deref().is_some_and(|v| v.fleet)
+    }
+
+    /// Whether this machine's management key (`run/mgmt.key`) manages the pool answering here.
+    /// A pool too old to say (no `GET /api/v1/session`) counts as yes.
+    async fn local_key_check(&self) -> KeyCheck {
+        let Ok(key) = self.mgmt_key() else {
+            return KeyCheck::Refused;
+        };
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/session", self.base()))
+            .bearer_auth(key)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+        match resp.map(|r| r.status()) {
+            Ok(reqwest::StatusCode::UNAUTHORIZED) => KeyCheck::Refused,
+            Ok(s) if s.is_server_error() => KeyCheck::Failed,
+            Ok(_) => KeyCheck::Works,
+            Err(_) => KeyCheck::Failed,
+        }
+    }
+
+    /// The pool this client acts on, for questions: "this machine's pool (127.0.0.1:3460)" or
+    /// "the pool at http://pool-host:3460".
+    pub fn target(&self) -> String {
+        if self.via.is_some() {
+            format!("the pool at {}", self.label())
+        } else {
+            format!("this machine's pool ({})", self.label())
+        }
+    }
+
+    /// Fail, saying how to fix it, unless this client may manage the pool. Commands that change
+    /// something call it before they ask any question. A pool too old to answer
+    /// `GET /api/v1/session` passes (the change itself then says whether the key works).
+    pub async fn check_manage(&self) -> anyhow::Result<()> {
+        if self.is_fleet() {
+            return Ok(());
+        }
+        let Ok(cred) = self.credential() else {
+            bail!("{}", manage_hint(self, self.paths.as_ref()));
+        };
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/session", self.base()))
+            .bearer_auth(cred)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .with_context(|| format!("calling pooltime at {}", self.label()))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            || resp.status() == reqwest::StatusCode::FORBIDDEN
+        {
+            bail!("{}", manage_hint(self, self.paths.as_ref()));
+        }
+        Ok(())
     }
 
     /// The management API of the pool whose daemon runs the fleet server at `server`, over
@@ -98,33 +333,35 @@ impl Client {
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             paths: None,
             http,
-            fleet: Some((
-                format!("{}/fleet/v1/pool", server.trim_end_matches('/')),
+            via: Some(Box::new(Via {
+                base: format!("{}/fleet/v1/pool", server.trim_end_matches('/')),
                 token,
-            )),
+                fleet: true,
+            })),
         }
     }
 
-    /// `http://<addr>`, or the fleet server's pool URL.
+    /// `http://<addr>`, the remote pool's URL, or the fleet server's pool URL.
     pub fn base(&self) -> String {
-        match &self.fleet {
-            Some((base, _)) => base.clone(),
+        match self.via.as_deref() {
+            Some(v) => v.base.clone(),
             None => format!("http://{}", self.addr),
         }
     }
 
     /// Where the pool is, as shown to the user.
     pub fn label(&self) -> String {
-        match &self.fleet {
-            Some((base, _)) => base.clone(),
+        match self.via.as_deref() {
+            Some(v) => v.base.clone(),
             None => self.addr.to_string(),
         }
     }
 
-    /// What requests authenticate with: the management key, or the fleet admin token.
+    /// What requests authenticate with: the management key, the remote admin key, or the fleet
+    /// admin token.
     fn credential(&self) -> anyhow::Result<String> {
-        match &self.fleet {
-            Some((_, token)) => Ok(token.clone()),
+        match self.via.as_deref() {
+            Some(v) => Ok(v.token.clone()),
             None => self.mgmt_key(),
         }
     }
@@ -134,7 +371,7 @@ impl Client {
         let paths = self
             .paths
             .as_ref()
-            .context("a pool reached through the fleet has no local management key")?;
+            .context("a pool on another machine has no local management key")?;
         let path = mgmt_key_path(paths);
         let key = std::fs::read_to_string(&path).with_context(|| {
             format!(
@@ -182,6 +419,7 @@ impl Client {
         if status.is_success() {
             return Ok(Some(v));
         }
+        self.refused(status)?;
         match v["error"]["message"].as_str() {
             Some(m) => bail!("{m}"),
             None => bail!("pooltime answered HTTP {status}"),
@@ -196,10 +434,12 @@ impl Client {
         auth: bool,
     ) -> anyhow::Result<Value> {
         let mut req = self.http.request(method, format!("{}{path}", self.base()));
-        if auth || self.fleet.is_some() {
+        // A remote pool's Host guard lets only the remote admin key through, reads included.
+        let auth = auth || self.via.is_some();
+        if auth {
             req = req.bearer_auth(self.credential()?);
         }
-        if self.fleet.is_some() {
+        if self.is_fleet() {
             req = req.header(VERSION_HEADER, PROTOCOL_VERSION.to_string());
         }
         if let Some(b) = body {
@@ -220,10 +460,24 @@ impl Client {
         if status.is_success() {
             return Ok(v);
         }
+        if auth {
+            self.refused(status)?;
+        }
         match v["error"]["message"].as_str() {
             Some(m) => bail!("{m}"),
             None => bail!("pooltime answered HTTP {status}"),
         }
+    }
+}
+
+impl Client {
+    /// A 401 on a call that sent this machine's credential: say how to fix it (never the raw
+    /// "management key required").
+    fn refused(&self, status: reqwest::StatusCode) -> anyhow::Result<()> {
+        if status == reqwest::StatusCode::UNAUTHORIZED && !self.is_fleet() {
+            bail!("{}", manage_hint(self, self.paths.as_ref()));
+        }
+        Ok(())
     }
 }
 

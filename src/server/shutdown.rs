@@ -233,9 +233,13 @@ pub async fn serve_until(
         flag.runtime.begin_drain();
         let _ = started_tx.send(kind);
     };
-    let main = axum::serve(gate.acceptor(), app)
-        .with_graceful_shutdown(signal)
-        .into_future();
+    // The connection's address is kept for the remote admin key's source check.
+    let main = axum::serve(
+        gate.acceptor(),
+        app.into_make_service_with_connect_info::<ClientAddr>(),
+    )
+    .with_graceful_shutdown(signal)
+    .into_future();
     let mut main = pin!(main);
 
     let kind = tokio::select! {
@@ -334,9 +338,22 @@ impl Gate {
     }
 }
 
+/// The address a connection came from, recorded on each request (`ConnectInfo<ClientAddr>`) for
+/// the remote admin key's source check ([`super::auth::Peer`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ClientAddr(pub SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Acceptor>>
+    for ClientAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, Acceptor>) -> Self {
+        ClientAddr(*stream.remote_addr())
+    }
+}
+
 /// One accept loop's handle on the [`Gate`]. `TCP_NODELAY` keeps SSE chunks from waiting on
 /// Nagle.
-struct Acceptor {
+pub struct Acceptor {
     gate: Gate,
     closed: watch::Receiver<bool>,
     addr: Option<SocketAddr>,

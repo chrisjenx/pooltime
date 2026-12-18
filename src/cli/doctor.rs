@@ -231,6 +231,7 @@ pub async fn checks(paths: &Paths, opts: &Options) -> Vec<Check> {
         out.push(version);
         out.push(clock_check(release_date, OffsetDateTime::now_utc()));
         out.extend(remote_checks(paths).await);
+        out.extend(super::remote::doctor_checks(paths).await);
         out.extend(permission_checks(paths));
         return out;
     }
@@ -242,6 +243,7 @@ pub async fn checks(paths: &Paths, opts: &Options) -> Vec<Check> {
              skipped",
         ));
         out.extend(remote_checks(paths).await);
+        out.extend(super::remote::doctor_checks(paths).await);
         let (version, release_date) = version_check(opts).await;
         out.push(version);
         out.push(clock_check(release_date, OffsetDateTime::now_utc()));
@@ -289,6 +291,7 @@ pub async fn checks(paths: &Paths, opts: &Options) -> Vec<Check> {
         ));
     }
     out.extend(remote_checks(paths).await);
+    out.extend(super::remote::doctor_checks(paths).await);
     out.extend(voice_check(paths, &cfg.profiles, cfg!(target_os = "macos")));
     out.extend(statusline_checks(
         paths,

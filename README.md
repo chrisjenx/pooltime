@@ -89,6 +89,7 @@ your own domain. [Remote access](docs/remote-access.md) has both, step by step.
 ## Everyday commands
 
 ```sh
+pooltime                              # where the pool is, accounts ready, alerts, profiles, fleet
 pooltime status                       # accounts, 7-day usage, weekly burn and runway, alerts
 pooltime accounts list                # every account and its state
 pooltime accounts relogin --dead      # re-sign-in every account that needs it, one after another

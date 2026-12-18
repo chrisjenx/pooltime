@@ -518,7 +518,7 @@ async fn check_daemon_home(c: &Client) -> anyhow::Result<()> {
     }
     match c.get_authed_opt("/api/v1/debug").await {
         Ok(_) => Ok(()),
-        Err(e) if format!("{e:#}").contains("management key required") => Err(wrong()),
+        Err(e) if format!("{e:#}").contains("management key") => Err(wrong()),
         Err(e) => Err(e),
     }
 }

@@ -28,7 +28,7 @@ Placeholders used here: `mini-1` is the host that runs the pool and the fleet se
 | Listener | Default | Paths | Auth |
 |---|---|---|---|
 | pool (`pooltime serve`) | `http://127.0.0.1:3460` | `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`: inference for Claude Code | `proxy_key`, or a machine's own key from the fleet (`/v1/models` is open) |
-| | | `/`, `/assets/*`, `/api/*`, `/mcp`: dashboard, management API, MCP | local key, and only with a `127.0.0.1` / `localhost` `Host` |
+| | | `/`, `/assets/*`, `/api/*`, `/mcp`: dashboard, management API, MCP | local key, and only with a `127.0.0.1` / `localhost` `Host`; `/api/*` also takes the [remote admin key](#manage-a-pool-on-another-machine) under any `Host` |
 | | | `/health` | none |
 | fleet server (`pooltime server run`, or `[fleet]` in the pool) | `https://127.0.0.1:3470` | `/fleet/v1/*`: agents, views, the phone app, and (admin tokens) the pool through `/fleet/v1/pool/*` | join codes, then bearer tokens per machine / view; TLS with the server's own self-signed certificate |
 
@@ -110,7 +110,8 @@ With `host` set to the Tailscale address alone, the `pooltime` commands on that 
 daemon at that address, and its management API (which accepts only a `127.0.0.1` / `localhost`
 `Host`) refuses them: `status`, `accounts login` and the dashboard stop working there. On a
 machine where you manage the pool, use `"0.0.0.0"` and let only `tailscale0` reach port 3460 in
-its firewall. Moving a whole pool to such a host: [pool move runbook](pool-move-runbook.md).
+its firewall. To manage it from another machine, see
+[Manage a pool on another machine](#manage-a-pool-on-another-machine). Moving a whole pool to such a host: [pool move runbook](pool-move-runbook.md).
 With `inference_url` set, each machine that joins gets its own key, written into its Claude Code
 `settings.json` by `agent join`.
 
@@ -534,15 +535,99 @@ strip that header at the proxy.
 | fleet `/fleet/v1/*` | yes | yes, behind a proxy with rate limiting, pooltime kept up to date |
 | pool `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models` | yes, with `proxy_key` | only behind TLS, with `proxy_key` set, rate limited |
 | pool `/health` | harmless | no need: leave it off the proxy |
-| pool `/`, `/assets/*`, `/api/*`, `/mcp` | no | **never** |
+| pool `/api/*` with the remote admin key | yes, from your own machines | **never** |
+| pool `/`, `/assets/*`, `/mcp` | no | **never** |
 
-The dashboard and management API answer only to a `127.0.0.1` / `localhost` `Host`. To use the
+The dashboard and management API answer only to a `127.0.0.1` / `localhost` `Host` (the
+DNS-rebinding guard), except a management call carrying the remote admin key (below). To use the
 dashboard of a remote pool, tunnel it over SSH and unlock it with a one-time code:
 
 ```sh
-ssh -L 3460:127.0.0.1:3460 me@mini-1    # then open http://127.0.0.1:3460/ on this machine
-pooltime unlock                         # on mini-1; type the code into the Unlock field
+ssh -N -L 3460:127.0.0.1:3460 me@mini-1   # then open http://127.0.0.1:3460/ on this machine
+pooltime unlock                           # on mini-1, or here once remote management is set up
 ```
+
+## Manage a pool on another machine
+
+When the pool runs on an always-on host and your laptop's profiles use it
+(`pooltime connect --remote`), the laptop has no key for the pool's management API: its own
+`run/mgmt.key` belongs to a pool that no longer runs there. A **remote admin key** fixes that. It
+is separate from the `proxy_key` (every client machine holds that one; it only buys inference) and
+it is **full admin**: whoever has it can add, remove and sign in accounts, change weights and
+unlock the dashboard. Give it only to machines you trust.
+
+On the pool's machine:
+
+```sh
+pooltime remote-admin enable                    # creates ~/.pooltime/remote-admin.toml (0600)
+pooltime remote-admin enable --allow-from 192.168.1.0/24,tailnet   # narrow who may use it
+pooltime remote-admin status
+```
+
+`--allow-from` takes `private` (the LAN ranges 10/8, 172.16/12, 192.168/16, link-local and IPv6
+unique-local), `tailnet` (Tailscale's 100.64.0.0/10 and its IPv6 prefix), addresses, networks and
+`any`. The default is `private,tailnet`; loopback (an SSH tunnel) is always allowed. That means
+anything on the pool's machine that forwards connections to the pool (a reverse proxy, an SSH or
+fleet tunnel, a TCP relay) makes `--allow-from` moot for its clients: they arrive from loopback.
+They still need the key. The pool reads the file on each management call, so `enable`,
+`enable --rotate` and `disable` apply without a restart; `enable` refuses to touch a file it
+cannot read (fix it, or `disable` and `enable` again), so it never replaces the key or widens
+`--allow-from` behind your back. The pool must listen where the other machine reaches it (`host = "0.0.0.0"` or its
+tailnet address, see [step 3](#3-the-pools-inference-on-the-tailnet-only-for-remote-machines)).
+
+On the machine to manage from, fetch the key over SSH (it never appears on screen):
+
+```sh
+pooltime pool use-remote http://mini-1:3460 --ssh mini-1
+pooltime pool show                      # which pool management commands act on
+```
+
+`--ssh` runs `pooltime remote-admin key` on that host and reads its output (`--remote-bin PATH`
+when a non-interactive SSH session has no `pooltime` on its `PATH`). `--key-file PATH` (`-`:
+standard input) reads it from a file instead. `pooltime remote-admin key` refuses to write the key
+to a terminal, but over a plain `ssh mini-1 pooltime remote-admin key` its output is a pipe and
+lands on your screen: only ever pipe it straight into `pooltime pool use-remote URL --key-file -`.
+
+`pool use-remote` checks that the pool answers and takes the key, then saves both in
+`~/.pooltime/remote-pool.toml` (0600). From then on, whenever no pool on this machine takes this
+machine's own key, `pooltime status`, `pooltime accounts ...` (`login` signs in with a pasted
+code: the sign-in callback listens on the pool's machine), `pooltime models`, `pooltime unlock`,
+`pooltime open` and `pooltime logs --request ID` go to that pool. `pooltime open` prints a
+dashboard URL with a one-time code (never the key) on this machine's loopback: it opens directly
+when a tunnel or relay listens here, and otherwise prints the `ssh -N -L` command to start one.
+`pooltime pool forget-remote` deletes the saved key; `pooltime remote-admin enable --rotate` on
+the pool's machine makes a new one (every managing machine must then run `pool use-remote` again).
+
+Commands that change something check first that the pool takes this machine's key, before they
+ask anything, name the pool they act on in every question ("… from the pool at
+http://mini-1:3460?"), and say how to fix it when the key is refused. A pool here that does not
+answer the key check is retried once; if management then goes to the remote pool, the command
+says so. A broken `remote-pool.toml` is ignored with a warning (this machine's pool stays
+manageable). `pooltime doctor` reports the remote pool this machine manages and whether it takes
+the key.
+
+Dashboard sessions:
+
+- A one-time code minted with the remote key (`pooltime open` or `pooltime unlock` on the managing
+  machine) opens a **remote session**: its cookie is bound to the current remote key and counts
+  only from an address `--allow-from` admits. `enable --rotate` or `disable` ends every such
+  session at once.
+- This machine's own key and the sessions opened with it (`pooltime open` on the pool's machine)
+  count from loopback. From another machine they count only when remote admin is on and
+  `--allow-from` admits that address: a non-browser client can send any `Host`, and a pool bound
+  to `0.0.0.0` must not let a copied cookie manage it from the LAN. `enable --rotate` does not
+  end such a local session opened from an allowed LAN address; only `disable` does (or a new
+  `run/mgmt.key`, see [Dashboard](dashboard.md)). From an address where it does not count, the
+  API and the dashboard say "this machine's key counts only from loopback; enable remote admin
+  or use an SSH tunnel". With `--allow-from any`, this machine's own key and cookie count from
+  any address that reaches the pool (`enable` warns).
+- A `/?code=` link is redeemed only on a navigation you started (typed, a bookmark, or opened by
+  `pooltime open`); another site's page can neither use nor burn the code.
+
+The key travels as `Authorization: Bearer` over plain HTTP, like the `proxy_key`: a tailnet
+encrypts it; on a LAN, anyone who can watch the traffic could read it. A browser cannot use it:
+the pool still refuses any call with an `Origin` under a foreign `Host`, and never serves the
+dashboard or `/mcp` to it.
 
 An admin view can also check the remote pool from the terminal: `pooltime view status`.
 
@@ -586,8 +671,8 @@ Then join for real and look:
 ## For coding agents
 
 Setting this up for a user? Follow this decision tree, and stop to ask the human where it says so.
-Never print tokens, join codes meant for other devices, `~/.pooltime/run/*.key`, `proxy_key` or
-`config.toml` contents.
+Never print tokens, join codes meant for other devices, `~/.pooltime/run/*.key`, `proxy_key`,
+`remote-admin.toml`, `remote-pool.toml` or `config.toml` contents.
 
 1. **Ask what they want reachable:** only the fleet and phone (most people), or also the pool's
    inference for remote machines.
