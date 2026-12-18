@@ -87,9 +87,28 @@ pub enum ServerCmd {
     },
     /// Send a test push notification to every device VIEW registered (`[fleet.push]`).
     PushTest { view: String },
+    /// Secrets handed to every machine's agent, which puts them in its Claude Code settings'
+    /// `env` (never shared between machines): e.g. GITHUB_PERSONAL_ACCESS_TOKEN for the github
+    /// MCP plugin. Values are read from stdin and never printed.
+    #[command(subcommand)]
+    Secret(SecretCmd),
+    /// Claude Code config the machines sync through this server (`pooltime agent share
+    /// --server`): each profile's files and the conflict copies kept.
+    Sync,
     /// Run the server as a background service (launchd or systemd) that starts at login.
     #[command(subcommand)]
     Service(ServiceCmd),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecretCmd {
+    /// Set NAME (an environment variable name) to the value read from stdin (a terminal gets a
+    /// hidden prompt). Never takes the value as an argument.
+    Set { name: String },
+    /// List the secrets' names and when each was set (never values).
+    List,
+    /// Remove NAME; agents take it out of their settings within a minute.
+    Rm { name: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -392,6 +411,8 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
                 }
             }
         }
+        ServerCmd::Secret(cmd) => secret(&dir, cmd),
+        ServerCmd::Sync => sync_status(&dir),
         ServerCmd::Tokens { all } => {
             let auth = open_auth(&dir)?;
             let tokens = auth.list()?;
@@ -404,6 +425,100 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             Ok(0)
         }
     }
+}
+
+/// `pooltime server secret …`.
+fn secret(dir: &std::path::Path, cmd: SecretCmd) -> anyhow::Result<i32> {
+    let store = crate::fleet::server::sync::SyncStore::open(dir)?;
+    match cmd {
+        SecretCmd::Set { name } => {
+            anyhow::ensure!(
+                crate::fleet::sync::valid_secret_name(&name),
+                "{name}: a secret name is an environment variable name (A-Z, 0-9, _), and not the pool's own key or endpoint"
+            );
+            let value = read_secret_value(&name)?;
+            store.set_secret(&name, &value, crate::util::now_ms())?;
+            println!("{name} set; agents put it in their settings within a minute");
+            Ok(0)
+        }
+        SecretCmd::List => {
+            let rows = store.secret_names()?;
+            if rows.is_empty() {
+                println!("no secrets");
+            }
+            for r in rows {
+                println!("{:<40} set {}", r.name, when(r.updated_ms));
+            }
+            Ok(0)
+        }
+        SecretCmd::Rm { name } => {
+            if store.remove_secret(&name)? {
+                println!("{name} removed; agents take it out of their settings within a minute");
+                Ok(0)
+            } else {
+                eprintln!("no secret named {name}");
+                Ok(1)
+            }
+        }
+    }
+}
+
+/// A secret's value from stdin: a hidden prompt on a terminal, else everything piped in (one
+/// trailing newline dropped).
+fn read_secret_value(name: &str) -> anyhow::Result<String> {
+    use std::io::{IsTerminal, Read};
+    let value = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(format!("value for {name} (not shown): "))?
+    } else {
+        let mut v = String::new();
+        std::io::stdin().read_to_string(&mut v)?;
+        let v = v.strip_suffix('\n').unwrap_or(&v);
+        v.strip_suffix('\r').unwrap_or(v).to_owned()
+    };
+    anyhow::ensure!(!value.is_empty(), "no value on stdin");
+    Ok(value)
+}
+
+/// `ms` since the epoch as an RFC 3339 UTC time.
+fn when(ms: u64) -> String {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .ok()
+        .and_then(|t| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| "?".into())
+}
+
+/// `pooltime server sync`: each profile's bundle and its conflict copies.
+fn sync_status(dir: &std::path::Path) -> anyhow::Result<i32> {
+    let store = crate::fleet::server::sync::SyncStore::open(dir)?;
+    let profiles = store.summary()?;
+    if profiles.is_empty() {
+        println!("no config synced yet (on a machine: pooltime agent share --server --seed)");
+    }
+    for p in profiles {
+        println!(
+            "{}: {} files ({} deleted), last change {} by {}",
+            p.profile,
+            p.files,
+            p.deleted,
+            when(p.last_ms),
+            p.last_machine
+        );
+        let conflicts = store.conflicts(&p.profile);
+        if !conflicts.is_empty() {
+            println!(
+                "  {} conflict copies in {}:",
+                conflicts.len(),
+                store.conflicts_dir().join(&p.profile).display()
+            );
+            for c in conflicts {
+                println!("    {c}");
+            }
+        }
+    }
+    Ok(0)
 }
 
 /// `server tokens` lines: live tokens, and revoked ones only with `all` (else a count of them).

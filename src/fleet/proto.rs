@@ -233,6 +233,16 @@ pub struct ShareStatus {
     pub conflicts: Vec<String>,
     pub problems: Vec<String>,
     pub error: Option<String>,
+    /// Synced through the fleet server rather than a mounted folder (`dir` is then empty).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub server: bool,
+    /// Files kept in step through the fleet server.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub files: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// A `/command` or skill a new session on this machine could be started with.
@@ -650,6 +660,107 @@ pub mod server_capability {
     pub const UPLOADS: &str = "uploads";
     /// Places by project weight and lists weights and suggestions (`/fleet/v1/weights`).
     pub const WEIGHTS: &str = "weights";
+    /// Keeps Claude Code config bundles and secrets for agents (`/fleet/v1/sync/{profile}`,
+    /// `/fleet/v1/secrets`).
+    pub const CONFIG_SYNC: &str = "config_sync";
+}
+
+/// One file of a profile's config bundle as the server holds it (`GET /fleet/v1/sync/{profile}`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncFile {
+    /// Bundle path (`config/settings.json`, `memory/git:host/o/r/MEMORY.md`, ...).
+    pub path: String,
+    /// The server's write counter when this copy was stored.
+    pub seq: u64,
+    /// Hex SHA-256 of the body (of the last body, for a tombstone).
+    pub sha256: String,
+    /// When the writing machine last edited it (ms since the epoch): newest wins a conflict.
+    pub edited_ms: u64,
+    /// The machine that wrote it.
+    pub machine: String,
+    pub exec: bool,
+    /// Deleted: a tombstone.
+    pub deleted: bool,
+    /// Base64 of the content; empty for a tombstone.
+    pub body: String,
+}
+
+/// `GET /fleet/v1/sync/{profile}?since=N`: what changed after write `since`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncIndex {
+    /// The server's write counter now: the next `since`.
+    pub seq: u64,
+    pub files: Vec<SyncFile>,
+}
+
+/// One write in `POST /fleet/v1/sync/{profile}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncChange {
+    pub path: String,
+    /// The `seq` of the server copy this change was made from; 0 when there was none.
+    pub base_seq: u64,
+    pub sha256: String,
+    pub edited_ms: u64,
+    pub exec: bool,
+    pub deleted: bool,
+    /// Base64 of the content; empty for a deletion.
+    pub body: String,
+    /// Win even over a concurrent write (a seed's first contact); the server's copy is kept as a
+    /// conflict copy.
+    pub force: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncPush {
+    pub changes: Vec<SyncChange>,
+}
+
+/// What became of one [`SyncChange`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SyncOutcome {
+    /// Stored (or already the server's copy) as write `seq`.
+    Accepted { path: String, seq: u64 },
+    /// Stored as write `seq` over a concurrent write, kept as conflict copy `conflict`.
+    Won {
+        path: String,
+        seq: u64,
+        conflict: String,
+    },
+    /// A newer concurrent write stays; this change was kept as conflict copy `conflict`. `current`
+    /// is the server's copy, to apply.
+    Lost {
+        path: String,
+        conflict: String,
+        current: SyncFile,
+    },
+    /// Refused (bad path, too big, another machine's folder).
+    Refused { path: String, reason: String },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncPushAnswer {
+    pub outcomes: Vec<SyncOutcome>,
+}
+
+/// `GET /fleet/v1/secrets`: every secret the server holds, by name. Credentials: never logged.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsAnswer {
+    pub secrets: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for SecretsAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretsAnswer")
+            .field("names", &self.secrets.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 /// What stopped a session, as the assistant's peek classifies it.

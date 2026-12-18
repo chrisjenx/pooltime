@@ -1,0 +1,260 @@
+# Fleet config sync through the fleet server
+
+Status: design for the owner's request of 2026-12-18 (Mac minis arriving). Extends
+[`[share]`](../../fleet.md#shared-claude-files) (`src/fleet/agent/share.rs`) with a second
+backend; the shared-folder backend stays as it is.
+
+## Intent
+
+Every machine runs with the laptop off; only the pool (inference) and the fleet server (always on)
+stay up. A remote machine should still have the owner's Claude Code memory, settings, skills,
+plugins and MCP servers, and the auth those need, so a session started there behaves like one
+started on the laptop.
+
+Today `[share]` syncs settings, skills, rules and project memory through a mounted shared folder.
+The minis have no shared filesystem, the laptop has sharing off, and it never carried memory by
+anything but symlinks, nor MCP servers at all. A rehearsal on a remote machine found:
+
+| Found | Cause | Answer here |
+|---|---|---|
+| `statusLine` points at the laptop's pooltime | the wrapper names `/opt/homebrew/bin/pooltime` and the laptop's `POOLTIME_HOME` | the wrapper is rewritten for each machine's own `pooltime` |
+| the github MCP plugin has no `GITHUB_PERSONAL_ACCESS_TOKEN` | the laptop gets it from a shell function | a server-side secret store, delivered into each machine's `settings.json` `env` as a machine-local key |
+| linear, slack and sentry MCP plugins are signed out | OAuth tokens live in the laptop's Keychain | per-machine sign-in (`claude mcp login --no-browser` over `ssh -t`); a later MCP gateway is proposed below |
+| the pooltime MCP is missing | it accepts loopback only and its entry holds the laptop's local key | its entry stays machine-local; the gateway proposal covers it too |
+| user-scope `mcpServers` aren't carried | they live in `$CLAUDE_CONFIG_DIR/.claude.json`, a big file Claude Code owns | only that key is merged, never the rest of the file |
+
+## Owner principles (hard constraints)
+
+- The laptop being off must not matter: the hub is the fleet server, never a machine.
+- Credentials are never copied by sharing. PR #116 made `CREDENTIAL_KEYS` always machine-local;
+  that stays true for both backends, and every secret name the store delivers joins that list.
+- Any machine can be the source of a change.
+
+## Non-goals
+
+- Syncing the work profile or any non-default profile. As in the profiles design, writes go to the
+  agent's default profile only (bundles are per profile id so a later change can lift this).
+- Copying Claude Code's own login (`.credentials.json`, Keychain) or MCP OAuth tokens.
+- Building the MCP gateway (proposed, not built).
+- Real-time sync: a pass every 15 seconds is enough for settings and memory.
+
+## Design
+
+### Backends
+
+`[share]` gains `server = true`: sync through the fleet server instead of a mounted folder. The two
+are exclusive (`pooltime agent share --server` clears `dir`, `--dir` clears `server`). The folder
+backend is unchanged.
+
+```toml
+[share]
+server = true   # through the fleet server
+seed = false    # first contact: the server's copy wins (true: this machine's copy wins)
+```
+
+`pooltime agent share --server --seed` on the first machine (the laptop, or whichever holds the
+owner's real config), `--server --join` on the others. `agent join` offers it on a terminal.
+
+### Server store
+
+`<fleet dir>/sync.db` (SQLite, 0600, beside `fleet.db`):
+
+- `sync_files(profile, path, seq, sha256, edited_ms, machine, exec, deleted, body)`: the current
+  copy of every bundle file per profile. `seq` is a per-server counter bumped by every accepted
+  write, so `since=N` returns exactly what changed.
+- `secrets(name, value, updated_ms)`.
+
+Conflict copies are plain files under `<fleet dir>/sync-conflicts/<profile>/<path>.<machine>.<ms>`,
+so the owner can read them with `cat` on the server; `pooltime server sync` lists them.
+
+### API (machine tokens only)
+
+- `GET /fleet/v1/sync/{profile}?since=N` → `{seq, files: [{path, seq, sha256, edited_ms, machine,
+  exec, deleted, body (base64)}]}`: every file whose `seq > N`.
+- `POST /fleet/v1/sync/{profile}` with `{changes: [{path, base_seq, sha256, edited_ms, exec,
+  deleted, body, force}]}` → one outcome per change:
+  - `base_seq` equals the server's current `seq` for the path (0: absent): **accepted**;
+  - same content as the server's: **accepted** (nothing written);
+  - otherwise a concurrent write happened: the **newer `edited_ms` wins** (a tie keeps the
+    server's copy); the loser is written as a conflict copy. `force` (a seed's first contact) makes
+    the incoming copy win. The outcome is `won` (with the conflict copy's name) or `lost` (with the
+    server's current file, which the agent applies).
+- `GET /fleet/v1/secrets` → `{secrets: {NAME: value}}`.
+
+Paths are validated (relative, no `..`, no empty or dot components, under one of the bundle's top
+folders, at most 1 MiB per file). `machines/<name>/…` may only be written by that machine. A
+revoked machine's token fails `verify`, so a revoked machine gets neither files nor secrets. The
+server never logs bodies or secret values; it logs paths and machine names only.
+
+`Snapshot.server_capabilities` gains `config_sync`. An older server answers the routes 404; the
+agent reports "the fleet server has no config sync: update it" and touches nothing.
+
+### The bundle (what syncs)
+
+Bundle paths are the same on every machine; each maps to a local place:
+
+| Bundle path | Local place | How |
+|---|---|---|
+| `config/settings.json` | `settings.json` | JSON; machine-local keys stripped and kept; `statusLine` rewritten (below) |
+| `config/CLAUDE.md`, `config/CLAUDE.local.md`, `config/keybindings.json` | the same files | text |
+| `config/{skills,rules,hooks,commands,agents,output-styles}/…` | every regular file in those folders | file by file (no symlinks), exec bit kept |
+| `mcp/servers.json` | `mcpServers` of the profile's `.claude.json` | only that key is read and written (`patch_json_keys`); machine-local entries kept out |
+| `memory/<repo key>/…` | `projects/<slug>/memory/…` | file by file, mapped by repo identity (below) |
+| `repos/<repo key>/{.claude/settings.local.json,CLAUDE.local.md}` | in each repo | as the folder backend does, JSON ones with the same key rules |
+| `machines/<machine>/marketplaces.json` | this machine: derived from `plugins/known_marketplaces.json` (name → source only); others: a cache in the fleet dir | read-only on every machine but its writer |
+
+Home paths are swapped for `@@POOLTIME_HOME@@` in text, as the folder backend does. Files over
+1 MiB, `.DS_Store` and symlinks inside folders are skipped (and counted as problems).
+
+**settings.json.** `CREDENTIAL_KEYS`, `[share] machine_keys` and every delivered secret name
+(`env.NAME`) are machine-local: never in the bundle, and each machine's own values are put back
+when a shared copy is applied.
+
+**statusLine.** A pooltime wrapper (`<bin> statusline --wrap <id>`, optionally with
+`POOLTIME_HOME=`) is stored as `@@POOLTIME_BIN@@ statusline --wrap <id>`. On apply the marker
+becomes this machine's own `pooltime` (on `PATH`, else the Homebrew and `~/.local/bin` places,
+else the running binary); with no `pooltime` at all the machine keeps its own `statusLine`
+(or none). Any other `statusLine` syncs as written, home paths swapped.
+
+**MCP servers.** From `mcpServers` the bundle leaves out, per machine:
+
+- the `pooltime` entry (`pooltime connect` writes it with this machine's MCP token);
+- any entry whose `url` is loopback (`127.0.0.1`, `localhost`, `::1`): it names this machine;
+- any entry with a credential written into its `command`, `args` or `url` (a value after a
+  secret-sounding flag such as `--api-key`, a secret-sounding query parameter, a URL password).
+  The live test found one (an API key in a user MCP server's `args`);
+- every `headers` and `env` value that is literal rather than a `${VAR}` reference. The entry
+  syncs without it, and each machine keeps its own value. A portable entry writes
+  `"Authorization": "Bearer ${MY_TOKEN}"` and puts `MY_TOKEN` in the secret store.
+
+Applying merges into `.claude.json` with `patch_json_keys(["mcpServers"])`: shared entries, each
+machine's literal values put back, then this machine's local entries. Nothing else in the file is
+read into memory or rewritten.
+
+**Plugins.** `enabledPlugins` and `extraKnownMarketplaces` ride in `settings.json`. Each machine
+publishes its known marketplaces' sources (`machines/<m>/marketplaces.json`, no install paths). An
+enabled plugin missing here is installed with `claude plugin install name@market`; when `market`
+is not known here, its source (from `extraKnownMarketplaces` or another machine's list) is added
+first with `claude plugin marketplace add <owner/repo or url>`. Each id is tried at most hourly.
+
+### Memory
+
+Claude Code keeps auto-memory per project in `$CLAUDE_CONFIG_DIR/projects/<slug>/memory/`
+(`MEMORY.md` index plus one file per memory, flat). The slug is the project's absolute path with
+`/` and `.` turned into `-` (`/Users/me/git/app` → `-Users-me-git-app`); a session in a worktree
+uses its main checkout's slug. Read on the laptop: nine projects have memory (2 to 135 files, no
+subfolders); one is the repo-roots folder itself, which is not a git repo; one repo is cloned twice
+under different roots.
+
+The slug differs per machine (user, home, roots), so memory is keyed by repo identity:
+
+1. `git:<host>/<owner>/<repo>` from `remote.origin.url`, normalised (scheme, user and `.git`
+   dropped, host lower-cased; `git@host:o/r`, `ssh://git@host/o/r`, `https://host/o/r.git` agree);
+2. else `path:<path relative to its repo root>` (`path:.` for a root itself), for folders under a
+   configured `repo_roots` entry that have no origin.
+
+Candidates are the agent's repos, every folder in its repo roots, and the roots themselves. When
+two local folders share a key (a repo cloned twice), the first in that order is used and the other
+is left alone. Memory of a repo that isn't on a machine is neither written there nor deleted
+anywhere: a bundle path that maps to no local place is ignored.
+
+### The agent's pass (every 15 s)
+
+State per profile in `<fleet dir>/sync-state-<profile>.json`: the last server `seq` seen and, per
+bundle path, the `seq` and sha256 both sides last agreed on, plus the agreed text for JSON files
+(the base for a three-way merge).
+
+1. Collect the local bundle.
+2. `GET since=<seq>`. For each changed file:
+   - local equals it: just record it;
+   - local unchanged since the last agreement: apply it (write, or delete for a tombstone). Writes
+     use the guarded patch: a file Claude Code changed meanwhile is left for the next pass;
+   - changed on both sides: JSON files are merged three ways (key by key, as the folder backend
+     does) and the merge is pushed against the new `seq`; anything else is pushed against the old
+     `seq`, so the server applies newest-wins and keeps the loser;
+   - first contact (never agreed) with a different local copy: the server's copy wins and the
+     local one is kept under `<fleet dir>/sync-backup/` (a seed pushes with `force` instead, and
+     the server keeps its old copy as a conflict copy).
+3. Push every local file that differs from its agreed state (new, changed, or deleted after an
+   agreement), in one request, and record the outcomes; a `lost` outcome applies the server's
+   copy.
+
+Deletions spread, as tombstones (the server keeps the last body in the tombstone, so a deleted
+memory can be recovered from `sync.db`). A file that was never agreed is never deleted.
+
+The machines screen shows the state (`claude files synced via the fleet server · N conflicts`).
+
+### Secrets
+
+- `pooltime server secret set NAME` reads the value from stdin (a terminal gets a hidden prompt);
+  never argv. `pooltime server secret list` prints names and when each was set, never values;
+  `pooltime server secret rm NAME`.
+- Names are `[A-Z_][A-Z0-9_]*`; the `env.*` names in `CREDENTIAL_KEYS` (the pool's own key and
+  endpoint) are refused, by the server and by the agent.
+- Every agent (with `[share] secrets = true`, the default) fetches `GET /fleet/v1/secrets` every
+  60 s and writes each into its default profile's `settings.json` `env`, removing the ones it wrote
+  earlier that the server no longer has. It remembers the names it wrote
+  (`<fleet dir>/secrets-<profile>.json`, names only). Those names are machine-local keys for both
+  backends.
+- Revoking a machine stops delivery (its token fails). On a 401 the agent also removes the values
+  it wrote.
+- Values never reach a log, the report, the journal or CLI output.
+
+`GITHUB_PERSONAL_ACCESS_TOKEN` is the first use: the github plugin's MCP entry expands
+`${GITHUB_PERSONAL_ACCESS_TOKEN}`, and Claude Code puts `settings.json` `env` into its environment.
+
+### OAuth MCP servers (linear, slack, sentry)
+
+Their tokens are per machine and can't be copied (and shouldn't be: they're credentials). Claude
+Code stores them with its login: the macOS Keychain, keyed by the config dir, or
+`$CLAUDE_CONFIG_DIR/.credentials.json` when the Keychain can't be written (an SSH session, where
+the login Keychain is locked). A LaunchDaemon agent has no unlocked login Keychain either, so it
+reads the file. Signing in over SSH therefore writes where the headless agent reads.
+
+Per-machine sign-in, once per server:
+
+```sh
+ssh -t me@mini-1 'CLAUDE_CONFIG_DIR=~/.claude-personal claude mcp login linear --no-browser'
+```
+
+It prints the authorization URL; open it on the laptop, approve, and paste the full redirect URL
+from the browser's address bar back at the prompt (no callback port needed). Alternatively forward
+the callback: `claude mcp add` with `--callback-port 8080` (or `MCP_OAUTH_CALLBACK_PORT`) and
+`ssh -L 8080:127.0.0.1:8080`, then `/mcp` in a `claude` over that SSH session.
+
+Findings on a test mini (Claude Code 2.1.352, macOS 26, over SSH):
+
+- The SSH session is a `Background` launchd session; the login Keychain answers `User interaction
+  is not allowed` (locked). A LaunchDaemon has no unlocked login Keychain either, so both fall back
+  to `.credentials.json` in the profile, the store a sign-in over SSH writes.
+- `claude mcp login <server> --no-browser` refuses to run without a terminal ("re-run in one, e.g.
+  `ssh -t`"); with one it prints the authorization URL and waits. Its redirect is
+  `http://localhost:<random port>/callback` on the mini, so forwarding a port only works with a
+  fixed callback port; pasting the redirect URL back is the general way. Nothing is stored before
+  the authorization completes.
+- With the plugins installed by the agent, `claude mcp list` there shows linear, slack and the
+  context7 plugin as `Needs authentication`, and the github plugin's server takes the delivered
+  `GITHUB_PERSONAL_ACCESS_TOKEN` (a well-formed fake token got GitHub's 401 "token
+  authentication failed" instead of the 400 "Authorization header is badly formatted" an
+  unexpanded `${…}` gets).
+
+### Proposed, not built: an MCP gateway on the pool host
+
+One always-on host (the pool or fleet server) runs the OAuth-signed-in MCP clients (linear, slack,
+sentry, pooltime) and re-exposes them as HTTP MCP servers under `/fleet/v1/mcp/<name>`, behind each
+machine's fleet token (the agent writes a `headers.Authorization: Bearer ${POOLTIME_FLEET_MCP}` entry
+and delivers the token as a secret). Sign in once, on one host; machines carry no OAuth tokens; a
+revoked machine loses every MCP at once; the pooltime MCP becomes reachable from every machine.
+Costs: the gateway sees every tool call; streaming and per-session state of MCP must be proxied
+faithfully; tokens refresh in one place, so one host's outage takes MCP off every machine.
+
+## Testing
+
+- Unit: path validation, remote normalisation, statusLine rewrite, MCP local-entry rules, the
+  server's newest-wins and force rules, secret name rules.
+- Engine: two machines (temp homes, different home paths and repo roots) against one in-process
+  store: settings with credentials and a secret never reach the store; memory follows the repo;
+  deletes spread; a both-sides edit keeps the loser as a conflict copy; first contact backs up.
+- HTTP: routes need a machine token; a revoked token gets 401 for files and secrets; a machine
+  can't write another's `machines/` folder.
+- Live: a temporary branch-built fleet server on the laptop, a sandboxed agent on a real mini.

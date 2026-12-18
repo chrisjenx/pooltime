@@ -17,6 +17,7 @@ pub mod resources;
 pub mod runner;
 pub mod share;
 pub mod status_cache;
+pub mod sync;
 pub mod tail;
 pub mod trust;
 pub mod update;

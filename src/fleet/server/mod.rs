@@ -7,6 +7,7 @@ pub mod placement;
 pub mod push;
 pub mod registry;
 pub mod routes;
+pub mod sync;
 pub mod transcripts;
 pub mod tunnel;
 pub mod uploads;
@@ -67,6 +68,9 @@ pub struct Settings {
     /// the machine to connect, and the certificate they pin. `None`: only codes whose request
     /// names a URL can be made.
     pub join: Option<JoinTarget>,
+    /// The fleet dir holding `sync.db` (config bundles and secrets for agents). `None`: no config
+    /// sync (the routes answer 404, as on an older server).
+    pub sync_dir: Option<PathBuf>,
 }
 
 /// The default server URL and trust a join code made by the server itself carries, the same
@@ -174,6 +178,7 @@ impl Default for Settings {
             fleet_db: None,
             config: None,
             join: None,
+            sync_dir: None,
         }
     }
 }
@@ -205,6 +210,8 @@ pub struct FleetState {
     sampled: Mutex<std::collections::HashMap<String, Instant>>,
     /// Machine join codes each admin made lately ([`JOIN_CODE_LIMIT`]).
     join_codes: Mutex<std::collections::HashMap<String, Vec<Instant>>>,
+    /// Config bundles and secrets for agents; `None` when off or `sync.db` can't be opened.
+    pub sync: Option<sync::SyncStore>,
 }
 
 /// How many machine join codes one admin may make per [`JOIN_CODE_WINDOW`] through the API.
@@ -291,6 +298,16 @@ impl FleetState {
         if uploads.is_some() {
             registry.advertise(crate::fleet::proto::server_capability::UPLOADS);
         }
+        let sync = settings.sync_dir.as_deref().and_then(|dir| {
+            sync::SyncStore::open(dir)
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "fleet config sync is off: sync.db");
+                })
+                .ok()
+        });
+        if sync.is_some() {
+            registry.advertise(crate::fleet::proto::server_capability::CONFIG_SYNC);
+        }
         Arc::new(FleetState {
             auth,
             pool,
@@ -307,6 +324,7 @@ impl FleetState {
             weights_file: Mutex::new(weights_file),
             weight_store,
             sampled: Default::default(),
+            sync,
         })
     }
 
@@ -696,6 +714,7 @@ impl Hosted {
                 ))),
                 weights: crate::config::weight_map(&cfg.weights),
                 fleet_db: Some(fleet_dir.join("fleet.db")),
+                sync_dir: Some(fleet_dir.to_path_buf()),
                 join: Some(JoinTarget::under(
                     fleet_dir,
                     &cfg.advertise,

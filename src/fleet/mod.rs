@@ -12,6 +12,7 @@ pub mod rewind;
 pub mod server;
 pub mod service;
 pub mod setup;
+pub mod sync;
 pub mod tls;
 pub mod transcript;
 pub mod tunnel;

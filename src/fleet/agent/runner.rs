@@ -60,6 +60,14 @@ const RESOURCE_TICK: Duration = Duration::from_secs(15);
 const LOW_DISK_CLEANUP_GAP: Duration = Duration::from_secs(10 * 60);
 /// How often shared Claude Code files are linked and synced (and the setting re-read).
 pub const SHARE_EVERY: Duration = Duration::from_secs(3);
+/// How often config is synced through the fleet server (`[share] server = true`).
+const SYNC_EVERY: Duration = Duration::from_secs(15);
+/// How often the fleet server's secrets are fetched.
+const SECRETS_EVERY: Duration = Duration::from_secs(60);
+/// A config sync request's limit.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
+/// Base64 bodies in one config sync push, at most (one file may go over).
+const SYNC_BATCH_BYTES: usize = 8 << 20;
 /// How long a session this agent started carries its dispatch's `client_ref` in reports.
 const CLIENT_REF_FOR: Duration = Duration::from_secs(600);
 
@@ -210,7 +218,7 @@ pub async fn run(
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports) => {}
         _ = resource_loop(&cfg, &profiles, &tracker) => {}
         // Writes only ever go to the default profile.
-        _ = share_loop(&cfg, profiles.default(), &tracker) => {}
+        _ = share_loop(&cfg, profiles.default(), Some(&link), &tracker) => {}
         _ = super::update::update_loop(cfg.auto_update) => {}
     }
     tracing::info!("agent stopped");
@@ -428,16 +436,20 @@ fn start_watches(
     }
 }
 
-/// Keep the shared Claude Code files linked and in step. Never returns. Only the default
-/// profile is ever linked, synced or given plugins; the others are only read.
+/// Keep the shared Claude Code files linked and in step, through a mounted folder or the fleet
+/// server, and the fleet server's secrets in the settings. Never returns. Only the default
+/// profile is ever linked, synced, given secrets or plugins; the others are only read. `link`
+/// is the fleet server (`None` in tests that use the folder only).
 async fn share_loop(
     cfg: &AgentConfig,
     default: &super::profiles::ProfileCli,
+    link: Option<&Link>,
     tracker: &Mutex<Tracker>,
 ) {
     let cli = &default.cli;
     // The fleet dir, where the pinned certificate lives (or would, under system trust).
     let state_dir = state_dir(cfg);
+    let home = crate::config::home_dir().unwrap_or_default();
     let make = |share: super::share::ShareConfig| {
         super::share::Sharer::new(share, default.dir.clone(), cfg.machine.clone(), &state_dir)
             .map(|s| Arc::new(Mutex::new(s)))
@@ -449,6 +461,24 @@ async fn share_loop(
         tracing::warn!("share: HOME is not set; not sharing Claude Code files");
         return std::future::pending().await;
     };
+    let profile = default.id.clone();
+    let make_engine = |share: super::share::ShareConfig| {
+        let ctx = super::sync::Ctx {
+            profile: profile.clone(),
+            config_dir: default.dir.clone(),
+            claude_json: crate::claude_code::Profile::from_dir(&default.dir, &home).claude_json,
+            home: home.clone(),
+            machine: cfg.machine.clone(),
+            cfg: share,
+            pooltime_bin: super::sync::find_pooltime(&home),
+            state_dir: state_dir.clone(),
+        };
+        super::sync::Engine::new(ctx).map(|e| Arc::new(Mutex::new(e)))
+    };
+    let mut engine = make_engine(current.clone());
+    let mut secret_names = super::sync::written_secrets(&state_dir, &profile);
+    let mut next_sync = Instant::now();
+    let mut next_secrets = Instant::now();
     let mut reported: Option<(usize, usize, bool)> = None;
     let mut tried: std::collections::HashMap<String, Instant> = Default::default();
     loop {
@@ -459,30 +489,50 @@ async fn share_loop(
                 if let Some(s) = make(c.share.clone()) {
                     sharer = s;
                 }
+                engine = make_engine(c.share.clone());
                 current = c.share;
+                next_sync = Instant::now();
             }
         }
-        if !current.enabled() {
-            tokio::time::sleep(SHARE_EVERY).await;
-            continue;
+        if let (Some(link), true) = (link, current.secrets) {
+            if Instant::now() >= next_secrets {
+                next_secrets = Instant::now() + SECRETS_EVERY;
+                if let Some(names) = deliver_secrets(link, &default.dir, &state_dir, &profile).await
+                {
+                    secret_names = names;
+                }
+            }
         }
-        let repos: Vec<super::share::SharedRepo> = cfg
-            .all_repos()
-            .into_values()
-            .filter_map(|p| {
-                let project = crate::fleet::claude::prs::origin_cached(&p)?;
-                Some(super::share::SharedRepo {
-                    path: PathBuf::from(p),
-                    project,
+        let extra = super::sync::secret_keys(&secret_names);
+        let status = if current.enabled() {
+            lock_any(&sharer).set_extra_keys(extra);
+            let repos: Vec<super::share::SharedRepo> = cfg
+                .all_repos()
+                .into_values()
+                .filter_map(|p| {
+                    let project = crate::fleet::claude::prs::origin_cached(&p)?;
+                    Some(super::share::SharedRepo {
+                        path: PathBuf::from(p),
+                        project,
+                    })
                 })
-            })
-            .collect();
-        let s = sharer.clone();
-        if let Ok(st) = tokio::task::spawn_blocking(move || {
-            s.lock().unwrap_or_else(|p| p.into_inner()).tick(&repos)
-        })
-        .await
-        {
+                .collect();
+            let s = sharer.clone();
+            tokio::task::spawn_blocking(move || lock_any(&s).tick(&repos))
+                .await
+                .ok()
+        } else if let (true, Some(link), Some(e)) = (current.server, link, &engine) {
+            if Instant::now() >= next_sync {
+                next_sync = Instant::now() + SYNC_EVERY;
+                lock_any(e).set_extra_keys(extra);
+                Some(sync_pass(cfg, link, e.clone()).await)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(st) = status {
             let now = (st.conflicts.len(), st.problems.len(), st.online);
             if reported != Some(now) {
                 for p in st.problems.iter().chain(&st.conflicts) {
@@ -496,20 +546,171 @@ async fn share_loop(
             let online = st.online;
             lock(tracker).set_share(st);
             if online {
-                install_missing_plugins(cli, &mut tried).await;
+                let cache = super::sync::cache_dir(&state_dir, &profile);
+                install_missing_plugins(cli, &cache, &mut tried).await;
             }
         }
         tokio::time::sleep(SHARE_EVERY).await;
     }
 }
 
-/// Install plugins the shared settings enable but this machine lacks, each at most hourly.
+fn lock_any<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// One config sync pass through the fleet server; the status it leaves.
+async fn sync_pass(
+    cfg: &AgentConfig,
+    link: &Link,
+    engine: Arc<Mutex<super::sync::Engine>>,
+) -> crate::fleet::proto::ShareStatus {
+    use crate::fleet::proto::{SyncIndex, SyncPush, SyncPushAnswer};
+    let (folders, roots) = cfg.sync_folders();
+    let e = engine.clone();
+    let Ok((local, since, profile)) = tokio::task::spawn_blocking(move || {
+        let mut e = lock_any(&e);
+        e.set_repos(&folders, &roots);
+        let local = e.collect();
+        (local, e.since(), e.profile().to_owned())
+    })
+    .await
+    else {
+        return lock_any(&engine).status.clone();
+    };
+    let fail = |engine: &Arc<Mutex<super::sync::Engine>>, e: &anyhow::Error| {
+        let why = if retry::refused(e).is_some_and(|r| r.status == reqwest::StatusCode::NOT_FOUND) {
+            "the fleet server keeps no config: update pooltime on it".to_owned()
+        } else {
+            format!("fleet server: {e:#}")
+        };
+        let mut e = lock_any(engine);
+        e.finish(false, Some(why));
+        e.status.clone()
+    };
+    let path = format!("/fleet/v1/sync/{profile}");
+    let idx: SyncIndex = match link
+        .send(
+            reqwest::Method::GET,
+            &format!("{path}?since={since}"),
+            None::<&()>,
+            SYNC_TIMEOUT,
+        )
+        .await
+    {
+        Ok(r) => match json_of(r).await {
+            Ok(i) => i,
+            Err(e) => return fail(&engine, &e),
+        },
+        Err(e) => return fail(&engine, &e),
+    };
+    let e = engine.clone();
+    let l = local.clone();
+    let Ok(changes) = tokio::task::spawn_blocking(move || lock_any(&e).reconcile(&l, idx)).await
+    else {
+        return lock_any(&engine).status.clone();
+    };
+    // Pushed in batches of at most about 8 MiB of bodies.
+    let mut batches: Vec<Vec<crate::fleet::proto::SyncChange>> = Vec::new();
+    let mut size = 0;
+    for c in changes {
+        if batches.is_empty() || size + c.body.len() > SYNC_BATCH_BYTES {
+            batches.push(Vec::new());
+            size = 0;
+        }
+        size += c.body.len();
+        batches.last_mut().expect("just pushed").push(c);
+    }
+    for batch in batches {
+        let body = SyncPush {
+            changes: batch.clone(),
+        };
+        let answer: SyncPushAnswer = match link
+            .send(reqwest::Method::POST, &path, Some(&body), SYNC_TIMEOUT)
+            .await
+        {
+            Ok(r) => match json_of(r).await {
+                Ok(a) => a,
+                Err(e) => return fail(&engine, &e),
+            },
+            Err(e) => return fail(&engine, &e),
+        };
+        let e = engine.clone();
+        let l = local.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || lock_any(&e).settle(&l, &batch, answer.outcomes))
+                .await;
+    }
+    let mut e = lock_any(&engine);
+    e.finish(true, None);
+    e.status.clone()
+}
+
+/// A JSON answer's body (reqwest's own `json` needs a feature this crate doesn't enable).
+async fn json_of<T: serde::de::DeserializeOwned>(r: reqwest::Response) -> anyhow::Result<T> {
+    Ok(serde_json::from_slice(&r.bytes().await?)?)
+}
+
+/// Fetch the fleet server's secrets and put them in the default profile's `settings.json`
+/// `env`. The names now written; `None` when nothing could be fetched (an older server, a
+/// network error: what was written stays). A revoked token (401) takes the values out again.
+async fn deliver_secrets(
+    link: &Link,
+    config_dir: &Path,
+    state_dir: &Path,
+    profile: &str,
+) -> Option<Vec<String>> {
+    use crate::fleet::proto::SecretsAnswer;
+    let secrets = match link
+        .send(
+            reqwest::Method::GET,
+            "/fleet/v1/secrets",
+            None::<&()>,
+            SYNC_TIMEOUT,
+        )
+        .await
+    {
+        Ok(r) => json_of::<SecretsAnswer>(r).await.ok()?.secrets,
+        Err(e)
+            if retry::refused(&e)
+                .is_some_and(|r| r.status == reqwest::StatusCode::UNAUTHORIZED) =>
+        {
+            Default::default()
+        }
+        Err(_) => return None,
+    };
+    let (settings, state, profile) = (
+        config_dir.join("settings.json"),
+        state_dir.to_path_buf(),
+        profile.to_owned(),
+    );
+    if !settings.exists() && secrets.is_empty() {
+        return Some(Vec::new());
+    }
+    match tokio::task::spawn_blocking(move || {
+        super::sync::apply_secrets(&settings, &state, &profile, &secrets)
+    })
+    .await
+    {
+        Ok(Ok(names)) => Some(names),
+        Ok(Err(e)) => {
+            tracing::warn!("secrets: {e:#}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Install plugins the shared settings enable but this machine lacks, each at most hourly. A
+/// plugin from a marketplace this machine doesn't know gets that marketplace added first, from
+/// the settings' `extraKnownMarketplaces` or another machine's published list (`cache`).
 async fn install_missing_plugins(
     cli: &ClaudeCli,
+    cache: &Path,
     tried: &mut std::collections::HashMap<String, Instant>,
 ) {
     let dir = cli.resolved_config_dir();
-    let missing = tokio::task::spawn_blocking(move || super::share::missing_plugins(&dir))
+    let d = dir.clone();
+    let missing = tokio::task::spawn_blocking(move || super::share::missing_plugins(&d))
         .await
         .unwrap_or_default();
     for id in missing {
@@ -520,6 +721,18 @@ async fn install_missing_plugins(
             continue;
         }
         tried.insert(id.clone(), Instant::now());
+        let market = id
+            .split_once('@')
+            .map(|(_, m)| m.to_owned())
+            .unwrap_or_default();
+        if !super::sync::known_markets(&dir).contains(&market) {
+            if let Some(src) = super::sync::market_source(&dir, cache, &market) {
+                match cli.run(&["plugin", "marketplace", "add", &src], None).await {
+                    Ok(_) => tracing::info!("share: added plugin marketplace {market}"),
+                    Err(e) => tracing::warn!("share: adding plugin marketplace {market}: {e:#}"),
+                }
+            }
+        }
         match cli.run(&["plugin", "install", &id], None).await {
             Ok(_) => tracing::info!("share: installed plugin {id}"),
             Err(e) => tracing::warn!("share: installing plugin {id}: {e:#}"),
@@ -2581,7 +2794,7 @@ esac
                 tokio::time::sleep(Duration::from_millis(200)).await;
             };
             tokio::select! {
-                _ = share_loop(&cfg, t.set.default(), &tracker) => {}
+                _ = share_loop(&cfg, t.set.default(), None, &tracker) => {}
                 _ = wait => {}
             }
             // The default profile was shared and got its plugin...

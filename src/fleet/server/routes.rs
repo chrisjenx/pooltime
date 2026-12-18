@@ -27,6 +27,7 @@ use crate::fleet::proto::{
 use crate::server::auth::{bearer_of, FleetClient};
 
 mod assistant;
+mod sync;
 mod transcript;
 mod uploads;
 
@@ -137,6 +138,7 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
         .merge(assistant::routes())
+        .merge(sync::routes())
         .layer(middleware::from_fn(version_gate))
         // Fetched by plain `curl` on a machine being set up: no protocol header.
         .route("/fleet/v1/join/{secret}/install.sh", get(setup_script))

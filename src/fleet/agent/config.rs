@@ -394,6 +394,25 @@ impl AgentConfig {
         all
     }
 
+    /// Folders whose Claude memory config sync maps by repo, in priority order (configured
+    /// repos, folders in the repo roots, the roots themselves), and the expanded roots.
+    pub fn sync_folders(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let roots: Vec<PathBuf> = self.repo_roots.iter().map(|r| expand_home(r)).collect();
+        let mut out: Vec<PathBuf> = self.repos.values().map(|p| expand_home(p)).collect();
+        for p in self.all_repos().into_values() {
+            let p = expand_home(&p);
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        for r in &roots {
+            if !out.contains(r) {
+                out.push(r.clone());
+            }
+        }
+        (out, roots)
+    }
+
     pub fn path(fleet_dir: &Path) -> PathBuf {
         fleet_dir.join("agent.toml")
     }
