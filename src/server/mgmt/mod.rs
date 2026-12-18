@@ -254,15 +254,36 @@ fn mgmt_required() -> Response {
     )
 }
 
+/// Said when this machine's own key or session arrives from an address it does not count from.
+pub const LOOPBACK_ONLY: &str = "pooltime: this machine's key counts only from loopback; enable \
+    remote admin (`pooltime remote-admin enable`) or use an SSH tunnel";
+
+/// Whether the request holds this machine's own key or session, but from an address where it
+/// does not count ([`crate::remote_admin::local_credentials_allowed`]).
+pub(crate) fn local_key_from_elsewhere(app: &AppState, h: &HeaderMap, peer: Peer) -> bool {
+    authorized(h, &app.mgmt_key)
+        && !crate::remote_admin::local_credentials_allowed(&app.paths, peer.0)
+}
+
+/// The 401 for a request [`admin`] refused: [`LOOPBACK_ONLY`] when that is why.
+fn refused(app: &AppState, h: &HeaderMap, peer: Peer) -> Response {
+    if local_key_from_elsewhere(app, h, peer) {
+        anthropic_error(401, "authentication_error", LOOPBACK_ONLY)
+    } else {
+        mgmt_required()
+    }
+}
+
 pub(super) async fn require_mgmt(
     State(app): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
-    if is_admin(&app, req.headers(), Peer::of(req.extensions())) {
+    let peer = Peer::of(req.extensions());
+    if is_admin(&app, req.headers(), peer) {
         next.run(req).await
     } else {
-        mgmt_required()
+        refused(&app, req.headers(), peer)
     }
 }
 
@@ -448,7 +469,11 @@ async fn session(
         super::unlock::MintedBy::Local
     };
     let Some(cookie) = session_cookie_for(&app, by, peer) else {
-        return mgmt_required();
+        return if by == super::unlock::MintedBy::Local {
+            anthropic_error(401, "authentication_error", LOOPBACK_ONLY)
+        } else {
+            mgmt_required()
+        };
     };
     let mut r = ok(json!({ "ok": true }));
     if let Ok(v) = HeaderValue::from_str(&cookie) {
@@ -469,7 +494,7 @@ async fn session_check(
     match admin(&app, &headers, peer) {
         Some(Admin::Local) => ok(json!({ "ok": true, "via": "local" })),
         Some(Admin::Remote) => ok(json!({ "ok": true, "via": "remote" })),
-        None => mgmt_required(),
+        None => refused(&app, &headers, peer),
     }
 }
 
@@ -486,7 +511,7 @@ async fn session_code(
     let by = match admin(&app, &headers, peer) {
         Some(Admin::Local) => super::unlock::MintedBy::Local,
         Some(Admin::Remote) => super::unlock::MintedBy::Remote,
-        None => return mgmt_required(),
+        None => return refused(&app, &headers, peer),
     };
     let code = app.unlock.mint_by(std::time::Instant::now(), by);
     ok(json!({

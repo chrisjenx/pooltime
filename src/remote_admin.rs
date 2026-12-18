@@ -217,8 +217,8 @@ pub fn forget_client(paths: &Paths) -> anyhow::Result<bool> {
 }
 
 /// Whether the pool at `paths` takes `presented` as its remote admin key from `peer`: remote
-/// admin is on, `peer` is loopback or allowed, and the key matches (constant time). An unknown
-/// peer (an in-process call) is allowed only by `any`.
+/// admin is on, `peer` is loopback or allowed, and the key matches (constant time). An in-process
+/// call (no peer) never.
 pub fn accepts(paths: &Paths, presented: &str, peer: Option<IpAddr>) -> bool {
     let Some(cfg) = load_host_quiet(paths) else {
         return false;
@@ -365,9 +365,13 @@ fn in_net(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
     }
 }
 
-/// Whether `peer` may present the key under `rules`. Loopback always may; an unparsable rule
-/// allows nothing (the file is checked when it is loaded).
+/// Whether `peer` may present the key under `rules`. Loopback always may; an in-process call
+/// (`None`: no socket address, like the fleet server's proxies) never may, not even with `any`;
+/// an unparsable rule allows nothing (the file is checked when it is loaded).
 pub fn source_allowed(rules: &[String], peer: Option<IpAddr>) -> bool {
+    if peer.is_none() {
+        return false;
+    }
     let rules: Vec<Rule> = rules
         .iter()
         .filter_map(|r| parse_rule(r).ok())
@@ -427,9 +431,10 @@ mod tests {
         assert!(source_allowed(&[], ip("127.0.0.1")));
         assert!(source_allowed(&[], ip("::1")));
         assert!(source_allowed(&d, ip("::ffff:192.168.1.20")));
-        // An unknown peer only with `any`.
+        // An in-process call never, not even with `any`.
         assert!(!source_allowed(&d, None));
-        assert!(source_allowed(&rules(&["any"]), None));
+        assert!(!source_allowed(&rules(&["any"]), None));
+        assert!(source_allowed(&rules(&["any"]), ip("203.0.113.9")));
         let one = rules(&["203.0.113.0/24", "198.51.100.7"]);
         assert!(source_allowed(&one, ip("203.0.113.200")));
         assert!(source_allowed(&one, ip("198.51.100.7")));

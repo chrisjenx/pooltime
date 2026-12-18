@@ -615,7 +615,12 @@ Dashboard sessions:
 - This machine's own key and the sessions opened with it (`pooltime open` on the pool's machine)
   count from loopback. From another machine they count only when remote admin is on and
   `--allow-from` admits that address: a non-browser client can send any `Host`, and a pool bound
-  to `0.0.0.0` must not let a copied cookie manage it from the LAN.
+  to `0.0.0.0` must not let a copied cookie manage it from the LAN. `enable --rotate` does not
+  end such a local session opened from an allowed LAN address; only `disable` does (or a new
+  `run/mgmt.key`, see [Dashboard](dashboard.md)). From an address where it does not count, the
+  API and the dashboard say "this machine's key counts only from loopback; enable remote admin
+  or use an SSH tunnel". With `--allow-from any`, this machine's own key and cookie count from
+  any address that reaches the pool (`enable` warns).
 - A `/?code=` link is redeemed only on a navigation you started (typed, a bookmark, or opened by
   `pooltime open`); another site's page can neither use nor burn the code.
 

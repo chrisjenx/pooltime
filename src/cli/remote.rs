@@ -103,6 +103,17 @@ pub async fn run_admin(paths: &Paths, cmd: RemoteAdminCmd) -> anyhow::Result<i32
                  to the pool (a reverse proxy, an SSH or fleet tunnel) lets its clients past \
                  --allow-from (they still need the key)"
             );
+            if cfg
+                .allow_from
+                .iter()
+                .any(|r| r.trim().eq_ignore_ascii_case("any"))
+            {
+                println!(
+                    "WARNING: --allow-from any: the remote admin key, and this machine's own key \
+                     and its 30-day dashboard cookie, now count from any internet address that \
+                     reaches this pool; narrow it unless the pool is only on a network you trust"
+                );
+            }
             let pool = Config::load(paths).unwrap_or_default();
             if pool.host.is_loopback() {
                 println!(
@@ -226,6 +237,8 @@ async fn key_over_ssh(host: &str, bin: &str) -> anyhow::Result<String> {
         bail!("{host:?} is not an SSH host");
     }
     let out = tokio::process::Command::new("ssh")
+        // No terminal on the far side: the key must come back as plain output.
+        .arg("-T")
         .arg("--")
         .arg(host)
         .arg(format!("{bin} remote-admin key"))
@@ -237,7 +250,8 @@ async fn key_over_ssh(host: &str, bin: &str) -> anyhow::Result<String> {
         .context("running ssh")?;
     if !out.status.success() {
         bail!(
-            "`ssh {host} {bin} remote-admin key` failed ({}): is remote admin enabled there              (`pooltime remote-admin enable`), and is pooltime on its PATH (else --remote-bin)?",
+            "`ssh {host} {bin} remote-admin key` failed ({}): is remote admin enabled there \
+             (`pooltime remote-admin enable`), and is pooltime on its PATH (else --remote-bin)?",
             out.status
         );
     }

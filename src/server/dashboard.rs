@@ -55,6 +55,9 @@ pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; 
 const INDEX_HTML: &str = include_str!("../../web/index.html");
 /// Replaced in [`INDEX_HTML`] with `manage` or `read-only`.
 const MODE_SLOT: &str = "__POOLTIME_MODE__";
+/// Replaced with ` hidden`, or nothing when this machine's own key or session arrived from an
+/// address it does not count from (the read-only banner then says why).
+const SOURCE_SLOT: &str = "__POOLTIME_SOURCE_HIDDEN__";
 
 struct Asset {
     body: &'static str,
@@ -166,9 +169,13 @@ async fn index(
         } else {
             "read-only"
         };
+        let elsewhere = minted == Some(super::unlock::MintedBy::Local)
+            || mgmt::local_key_from_elsewhere(&app, &headers, peer);
         (
             [(CONTENT_TYPE, "text/html; charset=utf-8")],
-            INDEX_HTML.replace(MODE_SLOT, mode),
+            INDEX_HTML
+                .replace(MODE_SLOT, mode)
+                .replace(SOURCE_SLOT, if elsewhere { "" } else { " hidden" }),
         )
             .into_response()
     };

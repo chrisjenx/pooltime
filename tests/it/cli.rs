@@ -1157,7 +1157,7 @@ fn use_remote_over_ssh_never_shows_the_key() {
     assert!(!out.contains(&key) && !err.contains(&key), "{out}{err}");
     assert_eq!(
         std::fs::read_to_string(&args).unwrap(),
-        "--\npool-host\npooltime remote-admin key\n"
+        "-T\n--\npool-host\npooltime remote-admin key\n"
     );
     assert!(stdout_of(&laptop.cli(&["accounts", "list"]).success()).contains("no accounts"));
     // An option-looking host is refused before anything runs.

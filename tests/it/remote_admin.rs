@@ -274,3 +274,92 @@ async fn a_code_in_the_dashboard_url_is_redeemed_only_on_a_navigation_the_user_s
     assert_eq!(st, StatusCode::SEE_OTHER);
     assert!(cookie_of(&h).starts_with("pooltime_mgmt="));
 }
+
+#[tokio::test]
+async fn an_in_process_call_never_counts_for_the_remote_key_even_with_any() {
+    let f = fixture().await;
+    let (cfg, _) = remote_admin::enable(&f.paths, Some(vec!["any".into()]), false).unwrap();
+    let auth = bearer(&cfg.key);
+    let with = [("authorization", auth.as_str())];
+    assert!(
+        can_manage(&f, Some("203.0.113.5"), &with).await,
+        "any: every address"
+    );
+    assert!(!can_manage(&f, None, &with).await, "never in-process");
+    // Nor can an in-process caller mint a remote session.
+    let (st, _, _) = call(
+        &f,
+        "POST",
+        "/api/v1/session/code",
+        None,
+        &[("authorization", &auth)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    // A remote session counts from a real address only.
+    let cookie = remote_session(&f, &cfg.key, "203.0.113.5").await;
+    assert!(!can_manage(&f, None, &[("cookie", cookie.as_str())]).await);
+}
+
+#[tokio::test]
+async fn this_machines_key_from_elsewhere_says_it_counts_only_from_loopback() {
+    let f = fixture().await;
+    let key = bearer(LOCAL_KEY);
+    let lan = Some("192.168.1.9");
+    let hint = "this machine's key counts only from loopback";
+    for path in ["/api/v1/session", "/api/v1/accounts/nope"] {
+        let method = if path.ends_with("nope") {
+            "DELETE"
+        } else {
+            "GET"
+        };
+        let (st, _, body) = call(&f, method, path, lan, &[("authorization", &key)], None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert!(body.contains(hint), "{path}: {body}");
+        assert!(body.contains("SSH tunnel"), "{body}");
+    }
+    // Trading the key for a session from there says so too.
+    let (_, _, body) = call(
+        &f,
+        "POST",
+        "/api/v1/session",
+        lan,
+        &[],
+        Some(&format!("{{\"k\":\"{LOCAL_KEY}\"}}")),
+    )
+    .await;
+    assert!(body.contains(hint), "{body}");
+    // No credential, or a wrong one, gets the usual answer.
+    let (_, _, body) = call(&f, "GET", "/api/v1/session", lan, &[], None).await;
+    assert!(!body.contains(hint), "{body}");
+    assert!(body.contains("management key required"), "{body}");
+
+    // The dashboard: a session cookie or `?k=` from the LAN shows why it is read-only.
+    let cookie = format!(
+        "pooltime_mgmt={}",
+        pooltime::server::mgmt::session_token(LOCAL_KEY)
+    );
+    let (st, _, page) = call(&f, "GET", "/", lan, &[("cookie", &cookie)], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(page.contains("data-mode=\"read-only\""));
+    assert!(page.contains("id=\"source-hint\">"), "shown");
+    let (st, h, page) = call(&f, "GET", &format!("/?k={LOCAL_KEY}"), lan, &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(h.get("set-cookie").is_none());
+    assert!(page.contains("id=\"source-hint\">"), "shown");
+    // From loopback, or with nothing, the hint stays hidden.
+    let (_, _, page) = call(&f, "GET", "/", lan, &[], None).await;
+    assert!(page.contains("id=\"source-hint\" hidden>"), "hidden");
+    let (_, _, page) = call(
+        &f,
+        "GET",
+        "/",
+        Some("127.0.0.1"),
+        &[("cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert!(page.contains("data-mode=\"manage\""));
+    assert!(page.contains("id=\"source-hint\" hidden>"));
+}
