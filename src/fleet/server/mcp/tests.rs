@@ -680,6 +680,7 @@ async fn a_pending_sign_in_expires_and_is_used_once() {
     let p = Pending {
         profile: "claude-personal".into(),
         name: "x".into(),
+        repo: String::new(),
         url: "https://x.example/mcp".into(),
         verifier: "v".into(),
         redirect_uri: "https://f.example/cb".into(),
@@ -753,6 +754,7 @@ fn a_short_lived_token_is_not_refreshed_on_every_request() {
     let mut g = Grant {
         profile: "p".into(),
         name: "n".into(),
+        repo: String::new(),
         url: "https://x.example".into(),
         client: Client {
             client_id: "c".into(),
@@ -1054,4 +1056,255 @@ fn a_db_from_before_replaces_url_is_upgraded() {
     McpStore::open(d.path()).unwrap();
     let s = McpStore::open(d.path()).unwrap();
     assert!(s.take_pending("none", 0).unwrap().is_none());
+}
+
+const REPO: &str = "git__github.com__acme__my%5Fapp";
+
+/// A sign-in bound to one repo: its own grant, its own proxy URL, listed only to a client that
+/// asks for repo-bound ones, and signed out on its own.
+#[tokio::test]
+async fn a_repo_bound_sign_in_has_its_own_grant_route_and_listing() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    let url = format!("{}/mcp", f.base.lock().unwrap());
+    // A machine can't add one.
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-personal/linear/login",
+            Some(&fx.machine),
+            true,
+            &[],
+            Some(json!({ "url": url, "repo": REPO })),
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-personal/linear/login",
+            Some(&fx.admin),
+            true,
+            &[],
+            Some(json!({ "url": url, "repo": "not a key" })),
+        )
+        .await;
+    assert_eq!(r.status(), 400);
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-personal/linear/login",
+            Some(&fx.admin),
+            true,
+            &[],
+            Some(json!({ "url": url, "repo": REPO })),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    let link = reqwest::Url::parse(a["authorize_url"].as_str().unwrap()).unwrap();
+    let q: std::collections::HashMap<_, _> = link.query_pairs().into_owned().collect();
+    *f.challenge.lock().unwrap() = q["code_challenge"].clone();
+    let r = fx
+        .call(
+            "GET",
+            &format!("{CALLBACK_PATH}?code=code-1&state={}", q["state"]),
+            None,
+            false,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    assert!(String::from_utf8(text(r).await.to_vec())
+        .unwrap()
+        .contains("(repo git__github.com__acme__my%5Fapp)"));
+    let b = fx.state.mcp.as_ref().unwrap();
+    assert!(b
+        .store
+        .grant("claude-personal", "linear")
+        .unwrap()
+        .is_none());
+    let g = b
+        .store
+        .grant_at("claude-personal", "linear", REPO)
+        .unwrap()
+        .unwrap();
+    assert_eq!(g.repo, REPO);
+
+    let post = |path: String| {
+        let fx = &fx;
+        async move {
+            fx.call(
+                "POST",
+                &path,
+                Some(&fx.machine),
+                false,
+                &[("accept", "application/json, text/event-stream")],
+                Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+            )
+            .await
+            .status()
+        }
+    };
+    let bound = format!(
+        "/fleet/v1/mcp/claude-personal/linear/repo/{}",
+        repo_segment(REPO)
+    );
+    assert_eq!(post(bound.clone()).await, 200);
+    assert_eq!(
+        post("/fleet/v1/mcp/claude-personal/linear".into()).await,
+        404,
+        "not every repo's"
+    );
+    assert_eq!(
+        post("/fleet/v1/mcp/claude-personal/linear/repo/git__github.com__acme__else".into()).await,
+        404
+    );
+    let r = fx
+        .call("POST", &bound, Some(&fx.view), false, &[], Some(json!({})))
+        .await;
+    assert_eq!(r.status(), 403);
+
+    let list = |q: &'static str| {
+        let fx = &fx;
+        async move {
+            let r = fx
+                .call(
+                    "GET",
+                    &format!("/fleet/v1/mcp-broker{q}"),
+                    Some(&fx.machine),
+                    true,
+                    &[],
+                    None,
+                )
+                .await;
+            serde_json::from_slice::<Value>(&text(r).await).unwrap()
+        }
+    };
+    assert_eq!(
+        list("").await["servers"],
+        json!([]),
+        "an older agent never sees it"
+    );
+    let l = list("?repos=1").await;
+    assert_eq!(l["servers"][0]["repo"], REPO, "{l}");
+    assert_eq!(l["pool_mcp"], Value::Null, "no pool here");
+    assert!(l["pool_mcp_off"].as_str().unwrap().contains("runs no pool"));
+
+    // A machine may sign it in again at its URL, not at another.
+    let again = |u: String| {
+        let fx = &fx;
+        async move {
+            fx.call(
+                "POST",
+                "/fleet/v1/mcp-broker/claude-personal/linear/login",
+                Some(&fx.machine),
+                true,
+                &[],
+                Some(json!({ "url": u, "repo": REPO })),
+            )
+            .await
+            .status()
+        }
+    };
+    assert_eq!(again(url.clone()).await, 200);
+    assert_eq!(again(format!("{url}/other")).await, 403);
+
+    let del = |q: String| {
+        let fx = &fx;
+        async move {
+            fx.call(
+                "DELETE",
+                &format!("/fleet/v1/mcp-broker/claude-personal/linear{q}"),
+                Some(&fx.admin),
+                true,
+                &[],
+                None,
+            )
+            .await
+            .status()
+        }
+    };
+    assert_eq!(
+        del(String::new()).await,
+        404,
+        "the every-repo one isn't there"
+    );
+    assert_eq!(del(format!("?repo={}", repo_segment(REPO))).await, 204);
+    assert_eq!(post(bound).await, 404);
+}
+
+/// A `mcp.db` from before repo-bound sign-ins opens with its grants every repo's.
+#[test]
+fn an_older_mcp_db_is_migrated() {
+    let d = tempfile::tempdir().unwrap();
+    let conn = rusqlite::Connection::open(d.path().join(DB_FILE)).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE mcp_grants (profile TEXT NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL,
+             client_id TEXT NOT NULL, client_secret TEXT, auth_method TEXT NOT NULL,
+             token_endpoint TEXT NOT NULL, resource TEXT NOT NULL, scope TEXT,
+             access_token TEXT NOT NULL, refresh_token TEXT, expires_ms INTEGER NOT NULL,
+             status TEXT NOT NULL, error TEXT, updated_ms INTEGER NOT NULL,
+             PRIMARY KEY (profile, name));
+         CREATE TABLE mcp_logins (state_hash TEXT PRIMARY KEY, profile TEXT NOT NULL,
+             name TEXT NOT NULL, url TEXT NOT NULL, verifier TEXT NOT NULL,
+             redirect_uri TEXT NOT NULL, client_id TEXT NOT NULL, client_secret TEXT,
+             auth_method TEXT NOT NULL, token_endpoint TEXT NOT NULL, resource TEXT NOT NULL,
+             scope TEXT, expires_ms INTEGER NOT NULL);
+         INSERT INTO mcp_grants VALUES ('p', 'linear', 'https://x.example/mcp', 'c', NULL,
+             'none', 'https://x.example/t', 'r', NULL, 'a', 'rt', 0, 'ok', NULL, 1);",
+    )
+    .unwrap();
+    drop(conn);
+    let s = McpStore::open(d.path()).unwrap();
+    let g = s.grant("p", "linear").unwrap().unwrap();
+    assert_eq!(
+        (g.repo.as_str(), g.refresh_token.as_deref()),
+        ("", Some("rt"))
+    );
+    // The same name can now be signed in once more, for a repo.
+    let mut r = g.clone();
+    r.repo = REPO.into();
+    s.save(&r).unwrap();
+    assert_eq!(s.list(Some("p"), true).unwrap().len(), 2);
+    assert_eq!(s.list(Some("p"), false).unwrap().len(), 1);
+    // Opening again changes nothing.
+    drop(s);
+    let s = McpStore::open(d.path()).unwrap();
+    assert_eq!(s.list(None, true).unwrap().len(), 2);
+}
+
+/// `--repo` takes the repo's remote in any spelling, or the key itself, and makes the key config
+/// sync makes for a checkout of it.
+#[test]
+fn a_repo_argument_is_the_same_key_config_sync_makes() {
+    for s in [
+        "github.com/Acme/My_App",
+        "git@github.com:acme/my_app.git",
+        "https://github.com/acme/my_app",
+        REPO,
+    ] {
+        assert_eq!(repo_key_arg(s).unwrap(), REPO, "{s}");
+    }
+    assert!(repo_key_arg("not a repo").is_err());
+    assert!(valid_repo_key("path__tools"));
+    assert!(!valid_repo_key("git__") && !valid_repo_key("git__a/b") && !valid_repo_key("x"));
+    // A real checkout (local git, no network).
+    let d = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(d.path())
+            .output()
+            .unwrap()
+            .status
+            .success());
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "git@github.com:acme/my_app.git"]);
+    assert_eq!(
+        crate::fleet::agent::sync::repo_key(d.path(), &[]).as_deref(),
+        Some(REPO)
+    );
 }

@@ -9,6 +9,8 @@
 #   POOLTIME_SETUP_NO_SERVICE=1  skip the service step (no sudo at all)
 #   POOLTIME_SETUP_NO_BREW=1     never use Homebrew: pooltime goes into ~/.local/bin (a shared
 #                                machine whose Homebrew belongs to someone else)
+#   POOLTIME_SETUP_NO_SHARE=1    leave config sync off (Claude settings, memory, MCP servers)
+#   POOLTIME_SETUP_NO_SECRETS=1  leave secrets delivery off
 
 LABEL=dev.pooltime.fleet-agent
 UNIT=pooltime-fleet-agent.service
@@ -98,6 +100,101 @@ cancel_code() {
         note "this script's new code isn't needed: dropped it on the fleet server"
     else
         note "couldn't drop this script's unused code on the fleet server; it expires within 10 minutes"
+    fi
+}
+
+# The [share] table of agent.toml.
+share_cfg() {
+    sed -n '/^\[share\]/,/^\[/p' "$cfg" 2>/dev/null || true
+}
+
+# What this pooltime's `agent share` takes, asked only when something needs turning on.
+share_help() {
+    if [ -z "${sharehelp+x}" ]; then
+        sharehelp=$("$pt" agent share --help 2>/dev/null || true)
+    fi
+}
+
+# Config sync through the fleet server, as a joining machine, and the fleet server's secrets in
+# the served profile (P_SHARE, P_SECRETS: what the admin chose; light machines get neither).
+# A machine already sharing (or sharing through a folder) is left as it is.
+#
+# Each is decided once per machine: once setup has turned it on, found it set, or been told to
+# leave it off (P_OFF, or POOLTIME_SETUP_NO_SHARE / _NO_SECRETS), a marker beside agent.toml
+# records that, and later runs only report. So turning sync off on the machine (`agent share
+# --off`, `--secrets-profile ""`) or opting out once is never undone by running setup again.
+# Not recorded when it couldn't be turned on (an older pooltime, a failure): a later run tries.
+config_sync() {
+    marks=$(dirname "$cfg")
+    if [ "$P_SHARE" != 1 ] && [ -z "$P_OFF" ]; then
+        :
+    elif [ -e "$marks/setup-share.done" ]; then
+        if share_cfg | grep -q '^server = true'; then
+            ok "config sync through the fleet server is on"
+        elif share_cfg | grep -q '^dir = "..*"'; then
+            ok "Claude files are shared through a folder (left as it is)"
+        else
+            note "config sync is off here, as it was left after an earlier setup (setup doesn't turn it on again): $pt agent share --server --join turns it on"
+        fi
+    elif [ "${POOLTIME_SETUP_NO_SHARE:-}" = 1 ] || case " $P_OFF " in *" share "*) true ;; *) false ;; esac; then
+        note "config sync left off (as asked); setup won't turn it on on a later run"
+        left "config sync is off: to get the fleet's Claude settings, memory and MCP servers, $pt agent share --server --join"
+        : >"$marks/setup-share.done" 2>/dev/null || true
+    elif [ "$P_SHARE" != 1 ]; then
+        :
+    elif share_cfg | grep -q '^server = true'; then
+        ok "config sync through the fleet server is on"
+        : >"$marks/setup-share.done" 2>/dev/null || true
+    elif share_cfg | grep -q '^dir = "..*"'; then
+        ok "Claude files are shared through a folder (left as it is)"
+        : >"$marks/setup-share.done" 2>/dev/null || true
+    else
+        share_help
+        case "$sharehelp" in
+        *--server*)
+            if "$pt" agent share --server --join </dev/null >/dev/null; then
+                ok "config sync through the fleet server on: this machine takes the fleet's Claude settings, memory and MCP servers (its own are backed up)"
+                : >"$marks/setup-share.done" 2>/dev/null || true
+            else
+                left "turning config sync on failed (above): $pt agent share --server --join"
+            fi
+            ;;
+        *) left "config sync isn't on: this pooltime's agent share has no --server yet; once it updates: $pt agent share --server --join" ;;
+        esac
+    fi
+    if [ -z "$P_SECRETS" ] && [ -z "$P_OFF" ]; then
+        :
+    elif [ -e "$marks/setup-secrets.done" ]; then
+        if share_cfg | grep -q '^secrets_profile = "..*"'; then
+            ok "secrets from the fleet server go into $(share_cfg | sed -n 's/^secrets_profile = "\(.*\)"$/\1/p' | head -n 1)"
+        else
+            note "secrets delivery is off here, as it was left after an earlier setup (setup doesn't turn it on again)"
+        fi
+    elif [ "${POOLTIME_SETUP_NO_SECRETS:-}" = 1 ] || case " $P_OFF " in *" secrets "*) true ;; *) false ;; esac; then
+        note "secrets delivery left off (as asked); setup won't turn it on on a later run"
+        left "secrets delivery is off: to get the fleet server's secrets, $pt agent share --secrets-profile ${P_SECRETS:-<profile id>}"
+        : >"$marks/setup-secrets.done" 2>/dev/null || true
+    elif [ -z "$P_SECRETS" ]; then
+        :
+    elif share_cfg | grep -q "^secrets_profile = \"$P_SECRETS\""; then
+        ok "secrets from the fleet server go into $P_SECRETS"
+        : >"$marks/setup-secrets.done" 2>/dev/null || true
+    elif share_cfg | grep -q '^secrets_profile = "..*"'; then
+        ok "secrets from the fleet server go into another profile (left as it is)"
+        : >"$marks/setup-secrets.done" 2>/dev/null || true
+    else
+        share_help
+        case "$sharehelp" in
+        *--secrets-profile*)
+            if "$pt" agent share --secrets-profile "$P_SECRETS" </dev/null >/dev/null; then
+                ok "secrets from the fleet server go into $P_SECRETS"
+                : >"$marks/setup-secrets.done" 2>/dev/null || true
+            else
+                left "turning secrets delivery on failed (above): $pt agent share --secrets-profile $P_SECRETS"
+            fi
+            ;;
+        *) left "secrets delivery isn't on: this pooltime's agent share has no --secrets-profile yet; once it updates: $pt agent share --secrets-profile $P_SECRETS" ;;
+        esac
     fi
 }
 
@@ -310,6 +407,8 @@ main() {
     fi
     changed=0
     if [ "$before" != "$(settings_sum "$cfg")" ]; then changed=1; fi
+    # After `changed`: a running agent picks share settings up without a restart.
+    config_sync
     if grep -q ANTHROPIC_BASE_URL "$profile_dir/settings.json" 2>/dev/null; then
         ok "Claude Code here uses the pool ($P_PROFILE)"
     else

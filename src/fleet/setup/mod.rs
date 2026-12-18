@@ -8,6 +8,14 @@
 //! - from an admin view: `pooltime fleet onboard me@host`, which fetches the same script and runs it
 //!   over SSH.
 //!
+//! On every machine but a `light` one (a laptop that is set up by hand and usually the seed),
+//! the script also turns config sync through the fleet server on as a joining machine
+//! (`pooltime agent share --server --join`) and has the fleet server's secrets delivered into
+//! the profile it serves (`--secrets-profile <its id>`), so a new machine comes up with the
+//! fleet's Claude settings, memory, MCP servers (and the broker's sign-ins) and secrets.
+//! `--no-share` / `--no-secrets` (or `POOLTIME_SETUP_NO_SHARE=1` / `POOLTIME_SETUP_NO_SECRETS=1`
+//! before `sh`) leave either off.
+//!
 //! The script carries the join code and gives it to `pooltime agent join --code-file -` on stdin
 //! only: the script never puts it on a command line, a log line or its output. The one-liner's
 //! URL is the secret, though: it is on `curl`'s command line (visible in the process list while
@@ -54,6 +62,12 @@ pub struct SetupOptions {
     /// `[user@]host` views attach with; default `<user>@<hostname>` on the machine.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh: Option<String>,
+    /// Leave config sync off (on by default for every role but `light`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_share: bool,
+    /// Leave secrets delivery off (on by default for every role but `light`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_secrets: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +131,49 @@ impl SetupOptions {
 
     pub fn profile(&self) -> &str {
         self.profile.as_deref().unwrap_or(DEFAULT_PROFILE)
+    }
+
+    fn light(&self) -> bool {
+        self.role.as_deref() == Some("light")
+    }
+
+    /// Whether the script turns config sync through the fleet server on.
+    pub fn share(&self) -> bool {
+        !self.no_share && !self.light()
+    }
+
+    /// The profile id the script has secrets delivered into, if any: the served profile's.
+    pub fn secrets_profile(&self) -> Option<String> {
+        let id = crate::fleet::onboard::profile_id(self.profile());
+        (!self.no_secrets && !self.light() && crate::fleet::sync::valid_profile(&id)).then_some(id)
+    }
+
+    /// What the admin turned off with the code (`--no-share`, `--no-secrets`), as words the
+    /// script records on the machine so a later run never turns them on.
+    fn opted_out(&self) -> String {
+        let mut off = Vec::new();
+        if self.no_share && !self.light() {
+            off.push("share");
+        }
+        if self.no_secrets && !self.light() {
+            off.push("secrets");
+        }
+        off.join(" ")
+    }
+
+    /// What the script does about config sync and secrets, for `add-machine` and `onboard`.
+    pub fn sync_summary(&self) -> String {
+        let share = if self.share() {
+            "turns config sync through the fleet server on (pooltime agent share --server --join)"
+                .to_owned()
+        } else {
+            "leaves config sync off".to_owned()
+        };
+        let secrets = match self.secrets_profile() {
+            Some(id) => format!("has the fleet server's secrets delivered into {id}"),
+            None => "leaves secrets delivery off".to_owned(),
+        };
+        format!("{share} and {secrets}")
     }
 }
 
@@ -186,6 +243,9 @@ pub fn script(
         ),
         ("P_GUI", if opts.gui { "1" } else { "0" }.to_string()),
         ("P_SSH", opts.ssh.clone().unwrap_or_default()),
+        ("P_SHARE", if opts.share() { "1" } else { "0" }.to_string()),
+        ("P_SECRETS", opts.secrets_profile().unwrap_or_default()),
+        ("P_OFF", opts.opted_out()),
         ("P_REPOS", repos.join("\n")),
         ("P_FORMULA", FORMULA.to_string()),
         ("P_DAEMON_DIR", render.daemon_dir.clone()),

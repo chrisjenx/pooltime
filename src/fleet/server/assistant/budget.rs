@@ -624,6 +624,8 @@ mod tests {
                 router,
                 mgmt_key: "mgmt-test-key".into(),
                 host: "pool.test".into(),
+                mcp_key: None,
+                mcp_full: false,
             },
             hits,
         )

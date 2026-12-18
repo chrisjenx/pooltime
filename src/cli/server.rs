@@ -175,6 +175,13 @@ pub enum McpCmd {
         /// OAuth scopes to ask for (space-separated); default: what the server advertises.
         #[arg(long)]
         scope: Option<String>,
+        /// Bind the sign-in to one repo, for a server its tracked `.mcp.json` defines: machines
+        /// write it into that repo's local scope only (which outranks the project's entry of
+        /// the same name), never into every repo. The repo's git remote
+        /// (`github.com/OWNER/REPO`) or its config sync key (`git__github.com__owner__repo`).
+        /// The same NAME can be signed in once per repo.
+        #[arg(long, value_name = "REPO")]
+        repo: Option<String>,
     },
     /// List brokered servers: status, when the access token expires and when it was refreshed.
     List,
@@ -183,6 +190,9 @@ pub enum McpCmd {
         name: String,
         #[arg(long, default_value = DEFAULT_MCP_PROFILE)]
         profile: String,
+        /// The repo the sign-in is bound to (as given to `login --repo`).
+        #[arg(long, value_name = "REPO")]
+        repo: Option<String>,
     },
     /// Print the redirect URL to register with a server that needs a client id.
     CallbackUrl,
@@ -287,6 +297,14 @@ pub struct SetupArgs {
     /// `[user@]host` views attach with (default: the machine's user@hostname).
     #[arg(long, value_name = "TARGET")]
     pub ssh: Option<String>,
+    /// Leave config sync off. By default every machine but a `light` one syncs the fleet's
+    /// Claude settings, memory and MCP servers through this server as a joining machine.
+    #[arg(long)]
+    pub no_share: bool,
+    /// Leave secrets delivery off. By default every machine but a `light` one gets this
+    /// server's secrets (`pooltime server secret`) in the profile it serves.
+    #[arg(long)]
+    pub no_secrets: bool,
 }
 
 impl SetupArgs {
@@ -298,6 +316,8 @@ impl SetupArgs {
             profile: self.profile.clone(),
             gui: self.gui,
             ssh: self.ssh.clone(),
+            no_share: self.no_share,
+            no_secrets: self.no_secrets,
         }
     }
 }
@@ -648,7 +668,9 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
             client_id,
             client_secret,
             scope,
+            repo,
         } => {
+            let repo = repo.as_deref().map(broker::repo_key_arg).transpose()?;
             let client_secret = if client_secret {
                 Some(read_secret_value("the client secret")?)
             } else {
@@ -661,11 +683,15 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
                      isn't reachable from your browser (pooltime server join-url URL --trust system)"
                 );
             }
+            if let Some(r) = &repo {
+                println!("{name} is bound to {r}: machines use it in that repo only");
+            }
             let req = crate::fleet::proto::McpLoginRequest {
                 url,
                 client_id,
                 client_secret,
                 scope,
+                repo,
             };
             let b = broker::Broker::open(dir)?;
             keep_owner(dir);
@@ -676,15 +702,29 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
             Ok(0)
         }
         McpCmd::List => {
-            print_brokered(&store.list(None)?);
+            print_brokered(&store.list(None, true)?);
             Ok(0)
         }
-        McpCmd::Logout { name, profile } => {
-            if store.remove(&profile, &name)? {
-                println!("{name} signed out; machines take it out within a minute");
+        McpCmd::Logout {
+            name,
+            profile,
+            repo,
+        } => {
+            let repo = repo
+                .as_deref()
+                .map(broker::repo_key_arg)
+                .transpose()?
+                .unwrap_or_default();
+            let at = if repo.is_empty() {
+                String::new()
+            } else {
+                format!(" ({repo})")
+            };
+            if store.remove_at(&profile, &name, &repo)? {
+                println!("{name}{at} signed out; machines take it out within a minute");
                 Ok(0)
             } else {
-                eprintln!("no sign-in for {name} in {profile}");
+                eprintln!("no sign-in for {name}{at} in {profile}");
                 Ok(1)
             }
         }
@@ -751,8 +791,13 @@ pub(crate) fn print_brokered(rows: &[crate::fleet::proto::McpBrokered]) {
             .filter(|_| r.status != "ok")
             .map(|e| format!(" ({e})"))
             .unwrap_or_default();
+        let repo = r
+            .repo
+            .as_deref()
+            .map(|k| format!("  repo {k}"))
+            .unwrap_or_default();
         println!(
-            "{:<20} {:<16} {:<12}{why}  {expires}, refreshed {}  {}",
+            "{:<20} {:<16} {:<12}{why}  {expires}, refreshed {}  {}{repo}",
             r.name,
             r.profile,
             r.status,
@@ -1022,13 +1067,13 @@ fn add(
         let spki = (!system)
             .then_some(server.spki.as_str())
             .filter(|s| !s.is_empty());
-        eprintln!("\nto set the machine up, run this on it (it installs pooltime and Claude Code, joins, configures the agent and its service):\n");
+        eprintln!("\nto set the machine up, run this on it (it installs pooltime and Claude Code, joins, configures the agent and its service, and {}):\n", setup.sync_summary());
         eprintln!(
             "   {}\n",
             crate::fleet::setup::one_liner(&url, &secret, spki, name)
         );
         eprintln!("the link is the join secret until the machine joins: paste it with the leading space, which keeps it out of shell history (bash with HISTCONTROL=ignorespace, zsh with HIST_IGNORE_SPACE)");
-        eprintln!("before `| sh` you can add POOLTIME_SETUP_YES=1 (approve the sudo step), POOLTIME_SETUP_NO_SERVICE=1 (skip the service) or POOLTIME_SETUP_NO_BREW=1 (no Homebrew: pooltime goes into ~/.local/bin)");
+        eprintln!("before `| sh` you can add POOLTIME_SETUP_YES=1 (approve the sudo step), POOLTIME_SETUP_NO_SERVICE=1 (skip the service), POOLTIME_SETUP_NO_BREW=1 (no Homebrew: pooltime goes into ~/.local/bin), POOLTIME_SETUP_NO_SHARE=1 (no config sync) or POOLTIME_SETUP_NO_SECRETS=1 (no secrets)");
         eprintln!("or from an admin view: {}", onboard_hint(name, setup));
     }
     Ok(())
@@ -1065,6 +1110,12 @@ fn onboard_hint(name: &str, setup: &crate::fleet::setup::SetupOptions) -> String
     }
     if setup.gui {
         line.push_str(" --gui");
+    }
+    if setup.no_share {
+        line.push_str(" --no-share");
+    }
+    if setup.no_secrets {
+        line.push_str(" --no-secrets");
     }
     line
 }
@@ -1142,6 +1193,8 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
             port: args.port,
             advertise: args.advertise,
             inference_url: None,
+            // A standalone server runs no pool.
+            pool_mcp: crate::config::PoolMcp::Off,
             push: file.push,
             assistant: file.assistant,
             weights: file.weights,
@@ -1184,11 +1237,14 @@ mod tests {
             profile: Some("~/.claude-personal".into()),
             gui: true,
             ssh: Some("me@mini-1.example.lan".into()),
+            no_share: true,
+            no_secrets: false,
         };
         assert_eq!(
             onboard_hint("mini-1", &o),
             "pooltime fleet onboard me@mini-1.example.lan --name mini-1 --role heavy --capacity 4 \
-             --repo app=https://github.com/example/app.git --profile ~/.claude-personal --gui"
+             --repo app=https://github.com/example/app.git --profile ~/.claude-personal --gui \
+             --no-share"
         );
     }
 

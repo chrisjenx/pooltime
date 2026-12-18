@@ -1709,6 +1709,8 @@ async fn an_admin_reaches_the_pools_status_and_sign_in_through_the_fleet() {
         pooltime::server::router(booted.app.clone()),
         booted.app.mgmt_key.clone(),
         booted.addr.port(),
+        Some(booted.app.mcp_key.clone()),
+        false,
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!(
@@ -1757,6 +1759,145 @@ async fn an_admin_reaches_the_pools_status_and_sign_in_through_the_fleet() {
     assert!(admin.delete("/api/v1/accounts/remote1").await.is_err());
     let view = client(token(Role::View, "laptop"));
     assert!(view.get("/api/v1/status").await.is_err());
+    fleet.abort();
+}
+
+/// A machine's session reaches the pool's own MCP through the fleet server: in-process, with the
+/// pool's MCP token, never the machine's.
+#[tokio::test]
+async fn a_machine_reaches_the_pools_mcp_through_the_fleet() {
+    let dir = tempfile::tempdir().unwrap();
+    let hosted = server::Hosted::open(dir.path(), &pooltime::config::FleetCfg::default()).unwrap();
+    let pool = crate::support::Pool::new();
+    let booted = pool
+        .boot(crate::support::Boot {
+            fleet: Some(hosted.clone()),
+            ..crate::support::Boot::default()
+        })
+        .await;
+    hosted.set_pool(
+        pooltime::server::router(booted.app.clone()),
+        booted.app.mgmt_key.clone(),
+        booted.addr.port(),
+        Some(booted.app.mcp_key.clone()),
+        false,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let fleet = tokio::spawn(hosted.clone().serve_on(listener));
+    let pem = std::fs::read_to_string(dir.path().join("tls").join("cert.pem")).unwrap();
+    let token = |role, name| {
+        let code = hosted
+            .auth
+            .create_join_code(
+                role,
+                name,
+                JOIN_TTL,
+                &base,
+                CodeTrust::Pinned(&hosted.fingerprint),
+            )
+            .unwrap();
+        hosted
+            .auth
+            .redeem(&JoinCode::decode(&code).unwrap().code)
+            .unwrap()
+            .0
+    };
+    let http = tls::pinned_client(&pem).unwrap();
+    let call = |t: Option<String>, body: Value| {
+        let mut r = http
+            .post(format!("{base}/fleet/v1/pool-mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(body.to_string());
+        if let Some(t) = t {
+            r = r.bearer_auth(t);
+        }
+        r.send()
+    };
+    let mini = token(Role::Machine, "mini");
+    // No protocol header (Claude Code sends none), the machine's token.
+    let r = call(
+        Some(mini.clone()),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    let tools: Vec<&str> = v["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tools.contains(&"pool_health"), "{tools:?}");
+    assert!(tools.contains(&"usage_by_project"), "{tools:?}");
+    // Read-only by default; start_relogin never (its callback is the pool host's loopback).
+    assert!(!tools.contains(&"set_weight"), "{tools:?}");
+    assert!(!tools.contains(&"start_relogin"), "{tools:?}");
+    for name in ["set_weight", "start_relogin", "a_later_tool"] {
+        let r = call(
+            Some(mini.clone()),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                   "params": {"name": name, "arguments": {}}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["id"], 7, "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("isn't available through the fleet server"),
+            "{v}"
+        );
+    }
+    let r = call(
+        Some(mini.clone()),
+        json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+               "params": {"name": "pool_health", "arguments": {}}}),
+    )
+    .await
+    .unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert!(v["result"]["content"].is_array(), "{v}");
+    let r = call(
+        Some(mini.clone()),
+        json!([{"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": {"name": "set_weight"}}]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 400, "no batches");
+    let list = http
+        .get(format!("{base}/fleet/v1/mcp-broker"))
+        .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&mini)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(list["pool_mcp"], true, "{list}");
+
+    let r = call(None, json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let r = call(
+        Some(token(Role::View, "phone")),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 403, "machines only");
     fleet.abort();
 }
 
@@ -1862,6 +2003,8 @@ async fn an_admin_streams_chat_through_the_pool_passthrough() {
         pooltime::server::router(booted.app.clone()),
         booted.app.mgmt_key.clone(),
         booted.addr.port(),
+        Some(booted.app.mcp_key.clone()),
+        false,
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!(

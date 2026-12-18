@@ -400,6 +400,57 @@ impl Default for AlertsCfg {
     }
 }
 
+/// `[fleet] pool_mcp`: which of the pool's MCP tools machines reach through the fleet server
+/// (`/fleet/v1/pool-mcp`). `"read"` (the default): the read-only ones; `"full"`: those and
+/// `set_weight`; `false`: none. `start_relogin` never: its sign-in callback is the pool host's
+/// loopback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PoolMcp {
+    Off,
+    #[default]
+    Read,
+    Full,
+}
+
+impl PoolMcp {
+    pub fn is_default(&self) -> bool {
+        *self == PoolMcp::Read
+    }
+}
+
+impl Serialize for PoolMcp {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            PoolMcp::Off => s.serialize_bool(false),
+            PoolMcp::Read => s.serialize_str("read"),
+            PoolMcp::Full => s.serialize_str("full"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PoolMcp {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Str(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(true) => Ok(PoolMcp::Read),
+            Raw::Bool(false) => Ok(PoolMcp::Off),
+            Raw::Str(s) => match s.as_str() {
+                "read" => Ok(PoolMcp::Read),
+                "full" => Ok(PoolMcp::Full),
+                "off" => Ok(PoolMcp::Off),
+                other => Err(serde::de::Error::custom(format!(
+                    "pool_mcp = {other:?}: \"read\", \"full\" or false"
+                ))),
+            },
+        }
+    }
+}
+
 /// The fleet server inside the daemon (`docs/fleet.md`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -413,6 +464,10 @@ pub struct FleetCfg {
     /// key and its Claude Code is pointed here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inference_url: Option<String>,
+    /// Proxy this pool's own MCP (`pool_health`, `pool_usage`, …) to machines, so their
+    /// sessions have it too (`/fleet/v1/pool-mcp`, machine tokens only): see [`PoolMcp`].
+    #[serde(skip_serializing_if = "PoolMcp::is_default")]
+    pub pool_mcp: PoolMcp,
     /// `[fleet.push]`: remote push notifications to the phone app (`docs/fleet.md`).
     #[serde(skip_serializing_if = "PushCfg::is_default")]
     pub push: PushCfg,
@@ -511,6 +566,7 @@ impl Default for FleetCfg {
             port: 3470,
             advertise: Vec::new(),
             inference_url: None,
+            pool_mcp: PoolMcp::Read,
             push: PushCfg::default(),
             assistant: AssistantCfg::default(),
             weights: BTreeMap::new(),
@@ -1223,6 +1279,25 @@ mod tests {
         assert!(Config::load_with_env(&p, no_env).is_err());
         let c = Config::load_with_env(&p, env_of(&[("POOLTIME_PROXY_KEY", "k")])).unwrap();
         assert_eq!(c.host.to_string(), "0.0.0.0");
+    }
+
+    #[test]
+    fn fleet_pool_mcp_is_read_unless_set_full_or_false() {
+        let of = |t: &str| toml::from_str::<Config>(t).map(|c| c.fleet.pool_mcp);
+        assert_eq!(of("").unwrap(), PoolMcp::Read);
+        assert_eq!(of("[fleet]\npool_mcp = \"read\"").unwrap(), PoolMcp::Read);
+        assert_eq!(of("[fleet]\npool_mcp = \"full\"").unwrap(), PoolMcp::Full);
+        assert_eq!(of("[fleet]\npool_mcp = false").unwrap(), PoolMcp::Off);
+        assert_eq!(of("[fleet]\npool_mcp = true").unwrap(), PoolMcp::Read);
+        assert!(of("[fleet]\npool_mcp = \"all\"").is_err());
+        let saved = |m| {
+            let mut c: Config = toml::from_str("").unwrap();
+            c.fleet.pool_mcp = m;
+            toml::to_string(&c).unwrap()
+        };
+        assert!(!saved(PoolMcp::Read).contains("pool_mcp"));
+        assert!(saved(PoolMcp::Full).contains("pool_mcp = \"full\""));
+        assert!(saved(PoolMcp::Off).contains("pool_mcp = false"));
     }
 
     #[test]
