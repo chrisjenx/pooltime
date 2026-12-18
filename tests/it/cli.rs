@@ -925,7 +925,8 @@ fn a_pool_on_another_machine_is_managed_with_its_remote_admin_key() {
     host.cli(&["remote-admin", "enable"])
         .success()
         .stdout(predicate::str::contains("FULL admin"))
-        .stdout(predicate::str::contains("loopback is always trusted"));
+        .stdout(predicate::str::contains("loopback is always trusted"))
+        .stdout(predicate::str::contains("WARNING").not());
     let key = remote_admin_key(&host);
     assert_eq!(key.len(), 64);
     host.cli(&["remote-admin", "status"])
@@ -1248,4 +1249,17 @@ fn a_failed_local_key_check_is_retried_and_the_switch_is_announced() {
         hits.load(std::sync::atomic::Ordering::SeqCst) >= 2,
         "retried once"
     );
+}
+
+#[test]
+fn enable_with_any_warns_that_this_machines_key_counts_from_anywhere() {
+    let host = Home::new();
+    host.cli(&["remote-admin", "enable", "--allow-from", "any"])
+        .success()
+        .stdout(predicate::str::contains("WARNING: --allow-from any"))
+        .stdout(predicate::str::contains("this machine's own key"))
+        .stdout(predicate::str::contains("any internet address"));
+    host.cli(&["remote-admin", "enable", "--allow-from", "private"])
+        .success()
+        .stdout(predicate::str::contains("WARNING").not());
 }
