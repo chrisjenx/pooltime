@@ -329,4 +329,38 @@ async fn start_reply_peek_and_stop_from_the_command_line() {
     let out = run.await.unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("no such session"));
+
+    // A refused peek still answers in JSON.
+    let run = view_bg(home.path(), &["peek", "mini-s0", "--json"]);
+    answer_next(
+        &f,
+        &m,
+        CommandResult {
+            ok: false,
+            error: Some("no transcript".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let out = run.await.unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("no transcript"));
+
+    // A profile the machine's agent can't take is refused before anything is sent.
+    let out = view(
+        home.path(),
+        &[
+            "start",
+            "app",
+            "go",
+            "--machine",
+            "mini",
+            "--profile",
+            "work",
+        ],
+    );
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("too old to take a profile"));
 }

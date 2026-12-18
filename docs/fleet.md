@@ -331,7 +331,9 @@ pooltime view stop SESSION-ID
 ```
 
 `start` takes a repo name or GitHub project, and `--machine M`, `--profile P`, `--name` and
-`--subdir` as needed; without `--machine` the server places the session. `reply`, `peek` and
+`--subdir` as needed; without `--machine` the server places the session. `--profile` is refused
+when the server or the machine is too old to pass a profile on, rather than starting the session
+in the machine's default profile. `reply`, `peek` and
 `stop` take a session id or a unique start of one. Each prints a line, or with `--json` the
 server's answer (`ok`, `machine`, `session_id`, `error`, and `peek` for peek). The exit code is 1
 when the machine refuses.

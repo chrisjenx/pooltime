@@ -280,6 +280,10 @@ async fn run_session(client: &Client, profile: Option<&str>, cmd: ViewCmd) -> an
             if prompt.trim().is_empty() {
                 anyhow::bail!("describe the task: the prompt is empty");
             }
+            if let Some(p) = profile {
+                profile_refusal(&client.snapshot().await?, machine.as_deref(), p)
+                    .map_or(Ok(()), |why| Err(anyhow::anyhow!(why)))?;
+            }
             let name = name.unwrap_or_else(|| default_name(&prompt));
             let (machine, r) = client
                 .dispatch(&view::client::NewSession {
@@ -316,10 +320,19 @@ async fn run_session(client: &Client, profile: Option<&str>, cmd: ViewCmd) -> an
         }
         ViewCmd::Peek { id, json } => {
             let id = resolve_session(client, &id).await?;
-            let (machine, peek) = client.peek(&id, None).await?;
-            let text = peek_text(&peek);
-            let v = json!({ "ok": true, "machine": machine, "session_id": id, "peek": peek });
-            (json, Answer::of(true, None, text, v))
+            match client.peek(&id, None).await {
+                Ok((machine, peek)) => {
+                    let text = peek_text(&peek);
+                    let v =
+                        json!({ "ok": true, "machine": machine, "session_id": id, "peek": peek });
+                    (json, Answer::of(true, None, text, v))
+                }
+                Err(e) => {
+                    let error = format!("{e:#}");
+                    let v = json!({ "ok": false, "session_id": id, "error": error });
+                    (json, Answer::of(false, Some(error), String::new(), v))
+                }
+            }
         }
         ViewCmd::Stop { id, json } => {
             let id = resolve_session(client, &id).await?;
@@ -343,6 +356,44 @@ async fn run_session(client: &Client, profile: Option<&str>, cmd: ViewCmd) -> an
         return Ok(1);
     }
     Ok(0)
+}
+
+/// Why a session can't be started in `profile` (on `machine`, else wherever the server places
+/// it), the view's own rule: the server must forward a profile and the machine (or, placed by the
+/// server, some online machine) take one. Otherwise the profile would be dropped silently and the
+/// session start in the machine's default.
+fn profile_refusal(
+    snap: &crate::fleet::proto::Snapshot,
+    machine: Option<&str>,
+    profile: &str,
+) -> Option<String> {
+    use crate::fleet::proto::{capability, server_capability};
+    if !snap
+        .server_capabilities
+        .iter()
+        .any(|c| c == server_capability::PROFILES)
+    {
+        return Some(format!(
+            "can't start in profile {profile}: the fleet server's pooltime is too old to pass a \
+             profile on"
+        ));
+    }
+    let takes = |m: &crate::fleet::proto::MachineInfo| {
+        m.capabilities.iter().any(|c| c == capability::PROFILES)
+    };
+    match machine {
+        Some(name) => match snap.machines.iter().find(|m| m.name == name) {
+            Some(m) if takes(m) => None,
+            Some(_) => Some(format!(
+                "can't start in profile {profile}: {name}'s agent is too old to take a profile"
+            )),
+            // Unknown machine: the server says so.
+            None => None,
+        },
+        None => (!snap.machines.iter().any(|m| m.online && takes(m))).then(|| {
+            format!("can't start in profile {profile}: no online machine's agent takes a profile")
+        }),
+    }
 }
 
 /// What one of `start|reply|peek|stop` answers.
@@ -641,6 +692,29 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("matches 2 sessions"));
+        // A profile goes only where the server and the machine pass it on.
+        use crate::fleet::proto::{capability, server_capability, MachineInfo};
+        let m = |name: &str, caps: &[&str]| MachineInfo {
+            name: name.into(),
+            online: true,
+            capabilities: caps.iter().map(|c| (*c).to_owned()).collect(),
+            ..MachineInfo::default()
+        };
+        let mut fleet = crate::fleet::proto::Snapshot {
+            machines: vec![m("new", &[capability::PROFILES]), m("old", &[])],
+            ..Default::default()
+        };
+        assert!(profile_refusal(&fleet, Some("new"), "w")
+            .unwrap()
+            .contains("server"));
+        fleet.server_capabilities = vec![server_capability::PROFILES.into()];
+        assert_eq!(profile_refusal(&fleet, Some("new"), "w"), None);
+        assert_eq!(profile_refusal(&fleet, None, "w"), None);
+        assert!(profile_refusal(&fleet, Some("old"), "w")
+            .unwrap()
+            .contains("old's agent is too old"));
+        fleet.machines.remove(0);
+        assert!(profile_refusal(&fleet, None, "w").is_some());
         // Not listed yet: passed on as given.
         assert_eq!(match_session(&snap, "new-1").unwrap(), "new-1");
         assert_eq!(
