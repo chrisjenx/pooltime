@@ -406,15 +406,53 @@ pub fn pooled(settings_json: &Path, endpoints: &[String]) -> bool {
 }
 
 /// The pooltime endpoints a profile may use: this machine's pool (per the config of the
-/// pooltime home `pooltime_home`, the agent's own) and the fleet's inference gateway recorded
-/// at join.
+/// pooltime home `pooltime_home`, the agent's own), the fleet's inference gateway recorded
+/// at join, and every pool `pooltime agent setup` pointed a profile at.
 pub fn pool_endpoints(cfg: &AgentConfig, pooltime_home: &Path) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(c) = crate::config::Config::load(&crate::config::Paths::under(pooltime_home)) {
         out.push(crate::claude_code::pool_base_url(&c));
     }
     out.extend(cfg.gateway_url.clone().filter(|u| !u.trim().is_empty()));
+    out.extend(setup_endpoints(&pooltime_home.join("fleet")));
     out
+}
+
+/// In the fleet dir: the base URLs `pooltime agent setup` wrote into a profile (a JSON list).
+/// Kept apart from `agent.toml` because setup may run before the machine joins.
+const SETUP_ENDPOINTS: &str = "setup-endpoints.json";
+/// Base URLs remembered; the oldest drop first.
+const SETUP_ENDPOINTS_MAX: usize = 16;
+
+/// The base URLs `pooltime agent setup` pointed profiles at, oldest first.
+pub fn setup_endpoints(fleet_dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(fleet_dir.join(SETUP_ENDPOINTS))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|u| !u.trim().is_empty())
+        .collect()
+}
+
+/// Remember `url` as a pooltime endpoint (`pooltime agent setup` just pointed a profile at it),
+/// so a profile using it counts as pooled.
+pub fn record_setup_endpoint(fleet_dir: &Path, url: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let url = url.trim().trim_end_matches('/');
+    if url.is_empty() {
+        return Ok(());
+    }
+    let mut all = setup_endpoints(fleet_dir);
+    all.retain(|u| u.trim().trim_end_matches('/') != url);
+    all.push(url.to_owned());
+    let drop = all.len().saturating_sub(SETUP_ENDPOINTS_MAX);
+    all.drain(..drop);
+    crate::fsutil::create_private_dir(fleet_dir)
+        .with_context(|| format!("create {}", fleet_dir.display()))?;
+    let text = serde_json::to_string_pretty(&all)? + "\n";
+    crate::fsutil::atomic_write(&fleet_dir.join(SETUP_ENDPOINTS), text.as_bytes(), 0o600)
+        .context("record the pool endpoint")
 }
 
 /// `argv` without a leading `env`'s `CLAUDE_CONFIG_DIR=` assignment (each profile sets its
@@ -1010,6 +1048,41 @@ mod tests {
         )
         .unwrap();
         assert!(!pooled(&settings, &endpoints[..1]));
+    }
+
+    #[test]
+    fn a_pool_agent_setup_pointed_a_profile_at_counts_as_pooled() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("pooltime");
+        let fleet = home.join("fleet");
+        let settings = d.path().join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"http://pool.example.lan:3460/"}}"#,
+        )
+        .unwrap();
+        let cfg = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        assert!(!pooled(&settings, &pool_endpoints(&cfg, &home)));
+
+        record_setup_endpoint(&fleet, "http://pool.example.lan:3460").unwrap();
+        // Recording it again keeps one copy.
+        record_setup_endpoint(&fleet, "http://pool.example.lan:3460/").unwrap();
+        assert_eq!(setup_endpoints(&fleet), ["http://pool.example.lan:3460"]);
+        assert!(pooled(&settings, &pool_endpoints(&cfg, &home)));
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(fleet.join(SETUP_ENDPOINTS))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // Only the newest few are kept.
+        for i in 0..SETUP_ENDPOINTS_MAX {
+            record_setup_endpoint(&fleet, &format!("http://pool-{i}.example.lan")).unwrap();
+        }
+        let all = setup_endpoints(&fleet);
+        assert_eq!(all.len(), SETUP_ENDPOINTS_MAX);
+        assert!(!all.iter().any(|u| u.contains("pool.example.lan:3460")));
     }
 
     #[test]

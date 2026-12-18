@@ -646,6 +646,10 @@ pub struct JudgeVerdict {
 pub struct CompareVerdict {
     pub matched: bool,
     pub reason: String,
+    /// What kind of decision the owner's own answer made: one of the always-ask types, or
+    /// `none`. Absent from an older agent: not known, and then never counted toward a raise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_ask_type: Option<AskType>,
 }
 
 /// The assistant's summary in a [`Snapshot`], for views and the status line.

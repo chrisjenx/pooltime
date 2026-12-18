@@ -939,7 +939,15 @@ fn setup_writes_env_keeping_other_settings_and_never_prints_the_token() {
         std::fs::read_to_string(cfg.join("settings.json")).unwrap(),
         text
     );
-    assert!(!home.join("fleet").exists());
+    // The fleet dir holds only the endpoint it pointed at (so the profile counts as pooled),
+    // never the token.
+    let names: Vec<String> = std::fs::read_dir(home.join("fleet"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["setup-endpoints.json"]);
+    let recorded = std::fs::read_to_string(home.join("fleet/setup-endpoints.json")).unwrap();
+    assert!(recorded.contains("http://127.0.0.1:9") && !recorded.contains("sekrit-token"));
 }
 
 #[tokio::test]

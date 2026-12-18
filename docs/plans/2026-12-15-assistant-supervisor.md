@@ -586,10 +586,12 @@ Every table has a `profile` column (settings key on it, figures filter by it). U
 created with `CREATE TABLE IF NOT EXISTS` on the same `fleet.db`, through the store's own `rusqlite::Connection`
 behind a `Mutex`, matching `FleetAuth`'s settings (WAL, busy timeout). Vectors are stored as JSON text.
 `Figures` rules:
-- `shadow_matched` / `shadow_differed` count `Matched` / `Differed` outcomes; `differed_always_ask` counts the
-  differed ones where `always_ask` is set.
+- `shadow_matched` / `shadow_differed` count `Matched` / `Differed` outcomes of would-replies only;
+  `differed_always_ask` counts the differed ones `safe` would have sent too whose owner answer was of an
+  always-ask type, and `safe_always_ask` those of any outcome (either blocks the raise to `safe`).
 - `sent` counts `Handled` + `Guessed` items.
-- `kept` counts sent items whose outcome is `Kept`, or that have no outcome and are more than 24 h old.
+- `kept` counts sent items whose outcome is `Kept` (confirmed by the owner with `k`); a sent item with no
+  outcome is `unreviewed`, however old, and counts toward nothing.
 - `undone` and `wrong` count those outcomes.
 
 - [ ] **Step 4: Run the tests again; they pass**
