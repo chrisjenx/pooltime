@@ -560,16 +560,17 @@ class SessionDetailViewModel(
         // Uploads are sent as paths: none may be going or failed (the screen disables Send and says why).
         if (sendBlockedBy(attachmentsOf(l.images, l.files, liveUploads.value)) != null) return
         val text = expandTokens(l.reply, l.files).trim()
-        // The draft goes only once the server took the reply; a failed send keeps it. No "sent"
-        // note: the reply shows in the conversation at once (pending until the transcript has it,
-        // queued while Claude works). Errors still do.
+        // One place at a time: while it is sending the reply stays in the composer; once the
+        // server took it, it leaves the composer and shows in the conversation (pending until the
+        // transcript has it, queued while Claude works). A failed send keeps the draft. No "sent"
+        // note; errors still say so.
         val t = transcript.value
         // An answer to a question or plan becomes its tool result, not a message: nothing to wait for.
+        // What the transcript shows now, so only a row arriving after it counts as this reply.
         val awaited = if (t.question == null && t.plan == null) pendingReply(++pendingIds, text, l.images.size, nowMs(), t.items.filterNot { it is Item.UserText && it.pending }) else null
-        // It shows at once; a failed send takes it back (the draft stays).
-        awaited?.let { p -> pending.update { it + p } }
         val sentIds = l.images.mapTo(HashSet()) { it.id } + l.files.map { it.id }
         act(null, after = {
+            awaited?.let { p -> pending.update { it + p } }
             // Only what was sent goes: text typed and attachments added while it went stay.
             val now = local.value
             val rest = when {
@@ -587,7 +588,7 @@ class SessionDetailViewModel(
                 local.update { it.copy(reply = rest, selStart = rest.length, selEnd = rest.length, images = images, files = files, replyEdit = it.replyEdit + 1) }
                 saveDraft()
             }
-        }, failed = { awaited?.let { p -> pending.update { cur -> cur.filterNot { it.id == p.id } } } }) {
+        }) {
             repo.reply(currentId, text, l.images)
         }
     }

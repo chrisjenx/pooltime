@@ -580,8 +580,16 @@ fn queued_entry(row: &Value, offset: u64, agent_id: Option<&str>) -> Option<Tran
     }
     let blocks = match att.get("prompt")? {
         Value::String(s) if !s.trim().is_empty() => {
-            let (text, truncated) = clean_text(s, MAX_TEXT);
-            vec![Block::Text { text, truncated }]
+            // A pasted image waits in the queue as its `[Image: source: <path>]` text: shown as
+            // the image it is, not the path.
+            let (s, images) = split_image_sources(s);
+            let mut blocks = Vec::new();
+            if !s.trim().is_empty() {
+                let (text, truncated) = clean_text(&s, MAX_TEXT);
+                blocks.push(Block::Text { text, truncated });
+            }
+            blocks.extend(images);
+            blocks
         }
         parts @ Value::Array(_) => blocks_of(row, parts),
         _ => Vec::new(),
@@ -595,6 +603,39 @@ fn queued_entry(row: &Value, offset: u64, agent_id: Option<&str>) -> Option<Tran
         queued: true,
         ..base_entry(row, offset, agent_id, "user")
     })
+}
+
+const IMAGE_SOURCE: &str = "[Image: source: ";
+
+/// `text` without its `[Image: source: <path>]` tags (Claude Code's text for a pasted image, and
+/// what the agent appends for one sent from the phone), and an image block for each.
+fn split_image_sources(text: &str) -> (String, Vec<Block>) {
+    let mut rest = text;
+    let mut out = String::new();
+    let mut images = Vec::new();
+    while let Some(start) = rest.find(IMAGE_SOURCE) {
+        let after = &rest[start + IMAGE_SOURCE.len()..];
+        let Some(end) = after.find(']') else { break };
+        out.push_str(rest[..start].trim_end_matches([' ', '\t']));
+        let path = &after[..end];
+        let ext = path
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let media_type = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => "",
+        };
+        images.push(Block::Image {
+            media_type: media_type.to_owned(),
+        });
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    (out, images)
 }
 
 /// A compaction: Claude Code's `system` row of subtype `compact_boundary`, with what its
@@ -1142,6 +1183,23 @@ mod tests {
             let line = json!({"type": "attachment", "uuid": "x", "attachment": att}).to_string();
             assert!(entry(&line, 0, None).is_some_and(|e| e.queued), "{line}");
         }
+        // An image sent from the phone waits in the queue as its path: an image, not the path.
+        let att = json!({"type": "queued_command", "commandMode": "prompt",
+            "prompt": "[Image #1] look [Image: source: /tmp/pooltime-images/ab-1.jpg] [Image: source: /tmp/pooltime-images/ab-2.PNG]"});
+        let line = json!({"type": "attachment", "uuid": "x", "attachment": att}).to_string();
+        let e = entry(&line, 0, None).unwrap();
+        assert!(matches!(
+            &e.blocks[..],
+            [Block::Text { text, .. }, Block::Image { media_type: a }, Block::Image { media_type: b }]
+                if text == "[Image #1] look" && a == "image/jpeg" && b == "image/png"
+        ));
+        let att = json!({"type": "queued_command", "commandMode": "prompt",
+            "prompt": "[Image: source: /tmp/pooltime-images/ab-1.webp]"});
+        let line = json!({"type": "attachment", "uuid": "x", "attachment": att}).to_string();
+        let e = entry(&line, 0, None).unwrap();
+        assert!(
+            matches!(&e.blocks[..], [Block::Image { media_type }] if media_type == "image/webp")
+        );
         // An ordinary prompt is not marked.
         let plain = entry(&rows[0].to_string(), 0, None).unwrap();
         assert!(!serde_json::to_value(&plain)

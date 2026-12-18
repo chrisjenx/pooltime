@@ -12,7 +12,8 @@ data class PendingReply(val id: Long, val text: String, val images: Int, val sen
 private fun norm(text: String): String =
     text.replace(IMAGE_TAG, " ").trim().split(WHITESPACE).filter { it.isNotEmpty() }.joinToString(" ")
 
-private val IMAGE_TAG = Regex("""\[Image #\d+]""")
+/** `[Image #n]`, and the `[Image: source: <path>]` an older agent left in a queued message's text. */
+private val IMAGE_TAG = Regex("""\[Image(?: #\d+|: source: [^\]]*)]""")
 private val WHITESPACE = Regex("""\s+""")
 
 /** The user rows of [items] that say [text]. */
