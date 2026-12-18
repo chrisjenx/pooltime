@@ -1098,14 +1098,14 @@ mod tests {
         let mut cfg = Config::default();
         cfg.fleet
             .weights
-            .insert("haynet-app".into(), ProjectWeight::parse("heavy").unwrap());
+            .insert("mobile-app".into(), ProjectWeight::parse("heavy").unwrap());
         cfg.fleet
             .weights
             .insert("acme/odd".into(), ProjectWeight::checked(1.5).unwrap());
         cfg.save(&p).unwrap();
         let text = std::fs::read_to_string(&p.config).unwrap();
         assert!(text.contains("[fleet.weights]"), "{text}");
-        assert!(text.contains("haynet-app = \"heavy\""), "{text}");
+        assert!(text.contains("mobile-app = \"heavy\""), "{text}");
         assert!(text.contains("\"acme/odd\" = 1.5"), "{text}");
         assert_eq!(
             Config::load_file(&p).unwrap().fleet.weights,

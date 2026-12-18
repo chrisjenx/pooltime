@@ -145,7 +145,7 @@ pooltime agent set --repo app=/Users/me/git/app --repo-root /Users/me/git --ssh 
   ones while a mini has room (its derived capacity is halved: 5 on a 16-core 128 GB laptop). In
   Ansible: `pooltime_role` and `pooltime_capacity`. See
   [Placement](fleet.md#placement-and-resources), and set the projects' weights on the server
-  (`pooltime server weights --set haynet-app=heavy`).
+  (`pooltime server weights --set mobile-app=heavy`).
 - `--ssh` is how a view reaches this mini for `claude attach`. Check it from your workstation:
   `ssh me@mini-1.example.lan true`.
 - `--claude-config-dir DIR` when Claude Code here does not use `~/.claude` (see

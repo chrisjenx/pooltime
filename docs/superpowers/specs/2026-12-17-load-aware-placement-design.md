@@ -7,8 +7,8 @@ one laptop runs ~28 sessions, 13 working, at a load average of ~185 on 16 cores.
 more disk or a queue: it is **never putting more work on a machine than its CPU and memory can
 carry**, and sending each new session where it fits best.
 
-Sessions differ a lot in cost. A haynet-app session (KMP: Gradle and Kotlin daemons, Android
-emulator, iOS simulators, Xcode) is far heavier than an rv-routing or pooltime session (cargo).
+Sessions differ a lot in cost. A mobile-app session (KMP: Gradle and Kotlin daemons, Android
+emulator, iOS simulators, Xcode) is far heavier than an route-planner or pooltime session (cargo).
 The laptop should take short, light sessions; long compute-heavy ones belong on the minis.
 
 ## Goals
@@ -45,7 +45,7 @@ The laptop should take short, light sessions; long compute-heavy ones belong on 
   summed weights. Predictable, but blind to a machine that is struggling right now, and the
   weights go stale.
 - **B. Measured per-session cost.** Automatic, but per-session attribution is unreliable (shared
-  build daemons), which is exactly what makes haynet-app heavy.
+  build daemons), which is exactly what makes mobile-app heavy.
 - **C. Weights to predict, live machine load to decide, suggestions to keep weights honest.**
   **Chosen by the owner.**
 
@@ -55,8 +55,8 @@ The laptop should take short, light sessions; long compute-heavy ones belong on 
 
 - Server config gets project weights, matched by repo name or GitHub project (the same keys
   placement already uses): `heavy` = 3, `medium` = 2, `light` = 1 (also a number). A project
-  without one is `medium`. Defaults shipped empty; the owner's starting values: haynet-app heavy,
-  rv-routing medium, pooltime light.
+  without one is `medium`. Defaults shipped empty; the owner's starting values: mobile-app heavy,
+  route-planner medium, pooltime light.
 - Each agent gets a **role**: `heavy` (minis, the default) or `light` (the laptop). Set with
   `pooltime agent set --role light`, reported in `MachineReport`.
 - Each agent's **capacity** in weight units: `pooltime agent set --capacity N`; otherwise derived

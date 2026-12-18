@@ -1408,12 +1408,12 @@ server's `config.toml`, by repo name or GitHub project:
 
 ```toml
 [fleet.weights]
-"haynet-app" = "heavy"            # 3
-"acme/rv-routing" = "medium"      # 2 (a project without a weight is medium)
+"mobile-app" = "heavy"            # 3
+"acme/route-planner" = "medium"      # 2 (a project without a weight is medium)
 pooltime = "light"                # 1; a number (above 0, at most 10) works too
 ```
 
-or with `pooltime server weights --set haynet-app=heavy` (`--clear NAME` removes one). A running
+or with `pooltime server weights --set mobile-app=heavy` (`--clear NAME` removes one). A running
 server reads the file again when it changes; no restart.
 
 **Machines.** Each agent reports a role (`agent set --role`, `heavy` unless set) and a capacity in

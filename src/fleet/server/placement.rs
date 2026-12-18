@@ -816,7 +816,7 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     fn machine(role: MachineRole, cap: u32, cores: u32, mem_gib: u64) -> MachineReport {
-        let mut r = report(&["haynet-app", "rv-routing", "pooltime"], &["dispatch"]);
+        let mut r = report(&["mobile-app", "route-planner", "pooltime"], &["dispatch"]);
         r.role = Some(role);
         r.capacity = Some(cap);
         r.load.cores = cores;
@@ -837,8 +837,8 @@ mod tests {
 
     fn owner_weights() -> Weights {
         Weights::from([
-            ("haynet-app".to_owned(), HEAVY),
-            ("rv-routing".to_owned(), MEDIUM),
+            ("mobile-app".to_owned(), HEAVY),
+            ("route-planner".to_owned(), MEDIUM),
             // By GitHub project, as `[fleet.weights]` may name it.
             ("acme/pooltime".to_owned(), LIGHT),
         ])
@@ -885,14 +885,14 @@ mod tests {
             cwd: cwd.into(),
             ..Default::default()
         };
-        assert_eq!(session_weight(&w, &r, &s("acme/haynet-app", "")), HEAVY);
+        assert_eq!(session_weight(&w, &r, &s("acme/mobile-app", "")), HEAVY);
         assert_eq!(
             session_weight(&w, &r, &s("acme/pooltime/web", "")),
             LIGHT,
             "a subfolder project counts as its repo"
         );
         assert_eq!(
-            session_weight(&w, &r, &s("", "/r/haynet-app/.claude/worktrees/x")),
+            session_weight(&w, &r, &s("", "/r/mobile-app/.claude/worktrees/x")),
             HEAVY,
             "by the repo whose folder holds the cwd"
         );
@@ -903,7 +903,7 @@ mod tests {
         );
         assert_eq!(session_weight(&w, &r, &s("", "/elsewhere")), MEDIUM);
         assert_eq!(
-            session_weight(&w, &r, &s("", "/r/haynet-application")),
+            session_weight(&w, &r, &s("", "/r/mobile-application")),
             MEDIUM
         );
     }
@@ -912,11 +912,11 @@ mod tests {
     fn heavy_work_goes_to_a_mini_while_one_has_room() {
         let idle_laptop = laptop();
         let mut a = mini();
-        run(&mut a, "haynet-app", 2);
+        run(&mut a, "mobile-app", 2);
         a.load.load1 = Some(6.0);
         let mut b = mini();
-        run(&mut b, "rv-routing", 1);
-        let p = fleet_pick(&idle_laptop, &a, &b, "haynet-app");
+        run(&mut b, "route-planner", 1);
+        let p = fleet_pick(&idle_laptop, &a, &b, "mobile-app");
         assert_eq!(p.machine, "mini-b");
         assert_eq!(p.rule, placement_rule::KEPT_OFF_LIGHT);
         assert_eq!((p.weight, p.busy, p.capacity), (HEAVY, 5.0, 12.0));
@@ -933,10 +933,10 @@ mod tests {
         // Both minis full: the laptop competes, with a penalty, and wins only while it is the
         // least bad.
         let mut a = mini();
-        run(&mut a, "haynet-app", 4);
+        run(&mut a, "mobile-app", 4);
         let mut b = mini();
-        run(&mut b, "haynet-app", 4);
-        let p = fleet_pick(&idle_laptop, &a, &b, "haynet-app");
+        run(&mut b, "mobile-app", 4);
+        let p = fleet_pick(&idle_laptop, &a, &b, "mobile-app");
         assert_eq!(p.machine, "laptop");
         assert_eq!(p.rule, placement_rule::LEAST_LOADED);
     }
@@ -970,23 +970,23 @@ mod tests {
         let mut l = laptop();
         l.load.load1 = Some(8.0);
         let mut a = mini();
-        run(&mut a, "rv-routing", 2);
+        run(&mut a, "route-planner", 2);
         let mut b = mini();
-        run(&mut b, "rv-routing", 1);
+        run(&mut b, "route-planner", 1);
         b.load.load1 = Some(2.0);
-        let p = fleet_pick(&l, &a, &b, "rv-routing");
+        let p = fleet_pick(&l, &a, &b, "route-planner");
         // laptop: 4/5 + 8/16; mini-a: 6/12; mini-b: 4/12 + 2/18 (all + 0.4 memory).
         assert_eq!(p.machine, "mini-b");
         assert_eq!(p.rule, placement_rule::LEAST_LOADED);
         assert_eq!(p.weight, MEDIUM);
         let idle = laptop();
-        let p = fleet_pick(&idle, &mini(), &mini(), "rv-routing");
+        let p = fleet_pick(&idle, &mini(), &mini(), "route-planner");
         assert_eq!(p.machine, "mini-a", "idle everywhere: the bigger capacity");
         let mut a = mini();
         a.load.load1 = Some(18.0);
         let mut b = mini();
         b.load.load1 = Some(18.0);
-        let p = fleet_pick(&idle, &a, &b, "rv-routing");
+        let p = fleet_pick(&idle, &a, &b, "route-planner");
         assert_eq!(
             p.machine, "laptop",
             "an idle laptop takes medium work from loaded minis"
@@ -999,9 +999,9 @@ mod tests {
         let mut a = mini();
         a.load.mem_pressure = Some(true);
         let mut b = mini();
-        run(&mut b, "rv-routing", 3);
+        run(&mut b, "route-planner", 3);
         b.load.load1 = Some(9.0);
-        let p = fleet_pick(&l, &a, &b, "haynet-app");
+        let p = fleet_pick(&l, &a, &b, "mobile-app");
         assert_eq!(p.machine, "mini-b", "the idle mini is short of memory");
         assert!(p.warning.is_none());
 
@@ -1010,7 +1010,7 @@ mod tests {
         let mut b = mini();
         b.load.mem_pressure = Some(true);
         b.load.load1 = Some(9.0);
-        let p = fleet_pick(&l, &a, &b, "rv-routing");
+        let p = fleet_pick(&l, &a, &b, "route-planner");
         assert_eq!(p.machine, "mini-a");
         assert_eq!(p.rule, placement_rule::ALL_UNDER_PRESSURE);
         assert!(p.mem_pressure);
@@ -1025,15 +1025,15 @@ mod tests {
     #[test]
     fn all_busy_means_the_least_bad_machine_with_a_warning() {
         let mut l = laptop();
-        run(&mut l, "rv-routing", 3);
+        run(&mut l, "route-planner", 3);
         l.load.load1 = Some(16.0);
         let mut a = mini();
-        run(&mut a, "haynet-app", 4);
+        run(&mut a, "mobile-app", 4);
         a.load.load1 = Some(20.0);
         let mut b = mini();
-        run(&mut b, "haynet-app", 4);
+        run(&mut b, "mobile-app", 4);
         b.load.load1 = Some(12.0);
-        let p = fleet_pick(&l, &a, &b, "rv-routing");
+        let p = fleet_pick(&l, &a, &b, "route-planner");
         assert_eq!(p.machine, "mini-b");
         assert_eq!(p.rule, placement_rule::ALL_BUSY);
         assert_eq!(p.busy, 14.0);
@@ -1053,7 +1053,7 @@ mod tests {
                 ("mini-a", &a, true),
                 ("mini-b", &b, true),
             ],
-            "haynet-app",
+            "mobile-app",
             Some("laptop"),
             0,
             &owner_weights(),
@@ -1064,11 +1064,11 @@ mod tests {
         assert!(p.warning.is_none(), "it has room");
 
         let mut full = laptop();
-        run(&mut full, "haynet-app", 2);
+        run(&mut full, "mobile-app", 2);
         full.load.mem_pressure = Some(true);
         let p = place(
             &[("laptop", &full, true), ("mini-a", &a, true)],
-            "haynet-app",
+            "mobile-app",
             Some("laptop"),
             0,
             &owner_weights(),
@@ -1102,7 +1102,7 @@ mod tests {
             let p = choose(
                 &c,
                 &Request {
-                    repo: "haynet-app",
+                    repo: "mobile-app",
                     requested: None,
                     weights: &owner_weights(),
                     round_robin: rr * 7,
@@ -1126,8 +1126,8 @@ mod tests {
         let mut a = mini();
         a.load.swap_used_mb = Some(4096.0);
         let mut b = mini();
-        run(&mut b, "rv-routing", 2);
-        let p = fleet_pick(&l, &a, &b, "haynet-app");
+        run(&mut b, "route-planner", 2);
+        let p = fleet_pick(&l, &a, &b, "mobile-app");
         // mini-a: 3/12 + 0.4 + 0.25 swap; mini-b: 7/12 + 0.4.
         assert_eq!(p.machine, "mini-a", "swap is a small term, not a skip");
         assert!(p.summary.contains("swap 4.0 GB"), "{}", p.summary);
@@ -1136,14 +1136,14 @@ mod tests {
 
     #[test]
     fn an_old_agent_is_a_heavy_machine_with_max_sessions_as_capacity() {
-        let mut old = report(&["haynet-app"], &["dispatch"]);
+        let mut old = report(&["mobile-app"], &["dispatch"]);
         old.max_sessions = Some(8);
         assert_eq!(role(&old), MachineRole::Heavy);
         assert_eq!(capacity(&old), 8.0);
         let l = laptop();
         let p = place(
             &[("laptop", &l, true), ("old", &old, true)],
-            "haynet-app",
+            "mobile-app",
             None,
             0,
             &owner_weights(),
