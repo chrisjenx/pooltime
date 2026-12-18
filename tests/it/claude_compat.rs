@@ -147,6 +147,12 @@ async fn real_claude_code_matches_what_the_agent_reads() {
     .await;
     assert!(!row.degraded, "state.json no longer parses: {row:?}");
     assert!(row.created_at.is_some(), "no createdAt: {row:?}");
+    // A default colour (pooltime's `[colors]`) is written where `/color` keeps it; the session
+    // keeps it through a stop, a restart and a turn, and agent view tints the name with it.
+    assert!(
+        pooltime::fleet::claude::jobfiles::set_color_if_unset(&config, &d.job_id, "green")
+            .expect("set the colour")
+    );
     let auth = fake.requests_to("/v1/messages")[0]
         .header("authorization")
         .map(str::to_owned);
@@ -178,6 +184,17 @@ async fn real_claude_code_matches_what_the_agent_reads() {
     })
     .await;
     eprintln!("reply woke a stopped session in {:?}", t0.elapsed());
+    let row = until("the answered reply's row", async || {
+        let rows = cli.list().await.ok()?;
+        rows.into_iter()
+            .find(|s| s.session_id == d.session_id && s.status == Some(SessionStatus::Idle))
+    })
+    .await;
+    assert_eq!(
+        row.color.as_deref(),
+        Some("green"),
+        "the session dropped the colour pooltime set: {row:?}"
+    );
 
     attach_leaves_on_left_arrow(&config, &repo, &d.job_id);
     agent_view_shows_what_the_view_mirrors(&config, &repo);
@@ -401,6 +418,20 @@ fn agent_view_shows_what_the_view_mirrors(config: &Path, repo: &Path) {
         text.contains("compat"),
         "the session is not listed:\n{text}"
     );
+    // The name is tinted with the colour set in state.json (a background behind it).
+    let tinted = {
+        let p = t.screen.lock().unwrap();
+        let s = p.screen();
+        let (rows, cols): (u16, u16) = (s.size().0.into(), s.size().1.into());
+        (0..rows).any(|r| {
+            let line: Vec<_> = (0..cols).filter_map(|c| s.cell(r, c)).collect();
+            line.windows(6).any(|w| {
+                w.iter().map(|c| c.contents()).collect::<String>() == "compat"
+                    && w.iter().all(|c| c.bgcolor() != vt100::Color::Default)
+            })
+        })
+    };
+    assert!(tinted, "the session's name is not tinted:\n{text}");
     t.close();
 }
 
