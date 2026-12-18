@@ -103,7 +103,12 @@ add `-k --pinnedpubkey sha256//…`, the server key's hash; the `|| echo` makes 
 with a reason instead of running nothing). The link is the secret, so it is printed with a leading
 space that keeps it out of shell history where the shell ignores such lines. The options `--role`, `--capacity`,
 `--repo NAME=GIT_URL`, `--profile DIR`, `--gui` and `--ssh` go into the script (without `--ssh`
-views attach with the machine's own `user@hostname`, and `add-machine` warns). Only an unused,
+views attach with the machine's own `user@hostname`, and `add-machine` warns). On a machine that
+isn't `--role light` the script also turns [config sync through the fleet server](#through-the-fleet-server)
+on as a joining machine and has the server's [secrets](#secrets-for-mcp-servers) put into the
+profile it set up; `--no-share` and `--no-secrets` leave either off, and `add-machine` says which
+the script will do. Each is decided once per machine: running the script again never turns on
+what was left off then or turned off since (`agent share --off`). Only an unused,
 unexpired machine code opens that URL; fetching does not use it up, and anything else gets a bare 404.
 `DELETE` on `/fleet/v1/join/<secret>` drops an unused machine code by its secret (the script does
 that when its machine has joined already under that name).
@@ -157,7 +162,8 @@ pooltime agent run
 
 `agent join` checks the server certificate against the fingerprint in the code and saves it; after
 that the agent trusts only that certificate. On a terminal it also asks whether to share Claude Code
-files (see [Shared Claude files](#shared-claude-files)). `--code-file FILE` reads the code from a
+files (see [Shared Claude files](#shared-claude-files)); the one-line setup script turns sharing
+through the server on by itself. `--code-file FILE` reads the code from a
 file instead, and `--code-file -` from stdin, so it stays out of the process list and shell history.
 
 `pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts.
@@ -186,7 +192,11 @@ profile the agent serves: it sets `projects[<path>].hasTrustDialogAccepted` in t
 that `claude` resolves (a bare `claude` gets a `!`: a service's `PATH` may lack `~/.local/bin`, so
 pin it with `pooltime agent set --claude "$(command -v claude)"`), each repo's folder and trust,
 inference from the default profile's `settings.json`, and that the default profile's id is one the
-other machines serve. It exits 1 on any `✗`. On a machine that runs only an agent, `pooltime
+other machines serve. On a machine that isn't `light` it warns when config sync is off or secrets
+go nowhere (or into another profile than the default); it says whether the
+[pool's MCP](#the-pools-mcp-server-on-every-machine) is set up here or why not, and names (never the
+values) the MCP servers [kept on this machine](#mcp-servers-kept-on-one-machine) because they hold a
+credential. It exits 1 on any `✗`. On a machine that runs only an agent, `pooltime
 doctor` skips the pool's checks.
 
 `pooltime agent run` runs in the foreground. It reports every 2 seconds when something changed,
@@ -1995,6 +2005,8 @@ that way.
   owner (the service user); run as another user it warns.
 - **Profiles.** A sign-in belongs to a profile id (`--profile`, default `claude-personal`; from a
   machine, its agent's default profile). Machines use the ones of their default profile.
+- **One repo.** `--repo` binds a sign-in to one repo, for a server whose account is per project
+  (a Sentry or Linear workspace per client): see [Per-repo sign-ins](#per-repo-sign-ins).
 - The broker's connections ignore `HTTP(S)_PROXY`, so the address checks above are the ones that
   apply.
 
@@ -2073,6 +2085,92 @@ pooltime agent mcp list                   # the brokered servers and whether thi
   The server sees every tool call and result that passes through it.
 - `pooltime server revoke NAME` cuts that machine off at once (its token fails at the proxy).
 
+#### Per-repo sign-ins
+
+Some servers are signed in per project: each client's repo talks to its own Sentry organisation.
+Bind a sign-in to a repo and only that repo's checkouts get it:
+
+```sh
+pooltime server mcp login sentry --url https://mcp.sentry.dev/mcp --repo git@github.com:acme/app.git
+pooltime server mcp login sentry --url https://mcp.sentry.dev/mcp --repo git__github.com__acme__other
+pooltime server mcp logout sentry --repo git__github.com__acme__app
+```
+
+- `--repo` takes the repo's remote URL (any spelling: `git@host:owner/repo.git`,
+  `https://host/owner/repo`) or the key config sync uses for it (`git__<host>__<owner>__<repo>`,
+  printed by `login`; `path__<dir>` for a folder with no origin). One name can have a user-wide
+  sign-in and any number of per-repo ones; each is its own grant with its own tokens.
+  `pooltime agent mcp login NAME --repo …` signs a machine's one in again, as above.
+- **On each machine** the agent finds that repo among its checkouts (the same matching as
+  [project memory](#through-the-fleet-server): its repos, its repo roots' folders, by origin URL)
+  and writes the entry into the profile's `.claude.json` under `projects[<key>].mcpServers`,
+  Claude Code's *local* scope, which outranks project (`.mcp.json`) and user scope for the same
+  name. Claude Code keys (and trusts) a git checkout's local scope by its main worktree's root
+  only: a session in a linked worktree or a subfolder uses that key too, and a key for the
+  worktree's or subfolder's own path is never read. So the entry goes into that one key, as a
+  physical path (symlinks resolved, case as on disk). Outside git the key is the session's
+  folder exactly, so a sign-in bound to a plain folder (`path__…`) also goes into the folders
+  below it Claude Code already knows, except those in a git repo of their own; one bound to the
+  repo roots folder itself (`path__.`) only into that folder. Where two plain-folder sign-ins of
+  one name reach a folder, the one bound deepest wins. The URL is
+  `/fleet/v1/mcp/<profile>/<name>/repo/<key>`.
+- Everything about the user-wide entries holds per checkout: what it held before is given back,
+  an edit by hand releases the name there, a `.claude.json` that doesn't parse skips the pass, and
+  a project Claude Code forgot is forgotten. A `projects` entry (or its `mcpServers`) the agent had
+  to make, for a checkout Claude Code hasn't opened yet, goes again with the last entry. Claude
+  Code lists a local-scope server in a folder whose trust prompt nobody accepted, but never runs
+  its `headersHelper` there: trust the repo (`pooltime agent trust`).
+- The upstream URL is denied in `settings.json` as for user-wide entries, which applies to the
+  whole machine: a `.mcp.json` in another repo naming the same URL is dropped without a word
+  (Claude Code checks the deny list before loading any server, from every scope), while a
+  local-scope entry of the same name at another URL connects. `pooltime agent doctor` names the
+  `.mcp.json` servers of this machine's repos that the deny drops. Give that repo its own
+  sign-in, or don't broker that server.
+- Per-repo entries are machine-local: config sync never shares a repo's `.claude.json` entries.
+  Agents older than this release don't ask for per-repo sign-ins, so they never get one.
+
+#### The pool's MCP server on every machine
+
+The pooltime MCP server (pool health, usage, errors) answers on the pool's loopback port only. A
+fleet server running inside `pooltime serve` passes it on to machines at `/fleet/v1/pool-mcp`
+(machine tokens only), and every machine without a pool of its own gets a user-scope `pooltime`
+entry pointing there, with the same `headersHelper` as brokered servers:
+
+```json
+"pooltime": {
+  "type": "http",
+  "url": "https://fleet.example.com/fleet/v1/pool-mcp",
+  "headersHelper": "'/opt/homebrew/bin/pooltime' agent mcp header --fleet-dir '<home>/.pooltime/fleet'"
+}
+```
+
+- A machine whose `.claude.json` already has a `pooltime` entry (its own pool's, from
+  `pooltime connect`) keeps it; an entry you edit is let go, as for brokered servers. It follows
+  `pooltime agent mcp use` (`--skip pooltime` keeps it off) and is taken out like the others.
+- It is off, with the reason in `agent mcp list` and `agent doctor`, when the fleet server runs
+  no pool (a standalone `pooltime server run`), when it is turned off there
+  (`[fleet] pool_mcp = false` in the pool's `config.toml`), or when the fleet server is pinned
+  (Claude Code needs system trust, as above).
+- **Which tools.** Machines get the read-only tools by default (`[fleet] pool_mcp = "read"`):
+  `pool_health`, `pool_usage`, `usage_by_project`, `recent_errors`, `explain_request` and
+  `explain_routing`. `pool_mcp = "full"` adds `set_weight`, which steers the pool's routing for
+  everyone. `start_relogin` is never offered: its sign-in comes back to the pool host's
+  loopback, which no other machine's browser reaches. The fleet server filters `tools/list` and
+  refuses any other `tools/call`; a tool added to the pool later stays off until it is allowed.
+- The read tools show the whole pool: `usage_by_project` and `recent_errors` include every
+  machine's projects and failed requests. That is the owner's own fleet; set `pool_mcp = false`
+  where machines shouldn't see each other's.
+
+#### MCP servers kept on one machine
+
+A user-scope MCP server whose entry holds a literal credential (see
+[Through the fleet server](#through-the-fleet-server)) stays on its machine.
+`pooltime agent mcp list` and `agent doctor` name them (only the name) with the fix: write the
+value as `${VAR}` in the entry and set it once with `pooltime server secret set VAR` on the fleet
+server; then the entry is shared like any other. Project (local-scope) entries with a credential
+are named too, with their project, but get no fix: config sync doesn't share a project's local
+scope.
+
 #### Signing each machine in
 
 Sign each machine in once. Claude Code keeps the tokens with its own login: in
@@ -2092,7 +2190,8 @@ load) back at the prompt. Repeat for each server (`slack`, `sentry`), or use `/m
 (`claude mcp add --callback-port 8080`), forward it instead: `ssh -L 8080:127.0.0.1:8080 -t …` and
 the browser's redirect reaches the machine. `claude mcp list` there shows each server's state.
 
-The pooltime MCP server answers on loopback only, so other machines don't get it.
+The pooltime MCP server answers on loopback only; other machines reach it through the fleet
+server ([above](#the-pools-mcp-server-on-every-machine)).
 
 ### Through a shared folder
 

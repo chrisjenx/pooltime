@@ -796,13 +796,28 @@ pub struct McpBrokered {
     /// Why the last refresh failed (an OAuth error code or a transport error; never a body).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The repo this sign-in is bound to (config sync's repo key, `git__host__owner__repo`):
+    /// machines write it into that repo's local scope only. `None`: every repo's (user scope).
+    /// Listed only to a client that asks with `?repos=1`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpBrokerList {
     pub servers: Vec<McpBrokered>,
+    /// The server proxies the pool's own MCP (`pool_health`, `pool_usage`, …) to machines at
+    /// [`POOL_MCP_PATH`]: it runs inside the pool. `false` from an older server too.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pool_mcp: bool,
+    /// Why it doesn't, when it doesn't (for `pooltime agent doctor`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_mcp_off: Option<String>,
 }
+
+/// Where the fleet server proxies the pool's MCP for machines (machine tokens only).
+pub const POOL_MCP_PATH: &str = "/fleet/v1/pool-mcp";
 
 /// `POST /fleet/v1/mcp-broker/{profile}/{name}/login`: start a sign-in. The client secret (for
 /// a server without dynamic registration) is a credential: never logged.
@@ -816,6 +831,9 @@ pub struct McpLoginRequest {
     pub client_secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// Bind the sign-in to this repo (its config sync key): machines use it in that repo only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 impl std::fmt::Debug for McpLoginRequest {
@@ -825,6 +843,7 @@ impl std::fmt::Debug for McpLoginRequest {
             .field("client_id", &self.client_id)
             .field("client_secret", &self.client_secret.as_ref().map(|_| "…"))
             .field("scope", &self.scope)
+            .field("repo", &self.repo)
             .finish()
     }
 }

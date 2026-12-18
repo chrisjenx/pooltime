@@ -3,6 +3,10 @@
 //! - `/fleet/v1/mcp/{profile}/{name}` (any method): the streamable-HTTP proxy Claude Code talks
 //!   to. Machine tokens only; no protocol header (Claude Code sends none). The caller's
 //!   `Authorization` is dropped and the broker's own access token sent upstream.
+//!   `/fleet/v1/mcp/{profile}/{name}/repo/{repo}` is the same for a sign-in bound to one repo.
+//! - `/fleet/v1/pool-mcp`: the pool's own MCP (`pool_health`, …), when this server runs inside
+//!   the pool, called in-process with the pool's MCP token. Machine tokens only, and only the
+//!   tools [`pool_tool_allowed`] lets through (`tools/list` filtered, `tools/call` refused).
 //! - `GET /fleet/v1/mcp-callback`: where the browser comes back after a sign-in (no token, no
 //!   protocol header: a browser). Takes only a `state` it issued, once.
 //! - `/fleet/v1/mcp-broker…`: list, start a sign-in, sign out (protocol header, machine or admin
@@ -22,7 +26,7 @@ use bytes::Bytes;
 use serde::Deserialize;
 
 use super::{authenticate, internal, json_body, ApiError, Shared};
-use crate::fleet::proto::{McpBrokerList, McpLoginAnswer, McpLoginRequest};
+use crate::fleet::proto::{McpBrokerList, McpLoginAnswer, McpLoginRequest, POOL_MCP_PATH};
 use crate::fleet::server::auth::{Principal, Role};
 use crate::fleet::server::mcp::{self, Broker, Callback, TokenError, CALLBACK_PATH};
 use crate::fleet::server::FleetState;
@@ -68,6 +72,14 @@ pub(super) fn open_routes() -> Router<Shared> {
             "/fleet/v1/mcp/{profile}/{name}",
             any(proxy).layer(axum::extract::DefaultBodyLimit::max(PROXY_LIMIT)),
         )
+        .route(
+            "/fleet/v1/mcp/{profile}/{name}/repo/{repo}",
+            any(proxy_repo).layer(axum::extract::DefaultBodyLimit::max(PROXY_LIMIT)),
+        )
+        .route(
+            POOL_MCP_PATH,
+            any(pool_mcp).layer(axum::extract::DefaultBodyLimit::max(PROXY_LIMIT)),
+        )
         .route(CALLBACK_PATH, get(callback))
 }
 
@@ -111,9 +123,22 @@ fn public_base(state: &FleetState) -> Result<String, ApiError> {
 #[derive(Deserialize)]
 struct ListQuery {
     profile: Option<String>,
+    /// `1`: repo-bound sign-ins too (an older agent, which doesn't ask, would write them for
+    /// every repo).
+    repos: Option<String>,
 }
 
-/// `GET /fleet/v1/mcp-broker[?profile=ID]`: the brokered servers and their state, no tokens.
+/// Whether machines can use the pool's MCP here, and why not.
+fn pool_mcp_state(state: &FleetState) -> (bool, Option<String>) {
+    match state.pool.get() {
+        None => (false, Some("the fleet server runs no pool (a standalone `pooltime server run`): run it inside the pool (`pooltime serve` with [fleet] enabled)".into())),
+        Some(p) if p.mcp_key.is_none() => (false, Some("turned off on the fleet server ([fleet] pool_mcp = false)".into())),
+        Some(_) => (true, None),
+    }
+}
+
+/// `GET /fleet/v1/mcp-broker[?profile=ID][&repos=1]`: the brokered servers and their state, no
+/// tokens, and whether the pool's MCP is offered.
 async fn list(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -121,11 +146,43 @@ async fn list(
 ) -> Result<Json<McpBrokerList>, ApiError> {
     authenticate(&state, &headers)?;
     let store = broker(&state)?.store.clone();
-    let servers = tokio::task::spawn_blocking(move || store.list(q.profile.as_deref()))
+    let repos = q.repos.as_deref() == Some("1");
+    let servers = tokio::task::spawn_blocking(move || store.list(q.profile.as_deref(), repos))
         .await
         .map_err(|e| internal(e.into()))?
         .map_err(internal)?;
-    Ok(Json(McpBrokerList { servers }))
+    let (pool_mcp, pool_mcp_off) = pool_mcp_state(&state);
+    Ok(Json(McpBrokerList {
+        servers,
+        pool_mcp,
+        pool_mcp_off,
+    }))
+}
+
+#[derive(Deserialize)]
+struct RepoQuery {
+    repo: Option<String>,
+}
+
+/// A repo key from a request: `""` for none, else a valid one.
+fn repo_of(repo: Option<&str>) -> Result<String, ApiError> {
+    match repo.filter(|r| !r.is_empty()) {
+        None => Ok(String::new()),
+        Some(r) if mcp::valid_repo_key(r) => Ok(r.to_owned()),
+        Some(_) => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "not a repo key (git__host__owner__repo)",
+        )),
+    }
+}
+
+/// ` (repo KEY)` for messages about a repo-bound sign-in.
+fn at_repo(repo: &str) -> String {
+    if repo.is_empty() {
+        String::new()
+    } else {
+        format!(" (repo {repo})")
+    }
 }
 
 /// `POST /fleet/v1/mcp-broker/{profile}/{name}/login`: discover, register and answer the link
@@ -139,10 +196,11 @@ async fn login(
     let p = machine_or_admin(&state, &headers)?;
     let b = broker(&state)?;
     let req: McpLoginRequest = json_body(&body, r#"{"url": "https://…"}"#)?;
+    let repo = repo_of(req.repo.as_deref())?;
     // Pointing a signed-in name at another server is an admin's call: a machine may only sign
     // the same server in again.
-    let (store, pr, n) = (b.store.clone(), profile.clone(), name.clone());
-    let existing = tokio::task::spawn_blocking(move || store.grant(&pr, &n))
+    let (store, pr, n, r) = (b.store.clone(), profile.clone(), name.clone(), repo.clone());
+    let existing = tokio::task::spawn_blocking(move || store.grant_at(&pr, &n, &r))
         .await
         .map_err(|e| internal(e.into()))?
         .map_err(internal)?;
@@ -150,9 +208,10 @@ async fn login(
     // may only sign an existing name in again at the same URL (after `needs_login`). A new name,
     // or another URL, takes an admin token or `pooltime server mcp login` on the server.
     if p.role != Role::Admin {
+        let at = at_repo(&repo);
         let refused = match &existing {
-            None => Some(format!("{name} isn't brokered yet: add it on the fleet server (pooltime server mcp login {name} --url URL) or with an admin token")),
-            Some(g) if !mcp::same_url(&g.url, &req.url) => Some(format!("{name} is signed in to another URL: only an admin (or pooltime server mcp login on the server) may change it")),
+            None => Some(format!("{name}{at} isn't brokered yet: add it on the fleet server (pooltime server mcp login {name} --url URL) or with an admin token")),
+            Some(g) if !mcp::same_url(&g.url, &req.url) => Some(format!("{name}{at} is signed in to another URL: only an admin (or pooltime server mcp login on the server) may change it")),
             Some(_) => None,
         };
         if let Some(why) = refused {
@@ -163,35 +222,37 @@ async fn login(
     let (authorize_url, expires_ms) = mcp::start_login(b, &profile, &name, &req, &redirect)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    tracing::info!(by = %p.name, profile = %profile, server = %name, "mcp broker: sign-in started");
+    tracing::info!(by = %p.name, profile = %profile, server = %name, repo = %repo, "mcp broker: sign-in started");
     Ok(Json(McpLoginAnswer {
         authorize_url,
         expires_ms,
     }))
 }
 
-/// `DELETE /fleet/v1/mcp-broker/{profile}/{name}`: forget the sign-in (admins only: otherwise a
-/// machine could sign a name out and in again at another URL). Machines take the broker's entry
-/// out within a minute.
+/// `DELETE /fleet/v1/mcp-broker/{profile}/{name}[?repo=KEY]`: forget the sign-in (admins only:
+/// otherwise a machine could sign a name out and in again at another URL). Machines take the
+/// broker's entry out within a minute.
 async fn logout(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path((profile, name)): Path<(String, String)>,
+    Query(q): Query<RepoQuery>,
 ) -> Result<StatusCode, ApiError> {
     let p = super::authorize(&state, &headers, Role::Admin)?;
+    let repo = repo_of(q.repo.as_deref())?;
     let store = broker(&state)?.store.clone();
-    let (pr, n) = (profile.clone(), name.clone());
-    let gone = tokio::task::spawn_blocking(move || store.remove(&pr, &n))
+    let (pr, n, r) = (profile.clone(), name.clone(), repo.clone());
+    let gone = tokio::task::spawn_blocking(move || store.remove_at(&pr, &n, &r))
         .await
         .map_err(|e| internal(e.into()))?
         .map_err(internal)?;
     if !gone {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
-            format!("no sign-in for {name} in {profile}"),
+            format!("no sign-in for {name}{} in {profile}", at_repo(&repo)),
         ));
     }
-    tracing::info!(by = %p.name, profile = %profile, server = %name, "mcp broker: signed out");
+    tracing::info!(by = %p.name, profile = %profile, server = %name, repo = %repo, "mcp broker: signed out");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -218,11 +279,16 @@ async fn callback(State(state): State<Shared>, Query(q): Query<CallbackQuery>) -
     };
     match mcp::finish_login(b, &st, q.code.as_deref(), q.error.as_deref()).await
     {
-        Callback::SignedIn { profile, name } => page(
+        Callback::SignedIn {
+            profile,
+            name,
+            repo,
+        } => page(
             StatusCode::OK,
             &format!(
-                "Signed in to {} for {}. Every machine using the broker has it within a minute; you can close this tab.",
+                "Signed in to {}{} for {}. Every machine using the broker has it within a minute; you can close this tab.",
                 escape(&name),
+                escape(&at_repo(&repo)),
                 escape(&profile)
             ),
         ),
@@ -262,8 +328,7 @@ fn escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// The proxy. A refused access token is refreshed once and the request sent again (its body
-/// is held for that: JSON-RPC messages are small).
+/// The proxy for a sign-in every repo uses.
 async fn proxy(
     State(state): State<Shared>,
     Path((profile, name)): Path<(String, String)>,
@@ -272,17 +337,62 @@ async fn proxy(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let p = authenticate(&state, &headers)?;
+    proxy_to(
+        state,
+        (profile, name, String::new()),
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+/// The proxy for a sign-in bound to one repo.
+async fn proxy_repo(
+    State(state): State<Shared>,
+    Path((profile, name, repo)): Path<(String, String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    // Checked after the token, so an unauthenticated caller learns nothing.
+    authenticate(&state, &headers)?;
+    if !mcp::valid_repo_key(&repo) {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "not a repo key"));
+    }
+    proxy_to(state, (profile, name, repo), method, uri, headers, body).await
+}
+
+/// A machine token, or why not.
+fn machine(state: &FleetState, headers: &HeaderMap, what: &str) -> Result<Principal, ApiError> {
+    let p = authenticate(state, headers)?;
     if p.role != Role::Machine {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "brokered MCP servers take machine tokens",
+            format!("{what} take machine tokens"),
         ));
     }
+    Ok(p)
+}
+
+/// The proxy. A refused access token is refreshed once and the request sent again (its body
+/// is held for that: JSON-RPC messages are small).
+async fn proxy_to(
+    state: Shared,
+    k: mcp::Key,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    machine(&state, &headers, "brokered MCP servers")?;
+    let (profile, name) = (k.0.clone(), k.1.clone());
     let b = broker(&state)?;
     let store = b.store.clone();
-    let (pr, n) = (profile.clone(), name.clone());
-    let url = tokio::task::spawn_blocking(move || store.grant(&pr, &n))
+    let kk = k.clone();
+    let url = tokio::task::spawn_blocking(move || store.grant_at(&kk.0, &kk.1, &kk.2))
         .await
         .map_err(|e| internal(e.into()))?
         .map_err(internal)?
@@ -290,7 +400,10 @@ async fn proxy(
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::NOT_FOUND,
-                format!("{name} is not signed in on the fleet server for {profile}"),
+                format!(
+                    "{name}{} is not signed in on the fleet server for {profile}",
+                    at_repo(&k.2)
+                ),
             )
         })?;
     let net = b.net_for(&url);
@@ -329,7 +442,7 @@ async fn proxy(
         }
     };
     let token = b
-        .access_token(&profile, &name, None)
+        .access_token_at(&k, None)
         .await
         .map_err(|e| token_error(&name, e))?;
     let mut resp = send(token.clone())
@@ -338,7 +451,7 @@ async fn proxy(
     if resp.status() == StatusCode::UNAUTHORIZED {
         drop(resp);
         let fresh = b
-            .access_token(&profile, &name, Some(&token))
+            .access_token_at(&k, Some(&token))
             .await
             .map_err(|e| token_error(&name, e))?;
         resp = send(fresh)
@@ -364,6 +477,145 @@ async fn proxy(
         .map_err(|e| internal(e.into()))
 }
 
+/// `/fleet/v1/pool-mcp`: a machine's call to the pool's own MCP, made in-process on the pool's
+/// router with its MCP token (never the management key) and the `Host` its guard expects. Only
+/// the MCP request headers go in and only the MCP response headers come back.
+/// The pool's read-only MCP tools: what machines reach by default (`[fleet] pool_mcp = "read"`).
+/// `usage_by_project` and `recent_errors` show every machine's projects and failed requests:
+/// fine within one owner's fleet, and documented.
+pub const POOL_MCP_READ: &[&str] = &[
+    "pool_health",
+    "pool_usage",
+    "usage_by_project",
+    "recent_errors",
+    "explain_request",
+    "explain_routing",
+];
+
+/// Whether machines may call the pool's MCP tool `name` (`full`: `[fleet] pool_mcp = "full"`).
+/// An allow-list, so a tool added later stays off until it is put here. `start_relogin` never:
+/// its sign-in comes back to the pool host's loopback, which no machine's browser reaches.
+pub fn pool_tool_allowed(name: &str, full: bool) -> bool {
+    POOL_MCP_READ.contains(&name) || (full && name == "set_weight")
+}
+
+/// A JSON-RPC error answer for a pool tool machines may not call.
+fn pool_tool_refused(id: serde_json::Value, name: &str) -> Response {
+    let message = if name == "start_relogin" {
+        format!("{name} isn't available through the fleet server: its sign-in comes back to the pool's own machine; run it there")
+    } else {
+        format!("{name} isn't available through the fleet server ([fleet] pool_mcp on the pool)")
+    };
+    Json(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": -32602, "message": message},
+    }))
+    .into_response()
+}
+
+/// `tools/list`'s answer with only the tools machines may call.
+fn filter_pool_tools(body: &[u8], full: bool) -> Option<Vec<u8>> {
+    let mut v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let tools = v.get_mut("result")?.get_mut("tools")?.as_array_mut()?;
+    tools.retain(|t| {
+        t.get("name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|n| pool_tool_allowed(n, full))
+    });
+    serde_json::to_vec(&v).ok()
+}
+
+/// The largest `tools/list` answer filtered (the pool's is a few KiB).
+const POOL_LIST_LIMIT: usize = 1 << 20;
+
+async fn pool_mcp(
+    State(state): State<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    machine(&state, &headers, "the pool's MCP")?;
+    let (ok, why) = pool_mcp_state(&state);
+    let pool = state.pool.get().filter(|_| ok).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("no pool MCP here: {}", why.unwrap_or_default()),
+        )
+    })?;
+    let key = pool.mcp_key.as_deref().unwrap_or_default();
+    // The pool's MCP is one JSON-RPC message per POST. The message as parsed here is what is
+    // passed on, so the pool sees the very tool name checked; anything that isn't one JSON
+    // object goes on unparsed for the pool to refuse.
+    let mut list = false;
+    let body = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(serde_json::Value::Object(m)) => {
+            let method = m.get("method").and_then(serde_json::Value::as_str);
+            if method == Some("tools/call") {
+                let name = m
+                    .get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if !pool_tool_allowed(name, pool.mcp_full) {
+                    let id = m.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    return Ok(pool_tool_refused(id, name));
+                }
+            }
+            list = method == Some("tools/list");
+            Bytes::from(serde_json::to_vec(&m).map_err(|e| internal(e.into()))?)
+        }
+        Ok(serde_json::Value::Array(_)) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "one JSON-RPC message per request",
+            ))
+        }
+        _ => body,
+    };
+    let bad = |_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "bad pool address or key");
+    let mut req = axum::http::Request::builder()
+        .method(method)
+        .uri("/mcp")
+        .header(
+            axum::http::header::HOST,
+            HeaderValue::from_str(&pool.host).map_err(bad)?,
+        )
+        .header(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {key}")).map_err(bad)?,
+        );
+    for h in FORWARD_REQUEST {
+        for v in headers.get_all(*h) {
+            req = req.header(*h, v);
+        }
+    }
+    let req = req.body(Body::from(body)).map_err(|e| internal(e.into()))?;
+    use tower::ServiceExt;
+    let resp = pool.router.clone().oneshot(req).await.into_response();
+    let mut out = Response::builder().status(resp.status());
+    for h in FORWARD_RESPONSE {
+        for v in resp.headers().get_all(*h) {
+            out = out.header(*h, v);
+        }
+    }
+    if list && resp.status() == StatusCode::OK {
+        let full = pool.mcp_full;
+        let bytes = axum::body::to_bytes(resp.into_body(), POOL_LIST_LIMIT)
+            .await
+            .map_err(|_| {
+                ApiError::new(StatusCode::BAD_GATEWAY, "the pool's tool list is too big")
+            })?;
+        let filtered = filter_pool_tools(&bytes, full).ok_or_else(|| {
+            ApiError::new(StatusCode::BAD_GATEWAY, "the pool's tool list didn't parse")
+        })?;
+        return out
+            .body(Body::from(filtered))
+            .map_err(|e| internal(e.into()));
+    }
+    out.body(resp.into_body()).map_err(|e| internal(e.into()))
+}
+
 fn token_error(name: &str, e: TokenError) -> ApiError {
     match e {
         TokenError::Unknown => ApiError::new(
@@ -384,4 +636,40 @@ fn token_error(name: &str, e: TokenError) -> ApiError {
 fn upstream_down(profile: &str, name: &str, why: &str) -> ApiError {
     tracing::warn!(profile = %profile, server = %name, error = %why, "mcp broker: upstream unreachable");
     ApiError::new(StatusCode::BAD_GATEWAY, format!("{name}: {why}"))
+}
+
+#[cfg(test)]
+mod pool_tool_tests {
+    use super::*;
+
+    #[test]
+    fn machines_get_the_read_only_tools_and_full_adds_only_set_weight() {
+        for t in POOL_MCP_READ {
+            assert!(pool_tool_allowed(t, false), "{t}");
+        }
+        assert!(!pool_tool_allowed("set_weight", false));
+        assert!(pool_tool_allowed("set_weight", true));
+        for full in [false, true] {
+            assert!(!pool_tool_allowed("start_relogin", full));
+            assert!(!pool_tool_allowed("a_tool_added_later", full));
+            assert!(!pool_tool_allowed("", full));
+        }
+        let list = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
+            {"name": "pool_health"}, {"name": "set_weight"}, {"name": "start_relogin"}, {"x": 1}
+        ]}});
+        let names = |full| {
+            let v: serde_json::Value = serde_json::from_slice(
+                &filter_pool_tools(list.to_string().as_bytes(), full).unwrap(),
+            )
+            .unwrap();
+            v["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(false), ["pool_health"]);
+        assert_eq!(names(true), ["pool_health", "set_weight"]);
+    }
 }

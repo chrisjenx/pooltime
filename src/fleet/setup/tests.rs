@@ -65,6 +65,19 @@ set)
     printf '# set %s\n' "$*" >> "$cfg.new"
     mv "$cfg.new" "$cfg"
     ;;
+share)
+    if [ "${1:-}" = --help ]; then
+        [ -f "$F/share" ] && echo "      --server  --join  --secrets-profile <ID>"
+        exit 0
+    fi
+    grep -q '^\[share\]' "$cfg" || printf '[share]\ndir = ""\nserver = false\nsecrets_profile = ""\n' >> "$cfg"
+    case "$*" in
+    "--server --join") sed 's/^server = false$/server = true/' "$cfg" > "$cfg.new" ;;
+    "--secrets-profile "*) sed "s/^secrets_profile = \"\"$/secrets_profile = \"$2\"/" "$cfg" > "$cfg.new" ;;
+    *) exit 2 ;;
+    esac
+    mv "$cfg.new" "$cfg"
+    ;;
 trust)
     [ -f "$F/trust" ] || exit 2
     [ "${1:-}" = --help ] && exit 0
@@ -494,9 +507,10 @@ fn the_script_starts_with_its_settings_quoted() {
         profile: Some("~/.claude-personal".into()),
         gui: true,
         ssh: Some("me@mini-1.example.lan".into()),
+        ..Default::default()
     };
     let s = script(NAME, "<join code>", &o, &Render::default(), None);
-    let head: Vec<&str> = s.lines().take(18).collect();
+    let head: Vec<&str> = s.lines().take(21).collect();
     assert_eq!(
         head.join("\n"),
         r#"#!/bin/sh
@@ -510,6 +524,9 @@ P_ROLE='heavy'
 P_CAPACITY='4'
 P_GUI='1'
 P_SSH='me@mini-1.example.lan'
+P_SHARE='1'
+P_SECRETS='claude-personal'
+P_OFF=''
 P_REPOS='app https://github.com/example/app.git
 web https://github.com/example/web.git'
 P_FORMULA='chrisjenx/tap/pooltime'
@@ -1120,4 +1137,192 @@ fn role_capacity_trust_inference_and_doctor_when_the_agent_has_them() {
     assert!(!out.contains("inference not configured"), "{out}");
     assert!(!out.contains("trust ~/git/app once"), "{out}");
     assert!(sb.has_flag("role"));
+}
+
+#[test]
+fn a_new_machine_joins_config_sync_and_gets_secrets_once() {
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    sb.flag("share");
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    let log = sb.log();
+    let set = log.find("pooltime agent set --profile").expect(&log);
+    let share = log
+        .find("pooltime agent share --server --join")
+        .unwrap_or_else(|| panic!("no share:\n{log}"));
+    let secrets = log
+        .find("pooltime agent share --secrets-profile claude-personal")
+        .unwrap_or_else(|| panic!("no secrets:\n{log}"));
+    assert!(set < share && share < secrets, "{log}");
+    assert!(
+        out.contains("config sync through the fleet server on"),
+        "{out}"
+    );
+    assert!(
+        out.contains("secrets from the fleet server go into claude-personal"),
+        "{out}"
+    );
+    // Turning sync on doesn't reinstall the service (the agent picks it up running).
+    assert_eq!(sb.calls("pooltime agent service install"), 1, "{log}");
+
+    sb.clear_log();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
+    assert!(
+        out.contains("config sync through the fleet server is on"),
+        "{out}"
+    );
+    assert!(
+        out.contains("installed as a headless launchd daemon"),
+        "{out}"
+    );
+}
+
+#[test]
+fn sync_and_secrets_can_be_left_off() {
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    sb.flag("share");
+    // A laptop (light): neither, and nothing said about them.
+    let light = SetupOptions {
+        role: Some("light".into()),
+        ..opts()
+    };
+    assert!(!light.share() && light.secrets_profile().is_none());
+    let (status, out) = sb.run(&light);
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
+    assert!(!out.contains("config sync"), "{out}");
+
+    // Chosen with the code.
+    let off = SetupOptions {
+        no_share: true,
+        no_secrets: true,
+        ..opts()
+    };
+    assert!(off.sync_summary().contains("leaves config sync off"));
+    assert!(off.sync_summary().contains("leaves secrets delivery off"));
+    let s = script(NAME, &code(), &off, &Render::default(), None);
+    assert!(s.contains("P_SHARE='0'\n") && s.contains("P_SECRETS=''\n"));
+    assert!(s.contains("P_OFF='share secrets'\n"), "{s}");
+    let (status, out) = sb.run(&off);
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
+    assert!(out.contains("config sync left off (as asked)"), "{out}");
+
+    // Or on the machine, before `sh`.
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    sb.flag("share");
+    let (status, out) = sb.run_env(
+        &opts(),
+        &[
+            ("POOLTIME_SETUP_NO_SHARE", "1"),
+            ("POOLTIME_SETUP_NO_SECRETS", "1"),
+        ],
+    );
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
+    let left = &out[out.find("Left for you").expect(&out)..];
+    assert!(
+        left.contains("config sync is off: ") && left.contains("agent share --server --join"),
+        "{left}"
+    );
+    assert!(
+        left.contains("pooltime agent share --secrets-profile claude-personal"),
+        "{left}"
+    );
+
+    // The opt-out is kept: running setup again without the variables doesn't turn them on.
+    sb.clear_log();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
+    assert!(out.contains("config sync is off here"), "{out}");
+    assert!(out.contains("secrets delivery is off here"), "{out}");
+}
+
+/// Sync turned off on the machine after setup turned it on stays off when setup runs again.
+#[test]
+fn a_rerun_never_undoes_turning_sync_off_on_the_machine() {
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    sb.flag("share");
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent share --server --join"), 1);
+    // `agent share --off`, `agent share --secrets-profile ""`.
+    let cfg = sb.home.join(".pooltime/fleet/agent.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("server = true", "server = false").replace(
+            "secrets_profile = \"claude-personal\"",
+            "secrets_profile = \"\"",
+        ),
+    )
+    .unwrap();
+    sb.clear_log();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
+    assert!(out.contains("config sync is off here"), "{out}");
+    assert!(out.contains("secrets delivery is off here"), "{out}");
+
+    // An older pooltime that couldn't turn it on records nothing: the next run (updated) does.
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    let (status, _) = sb.run(&opts());
+    assert_eq!(status, 0);
+    sb.flag("share");
+    sb.clear_log();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent share --server --join"), 1, "{out}");
+}
+
+#[test]
+fn an_older_pooltime_without_sync_is_told_what_to_run() {
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(sb.calls("pooltime agent share --server"), 0);
+    let left = &out[out.find("Left for you").expect(&out)..];
+    assert!(
+        left.contains("once it updates: ") && left.contains("agent share --server --join"),
+        "{left}"
+    );
+}
+
+/// The script reads `[share]` from agent.toml with sed and grep: what the agent writes must
+/// look the way it expects.
+#[test]
+fn the_script_reads_the_share_settings_the_agent_writes() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = crate::fleet::agent::config::AgentConfig::new(
+        "https://fleet.example.lan".into(),
+        "t".into(),
+        NAME.into(),
+        d.path().join("cert.pem"),
+    );
+    c.share.server = true;
+    c.share.secrets_profile = "claude-personal".into();
+    c.save(d.path()).unwrap();
+    let text =
+        std::fs::read_to_string(crate::fleet::agent::config::AgentConfig::path(d.path())).unwrap();
+    let share: Vec<&str> = text
+        .lines()
+        .skip_while(|l| *l != "[share]")
+        .skip(1)
+        .take_while(|l| !l.starts_with('['))
+        .collect();
+    assert!(share.contains(&"server = true"), "{text}");
+    assert!(
+        share.contains(&"secrets_profile = \"claude-personal\""),
+        "{text}"
+    );
+    assert!(share.contains(&"dir = \"\""), "{text}");
 }
