@@ -1,96 +1,1514 @@
-//! The agent keeps itself on the latest pooltime: `pooltime update --yes` (Homebrew or the install
-//! script, moving a local pool service too), then a restart onto the new binary. Restarting is
-//! safe at any time: sessions belong to Claude Code's supervisor, not to the agent.
+//! The agent keeps this machine on the fleet's pooltime version: the version its fleet server
+//! names in every report's answer ([`FleetUpdate`]), by default the server's own.
+//!
+//! - **Behind it** (never ahead: an agent newer than the target stays, unless the owner pinned
+//!   an older version), the agent installs the target the way pooltime was installed here:
+//!   Homebrew runs `brew update` (skipped when `HOMEBREW_NO_AUTO_UPDATE` is set) and `brew
+//!   upgrade chrisjenx/tap/pooltime`; a standalone binary gets the release tarball, checked
+//!   against the release's `SHA256SUMS` and run once before it replaces the old one
+//!   ([`crate::release`]). A binary this user can't write is reported as needing root; nothing
+//!   runs `sudo`. Builds from source never update.
+//! - **Then** a pool service on this machine moves onto the new binary without closing its port
+//!   (`pooltime update --service-only`), and the agent re-executes itself in place (same pid, so
+//!   launchd or systemd see no restart). Sessions keep running: they belong to Claude Code's
+//!   own background supervisor, not to the agent.
+//! - **When**: a minute after the agent starts, whenever the target changes, and every hour;
+//!   while a session is running a turn, or a command that changes sessions is running, the
+//!   update waits (checked every 5 minutes), for at most 6 hours.
+//!
+//! An older fleet server names no target: the agent then follows the newest release, as agents
+//! did before. What happened last is kept in `update.json` beside `agent.toml` and reported to
+//! the server ([`MachineUpdate`]).
 
 use std::os::unix::process::CommandExt;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use async_trait::async_trait;
+use tokio::sync::Notify;
 
-use crate::cli::update::{installed_bin, latest_release_tag, this_install, Method};
+use crate::cli::update::{installed_bin, latest_release_tag, this_install, Method, FORMULA};
+use crate::fleet::proto::{
+    ActivityKind, FleetUpdate, MachineUpdate, SessionInfo, SessionState, SessionStatus,
+    TargetPolicy, UpdateState,
+};
+use crate::fleet::server::update::FIRST_FOLLOWING_RELEASE;
 use crate::version::Version;
 
 /// The first release with fleet mode: an older release (a hotfix of an earlier line) would replace
 /// the agent with a binary that has no `agent` command.
 const FIRST_FLEET_RELEASE: &str = "1.5.0";
 const FIRST_CHECK: Duration = Duration::from_secs(60);
-const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
+/// While deferred, how often it looks again.
+const DEFER_RECHECK: Duration = Duration::from_secs(5 * 60);
+/// The longest an update waits for turns to finish. Past it the agent updates anyway: restarting
+/// it never stops a session.
+const MAX_DEFER: Duration = Duration::from_secs(6 * 60 * 60);
+/// `claude update` runs at most this often, when this machine's Claude Code is behind the
+/// fleet's newest.
+const CLAUDE_UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+const CLAUDE_UPDATE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const BREW_UPDATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const BREW_UPGRADE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// `pooltime update --service-only`, which waits for the pool supervisor's verdict.
+pub const POOL_MOVE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// The last attempt, beside `agent.toml`.
+pub const STATE_FILE: &str = "update.json";
 
-/// Check now and then forever; returns only when updates are off.
-pub async fn update_loop(enabled: bool) {
-    if !enabled {
+/// What a report's answer said about the fleet's version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Heard {
+    /// The server's target.
+    Target(FleetUpdate),
+    /// An older server: a `204`, or a body without `update`.
+    Older,
+    /// The body couldn't be read or decoded: it says nothing, the last target stays.
+    Unreadable,
+}
+
+/// What the report, command and update loops share.
+#[derive(Default)]
+pub struct Shared {
+    /// What the fleet server last said: `None` before any answer; `Some(None)` from a server
+    /// that names no target (older).
+    heard: Mutex<Option<Option<FleetUpdate>>>,
+    /// The target changed.
+    changed: Notify,
+    /// Sessions running a turn, at the last listing.
+    turns: AtomicUsize,
+    /// Commands that change sessions, running now.
+    commands: Arc<AtomicUsize>,
+    status: Mutex<Option<MachineUpdate>>,
+    /// This machine's Claude Code (the default profile's), as last read.
+    cc_version: Mutex<Option<String>>,
+}
+
+impl Shared {
+    /// A report's answer came: `update` is what it said (`None`: an older server).
+    pub fn heard(&self, update: Option<FleetUpdate>) {
+        let mut h = self.heard.lock().unwrap_or_else(|e| e.into_inner());
+        let target = |u: &Option<Option<FleetUpdate>>| {
+            u.as_ref()
+                .map(|u| u.as_ref().map(|u| (u.policy, u.version.clone())))
+        };
+        let moved = target(&h) != target(&Some(update.clone()));
+        *h = Some(update);
+        drop(h);
+        if moved {
+            self.changed.notify_one();
+        }
+    }
+
+    /// A report's answer: an unreadable one changes nothing.
+    pub fn answer(&self, heard: Heard) {
+        match heard {
+            Heard::Target(u) => self.heard(Some(u)),
+            Heard::Older => self.heard(None),
+            Heard::Unreadable => {}
+        }
+    }
+
+    fn fleet(&self) -> Option<Option<FleetUpdate>> {
+        self.heard.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The sessions of a listing, to count the turns running.
+    pub fn listed(&self, sessions: &[SessionInfo]) {
+        let n = sessions.iter().filter(|s| turn_running(s)).count();
+        self.turns.store(n, Ordering::Relaxed);
+    }
+
+    pub fn set_cc_version(&self, v: Option<String>) {
+        *self.cc_version.lock().unwrap_or_else(|e| e.into_inner()) = v;
+    }
+
+    /// Counts a command that changes sessions until dropped.
+    pub fn command(&self) -> CommandGuard {
+        self.commands.fetch_add(1, Ordering::SeqCst);
+        CommandGuard(self.commands.clone())
+    }
+
+    /// Why an update should wait now, if it should.
+    fn busy(&self) -> Option<String> {
+        let turns = self.turns.load(Ordering::Relaxed);
+        let commands = self.commands.load(Ordering::SeqCst);
+        let mut why = Vec::new();
+        if turns > 0 {
+            why.push(plural(turns, "session turn", "session turns"));
+        }
+        if commands > 0 {
+            why.push(plural(commands, "command", "commands"));
+        }
+        (!why.is_empty()).then(|| format!("{} running", why.join(" and ")))
+    }
+
+    /// What the report says about updates.
+    pub fn status(&self) -> Option<MachineUpdate> {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_status(&self, s: MachineUpdate) {
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+    }
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+pub struct CommandGuard(Arc<AtomicUsize>);
+
+impl Drop for CommandGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A session is in the middle of a turn: the agent's own reading says so, or (without one)
+/// Claude Code says it is working and busy.
+pub fn turn_running(s: &SessionInfo) -> bool {
+    match &s.activity {
+        Some(a) => a.kind == ActivityKind::Active,
+        None => {
+            s.state == SessionState::Working && matches!(s.status, None | Some(SessionStatus::Busy))
+        }
+    }
+}
+
+/// The version to move to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// This version; `pinned`: even when it is older than this binary.
+    Version { version: Version, pinned: bool },
+    /// The newest release (the `latest` policy, or an older server).
+    Latest,
+}
+
+/// What the server's answer asks for; `None` when it can't be read.
+pub fn target_of(update: Option<&FleetUpdate>) -> Option<Target> {
+    let Some(u) = update else {
+        return Some(Target::Latest);
+    };
+    let version = || u.version.as_deref().and_then(Version::parse);
+    match u.policy {
+        TargetPolicy::Latest => Some(Target::Latest),
+        TargetPolicy::Server => Some(Target::Version {
+            version: version()?,
+            pinned: false,
+        }),
+        TargetPolicy::Pinned => Some(Target::Version {
+            version: version()?,
+            pinned: true,
+        }),
+        TargetPolicy::Unknown => None,
+    }
+}
+
+/// What to do about `target` with a binary at `current` installed with `method`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// Nothing: on it, or ahead of an unpinned target (never downgrade).
+    Current,
+    Install(Version),
+    /// It can't, and why.
+    Blocked(String),
+}
+
+pub fn plan(method: &Method, current: &Version, target: &Version, pinned: bool) -> Plan {
+    if target == current || (target < current && !pinned) {
+        return Plan::Current;
+    }
+    let following = Version::parse(FIRST_FOLLOWING_RELEASE).expect("valid");
+    let floor = Version::parse(FIRST_FLEET_RELEASE).expect("valid");
+    if *target < following.clone().min(current.clone()) || *target < floor {
+        return Plan::Blocked(format!(
+            "{target} is older than {following}, the first release that follows the fleet's version"
+        ));
+    }
+    match method {
+        Method::Homebrew { .. } if target < current => Plan::Blocked(format!(
+            "Homebrew installs only the newest release; it can't go back to {target}"
+        )),
+        Method::Homebrew { .. } | Method::Script { .. } => Plan::Install(target.clone()),
+        Method::ReadOnly { dir } => Plan::Blocked(format!(
+            "needs root: {} is not writable by this user (update it as its owner, or reinstall \
+             where this user can write)",
+            dir.display()
+        )),
+        Method::Cargo => Plan::Blocked("built with cargo install; update it from source".into()),
+        Method::Dev => Plan::Blocked("a development build".into()),
+        Method::Unknown { why } => Plan::Blocked(format!("can't replace this binary: {why}")),
+    }
+}
+
+/// Everything an update does outside its own logic.
+#[async_trait]
+pub trait UpdateSys: Send + Sync {
+    /// The newest release's version.
+    async fn latest(&self) -> anyhow::Result<Version>;
+    /// `brew update`.
+    async fn brew_update(&self, brew: &Path) -> anyhow::Result<()>;
+    /// `brew upgrade chrisjenx/tap/pooltime`.
+    async fn brew_upgrade(&self, brew: &Path) -> anyhow::Result<()>;
+    /// Download `version`, check it against the release's `SHA256SUMS` and install it in `dir`.
+    async fn install_release(&self, dir: &Path, version: &Version) -> anyhow::Result<()>;
+    /// What `bin --version` says.
+    async fn version_of(&self, bin: &Path) -> Option<Version>;
+    /// Move a pool service running here onto `bin` without closing its port.
+    async fn move_pool(&self, bin: &Path) -> anyhow::Result<()>;
+    /// The update lock for the binary in `dir` ([`crate::release::try_lock`]); `None` while
+    /// another updater holds it.
+    fn lock(&self, dir: &Path) -> anyhow::Result<Option<crate::fsutil::FileLock>>;
+    /// Keep `status` for the restarted agent (and `agent doctor`).
+    fn save(&self, status: &MachineUpdate);
+    /// Re-execute the agent from `bin`; returns only when that failed.
+    fn restart(&self, bin: &Path) -> anyhow::Error;
+}
+
+/// This agent as an update sees it.
+#[derive(Clone, Debug)]
+pub struct Ctx {
+    pub current: Version,
+    pub exe: PathBuf,
+    pub method: Method,
+    pub auto_update: bool,
+    /// `HOMEBREW_NO_AUTO_UPDATE` is set: `brew update` is left out.
+    pub brew_no_auto_update: bool,
+}
+
+/// One check, from the last `status`; `since` is when the update first had to wait. Returns
+/// the new status (a successful update restarts and doesn't return).
+pub async fn check(
+    sys: &dyn UpdateSys,
+    ctx: &Ctx,
+    shared: &Shared,
+    prev: Option<MachineUpdate>,
+    since: &mut Option<Instant>,
+    now_ms: u64,
+) -> Option<MachineUpdate> {
+    let mut status = MachineUpdate {
+        auto_update: ctx.auto_update,
+        ..prev.unwrap_or_default()
+    };
+    if !ctx.auto_update {
+        status.state = UpdateState::Off;
+        return Some(status);
+    }
+    // No answer from the server yet: nothing to go by.
+    let heard = shared.fleet()?;
+    let say = |mut s: MachineUpdate, state, target: Option<&Version>, detail: Option<String>| {
+        s.state = state;
+        s.target = target.map(Version::to_string);
+        s.detail = detail;
+        s
+    };
+    let (target, pinned) = match target_of(heard.as_ref()) {
+        None => {
+            return Some(say(
+                status,
+                UpdateState::Unknown,
+                None,
+                Some("the fleet server names a policy this agent doesn't know".into()),
+            ))
+        }
+        Some(Target::Version { version, pinned }) => (version, pinned),
+        Some(Target::Latest) => match sys.latest().await {
+            Ok(v) => (v, false),
+            Err(e) => {
+                return Some(say(
+                    status,
+                    UpdateState::Failed,
+                    None,
+                    Some(format!("finding the newest release: {e:#}")),
+                ))
+            }
+        },
+    };
+    let target = match plan(&ctx.method, &ctx.current, &target, pinned) {
+        Plan::Current => {
+            *since = None;
+            return Some(say(status, UpdateState::Current, None, None));
+        }
+        Plan::Blocked(why) => {
+            return Some(say(status, UpdateState::Blocked, Some(&target), Some(why)))
+        }
+        Plan::Install(t) => t,
+    };
+    if let Some(why) = hold(shared, since) {
+        return Some(say(
+            status,
+            UpdateState::Deferred,
+            Some(&target),
+            Some(format!("{why}; it updates once they finish")),
+        ));
+    }
+    // One updater at a time per binary (another agent, `server self-update`, a manual run).
+    let bin = installed_bin(&ctx.method, &ctx.exe);
+    let lock_dir = bin.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let _lock = match sys.lock(&lock_dir) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            return Some(say(
+                status,
+                UpdateState::Deferred,
+                Some(&target),
+                Some("another update of this pooltime is running".into()),
+            ))
+        }
+        Err(e) => {
+            return Some(say(
+                status,
+                UpdateState::Failed,
+                Some(&target),
+                Some(format!("taking the update lock: {e:#}")),
+            ))
+        }
+    };
+    status.attempt_ms = Some(now_ms);
+    tracing::info!(from = %ctx.current, to = %target, "updating pooltime");
+    let installed = match &ctx.method {
+        Method::Homebrew { brew } => {
+            let r = async {
+                if !ctx.brew_no_auto_update {
+                    sys.brew_update(brew).await?;
+                }
+                sys.brew_upgrade(brew).await
+            }
+            .await;
+            r
+        }
+        Method::Script { dir } => sys.install_release(dir, &target).await,
+        _ => unreachable!("plan installs only Homebrew and standalone binaries"),
+    };
+    let failed = |status: MachineUpdate, why: String| {
+        let s = say(
+            status,
+            UpdateState::Failed,
+            Some(&target),
+            Some(why.clone()),
+        );
+        let s = MachineUpdate {
+            result: Some(format!("failed: {why}")),
+            ..s
+        };
+        sys.save(&s);
+        Some(s)
+    };
+    if let Err(e) = installed {
+        return failed(status, format!("{e:#}"));
+    }
+    let Some(now) = sys.version_of(&bin).await else {
+        return failed(
+            status,
+            format!("{} does not run after the update", bin.display()),
+        );
+    };
+    let arrived = now == target || (now > ctx.current && target > ctx.current);
+    if !arrived {
+        let why = match &ctx.method {
+            Method::Homebrew { .. } if ctx.brew_no_auto_update => format!(
+                "Homebrew still offers {now} (HOMEBREW_NO_AUTO_UPDATE is set, so `brew update` \
+                 was left out)"
+            ),
+            Method::Homebrew { .. } => {
+                format!("Homebrew offers only {now} yet; it tries again later")
+            }
+            _ => format!("the update left pooltime at {now}"),
+        };
+        let s = say(
+            status,
+            UpdateState::Behind,
+            Some(&target),
+            Some(why.clone()),
+        );
+        let s = MachineUpdate {
+            result: Some(why),
+            ..s
+        };
+        sys.save(&s);
+        return Some(s);
+    }
+    let mut detail = format!("{} → {now}", ctx.current);
+    if let Err(e) = sys.move_pool(&bin).await {
+        tracing::warn!("the pool service stays on its version: {e:#}");
+        detail.push_str(&format!("; the pool service was not moved: {e:#}"));
+    }
+    // A turn may have started during the install: the restart waits for it (the next check finds
+    // the binary installed already and only restarts).
+    if let Some(why) = hold(shared, since) {
+        let s = say(
+            status,
+            UpdateState::Deferred,
+            Some(&now),
+            Some(format!(
+                "{now} is installed; the agent restarts onto it once {why} finish"
+            )),
+        );
+        sys.save(&s);
+        return Some(s);
+    }
+    *since = None;
+    let s = MachineUpdate {
+        result: Some(format!("updated {detail}")),
+        ..say(status, UpdateState::Updated, Some(&now), Some(detail))
+    };
+    sys.save(&s);
+    let e = sys.restart(&bin);
+    failed(s, format!("restarting onto {}: {e:#}", bin.display()))
+}
+
+/// Why an update should wait now: turns or commands are running, and it hasn't waited
+/// [`MAX_DEFER`] yet (`since`: when it first had to wait). Past that it goes ahead.
+fn hold(shared: &Shared, since: &mut Option<Instant>) -> Option<String> {
+    let why = shared.busy()?;
+    let first = *since.get_or_insert_with(Instant::now);
+    if first.elapsed() < MAX_DEFER {
+        return Some(why);
+    }
+    tracing::info!(
+        "update deferred for {MAX_DEFER:?}; updating now ({why}): sessions keep running"
+    );
+    None
+}
+
+/// Whether `prev` (saved before the restart) says this binary is what it updated to: then it is
+/// reported as current with that update as the last result.
+fn after_restart(prev: Option<MachineUpdate>, current: &Version) -> Option<MachineUpdate> {
+    let mut s = prev?;
+    if s.state == UpdateState::Updated
+        && s.target.as_deref().and_then(Version::parse).as_ref() == Some(current)
+    {
+        s.state = UpdateState::Current;
+        s.target = None;
+    }
+    Some(s)
+}
+
+/// Check now and then forever.
+pub async fn update_loop(
+    auto_update: bool,
+    shared: Arc<Shared>,
+    state_dir: PathBuf,
+    claude: crate::fleet::claude::ClaudeCli,
+    claude_dir: PathBuf,
+) {
+    let current = Version::parse(env!("CARGO_PKG_VERSION")).expect("own version");
+    let ctx = match this_install() {
+        Ok((exe, method)) => Ctx {
+            current: current.clone(),
+            exe,
+            method,
+            auto_update,
+            brew_no_auto_update: std::env::var_os("HOMEBREW_NO_AUTO_UPDATE")
+                .is_some_and(|v| !v.is_empty()),
+        },
+        Err(e) => {
+            shared.set_status(MachineUpdate {
+                auto_update,
+                state: UpdateState::Blocked,
+                detail: Some(format!("{e:#}")),
+                ..Default::default()
+            });
+            return std::future::pending().await;
+        }
+    };
+    let sys = RealSys {
+        state_dir: state_dir.clone(),
+    };
+    let mut status = after_restart(load(&state_dir), &current);
+    if let Some(s) = &status {
+        shared.set_status(MachineUpdate {
+            auto_update,
+            ..s.clone()
+        });
+    }
+    if !auto_update {
+        shared.set_status(MachineUpdate {
+            auto_update,
+            state: UpdateState::Off,
+            ..status.unwrap_or_default()
+        });
         return std::future::pending().await;
     }
     tokio::time::sleep(FIRST_CHECK).await;
+    let mut since = None;
+    let mut claude_tried: Option<Instant> = None;
+    let mut claude_said = false;
     loop {
-        if let Err(e) = check_once().await {
-            tracing::warn!("update check failed: {e:#}");
+        if let Some(s) = check(
+            &sys,
+            &ctx,
+            &shared,
+            status.clone(),
+            &mut since,
+            crate::util::now_ms(),
+        )
+        .await
+        {
+            if s.state == UpdateState::Failed {
+                tracing::warn!(
+                    "pooltime update: {}",
+                    s.detail.as_deref().unwrap_or("failed")
+                );
+            }
+            shared.set_status(s.clone());
+            status = Some(s);
         }
-        tokio::time::sleep(CHECK_EVERY).await;
+        nudge_claude(
+            &shared,
+            &claude,
+            &claude_dir,
+            &mut claude_tried,
+            &mut claude_said,
+        )
+        .await;
+        let wait = match status.as_ref().map(|s| s.state) {
+            Some(UpdateState::Deferred) => DEFER_RECHECK,
+            // No answer yet: look again soon.
+            None => FIRST_CHECK,
+            _ => CHECK_EVERY,
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = shared.changed.notified() => {}
+        }
     }
 }
 
-/// Whether a binary installed with `method` at `current` should move to `latest`.
-fn wanted(method: &Method, current: &Version, latest: &Version) -> bool {
-    let floor = Version::parse(FIRST_FLEET_RELEASE).expect("valid");
-    matches!(method, Method::Homebrew { .. } | Method::Script { .. })
-        && latest > current
-        && *latest >= floor
+/// `claude update` when this machine's Claude Code is older than the newest in the fleet (at
+/// most every [`CLAUDE_UPDATE_EVERY`], never while a turn runs), unless it can't or shouldn't
+/// update that way ([`ClaudeHold`]: then it says why once, in the log).
+async fn nudge_claude(
+    shared: &Shared,
+    claude: &crate::fleet::claude::ClaudeCli,
+    claude_dir: &Path,
+    tried: &mut Option<Instant>,
+    said: &mut bool,
+) {
+    let newest = shared
+        .fleet()
+        .flatten()
+        .and_then(|u| u.claude_code_newest)
+        .and_then(|v| Version::parse(&v));
+    let mine = shared
+        .cc_version
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        .and_then(Version::parse);
+    let (Some(newest), Some(mine)) = (newest, mine) else {
+        return;
+    };
+    if mine >= newest || tried.is_some_and(|t| t.elapsed() < CLAUDE_UPDATE_EVERY) {
+        return;
+    }
+    if let Some(hold) = claude_hold(claude_dir, resolve_program(&claude.argv).as_deref()) {
+        if !*said {
+            tracing::info!(
+                "Claude Code {mine} is older than the fleet's newest {newest}; not running `claude \
+                 update`: {}",
+                hold.why()
+            );
+            *said = true;
+        }
+        return;
+    }
+    if shared.busy().is_some() {
+        return;
+    }
+    *tried = Some(Instant::now());
+    match claude
+        .run_for(&["update"], None, CLAUDE_UPDATE_TIMEOUT)
+        .await
+    {
+        Ok(out) => tracing::info!(
+            "claude update ({mine}, fleet newest {newest}): {}",
+            out.lines().last().unwrap_or("").trim()
+        ),
+        Err(e) => tracing::warn!("claude update failed: {e:#}"),
+    }
 }
 
-/// The latest release when this binary can and should move to it (views say so; agents install it).
+/// Why `claude update` should not run here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaudeHold {
+    /// `DISABLE_AUTOUPDATER` or `DISABLE_UPDATES` is set: the owner turned updates off.
+    Off(&'static str),
+    /// `autoUpdatesChannel` is `stable`: it follows that channel on its own schedule.
+    Stable,
+    /// A Homebrew cask (or formula): `brew upgrade` updates it, `claude update` doesn't.
+    Homebrew,
+}
+
+impl ClaudeHold {
+    pub fn why(&self) -> String {
+        match self {
+            ClaudeHold::Off(v) => format!("its updates are off ({v} is set)"),
+            ClaudeHold::Stable => {
+                "it follows the stable channel (autoUpdatesChannel), on that channel's schedule"
+                    .into()
+            }
+            ClaudeHold::Homebrew => {
+                "it is installed with Homebrew, which updates it (brew upgrade)".into()
+            }
+        }
+    }
+}
+
+/// Whether Claude Code for the profile at `dir`, run as `program` (resolved), should be left to
+/// update itself, and why.
+pub fn claude_hold(dir: &Path, program: Option<&Path>) -> Option<ClaudeHold> {
+    if let Some(v) = claude_updates_off(dir) {
+        return Some(ClaudeHold::Off(v));
+    }
+    let settings: serde_json::Value = std::fs::read(dir.join("settings.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if settings["autoUpdatesChannel"].as_str() == Some("stable") {
+        return Some(ClaudeHold::Stable);
+    }
+    let real = program.and_then(|p| p.canonicalize().ok());
+    if real.is_some_and(|p| {
+        p.components()
+            .any(|c| c.as_os_str() == "Caskroom" || c.as_os_str() == "Cellar")
+    }) {
+        return Some(ClaudeHold::Homebrew);
+    }
+    None
+}
+
+/// The program of a `claude` command line, as a path: past a leading `env`, looked up on `PATH`
+/// when it is a bare name.
+pub fn resolve_program(argv: &[String]) -> Option<PathBuf> {
+    let prog = super::doctor::program(argv)?;
+    if prog.contains('/') {
+        return Some(PathBuf::from(prog));
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(prog))
+        .find(|f| f.is_file())
+}
+
+/// The variable that turns Claude Code's updates off for the profile at `dir`, if one does
+/// (`DISABLE_AUTOUPDATER` or `DISABLE_UPDATES`, in this process's environment or the profile's
+/// `settings.json` `env`).
+pub fn claude_updates_off(dir: &Path) -> Option<&'static str> {
+    let settings: serde_json::Value = std::fs::read(dir.join("settings.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    ["DISABLE_UPDATES", "DISABLE_AUTOUPDATER"]
+        .into_iter()
+        .find(|k| {
+            let set = |v: &str| !v.is_empty() && v != "0" && v != "false";
+            std::env::var(k).is_ok_and(|v| set(&v))
+                || match &settings["env"][*k] {
+                    serde_json::Value::String(v) => set(v),
+                    serde_json::Value::Bool(b) => *b,
+                    serde_json::Value::Number(n) => n.as_u64() != Some(0),
+                    _ => false,
+                }
+        })
+}
+
+/// The status saved in `state_dir` (none, or unreadable: `None`).
+pub fn load(state_dir: &Path) -> Option<MachineUpdate> {
+    serde_json::from_slice(&std::fs::read(state_dir.join(STATE_FILE)).ok()?).ok()
+}
+
+struct RealSys {
+    state_dir: PathBuf,
+}
+
+#[async_trait]
+impl UpdateSys for RealSys {
+    async fn latest(&self) -> anyhow::Result<Version> {
+        let tag = latest_release_tag().await?;
+        Version::parse(&tag).ok_or_else(|| anyhow::anyhow!("the latest release has no version tag"))
+    }
+
+    async fn brew_update(&self, brew: &Path) -> anyhow::Result<()> {
+        brew_run(brew, &["update", "--quiet"], BREW_UPDATE_TIMEOUT).await
+    }
+
+    async fn brew_upgrade(&self, brew: &Path) -> anyhow::Result<()> {
+        brew_run(brew, &["upgrade", FORMULA], BREW_UPGRADE_TIMEOUT).await
+    }
+
+    fn lock(&self, dir: &Path) -> anyhow::Result<Option<crate::fsutil::FileLock>> {
+        crate::release::try_lock(dir, &self.state_dir)
+    }
+
+    async fn install_release(&self, dir: &Path, version: &Version) -> anyhow::Result<()> {
+        let fetch = crate::release::HttpFetch::new()?;
+        let base = crate::release::release_base();
+        let (dir, version) = (dir.to_path_buf(), version.clone());
+        let tarball = crate::release::download_verified(
+            &fetch,
+            &base,
+            &version,
+            crate::release::this_target().context("no release builds for this platform")?,
+        )
+        .await?;
+        tokio::task::spawn_blocking(move || {
+            crate::release::install_tarball(
+                &dir,
+                &tarball,
+                &version,
+                &crate::release::probe_version,
+            )
+        })
+        .await??;
+        Ok(())
+    }
+
+    async fn version_of(&self, bin: &Path) -> Option<Version> {
+        let bin = bin.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::release::probe_version(&bin))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn move_pool(&self, bin: &Path) -> anyhow::Result<()> {
+        let out = tokio::process::Command::new(bin)
+            .args(["update", "--service-only", "--yes"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let out = tokio::time::timeout(POOL_MOVE_TIMEOUT, out)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("moving the pool service took over {POOL_MOVE_TIMEOUT:?}")
+            })?
+            .context("run pooltime update --service-only")?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .last()
+                    .unwrap_or("pooltime update --service-only failed")
+            );
+        }
+        Ok(())
+    }
+
+    fn save(&self, status: &MachineUpdate) {
+        let write = serde_json::to_vec_pretty(status)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| {
+                Ok(crate::fsutil::atomic_write_relaxed(
+                    &self.state_dir.join(STATE_FILE),
+                    &b,
+                    0o600,
+                )?)
+            });
+        if let Err(e) = write {
+            tracing::warn!("could not save the update state: {e:#}");
+        }
+    }
+
+    fn restart(&self, bin: &Path) -> anyhow::Error {
+        let err = std::process::Command::new(bin)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        anyhow::Error::from(err).context(format!("restart onto {}", bin.display()))
+    }
+}
+
+/// Run `brew ARGS` non-interactively (the prefix's own brew, else the one on `PATH`).
+async fn brew_run(brew: &Path, args: &[&str], timeout: Duration) -> anyhow::Result<()> {
+    let brew = if brew.exists() {
+        brew.to_path_buf()
+    } else {
+        PathBuf::from("brew")
+    };
+    let out = tokio::process::Command::new(&brew)
+        .args(args)
+        .env("NONINTERACTIVE", "1")
+        .env("HOMEBREW_NO_ENV_HINTS", "1")
+        // `update` ran just before when it should: `upgrade` must not run it again.
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(timeout, out)
+        .await
+        .map_err(|_| anyhow::anyhow!("`brew {}` took over {timeout:?}", args.join(" ")))?
+        .with_context(|| format!("running {}", brew.display()))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!(
+            "`brew {}` failed: {}",
+            args.join(" "),
+            err.lines().last().unwrap_or("").trim()
+        );
+    }
+    Ok(())
+}
+
+/// The newest release when this binary can and should move to it (views say so in their status
+/// line; they never replace themselves, because `pooltime update` also moves the pool service).
 pub async fn newer_release() -> anyhow::Result<Option<Version>> {
     let (_, method) = this_install()?;
     let current = Version::parse(env!("CARGO_PKG_VERSION")).context("own version")?;
     let latest = Version::parse(&latest_release_tag().await?);
-    Ok(latest.filter(|l| wanted(&method, &current, l)))
-}
-
-async fn check_once() -> anyhow::Result<()> {
-    let Some(latest) = newer_release().await? else {
-        return Ok(());
-    };
-    let (exe, method) = this_install()?;
-    tracing::info!(%latest, "updating pooltime");
-    let out = tokio::process::Command::new(&exe)
-        .args(["update", "--yes"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("run pooltime update")?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "pooltime update failed: {}",
-            String::from_utf8_lossy(&out.stdout).trim()
-        );
-    }
-    let bin = installed_bin(&method, &exe);
-    let err = std::process::Command::new(&bin)
-        .args(std::env::args_os().skip(1))
-        .exec();
-    Err(err).with_context(|| format!("restart onto {}", bin.display()))
+    let floor = Version::parse(FIRST_FLEET_RELEASE).expect("valid");
+    Ok(latest.filter(|l| {
+        matches!(method, Method::Homebrew { .. } | Method::Script { .. })
+            && *l > current
+            && *l >= floor
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::proto::Activity;
 
     fn v(s: &str) -> Version {
         Version::parse(s).unwrap()
     }
 
+    fn script() -> Method {
+        Method::Script { dir: "/x".into() }
+    }
+
+    fn brew() -> Method {
+        Method::Homebrew {
+            brew: "/opt/homebrew/bin/brew".into(),
+        }
+    }
+
     #[test]
-    fn only_release_installs_move_and_only_to_a_newer_fleet_release() {
-        let script = Method::Script { dir: "/x".into() };
-        assert!(wanted(&script, &v("1.5.0"), &v("1.5.1")));
-        assert!(wanted(
-            &Method::Homebrew { brew: "/b".into() },
-            &v("1.5.0"),
-            &v("1.6.0")
+    fn versions_compare_by_semver_and_never_go_back_unless_pinned() {
+        assert_eq!(
+            plan(&script(), &v("1.19.0"), &v("1.19.0"), false),
+            Plan::Current
+        );
+        assert_eq!(
+            plan(&script(), &v("1.19.0"), &v("1.20.0"), false),
+            Plan::Install(v("1.20.0"))
+        );
+        // Numeric, not lexical: 1.100 is newer than 1.20.
+        assert_eq!(
+            plan(&script(), &v("1.20.0"), &v("1.100.0"), false),
+            Plan::Install(v("1.100.0"))
+        );
+        // Ahead of the server: stays.
+        assert_eq!(
+            plan(&script(), &v("1.21.0"), &v("1.20.0"), false),
+            Plan::Current
+        );
+        assert_eq!(
+            plan(&brew(), &v("1.21.0"), &v("1.20.0"), false),
+            Plan::Current
+        );
+        // Pinned lower: a standalone binary goes back, Homebrew can't.
+        assert_eq!(
+            plan(&script(), &v("1.21.0"), &v("1.20.0"), true),
+            Plan::Install(v("1.20.0"))
+        );
+        assert!(matches!(
+            plan(&brew(), &v("1.21.0"), &v("1.20.0"), true),
+            Plan::Blocked(w) if w.contains("Homebrew")
         ));
-        assert!(!wanted(&script, &v("1.5.1"), &v("1.5.1")));
-        assert!(!wanted(&script, &v("1.4.0"), &v("1.4.1")));
-        assert!(!wanted(&Method::Dev, &v("1.5.0"), &v("1.6.0")));
-        assert!(!wanted(&Method::Cargo, &v("1.5.0"), &v("1.6.0")));
+        // Never below the first release that follows the fleet's version.
+        assert!(matches!(
+            plan(&script(), &v("1.21.0"), &v("1.18.0"), true),
+            Plan::Blocked(w) if w.contains("first release")
+        ));
+        // The release before this code follows GitHub's newest: pinning it would loop.
+        assert!(matches!(
+            plan(&script(), &v("1.21.0"), &v("1.19.0"), true),
+            Plan::Blocked(w) if w.contains("first release")
+        ));
+        assert_eq!(
+            plan(&brew(), &v("1.19.0"), &v("1.20.0"), false),
+            Plan::Install(v("1.20.0"))
+        );
+    }
+
+    #[test]
+    fn builds_from_source_and_root_owned_binaries_are_blocked() {
+        let read_only = Method::ReadOnly {
+            dir: "/usr/local/bin".into(),
+        };
+        assert!(matches!(
+            plan(&read_only, &v("1.19.0"), &v("1.20.0"), false),
+            Plan::Blocked(w) if w.starts_with("needs root") && w.contains("/usr/local/bin")
+        ));
+        for m in [Method::Cargo, Method::Dev] {
+            assert!(matches!(
+                plan(&m, &v("1.19.0"), &v("1.20.0"), false),
+                Plan::Blocked(_)
+            ));
+        }
+        // Nothing to do is never blocked.
+        assert_eq!(
+            plan(&Method::Dev, &v("1.20.0"), &v("1.20.0"), false),
+            Plan::Current
+        );
+    }
+
+    #[test]
+    fn the_server_answer_names_the_target() {
+        let u = |policy, version: Option<&str>| FleetUpdate {
+            policy,
+            version: version.map(str::to_owned),
+            ..Default::default()
+        };
+        assert_eq!(target_of(None), Some(Target::Latest));
+        assert_eq!(
+            target_of(Some(&u(TargetPolicy::Server, Some("1.20.0")))),
+            Some(Target::Version {
+                version: v("1.20.0"),
+                pinned: false
+            })
+        );
+        assert_eq!(
+            target_of(Some(&u(TargetPolicy::Pinned, Some("1.20.0")))),
+            Some(Target::Version {
+                version: v("1.20.0"),
+                pinned: true
+            })
+        );
+        assert_eq!(
+            target_of(Some(&u(TargetPolicy::Latest, None))),
+            Some(Target::Latest)
+        );
+        assert_eq!(target_of(Some(&u(TargetPolicy::Server, Some("x")))), None);
+        assert_eq!(target_of(Some(&u(TargetPolicy::Unknown, None))), None);
+    }
+
+    #[test]
+    fn turns_are_read_from_activity_else_from_claude_codes_status() {
+        let s = |state, status, kind: Option<ActivityKind>| SessionInfo {
+            state,
+            status,
+            activity: kind.map(|kind| Activity {
+                kind,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(turn_running(&s(
+            SessionState::Working,
+            None,
+            Some(ActivityKind::Active)
+        )));
+        assert!(!turn_running(&s(
+            SessionState::Working,
+            Some(SessionStatus::Busy),
+            Some(ActivityKind::Scheduled)
+        )));
+        assert!(turn_running(&s(
+            SessionState::Working,
+            Some(SessionStatus::Busy),
+            None
+        )));
+        assert!(!turn_running(&s(
+            SessionState::Working,
+            Some(SessionStatus::Idle),
+            None
+        )));
+        assert!(!turn_running(&s(SessionState::Done, None, None)));
+    }
+
+    struct LockDir(tempfile::TempDir);
+
+    impl Default for LockDir {
+        fn default() -> Self {
+            LockDir(tempfile::tempdir().unwrap())
+        }
+    }
+
+    impl LockDir {
+        fn path(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    fn busy_session() -> SessionInfo {
+        SessionInfo {
+            state: SessionState::Working,
+            status: Some(SessionStatus::Busy),
+            ..Default::default()
+        }
+    }
+
+    /// Records every effect.
+    #[derive(Default)]
+    struct Fake {
+        latest: Option<Version>,
+        /// What `version_of` answers.
+        installed: Option<Version>,
+        fail_install: bool,
+        /// Where its update lock lives.
+        lock_dir: LockDir,
+        /// A session turn starts while it installs.
+        busy_after_install: Option<Arc<Shared>>,
+        calls: Mutex<Vec<String>>,
+        saved: Mutex<Vec<MachineUpdate>>,
+    }
+
+    impl Fake {
+        fn call(&self, c: impl Into<String>) {
+            self.calls.lock().unwrap().push(c.into());
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl UpdateSys for Fake {
+        async fn latest(&self) -> anyhow::Result<Version> {
+            self.call("latest");
+            self.latest
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("offline"))
+        }
+        async fn brew_update(&self, _: &Path) -> anyhow::Result<()> {
+            self.call("brew update");
+            Ok(())
+        }
+        async fn brew_upgrade(&self, _: &Path) -> anyhow::Result<()> {
+            self.call("brew upgrade");
+            Ok(())
+        }
+        async fn install_release(&self, dir: &Path, version: &Version) -> anyhow::Result<()> {
+            self.call(format!("install {} {version}", dir.display()));
+            if let Some(sh) = &self.busy_after_install {
+                sh.listed(&[busy_session()]);
+            }
+            if self.fail_install {
+                anyhow::bail!("checksum mismatch for pooltime-{version}-x.tar.gz; not installing");
+            }
+            Ok(())
+        }
+        async fn version_of(&self, bin: &Path) -> Option<Version> {
+            self.call(format!("version {}", bin.display()));
+            self.installed.clone()
+        }
+        async fn move_pool(&self, bin: &Path) -> anyhow::Result<()> {
+            self.call(format!("move pool {}", bin.display()));
+            Ok(())
+        }
+        fn save(&self, status: &MachineUpdate) {
+            self.saved.lock().unwrap().push(status.clone());
+        }
+        fn lock(&self, _: &Path) -> anyhow::Result<Option<crate::fsutil::FileLock>> {
+            self.call("lock");
+            crate::release::try_lock(self.lock_dir.path(), self.lock_dir.path())
+        }
+        fn restart(&self, bin: &Path) -> anyhow::Error {
+            self.call(format!("restart {}", bin.display()));
+            anyhow::anyhow!("fake restart")
+        }
+    }
+
+    fn ctx(method: Method, current: &str) -> Ctx {
+        Ctx {
+            current: v(current),
+            exe: match &method {
+                Method::Homebrew { .. } => {
+                    "/opt/homebrew/Cellar/pooltime/1.19.0/bin/pooltime".into()
+                }
+                _ => "/x/pooltime".into(),
+            },
+            method,
+            auto_update: true,
+            brew_no_auto_update: false,
+        }
+    }
+
+    fn told(version: &str) -> Shared {
+        let s = Shared::default();
+        s.heard(Some(FleetUpdate {
+            policy: TargetPolicy::Server,
+            version: Some(version.into()),
+            server_version: version.into(),
+            ..Default::default()
+        }));
+        s
+    }
+
+    async fn run(sys: &Fake, ctx: &Ctx, shared: &Shared) -> MachineUpdate {
+        check(sys, ctx, shared, None, &mut None, 1_000)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_standalone_binary_installs_the_servers_version_then_restarts() {
+        let sys = Fake {
+            installed: Some(v("1.20.0")),
+            ..Default::default()
+        };
+        let s = run(&sys, &ctx(script(), "1.19.0"), &told("1.20.0")).await;
+        assert_eq!(
+            sys.calls(),
+            [
+                "lock",
+                "install /x 1.20.0",
+                "version /x/pooltime",
+                "move pool /x/pooltime",
+                "restart /x/pooltime"
+            ]
+        );
+        // The fake restart "failed", so it says so; what it saved first says updated.
+        assert_eq!(s.state, UpdateState::Failed);
+        let saved = sys.saved.lock().unwrap()[0].clone();
+        assert_eq!(saved.state, UpdateState::Updated);
+        assert_eq!(saved.detail.as_deref(), Some("1.19.0 → 1.20.0"));
+        assert_eq!(saved.attempt_ms, Some(1_000));
+        // The restarted agent reports it as current, with the update as its last result.
+        let after = after_restart(Some(saved), &v("1.20.0")).unwrap();
+        assert_eq!(after.state, UpdateState::Current);
+        assert_eq!(after.result.as_deref(), Some("updated 1.19.0 → 1.20.0"));
+    }
+
+    #[tokio::test]
+    async fn homebrew_runs_brew_update_then_upgrade_unless_told_not_to() {
+        let sys = Fake {
+            installed: Some(v("1.21.0")),
+            ..Default::default()
+        };
+        run(&sys, &ctx(brew(), "1.19.0"), &told("1.20.0")).await;
+        assert_eq!(
+            sys.calls(),
+            [
+                "lock",
+                "brew update",
+                "brew upgrade",
+                "version /opt/homebrew/bin/pooltime",
+                "move pool /opt/homebrew/bin/pooltime",
+                "restart /opt/homebrew/bin/pooltime"
+            ]
+        );
+
+        // HOMEBREW_NO_AUTO_UPDATE: no `brew update`; the tap still has the old version.
+        let sys = Fake {
+            installed: Some(v("1.19.0")),
+            ..Default::default()
+        };
+        let c = Ctx {
+            brew_no_auto_update: true,
+            ..ctx(brew(), "1.19.0")
+        };
+        let s = run(&sys, &c, &told("1.20.0")).await;
+        assert_eq!(
+            sys.calls(),
+            ["lock", "brew upgrade", "version /opt/homebrew/bin/pooltime"]
+        );
+        assert_eq!(s.state, UpdateState::Behind);
+        assert!(s.detail.unwrap().contains("HOMEBREW_NO_AUTO_UPDATE"));
+    }
+
+    #[tokio::test]
+    async fn an_update_waits_while_a_turn_runs_then_goes_ahead() {
+        let sys = Fake {
+            installed: Some(v("1.20.0")),
+            ..Default::default()
+        };
+        let shared = told("1.20.0");
+        shared.listed(&[SessionInfo {
+            state: SessionState::Working,
+            status: Some(SessionStatus::Busy),
+            ..Default::default()
+        }]);
+        let c = ctx(script(), "1.19.0");
+        let mut since = None;
+        let s = check(&sys, &c, &shared, None, &mut since, 1).await.unwrap();
+        assert_eq!(s.state, UpdateState::Deferred);
+        assert_eq!(s.target.as_deref(), Some("1.20.0"));
+        assert!(s.detail.unwrap().starts_with("1 session turn running"));
+        assert!(sys.calls().is_empty(), "{:?}", sys.calls());
+        assert!(since.is_some());
+
+        // A command that changes sessions holds it too.
+        shared.listed(&[]);
+        let guard = shared.command();
+        let s = check(&sys, &c, &shared, None, &mut since, 2).await.unwrap();
+        assert_eq!(s.state, UpdateState::Deferred);
+        assert!(sys.calls().is_empty());
+        drop(guard);
+
+        // Past the longest wait it goes ahead anyway.
+        shared.listed(&[SessionInfo {
+            state: SessionState::Working,
+            status: Some(SessionStatus::Busy),
+            ..Default::default()
+        }]);
+        let mut long_ago = Instant::now().checked_sub(MAX_DEFER + Duration::from_secs(1));
+        if long_ago.is_some() {
+            check(&sys, &c, &shared, None, &mut long_ago, 3).await;
+            assert!(sys.calls().contains(&"restart /x/pooltime".to_owned()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_updater_waits_for_the_first() {
+        let sys = Fake {
+            installed: Some(v("1.20.0")),
+            ..Default::default()
+        };
+        // Another updater (`server self-update`, another process) holds the lock.
+        let other = crate::release::try_lock(sys.lock_dir.path(), sys.lock_dir.path())
+            .unwrap()
+            .unwrap();
+        let s = run(&sys, &ctx(script(), "1.19.0"), &told("1.20.0")).await;
+        assert_eq!(s.state, UpdateState::Deferred);
+        assert!(s.detail.unwrap().contains("another update"));
+        assert_eq!(sys.calls(), ["lock"], "nothing installed");
+        drop(other);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_starts_during_the_install_holds_the_restart() {
+        let shared = Arc::new(told("1.20.0"));
+        let sys = Fake {
+            installed: Some(v("1.20.0")),
+            busy_after_install: Some(shared.clone()),
+            ..Default::default()
+        };
+        let c = ctx(script(), "1.19.0");
+        let mut since = None;
+        let s = check(&sys, &c, &shared, None, &mut since, 1).await.unwrap();
+        assert_eq!(s.state, UpdateState::Deferred);
+        assert!(
+            s.detail.unwrap().contains("1.20.0 is installed"),
+            "restart waits"
+        );
+        assert!(!sys.calls().iter().any(|c| c.starts_with("restart")));
+        // The turn ends: the next check restarts.
+        shared.listed(&[]);
+        let sys = Fake {
+            installed: Some(v("1.20.0")),
+            ..Default::default()
+        };
+        check(&sys, &c, &shared, None, &mut since, 2).await;
+        assert!(sys.calls().contains(&"restart /x/pooltime".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn never_downgrades_and_refuses_a_bad_download() {
+        // Ahead of the server: nothing runs.
+        let sys = Fake::default();
+        let s = run(&sys, &ctx(script(), "1.21.0"), &told("1.20.0")).await;
+        assert_eq!(s.state, UpdateState::Current);
+        assert!(sys.calls().is_empty());
+
+        // A checksum mismatch: failed, nothing restarted.
+        let sys = Fake {
+            fail_install: true,
+            ..Default::default()
+        };
+        let s = run(&sys, &ctx(script(), "1.19.0"), &told("1.20.0")).await;
+        assert_eq!(s.state, UpdateState::Failed);
+        assert!(s.detail.unwrap().contains("checksum mismatch"));
+        assert_eq!(sys.calls(), ["lock", "install /x 1.20.0"]);
+
+        // Installed, but the binary says it is still the old one: no restart.
+        let sys = Fake {
+            installed: Some(v("1.19.0")),
+            ..Default::default()
+        };
+        let s = run(&sys, &ctx(script(), "1.19.0"), &told("1.20.0")).await;
+        assert_eq!(s.state, UpdateState::Behind);
+        assert!(!sys.calls().iter().any(|c| c.starts_with("restart")));
+    }
+
+    #[tokio::test]
+    async fn off_and_older_servers() {
+        let sys = Fake {
+            latest: Some(v("1.20.0")),
+            installed: Some(v("1.20.0")),
+            ..Default::default()
+        };
+        let off = Ctx {
+            auto_update: false,
+            ..ctx(script(), "1.19.0")
+        };
+        let s = run(&sys, &off, &told("1.20.0")).await;
+        assert_eq!(s.state, UpdateState::Off);
+        assert!(sys.calls().is_empty());
+
+        // No answer yet: nothing.
+        let none = Shared::default();
+        assert_eq!(
+            check(&sys, &ctx(script(), "1.19.0"), &none, None, &mut None, 1).await,
+            None
+        );
+
+        // An older server names no target: the newest release, as before.
+        let older = Shared::default();
+        older.heard(None);
+        run(&sys, &ctx(script(), "1.19.0"), &older).await;
+        assert_eq!(sys.calls()[..3], ["latest", "lock", "install /x 1.20.0"]);
+    }
+
+    #[test]
+    fn claude_code_updates_off_in_settings() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(claude_updates_off(d.path()), None);
+        std::fs::write(
+            d.path().join("settings.json"),
+            r#"{"env": {"DISABLE_AUTOUPDATER": "1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(claude_updates_off(d.path()), Some("DISABLE_AUTOUPDATER"));
+        std::fs::write(
+            d.path().join("settings.json"),
+            r#"{"env": {"DISABLE_AUTOUPDATER": "0"}}"#,
+        )
+        .unwrap();
+        assert_eq!(claude_updates_off(d.path()), None);
+    }
+
+    #[test]
+    fn claude_code_on_stable_or_from_homebrew_is_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(claude_hold(d.path(), None), None);
+        // A native install: `claude update` works.
+        let native = d.path().join("share/claude/versions/2.1.400");
+        std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+        std::fs::write(&native, "").unwrap();
+        assert_eq!(claude_hold(d.path(), Some(&native)), None);
+        // A cask, through its bin symlink.
+        let cask = d.path().join("Caskroom/claude-code/2.1.390/claude");
+        std::fs::create_dir_all(cask.parent().unwrap()).unwrap();
+        std::fs::write(&cask, "").unwrap();
+        std::fs::create_dir_all(d.path().join("bin")).unwrap();
+        std::os::unix::fs::symlink(&cask, d.path().join("bin/claude")).unwrap();
+        assert_eq!(
+            claude_hold(d.path(), Some(&d.path().join("bin/claude"))),
+            Some(ClaudeHold::Homebrew)
+        );
+        std::fs::write(
+            d.path().join("settings.json"),
+            r#"{"autoUpdatesChannel": "stable"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_hold(d.path(), Some(&native)),
+            Some(ClaudeHold::Stable)
+        );
+        std::fs::write(
+            d.path().join("settings.json"),
+            r#"{"autoUpdatesChannel": "stable", "env": {"DISABLE_UPDATES": "1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_hold(d.path(), Some(&native)),
+            Some(ClaudeHold::Off("DISABLE_UPDATES"))
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_update_waits_for_turns_and_holds() {
+        // A `claude` that records it ran.
+        let d = tempfile::tempdir().unwrap();
+        let ran = d.path().join("ran");
+        let bin = d.path().join("claude");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\ntouch {}\necho updated\n", ran.display()),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cli = crate::fleet::claude::ClaudeCli::new(vec![bin.to_string_lossy().into_owned()]);
+        let shared = Shared::default();
+        shared.heard(Some(FleetUpdate {
+            claude_code_newest: Some("2.1.400".into()),
+            ..Default::default()
+        }));
+        shared.set_cc_version(Some("2.1.390".into()));
+        let (mut tried, mut said) = (None, false);
+        // A turn runs: not now.
+        shared.listed(&[busy_session()]);
+        nudge_claude(&shared, &cli, d.path(), &mut tried, &mut said).await;
+        assert!(!ran.exists());
+        // On the stable channel: never, said once.
+        shared.listed(&[]);
+        std::fs::write(
+            d.path().join("settings.json"),
+            r#"{"autoUpdatesChannel": "stable"}"#,
+        )
+        .unwrap();
+        nudge_claude(&shared, &cli, d.path(), &mut tried, &mut said).await;
+        assert!(!ran.exists());
+        assert!(said);
+        // Neither: it runs.
+        std::fs::remove_file(d.path().join("settings.json")).unwrap();
+        nudge_claude(&shared, &cli, d.path(), &mut tried, &mut said).await;
+        assert!(ran.exists());
+        assert!(tried.is_some());
+    }
+
+    #[test]
+    fn an_unreadable_answer_keeps_a_pin_and_only_an_older_server_means_latest() {
+        let s = Shared::default();
+        let pin = FleetUpdate {
+            policy: TargetPolicy::Pinned,
+            version: Some("1.20.0".into()),
+            ..Default::default()
+        };
+        s.answer(Heard::Target(pin.clone()));
+        let woke =
+            |s: &Shared| futures_util::FutureExt::now_or_never(s.changed.notified()).is_some();
+        assert!(woke(&s));
+        // A body that couldn't be read: the pin stays, nothing wakes.
+        let (_, heard) = super::super::status_cache::decode_answer(b"{not json");
+        s.answer(heard);
+        assert_eq!(s.fleet(), Some(Some(pin.clone())));
+        assert!(!woke(&s));
+        assert_eq!(
+            target_of(s.fleet().unwrap().as_ref()),
+            Some(Target::Version {
+                version: v("1.20.0"),
+                pinned: true
+            })
+        );
+        // A decoded body without `update` is an older server: the newest release.
+        let (_, heard) = super::super::status_cache::decode_answer(b"{}");
+        s.answer(heard);
+        assert_eq!(target_of(s.fleet().unwrap().as_ref()), Some(Target::Latest));
+        assert!(woke(&s));
+    }
+
+    #[test]
+    fn a_new_target_wakes_the_loop_and_the_same_one_does_not() {
+        let s = told("1.20.0");
+        // The first answer wakes it (a permit is stored).
+        let woke =
+            |s: &Shared| futures_util::FutureExt::now_or_never(s.changed.notified()).is_some();
+        assert!(woke(&s));
+        s.heard(Some(FleetUpdate {
+            policy: TargetPolicy::Server,
+            version: Some("1.20.0".into()),
+            server_version: "1.20.0".into(),
+            claude_code_newest: Some("2.1.1".into()),
+        }));
+        assert!(!woke(&s));
+        s.heard(Some(FleetUpdate {
+            policy: TargetPolicy::Server,
+            version: Some("1.21.0".into()),
+            ..Default::default()
+        }));
+        assert!(woke(&s));
     }
 }

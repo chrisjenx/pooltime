@@ -380,8 +380,17 @@ impl Registry {
     }
 
     pub fn snapshot(&self, now: Instant) -> Snapshot {
-        let machines = self
-            .machines
+        Snapshot {
+            machines: self.machine_infos(now),
+            sessions: self.sessions(now),
+            server_capabilities: self.server_capabilities.clone(),
+            assistant: None,
+        }
+    }
+
+    /// Every machine as a view sees it (offline ones included).
+    pub fn machine_infos(&self, now: Instant) -> Vec<MachineInfo> {
+        self.machines
             .iter()
             .map(|(name, e)| MachineInfo {
                 name: name.clone(),
@@ -399,14 +408,9 @@ impl Registry {
                 profiles: e.report.profiles.clone(),
                 role: e.report.role,
                 capacity: e.report.capacity.or(e.report.max_sessions),
+                update: e.report.update.clone(),
             })
-            .collect();
-        Snapshot {
-            machines,
-            sessions: self.sessions(now),
-            server_capabilities: self.server_capabilities.clone(),
-            assistant: None,
-        }
+            .collect()
     }
 
     /// [`Registry::snapshot`] serialized, shared by every caller until the registry changes or a

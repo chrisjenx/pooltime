@@ -87,6 +87,7 @@ pooltime server weights           # project weights, what projects cost, suggest
 pooltime server secret list       # secrets handed to machines, names only (see Shared Claude files)
 pooltime server sync              # Claude config the machines sync through the server, and conflicts
 pooltime server sync restore P F  # a synced file's earlier copies; --version N brings one back
+pooltime server update-policy     # the version machines follow, and what each one runs (see Updates)
 ```
 
 A join code is one string. It carries the server URL, the certificate fingerprint and a secret. It
@@ -332,7 +333,7 @@ the agent reports a profile using it as pooled; restart a running agent to pick 
 Other `agent.toml` settings have no flag yet; edit the file:
 
 ```toml
-auto_update = true                # install new pooltime releases and restart onto them
+auto_update = true                # agent set --auto-update: keep pooltime on the fleet's version
 # role = "light"                  # agent set --role
 # capacity = 10                   # agent set --capacity; unset: from the hardware
 # max_sessions = 8                # older setting: 8 (the default) counts as unset, any other
@@ -1606,12 +1607,134 @@ pooltime agent cleanup             # do it now
 
 ## Updates
 
-An agent checks for a new pooltime release a minute after it starts and every 6 hours. When one is
-out it runs `pooltime update --yes` (Homebrew or the install script; a pool service on that machine
-moves to the new version too) and restarts itself on the new binary. Sessions keep running: they
-belong to Claude Code. Agents built from source (`cargo install`, a `target/` build) never update
-themselves, and neither does any agent before the first release with fleet mode. `auto_update =
-false` in `agent.toml` turns it off.
+The fleet server is the version authority: every machine's agent keeps its pooltime on the
+server's version by itself, so the fleet stays in step. Update the server (and its pool) and the
+machines follow within the hour.
+
+### What the machines follow
+
+The server names a target version in the answer to every report (and in `whoami`). By default it
+is the server's own version. Change it on the server; a running server uses the change at once:
+
+```sh
+pooltime server update-policy                    # the target, self-update state, each machine's versions
+pooltime server update-policy --target latest    # the newest release, as each machine finds it
+pooltime server update-policy --target 1.20.0    # pin one version (machines newer than it go back)
+pooltime server update-policy --target server    # back to the server's own version (the default)
+```
+
+A pin must be 1.20.0 or newer: older agents don't follow their server and would update past it
+again. The policy is kept in `update-policy.json` in the server's fleet dir.
+
+### How an agent updates
+
+`auto_update = true` (the default) in `agent.toml`; `pooltime agent set --auto-update off` turns it
+off (and `on` back on; restart the agent to apply). The agent checks a minute after it starts,
+whenever the server's target changes, and every hour:
+
+- **Behind the target** it installs the target the way pooltime was installed on that machine. It
+  never goes back to an older version unless the server pins one.
+  - **Homebrew** (`chrisjenx/tap/pooltime`): `brew update`, then `brew upgrade
+    chrisjenx/tap/pooltime`, non-interactively. With `HOMEBREW_NO_AUTO_UPDATE` set in the agent's
+    environment `brew update` is left out, and the agent reports the version Homebrew still offers.
+    Homebrew installs only the tap's newest release: a machine can end up newer than the target,
+    and a pin older than the installed version is reported, not installed.
+  - **A release tarball** (a standalone binary, e.g. `install.sh`'s `~/.local/bin`): the release's
+    `pooltime-X.Y.Z-<target>.tar.gz` is downloaded and checked against the release's `SHA256SUMS`
+    (a mismatch, or a list that doesn't name the file, is refused). The new binary must run and
+    name the version (`--version`) before it replaces the old one, which is kept beside it as
+    `pooltime.previous`.
+  - **A binary this user can't write** (root-owned `/usr/local/bin`) is reported as "needs root";
+    nothing runs `sudo`. Builds from source (`cargo install`, a `target/` build) never update.
+- **Then** a pool service on that machine moves onto the new binary without closing its port
+  (`pooltime update --service-only`), and the agent re-executes itself in place: the same process
+  id, so launchd or systemd see no restart. Sessions keep running: they belong to Claude Code's
+  own background supervisor, not to the agent.
+- **Not mid-turn.** While a session is running a turn, or the agent is running a command that
+  changes sessions (a dispatch, reply, stop, rewind), the update waits and looks again every 5
+  minutes. It looks again just before the restart too: a turn that started during the install
+  holds the restart (the new binary stays installed). After 6 hours of waiting it goes ahead
+  anyway: restarting the agent never stops a session.
+- **One at a time.** Whatever replaces the binary (an agent, `server self-update`) holds
+  `.pooltime.update.lock` beside it (in the fleet dir when that folder can't hold it) through the
+  install, the pool move and any rollback; a second updater waits for its next check. Leftover
+  staging files of an interrupted install are removed first, and a version already installed is
+  not downloaded again (so `pooltime.previous` keeps the version before it).
+
+An older fleet server names no target: its agents follow the newest release instead, as before.
+A report answer the agent can't read changes nothing: it keeps the last target.
+
+### Seeing where it stands
+
+- `pooltime agent doctor` on a machine: auto-update on or off, the machine's version against the
+  fleet's target, why it can't update (needs root, Homebrew can't go back, a source build), and
+  the last attempt with its result.
+- `pooltime server tokens` and `pooltime server update-policy` on the server: each machine's
+  pooltime and Claude Code versions and its update state (`current`, `behind`, `deferred`,
+  `failed`, `blocked`), from the server's `machine-versions.json`, so it works with the server
+  stopped.
+- `pooltime view`'s machines page: each machine's versions, and an amber note when its update is
+  behind, waiting, failed or blocked.
+
+### The server and its pool: `pooltime server self-update`
+
+The fleet server's own host (a pool and fleet server installed from a release tarball) updates
+only when asked: it is off by default.
+
+```sh
+pooltime server self-update --check    # is a newer version to go to? changes nothing
+pooltime server self-update            # asks first; --yes (or -y) without a terminal
+pooltime server self-update --timer on # run it every 6 hours (a systemd user timer; launchd on macOS)
+pooltime server self-update --timer off
+```
+
+It moves to the newest release, or with a pinned policy (`update-policy --target X.Y.Z`) to the pin
+and never past it (and never back from a newer version). Carefully, because the pool must not go
+down:
+
+1. The release tarball is checked against `SHA256SUMS`, and the new binary must run and name the
+   release before it replaces the old one (kept as `pooltime.previous`). Any failure changes
+   nothing.
+2. The pool moves onto it without closing its port (the supervisor re-executes in place, as
+   `pooltime update` does). If it can't, the pool keeps serving the old version and the old binary
+   is put back.
+3. The fleet server's service restarts onto it (a server inside `pooltime serve` moved with the
+   pool). Its machines then follow within the hour. With neither a pool service nor a fleet server
+   service to move, it says what is left to restart and doesn't record the update as done.
+
+Only a binary this user can write is replaced, and `--timer on` refuses an install it could never
+update (root-owned, Homebrew, a build from source). Homebrew installs use `pooltime update`. A
+root-owned `/usr/local/bin/pooltime` run by user services is reported as "needs root"; self-update
+never runs sudo. Update such an install by hand:
+
+```sh
+# as root: install the release binary into /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/chrisjenx/pooltime/main/install.sh | sudo env POOLTIME_INSTALL_DIR=/usr/local/bin sh
+# then as the service user: move the pool without closing its port, restart the fleet server
+pooltime update --service-only --yes
+systemctl --user restart pooltime-fleet-server
+```
+
+Or install pooltime where the service user can write (`install.sh`'s default, `~/.local/bin`) and
+install the services from there, so self-update can do it. The last attempt is kept in
+`self-update.json` in the fleet dir and shown by `pooltime server update-policy`. To undo an update
+by hand, move `pooltime.previous` back over `pooltime` and run `pooltime update --service-only
+--yes`.
+
+### Claude Code
+
+Claude Code updates itself: a native install checks in the background and installs new releases
+(`claude update` does it now). `DISABLE_AUTOUPDATER=1` (or `DISABLE_UPDATES`) in a profile's
+`settings.json` `env` turns that off; with [shared settings](#shared-claude-files) it is off on
+every machine. Homebrew's `claude-code` cask updates with `brew upgrade` instead.
+
+The server tells each agent the newest Claude Code any online machine runs. An agent whose Claude
+Code is older runs `claude update`: at most every 6 hours, never while a turn runs, only with
+`auto_update` on, and not when it would be pointless. With Claude Code's updates turned off, on
+the stable channel (`autoUpdatesChannel`, which updates on that channel's schedule), or installed
+with Homebrew, the agent leaves it alone and says why once in its log. `pooltime agent doctor` warns
+when this machine's Claude Code is older than the fleet's newest and could update, or when its
+updates are off; on the stable channel or a Homebrew cask it only says so.
 
 A daily CI job (`.github/workflows/claude-compat.yml`) runs the latest Claude Code release, with a
 fake model upstream, against what fleet mode depends on: what the agent reads (`claude agents

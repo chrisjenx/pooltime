@@ -21,8 +21,8 @@ use super::placement::PlacementError;
 use super::push::{PushConfigView, PushPrefs};
 use super::{CallError, FleetState};
 use crate::fleet::proto::{
-    capability, Command, CommandPoll, CommandResult, MachineReport, PastedImage, Snapshot,
-    ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
+    capability, Command, CommandPoll, CommandResult, MachineReport, PastedImage, ReportAnswer,
+    Snapshot, ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::server::auth::{bearer_of, FleetClient};
 
@@ -452,8 +452,9 @@ async fn cancel_setup(State(state): State<Shared>, Path(secret): Path<String>) -
     }
 }
 
-/// `GET /fleet/v1/whoami` (any token): who the token is, and the Claude Code profile ids the
-/// other machines serve, so a machine can check its own profile groups with theirs.
+/// `GET /fleet/v1/whoami` (any token): who the token is, the Claude Code profile ids the other
+/// machines serve, so a machine can check its own profile groups with theirs, and the fleet's
+/// version target (`update`, for `agent doctor`).
 async fn whoami(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -472,12 +473,13 @@ async fn whoami(
         "name": p.name,
         "role": p.role,
         "fleet_profiles": ids,
+        "update": state.fleet_update(),
     })))
 }
 
-/// Record a machine's report. With the assistant off the answer is `204` as ever; with it on,
-/// `200` with a [`ReportAnswer`](crate::fleet::proto::ReportAnswer): the level and care of this
-/// machine's own sessions only (an older agent ignores the body).
+/// Record a machine's report. The answer is a [`ReportAnswer`]: the fleet's version target, and
+/// with the assistant on the level and care of this machine's own sessions only (an older agent
+/// ignores what it doesn't know).
 async fn report(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -493,20 +495,23 @@ async fn report(
             ),
         ));
     }
+    state.record_versions(&p.name, &report);
     state.registry().report(&p.name, report, Instant::now());
     state.bump();
     state.sample_weights(&p.name);
-    // The report is recorded either way: an answer that can't be made is a plain 204.
-    match &state.assistant {
+    // The report is recorded either way: an assistant answer that can't be made is left out.
+    let mut answer = match &state.assistant {
         Some(a) => match assistant::report_answer(&state, a, p.name).await {
-            Ok(answer) => Ok(Json(answer).into_response()),
+            Ok(answer) => answer,
             Err(_) => {
                 tracing::warn!("assistant: report answer could not be made; sent none");
-                Ok(StatusCode::NO_CONTENT.into_response())
+                ReportAnswer::default()
             }
         },
-        None => Ok(StatusCode::NO_CONTENT.into_response()),
-    }
+        None => ReportAnswer::default(),
+    };
+    answer.update = Some(state.fleet_update());
+    Ok(Json(answer).into_response())
 }
 
 /// An agent's long poll. One that sends `ack` gets acked delivery (see the registry); one that
