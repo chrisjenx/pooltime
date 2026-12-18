@@ -80,7 +80,7 @@ fn staged_temp(path: &Path, bytes: &[u8], mode: u32, d: Durability) -> io::Resul
     Ok(tmp)
 }
 
-fn fsync_dir(dir: &Path) -> io::Result<()> {
+pub fn fsync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 

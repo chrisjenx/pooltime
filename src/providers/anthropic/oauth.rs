@@ -378,6 +378,35 @@ mod tests {
         f
     }
 
+    /// `export --transfer` holds the account lock, moves the account out of the pool, then lets
+    /// go: a refresh that was waiting on that lock finds no credentials and posts nothing (and
+    /// does not recreate the account's directory).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refresh_blocked_by_a_transfer_never_posts() {
+        let fx = fx(creds_expiring_in(10));
+        let fake = fake_token_endpoint(|_| reply(200, &ok_body("new", Some("rt2"), 3600))).await;
+        let p = Arc::new(fx.provider(&fake.url));
+        let id = fx.meta.id.clone();
+        let guard = fx.reg.lock_existing(&id).unwrap();
+        let refresh = {
+            let (p, meta) = (p.clone(), fx.meta.clone());
+            tokio::spawn(async move { p.access_token(&meta, false).await })
+        };
+        // The refresh is now waiting on the lock.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let acct_dir = fx._dir.path().join("accounts").join(id.as_str());
+        let away = fx._dir.path().join("moved-away");
+        std::fs::rename(&acct_dir, &away).unwrap();
+        drop(guard);
+        assert!(refresh.await.unwrap().is_err());
+        assert_eq!(fake.hits.load(Ordering::SeqCst), 0, "no token request");
+        assert!(!acct_dir.exists(), "no lock-only directory left behind");
+        // And one that starts afterwards does not either.
+        assert!(p.access_token(&fx.meta, true).await.is_err());
+        assert_eq!(fake.hits.load(Ordering::SeqCst), 0);
+        assert!(!acct_dir.exists());
+    }
+
     #[tokio::test]
     async fn successful_refresh_heals_an_unverified_account() {
         // A forced refresh (the recheck path) of a still-fresh access token.

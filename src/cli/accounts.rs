@@ -115,10 +115,11 @@ pub enum AccountsCmd {
     /// Write every account (with its live sign-in), its weights and the pool's settings to one
     /// passphrase-encrypted file, to move the pool to another machine.
     ///
-    /// The file holds live refresh tokens: keep it private and delete it after importing. Stop
-    /// the pool here (best before exporting) and keep it stopped (`pooltime service uninstall`,
-    /// or `accounts remove` after the import): refresh tokens rotate, so two machines refreshing
-    /// the same account log each other out.
+    /// The file holds live refresh tokens: keep it private and delete it after importing.
+    /// Refresh tokens rotate, so two machines refreshing the same account log each other out:
+    /// --transfer takes the accounts out of this pool as it exports them (`accounts reclaim`
+    /// puts them back). While this pool runs, a plain export is refused unless --transfer or
+    /// --copy (a backup) is given.
     /// Not the same as `pooltime import bro`, which migrates from bro-cli.
     Export(super::transfer::ExportArgs),
     /// Add the accounts and settings from an `accounts export` file (works with or without a
@@ -127,6 +128,13 @@ pub enum AccountsCmd {
     /// Sign-ins that had already expired are not restored: those accounts need
     /// `pooltime accounts login`. Delete the file afterwards: it holds live refresh tokens.
     Import(super::transfer::ImportArgs),
+    /// Put back the accounts an `accounts export --transfer` took out of this pool (the newest
+    /// transfer unless --from).
+    ///
+    /// Only while the machine they went to has not used them: once it has refreshed a sign-in,
+    /// the copy here is logged out. Then move them back with `accounts export --transfer` there
+    /// and `accounts import` here instead.
+    Reclaim(super::transfer::ReclaimArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -170,6 +178,7 @@ pub async fn run(paths: &Paths, cmd: AccountsCmd) -> anyhow::Result<i32> {
     match cmd {
         AccountsCmd::Export(args) => super::transfer::export(paths, args).await,
         AccountsCmd::Import(args) => super::transfer::import(paths, args).await,
+        AccountsCmd::Reclaim(args) => super::transfer::reclaim(paths, args).await,
         AccountsCmd::List { json } => {
             let status = client::require(paths).await?.get("/api/v1/status").await?;
             if json {

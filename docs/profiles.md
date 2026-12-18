@@ -11,8 +11,10 @@ Connecting a profile points Claude Code at the pool; disconnecting puts back exa
 
 ## Connect
 
-Every `connect`, including the bare listing form, needs a running pool (it asks the pool and
-checks its `/health` first); start it with `pooltime service install` or `pooltime serve`.
+Every `connect` to this machine's pool, including the bare listing form, needs that pool running
+(it asks the pool and checks its `/health` first); start it with `pooltime service install` or
+`pooltime serve`. Pointing a profile at a pool on another machine, or at no pool, needs none:
+see [Switch between pools](#switch-between-pools).
 
 ```sh
 pooltime connect                    # list the profiles found and their state; changes nothing
@@ -59,6 +61,69 @@ off while `ANTHROPIC_AUTH_TOKEN` is set, and voice audio goes straight to api.an
 to `ANTHROPIC_BASE_URL`, so the pool cannot carry it. Use the OS dictation instead (macOS: press
 Fn twice, or set it up in System Settings → Keyboard → Dictation). `pooltime doctor` notes this
 with an `i voice` line.
+
+## Switch between pools
+
+A profile can use this machine's pool, a pool on another machine (an always-on host, reached over
+Tailscale or your LAN), or no pool at all. One command switches it, atomically per file, and
+`--dry-run` shows what it would do first:
+
+```sh
+pooltime connect --remote http://pool-host:3460 --auth-token-file ~/pool-key claude-personal
+pooltime connect --local claude-personal      # back to this machine's pool (it must be running)
+pooltime connect --direct claude-personal     # no pool: Claude Code's own login
+pooltime connect --remote http://pool-host:3460 --dry-run --all
+```
+
+`--remote URL` (the pool's root URL; `http://` is fine inside a tailnet, which encrypts):
+
+- first checks the pool: its `/health` must answer as a pooltime, and it must take the key
+  (checked with a request that is refused before anything goes upstream, so it costs no quota).
+  If either fails, nothing is written (`--no-check` switches anyway);
+- sends the key from `--auth-token-file` (its first line; `-` reads standard input; never a
+  command-line argument), else the key the profile already sends (enough when the remote pool
+  took over this machine's `proxy_key`, see `accounts import --replace-network-settings`);
+- writes `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` with the same snapshot rules as a local
+  connect, with Sonnet/Haiku pins from the remote pool's catalog (kept as they are when it has
+  none); run it again to refresh them, since the remote pool does not sync profiles on this
+  machine;
+- takes the profile off this machine's pool: it leaves `config.toml`'s `[[profiles]]` (so a local
+  daemon never pulls it back, and `service uninstall` does not touch it) and loses its MCP entry
+  (the MCP server is loopback-only). A status line wrapper stays and reports the remote pool;
+- records the profile in `~/.pooltime/run/remote-profiles.json` (id, directory, URL; never the key).
+
+Needs no pool on this machine. Sessions already running keep the settings they started with;
+restart them.
+
+`--local` is a plain `connect` (it needs the pool here). It does not bring the MCP entry back
+unless you add `--mcp` (it says so). A plain `connect` or `disconnect` of a remote-pointed profile
+also forgets its remote record (`disconnect` restores the profile's own settings, like
+`--direct`), so the status line never reports a pool the profile no longer uses: it shows the
+remote segment only while the profile still points at the recorded URL.
+
+`--all` with `--local`, `--remote` or `--direct` skips `~/.claude-work` (a profile with its own
+owner); name it to include it.
+
+`--direct` is the break-glass: it works with every pool down and pooltime's daemon not running.
+It disconnects the profile (restoring its own values from the snapshot), and if an
+`ANTHROPIC_BASE_URL` or `ANTHROPIC_AUTH_TOKEN` is still set afterwards (one `agent setup` wrote,
+or one from before any pool), it saves `settings.json` as `settings.json.pooltime-backup-<time>`
+(0600) and removes both. Claude Code then uses its own login: run `claude` and `/login` with one
+subscription if it asks. If pooltime itself is broken, the
+[runbook](pool-move-runbook.md#break-glass-claude-code-without-any-pool) has the same edit as a
+one-line shell command.
+
+With nothing named, `--local`, `--remote` and `--direct` list the profiles found and where each
+points now, and change nothing.
+
+`pooltime doctor` checks each remote pool the profiles use (answers, accounts ready, takes each
+profile's key) and prints the commands back. On a machine whose profiles all use a remote pool
+(no accounts and no pool service here) it skips the local pool checks. The status line segment of
+a remote-pointed profile reads `pool 5/6 · remote`, `⚠ remote pool unreachable`, `remote pool
+restarting`, or `remote pool ?` (not checked in the last two minutes). The status line itself
+still makes no network call: every 30 seconds at most it starts a background
+`pooltime statusline --probe-remote` that checks the pool's `/health` and updates
+`~/.pooltime/run/remote-health.json`.
 
 ## Keeping profiles in sync
 

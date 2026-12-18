@@ -1,5 +1,10 @@
-//! `pooltime accounts export|import`: move a pool to another machine without signing every
-//! account in again (the bundle and its encryption: [`crate::accounts::transfer`]).
+//! `pooltime accounts export|import|reclaim`: move a pool to another machine without signing
+//! every account in again (the bundle and its encryption: [`crate::accounts::transfer`]).
+//!
+//! `export --transfer` takes the accounts out of this pool while it writes the file (they go to
+//! `transferred/<stamp>/`, where no refresh can reach them), so the two machines never refresh
+//! the same sign-in; `reclaim` puts them back. A plain export while this pool runs is refused
+//! unless `--copy` says it is meant as a second copy (a backup).
 //!
 //! Export reads the files directly (the daemon may be running; every file is replaced
 //! atomically, so a read never sees half a write). Import writes accounts the way
@@ -32,12 +37,18 @@ use crate::config::{Config, Paths};
 use crate::models::ModelTable;
 use crate::store::Store;
 
-/// Said after every export (and in the docs): both machines refreshing the same sign-in can
-/// log each other out, because refresh tokens rotate.
+/// Said after every plain export (and in the docs): both machines refreshing the same sign-in
+/// can log each other out, because refresh tokens rotate.
 pub const STOP_OLD_POOL_HINT: &str = "\
 Next: import it on the new machine, then stop the pool here for good (`pooltime service \
 uninstall`, or remove the accounts with `pooltime accounts remove <name>`). Refresh tokens \
 rotate: whichever machine refreshes an account first logs the other one out of it.";
+
+/// Said after a transfer.
+pub const TRANSFERRED_HINT: &str = "\
+These accounts are no longer in this pool (it cannot refresh them, so the two machines never \
+log each other out). Next: `pooltime accounts import FILE` on the new machine. To undo before \
+the new machine has used them: `pooltime accounts reclaim` here.";
 
 /// Said after every export and import.
 pub const DELETE_FILE_HINT: &str = "holds live sign-ins (refresh tokens)";
@@ -53,6 +64,32 @@ pub struct ExportArgs {
     /// (or set POOLTIME_EXPORT_PASSPHRASE).
     #[arg(long, value_name = "PATH")]
     pub passphrase_file: Option<PathBuf>,
+    /// Move the pool: take every account out of this pool as it is exported (holding each
+    /// account's refresh lock), so only the machine that imports the file can refresh them.
+    /// `accounts reclaim` puts them back.
+    #[arg(long, conflicts_with = "copy")]
+    pub transfer: bool,
+    /// Export while this pool keeps running and keeps its accounts (a backup). Never import
+    /// such a copy while this pool runs: the two would log each other out.
+    #[arg(long)]
+    pub copy: bool,
+    /// Also include the usage history (`pooltime.db`: journal, usage history, rate-limit
+    /// state), restored by import on a machine where pooltime is not running.
+    #[arg(long)]
+    pub with_history: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ReclaimArgs {
+    /// Do not ask before putting the accounts back (required without a terminal).
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+    /// Which transfer (a name under `~/.pooltime/transferred/`); default: the newest.
+    #[arg(long, value_name = "NAME")]
+    pub from: Option<String>,
+    /// Show what would be put back without moving anything.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -166,6 +203,14 @@ fn describe(b: &Bundle) -> String {
     s
 }
 
+/// Why a plain export is refused while this pool runs.
+pub const LIVE_POOL_REFUSAL: &str = "\
+pooltime is running here: an export it keeps serving would leave two live pools with the same \
+accounts, and refresh tokens rotate (whichever refreshes first logs the other out). Pass \
+--transfer to move the accounts out of this pool as they are exported (undo: `pooltime \
+accounts reclaim`), or --copy for a backup you will not import while this pool runs. Nothing \
+was written.";
+
 pub async fn export(paths: &Paths, args: ExportArgs) -> anyhow::Result<i32> {
     if !args.force && std::fs::symlink_metadata(&args.file).is_ok() {
         bail!(
@@ -173,11 +218,29 @@ pub async fn export(paths: &Paths, args: ExportArgs) -> anyhow::Result<i32> {
             args.file.display()
         );
     }
+    if !args.transfer && !args.copy {
+        // Fail closed: if we cannot tell whether a pool runs here, assume one does.
+        match client::find(paths).await {
+            Ok(None) => {}
+            Ok(Some(_)) => bail!("{LIVE_POOL_REFUSAL}"),
+            Err(e) => bail!(
+                "cannot tell whether pooltime is running here ({e:#}); pass --transfer or --copy. \
+                 Nothing was written."
+            ),
+        }
+    }
     let pw = passphrase(args.passphrase_file.as_deref(), Purpose::Export)?;
     let now = OffsetDateTime::now_utc();
-    let collected = transfer::collect(paths, now.replace_nanosecond(0).unwrap_or(now))?;
+    let now = now.replace_nanosecond(0).unwrap_or(now);
+    if args.transfer {
+        return export_transfer(paths, &args, pw, now).await;
+    }
+    let mut collected = transfer::collect(paths, now)?;
     if collected.bundle.accounts.is_empty() {
         bail!("there are no accounts to export");
+    }
+    if args.with_history {
+        collected.bundle.history_db = history(paths)?;
     }
     for id in &collected.unreadable {
         eprintln!(
@@ -207,6 +270,147 @@ pub async fn export(paths: &Paths, args: ExportArgs) -> anyhow::Result<i32> {
         );
     }
     println!("{STOP_OLD_POOL_HINT}");
+    Ok(0)
+}
+
+/// `pooltime.db` for the bundle, base64.
+fn history(paths: &Paths) -> anyhow::Result<Option<String>> {
+    use base64::Engine;
+    let db = transfer::snapshot_db(paths)?;
+    if db.is_none() {
+        eprintln!("note: there is no usage history (pooltime.db) to include");
+    }
+    Ok(db.map(|b| base64::engine::general_purpose::STANDARD.encode(b)))
+}
+
+/// `export --transfer`: see [`transfer::transfer_out`] (the file appears only once the accounts
+/// are out of this pool; any failure moves them back).
+async fn export_transfer(
+    paths: &Paths,
+    args: &ExportArgs,
+    pw: SecretString,
+    now: OffsetDateTime,
+) -> anyhow::Result<i32> {
+    let (paths2, with_history) = (paths.clone(), args.with_history);
+    let file = args.file.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let hist_paths = paths2.clone();
+        let out = transfer::transfer_out(
+            &paths2,
+            &file,
+            pw,
+            now,
+            move || {
+                if with_history {
+                    history(&hist_paths)
+                } else {
+                    Ok(None)
+                }
+            },
+            None,
+            transfer::FailPoint::None,
+        )?;
+        let what = describe(&out.bundle);
+        Ok::<_, anyhow::Error>((out.moved, out.stash, out.unreadable, what))
+    })
+    .await
+    .context("transfer task")??;
+    let (moved, kept_in, unreadable, what) = out;
+    for id in &unreadable {
+        eprintln!(
+            "warning: '{id}' has an unreadable credentials.json; exported without its sign-in \
+             (sign it in on the new machine)"
+        );
+    }
+    println!(
+        "exported {what} to {} (mode 0600) and took {} out of this pool (kept in {})",
+        args.file.display(),
+        plural(moved.len(), "account", "accounts"),
+        kept_in.display()
+    );
+    println!(
+        "warning: {} {DELETE_FILE_HINT}: move it over a channel you trust and delete it once \
+         it is imported.",
+        args.file.display()
+    );
+    println!("{TRANSFERRED_HINT}");
+    Ok(0)
+}
+
+/// `pooltime accounts reclaim`.
+pub async fn reclaim(paths: &Paths, args: ReclaimArgs) -> anyhow::Result<i32> {
+    let all = transfer::stashes(paths);
+    let chosen = match &args.from {
+        Some(name) => all.iter().find(|(n, _)| n == name),
+        None => all.last(),
+    };
+    let Some((name, dir)) = chosen else {
+        match &args.from {
+            Some(n) => bail!(
+                "no transfer named {n:?} here (have: {})",
+                if all.is_empty() {
+                    "none".to_string()
+                } else {
+                    all.iter()
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ),
+            None => bail!("no transferred accounts to reclaim here"),
+        }
+    };
+    if !args.dry_run && !args.yes {
+        eprintln!(
+            "Reclaim puts the accounts of transfer {name} back into this pool. If the machine \
+             they went to still has them (its pool running, or able to start), the two pools \
+             will log each other out: refresh tokens rotate. Only go on if that machine never \
+             imported them, or its pool is stopped and its accounts removed."
+        );
+        if !std::io::stdin().is_terminal() {
+            bail!("no terminal to confirm on: pass --yes. Nothing was moved.");
+        }
+        if !client::confirm("Put them back?").await? {
+            println!("nothing was moved");
+            return Ok(1);
+        }
+    }
+    let (p, d, dry) = (paths.clone(), dir.clone(), args.dry_run);
+    let outcome = tokio::task::spawn_blocking(move || transfer::reclaim(&p, &d, dry))
+        .await
+        .context("reclaim task")??;
+    let verb = if dry { "would put back" } else { "put back" };
+    let mut restored = 0;
+    for o in &outcome {
+        match o {
+            transfer::Reclaim::Restored(id) => {
+                restored += 1;
+                println!("  {id}: {verb}");
+            }
+            transfer::Reclaim::Exists(id) => println!(
+                "  {id}: skipped, an account with this name is in this pool (kept in the transfer)"
+            ),
+        }
+    }
+    println!(
+        "{verb} {} from transfer {name}",
+        plural(restored, "account", "accounts")
+    );
+    println!(
+        "warning: these sign-ins are only good if the machine they went to never used them; an \
+         account that shows \"needs login\" was refreshed there. Then stop the pool there and \
+         move them back with `pooltime accounts export --transfer` there and `pooltime accounts \
+         import` here."
+    );
+    if !dry && restored > 0 {
+        if matches!(client::find(paths).await, Ok(Some(_))) {
+            println!("restart pooltime so it picks them up at once: `pooltime service restart`");
+        } else {
+            println!(
+                "start pooltime to serve them: `pooltime service install` or `pooltime serve`"
+            );
+        }
+    }
     Ok(0)
 }
 
@@ -337,10 +541,28 @@ pub async fn import(paths: &Paths, args: ImportArgs) -> anyhow::Result<i32> {
         describe(&bundle)
     );
 
+    if bundle.transfer {
+        println!(
+            "this export was a transfer: the machine it came from no longer holds these accounts"
+        );
+    }
+
     let found = client::find(paths).await?;
     if let Some(c) = &found {
         check_daemon_home(c).await?;
     }
+    let history = match &bundle.history_db {
+        Some(b64) => {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|_| {
+                    anyhow!("the export's usage history is damaged; nothing was imported")
+                })?;
+            Some(bytes)
+        }
+        None => None,
+    };
 
     // Plan and validate everything before the first write.
     let config = match &bundle.config_toml {
@@ -364,6 +586,7 @@ pub async fn import(paths: &Paths, args: ImportArgs) -> anyhow::Result<i32> {
     };
     let (mut imported, mut failed) = (0, 0);
     let mut sign_in = Vec::new();
+    let mut fresh: Vec<&str> = Vec::new();
     for p in &planned {
         let id = p.a.meta.id.as_str();
         let provider = p.a.meta.provider;
@@ -379,6 +602,13 @@ pub async fn import(paths: &Paths, args: ImportArgs) -> anyhow::Result<i32> {
                 .to_string(),
             Outcome::Failed(e) => format!("FAILED: {e}"),
         };
+        // Only a usable imported sign-in makes a kept copy here the older one.
+        if matches!(
+            outcome,
+            Outcome::Added(Login::Usable) | Outcome::Replaced(Login::Usable)
+        ) {
+            fresh.push(id);
+        }
         match &outcome {
             Outcome::Added(l) | Outcome::Replaced(l) => {
                 imported += 1;
@@ -405,6 +635,27 @@ pub async fn import(paths: &Paths, args: ImportArgs) -> anyhow::Result<i32> {
     }
     if let Target::Offline { state: Some(s) } = &target {
         s.flush().await?;
+    }
+    let moved_aside = transfer::supersede_stashed(paths, &fresh, bundle.created_at);
+    if moved_aside > 0 {
+        println!(
+            "moved {moved_aside} older copies this machine kept from an earlier transfer to {}",
+            paths.home.join(transfer::SUPERSEDED_DIR).display()
+        );
+    }
+    if let Some(bytes) = &history {
+        if found.is_some() || super::doctor::pool_service_installed(paths) {
+            println!(
+                "usage history: NOT restored (pooltime is running or installed as a service \
+                 here; restore it before `pooltime service install`, or `pooltime service \
+                 uninstall` first, then import again with --replace)"
+            );
+        } else if paths.db.exists() && !args.replace {
+            println!("usage history: kept this machine's (--replace takes the export's)");
+        } else {
+            transfer::restore_db(paths, bytes).context("restoring the usage history")?;
+            println!("usage history: restored");
+        }
     }
 
     let mut restart = false;
@@ -713,6 +964,8 @@ mod tests {
             ],
             config_toml: None,
             models_toml: None,
+            transfer: false,
+            history_db: None,
         };
         let now = OffsetDateTime::now_utc();
         let p = plan(&reg, &bundle, true, now);
