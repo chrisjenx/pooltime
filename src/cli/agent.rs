@@ -53,8 +53,8 @@ pub enum AgentCmd {
         /// A repo sessions can be dispatched to (repeatable); replaces the list.
         #[arg(long = "repo", value_name = "NAME=PATH", value_parser = parse_repo)]
         repos: Vec<(String, String)>,
-        /// A folder whose subfolders (git repos or not) are offered too (repeatable); replaces the list. Only
-        /// `--repo` repos are cleaned up automatically.
+        /// A folder whose subfolders are offered too, git repos or not; hidden ones aren't
+        /// (repeatable; replaces the list). Only `--repo` repos are cleaned up automatically.
         #[arg(long = "repo-root", value_name = "DIR")]
         repo_roots: Vec<String>,
         /// Command whose stdout is one number (lower = more room), used for placement; one quoted
@@ -315,6 +315,16 @@ fn describe_share_hidden(cfg: &AgentConfig) -> String {
     format!("sharing hidden folders: {}", dirs.join(", "))
 }
 
+/// What to do after a join: add repos when there are none yet (a first join), else start (or
+/// restart) the agent.
+fn join_next_step(cfg: &AgentConfig) -> &'static str {
+    if cfg.repos.is_empty() && cfg.repo_roots.is_empty() {
+        "next: pooltime agent set --repo NAME=PATH ..., then pooltime agent run"
+    } else {
+        "next: pooltime agent run (or restart the agent service)"
+    }
+}
+
 fn split_command(s: &str) -> Vec<String> {
     s.split_whitespace().map(str::to_owned).collect()
 }
@@ -356,7 +366,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 cfg.save(&dir)?;
                 println!("sharing Claude files via {}", cfg.share.dir.display());
             }
-            println!("next: pooltime agent set --repo NAME=PATH ..., then pooltime agent run");
+            println!("{}", join_next_step(&cfg));
             Ok(0)
         }
         AgentCmd::Share {
@@ -615,11 +625,14 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
 }
 
 fn init_logging() {
+    use std::io::IsTerminal;
+    // A service's log is a file: no colour codes in it.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env(crate::logging::LOG_ENV)
                 .unwrap_or_else(|_| "info".into()),
         )
+        .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr)
         .try_init();
 }
@@ -676,6 +689,20 @@ mod tests {
         );
         set_project_colors(&mut c, vec![String::new()]).unwrap();
         assert!(c.colors.is_empty());
+    }
+
+    #[test]
+    fn a_rejoin_with_repos_does_not_ask_for_them_again() {
+        let mut c = cfg();
+        assert!(join_next_step(&c).contains("agent set --repo"));
+        c.repos.insert("app".into(), "/Users/me/git/app".into());
+        assert_eq!(
+            join_next_step(&c),
+            "next: pooltime agent run (or restart the agent service)"
+        );
+        let mut c = cfg();
+        c.repo_roots = vec!["~/git".into()];
+        assert!(!join_next_step(&c).contains("--repo"));
     }
 
     #[test]

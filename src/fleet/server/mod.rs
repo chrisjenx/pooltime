@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 use self::assistant::Assistant;
-use self::auth::FleetAuth;
+use self::auth::{FleetAuth, Role};
 use self::registry::{EnqueueError, Registry};
 use crate::config::{AssistantCfg, FleetCfg};
 use crate::fleet::proto::{Command, CommandResult, Snapshot};
@@ -199,6 +199,35 @@ impl FleetState {
         });
     }
 
+    /// Drop machines whose machine token was revoked (`pooltime server revoke` writes the
+    /// database from another process) from the snapshot. Returns whether any went.
+    pub fn forget_revoked(&self) -> bool {
+        let live = match self.auth.active_names(Role::Machine) {
+            Ok(live) => live,
+            Err(e) => {
+                tracing::warn!("listing live machine tokens failed: {e:#}");
+                return false;
+            }
+        };
+        let gone = self.registry().retain_machines(|name| live.contains(name));
+        if gone {
+            self.bump();
+        }
+        gone
+    }
+
+    /// Check for revoked machines now and then. Needs a tokio runtime.
+    pub fn start_revoked_sweeps(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(REVOKED_SWEEP).await;
+                let Some(state) = weak.upgrade() else { return };
+                state.forget_revoked();
+            }
+        });
+    }
+
     fn registry(&self) -> MutexGuard<'_, Registry> {
         self.registry.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -323,6 +352,8 @@ pub struct Pool {
 }
 
 const PORT_FILE: &str = "port";
+/// How often a running server looks for machines revoked by `pooltime server revoke`.
+const REVOKED_SWEEP: Duration = Duration::from_secs(15);
 
 /// A fleet server ready to run: its tokens and keys, certificate and address.
 #[derive(Clone)]
@@ -396,6 +427,7 @@ impl Hosted {
             assistant::run::prune_while_off(&state.settings);
         }
         state.start_upload_sweeps();
+        state.start_revoked_sweeps();
         serve(listener, self.tls, router(state)).await
     }
 
@@ -469,6 +501,31 @@ mod tests {
             },
             Instant::now(),
         );
+    }
+
+    #[test]
+    fn a_revoked_machine_leaves_the_snapshot() {
+        let d = tempfile::tempdir().unwrap();
+        let state = state_in(d.path());
+        let code = state
+            .auth
+            .create_join_code(
+                Role::Machine,
+                "m1",
+                auth::JOIN_TTL,
+                "https://127.0.0.1:1",
+                auth::CodeTrust::Pinned(&"ab".repeat(32)),
+            )
+            .unwrap();
+        let code = auth::JoinCode::decode(&code).unwrap().code;
+        state.auth.redeem(&code).unwrap();
+        machine(&state, &[]);
+        assert!(!state.forget_revoked());
+        assert_eq!(state.snapshot().machines.len(), 1);
+        state.auth.revoke("m1").unwrap();
+        assert!(state.forget_revoked());
+        assert!(state.snapshot().machines.is_empty());
+        assert!(!state.snapshot_json().contains("\"m1\""));
     }
 
     fn state_in(d: &Path) -> Arc<FleetState> {

@@ -184,6 +184,18 @@ impl Registry {
             .is_some_and(|e| e.report.capabilities.iter().any(|c| c == cap))
     }
 
+    /// Drop every machine `keep` says no to (its token was revoked): it leaves the snapshot
+    /// rather than staying listed offline. Returns whether any went.
+    pub fn retain_machines(&mut self, keep: impl Fn(&str) -> bool) -> bool {
+        let before = self.machines.len();
+        self.machines.retain(|name, _| keep(name));
+        let gone = self.machines.len() != before;
+        if gone {
+            self.version = self.version.wrapping_add(1);
+        }
+        gone
+    }
+
     /// Bumped by every change a snapshot can show.
     pub fn version(&self) -> u64 {
         self.version
