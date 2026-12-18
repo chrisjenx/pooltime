@@ -285,6 +285,9 @@ pub enum ActivityKind {
     /// Claude Code says working, but nothing runs, nothing is scheduled and the transcript is
     /// quiet.
     Idle,
+    /// Claude Code says working, but its turn keeps failing to reach the model API (it is
+    /// retrying, with no output for a while). Clears once output resumes.
+    Stalled,
     #[serde(other)]
     Unknown,
 }
@@ -646,6 +649,10 @@ pub struct JudgeVerdict {
 pub struct CompareVerdict {
     pub matched: bool,
     pub reason: String,
+    /// What kind of decision the owner's own answer made: one of the always-ask types, or
+    /// `none`. Absent from an older agent: not known, and then never counted toward a raise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_ask_type: Option<AskType>,
 }
 
 /// The assistant's summary in a [`Snapshot`], for views and the status line.

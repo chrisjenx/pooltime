@@ -1,0 +1,462 @@
+//! Default session colours by project folder (`[colors]` in `agent.toml`).
+//!
+//! A session the agent sees for the first time without a colour gets the colour of the deepest
+//! configured folder its working folder (or project folder) is in, the way `/color NAME` sets
+//! it: `color` in the job's `state.json`. That is done once per session: a colour the session
+//! already has is never replaced, and a session the user resets (`/color default`) is not
+//! coloured again. Which sessions were handled is kept, bounded, in `session-colors.json` in
+//! the agent's folder, so a restart does not colour them again either.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+
+use crate::fleet::proto::SessionInfo;
+use crate::fsutil::atomic_write;
+
+/// The colours `/color` takes.
+pub const COLORS: [&str; 8] = [
+    "red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan",
+];
+
+/// How many handled sessions are remembered (the oldest are forgotten first).
+const KEEP: usize = 5000;
+const FILE: &str = "session-colors.json";
+
+/// `name` as one of [`COLORS`] (any case), else `None`.
+pub fn color_name(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    COLORS
+        .iter()
+        .copied()
+        .find(|c| c.eq_ignore_ascii_case(name))
+}
+
+/// A folder as the rules compare it: `~` expanded, and resolved (symlinks, `..`) when it exists.
+pub fn resolve_dir(dir: &str) -> PathBuf {
+    let p = super::config::expand_home(dir.trim());
+    std::fs::canonicalize(&p).unwrap_or(p)
+}
+
+/// `DIR=COLOR` from `pooltime agent set --project-color`, the folder resolved and the colour
+/// checked. The last `=` splits, so a folder may contain one.
+pub fn parse_project_color(s: &str) -> anyhow::Result<(String, &'static str)> {
+    let Some((dir, color)) = s.rsplit_once('=') else {
+        anyhow::bail!("--project-color {s}: expected DIR=COLOR");
+    };
+    if dir.trim().is_empty() {
+        anyhow::bail!("--project-color {s}: name a folder");
+    }
+    let Some(color) = color_name(color) else {
+        anyhow::bail!(
+            "--project-color {s}: unknown colour {color:?} (one of {})",
+            COLORS.join(", ")
+        );
+    };
+    Ok((resolve_dir(dir).to_string_lossy().into_owned(), color))
+}
+
+/// The configured folders and their colours.
+#[derive(Debug, Default, Clone)]
+pub struct Rules(Vec<(PathBuf, &'static str)>);
+
+impl Rules {
+    /// From `[colors]`; an entry with an unknown colour or no folder is skipped with a warning.
+    pub fn new(colors: &BTreeMap<String, String>) -> Rules {
+        let mut rules = Vec::new();
+        for (dir, color) in colors {
+            match (color_name(color), dir.trim().is_empty()) {
+                (Some(c), false) => rules.push((resolve_dir(dir), c)),
+                _ => tracing::warn!("[colors]: ignoring {dir:?} = {color:?}"),
+            }
+        }
+        Rules(rules)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The colour of the deepest folder any of `paths` is (or is under), compared by whole path
+    /// components, as given and resolved.
+    pub fn color_for(&self, paths: &[&str]) -> Option<&'static str> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for p in paths.iter().filter(|p| !p.is_empty()) {
+            let p = PathBuf::from(p);
+            if let Ok(real) = std::fs::canonicalize(&p) {
+                candidates.push(real);
+            }
+            candidates.push(p);
+        }
+        self.0
+            .iter()
+            .filter(|(dir, _)| candidates.iter().any(|p| p.starts_with(dir)))
+            .max_by_key(|(dir, _)| dir.components().count())
+            .map(|(_, c)| *c)
+    }
+}
+
+/// Default colours being applied: the rules, and the sessions already handled.
+pub struct Painter {
+    rules: Rules,
+    file: PathBuf,
+    /// Session id → when it was handled (unix ms): coloured here, or seen with a colour.
+    handled: HashMap<String, u64>,
+    /// Sessions seen without a colour and matching no folder (the rules don't change while the
+    /// agent runs, so they are not checked again).
+    unmatched: HashSet<String>,
+}
+
+impl Painter {
+    /// The rules of `colors`, remembering in `state_dir` (the agent's folder).
+    pub fn new(colors: &BTreeMap<String, String>, state_dir: &Path) -> Painter {
+        let file = state_dir.join(FILE);
+        let handled = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Painter {
+            rules: Rules::new(colors),
+            file,
+            handled,
+            unmatched: HashSet::new(),
+        }
+    }
+
+    /// Colour the sessions in `sessions` that need it, in their own profile's folder
+    /// (`dir_of(profile id)`), and show the colour in `sessions` at once. Never fails: a session
+    /// whose file can't be written now is tried again next time.
+    pub fn apply(
+        &mut self,
+        sessions: &mut [SessionInfo],
+        dir_of: impl Fn(Option<&str>) -> Option<PathBuf>,
+        now_ms: u64,
+    ) {
+        if self.rules.is_empty() {
+            return;
+        }
+        let before = self.handled.len();
+        let mut changed = false;
+        for s in sessions.iter_mut() {
+            // A degraded row couldn't read state.json: its colour is unknown.
+            if s.degraded
+                || s.session_id.is_empty()
+                || self.handled.contains_key(&s.session_id)
+                || self.unmatched.contains(&s.session_id)
+            {
+                continue;
+            }
+            if s.color.is_some() {
+                self.handled.insert(s.session_id.clone(), now_ms);
+                continue;
+            }
+            let Some(color) = self.rules.color_for(&[&s.cwd, &s.project_dir]) else {
+                if self.unmatched.len() >= KEEP {
+                    self.unmatched.clear();
+                }
+                self.unmatched.insert(s.session_id.clone());
+                continue;
+            };
+            let Some(dir) = dir_of(s.profile.as_deref()) else {
+                continue;
+            };
+            match crate::fleet::claude::jobfiles::set_color_if_unset(&dir, &s.job_id, color) {
+                Ok(written) => {
+                    if written {
+                        tracing::info!(session = %s.session_id, color, "default colour set");
+                        s.color = Some(color.to_owned());
+                    }
+                    self.handled.insert(s.session_id.clone(), now_ms);
+                    changed = true;
+                }
+                Err(e) => tracing::debug!(session = %s.session_id, "default colour: {e:#}"),
+            }
+        }
+        if changed || self.handled.len() != before {
+            self.trim();
+            if let Err(e) = self.save() {
+                tracing::warn!("default colours: {e:#}");
+            }
+        }
+    }
+
+    /// Forget the oldest handled sessions past [`KEEP`].
+    fn trim(&mut self) {
+        if self.handled.len() <= KEEP {
+            return;
+        }
+        let mut by_age: Vec<(u64, String)> =
+            self.handled.drain().map(|(id, at)| (at, id)).collect();
+        by_age.sort_unstable_by(|a, b| b.cmp(a));
+        by_age.truncate(KEEP);
+        self.handled = by_age.into_iter().map(|(at, id)| (id, at)).collect();
+    }
+
+    fn save(&self) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec(&self.handled)?;
+        atomic_write(&self.file, &bytes, 0o600)
+            .with_context(|| format!("write {}", self.file.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn rules(pairs: &[(&Path, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(d, c)| (d.to_string_lossy().into_owned(), (*c).to_owned()))
+            .collect()
+    }
+
+    /// A config dir with job `job` whose state.json is `state`.
+    fn job(config: &Path, job: &str, state: Value) {
+        let d = config.join("jobs").join(job);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("state.json"), state.to_string()).unwrap();
+    }
+
+    fn color_of(config: &Path, job: &str) -> Value {
+        let text = std::fs::read_to_string(config.join("jobs").join(job).join("state.json"));
+        serde_json::from_str::<Value>(&text.unwrap()).unwrap()["color"].clone()
+    }
+
+    fn session(sid: &str, job: &str, cwd: &Path, profile: &str) -> SessionInfo {
+        let cwd = cwd.to_string_lossy().into_owned();
+        SessionInfo {
+            session_id: sid.into(),
+            job_id: job.into(),
+            project_dir: cwd.clone(),
+            cwd,
+            profile: Some(profile.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn colour_names_are_checked() {
+        for c in COLORS {
+            assert_eq!(color_name(c), Some(c));
+        }
+        assert_eq!(color_name(" Blue "), Some("blue"));
+        for bad in ["", "default", "mauve", "reds", "#ff0000"] {
+            assert_eq!(color_name(bad), None, "{bad}");
+        }
+        assert!(parse_project_color("/x/app=mauve").is_err());
+        assert!(parse_project_color("/x/app").is_err());
+        assert!(parse_project_color("=red").is_err());
+        assert_eq!(
+            parse_project_color("/x/a=b=Pink").unwrap(),
+            ("/x/a=b".into(), "pink")
+        );
+    }
+
+    #[test]
+    fn tilde_is_expanded() {
+        let home = crate::config::home_dir().unwrap();
+        let (dir, c) = parse_project_color("~/git/example-app=green").unwrap();
+        assert_eq!(
+            PathBuf::from(dir),
+            resolve_dir(&home.join("git/example-app").to_string_lossy())
+        );
+        assert_eq!(c, "green");
+    }
+
+    #[test]
+    fn the_deepest_folder_wins_and_worktrees_count_by_their_path() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path().canonicalize().unwrap();
+        let app = r.join("example-app");
+        let web = app.join("web");
+        let wt = app.join(".claude/worktrees/x");
+        let other = r.join("example-app-2");
+        for d in [&web, &wt, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let rules = Rules::new(&rules(&[(&r, "yellow"), (&app, "green"), (&web, "cyan")]));
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        assert_eq!(rules.color_for(&[&s(&app)]), Some("green"));
+        assert_eq!(rules.color_for(&[&s(&wt)]), Some("green"), "worktree");
+        assert_eq!(rules.color_for(&[&s(&web.join("src"))]), Some("cyan"));
+        // `example-app-2` is not under `example-app`: whole components only.
+        assert_eq!(rules.color_for(&[&s(&other)]), Some("yellow"));
+        assert_eq!(rules.color_for(&["/elsewhere"]), None);
+        assert_eq!(rules.color_for(&["", ""]), None);
+        // Either the working folder or the project folder may match; the deepest wins.
+        assert_eq!(rules.color_for(&[&s(&wt), &s(&web)]), Some("cyan"));
+        // Through a symlink, by where it points.
+        let link = r.join("link");
+        std::os::unix::fs::symlink(&web, &link).unwrap();
+        assert_eq!(rules.color_for(&[&s(&link)]), Some("cyan"));
+        // A bad entry is skipped, the others kept.
+        let mut m = rules_map_with_bad(&app);
+        m.insert(s(&web), "Cyan".into());
+        let rules = Rules::new(&m);
+        assert_eq!(rules.color_for(&[&s(&web)]), Some("cyan"));
+        assert_eq!(rules.color_for(&[&s(&app)]), None);
+    }
+
+    fn rules_map_with_bad(app: &Path) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        m.insert(app.to_string_lossy().into_owned(), "mauve".into());
+        m.insert(String::new(), "red".into());
+        m
+    }
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        state: PathBuf,
+        repo: PathBuf,
+        profiles: Vec<PathBuf>,
+    }
+
+    fn fixture() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = tmp.path().canonicalize().unwrap();
+        let repo = r.join("example-app");
+        std::fs::create_dir_all(repo.join(".claude/worktrees/x")).unwrap();
+        let profiles = vec![r.join("claude-a"), r.join("claude-b")];
+        let state = r.join("fleet");
+        std::fs::create_dir_all(&state).unwrap();
+        Fixture {
+            _tmp: tmp,
+            state,
+            repo,
+            profiles,
+        }
+    }
+
+    impl Fixture {
+        fn painter(&self) -> Painter {
+            Painter::new(&rules(&[(&self.repo, "green")]), &self.state)
+        }
+
+        fn dir_of(&self) -> impl Fn(Option<&str>) -> Option<PathBuf> + '_ {
+            |p| match p {
+                Some("a") => Some(self.profiles[0].clone()),
+                Some("b") => Some(self.profiles[1].clone()),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn an_existing_colour_is_never_replaced() {
+        let f = fixture();
+        let a = &f.profiles[0];
+        job(a, "j1", json!({"cwd": "x", "color": "red"}));
+        let mut s = vec![session("s1", "j1", &f.repo, "a")];
+        s[0].color = Some("red".into());
+        f.painter().apply(&mut s, f.dir_of(), 1);
+        assert_eq!(color_of(a, "j1"), "red");
+        // Set between the listing and the write: still kept.
+        job(a, "j2", json!({"cwd": "x", "color": "blue"}));
+        let mut s = vec![session("s2", "j2", &f.repo, "a")];
+        f.painter().apply(&mut s, f.dir_of(), 1);
+        assert_eq!(color_of(a, "j2"), "blue");
+        assert_eq!(s[0].color, None);
+    }
+
+    #[test]
+    fn applied_once_and_not_again_after_a_reset_even_across_restarts() {
+        let f = fixture();
+        let a = &f.profiles[0];
+        job(a, "j1", json!({"cwd": "x"}));
+        let wt = f.repo.join(".claude/worktrees/x");
+        let mut p = f.painter();
+        let mut s = vec![session("s1", "j1", &wt, "a")];
+        p.apply(&mut s, f.dir_of(), 1);
+        assert_eq!(color_of(a, "j1"), "green");
+        assert_eq!(s[0].color.as_deref(), Some("green"), "shown at once");
+        // The user resets it (`/color default` leaves `color: null`).
+        job(a, "j1", json!({"cwd": "x", "color": null}));
+        let mut s = vec![session("s1", "j1", &wt, "a")];
+        p.apply(&mut s, f.dir_of(), 2);
+        assert_eq!(color_of(a, "j1"), Value::Null);
+        // A restarted agent remembers too.
+        f.painter().apply(&mut s, f.dir_of(), 3);
+        assert_eq!(color_of(a, "j1"), Value::Null);
+        // A session the user had coloured, then reset, is left alone as well.
+        job(a, "j2", json!({"cwd": "x", "color": "pink"}));
+        let mut s = vec![session("s2", "j2", &f.repo, "a")];
+        s[0].color = Some("pink".into());
+        p.apply(&mut s, f.dir_of(), 4);
+        job(a, "j2", json!({"cwd": "x"}));
+        s[0].color = None;
+        p.apply(&mut s, f.dir_of(), 5);
+        f.painter().apply(&mut s, f.dir_of(), 6);
+        assert_eq!(color_of(a, "j2"), Value::Null);
+    }
+
+    #[test]
+    fn a_session_outside_every_folder_or_unreadable_is_left_alone() {
+        let f = fixture();
+        let a = &f.profiles[0];
+        job(a, "j1", json!({"cwd": "x"}));
+        let mut s = vec![session("s1", "j1", Path::new("/elsewhere"), "a")];
+        f.painter().apply(&mut s, f.dir_of(), 1);
+        assert_eq!(color_of(a, "j1"), Value::Null);
+        // No state.json yet: tried again on a later pass.
+        let mut p = f.painter();
+        let mut s = vec![session("s2", "j2", &f.repo, "a")];
+        p.apply(&mut s, f.dir_of(), 1);
+        job(a, "j2", json!({"cwd": "x"}));
+        p.apply(&mut s, f.dir_of(), 2);
+        assert_eq!(color_of(a, "j2"), "green");
+        // Degraded rows (state.json unreadable) are skipped.
+        job(a, "j3", json!({"cwd": "x"}));
+        let mut s = vec![session("s3", "j3", &f.repo, "a")];
+        s[0].degraded = true;
+        p.apply(&mut s, f.dir_of(), 3);
+        assert_eq!(color_of(a, "j3"), Value::Null);
+        // No rules: nothing is read, written or remembered.
+        let mut p = Painter::new(&BTreeMap::new(), &f.state);
+        s[0].degraded = false;
+        p.apply(&mut s, f.dir_of(), 4);
+        assert_eq!(color_of(a, "j3"), Value::Null);
+    }
+
+    #[test]
+    fn each_profile_is_coloured_in_its_own_folder() {
+        let f = fixture();
+        let (a, b) = (&f.profiles[0], &f.profiles[1]);
+        // The same job id in both profiles.
+        job(a, "j1", json!({"cwd": "x"}));
+        job(b, "j1", json!({"cwd": "x", "color": "purple"}));
+        job(b, "j2", json!({"cwd": "x"}));
+        let mut s = vec![
+            session("sa", "j1", &f.repo, "a"),
+            session("sb", "j2", &f.repo, "b"),
+        ];
+        f.painter().apply(&mut s, f.dir_of(), 1);
+        assert_eq!(color_of(a, "j1"), "green");
+        assert_eq!(
+            color_of(b, "j1"),
+            "purple",
+            "the other profile's job is untouched"
+        );
+        assert_eq!(color_of(b, "j2"), "green");
+        // A session of an unknown profile is not written anywhere.
+        job(a, "j3", json!({"cwd": "x"}));
+        let mut s = vec![session("sc", "j3", &f.repo, "zzz")];
+        f.painter().apply(&mut s, f.dir_of(), 2);
+        assert_eq!(color_of(a, "j3"), Value::Null);
+    }
+
+    #[test]
+    fn the_memory_is_bounded_keeping_the_newest() {
+        let f = fixture();
+        let mut p = f.painter();
+        for i in 0..(KEEP as u64 + 10) {
+            p.handled.insert(format!("s{i}"), i);
+        }
+        p.trim();
+        assert_eq!(p.handled.len(), KEEP);
+        assert!(!p.handled.contains_key("s0") && p.handled.contains_key("s5009"));
+        p.save().unwrap();
+        assert_eq!(f.painter().handled.len(), KEEP);
+    }
+}

@@ -236,6 +236,7 @@ async fn report_loop(
     let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
     // The assistant's status line clause, from the answers to the reports.
     let mut status_cache = super::status_cache::Writer::new(state_dir(cfg));
+    let mut painter = super::colors::Painter::new(&cfg.colors, &state_dir(cfg));
     let mut last: Option<Sent> = None;
     let mut backoff = Backoff::new();
     let mut failing = false;
@@ -259,8 +260,14 @@ async fn report_loop(
             .map(|(id, (v, _))| (id.clone(), v.clone()))
             .collect();
         let cc_version = by_id.get(&profiles.default().id).cloned().flatten();
-        let listing = profiles.list().await;
+        let mut listing = profiles.list().await;
         let listed = profiles.all().len() - listing.missing.len();
+        // Default colours by folder, each session in its own profile's folder.
+        painter.apply(
+            &mut listing.sessions,
+            |id| id.and_then(|id| profiles.get(id)).map(|p| p.dir.clone()),
+            crate::util::now_ms(),
+        );
         // Nothing listed at all (every profile failed with nothing to fall back on): like a
         // failed listing before profiles, nothing is reported.
         let none = listed > 0 && listing.failed.len() == listed && listing.sessions.is_empty();

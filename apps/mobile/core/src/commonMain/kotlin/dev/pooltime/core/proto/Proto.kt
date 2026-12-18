@@ -69,6 +69,8 @@ enum class ActivityKind(val wire: String) {
     Scheduled("scheduled"),
     /** Claude Code says working, but nothing runs or is scheduled. */
     Idle("idle"),
+    /** Claude Code says working, but its turn keeps failing to reach the model API (retrying). */
+    Stalled("stalled"),
     Unknown("unknown"),
 }
 

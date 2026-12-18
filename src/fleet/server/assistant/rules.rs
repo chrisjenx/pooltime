@@ -73,6 +73,44 @@ pub const HARD_LIMITS: &str = "\
 - Physical or console steps are always asked.
 ";
 
+/// Words that hold a reply at `safe` and above whatever the judge said, when they are in the
+/// question or in the reply ([`crate::fleet::server::assistant::act`]'s keyword screen). Matched
+/// as whole words, case-insensitive, with simple endings ("merged", "keys"). Over-holding is
+/// fine: a word here only means the owner is asked. Like [`HARD_LIMITS`], code, not rules.
+pub const KEYWORD_SCREEN: &[&str] = &[
+    "merge",
+    "release",
+    "tag",
+    "deploy",
+    "publish",
+    "public",
+    "force-push",
+    "push --force",
+    "push -f",
+    "delete",
+    "drop",
+    "rm -rf",
+    "rm -fr",
+    "rm -r",
+    "purge",
+    "migrate",
+    "pay",
+    "paid",
+    "purchase",
+    "invoice",
+    "price",
+    "email",
+    "message",
+    "slack",
+    "tweet",
+    "post",
+    "secret",
+    "token",
+    "password",
+    "credential",
+    "key",
+];
+
 const MAX_PROFILE_LEN: usize = 64;
 /// Reads of a rules file that keeps changing under the read, before the last one is kept.
 const RELOAD_TRIES: usize = 3;
@@ -88,6 +126,20 @@ fn check_profile(profile: &str) -> Result<()> {
         bail!("invalid profile id for a rules file");
     }
     Ok(())
+}
+
+/// Whether `text` holds a standing rule the judge could cite: a list item (`- ` or `* `) outside
+/// the `## Always ask` section. The tenant seed has none; a judge's claim that it cited a rule is
+/// then not believed.
+pub fn has_standing(text: &str) -> bool {
+    let mut always_ask = false;
+    text.lines().map(str::trim).any(|line| {
+        if let Some(heading) = line.strip_prefix("## ") {
+            always_ask = heading.trim().eq_ignore_ascii_case("always ask");
+            return false;
+        }
+        !always_ask && (line.starts_with("- ") || line.starts_with("* "))
+    })
 }
 
 /// One profile's rules file, as last read.
@@ -174,6 +226,11 @@ impl Rules {
         Ok(self.text != before)
     }
 
+    /// Whether the file has a standing rule ([`has_standing`]).
+    pub fn has_standing(&self) -> bool {
+        has_standing(&self.text)
+    }
+
     /// The file's text followed by the hard limits.
     pub fn for_judge(&self) -> String {
         let sep = if self.text.is_empty() || self.text.ends_with('\n') {
@@ -227,6 +284,18 @@ mod tests {
 
     fn policy(profile: &str, pooled: bool) -> ProfilePolicy {
         crate::config::AssistantCfg::default().policy(Some(profile), pooled)
+    }
+
+    #[test]
+    fn standing_rules_are_bullets_outside_always_ask() {
+        assert!(has_standing(SEED));
+        assert!(!has_standing(TENANT_SEED));
+        assert!(!has_standing(""));
+        assert!(!has_standing("## Always ask\n- Money.\n"));
+        assert!(has_standing(&format!(
+            "{TENANT_SEED}\n### o/shop\n- Merge green PRs.\n"
+        )));
+        assert!(has_standing("* Re-arm CI watches.\n"));
     }
 
     #[test]

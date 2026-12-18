@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.15.0](https://github.com/chrisjenx/pooltime/compare/v1.14.0...v1.15.0) (2026-12-17)
+
+
+### Features
+
+* **app:** quick profile switching on the Sessions screen ([#110](https://github.com/chrisjenx/pooltime/issues/110)) ([c2e95ff](https://github.com/chrisjenx/pooltime/commit/c2e95ff8d0b8287451b379c3a322a31ecfcabc26))
+* default session colours by project folder ([#112](https://github.com/chrisjenx/pooltime/issues/112)) ([67ed124](https://github.com/chrisjenx/pooltime/commit/67ed124ba4e957a29e4af93fe951c0536bf713cc))
+* Fleet assistant (preview, off by default; `docs/fleet.md`, "Assistant"): the fleet server can supervise background sessions that stall. Turn it on with `[fleet.assistant] enabled = true`. Every project starts at `watch` (stalls are listed with the session's own question, no model runs); raise a project to `shadow` (it judges and shows "I would have said ..."), `safe` (it sends low-risk steps itself and holds the rest with a suggested answer) or `autopilot`, and set its care (`strict`, `normal`, `relaxed`), from the new Assistant mode in `pooltime view` (`ctrl+s`; answer an item from its card) or `pooltime view assistant level PROJECT LEVEL`. `pooltime view assistant pause` caps everything at `shadow`. The judge is a read-only `claude -p` on the session's own machine and in its own profile; hard limits (money, going public, contacting people, secrets, destructive steps, physical steps, risky deploys) and tool permissions are always held for you. Each profile is a separate tenant with its own rules file (`fleet/assistant/rules/<profile>.md`), budget, items and figures: a work profile stays `off` until `[fleet.assistant.profiles.<id>] max_level` raises it, its judge runs bill its own account, and it keeps no session text in `fleet.db` unless `store_text = true`. At `safe` and above, a session the assistant answers gets no "needs input" push and one it holds for you pushes "needs you"; below that, pushes are as before. A "needs you" push is a Needs you notification (the app's setting covers it), and a session the assistant is handling gets no reminders until it holds or lets go, counted from then. The status line adds "✻ 3 need you · shadow" for the session's profile. ([768a3db](https://github.com/chrisjenx/pooltime/commit/768a3db123b17371688607e567aa39d98f9a45a2))
+* Phone app: background work. A session's background shells, subagents, monitors and MCP calls Claude Code moved to the background show their state (running, done, failed, stopped) with how long they ran, and a **Background · N running** row over the composer opens a sheet listing each with its kind, description, state, elapsed time and, once finished, its summary and result. A `<task-notification>` is never a raw message bubble any more, including one the agent cut short (a long MCP result) and one marked only `promptSource: system`: it updates the row that started the work or is a compact row of its own; an MCP task's JSON result is pretty-printed with its `tail` as output lines. MCP calls moved to the background and monitors are now linked to their reports; `TaskStop`, a subagent resumed with `SendMessage`, and `BashOutput`/`TaskOutput` reads update the work's state. ([768a3db](https://github.com/chrisjenx/pooltime/commit/768a3db123b17371688607e567aa39d98f9a45a2))
+
+
+### Bug Fixes
+
+* **app:** list every slash command and skill Claude Code offers the session ([#109](https://github.com/chrisjenx/pooltime/issues/109)) ([4a6e84e](https://github.com/chrisjenx/pooltime/commit/4a6e84e8bbff15a22083bdc4ff28aae3c2657f48))
+* **assistant:** a session it answered before the push watcher saw it never pushes ([#113](https://github.com/chrisjenx/pooltime/issues/113)) ([5831112](https://github.com/chrisjenx/pooltime/commit/58311121e6107f3acab3828033c1e76d42d0240f))
+* open a file name the session wrote elsewhere, and paths in its questions and plans ([#108](https://github.com/chrisjenx/pooltime/issues/108)) ([1e933f2](https://github.com/chrisjenx/pooltime/commit/1e933f29cb83d2c2e1da8a568024b0ca761f8732))
+* **view:** a session opening while another starts can no longer hang the view ([#105](https://github.com/chrisjenx/pooltime/issues/105)) ([dcc1aba](https://github.com/chrisjenx/pooltime/commit/dcc1aba456ba3df7262982617893a60f382eb1ac))
+
 ## 1.14.0 - 2026-12-17
 
 - Notifications: the phone app has **Settings > Notifications**. Needs you and Finished can each be

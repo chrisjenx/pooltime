@@ -6,6 +6,7 @@
 
 pub mod actions;
 pub mod activity;
+pub mod api_stall;
 pub mod chain;
 pub mod commands;
 pub mod jobfiles;
@@ -123,10 +124,36 @@ impl ClaudeCli {
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let first = stderr.lines().next().unwrap_or("").trim();
-            bail!("claude {} failed ({}): {first}", args.join(" "), out.status);
+            bail!(
+                "claude {} failed ({}): {first}",
+                shown_args(args),
+                out.status
+            );
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
+}
+
+/// `args` for an error message: what follows `--` (a session's prompt, the user's own text) is
+/// left out, only its length said, and so is a `--name=` value (made from the prompt's first
+/// words), so a failed start never echoes the prompt.
+fn shown_args(args: &[&str]) -> String {
+    let (opts, prompt) = match args.iter().position(|a| *a == "--") {
+        Some(i) => (&args[..i], Some(&args[i + 1..])),
+        None => (args, None),
+    };
+    let mut shown: Vec<String> = opts
+        .iter()
+        .map(|a| match a.strip_prefix("--name=") {
+            Some(_) => "--name=<name>".to_owned(),
+            None => (*a).to_owned(),
+        })
+        .collect();
+    if let Some(p) = prompt {
+        let chars: usize = p.iter().map(|a| a.chars().count()).sum();
+        shown.push(format!("-- <prompt, {chars} chars>"));
+    }
+    shown.join(" ")
 }
 
 pub fn resolve_config_dir(
@@ -150,6 +177,19 @@ pub fn resolve_config_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_start_never_echoes_the_prompt() {
+        let shown = shown_args(&[
+            "--bg",
+            "--name=fix-it",
+            "--",
+            "the secret plan for the login",
+        ]);
+        assert_eq!(shown, "--bg --name=<name> -- <prompt, 29 chars>");
+        assert!(!shown.contains("fix-it"));
+        assert_eq!(shown_args(&["agents", "--json"]), "agents --json");
+    }
 
     #[test]
     fn config_dir_precedence() {

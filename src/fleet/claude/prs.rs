@@ -165,6 +165,8 @@ struct FileScan {
     urls: Vec<String>,
     /// Crons the session scheduled and has not cancelled.
     crons: super::activity::CronTracker,
+    /// Model API errors since the last output.
+    stall: super::api_stall::ApiStall,
 }
 
 impl PrScanner {
@@ -320,6 +322,9 @@ impl PrScanner {
             scan.refresh(path);
             if let (Some(a), Some(cron)) = (info.activity.as_mut(), scan.crons.current()) {
                 super::activity::add_schedule(a, cron);
+            }
+            if let Some(since) = stalled(info, &scan.stall) {
+                info.activity = Some(scan.stall.activity(since));
             }
             if scan.urls.is_empty() {
                 continue;
@@ -499,6 +504,7 @@ impl FileScan {
         }
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
+        let now = crate::util::now_ms();
         loop {
             line.clear();
             match reader.read_until(b'\n', &mut line) {
@@ -513,6 +519,7 @@ impl FileScan {
                         self.mention(url);
                     } else {
                         self.crons.feed(&line);
+                        self.stall.feed(&line, now);
                     }
                 }
             }
@@ -528,6 +535,23 @@ impl FileScan {
             self.urls.remove(0);
         }
     }
+}
+
+/// Since when a session running a turn has been stuck retrying the model API, if it is: not
+/// while it waits for an answer or only on background work it started.
+fn stalled(info: &SessionInfo, stall: &super::api_stall::ApiStall) -> Option<u64> {
+    use crate::fleet::proto::{ActivityKind, SessionState, SessionStatus};
+    if info.state != SessionState::Working || info.status == Some(SessionStatus::Waiting) {
+        return None;
+    }
+    let kind = info.activity.as_ref().map(|a| a.kind);
+    if !matches!(
+        kind,
+        None | Some(ActivityKind::Active | ActivityKind::Idle | ActivityKind::Unknown)
+    ) {
+        return None;
+    }
+    stall.stalled_since(crate::util::now_ms())
 }
 
 fn is_name_char(c: char) -> bool {
@@ -711,6 +735,71 @@ mod tests {
         scanner.apply(dir.path(), &mut s);
         let a = s[0].0.activity.clone().unwrap();
         assert_eq!((a.label.as_str(), a.wake), ("next wake-up scheduled", None));
+    }
+
+    #[test]
+    fn a_working_session_stuck_retrying_the_api_says_so_until_output_resumes() {
+        use crate::fleet::proto::{Activity, ActivityKind, SessionState, SessionStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let stamp = |ago_s: u64| {
+            let ms = crate::util::now_ms() - ago_s * 1000;
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+                .unwrap()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        };
+        let retry = |ago_s: u64, n: u32| {
+            format!(
+                r#"{{"parentUuid":"p","isSidechain":false,"type":"system","subtype":"api_error","level":"error","error":{{"message":"Connection error.","isNetworkDown":false,"rateLimits":null}},"retryInMs":4000,"retryAttempt":{n},"maxRetries":10,"source":"request_retry","timestamp":"{}","uuid":"r{n}"}}"#,
+                stamp(ago_s)
+            )
+        };
+        let lines = [
+            format!(
+                r#"{{"type":"user","message":{{"role":"user","content":"go"}},"timestamp":"{}"}}"#,
+                stamp(200)
+            ),
+            retry(150, 1),
+            retry(120, 2),
+            retry(30, 3),
+        ];
+        append(&path, &format!("{}\n", lines.join("\n")));
+        let working = |status| {
+            let mut s = sessions(&path);
+            s[0].0.state = SessionState::Working;
+            s[0].0.status = Some(status);
+            s[0].0.activity = Some(Activity {
+                kind: ActivityKind::Active,
+                label: "working".into(),
+                ..Activity::default()
+            });
+            s
+        };
+        let scanner = PrScanner::with_lookup(|_, _| None);
+        let mut s = working(SessionStatus::Busy);
+        scanner.apply(dir.path(), &mut s);
+        let a = s[0].0.activity.clone().unwrap();
+        assert_eq!(a.kind, ActivityKind::Stalled);
+        assert_eq!(a.label, "can't reach the model API, retrying");
+        assert!(a.since.is_some());
+        // Waiting on the owner is needs input, whatever the transcript says.
+        let mut s = working(SessionStatus::Waiting);
+        scanner.apply(dir.path(), &mut s);
+        assert_eq!(s[0].0.activity.as_ref().unwrap().kind, ActivityKind::Active);
+
+        // Output again: plain working.
+        append(
+            &path,
+            &format!(
+                r#"{{"isSidechain":false,"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"back"}}]}},"timestamp":"{}"}}"#,
+                stamp(1)
+            ),
+        );
+        append(&path, "\n");
+        let mut s = working(SessionStatus::Busy);
+        scanner.apply(dir.path(), &mut s);
+        assert_eq!(s[0].0.activity.as_ref().unwrap().kind, ActivityKind::Active);
     }
 
     #[test]

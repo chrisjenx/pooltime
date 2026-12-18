@@ -889,6 +889,13 @@ pub fn repo_names(snap: &Snapshot, machine: Option<&str>) -> Vec<String> {
     names
 }
 
+/// Whether `m` has `repo` (one of its repo names, or a GitHub project it has a clone of).
+pub fn machine_has_repo(m: &MachineInfo, repo: &str) -> bool {
+    m.repos
+        .iter()
+        .any(|r| r.name == repo || r.project.as_deref() == Some(repo))
+}
+
 /// The repo (and folder in it) a request goes to: the one named; else `here`, the project the
 /// view was started in, when a machine has it; else the only one there is.
 pub fn pick_repo(
@@ -1565,6 +1572,23 @@ mod tests {
             x
         }));
         assert!(Filter::parse("s:work").matches(by("fan-out")));
+    }
+
+    #[test]
+    fn a_session_stuck_on_the_model_api_is_working_and_says_why() {
+        let mut s = doing(
+            "s",
+            SessionState::Working,
+            ActivityKind::Stalled,
+            "can't reach the model API, retrying",
+            1,
+        );
+        s.info.detail = Some("Running the tests".into());
+        assert_eq!(state_group(&s.info), Group::Working);
+        assert_eq!(
+            summary(&s),
+            "can't reach the model API, retrying · Running the tests"
+        );
     }
 
     #[test]

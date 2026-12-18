@@ -43,8 +43,12 @@ pub enum ServerCmd {
         #[arg(long, value_parser = parse_role)]
         role: Option<Role>,
     },
-    /// List tokens and pending join codes.
-    Tokens,
+    /// List live tokens and pending join codes.
+    Tokens {
+        /// Also list revoked tokens.
+        #[arg(long)]
+        all: bool,
+    },
     /// Send a test push notification to every device VIEW registered (`[fleet.push]`).
     PushTest { view: String },
     /// Run the server as a background service (launchd or systemd) that starts at login.
@@ -182,15 +186,11 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
                 }
             }
         }
-        ServerCmd::Tokens => {
+        ServerCmd::Tokens { all } => {
             let auth = open_auth(&dir)?;
-            for t in auth.list()? {
-                let state = if t.revoked_at.is_some() {
-                    "revoked"
-                } else {
-                    "active"
-                };
-                println!("{:<24} {:<8} {state}", t.name, t.role.as_str());
+            let tokens = auth.list()?;
+            for line in token_lines(&tokens, all) {
+                println!("{line}");
             }
             for c in auth.pending_codes()? {
                 println!("{:<24} {:<8} join code pending", c.name, c.role.as_str());
@@ -198,6 +198,28 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             Ok(0)
         }
     }
+}
+
+/// `server tokens` lines: live tokens, and revoked ones only with `all` (else a count of them).
+fn token_lines(tokens: &[crate::fleet::server::auth::TokenRow], all: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut hidden = 0;
+    for t in tokens {
+        let state = if t.revoked_at.is_some() {
+            if !all {
+                hidden += 1;
+                continue;
+            }
+            "revoked"
+        } else {
+            "active"
+        };
+        lines.push(format!("{:<24} {:<8} {state}", t.name, t.role.as_str()));
+    }
+    if hidden > 0 {
+        lines.push(format!("({hidden} revoked not shown: --all lists them)"));
+    }
+    lines
 }
 
 fn open_auth(dir: &std::path::Path) -> anyhow::Result<FleetAuth> {
@@ -301,11 +323,13 @@ fn file_fleet_cfg(paths: &Paths) -> FleetCfg {
 }
 
 async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
+    use std::io::IsTerminal;
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env(crate::logging::LOG_ENV)
                 .unwrap_or_else(|_| "info".into()),
         )
+        .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr)
         .try_init();
     let file = file_fleet_cfg(paths);
@@ -339,6 +363,25 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tokens_hide_revoked_rows_unless_all() {
+        use crate::fleet::server::auth::TokenRow;
+        let row = |name: &str, revoked: bool| TokenRow {
+            name: name.into(),
+            role: Role::Machine,
+            created_at: 1,
+            revoked_at: revoked.then_some(2),
+        };
+        let tokens = [row("mini-1", false), row("old", true), row("older", true)];
+        let lines = token_lines(&tokens, false);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("mini-1") && lines[0].ends_with("active"));
+        assert_eq!(lines[1], "(2 revoked not shown: --all lists them)");
+        let all = token_lines(&tokens, true);
+        assert_eq!(all.len(), 3);
+        assert!(all[2].starts_with("older") && all[2].ends_with("revoked"));
+    }
 
     #[test]
     fn join_url_brackets_ipv6_only() {

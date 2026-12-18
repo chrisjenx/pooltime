@@ -1896,9 +1896,10 @@ esac
 "#;
 
 /// What the stuck session asks, what the judge would answer and why: session text that must
-/// never reach the server's disk for a profile that keeps none.
-const STUCK_ASKS: &str = "Want me to run the remaining migration tests on this branch?";
-const STUCK_REPLY: &str = "Yes, run the remaining migration tests on this branch.";
+/// never reach the server's disk for a profile that keeps none. No keyword-screen word in them
+/// ("migration" would be held at `safe`).
+const STUCK_ASKS: &str = "Want me to run the remaining integration tests on this branch?";
+const STUCK_REPLY: &str = "Yes, run the remaining integration tests on this branch.";
 const STUCK_REASON: &str = "The standing rule says to apply the session's own recommendation.";
 /// The URL the pooled profile's settings point at (never contacted).
 const GATEWAY: &str = "https://127.0.0.1:9/inference";

@@ -667,6 +667,17 @@ impl FleetAuth {
             .collect())
     }
 
+    /// Names holding a live token of `role`.
+    pub fn active_names(&self, role: Role) -> anyhow::Result<std::collections::HashSet<String>> {
+        let conn = self.conn();
+        let mut st = conn
+            .prepare("SELECT DISTINCT name FROM tokens WHERE role = ?1 AND revoked_at IS NULL")?;
+        let names = st
+            .query_map(params![role.as_str()], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(names)
+    }
+
     pub fn list(&self) -> anyhow::Result<Vec<TokenRow>> {
         let conn = self.conn();
         let mut st = conn.prepare(

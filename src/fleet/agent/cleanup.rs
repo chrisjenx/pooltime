@@ -257,7 +257,8 @@ pub fn run_pass(
             keep.retain(|r| r != "in use");
             keep.push("running processes unknown".to_owned());
         }
-        let bytes = if keep.is_empty() {
+        // A dry run is someone reading the list: every size, kept worktrees' too.
+        let bytes = if keep.is_empty() || dry_run {
             Some(
                 known_sizes
                     .get(&wt.path)
@@ -709,10 +710,13 @@ mod tests {
         for p in f.wt.values() {
             assert!(p.is_dir(), "dry run removed {}", p.display());
         }
+        // A dry run sizes kept worktrees too: no `?` in its list.
+        assert!(by_name(&f, &pass, "dirty").bytes.is_some_and(|b| b > 0));
         let lines = describe(&pass, true);
         assert!(lines
             .iter()
             .any(|l| l.starts_with("would remove") && l.contains("merged, clean, idle 3d")));
+        assert!(!lines.iter().any(|l| l.contains(", ?]")), "{lines:?}");
     }
 
     #[test]
