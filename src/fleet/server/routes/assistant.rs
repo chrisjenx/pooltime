@@ -86,6 +86,7 @@ pub(super) async fn report_answer(
         .map_err(|_| store_failed())?;
     Ok(ReportAnswer {
         assistant: Some(summary),
+        update: None,
     })
 }
 
@@ -1962,7 +1963,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn off_answers_404_and_report_stays_204() {
+    async fn off_answers_404_and_report_has_no_assistant() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), AssistantCfg::default());
         assert!(state.assistant.is_none());
@@ -2011,8 +2012,14 @@ mod tests {
             Some(serde_json::to_value(&r).unwrap()),
         )
         .await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-        assert_eq!(v, Value::Null, "no body, exactly as before");
+        // Only the version target: an older agent reads no assistant from it, as from a 204.
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v.get("assistant"), None, "{v}");
+        assert_eq!(v["update"]["policy"], "server", "{v}");
+        assert_eq!(
+            crate::fleet::agent::status_cache::decode_answer(v.to_string().as_bytes()).0,
+            None
+        );
         assert!(!d.path().join("assistant").exists());
     }
 
@@ -2045,13 +2052,14 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            v,
-            json!({"assistant": {
+            v["assistant"],
+            json!({
                 "needs_you": {"default": 0},
                 "paused": false,
                 "sessions": {"s1": {"level": "shadow", "care": "strict"}}
-            }})
+            })
         );
+        assert_eq!(v["update"]["version"], env!("CARGO_PKG_VERSION"));
     }
 
     #[tokio::test]

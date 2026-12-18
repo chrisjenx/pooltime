@@ -67,18 +67,23 @@ pub fn write(
         .context("write the assistant status cache")
 }
 
-/// What a report's answer body says about the assistant: `None` (the file goes away) for an empty
-/// body, `{}` or a body that is not a [`ReportAnswer`].
-pub fn decode_answer(body: &[u8]) -> Option<MachineAssistant> {
+/// What a report's answer body says: the assistant (`None`, and the file goes away, for an empty
+/// body, `{}` or a body that is not a [`ReportAnswer`]) and the fleet's version target.
+pub fn decode_answer(
+    body: &[u8],
+) -> (
+    Option<MachineAssistant>,
+    Option<crate::fleet::proto::FleetUpdate>,
+) {
     if body.is_empty() {
-        return None;
+        return (None, None);
     }
     match serde_json::from_slice::<ReportAnswer>(body) {
-        Ok(answer) => answer.assistant,
+        Ok(answer) => (answer.assistant, answer.update),
         Err(_) => {
             // Not the error itself: serde's can quote a piece of the body.
             tracing::debug!("report answer not decodable");
-            None
+            (None, None)
         }
     }
 }
@@ -409,15 +414,25 @@ mod tests {
     #[test]
     fn answer_body_decodes_or_means_off() {
         let a = summary(&[("default", 2)], &[("s1", Level::Safe, Care::Normal)]);
+        let update = crate::fleet::proto::FleetUpdate {
+            version: Some("1.20.0".into()),
+            server_version: "1.20.0".into(),
+            ..Default::default()
+        };
         let body = serde_json::to_vec(&ReportAnswer {
+            update: Some(update.clone()),
             assistant: Some(a.clone()),
         })
         .unwrap();
-        assert_eq!(decode_answer(&body), Some(a));
+        assert_eq!(decode_answer(&body), (Some(a), Some(update.clone())));
         // Off: an empty body (a 204), `{}`, and something that is not a ReportAnswer.
         for body in [&b""[..], b"{}", b"not json", b"[1,2]", b"{\"assistant\":3}"] {
-            assert_eq!(decode_answer(body), None, "{body:?}");
+            assert_eq!(decode_answer(body), (None, None), "{body:?}");
         }
+        // The assistant off on a newer server: only the version target.
+        let body =
+            br#"{"update":{"policy":"server","version":"1.20.0","server_version":"1.20.0"}}"#;
+        assert_eq!(decode_answer(body), (None, Some(update)));
     }
 
     #[test]

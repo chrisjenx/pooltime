@@ -172,6 +172,7 @@ stops it at once.
 ```sh
 pooltime update --check   # installed, latest release and service versions; changes nothing
 pooltime update           # asks first; --yes (or -y) to skip the question, required without a terminal
+pooltime update --service-only --yes   # only move the running service onto this binary; no release lookup
 ```
 
 `pooltime update` installs the latest [GitHub release](https://github.com/chrisjenx/pooltime/releases)

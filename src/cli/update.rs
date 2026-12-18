@@ -53,6 +53,10 @@ pub struct UpdateArgs {
     /// Do not ask (required when stdin is not a terminal).
     #[arg(long, short = 'y')]
     pub yes: bool,
+    /// Look for no release: only move the running pool service onto this binary (what a fleet
+    /// agent runs after it installed the fleet's version).
+    #[arg(long, conflicts_with = "check")]
+    pub service_only: bool,
 }
 
 /// How this binary was installed.
@@ -62,6 +66,8 @@ pub enum Method {
     Homebrew { brew: PathBuf },
     /// A standalone binary in `dir` (install.sh's layout).
     Script { dir: PathBuf },
+    /// A standalone binary in `dir`, which this user can't write (it needs root to replace).
+    ReadOnly { dir: PathBuf },
     /// `cargo install`.
     Cargo,
     /// A build in a cargo `target/` directory.
@@ -75,6 +81,12 @@ impl Method {
         match self {
             Method::Homebrew { .. } => "installed with Homebrew".into(),
             Method::Script { dir } => format!("installed in {}", dir.display()),
+            Method::ReadOnly { dir } => {
+                format!(
+                    "installed in {}, which this user can't write",
+                    dir.display()
+                )
+            }
             Method::Cargo => "installed with cargo".into(),
             Method::Dev => "a development build".into(),
             Method::Unknown { why } => format!("install method unknown: {why}"),
@@ -114,8 +126,8 @@ pub fn detect(exe: &Path, cargo_bin: Option<&Path>, writable: &dyn Fn(&Path) -> 
         };
     }
     if !writable(dir) {
-        return Method::Unknown {
-            why: format!("{} is not writable by this user", dir.display()),
+        return Method::ReadOnly {
+            dir: dir.to_path_buf(),
         };
     }
     Method::Script {
@@ -126,7 +138,7 @@ pub fn detect(exe: &Path, cargo_bin: Option<&Path>, writable: &dyn Fn(&Path) -> 
 /// The binary an upgrade with `method` replaces (the path the service should name).
 pub fn installed_bin(method: &Method, exe: &Path) -> PathBuf {
     match method {
-        Method::Script { dir } => dir.join("pooltime"),
+        Method::Script { dir } | Method::ReadOnly { dir } => dir.join("pooltime"),
         _ => crate::service::stable_bin(exe),
     }
 }
@@ -173,6 +185,9 @@ pub async fn update(
     let current = Version::parse(&ctx.current)
         .ok_or_else(|| anyhow!("unparsable version {}", ctx.current))?;
     writeln!(out, "pooltime {current} ({})", ctx.method.describe())?;
+    if args.service_only {
+        return move_service(sys, ctx, args, &current, false, sys.supervisor(), out).await;
+    }
     let tag = sys
         .latest_tag()
         .await
@@ -223,6 +238,16 @@ pub async fn update(
                     "{latest} is available, but {} is a development build: pull and rebuild, or \
                      install a release (docs/install.md).",
                     ctx.exe.display()
+                )?;
+                return Ok(1);
+            }
+            Method::ReadOnly { dir } => {
+                writeln!(
+                    out,
+                    "{latest} is available, but {} is not writable by this user: run `pooltime \
+                     update` as the user who installed it, or reinstall where this user can \
+                     write (the install script's default, ~/.local/bin; docs/install.md).",
+                    dir.display()
                 )?;
                 return Ok(1);
             }
@@ -280,6 +305,32 @@ pub async fn update(
 
     // The service, as it is now (the update above may have taken minutes).
     let sup = if newer { sys.supervisor() } else { sup };
+    move_service(sys, ctx, args, &target, newer, sup, out).await
+}
+
+/// Move the running pool service (`sup`, as it is now) onto `target`, the binary `ctx` names,
+/// without closing its port. Asks first (unless `args.yes`) when nothing was just installed
+/// (`installed` false). Returns the exit code.
+pub async fn move_service(
+    sys: &dyn Sys,
+    ctx: &Ctx,
+    args: &UpdateArgs,
+    target: &Version,
+    installed: bool,
+    sup: Option<SupervisorState>,
+    out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    let go_ahead = |q: String| async move {
+        if args.yes {
+            return Ok::<bool, anyhow::Error>(true);
+        }
+        if !ctx.tty {
+            return Ok(false);
+        }
+        sys.confirm(&q).await
+    };
+    let target = target.clone();
+    let newer = installed;
     let Some(sup) = sup else {
         if sys.service_supervised() == Some(false) {
             writeln!(out, "{}", super::service::OLD_DEFINITION)?;
@@ -469,22 +520,32 @@ pub async fn latest_release_tag() -> anyhow::Result<String> {
         .ok_or_else(|| anyhow!("the latest release has no tag"))
 }
 
-pub async fn run(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
+/// This process as [`update`] sees it.
+pub fn this_ctx() -> anyhow::Result<Ctx> {
     use std::io::IsTerminal;
     let (exe, method) = this_install()?;
-    let ctx = Ctx {
+    Ok(Ctx {
         current: env!("CARGO_PKG_VERSION").into(),
         exe,
         method,
         tty: std::io::stdin().is_terminal(),
-    };
-    let sys = RealSys {
+    })
+}
+
+/// The real effects, on the pool service of `paths`.
+pub fn system(paths: &Paths) -> impl Sys {
+    RealSys {
         paths: paths.clone(),
         live: SystemLive {
             paths: paths.clone(),
             timing: crate::service::Timing::default(),
         },
-    };
+    }
+}
+
+pub async fn run(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
+    let ctx = this_ctx()?;
+    let sys = system(paths);
     let mut out = std::io::stdout();
     update(&sys, &ctx, &args, &mut out).await
 }
@@ -672,10 +733,12 @@ mod tests {
             ),
             Method::Dev
         );
-        assert!(matches!(
+        assert_eq!(
             d("/usr/local/bin/pooltime", &no),
-            Method::Unknown { why } if why.contains("not writable")
-        ));
+            Method::ReadOnly {
+                dir: "/usr/local/bin".into()
+            }
+        );
         assert!(matches!(
             d("/home/u/bin/pooltime-1.2", &yes),
             Method::Unknown { why } if why.contains("not named pooltime")
@@ -797,6 +860,7 @@ mod tests {
 
     fn yes() -> UpdateArgs {
         UpdateArgs {
+            service_only: false,
             check: false,
             yes: true,
         }
@@ -880,6 +944,7 @@ mod tests {
             &sys,
             &brew_ctx(),
             UpdateArgs {
+                service_only: false,
                 check: true,
                 yes: false,
             },
@@ -904,9 +969,15 @@ mod tests {
             (Method::Cargo, "cargo install --locked"),
             (
                 Method::Unknown {
-                    why: "x is not writable".into(),
+                    why: "some reason".into(),
                 },
-                "x is not writable",
+                "some reason",
+            ),
+            (
+                Method::ReadOnly {
+                    dir: "/usr/local/bin".into(),
+                },
+                "/usr/local/bin is not writable by this user",
             ),
         ] {
             let sys = Fake {
@@ -972,6 +1043,27 @@ mod tests {
         assert_eq!(code, 0, "{out}");
         assert!(sys.calls().is_empty());
         assert!(out.contains("already runs 1.2.0"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn service_only_moves_the_service_without_asking_github() {
+        // `latest` empty: asking for it would fail.
+        let sys = Fake {
+            sup: Some(state("1.1.0", "1.1.0", true)),
+            after: Some(upgraded("1.1.0", "1.2.0")),
+            ..Fake::default()
+        };
+        let ctx = Ctx {
+            current: "1.2.0".into(),
+            ..brew_ctx()
+        };
+        let args = UpdateArgs {
+            service_only: true,
+            ..yes()
+        };
+        let (code, out) = go(&sys, &ctx, args).await;
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(sys.calls(), ["usr2 4242", "wait 0"]);
     }
 
     #[tokio::test]

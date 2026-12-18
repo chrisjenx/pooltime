@@ -1794,6 +1794,7 @@ mod tests {
     fn repo_is_picked_or_explained() {
         use crate::fleet::proto::{MachineInfo, Repo};
         let machine = |name: &str, online: bool, repos: &[&str]| MachineInfo {
+            update: None,
             name: name.into(),
             host: String::new(),
             user: String::new(),

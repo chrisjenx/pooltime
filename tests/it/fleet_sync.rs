@@ -46,8 +46,8 @@ async fn machines_push_and_pull_bundles_and_get_secrets_until_revoked() {
         .req("GET", "/fleet/v1/sync/claude-personal", Some(&lap), None)
         .await;
     assert_eq!(r.status(), 403);
-    assert_eq!(f.report(&mini, &serving("mini")).await.status(), 204);
-    assert_eq!(f.report(&lap, &serving("laptop")).await.status(), 204);
+    assert_eq!(f.report(&mini, &serving("mini")).await.status(), 200);
+    assert_eq!(f.report(&lap, &serving("laptop")).await.status(), 200);
     let r = f
         .req("GET", "/fleet/v1/sync/made-up", Some(&lap), None)
         .await;

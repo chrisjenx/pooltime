@@ -10,7 +10,8 @@ use serde_json::Value;
 use super::config::AgentConfig;
 use super::trust;
 use crate::claude_code::Profile;
-use crate::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
+use crate::fleet::proto::{FleetUpdate, MachineUpdate, PROTOCOL_VERSION, VERSION_HEADER};
+use crate::version::Version;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -79,18 +80,44 @@ pub async fn run(cfg: &AgentConfig) -> Report {
         "agent.toml: machine {} of {}",
         cfg.machine, cfg.server
     ))];
-    let fleet_profiles = match whoami(cfg).await {
-        Ok((check, ids)) => {
+    let (fleet_profiles, fleet_update) = match whoami(cfg).await {
+        Ok((check, ids, update)) => {
             lines.push(check);
-            ids
+            (ids, update)
         }
         Err(check) => {
             lines.push(check);
-            None
+            (None, None)
         }
     };
     lines.push(check_claude(&cfg.claude, std::env::var_os("PATH")));
     let dirs = cfg.profile_dirs(env_dir.clone());
+    lines.push(check_pooltime_update(
+        cfg.auto_update,
+        crate::cli::update::this_install()
+            .ok()
+            .map(|(_, m)| m)
+            .as_ref(),
+        fleet_update.as_ref(),
+        super::update::load(&super::runner::state_dir(cfg)),
+    ));
+    let cc_dir = dirs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| home.join(".claude"));
+    let cc = cfg.claude_cli();
+    let cc_version = cc
+        .run(&["--version"], None)
+        .await
+        .ok()
+        .and_then(|out| super::runner::parse_version(&out));
+    if let Some(c) = check_claude_version(
+        cc_version.as_deref(),
+        fleet_update.as_ref(),
+        super::update::claude_updates_off(&cc_dir),
+    ) {
+        lines.push(c);
+    }
     lines.extend(check_repos(cfg, &dirs, &home));
     let default_dir = dirs
         .first()
@@ -104,9 +131,12 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     Report { lines }
 }
 
-/// `GET /fleet/v1/whoami` with the agent's token: the check, and the profile ids the other
-/// machines serve.
-async fn whoami(cfg: &AgentConfig) -> Result<(Check, Option<Vec<String>>), Check> {
+/// What `whoami` said: the check, the profile ids the other machines serve, and the fleet's
+/// version target (none from an older server).
+type Whoami = (Check, Option<Vec<String>>, Option<FleetUpdate>);
+
+/// `GET /fleet/v1/whoami` with the agent's token.
+async fn whoami(cfg: &AgentConfig) -> Result<Whoami, Check> {
     let http = crate::fleet::tls::client_for(cfg.trust, &cfg.cert)
         .map_err(|e| Check::fail(format!("fleet server: {e:#}")))?;
     let url = format!("{}/fleet/v1/whoami", cfg.server.trim_end_matches('/'));
@@ -132,6 +162,7 @@ async fn whoami(cfg: &AgentConfig) -> Result<(Check, Option<Vec<String>>), Check
                     cfg.server
                 )),
                 None,
+                None,
             ))
         }
         s => return Err(Check::fail(format!("fleet server answered {s}"))),
@@ -145,6 +176,7 @@ async fn whoami(cfg: &AgentConfig) -> Result<(Check, Option<Vec<String>>), Check
             .filter_map(|x| x.as_str().map(str::to_owned))
             .collect()
     });
+    let update = serde_json::from_value(v["update"].clone()).ok();
     Ok((
         Check::ok(format!(
             "fleet server {} reachable, token valid ({} {})",
@@ -153,7 +185,106 @@ async fn whoami(cfg: &AgentConfig) -> Result<(Check, Option<Vec<String>>), Check
             v["name"].as_str().unwrap_or("?")
         )),
         ids,
+        update,
     ))
+}
+
+/// This machine's pooltime against the fleet's version: auto-update on or off, behind or not,
+/// why it can't update, and the last attempt.
+pub fn check_pooltime_update(
+    auto_update: bool,
+    method: Option<&crate::cli::update::Method>,
+    fleet: Option<&FleetUpdate>,
+    last: Option<MachineUpdate>,
+) -> Check {
+    use super::update::{plan, target_of, Plan, Target};
+    let current = Version::parse(env!("CARGO_PKG_VERSION")).expect("own version");
+    let last_words = last
+        .as_ref()
+        .and_then(|l| {
+            let result = l.result.as_deref()?;
+            let when = l
+                .attempt_ms
+                .map(|ms| {
+                    let ago = Duration::from_millis(crate::util::now_ms().saturating_sub(ms));
+                    format!(" ({} ago)", crate::util::human_duration(ago))
+                })
+                .unwrap_or_default();
+            Some(format!("; last update: {result}{when}"))
+        })
+        .unwrap_or_default();
+    let (target, pinned, policy) = match target_of(fleet) {
+        Some(Target::Version { version, pinned }) => {
+            let policy = if pinned {
+                "pinned"
+            } else {
+                "the server's version"
+            };
+            (Some(version), pinned, policy)
+        }
+        Some(Target::Latest) if fleet.is_none() => {
+            (None, false, "the newest release (older server)")
+        }
+        Some(Target::Latest) => (None, false, "the newest release"),
+        None => (None, false, "a policy this agent doesn't know"),
+    };
+    let fleet_words = match &target {
+        Some(t) => format!("fleet: {t}, {policy}"),
+        None => format!("fleet: {policy}"),
+    };
+    if !auto_update {
+        return Check::warn(format!(
+            "pooltime {current} ({fleet_words}); auto-update off: pooltime agent set --auto-update on{last_words}"
+        ));
+    }
+    let Some(target) = target else {
+        return Check::ok(format!(
+            "pooltime {current} ({fleet_words}); auto-update on{last_words}"
+        ));
+    };
+    let unknown = crate::cli::update::Method::Unknown {
+        why: "could not locate the binary".into(),
+    };
+    match plan(method.unwrap_or(&unknown), &current, &target, pinned) {
+        Plan::Current => Check::ok(format!(
+            "pooltime {current} ({fleet_words}); auto-update on{last_words}"
+        )),
+        Plan::Install(_) => Check::warn(format!(
+            "pooltime {current} is behind the fleet's {target}; the agent updates it within the \
+             hour (or once running turns finish){last_words}"
+        )),
+        Plan::Blocked(why) => Check::warn(format!(
+            "pooltime {current} ({fleet_words}) can't update itself: {why}{last_words}"
+        )),
+    }
+}
+
+/// This machine's Claude Code against the newest one in the fleet, and whether its own updates
+/// are off. `None` when there is nothing to say (no version from either side).
+pub fn check_claude_version(
+    mine: Option<&str>,
+    fleet: Option<&FleetUpdate>,
+    updates_off: Option<&str>,
+) -> Option<Check> {
+    let newest = fleet.and_then(|f| f.claude_code_newest.as_deref());
+    let off = updates_off
+        .map(|v| format!("; its own updates are off ({v} is set), so it won't keep up by itself"))
+        .unwrap_or_default();
+    match (mine, newest) {
+        (None, _) => Some(Check::warn("Claude Code: `claude --version` failed")),
+        (Some(m), Some(n))
+            if Version::parse(m)
+                .zip(Version::parse(n))
+                .is_some_and(|(m, n)| m < n) =>
+        {
+            Some(Check::warn(format!(
+                "Claude Code {m}, older than the fleet's newest {n}: claude update{off}"
+            )))
+        }
+        (Some(m), _) if updates_off.is_some() => Some(Check::warn(format!("Claude Code {m}{off}"))),
+        (Some(m), Some(_)) => Some(Check::ok(format!("Claude Code {m} (the fleet's newest)"))),
+        (Some(m), None) => Some(Check::ok(format!("Claude Code {m}"))),
+    }
 }
 
 /// The program of a `claude` command line: past a leading `env` and its `VAR=value` words.
@@ -527,5 +658,71 @@ mod tests {
         r.lines.push(Check::fail("f"));
         assert!(r.failed());
         assert_eq!(r.lines[1].to_string(), "✗ f");
+    }
+
+    #[test]
+    fn doctor_reports_where_pooltime_updates_stand() {
+        use crate::cli::update::Method;
+        use crate::fleet::proto::{TargetPolicy, UpdateState};
+        let own = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        let ahead = Version::parse("999.0.0").unwrap();
+        let fleet = |v: &Version| FleetUpdate {
+            policy: TargetPolicy::Server,
+            version: Some(v.to_string()),
+            server_version: v.to_string(),
+            ..Default::default()
+        };
+        let script = Method::Script { dir: "/x".into() };
+        let c = check_pooltime_update(true, Some(&script), Some(&fleet(&own)), None);
+        assert_eq!(c.mark, Mark::Ok, "{c}");
+        assert!(c.text.contains("the server's version"), "{c}");
+        let c = check_pooltime_update(true, Some(&script), Some(&fleet(&ahead)), None);
+        assert_eq!(c.mark, Mark::Warn);
+        assert!(c.text.contains("behind the fleet's 999.0.0"), "{c}");
+        let read_only = Method::ReadOnly {
+            dir: "/usr/local/bin".into(),
+        };
+        let last = MachineUpdate {
+            state: UpdateState::Blocked,
+            result: Some("failed: checksum mismatch".into()),
+            attempt_ms: Some(crate::util::now_ms()),
+            ..Default::default()
+        };
+        let c = check_pooltime_update(true, Some(&read_only), Some(&fleet(&ahead)), Some(last));
+        assert!(c.text.contains("needs root"), "{c}");
+        assert!(
+            c.text.contains("last update: failed: checksum mismatch ("),
+            "{c}"
+        );
+        let c = check_pooltime_update(false, Some(&script), Some(&fleet(&own)), None);
+        assert_eq!(c.mark, Mark::Warn);
+        assert!(c.text.contains("auto-update off"), "{c}");
+        // An older server: the newest release.
+        let c = check_pooltime_update(true, Some(&script), None, None);
+        assert!(c.text.contains("older server"), "{c}");
+    }
+
+    #[test]
+    fn doctor_compares_claude_code_with_the_fleets_newest() {
+        let fleet = FleetUpdate {
+            claude_code_newest: Some("2.1.400".into()),
+            ..Default::default()
+        };
+        let c = check_claude_version(Some("2.1.390"), Some(&fleet), None).unwrap();
+        assert_eq!(c.mark, Mark::Warn);
+        assert!(
+            c.text.contains("older than the fleet's newest 2.1.400"),
+            "{c}"
+        );
+        let c = check_claude_version(Some("2.1.400"), Some(&fleet), None).unwrap();
+        assert_eq!(c.mark, Mark::Ok, "{c}");
+        let c = check_claude_version(Some("2.1.400"), Some(&fleet), Some("DISABLE_AUTOUPDATER"))
+            .unwrap();
+        assert_eq!(c.mark, Mark::Warn);
+        assert!(c.text.contains("DISABLE_AUTOUPDATER is set"), "{c}");
+        assert_eq!(
+            check_claude_version(None, None, None).unwrap().mark,
+            Mark::Warn
+        );
     }
 }
