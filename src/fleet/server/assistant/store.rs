@@ -21,9 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Care, Level};
 use crate::fleet::proto::{Confidence, StallKind};
-use crate::util::now_ms;
 
-const DAY_MS: u64 = 24 * 3600 * 1000;
 /// Longest reason copied into a `decisions.md` line.
 const REASON_MAX: usize = 160;
 /// Longest id, profile or project copied into a `decisions.md` line.
@@ -103,6 +101,35 @@ pub struct Item {
     pub resolution: Option<Resolution>,
     pub owner_text: Option<String>,
     pub outcome: Option<Outcome>,
+    /// A would-reply only: whether `safe`, at the item's care, would have sent the same reply
+    /// (the subset the "raise to safe" figure is counted on). `None`: not known (older rows).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safe_would_send: Option<bool>,
+    /// What a compare said of the owner's own answer: whether it made a decision of an
+    /// always-ask type. `None`: not known (no compare, or an older agent).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_always_ask: Option<bool>,
+    /// A held or would-hold item that is for the owner to look at when they have a minute, not
+    /// a question waiting on them (loose ends that ask nothing, such as a PR up for review).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub to_check: bool,
+    /// What the owner said was wrong with the reply (kept, like `owner_text`, only for a profile
+    /// that stores text). Apart from `owner_text`, so a later answer to a would-reply keeps it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrong_note: Option<String>,
+}
+
+impl Item {
+    /// Whether this open item waits on the owner (Needs you), as opposed to being there to
+    /// check. A would-reply waits while it is open: the loop closes it once its session moves
+    /// on from the stall it was made for.
+    pub fn waits(&self) -> bool {
+        match self.kind {
+            ItemKind::Held | ItemKind::WouldHold => !self.to_check,
+            ItemKind::WouldReply => true,
+            ItemKind::Handled | ItemKind::Guessed => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -136,16 +163,31 @@ pub struct Setting {
     pub set_at: u64,
 }
 
-/// The track record of a project over a window.
+/// The track record of a project over a window. Shadow figures count would-replies only (a
+/// held item's compare never enters them); sends count handled and guessed items.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Figures {
+    /// Would-replies the owner's answer matched, or the owner confirmed by hand.
     pub shadow_matched: u32,
     pub shadow_differed: u32,
+    /// Differed would-replies `safe` would have sent too, whose owner answer was of an
+    /// always-ask type.
     pub differed_always_ask: u32,
     pub sent: u32,
+    /// Sent replies the owner confirmed.
     pub kept: u32,
     pub undone: u32,
     pub wrong: u32,
+    /// Sent replies nobody has confirmed, undone or called wrong yet.
+    pub unreviewed: u32,
+    /// The "raise to safe" figure: would-replies `safe` would have sent too, matched with an
+    /// owner answer known not to be of an always-ask type...
+    pub safe_matched: u32,
+    /// ... and differed (whatever the owner's answer was).
+    pub safe_differed: u32,
+    /// Would-replies `safe` would have sent too, whose owner answer was of an always-ask type,
+    /// matched or not: any one blocks the raise to `safe`.
+    pub safe_always_ask: u32,
 }
 
 /// The assistant's tables in `fleet.db`, behind one connection. Cheap to clone.
@@ -157,7 +199,8 @@ pub struct AssistantStore {
 
 const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project, name, level, \
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
-    always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome";
+    always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
+    safe_would_send, owner_always_ask, to_check, wrong_note";
 
 /// The enum as its snake_case string.
 fn enc<T: Serialize>(v: &T) -> anyhow::Result<String> {
@@ -227,6 +270,10 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
         resolution: col_opt(row, 23)?,
         owner_text: row.get(24)?,
         outcome: col_opt(row, 25)?,
+        safe_would_send: row.get(26)?,
+        owner_always_ask: row.get(27)?,
+        to_check: row.get(28)?,
+        wrong_note: row.get(29)?,
     })
 }
 
@@ -371,6 +418,15 @@ impl AssistantStore {
                  value TEXT NOT NULL
              );",
         )?;
+        // Columns added after the first release: older databases get them, empty.
+        for (col, decl) in [
+            ("safe_would_send", "INTEGER"),
+            ("owner_always_ask", "INTEGER"),
+            ("to_check", "INTEGER NOT NULL DEFAULT 0"),
+            ("wrong_note", "TEXT"),
+        ] {
+            add_column(&conn, "assistant_items", col, decl)?;
+        }
         Ok(AssistantStore {
             conn: Arc::new(Mutex::new(conn)),
             dir: Arc::new(dir.to_path_buf()),
@@ -417,7 +473,7 @@ impl AssistantStore {
         conn.execute(
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -446,6 +502,10 @@ impl AssistantStore {
                 item.resolution.as_ref().map(enc).transpose()?,
                 text(&item.owner_text),
                 item.outcome.as_ref().map(enc).transpose()?,
+                item.safe_would_send,
+                item.owner_always_ask,
+                item.to_check,
+                text(&item.wrong_note),
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -487,6 +547,15 @@ impl AssistantStore {
         ))?;
         let rows = st.query_map([sid], item_from_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Whether session `sid` has any item, open or resolved, for the stall `fp`.
+    pub fn has_item_for(&self, sid: &str, fp: &str) -> anyhow::Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM assistant_items WHERE session_id = ?1 AND fingerprint = ?2)",
+            [sid, fp],
+            |r| r.get::<_, bool>(0),
+        )?)
     }
 
     /// Replies the assistant sent (handled or guessed) created at or after `since_ms`, newest
@@ -565,12 +634,52 @@ impl AssistantStore {
         Ok(())
     }
 
+    /// What the owner said was wrong with the reply; kept only for a profile that stores text.
+    pub fn set_wrong_note(&self, id: i64, text: &str) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE assistant_items SET wrong_note = ?2 WHERE id = ?1 AND text_stored = 1",
+            params![id, text],
+        )?;
+        Ok(())
+    }
+
     pub fn set_outcome(&self, id: i64, o: Outcome) -> anyhow::Result<()> {
         self.conn().execute(
             "UPDATE assistant_items SET outcome = ?2 WHERE id = ?1",
             params![id, enc(&o)?],
         )?;
         Ok(())
+    }
+
+    /// The owner's own verdict on a would-reply: matched or differed, and whether their answer
+    /// was of an always-ask type (`None`: not known).
+    pub fn set_judged_by_owner(
+        &self,
+        id: i64,
+        o: Outcome,
+        owner_always_ask: Option<bool>,
+    ) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE assistant_items SET outcome = ?2, owner_always_ask = ?3 WHERE id = ?1",
+            params![id, enc(&o)?, owner_always_ask],
+        )?;
+        Ok(())
+    }
+
+    /// A compare's verdict, recorded only when the item has no outcome yet (the owner's own
+    /// verdict, given by hand, wins). Returns whether it was recorded.
+    pub fn set_compared(
+        &self,
+        id: i64,
+        o: Outcome,
+        owner_always_ask: Option<bool>,
+    ) -> anyhow::Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE assistant_items SET outcome = ?2, owner_always_ask = ?3 \
+             WHERE id = ?1 AND outcome IS NULL",
+            params![id, enc(&o)?, owner_always_ask],
+        )?;
+        Ok(n == 1)
     }
 
     // ---- activity ----
@@ -638,8 +747,13 @@ impl AssistantStore {
 
     // ---- settings ----
 
-    /// Replace the setting of `scope`.
+    /// Replace the setting of `scope`, logged in `decisions.md` at its `set_at`.
     pub fn set(&self, scope: &Scope, s: &Setting) -> anyhow::Result<()> {
+        self.set_logged_at(scope, s, s.set_at)
+    }
+
+    /// [`Self::set`], logged at `at` (a care change keeps the level's `set_at`).
+    pub fn set_logged_at(&self, scope: &Scope, s: &Setting, at: u64) -> anyhow::Result<()> {
         let (kind, profile, key) = scope_cols(scope);
         let conn = self.conn();
         conn.execute(
@@ -665,7 +779,7 @@ impl AssistantStore {
             Scope::Session(id) => format!("session session={}", token(id)),
         };
         self.append_decision(
-            s.set_at,
+            at,
             &format!(
                 "set {target} level={} care={}",
                 opt_str(&s.level),
@@ -758,13 +872,56 @@ impl AssistantStore {
             .is_some_and(|v| v == "1"))
     }
 
-    /// Note `key` as done; true only the first time. For what is said once (a level suggestion).
-    pub fn mark_once(&self, key: &str) -> anyhow::Result<bool> {
-        let added = self.conn().execute(
-            "INSERT OR IGNORE INTO assistant_kv (key, value) VALUES (?1, '1')",
-            [format!("once/{key}")],
+    /// A small value kept under `key` (a level suggestion's note, a day's run count). Its own
+    /// namespace: no key here reaches the pause flag.
+    pub fn note(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT value FROM assistant_kv WHERE key = ?1",
+                [format!("note/{key}")],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    /// Every note whose key starts with `prefix`, keyed by the rest of the key.
+    pub fn notes_under(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let full = format!("note/{prefix}");
+        let conn = self.conn();
+        let mut st = conn
+            .prepare("SELECT key, value FROM assistant_kv WHERE substr(key, 1, length(?1)) = ?1")?;
+        let rows = st.query_map([&full], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, value) = row?;
+            out.push((key[full.len()..].to_string(), value));
+        }
+        Ok(out)
+    }
+
+    /// When the assistant last sent session `sid` a reply, by its handled and guessed items
+    /// (made just after the send).
+    pub fn last_sent_at(&self, sid: &str) -> anyhow::Result<Option<u64>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT MAX(created_at) FROM assistant_items \
+                 WHERE session_id = ?1 AND kind IN ('handled', 'guessed')",
+                [sid],
+                |r| r.get::<_, Option<i64>>(0),
+            )?
+            .map(|v| v as u64))
+    }
+
+    pub fn set_note(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO assistant_kv (key, value) VALUES (?1, ?2)",
+            params![format!("note/{key}"), value],
         )?;
-        Ok(added == 1)
+        Ok(())
     }
 
     // ---- fingerprints ----
@@ -799,33 +956,28 @@ impl AssistantStore {
     // ---- figures, prune ----
 
     /// The track record of `project` under `profile` for items created at or after `since_ms`.
+    /// A sent reply counts as kept only once the owner confirmed it; until then it is unreviewed.
     pub fn figures(&self, profile: &str, project: &str, since_ms: u64) -> anyhow::Result<Figures> {
-        self.figures_at(profile, project, since_ms, now_ms())
-    }
-
-    /// [`Self::figures`] as of `now_ms` (a sent reply with no outcome counts as kept once it is
-    /// more than 24 h old).
-    fn figures_at(
-        &self,
-        profile: &str,
-        project: &str,
-        since_ms: u64,
-        now_ms: u64,
-    ) -> anyhow::Result<Figures> {
-        let kept_before = now_ms.saturating_sub(DAY_MS);
         let n = |v: i64| u32::try_from(v).unwrap_or(u32::MAX);
         Ok(self.conn().query_row(
             "SELECT
-                 COALESCE(SUM(outcome = 'matched'), 0),
-                 COALESCE(SUM(outcome = 'differed'), 0),
-                 COALESCE(SUM(outcome = 'differed' AND always_ask = 1), 0),
+                 COALESCE(SUM(kind = 'would_reply' AND outcome = 'matched'), 0),
+                 COALESCE(SUM(kind = 'would_reply' AND outcome = 'differed'), 0),
+                 COALESCE(SUM(kind = 'would_reply' AND outcome = 'differed'
+                     AND safe_would_send = 1 AND owner_always_ask = 1), 0),
                  COALESCE(SUM(kind IN ('handled', 'guessed')), 0),
-                 COALESCE(SUM(kind IN ('handled', 'guessed')
-                     AND (outcome = 'kept' OR (outcome IS NULL AND created_at < ?4))), 0),
+                 COALESCE(SUM(kind IN ('handled', 'guessed') AND outcome = 'kept'), 0),
                  COALESCE(SUM(outcome = 'undone'), 0),
-                 COALESCE(SUM(outcome = 'wrong'), 0)
+                 COALESCE(SUM(outcome = 'wrong'), 0),
+                 COALESCE(SUM(kind IN ('handled', 'guessed') AND outcome IS NULL), 0),
+                 COALESCE(SUM(kind = 'would_reply' AND safe_would_send = 1
+                     AND outcome = 'matched' AND owner_always_ask = 0), 0),
+                 COALESCE(SUM(kind = 'would_reply' AND safe_would_send = 1
+                     AND outcome = 'differed'), 0),
+                 COALESCE(SUM(kind = 'would_reply' AND safe_would_send = 1
+                     AND owner_always_ask = 1), 0)
              FROM assistant_items WHERE profile = ?1 AND project = ?2 AND created_at >= ?3",
-            params![profile, project, since_ms as i64, kept_before as i64],
+            params![profile, project, since_ms as i64],
             |r| {
                 Ok(Figures {
                     shadow_matched: n(r.get(0)?),
@@ -835,6 +987,10 @@ impl AssistantStore {
                     kept: n(r.get(4)?),
                     undone: n(r.get(5)?),
                     wrong: n(r.get(6)?),
+                    unreviewed: n(r.get(7)?),
+                    safe_matched: n(r.get(8)?),
+                    safe_differed: n(r.get(9)?),
+                    safe_always_ask: n(r.get(10)?),
                 })
             },
         )?)
@@ -882,6 +1038,19 @@ impl AssistantStore {
         }
         Ok(())
     }
+}
+
+/// Add `col` to `table` unless it is there already.
+fn add_column(conn: &Connection, table: &str, col: &str, decl: &str) -> anyhow::Result<()> {
+    let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = st.query_map([], |r| r.get::<_, String>(1))?;
+    for name in names {
+        if name? == col {
+            return Ok(());
+        }
+    }
+    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"))?;
+    Ok(())
 }
 
 fn scope_cols(scope: &Scope) -> (&'static str, &str, &str) {
@@ -939,6 +1108,10 @@ mod tests {
             resolution: None,
             owner_text: None,
             outcome: None,
+            safe_would_send: None,
+            owner_always_ask: None,
+            to_check: false,
+            wrong_note: None,
         }
     }
 
@@ -961,14 +1134,95 @@ mod tests {
     }
 
     #[test]
-    fn mark_once_is_true_only_the_first_time() {
+    fn notes_round_trip_in_their_own_namespace() {
         let (s, _d) = store();
-        assert!(s.mark_once("suggest/default/o/a/raise/safe").unwrap());
-        assert!(!s.mark_once("suggest/default/o/a/raise/safe").unwrap());
-        assert!(s.mark_once("suggest/default/o/a/lower/shadow").unwrap());
+        assert_eq!(s.note("suggest/default/o/a").unwrap(), None);
+        s.set_note("suggest/default/o/a", "one").unwrap();
+        s.set_note("suggest/default/o/a", "two").unwrap();
+        assert_eq!(
+            s.note("suggest/default/o/a").unwrap().as_deref(),
+            Some("two")
+        );
         // Its own namespace: a key named like the pause flag leaves the pause alone.
-        assert!(s.mark_once("paused").unwrap());
+        s.set_note("paused", "1").unwrap();
         assert!(!s.paused().unwrap());
+        s.set_note("runs/default", "1 2").unwrap();
+        s.set_note("runs/claude-work", "1 3").unwrap();
+        s.set_note("runsx", "no").unwrap();
+        let mut runs = s.notes_under("runs/").unwrap();
+        runs.sort();
+        assert_eq!(
+            runs,
+            [
+                ("claude-work".to_string(), "1 3".to_string()),
+                ("default".to_string(), "1 2".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn last_sent_at_is_the_newest_reply_sent() {
+        let (s, _d) = store();
+        assert_eq!(s.last_sent_at("s1").unwrap(), None);
+        for (fp, kind, at) in [
+            ("a", ItemKind::Handled, 10),
+            ("b", ItemKind::Guessed, 30),
+            ("c", ItemKind::Held, 50),
+            ("d", ItemKind::WouldReply, 60),
+        ] {
+            s.insert_item(&Item {
+                kind,
+                created_at: at,
+                ..held("s1", fp)
+            })
+            .unwrap();
+        }
+        assert_eq!(s.last_sent_at("s1").unwrap(), Some(30));
+        assert_eq!(s.last_sent_at("s2").unwrap(), None);
+    }
+
+    #[test]
+    fn new_columns_are_added_to_an_older_database() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("fleet.db");
+        {
+            // The items table as the first release made it.
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE assistant_items (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, profile TEXT NOT NULL,
+                     text_stored INTEGER NOT NULL, session_id TEXT NOT NULL,
+                     machine TEXT NOT NULL, project TEXT NOT NULL, name TEXT,
+                     level TEXT NOT NULL, care TEXT NOT NULL, kind TEXT NOT NULL,
+                     stall TEXT NOT NULL, question TEXT, steps TEXT, suggested_answers TEXT,
+                     reply TEXT, reason TEXT, precedent TEXT, confidence TEXT,
+                     always_ask INTEGER NOT NULL, decision_key TEXT, fingerprint TEXT NOT NULL,
+                     created_at INTEGER NOT NULL, resolved_at INTEGER, resolution TEXT,
+                     owner_text TEXT, outcome TEXT);
+                 INSERT INTO assistant_items (profile, text_stored, session_id, machine,
+                     project, level, care, kind, stall, always_ask, fingerprint, created_at)
+                 VALUES ('default', 1, 's1', 'laptop', 'o/a', 'shadow', 'normal',
+                     'would_reply', 'question', 0, 'fp', 1);",
+            )
+            .unwrap();
+        }
+        let s = AssistantStore::open(&db, &d.path().join("assistant")).unwrap();
+        let old = s.open_items().unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(
+            (old[0].safe_would_send, old[0].owner_always_ask),
+            (None, None)
+        );
+        // Opening again leaves the columns as they are.
+        drop(s);
+        let s = AssistantStore::open(&db, &d.path().join("assistant")).unwrap();
+        let id = s
+            .insert_item(&Item {
+                safe_would_send: Some(true),
+                ..held("s2", "fp2")
+            })
+            .unwrap();
+        assert_eq!(s.item(id).unwrap().unwrap().safe_would_send, Some(true));
     }
 
     #[test]
@@ -1084,7 +1338,6 @@ mod tests {
     #[test]
     fn resolving_undone_records_the_undone_outcome() {
         let (s, _d) = store();
-        let day = 24 * 3600 * 1000;
         let sent = |fp: &str| Item {
             kind: ItemKind::Handled,
             created_at: 1000,
@@ -1100,10 +1353,9 @@ mod tests {
         // Other resolutions leave the outcome alone.
         s.resolve(kept, Resolution::Dismissed, 2000).unwrap();
         assert_eq!(s.item(kept).unwrap().unwrap().outcome, None);
-        let f = s
-            .figures_at("default", "o/shop-app", 0, 1000 + 2 * day)
-            .unwrap();
-        assert_eq!((f.sent, f.undone, f.kept), (2, 1, 1));
+        let f = s.figures("default", "o/shop-app", 0).unwrap();
+        // Left alone is not kept: it is unreviewed until the owner confirms it.
+        assert_eq!((f.sent, f.undone, f.kept, f.unreviewed), (2, 1, 0, 1));
         // Through resolve_open too.
         let again = s.insert_item(&sent("u2")).unwrap();
         assert!(s.resolve_open(again, Resolution::Undone, 2000).unwrap());
@@ -1116,9 +1368,7 @@ mod tests {
     #[test]
     fn resolved_without_you_counts_by_kind() {
         let (s, _d) = store();
-        let day = 24 * 3600 * 1000;
-        let now = 1000 + 2 * day;
-        // A sent item resolved without the owner is still sent, and kept once a day has passed.
+        // A sent item resolved without the owner is still sent, and unreviewed however old.
         let sent = s
             .insert_item(&Item {
                 kind: ItemKind::Handled,
@@ -1128,12 +1378,12 @@ mod tests {
             .unwrap();
         s.resolve(sent, Resolution::ResolvedWithoutYou, 2000)
             .unwrap();
-        let f = s.figures_at("default", "o/shop-app", 0, now).unwrap();
+        let f = s.figures("default", "o/shop-app", 0).unwrap();
         assert_eq!(
             f,
             Figures {
                 sent: 1,
-                kept: 1,
+                unreviewed: 1,
                 ..Figures::default()
             }
         );
@@ -1151,7 +1401,7 @@ mod tests {
                 .unwrap();
             s.resolve(id, Resolution::ResolvedWithoutYou, 2000).unwrap();
         }
-        assert_eq!(s.figures_at("default", "o/shop-app", 0, now).unwrap(), f);
+        assert_eq!(s.figures("default", "o/shop-app", 0).unwrap(), f);
     }
 
     #[test]
@@ -1416,72 +1666,93 @@ mod tests {
     #[test]
     fn figures_count_outcomes_per_project() {
         let (s, _d) = store();
-        let day = 24 * 3600 * 1000;
-        let now = 100 * day;
-        let shadow = |fp: &str, outcome, always_ask| Item {
+        // (fingerprint, outcome, owner answer of an always-ask type, safe would have sent)
+        let shadow = |fp: &str, outcome, owner_always_ask, safe_would_send| Item {
             project: "o/shop-app".into(),
             kind: ItemKind::WouldReply,
             outcome: Some(outcome),
-            always_ask,
-            created_at: now - 1000,
+            owner_always_ask,
+            safe_would_send,
             ..held("s1", fp)
         };
-        s.insert_item(&shadow("m1", Outcome::Matched, false))
-            .unwrap();
-        s.insert_item(&shadow("m2", Outcome::Matched, true))
-            .unwrap();
-        s.insert_item(&shadow("d1", Outcome::Differed, true))
-            .unwrap();
-        // A differed item without always_ask counts as differed only.
-        s.insert_item(&shadow("d2", Outcome::Differed, false))
-            .unwrap();
-        // homelab: 3 sent, 1 undone, 1 wrong, 1 kept
+        use Outcome::{Differed, Matched};
+        for item in [
+            shadow("m1", Matched, Some(false), Some(true)),
+            // Matched, but the owner's answer was of an always-ask type: never toward a raise.
+            shadow("m2", Matched, Some(true), Some(true)),
+            // Matched with no ask type known (an older agent): not toward a raise either.
+            shadow("m3", Matched, None, Some(true)),
+            // Safe would not have sent it: outside the raise-to-safe subset.
+            shadow("m4", Matched, Some(false), Some(false)),
+            shadow("d1", Differed, Some(true), Some(true)),
+            // A differed item with no ask type known counts as differed, not always-ask.
+            shadow("d2", Differed, None, Some(true)),
+            shadow("d3", Differed, Some(false), None),
+            // An always-ask answer outside the raise-to-safe subset counts toward neither.
+            shadow("d4", Differed, Some(true), Some(false)),
+        ] {
+            s.insert_item(&item).unwrap();
+        }
+        // A held item's compare never enters the shadow figures, nor does its own always_ask.
+        s.insert_item(&Item {
+            project: "o/shop-app".into(),
+            outcome: Some(Differed),
+            always_ask: true,
+            owner_always_ask: Some(true),
+            ..held("s1", "h0")
+        })
+        .unwrap();
+        // homelab: 4 sent, 1 undone, 1 wrong, 1 kept, 1 unreviewed
         let sent = |fp: &str, kind, outcome| Item {
             project: "o/homelab".into(),
             kind,
-            outcome: Some(outcome),
-            created_at: now - 1000,
+            outcome,
             ..held("s2", fp)
         };
-        s.insert_item(&sent("h1", ItemKind::Handled, Outcome::Undone))
+        s.insert_item(&sent("h1", ItemKind::Handled, Some(Outcome::Undone)))
             .unwrap();
-        s.insert_item(&sent("h2", ItemKind::Guessed, Outcome::Wrong))
+        s.insert_item(&sent("h2", ItemKind::Guessed, Some(Outcome::Wrong)))
             .unwrap();
-        s.insert_item(&sent("h3", ItemKind::Handled, Outcome::Kept))
+        s.insert_item(&sent("h3", ItemKind::Handled, Some(Outcome::Kept)))
             .unwrap();
+        s.insert_item(&sent("h4", ItemKind::Handled, None)).unwrap();
         // Items resolved without the owner count nowhere.
         let gone = s.insert_item(&held("s3", "g1")).unwrap();
-        s.resolve(gone, Resolution::ResolvedWithoutYou, now)
-            .unwrap();
-        let shop = s.figures_at("default", "o/shop-app", 0, now).unwrap();
+        s.resolve(gone, Resolution::ResolvedWithoutYou, 5).unwrap();
+        let shop = s.figures("default", "o/shop-app", 0).unwrap();
         assert_eq!(
             shop,
             Figures {
-                shadow_matched: 2,
-                shadow_differed: 2,
+                shadow_matched: 4,
+                shadow_differed: 4,
                 differed_always_ask: 1,
+                safe_matched: 1,
+                safe_differed: 2,
+                // m2 and d1: matched or not, an always-ask answer `safe` would have sent.
+                safe_always_ask: 2,
                 ..Figures::default()
             }
         );
-        let lab = s.figures_at("default", "o/homelab", 0, now).unwrap();
+        let lab = s.figures("default", "o/homelab", 0).unwrap();
         assert_eq!(
             lab,
             Figures {
-                sent: 3,
+                sent: 4,
                 kept: 1,
                 undone: 1,
                 wrong: 1,
+                unreviewed: 1,
                 ..Figures::default()
             }
         );
         assert_eq!(
-            s.figures_at("default", "o/none", 0, now).unwrap(),
+            s.figures("default", "o/none", 0).unwrap(),
             Figures::default()
         );
     }
 
     #[test]
-    fn a_sent_item_with_no_outcome_is_kept_after_a_day() {
+    fn a_sent_item_is_kept_only_once_confirmed() {
         let (s, _d) = store();
         let day = 24 * 3600 * 1000;
         let mk = |fp: &str, created_at| Item {
@@ -1489,17 +1760,41 @@ mod tests {
             created_at,
             ..held("s1", fp)
         };
-        s.insert_item(&mk("old", 1000)).unwrap();
+        let old = s.insert_item(&mk("old", 1000)).unwrap();
         s.insert_item(&mk("fresh", 1000 + day)).unwrap();
-        let f = s
-            .figures_at("default", "o/shop-app", 0, 1000 + day + 10)
-            .unwrap();
-        assert_eq!((f.sent, f.kept), (2, 1));
+        // However old, a reply nobody looked at is unreviewed, not kept.
+        let f = s.figures("default", "o/shop-app", 0).unwrap();
+        assert_eq!((f.sent, f.kept, f.unreviewed), (2, 0, 2));
+        s.set_outcome(old, Outcome::Kept).unwrap();
+        let f = s.figures("default", "o/shop-app", 0).unwrap();
+        assert_eq!((f.sent, f.kept, f.unreviewed), (2, 1, 1));
         // `since` limits the window.
-        let f = s
-            .figures_at("default", "o/shop-app", 1000 + 1, 1000 + day + 10)
-            .unwrap();
-        assert_eq!((f.sent, f.kept), (1, 0));
+        let f = s.figures("default", "o/shop-app", 1000 + 1).unwrap();
+        assert_eq!((f.sent, f.kept, f.unreviewed), (1, 0, 1));
+    }
+
+    #[test]
+    fn a_compare_never_overwrites_the_owners_own_verdict() {
+        let (s, _d) = store();
+        let would = |fp: &str| Item {
+            kind: ItemKind::WouldReply,
+            ..held("s1", fp)
+        };
+        let a = s.insert_item(&would("a")).unwrap();
+        assert!(s.set_compared(a, Outcome::Matched, Some(false)).unwrap());
+        let got = s.item(a).unwrap().unwrap();
+        assert_eq!(
+            (got.outcome, got.owner_always_ask),
+            (Some(Outcome::Matched), Some(false))
+        );
+        let b = s.insert_item(&would("b")).unwrap();
+        s.set_judged_by_owner(b, Outcome::Differed, None).unwrap();
+        assert!(!s.set_compared(b, Outcome::Matched, Some(true)).unwrap());
+        let got = s.item(b).unwrap().unwrap();
+        assert_eq!(
+            (got.outcome, got.owner_always_ask),
+            (Some(Outcome::Differed), None)
+        );
     }
 
     #[test]
