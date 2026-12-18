@@ -542,7 +542,25 @@ fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'s
     if !app.connected {
         return Line::styled("  reconnecting…", Style::new().fg(AMBER));
     }
+    if let Some(w) = app
+        .placement_warning()
+        .filter(|_| new_session_footer(app, now))
+    {
+        return Line::styled(format!("  {w}"), Style::new().fg(AMBER));
+    }
     Line::styled(format!("  {}", footer_text(app, now, width, head)), grey())
+}
+
+/// The footer is about the task being typed (what [`footer_text`] says as "enter to create").
+fn new_session_footer(app: &App, now: Instant) -> bool {
+    app.mode != ViewMode::Assistant
+        && app.armed(now).is_empty()
+        && app.renaming.is_none()
+        && !app.peek
+        && !app.finding
+        && !app.esc_armed(now)
+        && !app.cleared
+        && !app.input.is_empty()
 }
 
 /// Claude Code's shortcut table (3 rows of 4), our additions folded in where it has room.
@@ -835,10 +853,11 @@ fn suggestion_lines(
 /// Where the next new session runs, for the right of the hint row: full, or without the project
 /// when that does not fit.
 fn place_spans(app: &App, with_project: bool) -> Vec<Span<'static>> {
-    let target = match app.placement() {
-        Some(m) if app.placement_from_mention() => format!("{m} (@mention)"),
-        Some(m) => m,
-        None => "any machine".to_owned(),
+    let target = match (app.placement(), app.place_passed_over()) {
+        (Some(m), _) if app.placement_from_mention() => format!("{m} (@mention)"),
+        (Some(m), _) => m,
+        (None, Some(skipped)) => format!("any machine ({skipped} lacks the repo)"),
+        (None, None) => "any machine".to_owned(),
     };
     let mut spans = vec![
         Span::styled("on ", grey()),

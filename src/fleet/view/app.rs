@@ -2010,7 +2010,7 @@ impl App {
             Ok((repo, subdir)) => {
                 self.input.clear();
                 self.set_status("starting…", false, now);
-                let machine = req.machine.clone().or_else(|| self.place.clone());
+                let machine = req.machine.clone().or_else(|| self.sticky_place(&repo));
                 let client_ref = format!("{}-{}", self.ref_prefix, self.next_ref);
                 self.next_ref += 1;
                 let profile = self.dispatch_profile(machine.as_deref());
@@ -2097,7 +2097,52 @@ impl App {
 
     /// Where the next new session goes, for the header.
     pub fn placement(&self) -> Option<String> {
-        self.new_session().machine.or_else(|| self.place.clone())
+        let req = self.new_session();
+        if req.machine.is_some() {
+            return req.machine;
+        }
+        match self.target() {
+            Some((repo, _)) => self.sticky_place(&repo),
+            None => self.place.clone(),
+        }
+    }
+
+    /// The machine chosen with ctrl+o, when it can take a session in `repo`: one that lacks the
+    /// repo is passed over and the server places the session on a machine that has it, as when
+    /// nothing is chosen.
+    fn sticky_place(&self, repo: &str) -> Option<String> {
+        let place = self.place.as_deref()?;
+        let lacks = self
+            .snap
+            .machines
+            .iter()
+            .find(|m| m.name == place)
+            .is_some_and(|m| !super::model::machine_has_repo(m, repo));
+        (!lacks).then(|| place.to_owned())
+    }
+
+    /// The machine chosen with ctrl+o when the next session passes it over (it lacks the repo).
+    pub fn place_passed_over(&self) -> Option<String> {
+        if self.placement_from_mention() {
+            return None;
+        }
+        let place = self.place.clone()?;
+        (self.placement().is_none()).then_some(place)
+    }
+
+    /// Why the next session would fail on the machine it is sent to, said before Enter: the
+    /// machine doesn't serve the profile the view shows.
+    pub fn placement_warning(&self) -> Option<String> {
+        let m = self.placement()?;
+        let profile = self.dispatch_profile(Some(&m))?;
+        let info = self.snap.machines.iter().find(|x| x.name == m)?;
+        if info.profiles.is_empty() || info.profiles.iter().any(|p| p.id == profile) {
+            return None;
+        }
+        let label = self.profile_label(&profile);
+        Some(format!(
+            "{m} doesn't serve profile {label}: ctrl+o or @machine to pick another"
+        ))
     }
 
     /// Whether the placement comes from an `@machine` in the typed text.
@@ -2916,6 +2961,39 @@ mod tests {
         a.input.clear();
         a.handle_key(ctrl('o'), now);
         assert_eq!(a.placement(), None);
+    }
+
+    #[test]
+    fn a_chosen_machine_without_the_repo_is_passed_over() {
+        let (mut a, now) = (app(), Instant::now());
+        let mut snap = a.snap.clone();
+        snap.machines[1].repos.push(Repo {
+            name: "demo".into(),
+            path: String::new(),
+            project: None,
+        });
+        a.set_snapshot(snap);
+        a.handle_key(ctrl('o'), now);
+        assert_eq!(a.place.as_deref(), Some("a"));
+        // `a` has app: it takes the session.
+        type_text(&mut a, "fix it @app", now);
+        assert_eq!(a.placement().as_deref(), Some("a"));
+        assert_eq!(a.place_passed_over(), None);
+        a.input.clear();
+        // `a` lacks demo: placed automatically (on a machine that has it), not refused.
+        type_text(&mut a, "fix it @demo", now);
+        assert_eq!(a.placement(), None);
+        assert_eq!(a.place_passed_over().as_deref(), Some("a"));
+        assert!(matches!(
+            a.handle_key(key(KeyCode::Enter), now),
+            Action::Dispatch { machine: None, ref repo, .. } if repo == "demo"
+        ));
+        // The choice stays for the next session.
+        assert_eq!(a.place.as_deref(), Some("a"));
+        // An @machine is what was asked for, even without the repo.
+        type_text(&mut a, "fix it @demo @a", now);
+        assert_eq!(a.placement().as_deref(), Some("a"));
+        assert_eq!(a.place_passed_over(), None);
     }
 
     #[test]

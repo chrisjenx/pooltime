@@ -545,7 +545,10 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
 - Any other `@word` stays in the prompt.
 
 `Ctrl+O` sets a machine for every new session until you change it; an `@machine` in the prompt wins
-over it. The session is selected in the list once its machine reports it.
+over it. A session whose repo that machine doesn't have is placed automatically instead, on a
+machine that has it (the hint line says `any machine (laptop lacks the repo)`). When the machine a
+session would go to doesn't serve the profile the view shows, the hint line says so in amber
+before you press `Enter`. The session is selected in the list once its machine reports it.
 
 ### Default colours by folder
 
