@@ -196,8 +196,8 @@ started with, else `~/.claude`. A profile's id is its folder's name without the 
   the profile and start the session in the default one). Every other command (reply, stop, pin, rename, rewind, transcript, files) acts in
   the profile of the session it names.
 - The report lists each profile with its label, whether it is missing, whether it is pooled (its
-  `settings.json` `env.ANTHROPIC_BASE_URL` is this machine's pool or the fleet's inference gateway
-  recorded at join; only that key is read), its Claude Code version and its commands and skills.
+  `settings.json` `env.ANTHROPIC_BASE_URL` is this machine's pool, the fleet's inference gateway
+  recorded at join, or a pool `pooltime agent setup` pointed a profile at; only that key is read), its Claude Code version and its commands and skills.
 - A configured folder that isn't there is reported missing; its sessions leave the list and the
   other profiles carry on.
 - `--claude "CMD"`: an `env CLAUDE_CONFIG_DIR=… claude` prefix is rewritten per profile. A wrapper
@@ -286,6 +286,8 @@ This writes `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` into the `env` block
 `settings.json` (the config dir from `--claude-config-dir`, else `CLAUDE_CONFIG_DIR`, else
 `~/.claude`). The token file holds the pool's proxy key (`proxy_key` in `config.toml`); it is never
 printed. Background sessions read the gateway only from this `env` block, not from your shell.
+The base URL (never the token) is also remembered in `~/.pooltime/fleet/setup-endpoints.json`, so
+the agent reports a profile using it as pooled; restart a running agent to pick it up.
 
 Other `agent.toml` settings have no flag yet; edit the file:
 

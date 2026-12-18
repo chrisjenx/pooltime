@@ -605,6 +605,8 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             let config_dir = claude_config_dir
                 .unwrap_or_else(|| resolve_config_dir(None, |k| std::env::var(k).ok()));
             let changed = agent::setup_claude_env(&config_dir, &base_url, token)?;
+            // So the agent counts a profile using this pool as pooled.
+            agent::profiles::record_setup_endpoint(&paths.fleet_dir(), &base_url)?;
             let verb = if changed { "updated" } else { "already set in" };
             println!("{verb} {}", config_dir.join("settings.json").display());
             Ok(0)
