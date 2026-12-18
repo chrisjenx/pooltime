@@ -315,6 +315,10 @@ main() {
     joined=''
     if [ -f "$cfg" ]; then
         joined=$(sed -n 's/^machine = "\(.*\)"$/\1/p' "$cfg" | head -n 1)
+    else
+        # A machine joining afresh (agent.toml removed, or never there): what an earlier setup
+        # decided about config sync and secrets was for the machine as it was then.
+        rm -f "$(dirname "$cfg")/setup-share.done" "$(dirname "$cfg")/setup-secrets.done"
     fi
     if [ "$joined" = "$P_NAME" ]; then
         ok "joined as $P_NAME"

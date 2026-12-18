@@ -107,8 +107,8 @@ fn pool_check(fleet_dir: &Path, profile: &str) -> Check {
 const HELD_FIX: &str = "put the value in a ${VAR} reference and set it on the fleet server: pooltime server secret set VAR";
 
 /// The MCP entries kept on this machine for a credential written out in them: user-scope ones
-/// (`!`, with the fix) and, apart, project ones (only named: config sync doesn't share a
-/// project's local scope, so there is nothing to fix for it).
+/// and, apart, project (local-scope) ones, which config sync shares too for a repo it syncs
+/// (through the fleet server): the same fix makes either sync.
 fn held_split(claude_json: &Path) -> (Vec<String>, Vec<(Option<String>, String)>) {
     let (user, projects): (Vec<_>, Vec<_>) = super::mcp::held_local(claude_json)
         .into_iter()
@@ -132,7 +132,7 @@ fn held_checks(claude_json: &Path) -> Vec<Check> {
         out.push(line(
             Mark::Ok,
             format!(
-                "project MCP servers with a credential written out in them (they stay on this machine): {}",
+                "project MCP servers kept on this machine (a credential is written out in them): {}. To sync one of a repo config sync shares, {HELD_FIX}",
                 names(&projects)
             ),
         ));
@@ -189,8 +189,11 @@ pub fn held_lines(claude_json: &Path) -> Vec<String> {
     }
     if !projects.is_empty() {
         out.push(format!(
-            "project servers with a credential written out in them (they stay on this machine): {}",
+            "project servers kept on this machine by config sync (a credential is written out in them): {}",
             names(&projects)
+        ));
+        out.push(format!(
+            "  to sync one of a repo config sync shares, {HELD_FIX}"
         ));
     }
     out
@@ -270,13 +273,13 @@ mod tests {
             .find(|l| l.starts_with("! MCP servers kept on this machine"))
             .expect("a held line");
         assert!(held.contains(": gh."), "{held}");
-        // A project's entry is only named: its scope isn't synced, so no ${VAR} advice.
+        // A project's entry gets the same advice: config sync shares a synced repo's local scope.
         let project = got
             .iter()
             .find(|l| l.contains("project MCP servers"))
             .expect("a project line");
         assert!(project.contains("db (project /w/app)"), "{project}");
-        assert!(!project.contains("secret set"), "{project}");
+        assert!(project.contains("secret set"), "{project}");
         assert_eq!(
             crate::fleet::agent::mcp::held_local(&cj),
             vec![
@@ -297,6 +300,7 @@ mod tests {
             lines[2].contains("db (project /w/app)") && !lines[2].contains("VAR"),
             "{lines:?}"
         );
+        assert!(lines[3].contains("${VAR}"), "{lines:?}");
     }
 
     /// A repo's `.mcp.json` server at an upstream the agent denies is named: Claude Code drops
@@ -313,7 +317,8 @@ mod tests {
         std::fs::create_dir(&app).unwrap();
         std::fs::write(
             app.join(".mcp.json"),
-            r#"{"mcpServers": {"sentry": {"type": "http", "url": "https://MCP.sentry.example/mcp/"},
+            r#"{"mcpServers": {"errors": {"type": "http", "url": "https://MCP.sentry.example/mcp/"},
+                               "sentry": {"type": "http", "url": "https://mcp.sentry.example/mcp"},
                                "other": {"type": "http", "url": "https://other.example/mcp"}}}"#,
         )
         .unwrap();
@@ -342,6 +347,34 @@ mod tests {
             .iter()
             .find(|l| l.contains("also drops these project servers"))
             .unwrap_or_else(|| panic!("{got:?}"));
-        assert!(l.contains("sentry (") && !l.contains("other ("), "{l}");
+        assert!(l.contains("errors (") && !l.contains("other ("), "{l}");
+        // The broker serves `sentry` itself (user scope, which outranks .mcp.json): not lost.
+        assert!(!l.contains("sentry ("), "{l}");
+
+        // Nor a name the broker serves in that folder's local scope.
+        let app_key = std::fs::canonicalize(&app).unwrap();
+        crate::fleet::agent::mcp::apply_all(
+            &place,
+            "https://fleet.example.com",
+            "pooltime agent mcp header",
+            &[crate::fleet::agent::mcp::Wanted {
+                name: "sentry".into(),
+                upstream: "https://mcp.sentry.example/mcp".into(),
+            }],
+            &[crate::fleet::agent::mcp::RepoWanted {
+                name: "errors".into(),
+                upstream: "https://mcp.sentry.example/mcp".into(),
+                repo: "path__app".into(),
+                roots: vec![app_key],
+            }],
+            crate::fleet::agent::mcp::Agreed::default(),
+        )
+        .unwrap();
+        let got = texts(&doctor_checks(&c, "claude-personal", &cj, &state));
+        assert!(
+            !got.iter()
+                .any(|l| l.contains("also drops these project servers")),
+            "{got:?}"
+        );
     }
 }

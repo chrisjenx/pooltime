@@ -298,10 +298,12 @@ pub struct RepoWanted {
 
 /// Where Claude Code keeps the local scope of sessions in `dir` (`projects[<key>]` of
 /// `.claude.json`), checked live: in a git checkout its main worktree's root (a linked
-/// worktree's sessions and a subfolder's use it too; trust is keyed there as well), outside git
-/// the folder itself. A physical path: symlinks resolved, case as on disk. `None` for a folder
-/// that doesn't exist, and for a plain-folder key (`path__…`) inside a git repo (its sessions
-/// use the repo's key, which would bind the whole repo).
+/// worktree's sessions and a subfolder's use it too; trust is keyed there as well; a linked
+/// worktree of a bare repo, `app.git`, uses the bare repo's folder), outside git the folder
+/// itself. A physical path: symlinks resolved, case as on disk. `None` for a folder that doesn't
+/// exist, and for a plain-folder key (`path__…`, a repo with no origin) of a folder inside a git
+/// repo rather than at its top (its sessions use the repo's key, which would bind the whole
+/// repo).
 pub fn local_scope_root(dir: &Path, repo_key: &str) -> Option<PathBuf> {
     let dir = std::fs::canonicalize(dir).ok()?;
     let git = |args: &[&str]| {
@@ -314,14 +316,22 @@ pub fn local_scope_root(dir: &Path, repo_key: &str) -> Option<PathBuf> {
     let Some(common) = git(&["rev-parse", "--git-common-dir"]) else {
         return Some(dir);
     };
-    if !repo_key.starts_with("git__") {
+    // A repo with no origin has a plain-folder key: delivered at its top only.
+    if !repo_key.starts_with("git__") && git(&["rev-parse", "--show-prefix"]).is_some() {
         return None;
     }
     let common = std::fs::canonicalize(dir.join(common)).ok()?;
     if common.file_name().is_some_and(|n| n == ".git") {
         return common.parent().map(Path::to_path_buf);
     }
-    // A bare repo's worktree: its own top level.
+    let own =
+        git(&["rev-parse", "--git-dir"]).and_then(|g| std::fs::canonicalize(dir.join(g)).ok());
+    if own.as_ref() != Some(&common) {
+        // A linked worktree of a bare repo (or one whose git dir isn't `.git`): Claude Code
+        // keys it at the common git dir itself.
+        return Some(common);
+    }
+    // The main checkout of a repo whose git dir lives elsewhere: its own top level.
     git(&["rev-parse", "--show-toplevel"]).and_then(|t| std::fs::canonicalize(t).ok())
 }
 
@@ -1104,17 +1114,16 @@ pub fn held_local(claude_json: &Path) -> Vec<(Option<String>, String)> {
 
 /// The servers in `folders`' `.mcp.json` that the deny entries the agent wrote keep from
 /// connecting on this machine (Claude Code checks the deny list before loading any server, from
-/// every scope, and drops a denied one without a word): (folder, name), each folder once.
+/// every scope, and drops a denied one without a word): (folder, name), each folder once. A name
+/// the broker serves itself, at user scope or in that folder's local scope, outranks the
+/// `.mcp.json` server and isn't lost.
 pub fn denied_project_servers(
     state_dir: &Path,
     profile: &str,
     folders: &[PathBuf],
 ) -> Vec<(PathBuf, String)> {
-    let denied: Vec<String> = load(state_dir, profile)
-        .denied
-        .iter()
-        .filter_map(|u| deny_url(u))
-        .collect();
+    let state = load(state_dir, profile);
+    let denied: Vec<String> = state.denied.iter().filter_map(|u| deny_url(u)).collect();
     if denied.is_empty() {
         return Vec::new();
     }
@@ -1133,9 +1142,21 @@ pub fn denied_project_servers(
         else {
             continue;
         };
+        // The local scope sessions in this folder use (the repo's root, for a worktree).
+        let key = local_scope_root(&dir, "git__")
+            .unwrap_or_else(|| dir.clone())
+            .to_string_lossy()
+            .into_owned();
+        let served = |n: &str| {
+            state.names.iter().any(|x| x == n)
+                || state
+                    .projects
+                    .get(&key)
+                    .is_some_and(|s| s.names.iter().any(|x| x == n))
+        };
         for (n, v) in &servers {
             let url = v.get("url").and_then(Value::as_str).and_then(deny_url);
-            if url.is_some_and(|u| denied.contains(&u)) {
+            if url.is_some_and(|u| denied.contains(&u)) && !served(n) {
                 out.push((dir.clone(), n.clone()));
             }
         }
@@ -2030,6 +2051,66 @@ mod tests {
         );
         assert_eq!(local_scope_root(&app.join("sub"), "path__App__sub"), None);
         assert_eq!(local_scope_root(&base.join("gone"), k), None);
+    }
+
+    /// A linked worktree of a bare repo not named `.git` is keyed at the bare repo's folder.
+    #[test]
+    fn a_bare_repos_worktree_is_keyed_at_the_bare_repo() {
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{o:?}");
+        };
+        let src = base.join("src");
+        std::fs::create_dir(&src).unwrap();
+        git(&src, &["init", "-q"]);
+        git(&src, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        git(&base, &["clone", "-q", "--bare", "src", "other.git"]);
+        let bare = base.join("other.git");
+        git(&bare, &["worktree", "add", "-q", "../wt"]);
+        std::fs::create_dir(base.join("wt/sub")).unwrap();
+        let k = "git__github.com__acme__other";
+        assert_eq!(local_scope_root(&base.join("wt"), k), Some(bare.clone()));
+        assert_eq!(local_scope_root(&base.join("wt/sub"), k), Some(bare));
+    }
+
+    /// A repo with no origin has a plain-folder key: delivered at its top (its main worktree's
+    /// root for a linked worktree), never for a folder inside it.
+    #[test]
+    fn a_repo_without_an_origin_is_delivered_at_its_top() {
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let app = base.join("app");
+        std::fs::create_dir_all(app.join("sub")).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{o:?}");
+        };
+        git(&app, &["init", "-q"]);
+        git(&app, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        git(&app, &["worktree", "add", "-q", "../wt"]);
+        assert_eq!(local_scope_root(&app, "path__app"), Some(app.clone()));
+        assert_eq!(
+            local_scope_root(&base.join("wt"), "path__wt"),
+            Some(app.clone())
+        );
+        assert_eq!(local_scope_root(&app.join("sub"), "path__app__sub"), None);
+        // And the runner's key for it is that plain-folder key.
+        assert_eq!(
+            crate::fleet::agent::sync::repo_key(&app, std::slice::from_ref(&base)).as_deref(),
+            Some("path__app")
+        );
     }
 
     #[test]

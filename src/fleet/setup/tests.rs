@@ -1271,6 +1271,26 @@ fn a_rerun_never_undoes_turning_sync_off_on_the_machine() {
     assert!(out.contains("config sync is off here"), "{out}");
     assert!(out.contains("secrets delivery is off here"), "{out}");
 
+    // The machine leaves the fleet (agent.toml removed) and joins again: decided afresh.
+    std::fs::remove_file(&cfg).unwrap();
+    let marks = sb.home.join(".pooltime/fleet");
+    assert!(marks.join("setup-share.done").exists());
+    sb.clear_log();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(
+        sb.calls("pooltime agent share --server --join"),
+        1,
+        "{}",
+        sb.log()
+    );
+    assert_eq!(
+        sb.calls("pooltime agent share --secrets-profile claude-personal"),
+        1,
+        "{}",
+        sb.log()
+    );
+
     // An older pooltime that couldn't turn it on records nothing: the next run (updated) does.
     let sb = Sandbox::new("Darwin");
     sb.with_brew();

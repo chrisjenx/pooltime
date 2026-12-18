@@ -100,12 +100,23 @@ fn segment_for(paths: &Paths, profile: &str, session_id: Option<&str>) -> String
     out
 }
 
-/// The profile's original `statusLine` from its snapshot; `null` when there is none (no
-/// snapshot, an unreadable one, or an id that cannot name one).
+/// The profile's original `statusLine` from its snapshot, else the one fleet config sync brought
+/// (`<fleet dir>/statusline-prior-<id>.json`, on a machine whose profile has no snapshot); `null`
+/// when there is none (or an id that cannot name one).
 fn prior_statusline(paths: &Paths, id: &str) -> Value {
-    match snapshot::snapshot_path_for_id(paths, id).map(|p| snapshot::read(&p)) {
-        Some(SnapshotState::Present(s)) => s.statusline_prior,
-        _ => Value::Null,
+    let Some(path) = snapshot::snapshot_path_for_id(paths, id) else {
+        return Value::Null;
+    };
+    match snapshot::read(&path) {
+        SnapshotState::Present(s) if !s.statusline_prior.is_null() => s.statusline_prior,
+        _ => std::fs::read(crate::fleet::agent::sync::prior_fallback(
+            &paths.fleet_dir(),
+            id,
+        ))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(|v: &Value| !crate::claude_code::statusline::is_wrapper(v, id))
+        .unwrap_or(Value::Null),
     }
 }
 
@@ -442,5 +453,37 @@ mod tests {
         let paths = Paths::under(dir.path());
         assert!(prior_statusline(&paths, "nope").is_null());
         assert!(prior_statusline(&paths, "../x").is_null());
+    }
+
+    #[test]
+    fn without_a_snapshot_prior_the_synced_one_is_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let synced = crate::fleet::agent::sync::prior_fallback(&paths.fleet_dir(), "p");
+        std::fs::create_dir_all(synced.parent().unwrap()).unwrap();
+        std::fs::write(&synced, cmd("echo fleet").to_string()).unwrap();
+        assert_eq!(prior_statusline(&paths, "p"), cmd("echo fleet"));
+        // A snapshot's own prior comes first.
+        let snap = snapshot::snapshot_path_for_id(&paths, "p").unwrap();
+        std::fs::create_dir_all(snap.parent().unwrap()).unwrap();
+        std::fs::write(
+            &snap,
+            json!({"managed": true, "prior": {}, "statusline_prior": cmd("echo mine")}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(prior_statusline(&paths, "p"), cmd("echo mine"));
+        // A snapshot without one still takes the synced prior; the wrapper itself never.
+        std::fs::write(
+            &snap,
+            json!({"managed": true, "prior": {}, "statusline_prior": null}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(prior_statusline(&paths, "p"), cmd("echo fleet"));
+        std::fs::write(
+            &synced,
+            cmd("/usr/local/bin/pooltime statusline --wrap p").to_string(),
+        )
+        .unwrap();
+        assert!(prior_statusline(&paths, "p").is_null());
     }
 }

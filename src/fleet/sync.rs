@@ -479,12 +479,14 @@ pub fn word_has_secret(word: &str) -> bool {
     if let Some((_, rest)) = word.split_once("://") {
         let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
         let path = path.split('#').next().unwrap_or("");
-        // Past the host: a token-looking path segment (`/mcp/s/<key>/sse`).
+        // Past the host: a token-looking path segment (`/mcp/s/<key>/sse`): letters and
+        // digits, or a long run of letters alone (a random key can be all letters).
         if path.split('/').skip(1).any(|seg| {
             let seg = without_refs(seg);
-            seg.len() >= 20
+            (seg.len() >= 20
                 && seg.chars().any(|c| c.is_ascii_digit())
-                && seg.chars().any(|c| c.is_ascii_alphabetic())
+                && seg.chars().any(|c| c.is_ascii_alphabetic()))
+                || (seg.len() >= 24 && seg.chars().all(|c| c.is_ascii_alphabetic()))
         }) {
             return true;
         }

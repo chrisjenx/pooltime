@@ -125,6 +125,24 @@ pub(crate) fn read_top_key(path: &Path, key: &str) -> Option<Value> {
     serde_json::from_str(raw.get()).ok()
 }
 
+/// [`read_top_key`] that tells a missing file or key (`Ok(None)`) from one that can't be read or
+/// isn't a valid JSON object (an error): a caller that writes back must not take the latter for
+/// empty.
+pub(crate) fn read_top_key_checked(path: &Path, key: &str) -> anyhow::Result<Option<Value>> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let top = RawTop::parse(&bytes, path)?;
+    let Some(raw) = top.index.get(key).and_then(|i| top.entries.get(*i)) else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_str(raw.1.get()).with_context(
+        || format!("{} is not valid JSON", path.display()),
+    )?))
+}
+
 /// A top-level JSON object read without building its values: each key with the exact bytes of
 /// its value (borrowed from the input), in file order. A repeated key keeps its first position
 /// and its last value, as a parse into [`Map`] does.

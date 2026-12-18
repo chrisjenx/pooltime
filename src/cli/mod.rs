@@ -429,6 +429,16 @@ mod tests {
         assert!(parse(&["agent", "share", "--secrets-profile", "claude-personal"]).is_ok());
         assert!(parse(&["agent", "share", "--secrets-profile", ""]).is_ok());
         assert!(parse(&["agent", "share", "--confirm-deletes", "--server"]).is_err());
+        assert!(parse(&[
+            "agent",
+            "share",
+            "--adopt-memory",
+            "-Users-me-git-old",
+            "app"
+        ])
+        .is_ok());
+        assert!(parse(&["agent", "share", "--adopt-memory", "only-one"]).is_err());
+        assert!(parse(&["agent", "share", "--adopt-memory", "a", "b", "--server"]).is_err());
         assert!(parse(&["agent", "share", "--server", "--seed"]).is_ok());
         assert!(parse(&["server", "sync"]).is_ok());
         assert!(parse(&[

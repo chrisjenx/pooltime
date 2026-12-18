@@ -127,11 +127,31 @@ pub async fn run(cfg: &AgentConfig) -> Report {
         .cloned()
         .unwrap_or_else(|| home.join(".claude"));
     lines.push(check_inference(&default_dir, &home).await);
+    let (d, cj) = (default_dir.clone(), trust::claude_json(&default_dir, &home));
+    if let Ok(Some(c)) = tokio::task::spawn_blocking(move || check_orphan_memory(&d, &cj)).await {
+        lines.push(c);
+    }
     let id = Profile::from_dir(&default_dir, &home).id;
     if let Some(c) = check_profile(&id, fleet_profiles.as_deref().unwrap_or(&[])) {
         lines.push(c);
     }
     Report { lines }
+}
+
+/// Claude memory folders whose project folder is gone (a moved repo): names and file counts.
+fn check_orphan_memory(config_dir: &Path, claude_json: &Path) -> Option<Check> {
+    let orphans = super::sync::orphaned_memory(config_dir, claude_json);
+    if orphans.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = orphans
+        .iter()
+        .map(|(slug, n)| format!("{slug} ({n} files)"))
+        .collect();
+    Some(Check::warn(format!(
+        "memory of projects whose folder is gone: {}; merge one into its repo with pooltime agent share --adopt-memory SLUG REPO",
+        list.join(", ")
+    )))
 }
 
 /// What `whoami` said: the check, the profile ids the other machines serve, and the fleet's

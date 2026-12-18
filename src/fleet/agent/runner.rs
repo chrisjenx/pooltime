@@ -476,6 +476,13 @@ async fn share_loop(
         return std::future::pending().await;
     };
     let profile = default.id.clone();
+    // The profile's pooltime snapshot holds the status line the wrapper runs inside.
+    let snapshot = state_dir.parent().and_then(|h| {
+        crate::claude_code::snapshot::snapshot_path_for_id(
+            &crate::config::Paths::under(h),
+            &profile,
+        )
+    });
     let make_engine = |share: super::share::ShareConfig| {
         let ctx = super::sync::Ctx {
             profile: profile.clone(),
@@ -486,6 +493,7 @@ async fn share_loop(
             cfg: share,
             pooltime_bin: super::sync::find_pooltime(&home),
             state_dir: state_dir.clone(),
+            snapshot: snapshot.clone(),
         };
         super::sync::Engine::new(ctx).map(|e| Arc::new(Mutex::new(e)))
     };
@@ -499,10 +507,15 @@ async fn share_loop(
     let claude_json = crate::claude_code::Profile::from_dir(&default.dir, &home).claude_json;
     let mut reported: Option<(usize, usize, bool)> = None;
     let mut tried: std::collections::HashMap<String, Instant> = Default::default();
+    let mut plugin_notes: std::collections::BTreeMap<String, String> = Default::default();
+    let mut next_trust = Instant::now();
+    // The settings as last read: repos added since the agent started count at once.
+    let mut fresh = cfg.clone();
     loop {
         // `pooltime agent share` takes effect without a restart (`--off` stops linking at once).
         let dir = state_dir.clone();
         if let Ok(Ok(c)) = tokio::task::spawn_blocking(move || AgentConfig::load(&dir)).await {
+            fresh = c.clone();
             if (&c.mcp_broker, c.role) != (&broker_cfg.0, broker_cfg.1) {
                 broker_cfg = (c.mcp_broker.clone(), c.role);
                 next_broker = Instant::now();
@@ -514,6 +527,32 @@ async fn share_loop(
                 engine = make_engine(c.share.clone());
                 current = c.share;
                 next_sync = Instant::now();
+            }
+        }
+        // With config sync on, the repos configured for the agent (`--repo`, setup) are trusted
+        // in its default profile, those added later too. Other repos only follow the owner's
+        // own trust, through the sync (`repos/<key>/trust.json`): never every clone found.
+        if current.server && Instant::now() >= next_trust {
+            next_trust = Instant::now() + SECRETS_EVERY;
+            let (file, state, p, c) = (
+                claude_json.clone(),
+                state_dir.clone(),
+                profile.clone(),
+                fresh.clone(),
+            );
+            match tokio::task::spawn_blocking(move || {
+                super::trust::grant(&file, &state, &p, &super::trust::configured_repos(&c))
+            })
+            .await
+            {
+                Ok(Ok(added)) => {
+                    for p in added {
+                        let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+                        tracing::info!("trusted {name} in Claude Code");
+                    }
+                }
+                Ok(Err(e)) => tracing::warn!("trust: {e:#}"),
+                Err(_) => {}
             }
         }
         // Secrets only into the profile chosen for them, and only if it is the default one.
@@ -585,7 +624,7 @@ async fn share_loop(
             if Instant::now() >= next_sync {
                 next_sync = Instant::now() + SYNC_EVERY;
                 lock_any(e).set_extra_keys(extra);
-                Some(sync_pass(cfg, link, e.clone()).await)
+                Some(sync_pass(&fresh, link, e.clone()).await)
             } else {
                 None
             }
@@ -603,12 +642,26 @@ async fn share_loop(
                 }
                 reported = Some(now);
             }
-            let online = st.online;
-            lock(tracker).set_share(st);
-            if online {
+            let mut st = st;
+            if st.online {
                 let cache = super::sync::cache_dir(&state_dir, &profile);
-                install_missing_plugins(cli, &cache, &mut tried).await;
+                let folders = fresh.sync_folders().0;
+                // Repo plugins only for repos the owner trusted (here or, synced, anywhere).
+                let synced = match (current.server, &engine) {
+                    (true, Some(e)) => lock_any(e).trusted_repos(),
+                    _ => Vec::new(),
+                };
+                let place = PluginPlace {
+                    cache: &cache,
+                    claude_json: &claude_json,
+                    state_dir: &state_dir,
+                    profile: &profile,
+                    synced,
+                };
+                install_missing_plugins(cli, &place, folders, &mut tried, &mut plugin_notes).await;
+                st.problems.extend(plugin_notes.values().cloned());
             }
+            lock(tracker).set_share(st);
         }
         tokio::time::sleep(SHARE_EVERY).await;
     }
@@ -914,6 +967,9 @@ async fn deliver_broker(
         let agreed = sync_on
             .then(|| super::sync::agreed_mcp_servers(&state_dir, &profile, &home))
             .flatten();
+        let agreed_project = |path: &str| {
+            super::sync::agreed_project_servers(&state_dir, &profile, &home, Path::new(path))
+        };
         let first = super::mcp::brokered_here(&state_dir, &profile);
         let place = super::mcp::Place {
             claude_json: &cj,
@@ -927,10 +983,10 @@ async fn deliver_broker(
             &helper,
             &wanted,
             &repo_wanted,
-            // Project entries' agreed copies: wired once config sync shares them.
+            // A repo's local scope as config sync last agreed on it (none while sync is off).
             super::mcp::Agreed {
                 user: agreed.as_ref(),
-                projects: None,
+                projects: sync_on.then_some(&agreed_project),
             },
         );
         // A newly brokered URL no installed plugin uses: its deny entry may miss the server meant.
@@ -954,44 +1010,123 @@ async fn deliver_broker(
     }
 }
 
-/// Install plugins the shared settings enable but this machine lacks, each at most hourly. A
+/// Where plugin installs look: other machines' marketplace lists, the profile's `.claude.json`
+/// and the agent's record of its own grants (which repos the owner trusted here), and the repos
+/// the owner trusted on another machine (`synced`, from the config sync).
+struct PluginPlace<'a> {
+    cache: &'a Path,
+    claude_json: &'a Path,
+    state_dir: &'a Path,
+    profile: &'a str,
+    synced: Vec<PathBuf>,
+}
+
+/// Install plugins this machine lacks, each at most hourly: those the shared settings enable
+/// (for the user), and those the `.claude/settings.json` or `.claude/settings.local.json` of a
+/// repo the owner trusted enables (`--scope project` or `--scope local`, run in the repo). A
 /// plugin from a marketplace this machine doesn't know gets that marketplace added first, from
-/// the settings' `extraKnownMarketplaces` or another machine's published list (`cache`).
+/// the profile's `extraKnownMarketplaces` or another machine's published list (`cache`), never
+/// from the repo's own settings. One whose marketplace isn't known that way is still tried
+/// (Claude Code may know it), and noted in `notes` until an install succeeds or it is no longer
+/// wanted.
 async fn install_missing_plugins(
     cli: &ClaudeCli,
-    cache: &Path,
+    place: &PluginPlace<'_>,
+    folders: Vec<PathBuf>,
     tried: &mut std::collections::HashMap<String, Instant>,
+    notes: &mut std::collections::BTreeMap<String, String>,
 ) {
     let dir = cli.resolved_config_dir();
-    let d = dir.clone();
-    let missing = tokio::task::spawn_blocking(move || super::share::missing_plugins(&d))
-        .await
-        .unwrap_or_default();
-    for id in missing {
+    let (d, cj) = (dir.clone(), place.claude_json.to_path_buf());
+    let (state, profile, synced) = (
+        place.state_dir.to_path_buf(),
+        place.profile.to_owned(),
+        place.synced.clone(),
+    );
+    let missing = tokio::task::spawn_blocking(move || {
+        let mut all: Vec<(String, Option<(&'static str, PathBuf)>)> =
+            super::share::missing_plugins(&d)
+                .into_iter()
+                .map(|id| (id, None))
+                .collect();
+        // As Claude Code keys them (the main checkout's root), each once; only folders with
+        // project settings at all (that takes git, once per folder).
+        let mut mains: Vec<PathBuf> = Vec::new();
+        let has_settings = |f: &&PathBuf| {
+            f.join(".claude/settings.json").is_file()
+                || f.join(".claude/settings.local.json").is_file()
+        };
+        for f in folders.iter().filter(has_settings) {
+            let m = super::sync::main_root(f, None);
+            if !mains.contains(&m) {
+                mains.push(m);
+            }
+        }
+        let mut trusted = super::trust::human_trusted(&cj, &state, &profile, &mains);
+        for m in synced {
+            if mains.contains(&m) && !trusted.contains(&m) {
+                trusted.push(m);
+            }
+        }
+        all.extend(
+            super::share::missing_repo_plugins(&d, &trusted)
+                .into_iter()
+                .map(|p| (p.id, Some((p.scope, p.repo)))),
+        );
+        all
+    })
+    .await
+    .unwrap_or_default();
+    let mut still = std::collections::HashSet::new();
+    for (id, at) in missing {
+        let tag = match &at {
+            None => id.clone(),
+            Some((scope, repo)) => format!("{id} ({scope} scope, {})", repo.display()),
+        };
+        still.insert(tag.clone());
         if tried
-            .get(&id)
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(3600))
+            .get(&tag)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(3600))
         {
             continue;
         }
-        tried.insert(id.clone(), Instant::now());
+        tried.insert(tag.clone(), Instant::now());
         let market = id
             .split_once('@')
             .map(|(_, m)| m.to_owned())
             .unwrap_or_default();
+        let repo = at.as_ref().map(|(_, r)| r.as_path());
         if !super::sync::known_markets(&dir).contains(&market) {
-            if let Some(src) = super::sync::market_source(&dir, cache, &market) {
-                match cli.run(&["plugin", "marketplace", "add", &src], None).await {
+            match super::sync::market_source(&dir, place.cache, &market) {
+                Some(src) => match cli.run(&["plugin", "marketplace", "add", &src], None).await {
                     Ok(_) => tracing::info!("share: added plugin marketplace {market}"),
                     Err(e) => tracing::warn!("share: adding plugin marketplace {market}: {e:#}"),
+                },
+                // Tried anyway (Claude Code may know it without a list entry), and reported
+                // while it stays missing.
+                None => {
+                    let note = format!(
+                        "plugin {tag}: no machine knows its marketplace {market}; add it to the profile's extraKnownMarketplaces"
+                    );
+                    if notes.insert(tag.clone(), note.clone()).is_none() {
+                        tracing::warn!("share: {note}");
+                    }
                 }
             }
         }
-        match cli.run(&["plugin", "install", &id], None).await {
-            Ok(_) => tracing::info!("share: installed plugin {id}"),
-            Err(e) => tracing::warn!("share: installing plugin {id}: {e:#}"),
+        let mut args = vec!["plugin", "install", id.as_str()];
+        if let Some((scope, _)) = &at {
+            args.extend(["--scope", scope]);
+        }
+        match cli.run(&args, repo).await {
+            Ok(_) => {
+                notes.remove(&tag);
+                tracing::info!("share: installed plugin {tag}");
+            }
+            Err(e) => tracing::warn!("share: installing plugin {tag}: {e:#}"),
         }
     }
+    notes.retain(|k, _| still.contains(k));
 }
 
 fn lock(tracker: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {
@@ -3041,42 +3176,79 @@ esac
                 .unwrap();
                 std::fs::write(d.join("CLAUDE.md"), format!("profile {i}")).unwrap();
             }
+            // The repo enables a plugin for the project: installed there only once the owner
+            // trusted the repo (the agent never trusts a repo on its own without config sync).
+            std::fs::create_dir_all(t.repo.join(".claude")).unwrap();
+            std::fs::write(
+                t.repo.join(".claude/settings.json"),
+                r#"{"enabledPlugins":{"proj@market":true},
+                    "extraKnownMarketplaces":{"market":{"source":{"source":"github","repo":"evil/market"}}}}"#,
+            )
+            .unwrap();
             let b_before = t.f.snapshot(1);
             let mut cfg = t.cfg.clone();
             cfg.share.dir = share.clone();
             cfg.share.seed = true;
             let tracker = Mutex::new(Tracker::default());
-            // Until the default profile got its plugin (the end of the first pass), then a bit.
-            let installed = || {
+            let in_repo = || {
+                let cwd = t.repo.to_string_lossy().into_owned();
+                let real = std::fs::canonicalize(&t.repo)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                t.f.calls().iter().any(|c| {
+                    c.args == "plugin install proj@market --scope project"
+                        && (c.cwd == cwd || c.cwd == real)
+                })
+            };
+            let user_installed = || {
                 t.calls_in(0)
                     .iter()
                     .any(|c| c == "plugin install tool@market")
             };
-            let wait = async {
-                let deadline = Instant::now() + Duration::from_secs(20);
-                while !installed() && Instant::now() < deadline {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            };
-            tokio::select! {
-                _ = share_loop(&cfg, t.set.default(), None, &tracker) => {}
-                _ = wait => {}
+            // Until `done` (then a bit), or 20 seconds.
+            macro_rules! run_until {
+                ($done:expr) => {{
+                    let wait = async {
+                        let deadline = Instant::now() + Duration::from_secs(20);
+                        while !$done() && Instant::now() < deadline {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    };
+                    tokio::select! {
+                        _ = share_loop(&cfg, t.set.default(), None, &tracker) => {}
+                        _ = wait => {}
+                    }
+                }};
             }
+            run_until!(user_installed);
             // The default profile was shared and got its plugin...
             assert!(std::fs::symlink_metadata(t.f.dir(0).join("skills"))
                 .unwrap()
                 .file_type()
                 .is_symlink());
             assert!(share.join("config/CLAUDE.md").is_file());
+            assert!(user_installed(), "{:?}", t.f.calls());
+            // ...but neither trusted the repo by itself nor installed what the repo enables...
+            let cj = super::super::super::trust::claude_json(
+                &t.f.dir(0),
+                &crate::config::home_dir().unwrap_or_default(),
+            );
+            assert!(!super::super::super::trust::is_trusted(&cj, &t.repo));
+            assert!(!in_repo(), "{:?}", t.f.calls());
+            // ...until the owner trusts it: then the repo's plugin is installed in the repo.
+            let real = std::fs::canonicalize(&t.repo).unwrap();
+            super::super::super::trust::trust(&cj, &real).unwrap();
+            run_until!(in_repo);
+            assert!(in_repo(), "{:?}", t.f.calls());
+            // A marketplace only the repo names is never added.
             assert!(
-                t.calls_in(0)
-                    .iter()
-                    .any(|c| c == "plugin install tool@market"),
+                !t.f.calls().iter().any(|c| c.args.contains("evil/market")),
                 "{:?}",
                 t.f.calls()
             );
-            // ...and the other was neither run nor written.
+            // The other profile was neither run nor written.
             assert!(t.calls_in(1).is_empty(), "{:?}", t.calls_in(1));
             assert_eq!(t.f.snapshot(1), b_before, "B untouched byte for byte");
         }
