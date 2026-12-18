@@ -1575,6 +1575,23 @@ mod tests {
     }
 
     #[test]
+    fn a_session_stuck_on_the_model_api_is_working_and_says_why() {
+        let mut s = doing(
+            "s",
+            SessionState::Working,
+            ActivityKind::Stalled,
+            "can't reach the model API, retrying",
+            1,
+        );
+        s.info.detail = Some("Running the tests".into());
+        assert_eq!(state_group(&s.info), Group::Working);
+        assert_eq!(
+            summary(&s),
+            "can't reach the model API, retrying · Running the tests"
+        );
+    }
+
+    #[test]
     fn pinned_idle_sessions_stay_pinned_and_folders_keep_them() {
         let mut p = doing("p", SessionState::Working, ActivityKind::Idle, "idle", 1);
         p.info.pinned = true;

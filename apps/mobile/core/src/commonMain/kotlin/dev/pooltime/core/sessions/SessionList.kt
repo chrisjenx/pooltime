@@ -334,7 +334,7 @@ fun pulses(s: FleetSession): Boolean {
     if (doneButWorking(s)) return true
     if (s.state != SessionState.Working && s.state != SessionState.Unknown) return false
     return when (activityOf(s)) {
-        ActivityKind.Active, ActivityKind.Background -> true
+        ActivityKind.Active, ActivityKind.Background, ActivityKind.Stalled -> true
         ActivityKind.Idle, ActivityKind.Scheduled -> false
         else -> s.status != null && s.status != SessionStatus.Idle
     }
@@ -345,7 +345,8 @@ fun runningTurn(s: FleetSession): Boolean {
     if (needsInput(s)) return false
     if (s.state != SessionState.Working && s.state != SessionState.Unknown) return false
     return when (activityOf(s)) {
-        ActivityKind.Active -> true
+        // Stalled: the turn runs, retrying the model API.
+        ActivityKind.Active, ActivityKind.Stalled -> true
         null -> s.status == SessionStatus.Busy
         else -> false
     }
