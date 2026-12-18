@@ -2107,8 +2107,10 @@ pooltime server mcp logout sentry --repo git__github.com__acme__app
   Claude Code's *local* scope, which outranks project (`.mcp.json`) and user scope for the same
   name. Claude Code keys (and trusts) a git checkout's local scope by its main worktree's root
   only: a session in a linked worktree or a subfolder uses that key too, and a key for the
-  worktree's or subfolder's own path is never read. So the entry goes into that one key, as a
-  physical path (symlinks resolved, case as on disk). Outside git the key is the session's
+  worktree's or subfolder's own path is never read (a linked worktree of a bare repo such as
+  `app.git` is keyed at that bare repo's folder). So the entry goes into that one key, as a
+  physical path (symlinks resolved, case as on disk). A repo with no origin is bound by its
+  `path__` key and gets the entry the same way, at its top. Outside git the key is the session's
   folder exactly, so a sign-in bound to a plain folder (`path__…`) also goes into the folders
   below it Claude Code already knows, except those in a git repo of their own; one bound to the
   repo roots folder itself (`path__.`) only into that folder. Where two plain-folder sign-ins of
@@ -2124,7 +2126,8 @@ pooltime server mcp logout sentry --repo git__github.com__acme__app
   whole machine: a `.mcp.json` in another repo naming the same URL is dropped without a word
   (Claude Code checks the deny list before loading any server, from every scope), while a
   local-scope entry of the same name at another URL connects. `pooltime agent doctor` names the
-  `.mcp.json` servers of this machine's repos that the deny drops. Give that repo its own
+  `.mcp.json` servers of this machine's repos that the deny drops (not one whose name the broker
+  serves here, at user scope or in that repo's local scope: that entry outranks it). Give that repo its own
   sign-in, or don't broker that server.
 - Per-repo entries are machine-local: config sync never shares a repo's `.claude.json` entries.
   Agents older than this release don't ask for per-repo sign-ins, so they never get one.

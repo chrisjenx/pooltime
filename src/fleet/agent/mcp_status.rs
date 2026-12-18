@@ -313,7 +313,8 @@ mod tests {
         std::fs::create_dir(&app).unwrap();
         std::fs::write(
             app.join(".mcp.json"),
-            r#"{"mcpServers": {"sentry": {"type": "http", "url": "https://MCP.sentry.example/mcp/"},
+            r#"{"mcpServers": {"errors": {"type": "http", "url": "https://MCP.sentry.example/mcp/"},
+                               "sentry": {"type": "http", "url": "https://mcp.sentry.example/mcp"},
                                "other": {"type": "http", "url": "https://other.example/mcp"}}}"#,
         )
         .unwrap();
@@ -342,6 +343,34 @@ mod tests {
             .iter()
             .find(|l| l.contains("also drops these project servers"))
             .unwrap_or_else(|| panic!("{got:?}"));
-        assert!(l.contains("sentry (") && !l.contains("other ("), "{l}");
+        assert!(l.contains("errors (") && !l.contains("other ("), "{l}");
+        // The broker serves `sentry` itself (user scope, which outranks .mcp.json): not lost.
+        assert!(!l.contains("sentry ("), "{l}");
+
+        // Nor a name the broker serves in that folder's local scope.
+        let app_key = std::fs::canonicalize(&app).unwrap();
+        crate::fleet::agent::mcp::apply_all(
+            &place,
+            "https://fleet.example.com",
+            "pooltime agent mcp header",
+            &[crate::fleet::agent::mcp::Wanted {
+                name: "sentry".into(),
+                upstream: "https://mcp.sentry.example/mcp".into(),
+            }],
+            &[crate::fleet::agent::mcp::RepoWanted {
+                name: "errors".into(),
+                upstream: "https://mcp.sentry.example/mcp".into(),
+                repo: "path__app".into(),
+                roots: vec![app_key],
+            }],
+            crate::fleet::agent::mcp::Agreed::default(),
+        )
+        .unwrap();
+        let got = texts(&doctor_checks(&c, "claude-personal", &cj, &state));
+        assert!(
+            !got.iter()
+                .any(|l| l.contains("also drops these project servers")),
+            "{got:?}"
+        );
     }
 }

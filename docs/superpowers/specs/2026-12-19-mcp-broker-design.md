@@ -245,7 +245,9 @@ Added after the first release (overrides the sections above where they differ).
 - **Agent.** The agent maps repo keys to its checkouts (`sync::repo_key` over the same folders as
   project memory) and each checkout to its local-scope key (`local_scope_root`: the main
   worktree's root from `git rev-parse --git-common-dir`, canonicalised: symlinks resolved, case
-  as on disk). A git-bound grant goes into that one key. A plain folder's grant (`path__…`) also
+  as on disk; for a linked worktree whose common dir isn't named `.git`, a bare repo's, the
+  common dir itself, as Claude Code keys it). A git-bound grant goes into that one key, and so
+  does a `path__` grant of a repo with no origin when its folder is the repo's top. A plain folder's grant (`path__…`) also
   goes into the project keys Claude Code has below it, except those in a git repo of their own
   (a `.git` between them and the folder); never below the repo roots folder (`path__.`); and a
   `path__` key for a folder inside a git repo is skipped (it would bind the whole repo). Where two
