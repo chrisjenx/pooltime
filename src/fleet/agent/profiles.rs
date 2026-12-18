@@ -335,6 +335,28 @@ impl ProfileSet {
             .collect()
     }
 
+    /// The id this agent reports `session_id` under. A view may hold another id of a resumed
+    /// session (the transcript it runs now, from an older agent's report): that maps to the job's
+    /// stable id, found in the profiles' job files. An id the route table knows is already the
+    /// reported one (nothing read); one no job names is returned as it is.
+    pub async fn canonical(&self, session_id: &str) -> String {
+        let known = locked(&self.table).routes.contains_key(session_id)
+            || locked(&self.recorded).contains_key(session_id);
+        if known || session_id.is_empty() {
+            return session_id.to_owned();
+        }
+        let dirs: Vec<PathBuf> = self.profiles.iter().map(|p| p.dir.clone()).collect();
+        let sid = session_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            dirs.iter()
+                .find_map(|d| crate::fleet::claude::peek::canonical_session(d, &sid))
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| session_id.to_owned())
+    }
+
     /// `session_id` (a session a dispatch just started) is in profile `profile_id`.
     pub fn record(&self, session_id: &str, profile_id: &str) {
         if self.get(profile_id).is_none() {
@@ -953,6 +975,33 @@ mod tests {
         f.sessions(1, &[]);
         set.list().await;
         assert!(set.route(SB).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_resumed_sessions_other_id_maps_to_the_reported_one_and_routes() {
+        let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        let resumed = "bbbb9999-0000-0000-0000-00000000000b";
+        let job = f.dir(1).join("jobs/bbbb2222");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(
+            job.join("state.json"),
+            serde_json::json!({"sessionId": SB, "resumeSessionId": resumed}).to_string(),
+        )
+        .unwrap();
+        // `claude agents` lists it under the transcript it runs now; the fleet under its first id.
+        f.sessions(1, &[("bbbb2222", resumed, "/r")]);
+        let set = f.set();
+        let listed = set.list().await;
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(listed.sessions[0].session_id, SB);
+        assert_eq!(set.canonical(SB).await, SB);
+        assert_eq!(set.canonical(resumed).await, SB);
+        assert_eq!(
+            set.route(&set.canonical(resumed).await).await.unwrap().id,
+            "claude-b"
+        );
+        let unknown = "cccc3333-0000-0000-0000-00000000000c";
+        assert_eq!(set.canonical(unknown).await, unknown);
     }
 
     #[tokio::test]

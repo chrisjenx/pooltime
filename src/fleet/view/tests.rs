@@ -3578,3 +3578,34 @@ mod assistant {
         assert!(st.error && st.text.contains("image"), "{}", st.text);
     }
 }
+
+#[test]
+fn the_cursor_follows_a_session_listed_under_a_new_id() {
+    // An older agent reports a resumed session under a new id once a reply wakes it: the cursor
+    // (and the peek) stay on it instead of moving to a neighbour.
+    let mut app = App::new(None);
+    let mut snap = fleet();
+    app.set_snapshot(snap.clone());
+    let id = "laptop-api refactor";
+    app.select(&RowId::session(id));
+    app.peek = true;
+    let s = snap
+        .sessions
+        .iter_mut()
+        .find(|s| s.info.session_id == id)
+        .unwrap();
+    s.info.session_id = "laptop-api refactor-resumed".into();
+    app.set_snapshot(snap.clone());
+    assert_eq!(
+        app.selected_session().map(|s| s.info.session_id.as_str()),
+        Some("laptop-api refactor-resumed")
+    );
+    assert!(app.peek);
+    // A different job with a different id is never taken for it.
+    snap.sessions.retain(|s| s.info.job_id != "api refactor");
+    app.set_snapshot(snap);
+    assert_ne!(
+        app.selected_session().map(|s| s.info.job_id.as_str()),
+        Some("api refactor")
+    );
+}

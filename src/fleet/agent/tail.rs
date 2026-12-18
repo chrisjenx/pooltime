@@ -81,6 +81,12 @@ impl Cursor {
         Cursor { main, after, subs }
     }
 
+    /// A cursor on the session's new file `main` (a resume or compaction moved its transcript):
+    /// its next read is a reset to that file's newest page, which replaces what the view has.
+    pub fn moved_to(main: PathBuf) -> Cursor {
+        Cursor::new(main, u64::MAX)
+    }
+
     /// New entries since the last commit, and the cursor that would follow them. When the
     /// session's conversation was rewound past the cursor (or its file rewritten), the batch is
     /// a reset: the newest page of the session, to replace what the view has.
@@ -167,18 +173,46 @@ fn drain(
     at
 }
 
+/// How often (in ticks) a tail asks which file the session's transcript is now.
+const LOCATE_EVERY: u32 = 8;
+
+/// Where the session's transcript is now; `None` when that can't be told.
+pub type Locate = std::sync::Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
 /// Follow `cursor` while the lease on `session_id` holds, handing each batch to `post` (which
 /// returns whether it was delivered; undelivered entries are read again next tick).
-pub async fn run<F, Fut>(session_id: String, cursor: Cursor, mut post: F)
+pub async fn run<F, Fut>(session_id: String, cursor: Cursor, post: F)
+where
+    F: FnMut(TranscriptPush) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    run_following(session_id, cursor, post, std::sync::Arc::new(|| None)).await;
+}
+
+/// [`run`], asking `locate` every so often where the session's transcript is: when a resume or
+/// compaction moved it to another file (the session keeps its id), the tail moves there and
+/// posts a reset.
+pub async fn run_following<F, Fut>(session_id: String, cursor: Cursor, mut post: F, locate: Locate)
 where
     F: FnMut(TranscriptPush) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
     let mut cursor = cursor;
+    let mut ticks = 0u32;
     while leased(&session_id, Instant::now()) {
         tokio::time::sleep(TICK).await;
+        ticks = ticks.wrapping_add(1);
+        let check = ticks.is_multiple_of(LOCATE_EVERY);
         let current = cursor;
+        let locate = locate.clone();
         let (batch, next, current) = match tokio::task::spawn_blocking(move || {
+            let current = match check.then(|| locate()).flatten() {
+                Some(main) if main != current.main => {
+                    tracing::debug!("the session's transcript moved to another file: following it");
+                    Cursor::moved_to(main)
+                }
+                _ => current,
+            };
             let (b, n) = current.read();
             (b, n, current)
         })
@@ -248,6 +282,52 @@ mod tests {
         assert_eq!(cursor.after, std::fs::metadata(&main).unwrap().len());
         let (batch, _) = cursor.read();
         assert!(!batch.reset && batch.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_tail_follows_the_session_onto_its_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.jsonl");
+        let new = dir.path().join("new.jsonl");
+        let rows = sample::session();
+        std::fs::write(&old, sample::jsonl(&rows[..2])).unwrap();
+        let start = std::fs::metadata(&old).unwrap().len();
+        let sid = "tail-follow-test".to_owned();
+        assert!(lease(&sid, 30, Instant::now()));
+        let at: Arc<Mutex<PathBuf>> = Arc::new(Mutex::new(old.clone()));
+        let where_now = at.clone();
+        let got: Arc<Mutex<Vec<TranscriptPush>>> = Arc::default();
+        let sink = got.clone();
+        let task = tokio::spawn(run_following(
+            sid.clone(),
+            Cursor::new(old.clone(), start),
+            move |p| {
+                let sink = sink.clone();
+                async move {
+                    sink.lock().unwrap().push(p);
+                    true
+                }
+            },
+            Arc::new(move || Some(where_now.lock().unwrap().clone())),
+        ));
+        // A resume: the job runs a new transcript file now.
+        std::fs::write(&new, sample::jsonl(&rows[..4])).unwrap();
+        *at.lock().unwrap() = new.clone();
+        for _ in 0..80 {
+            if got.lock().unwrap().iter().any(|p| p.reset) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        leases().remove(&sid);
+        task.await.unwrap();
+        let pushes = got.lock().unwrap();
+        let reset = pushes
+            .iter()
+            .find(|p| p.reset)
+            .expect("a reset to the new file");
+        assert!(reset.entries.iter().any(|e| e.uuid == "a1"));
+        assert_eq!(reset.after, std::fs::metadata(&new).unwrap().len());
     }
 
     #[tokio::test]

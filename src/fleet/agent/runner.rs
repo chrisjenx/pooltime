@@ -897,7 +897,10 @@ async fn run_command(
     ports: &PortWatch,
 ) -> CommandResult {
     let started = Instant::now();
-    let result = match &queued.command {
+    // A view may name a resumed session by another of its ids: act on the one reported.
+    let canonical = canonical_command(profiles, &queued.command).await;
+    let command = canonical.as_ref().unwrap_or(&queued.command);
+    let result = match command {
         Command::OpenTunnel { id, port, any_port } => {
             open_tunnel(cfg, link, ports, id, *port, *any_port).await
         }
@@ -906,7 +909,11 @@ async fn run_command(
             after,
             lease_secs,
         } => match profiles.route(session_id).await {
-            Ok(p) => watch_transcript(&p.cli, link, session_id, *after, *lease_secs).await,
+            // Posted under the id the view watches (its stream on the server is keyed by it).
+            Ok(p) => {
+                let watched = session_of(&queued.command).unwrap_or(session_id);
+                watch_transcript(&p.cli, link, watched, *after, *lease_secs).await
+            }
             Err(e) => Err(e),
         },
         Command::FetchUpload {
@@ -1161,10 +1168,18 @@ async fn watch_transcript(
             return Err(e);
         }
     };
+    // The session keeps its id when a resume or compaction moves its transcript: the tail
+    // follows the job's file.
+    let job = cli.session_job(session_id).await.ok().flatten();
+    let (dir, sid) = (cli.resolved_config_dir(), session_id.to_owned());
+    let locate: super::tail::Locate = Arc::new(move || {
+        let job = job.as_deref()?;
+        crate::fleet::claude::transcript::job_transcript(&dir, Some(job), &sid)
+    });
     let link = link.clone();
     let path = format!("/fleet/v1/transcript/{session_id}");
     let cursor = super::tail::Cursor::new(main, after);
-    let tail = tokio::spawn(super::tail::run(
+    let tail = tokio::spawn(super::tail::run_following(
         session_id.to_owned(),
         cursor,
         move |push| {
@@ -1182,6 +1197,7 @@ async fn watch_transcript(
                 }
             }
         },
+        locate,
     ));
     // A tail that dies (a panic) gives its lease up, so the next renewal starts a new one.
     let sid = session_id.to_owned();
@@ -1507,6 +1523,46 @@ async fn handle(
         Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
         )),
+    }
+}
+
+/// `command` naming the session by the id this agent reports it under, when it names a
+/// session by another of its ids ([`ProfileSet::canonical`]); `None` when it needs no change.
+async fn canonical_command(profiles: &ProfileSet, command: &Command) -> Option<Command> {
+    let sid = session_of(command)?;
+    let canonical = profiles.canonical(sid).await;
+    if canonical == sid {
+        return None;
+    }
+    tracing::debug!(asked = %sid, session = %canonical, "a command names a session by an older id");
+    let mut c = command.clone();
+    *session_of_mut(&mut c)? = canonical;
+    Some(c)
+}
+
+/// [`session_of`], to change.
+fn session_of_mut(command: &mut Command) -> Option<&mut String> {
+    match command {
+        Command::Stop { session_id }
+        | Command::Remove { session_id }
+        | Command::Pin { session_id, .. }
+        | Command::Rename { session_id, .. }
+        | Command::SetOrder { session_id, .. }
+        | Command::Reply { session_id, .. }
+        | Command::MovePin { session_id, .. }
+        | Command::Peek { session_id, .. }
+        | Command::Transcript { session_id, .. }
+        | Command::TranscriptWatch { session_id, .. }
+        | Command::Rewind { session_id, .. }
+        | Command::Judge { session_id, .. }
+        | Command::Compare { session_id, .. }
+        | Command::RewindPoints { session_id }
+        | Command::FetchUpload { session_id, .. } => Some(session_id),
+        Command::ReadFile { session_id, .. } => session_id.as_mut().filter(|s| !s.is_empty()),
+        Command::Dispatch { .. }
+        | Command::ListFiles { .. }
+        | Command::OpenTunnel { .. }
+        | Command::Unsupported => None,
     }
 }
 
@@ -1932,6 +1988,40 @@ esac
                 client_ref: None,
                 profile: profile.map(Into::into),
             }
+        }
+
+        #[tokio::test]
+        async fn a_command_naming_a_resumed_sessions_other_id_acts_on_it() {
+            let t = two();
+            // B's job was resumed onto a new transcript, which an older agent reported it under.
+            let resumed = "bbbb9999-0000-0000-0000-00000000000b";
+            let cwd = t.repo.to_string_lossy().into_owned();
+            std::fs::write(
+                t.f.dir(1).join("jobs/bbbb2222/state.json"),
+                serde_json::json!({"sessionId": SB, "resumeSessionId": resumed, "name": "n",
+                    "state": "working", "cwd": cwd})
+                .to_string(),
+            )
+            .unwrap();
+            t.f.sessions(1, &[("bbbb2222", resumed, &cwd)]);
+            assert!(t
+                .set
+                .list()
+                .await
+                .sessions
+                .iter()
+                .any(|s| s.session_id == SB));
+            let fixed = canonical_command(&t.set, &reply(resumed)).await.unwrap();
+            assert_eq!(fixed, reply(SB));
+            assert_eq!(canonical_command(&t.set, &reply(SB)).await, None);
+            assert_eq!(canonical_command(&t.set, &dispatch(None)).await, None);
+            let r = handle(&t.cfg, &t.set, &fixed).await.unwrap();
+            assert!(r.ok, "{:?}", r.error);
+            assert!(t
+                .requests(1)
+                .iter()
+                .any(|v| v["op"] == "reply" && v["short"] == "bbbb2222"));
+            assert!(t.requests(0).is_empty());
         }
 
         #[tokio::test]

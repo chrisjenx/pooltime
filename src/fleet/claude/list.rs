@@ -18,7 +18,10 @@ impl ClaudeCli {
         // Job files are read per session and a transcript's first scan can read tens of MB:
         // keep both off the async workers.
         let rows = tokio::task::spawn_blocking(move || {
-            let mut rows = parse_rows(&out, &config_dir)?;
+            let mut rows: Vec<_> = parse_rows(&out, &config_dir)?
+                .into_iter()
+                .map(|r| (r.info, r.transcript))
+                .collect();
             scanner.apply(&config_dir, &mut rows);
             anyhow::Ok(rows)
         })
@@ -37,7 +40,7 @@ impl ClaudeCli {
                 .await
                 .context("reading job files")??
                 .into_iter()
-                .map(|(s, _)| s)
+                .map(|r| r.info)
                 .collect(),
         )
     }
@@ -51,39 +54,30 @@ impl ClaudeCli {
                 .await
                 .context("reading job files")??
                 .into_iter()
-                .find(|(s, _)| s.job_id == job_id)
-                .map(|(s, _)| s.session_id),
+                .find(|r| r.info.job_id == job_id)
+                .map(|r| r.info.session_id),
         )
     }
 
     /// The session's row (without PRs) and whether its job has a live process now, per
-    /// `claude agents` on this machine.
+    /// `claude agents` on this machine. Either id of a resumed session finds it.
     pub(crate) async fn session_row(&self, session_id: &str) -> Result<(SessionInfo, bool)> {
         let out = self.run(&["agents", "--json", "--all"], None).await?;
         let config_dir = self.resolved_config_dir();
         let sid = session_id.to_owned();
         tokio::task::spawn_blocking(move || {
-            let running = serde_json::from_str::<Value>(&out)
-                .ok()
-                .and_then(|v| {
-                    v.as_array()?
-                        .iter()
-                        .find(|i| i.get("sessionId").and_then(Value::as_str) == Some(&sid))
-                        .map(|i| i.get("pid").is_some_and(Value::is_u64))
-                })
-                .unwrap_or(false);
             let row = parse_rows(&out, &config_dir)?
                 .into_iter()
-                .find(|(s, _)| s.session_id == sid)
-                .map(|(s, _)| s)
+                .find(|r| r.is(&sid))
                 .with_context(|| format!("no session {sid} on this machine"))?;
-            anyhow::Ok((row, running))
+            anyhow::Ok((row.info, row.running))
         })
         .await
         .context("reading job files")?
     }
 
-    /// Job id for a session id, per `claude agents` on this machine. Skips the PR scan.
+    /// Job id for a session id (either id of a resumed session), per `claude agents` on this
+    /// machine. Skips the PR scan.
     pub async fn job_id_for_session(&self, session_id: &str) -> Result<String> {
         let out = self.run(&["agents", "--json", "--all"], None).await?;
         let config_dir = self.resolved_config_dir();
@@ -91,8 +85,8 @@ impl ClaudeCli {
             .await
             .context("reading job files")??
             .into_iter()
-            .find(|(s, _)| s.session_id == session_id)
-            .map(|(s, _)| s.job_id)
+            .find(|r| r.is(session_id))
+            .map(|r| r.info.job_id)
             .with_context(|| format!("no session {session_id} on this machine"))
     }
 }
@@ -113,7 +107,7 @@ pub fn started_row(config_dir: &Path, job_id: &str) -> Option<SessionInfo> {
         "status": "busy",
         "startedAt": job.created_at,
     });
-    entry(&item, config_dir, &pins::read(config_dir)).map(|(info, _)| info)
+    entry(&item, config_dir, &pins::read(config_dir)).map(|r| r.info)
 }
 
 /// Entries without a session id are skipped (they cannot be keyed), and so are interactive
@@ -122,12 +116,31 @@ pub fn started_row(config_dir: &Path, job_id: &str) -> Option<SessionInfo> {
 pub fn parse_agents(json: &str, config_dir: &Path) -> Result<Vec<SessionInfo>> {
     Ok(parse_rows(json, config_dir)?
         .into_iter()
-        .map(|(info, _)| info)
+        .map(|r| r.info)
         .collect())
 }
 
-/// Each session with the transcript path its job file names.
-fn parse_rows(json: &str, config_dir: &Path) -> Result<Vec<(SessionInfo, Option<PathBuf>)>> {
+/// One session of the listing.
+struct Row {
+    info: SessionInfo,
+    /// The transcript path its job file names.
+    transcript: Option<PathBuf>,
+    /// Other ids the session answers to: the one `claude agents` listed and the transcript the
+    /// job runs now, when they differ from [`SessionInfo::session_id`].
+    aliases: Vec<String>,
+    /// Whether its job has a live process now.
+    running: bool,
+}
+
+impl Row {
+    /// Whether `id` is this session's id or one of its aliases.
+    fn is(&self, id: &str) -> bool {
+        self.info.session_id == id || self.aliases.iter().any(|a| a == id)
+    }
+}
+
+/// Each session of `claude agents --json` output.
+fn parse_rows(json: &str, config_dir: &Path) -> Result<Vec<Row>> {
     let pinned = pins::read(config_dir);
     let v: Value = serde_json::from_str(json).context("claude agents output is not JSON")?;
     let items = v
@@ -139,11 +152,7 @@ fn parse_rows(json: &str, config_dir: &Path) -> Result<Vec<(SessionInfo, Option<
         .collect())
 }
 
-fn entry(
-    item: &Value,
-    config_dir: &Path,
-    pinned: &[String],
-) -> Option<(SessionInfo, Option<PathBuf>)> {
+fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
     let obj = item.as_object()?;
     let text = |k: &str| obj.get(k).and_then(Value::as_str).map(str::to_owned);
     // Agent view lists background sessions only. `--json` also lists sessions tied to a terminal
@@ -151,9 +160,30 @@ fn entry(
     if text("kind").as_deref() == Some("interactive") {
         return None;
     }
-    let session_id = text("sessionId").filter(|s| !s.is_empty())?;
+    let listed_id = text("sessionId").filter(|s| !s.is_empty())?;
     let job_id = text("id").unwrap_or_default();
     let job = state::read(config_dir, &job_id);
+    // One id per job, however it is found: `claude agents` lists a running job under the
+    // transcript it runs now (`resumeSessionId`, which a resume or compaction changes) and an
+    // idle one under its first id, so a reply that wakes a job would change its id. The job
+    // file's `sessionId` never changes: report that, and answer to the others too.
+    let session_id = job
+        .as_ref()
+        .and_then(|j| j.session_id.clone())
+        .unwrap_or_else(|| listed_id.clone());
+    let aliases: Vec<String> = [
+        Some(listed_id),
+        job.as_ref().and_then(|j| j.resume_session_id.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|a| *a != session_id)
+    .fold(Vec::new(), |mut v, a| {
+        if !v.contains(&a) {
+            v.push(a);
+        }
+        v
+    });
 
     let state = text("state")
         .or_else(|| job.as_ref().and_then(|j| j.state.clone()))
@@ -225,7 +255,12 @@ fn entry(
             .and_then(|p| u32::try_from(p).ok()),
         extra: serde_json::Map::new(),
     };
-    Some((info, transcript))
+    Some(Row {
+        running: info.pid.is_some(),
+        info,
+        transcript,
+        aliases,
+    })
 }
 
 /// When a file was last written, in unix milliseconds.

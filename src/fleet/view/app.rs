@@ -362,6 +362,10 @@ pub struct App {
     /// the cursor still sits there, it goes back, so a key like Ctrl+X never lands on a row the
     /// person did not pick.
     displaced: Option<(RowId, RowId, Instant)>,
+    /// The job of the cursor's session (machine, profile, job id) in the snapshot before the
+    /// latest: when the session's id leaves the list and the same job turns up under another id (an older agent changes a resumed
+    /// session's id when it wakes up), the cursor follows it.
+    selected_job: Option<(String, Option<String>, String)>,
     pending: Pending,
     /// This machine's name in the fleet, from its own agent config: never taken from a report.
     agent_machine: Option<String>,
@@ -419,6 +423,7 @@ impl App {
             sugg_dismissed: None,
             sel_index: 0,
             displaced: None,
+            selected_job: None,
             pending: Pending::default(),
             agent_machine,
             armed: None,
@@ -634,6 +639,17 @@ impl App {
     }
 
     pub fn set_snapshot(&mut self, snap: Snapshot) {
+        // The cursor's job, from the snapshot it was picked in.
+        self.selected_job = self
+            .selected_session()
+            .filter(|s| !s.info.job_id.is_empty())
+            .map(|s| {
+                (
+                    s.machine.clone(),
+                    s.info.profile.clone(),
+                    s.info.job_id.clone(),
+                )
+            });
         self.snap = snap;
         if self.mode == ViewMode::Assistant && !self.assistant_on() {
             // The server turned the assistant off: the mode goes with it.
@@ -695,6 +711,12 @@ impl App {
                 }
             }
         }
+        if self.cursor_pos(&items).is_none() {
+            if let Some(i) = self.same_job(&items) {
+                self.set_cursor(&items, i);
+                return self.fix_selection();
+            }
+        }
         let found = self.cursor_pos(&items);
         let was_session = self.selected.as_ref().is_some_and(|id| !id.is_header());
         let before = self.selected.clone();
@@ -731,6 +753,22 @@ impl App {
         if renamed != self.selected.as_ref().and_then(RowId::session_id) {
             self.renaming = None;
         }
+    }
+
+    /// Where the session the cursor's gone session became is in `items`: the same job on the
+    /// same machine and profile, listed under another id.
+    fn same_job(&self, items: &[(RowId, GroupKey)]) -> Option<usize> {
+        let (machine, profile, job) = self.selected_job.as_ref()?;
+        let gone = self.selected.as_ref()?.session_id()?;
+        let now = self.snap.sessions.iter().find(|s| {
+            s.info.session_id != gone
+                && s.machine == *machine
+                && s.info.profile == *profile
+                && s.info.job_id == *job
+        })?;
+        items
+            .iter()
+            .position(|(id, _)| id.session_id() == Some(now.info.session_id.as_str()))
     }
 
     /// Where the cursor's row is in `items` (from [`Self::items`]).

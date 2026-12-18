@@ -726,6 +726,85 @@ esac
         assert!(respawned.exists(), "the restart was cut short");
     }
 
+    /// A job resumed onto a new transcript: `claude agents` lists it under that transcript's id
+    /// while it runs and under its first id while it doesn't. It keeps its first id everywhere,
+    /// and the other one still works for every command.
+    #[tokio::test]
+    async fn a_resumed_job_keeps_its_first_id_and_answers_to_both() {
+        let fake = Fake::new();
+        let cli = fake.cli();
+        let first = "e32fa35d-1111-2222-3333-444444444444";
+        let now = "d3853600-5555-6666-7777-888888888888";
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        let project = fake.dir.path().join("cfg/projects/-r");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(format!("{first}.jsonl")), "{}\n").unwrap();
+        let current = project.join(format!("{now}.jsonl"));
+        std::fs::write(&current, "{}\n").unwrap();
+        let state = serde_json::json!({
+            "sessionId": first, "resumeSessionId": now, "name": "n", "state": "done",
+            "linkScanPath": current,
+        });
+        std::fs::write(job.join("state.json"), state.to_string()).unwrap();
+        let listed = |sid: &str, running: bool| {
+            let pid = if running { r#""pid":4242,"# } else { "" };
+            std::fs::write(
+                fake.dir.path().join("agents.json"),
+                format!(
+                    r#"[{{{pid}"id":"e32fa35d","sessionId":"{sid}","name":"n","cwd":"/r","kind":"background","state":"working"}}]"#
+                ),
+            )
+            .unwrap();
+        };
+
+        // Listed under either id, it is reported under its first one.
+        for (sid, running) in [(now, true), (first, false)] {
+            listed(sid, running);
+            let rows = cli.list().await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].session_id, first, "listed as {sid}");
+            let without = cli.list_without_prs().await.unwrap();
+            assert_eq!(without[0].session_id, first);
+            for asked in [first, now] {
+                assert_eq!(cli.job_id_for_session(asked).await.unwrap(), "e32fa35d");
+                let (row, is_running) = cli.session_row(asked).await.unwrap();
+                assert_eq!((row.session_id.as_str(), is_running), (first, running));
+            }
+        }
+        // The job file names the session as well, from either id, without a listing.
+        let cfg = fake.dir.path().join("cfg");
+        for asked in [first, now] {
+            assert_eq!(
+                super::super::peek::canonical_session(&cfg, asked).as_deref(),
+                Some(first)
+            );
+            assert_eq!(
+                super::super::peek::job_for_session(&cfg, asked).as_deref(),
+                Some("e32fa35d")
+            );
+            // The transcript read is the one the job runs now.
+            assert_eq!(cli.transcript_file(asked, None).await.unwrap(), current);
+        }
+        assert_eq!(super::super::peek::canonical_session(&cfg, "other"), None);
+        // Without `linkScanPath`, the transcript is still the current one.
+        let mut bare = state.clone();
+        bare.as_object_mut().unwrap().remove("linkScanPath");
+        std::fs::write(job.join("state.json"), bare.to_string()).unwrap();
+        assert_eq!(cli.transcript_file(first, None).await.unwrap(), current);
+
+        // A reply by the other id reaches the job.
+        cli.reply_session(now, "carry on").await.unwrap();
+        let state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(job.join("state.json")).unwrap())
+                .unwrap();
+        assert_eq!(state["queuedPrompt"], "carry on");
+        assert_eq!(
+            state["sessionId"], first,
+            "the job file keeps its own fields"
+        );
+    }
+
     #[tokio::test]
     async fn failures_and_bad_ids_surface_as_errors() {
         let fake = Fake::new();
