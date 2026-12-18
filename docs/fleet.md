@@ -660,14 +660,30 @@ That is `[colors]` in `agent.toml` (folders `~`-expanded and resolved):
 
 ## Files from remote sessions
 
-A session on another machine shows paths on that machine. While you have it open in the view,
-its `file://` links and absolute file paths (`/Users/…`, `/home/…`, `/tmp/…` with an extension)
-become links to a small server the view runs on `127.0.0.1`. Click one (Cmd-click in most
-terminals) and your browser opens the file: images, HTML mocks (with their relative assets),
-PDFs and text show in place. Every machine's files share the one loopback address, so they are
-served with `X-Content-Type-Options: nosniff` and, except PDFs (browsers show those in their own
-viewer and refuse them sandboxed), `Content-Security-Policy: sandbox`: an HTML mock's scripts
-don't run, so one machine's page can't read another's files. The view fetches it through the fleet server from that machine's
+A session on another machine shows paths on that machine, which don't exist where you sit. While
+you have it open in the view, the view points them at a small server it runs on `127.0.0.1`:
+
+- `file://` links, and links to a path (Claude Code links a markdown link `[x](docs/x.md)` to
+  `docs/x.md` when it thinks your terminal shows links);
+- absolute file paths in the text (`/Users/…`, `/home/…`, `/tmp/…`, `/private/…`, `/var/…`,
+  `/opt/…` with an extension) and `~/…` ones (that machine's home);
+- relative names Claude Code prints (`Write(profile-compare.html)`, `docs/notes.md:12`), joined
+  to the session's folder (its worktree, when it runs in one). A relative name counts only with
+  a usual file extension (`html`, `md`, `rs`, `png`, `json`, …), so `e.g.` or `example.com` stay
+  text.
+
+A trailing `:LINE` (`:12`, `:12:5`, `:12-20`) is kept: a text file then opens as numbered lines
+at that line. The peek box links the files it names the same way (as `file://` for a session on
+the view's own machine). Click one (Cmd-click in most terminals) and your browser opens the file:
+images, HTML mocks (with their relative assets), PDFs and text show in place. A path Claude Code
+wraps onto two lines (a narrow pane) is not linked. Every machine's files share the one loopback
+address, so they are served with `X-Content-Type-Options: nosniff`, `Referrer-Policy:
+no-referrer` (the link's token stays out of any page a mock links to), `Cache-Control: no-store`
+and, except PDFs (browsers show those in their own viewer and refuse them sandboxed),
+`Content-Security-Policy: sandbox`: an HTML mock's scripts don't run, so one machine's page can't
+read another's files. The server answers only requests for `127.0.0.1:<its port>` (a web page
+under another name rebound to the loopback address gets 403) under that run's token. The view
+fetches it through the fleet server from that machine's
 agent, which only sends files under its repos, repo roots and temp folders, under the job folder
 (`<Claude config dir>/jobs/<id>/`, where a background session keeps its scratch files) of each
 session it reports right now, and under the git work tree (its top level, per `git rev-parse
@@ -786,9 +802,11 @@ take images but not video, so a video has to land on the machine as a file. Imag
 prompt still travel inline with it.
 
 The file lands in `<session folder>/.pooltime-uploads/<name>`, where the session folder is where
-the session runs now (its worktree, say), in whatever profile it belongs to. The app puts a plain
-line in the composer, `Uploaded .pooltime-uploads/clip.mp4 (video/mp4, 42.1 MB)`, which you send
-with your message (it is not an `@` mention: Claude Code would try to attach the file itself).
+the session runs now (its worktree, say), in whatever profile it belongs to. In the composer the
+file is one tag in line with your text, `[File #2: clip.mp4]` (`[Image #1]` for an image); sent,
+the tag names the file where it landed, `[File #2: .pooltime-uploads/clip.mp4 (video/mp4, 42.1 MB)]`
+or `[Image #1: .pooltime-uploads/shot.png]` (it is not an `@` mention: Claude Code would try to
+attach the file itself).
 
 How it travels, so a reverse proxy that cuts requests at 60 s and a slow phone uplink both work:
 
