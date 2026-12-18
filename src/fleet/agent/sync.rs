@@ -32,6 +32,14 @@ pub const BIN_MARK: &str = "@@POOLTIME_BIN@@";
 const SETTINGS: &str = "config/settings.json";
 const MCP: &str = "mcp/servers.json";
 const MARKETS: &str = "marketplaces.json";
+/// A repo's local-scope Claude Code state (`repos/<key>/claude-project.json`):
+/// `projects[<repo>].{mcpServers,disabledMcpServers}` of the profile's `.claude.json`.
+const PROJECT_FILE: &str = "claude-project.json";
+/// A repo the owner trusted in Claude Code (`repos/<key>/trust.json`): every machine that syncs
+/// trusts it too.
+const TRUST_FILE: &str = "trust.json";
+/// The status line the pooltime wrapper runs inside: the profile snapshot's prior one.
+const PRIOR: &str = "config/statusline-prior.json";
 /// How long a repo's identity (its origin URL) is trusted before git is asked again.
 const KEY_TTL: Duration = Duration::from_secs(600);
 /// Deletions one pass spreads without `pooltime agent share --confirm-deletes`: more than this
@@ -58,6 +66,9 @@ pub struct Ctx {
     pub pooltime_bin: Option<PathBuf>,
     /// The agent's fleet dir: sync state, backups, other machines' files.
     pub state_dir: PathBuf,
+    /// This profile's pooltime snapshot (`<pooltime home>/run/profiles/<id>.json`), which holds
+    /// the status line the pooltime wrapper runs inside; `None`: only the fleet dir's copy.
+    pub snapshot: Option<PathBuf>,
 }
 
 /// A repo or folder whose Claude memory and repo files sync, in priority order.
@@ -107,6 +118,17 @@ struct State {
     files: BTreeMap<String, Agreed>,
     /// A pass has reached the server: a seed's copies are forced only before that.
     seeded: bool,
+    /// The paths rule (`rules/portable-paths.md`) was offered once; never again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    paths_rule: bool,
+    /// Each repo key's local folder as Claude Code keys it, when its local-scope state was last
+    /// agreed: a clone that moved meets the fleet's copy again as at first contact.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    project_roots: BTreeMap<String, String>,
+    /// Repo settings files pushed with `[share] repo_permissions` on: until then their rules
+    /// join the fleet's instead of replacing them.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    permissions_joined: BTreeSet<String>,
 }
 
 /// How a folder whose files sync read in the last collect. Files under one that isn't `Ok`
@@ -125,10 +147,24 @@ enum Place {
     /// A file of its own (home paths swapped in text).
     File(PathBuf),
     /// A JSON settings file: machine-local keys kept out (and, for the profile's own settings,
-    /// the pooltime `statusLine` rewritten).
-    Settings { path: PathBuf, profile: bool },
+    /// the pooltime `statusLine` rewritten). `bundle` is its bundle path.
+    Settings {
+        path: PathBuf,
+        profile: bool,
+        bundle: String,
+    },
+    /// A memory file of the repo cloned at `root`: the repo's folder swapped for a marker too.
+    Memory { file: PathBuf, root: PathBuf },
     /// `mcpServers` of the profile's `.claude.json`.
     Mcp,
+    /// `projects[<repo>].{mcpServers,disabledMcpServers}` of the profile's `.claude.json`, for
+    /// the repo `key` (every local clone and worktree of it on write).
+    ProjectMcp { key: String },
+    /// The status line the pooltime wrapper runs inside (the snapshot's, or the fleet dir's).
+    Prior,
+    /// Whether the owner trusted the repo `key` (`hasTrustDialogAccepted` set by Claude Code,
+    /// not by the agent); applied as the agent's own trust.
+    Trust { key: String },
     /// This machine's known marketplaces (derived, never written).
     OwnMarkets,
     /// Another machine's file, kept in the fleet dir.
@@ -137,12 +173,15 @@ enum Place {
 
 impl Place {
     fn json(&self) -> bool {
-        matches!(self, Place::Settings { .. } | Place::Mcp)
+        matches!(
+            self,
+            Place::Settings { .. } | Place::Mcp | Place::ProjectMcp { .. }
+        )
     }
 
     /// Whether a deletion here spreads (settings, MCP servers and derived files never delete).
     fn deletable(&self) -> bool {
-        matches!(self, Place::File(_))
+        matches!(self, Place::File(_) | Place::Memory { .. })
     }
 }
 
@@ -156,6 +195,12 @@ pub struct Engine {
     keys: HashMap<PathBuf, (Option<String>, Instant)>,
     /// Places the last collect found, by bundle path (memory and repo files map through repos).
     repos: Vec<RepoPlace>,
+    /// Each repo folder's main checkout root as Claude Code keys `projects` (canonical), and
+    /// when git was last asked.
+    mains: HashMap<PathBuf, (PathBuf, Instant)>,
+    /// `projects` of `.claude.json` as last read, by the file's (mtime, size): every repo's
+    /// local-scope state comes from one read.
+    projects_memo: RefCell<Option<ProjectsMemo>>,
     /// Ask the server for everything on the next pass: at start, and when this machine gained
     /// a repo (files skipped before because they mapped nowhere map somewhere now).
     rescan: bool,
@@ -176,6 +221,11 @@ pub struct Engine {
 }
 
 type Stamp = (Option<SystemTime>, u64, u64);
+/// `.claude.json`'s (mtime, size) and its `projects`, or why it couldn't be read.
+type ProjectsMemo = (
+    (Option<SystemTime>, u64),
+    std::result::Result<Option<Value>, String>,
+);
 
 impl Engine {
     /// `None` when the home directory can't stand for home paths (empty or `/`).
@@ -201,6 +251,8 @@ impl Engine {
             extra_keys: Vec::new(),
             keys: HashMap::new(),
             repos: Vec::new(),
+            mains: HashMap::new(),
+            projects_memo: RefCell::new(None),
             rescan: true,
             roots: HashMap::new(),
             prev_roots: HashMap::new(),
@@ -277,6 +329,16 @@ impl Engine {
                 }
             }
         }
+        for r in &out {
+            let fresh = self
+                .mains
+                .get(&r.path)
+                .is_some_and(|(_, at)| at.elapsed() < KEY_TTL);
+            if !fresh {
+                let m = project::main_root(&r.path);
+                self.mains.insert(r.path.clone(), (m, Instant::now()));
+            }
+        }
         if out.iter().any(|r| !self.repos.contains(r)) {
             self.rescan = true;
         }
@@ -285,10 +347,22 @@ impl Engine {
 
     #[cfg(test)]
     fn set_repo_places(&mut self, repos: Vec<RepoPlace>) {
+        for r in &repos {
+            let m = project::main_root(&r.path);
+            self.mains.insert(r.path.clone(), (m, Instant::now()));
+        }
         if repos.iter().any(|r| !self.repos.contains(r)) {
             self.rescan = true;
         }
         self.repos = repos;
+    }
+
+    /// The folder Claude Code keys a repo's `projects` entry (local-scope MCP servers, trust)
+    /// by: the main checkout's git root with symlinks resolved (a plain folder: itself).
+    fn main_of(&self, repo: &RepoPlace) -> PathBuf {
+        self.mains
+            .get(&repo.path)
+            .map_or_else(|| repo.path.clone(), |(m, _)| m.clone())
     }
 
     fn repo(&self, key: &str) -> Option<&RepoPlace> {
@@ -316,27 +390,46 @@ impl Engine {
                     return Some(Place::Settings {
                         path: self.ctx.config_dir.join(rest),
                         profile: true,
+                        bundle: path.to_owned(),
                     });
+                }
+                if path == PRIOR {
+                    return Some(Place::Prior);
                 }
                 if cfg.files.iter().any(|f| f == rest) {
                     return Some(Place::File(self.ctx.config_dir.join(rest)));
                 }
-                let (dir, _) = rest.split_once('/')?;
-                cfg.dirs
-                    .iter()
-                    .any(|d| d == dir)
-                    .then(|| Place::File(self.ctx.config_dir.join(rest)))
+                if let Some((dir, _)) = rest.split_once('/') {
+                    if cfg.dirs.iter().any(|d| d == dir) {
+                        return Some(Place::File(self.ctx.config_dir.join(rest)));
+                    }
+                }
+                // A script a status line or hook runs.
+                project::script_rel_ok(rest).then(|| Place::File(self.ctx.config_dir.join(rest)))
             }
             "mcp" => (rest == "servers.json").then_some(Place::Mcp),
             "memory" => {
                 let (key, file) = rest.split_once('/')?;
                 let repo = self.repo(key)?;
-                Some(Place::File(
-                    memory_dir(&self.ctx.config_dir, &repo.path).join(file),
-                ))
+                Some(Place::Memory {
+                    file: memory_dir(&self.ctx.config_dir, &repo.path).join(file),
+                    root: repo.path.clone(),
+                })
             }
             "repos" => {
                 let (key, file) = rest.split_once('/')?;
+                if file == PROJECT_FILE {
+                    self.repo(key)?;
+                    return Some(Place::ProjectMcp {
+                        key: key.to_owned(),
+                    });
+                }
+                if file == TRUST_FILE {
+                    self.repo(key)?;
+                    return Some(Place::Trust {
+                        key: key.to_owned(),
+                    });
+                }
                 if !cfg.repo_files.iter().any(|f| f == file) {
                     return None;
                 }
@@ -345,6 +438,7 @@ impl Engine {
                     Place::Settings {
                         path: at,
                         profile: false,
+                        bundle: path.to_owned(),
                     }
                 } else {
                     Place::File(at)
@@ -398,9 +492,34 @@ impl Engine {
                 Err(_) => Root::Unreadable,
             },
         );
+        self.add_paths_rule(&mut problems);
+        self.join_permissions(&mut problems);
         let settings = SETTINGS.to_owned();
         let r = self.read_place(&self.place(SETTINGS).expect("settings place"));
         add(&mut out, &mut problems, &mut unread, settings, r);
+        let r = self.read_place(&Place::Prior);
+        add(&mut out, &mut problems, &mut unread, PRIOR.to_owned(), r);
+        // Scripts a status line or hook runs, and those agreed on before that are still here.
+        for d in ["scripts", "bin"] {
+            let at = self.ctx.config_dir.join(d);
+            roots.insert(
+                format!("config/{d}"),
+                if at.is_dir() { Root::Ok } else { Root::Missing },
+            );
+        }
+        for rel in self.script_files() {
+            let file = self.ctx.config_dir.join(&rel);
+            if std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
+                let r = self.read_place(&Place::File(file));
+                add(
+                    &mut out,
+                    &mut problems,
+                    &mut unread,
+                    format!("config/{rel}"),
+                    r,
+                );
+            }
+        }
         for f in cfg.files.iter().filter(|f| *f != "settings.json") {
             let path = format!("config/{f}");
             let r = self.read_place(&Place::File(self.ctx.config_dir.join(f)));
@@ -429,9 +548,39 @@ impl Engine {
             roots.insert(format!("memory/{}", repo.key), root);
             for (rel, file) in files {
                 let path = format!("memory/{}/{rel}", repo.key);
-                let r = self.read_place(&Place::File(file));
+                // A marker left in the file itself (an older pooltime's): this clone's path.
+                if let Err(e) = self.unmark_literal(&file, &repo.path) {
+                    problems.push(format!("{path}: {e:#}"));
+                }
+                let r = self.read_place(&Place::Memory {
+                    file,
+                    root: repo.path.clone(),
+                });
                 add(&mut out, &mut problems, &mut unread, path, r);
             }
+            // A clone that moved (or a repo now found elsewhere): its local-scope state meets
+            // the fleet's again as at first contact (a union), never as "all removed here".
+            let main = self.main_of(&repo).to_string_lossy().into_owned();
+            let path = project_path(&repo.key);
+            if self
+                .state
+                .project_roots
+                .get(&repo.key)
+                .is_some_and(|r| *r != main)
+            {
+                self.state.files.remove(&path);
+                self.rescan = true;
+            }
+            self.state.project_roots.insert(repo.key.clone(), main);
+            let r = self.read_place(&Place::ProjectMcp {
+                key: repo.key.clone(),
+            });
+            add(&mut out, &mut problems, &mut unread, path, r);
+            let path = format!("repos/{}/{TRUST_FILE}", repo.key);
+            let r = self.read_place(&Place::Trust {
+                key: repo.key.clone(),
+            });
+            add(&mut out, &mut problems, &mut unread, path, r);
             roots.insert(
                 format!("repos/{}", repo.key),
                 if repo.path.is_dir() {
@@ -464,6 +613,353 @@ impl Engine {
         self.prev_roots = std::mem::replace(&mut self.roots, roots);
         self.unread = unread;
         out
+    }
+
+    /// Replace a literal repo marker in a memory file here with this clone's path (as written
+    /// by a sync), so it is never read, or sent on, as the marker itself.
+    fn unmark_literal(&self, file: &Path, root: &Path) -> Result<()> {
+        let Some(raw) = read_opt(file)? else {
+            return Ok(());
+        };
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            return Ok(());
+        };
+        if !text.contains(project::REPO_MARK) {
+            return Ok(());
+        }
+        let fixed = project::unmark_repo(text, root, &self.home, true);
+        guarded_write(file, &Some(rules::sha256_hex(&raw)), |_| {
+            Ok(Some(fixed.clone().into_bytes()))
+        })?;
+        Ok(())
+    }
+
+    /// With `[share] repo_permissions` just turned on (or a repo newly seen), each repo
+    /// settings file's rules first join the fleet's: the agreed rules this file lacks are added
+    /// to it (the file kept first, privately), so this machine's rules add to the fleet's
+    /// rather than replace them. From then on a removal is a removal.
+    fn join_permissions(&mut self, problems: &mut Vec<String>) {
+        if !self.ctx.cfg.repo_permissions {
+            self.state.permissions_joined.clear();
+            return;
+        }
+        let jsons: Vec<String> = self
+            .ctx
+            .cfg
+            .repo_files
+            .iter()
+            .filter(|f| f.ends_with(".json"))
+            .cloned()
+            .collect();
+        let bundles: Vec<String> = self
+            .repos
+            .iter()
+            .flat_map(|r| jsons.iter().map(move |f| format!("repos/{}/{f}", r.key)))
+            .filter(|b| !self.state.permissions_joined.contains(b))
+            .collect();
+        for bundle in bundles {
+            let Some(Place::Settings { path, .. }) = self.place(&bundle) else {
+                continue;
+            };
+            let agreed = self
+                .state
+                .files
+                .get(&bundle)
+                .filter(|a| !a.deleted)
+                .and_then(|a| a.base.as_deref())
+                .and_then(|b| serde_json::from_str::<Value>(&b.replace(HOME_MARK, &self.home)).ok())
+                .and_then(|mut a| a.get_mut("permissions").map(Value::take));
+            let joined = match (agreed, read_opt(&path)) {
+                (Some(a), Ok(Some(raw))) => {
+                    let expect = Some(rules::sha256_hex(&raw));
+                    let r = guarded_write(&path, &expect, |cur| {
+                        let Some(cur) = cur else { return Ok(None) };
+                        let mut v: Value = serde_json::from_slice(cur).context("not valid JSON")?;
+                        let Some(o) = v.as_object_mut() else {
+                            anyhow::bail!("not a JSON object");
+                        };
+                        let mine = o.get("permissions").cloned();
+                        let mut all = mine.clone().unwrap_or_else(|| Value::Object(Map::new()));
+                        union_rules(&mut all, &a);
+                        if Some(&all) == mine.as_ref() {
+                            return Ok(None);
+                        }
+                        let mut b = Map::new();
+                        b.insert(bundle.clone(), Value::Object(o.clone()));
+                        save_backup_value(&self.ctx.state_dir, "repo-settings", &Value::Object(b))
+                            .context("backing up the repo's settings; not changed")?;
+                        o.insert("permissions".into(), all);
+                        Ok(Some(
+                            (serde_json::to_string_pretty(&v)? + "\n").into_bytes(),
+                        ))
+                    });
+                    match r {
+                        Ok(done) => done,
+                        Err(e) => {
+                            problems.push(format!("{bundle}: {e:#}"));
+                            false
+                        }
+                    }
+                }
+                // Nothing agreed (this machine's rules are the first), or no file here (the
+                // fleet's copy is written whole): nothing to join.
+                (None, _) | (_, Ok(None)) => true,
+                (_, Err(e)) => {
+                    problems.push(format!("{bundle}: {e:#}"));
+                    false
+                }
+            };
+            if joined {
+                self.state.permissions_joined.insert(bundle);
+            }
+        }
+    }
+
+    /// Add `rules/portable-paths.md` (as the folder backend does) once, on the seed, when
+    /// `rules` syncs and the folder is there; the others get it through sync. An edit or
+    /// deletion of it afterwards is left alone.
+    fn add_paths_rule(&mut self, problems: &mut Vec<String>) {
+        if self.state.paths_rule
+            || !self.ctx.cfg.seed
+            || !self.ctx.cfg.dirs.iter().any(|d| d == "rules")
+        {
+            return;
+        }
+        let rules = self.ctx.config_dir.join("rules");
+        if !rules.is_dir() {
+            return;
+        }
+        let file = rules.join(super::share::PATHS_RULE);
+        if !file.exists() {
+            if let Err(e) = atomic_write(&file, super::share::PATHS_RULE_TEXT.as_bytes(), 0o644) {
+                problems.push(format!("paths rule: {e:#}"));
+                return;
+            }
+        }
+        self.state.paths_rule = true;
+    }
+
+    /// Files of the config dir (relative paths) that sync as scripts: those this profile's
+    /// status line, its prior one or a hook runs, and any agreed on before.
+    fn script_files(&self) -> BTreeSet<String> {
+        let read = |p: &Path| -> Value {
+            std::fs::read(p)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(Value::Null)
+        };
+        let mut commands =
+            project::settings_commands(&read(&self.ctx.config_dir.join("settings.json")));
+        if let Some(c) = self
+            .local_prior()
+            .as_ref()
+            .and_then(|p| p["command"].as_str())
+        {
+            commands.push(c.to_owned());
+        }
+        let mut out = project::referenced_files(&commands, &self.ctx.config_dir, &self.ctx.home);
+        for (p, a) in &self.state.files {
+            if let Some(rel) = p.strip_prefix("config/") {
+                if !a.deleted {
+                    out.insert(rel.to_owned());
+                }
+            }
+        }
+        let cfg = &self.ctx.cfg;
+        out.retain(|rel| {
+            project::script_rel_ok(rel)
+                && !cfg.files.iter().any(|f| f == rel)
+                && !rel
+                    .split_once('/')
+                    .is_some_and(|(d, _)| cfg.dirs.iter().any(|x| x == d))
+        });
+        out
+    }
+
+    /// Where the status line prior lives here: the profile's snapshot when there is one, else a
+    /// file in the fleet dir (which the wrapper reads when the snapshot has none).
+    fn prior_file(&self) -> PathBuf {
+        match &self.ctx.snapshot {
+            Some(s) if s.exists() => s.clone(),
+            _ => prior_fallback(&self.ctx.state_dir, &self.ctx.profile),
+        }
+    }
+
+    /// The status line prior in `raw` (the bytes of `file`, the snapshot or the fleet dir's
+    /// copy): `None` when there is none, or it is the pooltime wrapper itself.
+    fn prior_in(&self, raw: &[u8], file: &Path) -> Result<Option<Value>> {
+        let v: Value = serde_json::from_slice(raw).context("not valid JSON")?;
+        let prior = if self.ctx.snapshot.as_deref() == Some(file) {
+            v.get("statusline_prior").cloned().unwrap_or(Value::Null)
+        } else {
+            v
+        };
+        let wrapper = crate::claude_code::statusline::is_wrapper(&prior, &self.ctx.profile);
+        Ok((!prior.is_null() && !wrapper).then_some(prior))
+    }
+
+    /// This machine's status line prior as it is (home paths not swapped), if any.
+    fn local_prior(&self) -> Option<Value> {
+        let file = self.prior_file();
+        let v: Value = serde_json::from_slice(&std::fs::read(&file).ok()?).ok()?;
+        let prior = if Some(&file) == self.ctx.snapshot.as_ref() {
+            v.get("statusline_prior").cloned().unwrap_or(Value::Null)
+        } else {
+            v
+        };
+        (!prior.is_null()).then_some(prior)
+    }
+
+    /// `projects[<path>]` of the profile's `.claude.json`, read once per change of the file.
+    /// `Ok(None)` when the file, `projects` or the entry is missing; an error when the file
+    /// can't be read or isn't JSON (then nothing of it is synced or written).
+    fn project_entry(&self, path: &Path) -> Result<Option<Map<String, Value>>> {
+        let file = &self.ctx.claude_json;
+        let stamp = match std::fs::metadata(file) {
+            Ok(m) => (m.modified().ok(), m.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
+        };
+        let mut memo = self.projects_memo.borrow_mut();
+        if memo.as_ref().is_none_or(|(s, _)| *s != stamp) {
+            let r = crate::claude_code::read_top_key_checked(file, "projects")
+                .map_err(|e| format!("{e:#}"));
+            *memo = Some((stamp, r));
+        }
+        match &memo.as_ref().expect("just set").1 {
+            Err(e) => anyhow::bail!("{e}; local-scope MCP servers not synced"),
+            Ok(projects) => Ok(projects
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|p| p.get(&project_key_in(p, path)?))
+                .and_then(Value::as_object)
+                .cloned()),
+        }
+    }
+
+    /// Whether the owner trusted repo `key` here, as a bundle file: trusted in `.claude.json`
+    /// and not by the agent itself (no grant of ours is ever passed on as the owner's).
+    fn read_trust(&self, key: &str) -> Result<Option<Local>> {
+        let Some(repo) = self.repo(key) else {
+            return Ok(None);
+        };
+        let main = self.main_of(repo);
+        let accepted = self
+            .project_entry(&main)?
+            .is_some_and(|e| e.get("hasTrustDialogAccepted") == Some(&Value::Bool(true)));
+        let ours = super::trust::granted(&self.ctx.state_dir, &self.ctx.profile)
+            .contains(main.to_string_lossy().as_ref());
+        // Trusted here because the fleet's record said so: that record stands as agreed (it is
+        // not this machine's to pass on, nor to take back).
+        let agreed = self
+            .state
+            .files
+            .get(&format!("repos/{key}/{TRUST_FILE}"))
+            .is_some_and(|a| !a.deleted);
+        if !accepted || (ours && !agreed) {
+            return Ok(None);
+        }
+        let body = b"{\n  \"trusted\": true\n}\n".to_vec();
+        Ok(Some(Local {
+            sha256: rules::sha256_hex(&body),
+            body,
+            edited_ms: 0,
+            exec: false,
+            raw_sha: None,
+        }))
+    }
+
+    /// The repos (as Claude Code keys them) the owner trusted on some machine: the fleet's
+    /// trust records this machine agreed on. Plugins a repo enables are installed only for
+    /// these and the ones trusted by hand here.
+    pub fn trusted_repos(&self) -> Vec<PathBuf> {
+        self.repos
+            .iter()
+            .filter(|r| {
+                self.state
+                    .files
+                    .get(&format!("repos/{}/{TRUST_FILE}", r.key))
+                    .is_some_and(|a| !a.deleted)
+            })
+            .map(|r| self.main_of(r))
+            .collect()
+    }
+
+    /// The agreed copy of a repo's local-scope state (shared form), if any.
+    fn project_base(&self, key: &str) -> Option<Value> {
+        self.state
+            .files
+            .get(&project_path(key))
+            .filter(|a| !a.deleted)
+            .and_then(|a| a.base.as_deref())
+            .and_then(|b| serde_json::from_str(b).ok())
+    }
+
+    /// The shared form of a repo's local-scope state from its `.claude.json` entry: servers as
+    /// [`Engine::mcp_shared`] makes user-scope ones (a local server carries the agreed entry of
+    /// its name), the repo's folder and home paths marked.
+    fn project_shared(
+        &self,
+        key: &str,
+        root: &Path,
+        entry: &Map<String, Value>,
+    ) -> Option<Vec<u8>> {
+        let (servers, disabled) = project::project_parts(entry)?;
+        // A disable of a server that never leaves this machine stays here too.
+        let disabled = disabled.map(|d| {
+            Value::Array(
+                d.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|n| {
+                        !n.as_str()
+                            .and_then(|n| servers.get(n).map(|v| local_entry(n, v)))
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect(),
+            )
+        });
+        let disabled = disabled.filter(|d| d.as_array().is_some_and(|a| !a.is_empty()));
+        let mut shared = shared_servers(&servers);
+        let base = self.project_base(key);
+        if let Some(b) = base.as_ref().and_then(|b| b["mcpServers"].as_object()) {
+            for (name, v) in &servers {
+                if local_entry(name, v) && !shared.contains_key(name) {
+                    if let Some(x) = b.get(name) {
+                        shared.insert(name.clone(), x.clone());
+                    }
+                }
+            }
+        }
+        // Nothing shareable and nothing disabled: no opinion (see `project_parts`).
+        if shared.is_empty() && disabled.is_none() {
+            return None;
+        }
+        let v = project::project_value(&shared, disabled.as_ref());
+        let text = serde_json::to_string_pretty(&v).ok()? + "\n";
+        Some(project::mark_repo(&text, root, &self.home).into_bytes())
+    }
+
+    /// What this machine says about a repo's local-scope state: its shared form, or, where its
+    /// entry has no opinion (none, or Claude Code's empty one), the agreed copy, so a new or
+    /// moved clone neither removes the fleet's servers nor misses their changes.
+    fn project_body(
+        &self,
+        key: &str,
+        root: &Path,
+        entry: Option<&Map<String, Value>>,
+    ) -> Option<Vec<u8>> {
+        entry
+            .and_then(|e| self.project_shared(key, root, e))
+            .or_else(|| {
+                self.state
+                    .files
+                    .get(&project_path(key))
+                    .filter(|a| !a.deleted)
+                    .and_then(|a| a.base.clone())
+                    .map(String::into_bytes)
+            })
     }
 
     /// The agreed copy of the MCP servers (shared form), if any.
@@ -504,15 +1000,26 @@ impl Engine {
     /// The local file a place reads.
     fn file_of(&self, place: &Place) -> PathBuf {
         match place {
-            Place::File(f) | Place::Cache(f) | Place::Settings { path: f, .. } => f.clone(),
-            Place::Mcp => self.ctx.claude_json.clone(),
+            Place::File(f)
+            | Place::Cache(f)
+            | Place::Settings { path: f, .. }
+            | Place::Memory { file: f, .. } => f.clone(),
+            Place::Mcp | Place::ProjectMcp { .. } | Place::Trust { .. } => {
+                self.ctx.claude_json.clone()
+            }
             Place::OwnMarkets => self.ctx.config_dir.join("plugins/known_marketplaces.json"),
+            Place::Prior => self.prior_file(),
         }
     }
 
     /// A place's shared form; the last read's when the file's (mtime, size) didn't change.
     fn read_place(&self, place: &Place) -> Result<Option<Local>> {
         let file = self.file_of(place);
+        if let Place::Trust { key } = place {
+            // Depends on the record of the agent's own grants too: read each time (from the
+            // `projects` read once per change of `.claude.json`).
+            return self.read_trust(key);
+        }
         let key = format!("{place:?}");
         let meta = match std::fs::metadata(&file) {
             Ok(m) => m,
@@ -522,19 +1029,31 @@ impl Engine {
             }
             Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
         };
-        // The MCP servers' shared form also depends on the agreed copy (see `mcp_shared`).
-        let gen = match place {
-            Place::Mcp => {
+        // The MCP servers' and a repo's settings' shared form also depend on the agreed copy
+        // (see `mcp_shared`, `project_shared`, `settings_to_shared`).
+        let based = match place {
+            Place::Mcp => Some(MCP.to_owned()),
+            Place::ProjectMcp { key } => Some(project_path(key)),
+            Place::Settings {
+                profile: false,
+                bundle,
+                ..
+            } => Some(bundle.clone()),
+            _ => None,
+        };
+        let gen = match based {
+            Some(path) => {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 self.state
                     .files
-                    .get(MCP)
+                    .get(&path)
                     .and_then(|a| a.base.as_deref())
                     .hash(&mut h);
+                self.state.permissions_joined.contains(&path).hash(&mut h);
                 self.keys_gen ^ h.finish()
             }
-            _ => self.keys_gen,
+            None => self.keys_gen,
         };
         let stamp: Stamp = (meta.modified().ok(), meta.len(), gen);
         if let Some((s, l)) = self.read_cache.borrow().get(&key) {
@@ -554,7 +1073,28 @@ impl Engine {
         meta: &std::fs::Metadata,
     ) -> Result<Option<Local>> {
         let edited_ms = meta.modified().ok().map_or(0, crate::util::unix_ms);
-        let exec = meta.permissions().mode() & 0o111 != 0 && matches!(place, Place::File(_));
+        let exec = meta.permissions().mode() & 0o111 != 0
+            && matches!(place, Place::File(_) | Place::Memory { .. });
+        if let Place::ProjectMcp { key } = place {
+            let Some(repo) = self.repo(key) else {
+                return Ok(None);
+            };
+            let main = self.main_of(repo);
+            let entry = self.project_entry(&main)?;
+            let Some(body) = self.project_body(key, &main, entry.as_ref()) else {
+                return Ok(None);
+            };
+            if body.len() > rules::MAX_FILE_BYTES {
+                anyhow::bail!("over 1 MiB: not synced");
+            }
+            return Ok(Some(Local {
+                sha256: rules::sha256_hex(&body),
+                body,
+                edited_ms,
+                exec: false,
+                raw_sha: None,
+            }));
+        }
         if let Place::Mcp = place {
             // Only `mcpServers`: the rest of `.claude.json` is never built.
             let Some(v) = crate::claude_code::read_top_key(file, "mcpServers") else {
@@ -584,11 +1124,24 @@ impl Engine {
                 Ok(t) if matches!(place, Place::File(_)) => mark_home(t, &self.home).into_bytes(),
                 _ => raw.clone(),
             },
-            Place::Settings { profile, .. } => {
-                self.settings_to_shared(std::str::from_utf8(&raw)?, *profile)?
-            }
+            Place::Memory { root, .. } => match std::str::from_utf8(&raw) {
+                Ok(t) => project::mark_repo(t, root, &self.home).into_bytes(),
+                Err(_) => raw.clone(),
+            },
+            Place::Settings {
+                profile, bundle, ..
+            } => self.settings_to_shared(std::str::from_utf8(&raw)?, *profile, bundle)?,
             Place::OwnMarkets => markets_to_shared(&raw)?,
-            Place::Mcp => unreachable!("read above"),
+            Place::Prior => {
+                let Some(prior) = self.prior_in(&raw, file)? else {
+                    return Ok(None);
+                };
+                let text = serde_json::to_string_pretty(&prior)? + "\n";
+                mark_home(&text, &self.home).into_bytes()
+            }
+            Place::Mcp | Place::ProjectMcp { .. } | Place::Trust { .. } => {
+                unreachable!("read above")
+            }
         };
         if body.len() > rules::MAX_FILE_BYTES {
             anyhow::bail!("over 1 MiB: not synced");
@@ -604,17 +1157,52 @@ impl Engine {
 
     /// Settings as the bundle holds them: local keys out, the pooltime `statusLine` made
     /// portable, home paths marked.
-    fn settings_to_shared(&self, text: &str, profile: bool) -> Result<Vec<u8>> {
+    fn settings_to_shared(&self, text: &str, profile: bool, bundle: &str) -> Result<Vec<u8>> {
         let mut v: Value = serde_json::from_str(text).context("not valid JSON")?;
         for key in self.local_keys() {
             remove_key(&mut v, &key);
         }
         // Credentials written out in `env` stay here, whatever their key list says.
         rules::strip_secret_env(&mut v);
-        // A repo's approved commands often hold a token typed into one: they stay here.
+        // A repo's approved commands often hold a token typed into one: they stay here, unless
+        // `[share] repo_permissions` is on, and then only the rules that look like no credential
+        // go. With it off, the agreed copy's rules are carried as they are, so a machine with it
+        // on keeps its rules and nothing goes back and forth.
         if !profile {
             if let Some(o) = v.as_object_mut() {
-                o.shift_remove("permissions");
+                // The agreed copy's rules (already in shared form: home paths marked).
+                let agreed = self
+                    .state
+                    .files
+                    .get(bundle)
+                    .filter(|a| !a.deleted)
+                    .and_then(|a| a.base.as_deref())
+                    .and_then(|b| {
+                        serde_json::from_str::<Value>(&b.replace(HOME_MARK, &self.home)).ok()
+                    })
+                    .and_then(|mut a| a.get_mut("permissions").map(Value::take));
+                if self.ctx.cfg.repo_permissions {
+                    if let Some(p) = o.get_mut("permissions") {
+                        shareable_permissions(p);
+                    }
+                    // Until this machine's rules first joined the fleet's, they add to them
+                    // (a second machine turning it on never replaces the first's rules).
+                    if !self.state.permissions_joined.contains(bundle) {
+                        if let Some(a) = agreed {
+                            let mine = o.shift_remove("permissions");
+                            let mut all = a;
+                            if let Some(m) = mine {
+                                union_rules(&mut all, &m);
+                            }
+                            o.insert("permissions".into(), all);
+                        }
+                    }
+                } else {
+                    o.shift_remove("permissions");
+                    if let Some(p) = agreed {
+                        o.insert("permissions".into(), p);
+                    }
+                }
             }
         }
         if profile {
@@ -633,7 +1221,9 @@ impl Engine {
         shared: &str,
         current: Option<&str>,
         profile: bool,
+        joined: bool,
     ) -> Result<String> {
+        let repo_permissions = self.ctx.cfg.repo_permissions;
         let text = shared.replace(HOME_MARK, &self.home);
         let mut v: Value = serde_json::from_str(&text).context("shared copy is not valid JSON")?;
         let cur = current.and_then(|c| serde_json::from_str::<Value>(c).ok());
@@ -645,9 +1235,20 @@ impl Engine {
         }
         rules::restore_secret_env(&mut v, cur.as_ref());
         if !profile {
-            remove_key(&mut v, "permissions");
-            if let Some(x) = cur.as_ref().and_then(|c| c.get("permissions")) {
-                set_key(&mut v, "permissions", x.clone());
+            let mine = cur.as_ref().and_then(|c| c.get("permissions"));
+            match (repo_permissions, v.get_mut("permissions"), mine) {
+                // The shared rules, and this machine's own that never left it; before its rules
+                // first joined the fleet's, all of its own.
+                (true, Some(theirs), Some(mine)) if !joined => union_rules(theirs, mine),
+                (true, Some(theirs), Some(mine)) => keep_local_rules(theirs, mine),
+                (true, Some(_), None) => {}
+                // A shared copy without rules has no opinion about them.
+                _ => {
+                    remove_key(&mut v, "permissions");
+                    if let Some(x) = mine {
+                        set_key(&mut v, "permissions", x.clone());
+                    }
+                }
             }
         }
         if profile {
@@ -690,6 +1291,13 @@ impl Engine {
                 handled.insert(rf.path.clone());
                 continue;
             };
+            // A repo's local-scope state while `.claude.json` can't be read (not JSON): never
+            // written, asked for again.
+            if matches!(place, Place::ProjectMcp { .. }) && self.unread.contains(&rf.path) {
+                handled.insert(rf.path.clone());
+                retry_from = Some(retry_from.map_or(rf.seq, |s| s.min(rf.seq)));
+                continue;
+            }
             let loc = local.get(&rf.path);
             if same(loc, &rf) {
                 handled.insert(rf.path.clone());
@@ -741,9 +1349,14 @@ impl Engine {
                 }
                 // MCP servers at first contact (a seed's too): every server either side has, so
                 // nothing this machine has is dropped; the union goes back to the server.
-                None if place == Place::Mcp && !rf.deleted => {
+                None if matches!(place, Place::Mcp | Place::ProjectMcp { .. }) && !rf.deleted => {
                     let theirs = rules::decode(&rf.body).unwrap_or_default();
-                    match rules::union_servers(&theirs, &loc.body, false, None) {
+                    let union = if place == Place::Mcp {
+                        rules::union_servers(&theirs, &loc.body, false, None)
+                    } else {
+                        project::union_project(&theirs, &loc.body)
+                    };
+                    match union {
                         Some(u) if u != theirs => {
                             let file = SyncFile {
                                 path: rf.path.clone(),
@@ -844,12 +1457,25 @@ impl Engine {
         // Last look at every outgoing copy: one that holds a credential, or settings or MCP
         // servers that lost most of their keys, stays here.
         let mut problems = Vec::new();
+        let scripts = self.script_files();
         push.retain(|c| {
             if c.deleted {
                 return true;
             }
             let body = rules::decode(&c.body).unwrap_or_default();
             if let Some(kind) = rules::text_has_secret(&String::from_utf8_lossy(&body)) {
+                // A script the status line or a hook runs: the machines screen says what breaks.
+                let script = c
+                    .path
+                    .strip_prefix("config/")
+                    .is_some_and(|r| scripts.contains(r));
+                if script {
+                    problems.push(format!(
+                        "{}: hook points at a script that couldn't sync (it seems to hold {kind}; move that to a secret or an environment variable)",
+                        c.path
+                    ));
+                    return false;
+                }
                 problems.push(format!(
                     "{}: seems to hold {kind}; not synced (move it to a secret or an environment variable)",
                     c.path
@@ -970,10 +1596,21 @@ impl Engine {
         let Some(base) = self.state.files.get(path).and_then(|a| a.base.as_deref()) else {
             return false;
         };
-        let count = |v: Option<Value>| v.and_then(|v| v.as_object().map(Map::len)).unwrap_or(0);
+        let project = matches!(self.place(path), Some(Place::ProjectMcp { .. }));
+        let count = |v: Option<Value>| {
+            v.and_then(|v| {
+                let v = if project {
+                    v.get("mcpServers")?.clone()
+                } else {
+                    v
+                };
+                v.as_object().map(Map::len)
+            })
+            .unwrap_or(0)
+        };
         let before = count(serde_json::from_str(base).ok());
         let after = count(serde_json::from_slice(body).ok());
-        let least = if path == MCP { 2 } else { 4 };
+        let least = if path == MCP || project { 2 } else { 4 };
         before >= least && after * 2 < before
     }
 
@@ -1203,7 +1840,7 @@ impl Engine {
                 }
                 Ok(true)
             }
-            Place::File(file) => {
+            Place::File(file) | Place::Memory { file, .. } => {
                 let Some(b) = body else {
                     // A deletion: only of the copy we read.
                     let now = read_opt(file)?;
@@ -1216,9 +1853,12 @@ impl Engine {
                     }
                     return Ok(true);
                 };
-                let text = match String::from_utf8(b) {
-                    Ok(t) => t.replace(HOME_MARK, &self.home).into_bytes(),
-                    Err(e) => e.into_bytes(),
+                let text = match (String::from_utf8(b), place) {
+                    (Ok(t), Place::Memory { root, .. }) => {
+                        project::unmark_repo(&t, root, &self.home, true).into_bytes()
+                    }
+                    (Ok(t), _) => t.replace(HOME_MARK, &self.home).into_bytes(),
+                    (Err(e), _) => e.into_bytes(),
                 };
                 if let Some(p) = file.parent() {
                     std::fs::create_dir_all(p)?;
@@ -1229,7 +1869,11 @@ impl Engine {
                 }
                 Ok(ok)
             }
-            Place::Settings { path, profile } => {
+            Place::Settings {
+                path,
+                profile,
+                bundle,
+            } => {
                 let Some(b) = body else {
                     // Settings files are never deleted by a sync.
                     return Ok(true);
@@ -1238,11 +1882,33 @@ impl Engine {
                 if let Some(p) = path.parent() {
                     std::fs::create_dir_all(p)?;
                 }
+                let joined = self.state.permissions_joined.contains(bundle);
                 guarded_write(path, &expect, |cur| {
                     let cur = cur.map(std::str::from_utf8).transpose()?;
-                    Ok(Some(
-                        self.settings_to_local(&shared, cur, *profile)?.into_bytes(),
-                    ))
+                    let new = self.settings_to_local(&shared, cur, *profile, joined)?;
+                    // A repo's settings as they were, before synced rules change them (0600:
+                    // they may hold a credential typed into a rule).
+                    if let Some(c) = cur.filter(|_| !*profile) {
+                        let perms = |t: &str| {
+                            serde_json::from_str::<Value>(t)
+                                .ok()
+                                .and_then(|v| v.get("permissions").cloned())
+                        };
+                        if perms(c) != perms(&new) {
+                            let mut v = Map::new();
+                            v.insert(
+                                bundle.clone(),
+                                serde_json::from_str(c).unwrap_or(Value::String(c.to_owned())),
+                            );
+                            save_backup_value(
+                                &self.ctx.state_dir,
+                                "repo-settings",
+                                &Value::Object(v),
+                            )
+                            .context("backing up the repo's settings; not changed")?;
+                        }
+                    }
+                    Ok(Some(new.into_bytes()))
                 })
             }
             Place::Mcp => {
@@ -1296,8 +1962,279 @@ impl Engine {
                 )?;
                 Ok(outcome != WriteOutcome::GaveUp && !skipped)
             }
+            Place::ProjectMcp { key } => self.apply_project(key, body, loc),
+            Place::Trust { key } => {
+                let trusted = body
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .is_some_and(|v| v["trusted"] == true);
+                if let (true, Some(repo)) = (trusted, self.repo(key)) {
+                    super::trust::grant(
+                        &self.ctx.claude_json,
+                        &self.ctx.state_dir,
+                        &self.ctx.profile,
+                        &[self.main_of(repo)],
+                    )?;
+                }
+                Ok(true)
+            }
+            Place::Prior => {
+                let Some(b) = body else {
+                    // Never deleted by a sync: a machine without one just keeps its own.
+                    return Ok(true);
+                };
+                let text = String::from_utf8(b)
+                    .context("not UTF-8")?
+                    .replace(HOME_MARK, &self.home);
+                let prior: Value = serde_json::from_str(&text).context("not valid JSON")?;
+                let file = self.prior_file();
+                let in_snapshot = Some(&file) == self.ctx.snapshot.as_ref();
+                if !in_snapshot {
+                    crate::fsutil::create_private_dir(&self.ctx.state_dir)?;
+                }
+                // With none read here, the file may still be there without one (a snapshot
+                // with no prior): written as long as it still has none.
+                let expect = match &expect {
+                    Some(e) => Some(e.clone()),
+                    None => read_opt(&file)?
+                        .filter(|raw| matches!(self.prior_in(raw, &file), Ok(None)))
+                        .map(|raw| rules::sha256_hex(&raw)),
+                };
+                guarded_write(&file, &expect, |cur| {
+                    let out = if in_snapshot {
+                        // Only the prior: everything else in the snapshot stays as it is.
+                        let mut snap: Map<String, Value> =
+                            serde_json::from_slice(cur.unwrap_or(b"{}"))
+                                .context("the pooltime snapshot is not a JSON object")?;
+                        snap.insert("statusline_prior".into(), prior.clone());
+                        serde_json::to_vec_pretty(&snap)?
+                    } else {
+                        serde_json::to_vec_pretty(&prior)?
+                    };
+                    Ok(Some([out, b"\n".to_vec()].concat()))
+                })
+            }
         }
     }
+
+    /// Write a repo's shared local-scope state into `projects[<main root>]` of `.claude.json`:
+    /// the key Claude Code reads local scope at (the main checkout's git root, resolved), made
+    /// if missing. No other entry is touched: a worktree's or subfolder's key is never read. Only
+    /// `mcpServers` and `disabledMcpServers` change; this machine's local servers, literal values
+    /// and disables of its local servers stay. Skipped when the entry changed since it was read
+    /// (`loc`).
+    fn apply_project(&self, key: &str, body: Option<Vec<u8>>, loc: Option<&Local>) -> Result<bool> {
+        let Some(repo) = self.repo(key) else {
+            return Ok(true);
+        };
+        let Some(b) = body else {
+            // Never deleted by a sync, like the user-scope servers.
+            return Ok(true);
+        };
+        let main = self.main_of(repo);
+        let text = String::from_utf8(b).context("not UTF-8")?;
+        let text = project::unmark_repo(&text, &main, &self.home, false);
+        let shared: Value = serde_json::from_str(&text).context("shared local-scope state")?;
+        let servers = shared["mcpServers"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let disabled = shared.get("disabledMcpServers").cloned();
+        let name = main.to_string_lossy().into_owned();
+        let expect = loc.map(|l| l.sha256.clone());
+        // The entry as it is (fresh `projects`, or the reason it can't be read: then nothing is
+        // written), kept (0600) before a change.
+        let before = self.project_entry(&main)?;
+        let wanted = |cur: Option<&Map<String, Value>>| {
+            let cur_servers = cur
+                .and_then(|e| e.get("mcpServers"))
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let locals: Vec<&str> = cur_servers
+                .iter()
+                .filter(|(n, v)| local_entry(n, v))
+                .map(|(n, _)| n.as_str())
+                .collect();
+            let d = project::merge_disabled(
+                disabled.as_ref(),
+                cur.and_then(|e| e.get("disabledMcpServers")),
+                &locals,
+            );
+            (merge_servers(&cur_servers, &servers), d)
+        };
+        if let Some(e) = &before {
+            let (m, d) = wanted(Some(e));
+            let changes = e.get("mcpServers") != Some(&Value::Object(m))
+                || (d.is_some() && e.get("disabledMcpServers") != d.as_ref());
+            if changes {
+                let kept: Map<String, Value> = project::PROJECT_KEYS
+                    .iter()
+                    .filter_map(|k| Some(((*k).to_owned(), e.get(*k)?.clone())))
+                    .collect();
+                let mut v = Map::new();
+                v.insert(name.clone(), Value::Object(kept));
+                save_backup_value(&self.ctx.state_dir, "mcp-project", &Value::Object(v))
+                    .context("backing up local-scope MCP servers; not changed")?;
+            }
+        }
+        let mut skipped = false;
+        let mut foreign = false;
+        let outcome = crate::claude_code::patch_json_keys(
+            &self.ctx.claude_json,
+            0o600,
+            &["projects"],
+            |top| {
+                let projects = top
+                    .entry("projects")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                let Some(projects) = projects.as_object_mut() else {
+                    foreign = true;
+                    return false;
+                };
+                // The entry as read: anything else means it changed meanwhile.
+                let read = project_key_in(projects, &main);
+                let now_sha = read
+                    .as_ref()
+                    .and_then(|k| projects.get(k))
+                    .and_then(Value::as_object);
+                let now_sha = self
+                    .project_body(key, &main, now_sha)
+                    .map(|b| rules::sha256_hex(&b));
+                if now_sha != expect {
+                    skipped = true;
+                    return false;
+                }
+                // Seeded from an entry under another spelling of the same folder, if that is
+                // the one there was; written under the resolved path.
+                let seed = read
+                    .filter(|k| *k != name)
+                    .and_then(|k| projects.get(&k).cloned());
+                let entry = projects
+                    .entry(name.clone())
+                    .or_insert_with(|| seed.unwrap_or_else(|| Value::Object(Map::new())));
+                let Some(entry) = entry.as_object_mut() else {
+                    foreign = true;
+                    return false;
+                };
+                let (m, d) = wanted(Some(&*entry));
+                let mut changed = false;
+                let m = Value::Object(m);
+                if entry.get("mcpServers") != Some(&m) {
+                    entry.insert("mcpServers".into(), m);
+                    changed = true;
+                }
+                if let Some(d) = d {
+                    if entry.get("disabledMcpServers") != Some(&d) {
+                        entry.insert("disabledMcpServers".into(), d);
+                        changed = true;
+                    }
+                }
+                changed
+            },
+        )?;
+        if foreign {
+            anyhow::bail!(
+                "{}: `projects` or its entry for the repo is not an object; not changed",
+                self.ctx.claude_json.display()
+            );
+        }
+        Ok(outcome != WriteOutcome::GaveUp && !skipped)
+    }
+}
+
+/// The lists of permission rules (`allow`, `deny`, `ask`) of a repo's settings without the
+/// rules the outgoing credential check flags: those stay on their machine.
+fn shareable_permissions(p: &mut Value) {
+    for list in ["allow", "deny", "ask"] {
+        if let Some(a) = p.get_mut(list).and_then(Value::as_array_mut) {
+            a.retain(|r| {
+                !r.as_str()
+                    .is_some_and(|t| rules::text_has_secret(t).is_some())
+            });
+        }
+    }
+}
+
+/// Add to `into` (permissions) every rule of `from` it lacks, list by list.
+fn union_rules(into: &mut Value, from: &Value) {
+    let Some(o) = into.as_object_mut() else {
+        return;
+    };
+    for list in ["allow", "deny", "ask"] {
+        let Some(add) = from.get(list).and_then(Value::as_array) else {
+            continue;
+        };
+        let a = o
+            .entry(list.to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(a) = a.as_array_mut() {
+            for r in add {
+                if !a.contains(r) {
+                    a.push(r.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Put back into `theirs` (shared permissions) the rules of `mine` that never leave this
+/// machine (they look like they hold a credential).
+fn keep_local_rules(theirs: &mut Value, mine: &Value) {
+    for list in ["allow", "deny", "ask"] {
+        let own: Vec<Value> = mine
+            .get(list)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|r| {
+                r.as_str()
+                    .is_some_and(|t| rules::text_has_secret(t).is_some())
+            })
+            .cloned()
+            .collect();
+        if own.is_empty() {
+            continue;
+        }
+        let Some(o) = theirs.as_object_mut() else {
+            return;
+        };
+        let a = o
+            .entry(list.to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(a) = a.as_array_mut() {
+            for r in own {
+                if !a.contains(&r) {
+                    a.push(r);
+                }
+            }
+        }
+    }
+}
+
+/// The key of `projects` that stands for `main` (a resolved folder): `main` itself, else a key
+/// that is another spelling of it (a symlinked path), if any.
+fn project_key_in(projects: &Map<String, Value>, main: &Path) -> Option<String> {
+    let exact = main.to_string_lossy();
+    if projects.contains_key(exact.as_ref()) {
+        return Some(exact.into_owned());
+    }
+    let name = main.file_name()?;
+    projects
+        .keys()
+        .filter(|k| Path::new(k).file_name() == Some(name))
+        .find(|k| std::fs::canonicalize(k).is_ok_and(|c| c == main))
+        .cloned()
+}
+
+/// The bundle path of a repo's local-scope state.
+fn project_path(key: &str) -> String {
+    format!("repos/{key}/{PROJECT_FILE}")
+}
+
+/// Where the status line prior is kept when the profile has no pooltime snapshot: in the fleet
+/// dir, where the status line wrapper looks next.
+pub fn prior_fallback(fleet_dir: &Path, profile: &str) -> PathBuf {
+    fleet_dir.join(format!("statusline-prior-{profile}.json"))
 }
 
 /// MCP server backups kept, at most, and for how long.
@@ -1307,7 +2244,13 @@ const MCP_BACKUPS_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Keep this machine's raw `mcpServers` as `sync-backup/mcp/<ms>.json` (0600; it may hold
 /// literal credentials, so only the last [`MCP_BACKUPS_KEEP`] within 30 days are kept).
 fn save_mcp_backup(state_dir: &Path, raw: &Value) -> Result<()> {
-    let dir = state_dir.join("sync-backup").join("mcp");
+    save_backup_value(state_dir, "mcp", raw)
+}
+
+/// Keep `raw` as `sync-backup/<sub>/<ms>.json` (0600): the last [`MCP_BACKUPS_KEEP`] within 30
+/// days.
+fn save_backup_value(state_dir: &Path, sub: &str, raw: &Value) -> Result<()> {
+    let dir = state_dir.join("sync-backup").join(sub);
     crate::fsutil::create_private_dir(&dir)?;
     let now = crate::util::now_ms();
     let mut to = dir.join(format!("{now}.json"));
@@ -1728,6 +2671,32 @@ pub fn agreed_mcp_servers(
     serde_json::from_str(&a.base.as_deref()?.replace(HOME_MARK, &home)).ok()
 }
 
+/// [`agreed_mcp_servers`] for a repo's local scope: the `mcpServers` this machine and the fleet
+/// last agreed on for the repo whose main checkout here is `project` (a `projects` key of
+/// `.claude.json`), with that checkout's path and home put back. `None`: config sync has no
+/// opinion there (off, not agreed yet, or `project` isn't a repo it syncs).
+pub fn agreed_project_servers(
+    state_dir: &Path,
+    profile: &str,
+    home: &Path,
+    project: &Path,
+) -> Option<Map<String, Value>> {
+    let home = normalize_home(home)?;
+    let b = std::fs::read(state_dir.join(format!("sync-state-{profile}.json"))).ok()?;
+    let state: State = serde_json::from_slice(&b).ok()?;
+    let real = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let (key, root) = state.project_roots.iter().find(|(_, r)| {
+        Path::new(r.as_str()) == project || Path::new(r.as_str()) == real.as_path()
+    })?;
+    let a = state.files.get(&project_path(key))?;
+    if a.deleted {
+        return Some(Map::new());
+    }
+    let text = project::unmark_repo(a.base.as_deref()?, Path::new(root), &home, false);
+    let v: Value = serde_json::from_str(&text).ok()?;
+    Some(v["mcpServers"].as_object().cloned().unwrap_or_default())
+}
+
 /// What `name` becomes when the fleet MCP broker gives it back on this machine (`prior`: what
 /// it held before the broker's entry; `agreed`: [`agreed_mcp_servers`]):
 ///
@@ -1996,8 +2965,9 @@ pub fn market_source_arg(source: &Value) -> Option<String> {
     ok.then_some(s)
 }
 
-/// Where to add the marketplace `name` from, when this machine doesn't know it: the settings'
-/// `extraKnownMarketplaces`, else the list the seed published (only a seed publishes one).
+/// Where to add the marketplace `name` from, when this machine doesn't know it: the profile
+/// settings' `extraKnownMarketplaces`, else the list the seed published (only a seed publishes
+/// one). Never a repo's own settings: a cloned repo can't bring in a marketplace by itself.
 pub fn market_source(config_dir: &Path, cache: &Path, name: &str) -> Option<String> {
     let read = |p: &Path| -> Value {
         std::fs::read(p)
@@ -2005,8 +2975,7 @@ pub fn market_source(config_dir: &Path, cache: &Path, name: &str) -> Option<Stri
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or(Value::Null)
     };
-    let settings = read(&config_dir.join("settings.json"));
-    if let Some(s) = settings["extraKnownMarketplaces"][name]
+    if let Some(s) = read(&config_dir.join("settings.json"))["extraKnownMarketplaces"][name]
         .get("source")
         .and_then(market_source_arg)
     {
@@ -2179,6 +3148,9 @@ pub fn held_for_credential(name: &str, v: &Value) -> bool {
         && !super::mcp::is_broker_entry(v)
         && inline_secret(v)
 }
+
+mod project;
+pub use project::{adopt_memory, main_root, orphaned_memory};
 
 #[cfg(test)]
 mod tests;

@@ -42,6 +42,7 @@ fn engine(f: &Fx, i: usize, seed: bool) -> Engine {
         },
         pooltime_bin: Some(home.join("bin/pooltime")),
         state_dir: home.join(".pooltime/fleet"),
+        snapshot: Some(home.join(".pooltime/run/profiles/claude-personal.json")),
     })
     .unwrap()
 }
@@ -634,6 +635,7 @@ fn mcp_entries_with_a_credential_in_any_usual_form_stay_local() {
         serde_json::json!({"type": "http", "url": "https://mcp.zapier.com/api/mcp/s/NjM0YTk2ZDQtMjM1Ni00ODk1LWI0NzQtNDk3Y2Q2ZjQ1ZWQ2OjE2NjA/mcp"}),
         serde_json::json!({"type": "sse", "url": format!("https://actions.zapier.com/mcp/{}/sse", fake("sk-ak-"))}),
         serde_json::json!({"type": "http", "url": "https://h/mcp?apikey=abc"}),
+        serde_json::json!({"type": "http", "url": "https://hooks.example.com/mcp/QwErTyUiOpAsDfGhJkLzXcVbNm/sse"}),
         serde_json::json!({"command": "sh", "args": ["-c", "API_KEY=x npx some-server"]}),
         serde_json::json!({"command": "sh", "args": ["-c", "curl -H 'Authorization: Bearer x' https://h"]}),
         serde_json::json!({"command": "some-mcp", "args": [fake("ghp_")]}),
@@ -655,6 +657,7 @@ fn mcp_entries_with_a_credential_in_any_usual_form_stay_local() {
         serde_json::json!({"command": "some-mcp", "args": ["--api-key", "${SOME_KEY}"]}),
         serde_json::json!({"command": "docker", "args": ["run", "-i", "-e", "GITHUB_TOKEN", "ghcr.io/github/github-mcp-server"]}),
         serde_json::json!({"type": "http", "url": "https://api.example.com/mcp"}),
+        serde_json::json!({"type": "http", "url": "https://api.example.com/model-context-protocol/server"}),
     ];
     for v in shared {
         assert!(mcp_entry_shared(v.clone()), "shared: {v}");
@@ -1569,4 +1572,664 @@ fn credential_named_env_and_credential_looking_values_stay_local_but_config_name
     ] {
         assert!(text.contains(kept), "{kept} syncs");
     }
+}
+
+// --- Per-project scopes: local-scope MCP, status line prior and scripts, portable memory -----
+
+fn seq_now(f: &Fx) -> u64 {
+    f.store.since("claude-personal", 0, 0).unwrap().seq
+}
+
+fn mode(p: &Path) -> u32 {
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn a_repos_local_scope_mcp_servers_follow_it_to_each_machines_main_checkout_only() {
+    let f = fx();
+    let cj = |i: usize| f.homes[i].join(".claude-personal/.claude.json");
+    let lap_repo = f.homes[0].join("git/personal/app");
+    let mini_repo = f.homes[1].join("git/app");
+    let mini_wt = f.homes[1].join("git/app-wt");
+    for d in [&lap_repo, &mini_repo, &mini_wt] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let lr = lap_repo.to_string_lossy().into_owned();
+    let (mr, mw) = (
+        mini_repo.to_string_lossy().into_owned(),
+        mini_wt.to_string_lossy().into_owned(),
+    );
+    write(
+        &cj(0),
+        &serde_json::json!({
+            "numStartups": 5,
+            "projects": {
+                &lr: {
+                    "allowedTools": ["x"],
+                    "mcpServers": {
+                        // (A path into the repo would sync as a marker, but the test's temp folder
+                        // names look random enough to keep an entry naming them local.)
+                        "ctx": {"command": "npx", "args": ["-y", "ctx", "--data", "./data"]},
+                        "withkey": {"command": "npx", "args": ["some-mcp", "--api-key", "lap-argkey"]},
+                        "api": {"type": "http", "url": "https://api.example.com/mcp",
+                                "headers": {"Authorization": "Bearer ${API_TOKEN}", "X-Key": "lap-literal"}}
+                    },
+                    "disabledMcpServers": ["api"]
+                },
+                "/elsewhere": {"mcpServers": {"other": {"command": "x"}}}
+            }
+        })
+        .to_string(),
+    );
+    write(
+        &cj(1),
+        &serde_json::json!({
+            "userID": "mini-id",
+            "projects": {
+                // A worktree's own entry (never read by Claude Code): left as it is.
+                &mw: {"hasTrustDialogAccepted": true, "mcpServers": {"wt-own": {"command": "w"}}},
+                "/mini/other": {"a": 1}
+            }
+        })
+        .to_string(),
+    );
+    let key = "git__github.com__acme__app".to_owned();
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    a.set_repo_places(vec![RepoPlace {
+        path: lap_repo.clone(),
+        key: key.clone(),
+    }]);
+    b.set_repo_places(vec![RepoPlace {
+        path: mini_repo.clone(),
+        key: key.clone(),
+    }]);
+    pass(&f, &mut a);
+    let on_server = server_text(&f);
+    for leak in [
+        "lap-argkey",
+        "lap-literal",
+        "/elsewhere",
+        "allowedTools",
+        &lr,
+    ] {
+        assert!(!on_server.contains(leak), "{leak} reached the server");
+    }
+
+    pass(&f, &mut b);
+    let m = json(&cj(1));
+    assert_eq!(m["userID"], "mini-id");
+    assert_eq!(m["projects"]["/mini/other"]["a"], 1);
+    let e = &m["projects"][&mr];
+    assert_eq!(e["mcpServers"]["ctx"]["args"][3], "./data");
+    assert_eq!(
+        e["mcpServers"]["api"]["headers"]["Authorization"],
+        "Bearer ${API_TOKEN}"
+    );
+    assert!(e["mcpServers"]["api"]["headers"].get("X-Key").is_none());
+    assert!(e["mcpServers"].get("withkey").is_none());
+    assert_eq!(e["disabledMcpServers"], serde_json::json!(["api"]));
+    // Only the main checkout's key is written: the worktree's entry is untouched.
+    assert_eq!(
+        m["projects"][&mw],
+        serde_json::json!({"hasTrustDialogAccepted": true, "mcpServers": {"wt-own": {"command": "w"}}})
+    );
+
+    // Removed on the mini: removed on the laptop, whose own entries and values stay.
+    let mut m2 = m.clone();
+    m2["projects"][&mr]["mcpServers"]
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("ctx");
+    write(&cj(1), &m2.to_string());
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    let l = json(&cj(0));
+    let e = &l["projects"][&lr];
+    assert!(e["mcpServers"].get("ctx").is_none(), "{e}");
+    assert_eq!(e["mcpServers"]["withkey"]["args"][2], "lap-argkey");
+    assert_eq!(e["mcpServers"]["api"]["headers"]["X-Key"], "lap-literal");
+    assert_eq!(e["allowedTools"][0], "x");
+    assert_eq!(
+        l["projects"]["/elsewhere"]["mcpServers"]["other"]["command"],
+        "x"
+    );
+    assert_eq!(l["numStartups"], 5);
+    // What the laptop had before is kept, privately.
+    let backups = f.homes[0].join(".pooltime/fleet/sync-backup/mcp-project");
+    let one = std::fs::read_dir(&backups)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(mode(&one), 0o600);
+    assert!(read(&one).contains("lap-argkey"));
+    // Steady state.
+    let seq = seq_now(&f);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert_eq!(seq_now(&f), seq);
+
+    // A `.claude.json` that isn't JSON is never written and never read as empty.
+    write(&cj(1), "{not json");
+    let mut l2 = json(&cj(0));
+    l2["projects"][&lr]["mcpServers"]["new"] = serde_json::json!({"command": "y"});
+    write(&cj(0), &l2.to_string());
+    pass(&f, &mut a);
+    let problems = pass_loose(&f, &mut b);
+    assert!(
+        problems.iter().any(|p| p.contains(PROJECT_FILE)),
+        "{problems:?}"
+    );
+    assert_eq!(read(&cj(1)), "{not json");
+}
+
+#[test]
+fn an_empty_entry_or_a_moved_clone_never_removes_the_fleets_project_servers() {
+    let f = fx();
+    let cj = |i: usize| f.homes[i].join(".claude-personal/.claude.json");
+    let lap_repo = f.homes[0].join("git/app");
+    let mini_repo = f.homes[1].join("git/app");
+    let moved = f.homes[1].join("src/app");
+    for d in [&lap_repo, &mini_repo, &moved] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    // The moved clone's entry is under a symlinked spelling of its folder.
+    std::os::unix::fs::symlink(f.homes[1].join("src"), f.homes[1].join("link")).unwrap();
+    let linked = f.homes[1].join("link/app").to_string_lossy().into_owned();
+    let (lr, mr) = (
+        lap_repo.to_string_lossy().into_owned(),
+        mini_repo.to_string_lossy().into_owned(),
+    );
+    write(
+        &cj(0),
+        &serde_json::json!({"projects": {&lr: {"mcpServers": {
+            "one": {"command": "npx", "args": ["one"]},
+            "two": {"command": "npx", "args": ["two"]}
+        }}}})
+        .to_string(),
+    );
+    // What Claude Code writes for every folder it opens.
+    write(
+        &cj(1),
+        &serde_json::json!({"projects": {&mr: {"mcpServers": {}}, &linked: {"mcpServers": {}, "x": 1}}})
+            .to_string(),
+    );
+    let key = "git__github.com__acme__app".to_owned();
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    a.set_repo_places(vec![RepoPlace {
+        path: lap_repo.clone(),
+        key: key.clone(),
+    }]);
+    b.set_repo_places(vec![RepoPlace {
+        path: mini_repo.clone(),
+        key: key.clone(),
+    }]);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    let servers = |i: usize, at: &str| -> Vec<String> {
+        let v = json(&cj(i));
+        let mut n: Vec<String> = v["projects"][at]["mcpServers"]
+            .as_object()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        n.sort();
+        n
+    };
+    assert_eq!(servers(1, &mr), ["one", "two"]);
+
+    // The clone moves (and the new folder's entry is empty): nothing is removed anywhere, and
+    // the servers reach the new folder, under the key Claude Code reads (the resolved path).
+    b.set_repo_places(vec![RepoPlace {
+        path: f.homes[1].join("link/app"),
+        key: key.clone(),
+    }]);
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    assert_eq!(servers(0, &lr), ["one", "two"]);
+    let at = moved.to_string_lossy().into_owned();
+    assert_eq!(servers(1, &at), ["one", "two"]);
+    assert_eq!(json(&cj(1))["projects"][&at]["x"], 1);
+
+    // An emptied entry is no opinion either: the fleet's servers stay, and changes still land.
+    let mut m = json(&cj(1));
+    m["projects"][&at]["mcpServers"] = serde_json::json!({});
+    write(&cj(1), &m.to_string());
+    pass(&f, &mut b);
+    let mut l = json(&cj(0));
+    l["projects"][&lr]["mcpServers"]["three"] = serde_json::json!({"command": "npx"});
+    write(&cj(0), &l.to_string());
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert_eq!(servers(0, &lr), ["one", "three", "two"]);
+    assert_eq!(servers(1, &at), ["one", "three", "two"]);
+}
+
+#[test]
+fn only_the_owners_own_trust_follows_a_repo_to_other_machines() {
+    let f = fx();
+    let cj = |i: usize| f.homes[i].join(".claude-personal/.claude.json");
+    let key = "git__github.com__acme__app".to_owned();
+    let other = "git__github.com__acme__other".to_owned();
+    let repo = |i: usize, name: &str| {
+        let p = f.homes[i].join("git").join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    };
+    let (la, lo, ma, mo) = (
+        repo(0, "app"),
+        repo(0, "other"),
+        repo(1, "app"),
+        repo(1, "other"),
+    );
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    // The owner trusted `app` on the laptop; `other` was trusted there by the agent itself.
+    write(
+        &cj(0),
+        &serde_json::json!({"projects": {
+            s(&la): {"hasTrustDialogAccepted": true},
+            s(&lo): {"hasTrustDialogAccepted": true}
+        }})
+        .to_string(),
+    );
+    std::fs::create_dir_all(f.homes[0].join(".pooltime/fleet")).unwrap();
+    write(
+        &f.homes[0].join(".pooltime/fleet/trust-granted-claude-personal.json"),
+        &serde_json::json!([s(&lo)]).to_string(),
+    );
+    write(&cj(1), "{}");
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    let places = |a: &Path, o: &Path| {
+        vec![
+            RepoPlace {
+                path: a.to_path_buf(),
+                key: key.clone(),
+            },
+            RepoPlace {
+                path: o.to_path_buf(),
+                key: other.clone(),
+            },
+        ]
+    };
+    a.set_repo_places(places(&la, &lo));
+    b.set_repo_places(places(&ma, &mo));
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    let m = json(&cj(1));
+    assert_eq!(m["projects"][s(&ma)]["hasTrustDialogAccepted"], true);
+    assert!(m["projects"].get(s(&mo)).is_none(), "{m}");
+    assert_eq!(b.trusted_repos(), vec![ma.clone()]);
+    assert_eq!(a.trusted_repos(), vec![la.clone()]);
+    // The mini's trust is the agent's grant: never passed back on as the owner's, and the
+    // fleet's record stands (steady state).
+    let granted = read(&f.homes[1].join(".pooltime/fleet/trust-granted-claude-personal.json"));
+    assert!(granted.contains(&s(&ma)));
+    let seq = seq_now(&f);
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    assert_eq!(seq_now(&f), seq);
+    assert!(!server_text(&f).contains(&s(&la)));
+}
+
+#[test]
+fn the_status_line_prior_and_the_scripts_it_and_hooks_run_reach_every_machine() {
+    let f = fx();
+    let (lh, mh) = (&f.homes[0], &f.homes[1]);
+    let snap = |h: &Path| h.join(".pooltime/run/profiles/claude-personal.json");
+    write(
+        &snap(lh),
+        &serde_json::json!({
+            "managed": true,
+            "prior": {"ANTHROPIC_AUTH_TOKEN": "lap-prior-token"},
+            "statusline_prior": {"type": "command", "command": format!("bash {}/.claude-personal/statusline-command.sh", lh.display())}
+        })
+        .to_string(),
+    );
+    write(
+        &settings(&f, 0),
+        &serde_json::json!({
+            "statusLine": {"type": "command", "command": "/opt/homebrew/bin/pooltime statusline --wrap claude-personal"},
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": "~/.claude-personal/notify.sh done"}]}],
+                "PreToolUse": [{"hooks": [{"type": "command", "command": "$CLAUDE_CONFIG_DIR/leaky.sh"}]}]
+            }
+        })
+        .to_string(),
+    );
+    let cfg0 = lh.join(".claude-personal");
+    write(
+        &cfg0.join("statusline-command.sh"),
+        &format!("#!/bin/sh\ncat {}/notes\n", lh.display()),
+    );
+    write(&cfg0.join("notify.sh"), "#!/bin/sh\necho done\n");
+    write(
+        &cfg0.join("leaky.sh"),
+        &format!("#!/bin/sh\nTOKEN={}\n", fake("ghp_")),
+    );
+    for s in ["statusline-command.sh", "notify.sh"] {
+        std::fs::set_permissions(cfg0.join(s), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The mini's snapshot has no prior of its own.
+    write(
+        &snap(mh),
+        r#"{"managed":true,"prior":{"KEEP":"mini"},"statusline_prior":null}"#,
+    );
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    let problems = pass_loose(&f, &mut a);
+    assert!(
+        problems.len() == 1
+            && problems[0]
+                .starts_with("config/leaky.sh: hook points at a script that couldn't sync"),
+        "{problems:?}"
+    );
+    let on_server = server_text(&f);
+    for leak in ["lap-prior-token", "ghp_", &lh.display().to_string()] {
+        assert!(!on_server.contains(leak), "{leak} reached the server");
+    }
+    pass(&f, &mut b);
+    let cfg1 = mh.join(".claude-personal");
+    let s: Value = json(&snap(mh));
+    assert_eq!(
+        s["statusline_prior"]["command"],
+        format!(
+            "bash {}/.claude-personal/statusline-command.sh",
+            mh.display()
+        )
+    );
+    assert_eq!(s["prior"]["KEEP"], "mini");
+    assert_eq!(
+        read(&cfg1.join("statusline-command.sh")),
+        format!("#!/bin/sh\ncat {}/notes\n", mh.display())
+    );
+    assert_eq!(mode(&cfg1.join("statusline-command.sh")) & 0o100, 0o100);
+    assert_eq!(mode(&cfg1.join("notify.sh")) & 0o100, 0o100);
+    assert!(!cfg1.join("leaky.sh").exists());
+    // Steady state, the laptop's refused file aside.
+    let seq = seq_now(&f);
+    pass_loose(&f, &mut a);
+    pass(&f, &mut b);
+    let moved: Vec<String> = f
+        .store
+        .since("claude-personal", seq, 0)
+        .unwrap()
+        .files
+        .iter()
+        .map(|x| x.path.clone())
+        .collect();
+    assert!(moved.is_empty(), "{moved:?}");
+
+    // An edit on the mini comes back to the laptop's snapshot, its other fields kept.
+    let mut s2 = s.clone();
+    s2["statusline_prior"]["command"] = Value::String(format!(
+        "bash {}/.claude-personal/statusline-command.sh --short",
+        mh.display()
+    ));
+    write(&snap(mh), &s2.to_string());
+    pass(&f, &mut b);
+    pass_loose(&f, &mut a);
+    let l: Value = json(&snap(lh));
+    assert_eq!(
+        l["statusline_prior"]["command"],
+        format!(
+            "bash {}/.claude-personal/statusline-command.sh --short",
+            lh.display()
+        )
+    );
+    assert_eq!(l["prior"]["ANTHROPIC_AUTH_TOKEN"], "lap-prior-token");
+}
+
+#[test]
+fn without_a_snapshot_the_prior_waits_in_the_fleet_dir() {
+    let f = fx();
+    write(
+        &f.homes[0].join(".pooltime/run/profiles/claude-personal.json"),
+        r#"{"managed":true,"prior":{},"statusline_prior":{"type":"command","command":"echo hi"}}"#,
+    );
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    let at = prior_fallback(&f.homes[1].join(".pooltime/fleet"), "claude-personal");
+    assert_eq!(json(&at)["command"], "echo hi");
+    assert_eq!(mode(&at), 0o600);
+    assert!(!f.homes[1].join(".pooltime/run").exists());
+    let seq = seq_now(&f);
+    pass(&f, &mut b);
+    assert_eq!(seq_now(&f), seq);
+}
+
+#[test]
+fn repo_paths_in_memory_fit_each_machines_clone() {
+    let f = fx();
+    let (lap, mini) = (&f.homes[0], &f.homes[1]);
+    let lap_repo = lap.join("git/personal/app");
+    let mini_repo = mini.join("src/app");
+    let mem = |h: &Path, r: &Path| memory_dir(&h.join(".claude-personal"), r);
+    write(
+        &mem(lap, &lap_repo).join("a.md"),
+        &format!(
+            "Run {}/scripts/x.sh; see ~/git/personal/app/README.md and ~/git/personal/app2",
+            lap_repo.display()
+        ),
+    );
+    let key = "git__github.com__acme__app".to_owned();
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    a.set_repo_places(vec![RepoPlace {
+        path: lap_repo.clone(),
+        key: key.clone(),
+    }]);
+    b.set_repo_places(vec![RepoPlace {
+        path: mini_repo.clone(),
+        key,
+    }]);
+    pass(&f, &mut a);
+    assert!(!server_text(&f).contains("personal/app/"));
+    pass(&f, &mut b);
+    assert_eq!(
+        read(&mem(mini, &mini_repo).join("a.md")),
+        "Run ~/src/app/scripts/x.sh; see ~/src/app/README.md and ~/git/personal/app2"
+    );
+    let seq = seq_now(&f);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert_eq!(seq_now(&f), seq);
+    // A marker written into a file itself (an older pooltime's) becomes this clone's path.
+    write(
+        &mem(mini, &mini_repo).join("b.md"),
+        &format!("Build in {}/out", project::REPO_MARK),
+    );
+    pass(&f, &mut b);
+    assert_eq!(
+        read(&mem(mini, &mini_repo).join("b.md")),
+        "Build in ~/src/app/out"
+    );
+    pass(&f, &mut a);
+    assert_eq!(
+        read(&mem(lap, &lap_repo).join("b.md")),
+        "Build in ~/git/personal/app/out"
+    );
+}
+
+#[test]
+fn the_paths_rule_is_offered_once() {
+    let f = fx();
+    let rules = f.homes[0].join(".claude-personal/rules");
+    write(&rules.join("mine.md"), "mine");
+    let mut a = engine(&f, 0, true);
+    pass(&f, &mut a);
+    let rule = rules.join(super::super::share::PATHS_RULE);
+    assert!(read(&rule).contains("relative to the repository root"));
+    // The others get it through sync.
+    let mut b = engine(&f, 1, false);
+    pass(&f, &mut b);
+    let theirs = f.homes[1]
+        .join(".claude-personal/rules")
+        .join(super::super::share::PATHS_RULE);
+    assert_eq!(read(&theirs), read(&rule));
+    // Deleted on the seed: deleted everywhere, and never made again.
+    std::fs::remove_file(&rule).unwrap();
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert!(!rule.exists() && !theirs.exists());
+}
+
+#[test]
+fn repo_permissions_sync_when_on_without_credentials_and_mixed_machines_settle() {
+    let f = fx();
+    let tok = fake("ghp_");
+    let lap_repo = f.homes[0].join("git/app");
+    let mini_repo = f.homes[1].join("git/app");
+    let local = |r: &Path| r.join(".claude/settings.local.json");
+    let lap_secret = format!("Bash(curl -u me:{tok} https://h)");
+    write(
+        &local(&lap_repo),
+        &serde_json::json!({"model": "opus", "permissions": {"allow": ["Bash(ls)", &lap_secret]}})
+            .to_string(),
+    );
+    let mini_secret = format!("Bash(curl -H 'X-Api-Key: {}' https://h)", fake("ghp_"));
+    write(
+        &local(&mini_repo),
+        &serde_json::json!({"permissions": {"allow": ["Bash(git status)", &mini_secret]}})
+            .to_string(),
+    );
+    let key = "git__h__acme__app".to_owned();
+    // The laptop keeps the default (off), the mini turns it on.
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    b.ctx.cfg.repo_permissions = true;
+    a.set_repo_places(vec![RepoPlace {
+        path: lap_repo.clone(),
+        key: key.clone(),
+    }]);
+    b.set_repo_places(vec![RepoPlace {
+        path: mini_repo.clone(),
+        key,
+    }]);
+    pass(&f, &mut a);
+    assert!(!server_text(&f).contains("permissions"));
+    // First contact takes the server's copy (which has no say about rules), then sends the rules.
+    pass(&f, &mut b);
+    pass(&f, &mut b);
+    let on_server = server_text(&f);
+    assert!(on_server.contains("Bash(git status)"));
+    assert!(
+        !on_server.contains("ghp_"),
+        "a credential reached the server"
+    );
+    let m = json(&local(&mini_repo));
+    assert_eq!(m["model"], "opus");
+    assert_eq!(
+        m["permissions"]["allow"],
+        serde_json::json!(["Bash(git status)", &mini_secret])
+    );
+    // The laptop (off) keeps its own rules and settles: nothing goes back and forth.
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    let seq = seq_now(&f);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert_eq!(seq_now(&f), seq);
+    let l = json(&local(&lap_repo));
+    assert_eq!(
+        l["permissions"]["allow"],
+        serde_json::json!(["Bash(ls)", &lap_secret])
+    );
+    // A rule added on the mini, and a setting changed on the laptop, both stay.
+    let mut m2 = m.clone();
+    m2["permissions"]["allow"]
+        .as_array_mut()
+        .unwrap()
+        .push("Bash(make)".into());
+    write(&local(&mini_repo), &m2.to_string());
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    let mut l2 = json(&local(&lap_repo));
+    l2["model"] = "sonnet".into();
+    write(&local(&lap_repo), &l2.to_string());
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    let m3 = json(&local(&mini_repo));
+    assert_eq!(m3["model"], "sonnet");
+    assert_eq!(
+        m3["permissions"]["allow"],
+        serde_json::json!(["Bash(git status)", "Bash(make)", &mini_secret])
+    );
+    assert_eq!(
+        json(&local(&lap_repo))["permissions"]["allow"][0],
+        "Bash(ls)"
+    );
+}
+
+#[test]
+fn a_second_machine_turning_repo_permissions_on_adds_its_rules_to_the_first_ones() {
+    let f = fx();
+    let lap_repo = f.homes[0].join("git/app");
+    let mini_repo = f.homes[1].join("git/app");
+    let local = |r: &Path| r.join(".claude/settings.local.json");
+    write(
+        &local(&lap_repo),
+        r#"{"permissions": {"allow": ["Bash(ls)", "Bash(make)"]}}"#,
+    );
+    write(
+        &local(&mini_repo),
+        r#"{"permissions": {"allow": ["Bash(git status)"]}}"#,
+    );
+    let key = "git__h__acme__app".to_owned();
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    a.ctx.cfg.repo_permissions = true;
+    a.set_repo_places(vec![RepoPlace {
+        path: lap_repo.clone(),
+        key: key.clone(),
+    }]);
+    b.set_repo_places(vec![RepoPlace {
+        path: mini_repo.clone(),
+        key,
+    }]);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    // The mini (off) kept its own rules; now it turns it on: its rules join the laptop's.
+    assert_eq!(
+        json(&local(&mini_repo))["permissions"]["allow"],
+        serde_json::json!(["Bash(git status)"])
+    );
+    b.ctx.cfg.repo_permissions = true;
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    let all = serde_json::json!(["Bash(git status)", "Bash(ls)", "Bash(make)"]);
+    assert_eq!(json(&local(&mini_repo))["permissions"]["allow"], all);
+    let mut l = json(&local(&lap_repo))["permissions"]["allow"]
+        .as_array()
+        .unwrap()
+        .clone();
+    l.sort_by_key(|v| v.to_string());
+    let mut want = all.as_array().unwrap().clone();
+    want.sort_by_key(|v| v.to_string());
+    assert_eq!(l, want);
+    // The mini's file as it was is kept, privately.
+    let backups = f.homes[1].join(".pooltime/fleet/sync-backup/repo-settings");
+    let one = std::fs::read_dir(&backups)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(mode(&one), 0o600);
+    // Joined: a rule removed on the laptop is removed on the mini too.
+    let mut l2 = json(&local(&lap_repo));
+    l2["permissions"]["allow"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|r| r != "Bash(make)");
+    write(&local(&lap_repo), &l2.to_string());
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert_eq!(
+        json(&local(&mini_repo))["permissions"]["allow"],
+        serde_json::json!(["Bash(git status)", "Bash(ls)"])
+    );
+    let seq = seq_now(&f);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert_eq!(seq_now(&f), seq);
 }

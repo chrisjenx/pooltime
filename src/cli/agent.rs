@@ -24,12 +24,13 @@ pub enum AgentCmd {
     /// Run the agent in the foreground: report this machine and run the server's commands.
     Run,
     /// Share Claude Code's own files (settings, CLAUDE.md, skills, rules, hooks, project memory,
-    /// user MCP servers and each repo's .local files) with the other machines, through the fleet
-    /// server (--server) or a mounted shared folder (--dir). The seed's copies win the first
-    /// time; joining machines keep a backup of what they had.
+    /// user and repo MCP servers, the status line and its scripts, and each repo's .local files)
+    /// with the other machines, through the fleet server (--server) or a mounted shared folder
+    /// (--dir). The seed's copies win the first time; joining machines keep a backup of what they
+    /// had.
     Share {
         /// The mounted shared folder (the same share on every machine).
-        #[arg(long, value_name = "DIR", required_unless_present_any = ["off", "server", "confirm_deletes", "secrets_profile"], conflicts_with = "server")]
+        #[arg(long, value_name = "DIR", required_unless_present_any = ["off", "server", "confirm_deletes", "secrets_profile", "adopt_memory"], conflicts_with = "server")]
         dir: Option<PathBuf>,
         /// Sync through the fleet server instead of a folder: works with the other machines off.
         #[arg(long)]
@@ -57,6 +58,13 @@ pub enum AgentCmd {
         /// profile. `""` turns delivery off and takes the values out again. Off by default.
         #[arg(long, value_name = "ID", conflicts_with_all = ["dir", "server", "seed", "join", "off"])]
         secrets_profile: Option<String>,
+        /// Merge an orphaned Claude memory folder (its project folder is gone, e.g. a moved repo;
+        /// `pooltime agent doctor` lists them) into REPO's memory in the default profile: files
+        /// it lacks are added, missing index lines appended, the live copy kept where both
+        /// differ. The orphan folder is moved under `~/.pooltime/fleet/memory-adopted/`. Run it
+        /// before seeding. SLUG_OR_DIR: a slug, its folder, or the project's old path.
+        #[arg(long, num_args = 2, allow_hyphen_values = true, value_names = ["SLUG_OR_DIR", "REPO"], conflicts_with_all = ["dir", "server", "seed", "join", "off", "confirm_deletes", "secrets_profile"])]
+        adopt_memory: Option<Vec<String>>,
     },
     /// Change this machine's agent settings (applied the next time the agent starts).
     Set {
@@ -895,8 +903,25 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             restore,
             confirm_deletes,
             secrets_profile,
+            adopt_memory,
         } => {
             let mut cfg = AgentConfig::load(&dir)?;
+            if let Some([from, repo]) = adopt_memory.as_deref() {
+                let (_, repo) = agent::trust::resolve_repo(&cfg, repo)?;
+                // Memory is synced for the default profile only.
+                let default_dir = cfg
+                    .profile_dirs(Some(cfg.claude_cli().resolved_config_dir()))
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let backup = dir.join("memory-adopted");
+                let home = crate::config::home_dir().unwrap_or_default();
+                let cj = agent::trust::claude_json(&default_dir, &home);
+                for line in agent::sync::adopt_memory(&default_dir, &cj, from, &repo, &backup)? {
+                    println!("{line}");
+                }
+                return Ok(0);
+            }
             if confirm_deletes {
                 crate::fsutil::create_private_dir(&dir)?;
                 crate::fsutil::atomic_write(&dir.join(agent::sync::CONFIRM_FILE), b"", 0o600)?;

@@ -17,8 +17,8 @@ use crate::util::now_ms;
 
 /// A rule for every Claude Code session on every machine (rules are shared): persisted paths
 /// that fit any machine, so nothing needs rewriting.
-const PATHS_RULE: &str = "portable-paths.md";
-const PATHS_RULE_TEXT: &str = "# Paths in files you write
+pub(super) const PATHS_RULE: &str = "portable-paths.md";
+pub(super) const PATHS_RULE_TEXT: &str = "# Paths in files you write
 
 When you write a path into anything that lasts (settings, hooks, scripts, memory, CLAUDE.md,
 docs, configs), write it relative to the repository root, or with `~` or `$HOME` for anything
@@ -78,6 +78,10 @@ pub struct ShareConfig {
     /// More dotted JSON keys that stay this machine's own, on top of [`CREDENTIAL_KEYS`] (which
     /// are always kept local, whatever this list says).
     pub machine_keys: Vec<String>,
+    /// Sync `permissions` of each repo's `.claude/settings.local.json` through the fleet server
+    /// (off by default: approved commands often hold a typed-in token). A rule the outgoing
+    /// credential check flags stays on its machine either way.
+    pub repo_permissions: bool,
 }
 
 /// Dotted JSON keys that hold a credential or point at this machine's own endpoint: never copied
@@ -118,6 +122,7 @@ impl Default for ShareConfig {
             ]),
             repo_files: v(&[".claude/settings.local.json", "CLAUDE.local.md"]),
             machine_keys: Vec::new(),
+            repo_permissions: false,
         }
     }
 }
@@ -778,6 +783,67 @@ pub fn missing_plugins(config_dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// A plugin a repo's settings enable that isn't installed for that repo here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoPlugin {
+    /// `name@marketplace`.
+    pub id: String,
+    /// `project` (from `.claude/settings.json`) or `local` (`.claude/settings.local.json`).
+    pub scope: &'static str,
+    /// The repo, where `claude plugin install --scope <scope>` runs.
+    pub repo: PathBuf,
+}
+
+/// Plugins each of `repos` enables in its `.claude/settings.json` (project scope) or
+/// `.claude/settings.local.json` (local scope) that aren't installed here for that repo (an install
+/// for the user counts too). Ids are checked as [`missing_plugins`] checks them.
+pub fn missing_repo_plugins(config_dir: &Path, repos: &[PathBuf]) -> Vec<RepoPlugin> {
+    let read = |p: PathBuf| -> Value {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null)
+    };
+    let installed = read(config_dir.join("plugins/installed_plugins.json"));
+    let mut out = Vec::new();
+    for repo in repos {
+        let spellings = [
+            repo.to_string_lossy().into_owned(),
+            std::fs::canonicalize(repo)
+                .unwrap_or_else(|_| repo.clone())
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        let has = |id: &str, scope: &str| {
+            installed["plugins"][id].as_array().is_some_and(|l| {
+                l.iter().any(|i| {
+                    i["scope"] == "user"
+                        || (i["scope"] == scope
+                            && i["projectPath"]
+                                .as_str()
+                                .is_some_and(|p| spellings.iter().any(|s| s == p)))
+                })
+            })
+        };
+        for (file, scope) in [
+            ("settings.json", "project"),
+            ("settings.local.json", "local"),
+        ] {
+            let settings = read(repo.join(".claude").join(file));
+            for (id, on) in settings["enabledPlugins"].as_object().into_iter().flatten() {
+                if on.as_bool() == Some(true) && valid_plugin_id(id) && !has(id, scope) {
+                    out.push(RepoPlugin {
+                        id: id.clone(),
+                        scope,
+                        repo: repo.clone(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Claude Code's folder name for a project: its path with `/` and `.` as `-`.
 pub fn project_dir_name(path: &Path) -> String {
     path.to_string_lossy().replace(['/', '.'], "-")
@@ -1182,6 +1248,48 @@ mod tests {
             r#"{"version":2,"plugins":{"a@m":[{"scope":"user"}],"d@m":[{"scope":"project"}]}}"#,
         );
         assert_eq!(missing_plugins(&c), ["b@m", "d@m"]);
+    }
+
+    #[test]
+    fn plugins_a_repo_enables_are_missing_until_installed_for_that_repo() {
+        let f = fx();
+        let c = f.homes[1].join(".claude");
+        let repo = f.homes[1].join("git/app");
+        let other = f.homes[1].join("git/other");
+        write(
+            &repo.join(".claude/settings.json"),
+            r#"{"enabledPlugins":{"p@m":true,"done@m":true,"user@m":true,"off@m":false,"-x@m":true}}"#,
+        );
+        write(
+            &repo.join(".claude/settings.local.json"),
+            r#"{"enabledPlugins":{"l@m":true}}"#,
+        );
+        write(
+            &other.join(".claude/settings.json"),
+            r#"{"enabledPlugins":{"done@m":true}}"#,
+        );
+        write(
+            &c.join("plugins/installed_plugins.json"),
+            &serde_json::json!({"version": 2, "plugins": {
+                "done@m": [{"scope": "project", "projectPath": repo.to_string_lossy()}],
+                "user@m": [{"scope": "user"}],
+                "l@m": [{"scope": "local", "projectPath": other.to_string_lossy()}]
+            }})
+            .to_string(),
+        );
+        let got: Vec<(String, &str, PathBuf)> =
+            missing_repo_plugins(&c, &[repo.clone(), other.clone()])
+                .into_iter()
+                .map(|p| (p.id, p.scope, p.repo))
+                .collect();
+        assert_eq!(
+            got,
+            [
+                ("p@m".to_owned(), "project", repo.clone()),
+                ("l@m".to_owned(), "local", repo.clone()),
+                ("done@m".to_owned(), "project", other.clone()),
+            ]
+        );
     }
 
     /// A `[share]` table persisted by an older version: its `machine_keys` lacks the pool key.
