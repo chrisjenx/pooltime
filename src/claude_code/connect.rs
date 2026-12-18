@@ -175,7 +175,7 @@ fn first_no_key_warning(id: &str) -> bool {
 /// drop the pins. A family counts only when its model, name and description are
 /// all present; the context value only when a marker proves it is ours. An
 /// unreadable settings file preserves nothing (and `apply` will report it).
-fn current_pins(p: &Profile) -> (Pins, Option<u32>) {
+pub(crate) fn current_pins(p: &Profile) -> (Pins, Option<u32>) {
     let env = match read_top_key(&p.settings_json, "env") {
         Some(Value::Object(m)) => m,
         _ => Default::default(),
@@ -480,25 +480,30 @@ pub fn disconnect(
             }
         }
     }
-    {
-        let _one = crate::config::config_write_lock();
-        let mut cfg = Config::load_file(paths)?;
-        let before = cfg.profiles.len();
-        cfg.profiles.retain(|r| !released.contains(&r.id.as_str()));
-        if cfg.profiles.len() != before {
-            cfg.save(paths)?;
-        }
-    }
+    deregister(paths, &released)?;
     match failure {
         Some(e) => Err(e),
         None => Ok(out),
     }
 }
 
+/// Forget `ids` in `config.toml`'s `[[profiles]]` (the profiles this machine's daemon keeps in
+/// sync and `service uninstall` releases). Their settings are not touched.
+pub(crate) fn deregister(paths: &Paths, ids: &[&str]) -> anyhow::Result<()> {
+    let _one = crate::config::config_write_lock();
+    let mut cfg = Config::load_file(paths)?;
+    let before = cfg.profiles.len();
+    cfg.profiles.retain(|r| !ids.contains(&r.id.as_str()));
+    if cfg.profiles.len() != before {
+        cfg.save(paths)?;
+    }
+    Ok(())
+}
+
 /// Drop the pool's MCP registration from `p` once its `env` is restored. Best effort: a
 /// `.claude.json` that cannot be parsed (Claude Code cannot read it either) or kept changing is
 /// logged by profile id and does not undo the disconnect. `Unchanged` unless it wrote.
-fn unregister_mcp(paths: &Paths, p: &Profile) -> WriteOutcome {
+pub(crate) fn unregister_mcp(paths: &Paths, p: &Profile) -> WriteOutcome {
     match super::mcp::unregister(paths, p) {
         Ok(WriteOutcome::GaveUp) => {
             tracing::warn!(profile = %p.id, "MCP entry not removed: .claude.json kept changing");

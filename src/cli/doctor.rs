@@ -73,12 +73,12 @@ use time::OffsetDateTime;
 
 use super::client::{self, Client, Located};
 use crate::accounts::Registry;
+use crate::claude_code::remote;
 use crate::claude_code::snapshot::{self, SnapshotState};
 use crate::claude_code::statusline::{cache_is_fresh, wrapper_parts, STALE_AFTER};
 use crate::claude_code::{derive_pins, is_connected, mcp, profile_of};
 use crate::config::{Config, Paths, ProfileRef, RetentionCfg};
 use crate::health::notify::{Notification, SystemNotifier};
-use crate::providers::anthropic::ANTHROPIC_OWNER;
 use crate::server::health::{probe_addr, Probe};
 use crate::service::{Backend, Env, SystemRunner};
 use crate::version::Version;
@@ -230,6 +230,21 @@ pub async fn checks(paths: &Paths, opts: &Options) -> Vec<Check> {
         let (version, release_date) = version_check(opts).await;
         out.push(version);
         out.push(clock_check(release_date, OffsetDateTime::now_utc()));
+        out.extend(remote_checks(paths).await);
+        out.extend(permission_checks(paths));
+        return out;
+    }
+    if client_only(paths, addr).await {
+        out.push(Check::new(
+            Level::Info,
+            "pool",
+            "this machine uses a pool on another machine (`connect --remote`): local pool checks \
+             skipped",
+        ));
+        out.extend(remote_checks(paths).await);
+        let (version, release_date) = version_check(opts).await;
+        out.push(version);
+        out.push(clock_check(release_date, OffsetDateTime::now_utc()));
         out.extend(permission_checks(paths));
         return out;
     }
@@ -263,13 +278,17 @@ pub async fn checks(paths: &Paths, opts: &Options) -> Vec<Check> {
         PoolState::Up
     };
     out.extend(status_cache_check(pool));
-    out.extend(profile_checks(
-        paths,
-        &cfg.profiles,
-        &format!("http://{addr}"),
-        pool,
-        catalog.as_deref(),
-    ));
+    let remote_profiles = remote::records(paths);
+    if !(cfg.profiles.is_empty() && !remote_profiles.is_empty()) {
+        out.extend(profile_checks(
+            paths,
+            &cfg.profiles,
+            &format!("http://{addr}"),
+            pool,
+            catalog.as_deref(),
+        ));
+    }
+    out.extend(remote_checks(paths).await);
     out.extend(voice_check(paths, &cfg.profiles, cfg!(target_os = "macos")));
     out.extend(statusline_checks(
         paths,
@@ -326,10 +345,151 @@ async fn agent_only(paths: &Paths, addr: SocketAddr) -> bool {
 }
 
 fn agent_only_by(paths: &Paths, service_installed: bool) -> bool {
-    let no_accounts = std::fs::read_dir(&paths.accounts)
+    paths.fleet_dir().join("agent.toml").is_file() && no_accounts(paths) && !service_installed
+}
+
+fn no_accounts(paths: &Paths) -> bool {
+    std::fs::read_dir(&paths.accounts)
         .map(|mut d| d.next().is_none())
-        .unwrap_or(true);
-    paths.fleet_dir().join("agent.toml").is_file() && no_accounts && !service_installed
+        .unwrap_or(true)
+}
+
+/// A client of a pool on another machine: profiles were pointed at one (`connect --remote`), no
+/// account is here, no pool service is installed and none answers on the pool's port.
+async fn client_only(paths: &Paths, addr: SocketAddr) -> bool {
+    client_only_by(paths, pool_service_installed(paths))
+        && crate::server::health::probe(addr).await != Probe::Pooltime
+}
+
+fn client_only_by(paths: &Paths, service_installed: bool) -> bool {
+    !remote::records(paths).is_empty() && no_accounts(paths) && !service_installed
+}
+
+/// One line per remote pool that profiles point at (reachable, accounts ready, each key
+/// accepted), and a line per profile whose settings no longer point where it was recorded.
+async fn remote_checks(paths: &Paths) -> Vec<Check> {
+    let records = remote::records(paths);
+    if records.is_empty() {
+        return Vec::new();
+    }
+    let home = crate::config::home_dir();
+    let profile = |r: &remote::RemoteProfile| {
+        crate::claude_code::Profile::from_dir(
+            &r.settings_dir,
+            home.as_deref().unwrap_or(Path::new("/nonexistent")),
+        )
+    };
+    let mut out = Vec::new();
+    let http = match remote::http_client() {
+        Ok(h) => h,
+        Err(e) => {
+            return vec![Check::new(
+                Level::Warn,
+                "remote pool",
+                format!("not checked: {e:#}"),
+            )]
+        }
+    };
+    let mut urls: Vec<&str> = records.iter().map(|r| r.base_url.as_str()).collect();
+    urls.sort_unstable();
+    urls.dedup();
+    for url in urls {
+        let mine: Vec<&remote::RemoteProfile> =
+            records.iter().filter(|r| r.base_url == url).collect();
+        let ids: Vec<&str> = mine.iter().map(|r| r.id.as_str()).collect();
+        let label = format!("remote pool {}", shown_url(url));
+        let back = format!(
+            "this machine's pool: `pooltime connect --local {0}`; no pool (own login): \
+             `pooltime connect --direct {0}`",
+            ids.join(" ")
+        );
+        let h = remote::probe_health(&http, url).await;
+        let state = match &h.state {
+            remote::HealthState::Ok => None,
+            remote::HealthState::Draining => Some((Level::Warn, "restarting".to_string())),
+            remote::HealthState::NotPooltime => {
+                Some((Level::Fail, "answers, but not as a pooltime".to_string()))
+            }
+            remote::HealthState::Unreachable(why) => {
+                Some((Level::Fail, format!("unreachable ({why})")))
+            }
+        };
+        if let Some((level, detail)) = state {
+            out.push(
+                Check::new(
+                    level,
+                    label,
+                    format!("{detail}; used by {}", ids.join(", ")),
+                )
+                .hint(back),
+            );
+            continue;
+        }
+        let mut refused = Vec::new();
+        for r in &mine {
+            let Some(token) = remote::current_token(&profile(r)) else {
+                refused.push(r.id.as_str());
+                continue;
+            };
+            if remote::check_key(&http, url, &token).await != remote::KeyCheck::Accepted {
+                refused.push(r.id.as_str());
+            }
+        }
+        let ready = format!(
+            "pooltime {}, {} of {} accounts ready",
+            h.version.as_deref().unwrap_or("?"),
+            h.available.map_or("?".into(), |n| n.to_string()),
+            h.accounts.map_or("?".into(), |n| n.to_string()),
+        );
+        out.push(if !refused.is_empty() {
+            Check::new(
+                Level::Fail,
+                label,
+                format!("{ready}; refuses the key of {}", refused.join(", ")),
+            )
+            .hint(format!(
+                "`pooltime connect --remote {url} --auth-token-file <key file> {}`",
+                refused.join(" ")
+            ))
+        } else if h.available == Some(0) {
+            Check::new(
+                Level::Warn,
+                label,
+                format!("{ready}, key accepted; used by {}", ids.join(", ")),
+            )
+            .hint("no account can serve: see `pooltime status` on the pool's machine")
+        } else {
+            Check::new(
+                Level::Ok,
+                label,
+                format!("{ready}, key accepted; used by {}", ids.join(", ")),
+            )
+        });
+    }
+    for r in &records {
+        let p = profile(r);
+        if let remote::Route::Pool(u) = remote::current_route(&p) {
+            if u == r.base_url {
+                continue;
+            }
+        }
+        out.push(
+            Check::new(
+                Level::Warn,
+                format!("profile {}", r.id),
+                format!(
+                    "recorded as using {} but its settings point elsewhere ({})",
+                    shown_url(&r.base_url),
+                    p.settings_json.display()
+                ),
+            )
+            .hint(format!(
+                "`pooltime connect --remote {} {}` or `pooltime connect --direct {}`",
+                r.base_url, r.id, r.id
+            )),
+        );
+    }
+    out
 }
 
 fn pool_service_installed(paths: &Paths) -> bool {
@@ -477,21 +637,11 @@ async fn get_within(c: &Client, path: &str) -> anyhow::Result<Value> {
     }
 }
 
-/// The rows of a `/v1/models` listing that came from Anthropic's live list. The pool does not say
-/// whether its live list was available, so they are told from the model table's stand-in rows,
-/// which carry only `id`, `object`, `created: 0` and `owned_by`: a live row has a `display_name`,
-/// a `max_input_tokens` or a non-zero `created`. Pins are compared only against live rows, so an
-/// unavailable catalog never reads as stale pins.
+/// The rows of a `/v1/models` listing that came from Anthropic's live list (see
+/// [`remote::live_rows`]). Pins are compared only against live rows, so an unavailable catalog
+/// never reads as stale pins.
 fn live_rows(rows: &[Value]) -> Vec<Value> {
-    rows.iter()
-        .filter(|r| {
-            r["owned_by"] == ANTHROPIC_OWNER
-                && (r.get("display_name").is_some()
-                    || r.get("max_input_tokens").is_some()
-                    || r["created"].as_i64().is_some_and(|c| c != 0))
-        })
-        .cloned()
-        .collect()
+    remote::live_rows(rows)
 }
 
 /// Whether connected profiles can use the pool.
@@ -1473,6 +1623,7 @@ fn retention_check(ret: &RetentionCfg) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::anthropic::ANTHROPIC_OWNER;
 
     #[test]
     fn a_machine_with_only_an_agent_is_agent_only() {
@@ -1485,6 +1636,68 @@ mod tests {
         assert!(!agent_only_by(&paths, true), "a pool service is installed");
         std::fs::create_dir_all(paths.accounts.join("acct-a")).unwrap();
         assert!(!agent_only_by(&paths, false), "an account exists");
+    }
+
+    #[test]
+    fn a_machine_whose_profiles_use_a_remote_pool_is_a_client() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        paths.ensure().unwrap();
+        assert!(!client_only_by(&paths, false), "no remote profile");
+        remote::record(
+            &paths,
+            remote::RemoteProfile {
+                id: "claude-personal".into(),
+                settings_dir: d.path().join(".claude-personal"),
+                base_url: "http://pool-host:3460".into(),
+            },
+        )
+        .unwrap();
+        assert!(client_only_by(&paths, false));
+        assert!(!client_only_by(&paths, true), "a pool service is installed");
+        std::fs::create_dir_all(paths.accounts.join("acct-a")).unwrap();
+        assert!(!client_only_by(&paths, false), "an account exists");
+    }
+
+    #[tokio::test]
+    async fn remote_checks_report_an_unreachable_pool_with_the_way_back() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&d.path().join("pt"));
+        paths.ensure().unwrap();
+        let dir = d.path().join(".claude-personal");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Nothing listens on this port any more.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let url = format!("http://127.0.0.1:{port}");
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::json!({"env": {"ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": "K"}})
+                .to_string(),
+        )
+        .unwrap();
+        remote::record(
+            &paths,
+            remote::RemoteProfile {
+                id: "claude-personal".into(),
+                settings_dir: dir,
+                base_url: url,
+            },
+        )
+        .unwrap();
+        let checks = remote_checks(&paths).await;
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert_eq!(checks[0].level, Level::Fail);
+        assert!(checks[0].detail.contains("unreachable"), "{checks:?}");
+        let hint = checks[0].hint.as_deref().unwrap();
+        assert!(
+            hint.contains("connect --local claude-personal")
+                && hint.contains("connect --direct claude-personal"),
+            "{hint}"
+        );
+        assert!(!format!("{checks:?}").contains("\"K\""));
     }
 
     #[test]

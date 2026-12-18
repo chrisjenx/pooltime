@@ -31,7 +31,7 @@ runs).
 | `health/` | display states on top of availability (`expiring`, `erroring`), alert events, desktop notifiers |
 | `routing/` | weighted account choice, in-flight reservations, sticky sessions, tuning |
 | `models/` | model table (`models.toml`), id resolution, family mappings to Codex routes |
-| `claude_code/` | Claude Code profiles: discover, connect/disconnect, guarded JSON writes, pins, snapshots, status line wrapper, MCP registration |
+| `claude_code/` | Claude Code profiles: discover, connect/disconnect, guarded JSON writes, pins, snapshots, status line wrapper, MCP registration, profiles pointed at a pool on another machine and the way back (`remote.rs`: `connect --remote/--local/--direct`) |
 | `store/` | SQLite (one writer thread): migrations, request journal, account timeline, usage history, retention |
 | `analytics/` | usage sampler, weekly burn report, runway forecast, usage attribution (a session's project) and usage by project/session |
 | `mcp/` | MCP JSON-RPC transport and the eight tools |
@@ -133,7 +133,8 @@ and asks before ([design](specs/2026-11-13-seamless-restart.md#service-install-o
 ## Data
 
 `~/.pooltime/`: `config.toml`, `models.toml`, `accounts/<name>/{account.toml,credentials.json,lock}`,
-`pooltime.db`, `logs/`, `run/{mgmt.key,mcp.key,status-cache.json,supervisor.json,profiles/}`. See
+`pooltime.db`, `logs/`, `run/{mgmt.key,mcp.key,status-cache.json,supervisor.json,profiles/,remote-profiles.json,remote-health.json}`,
+`transferred/<time>/<name>/` (accounts an `export --transfer` took out). See
 [Install](install.md#data-directory).
 
 Related: [Adding a provider](adding-a-provider.md), [`AGENTS.md`](../AGENTS.md), [parity](parity.md),

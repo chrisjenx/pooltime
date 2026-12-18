@@ -537,3 +537,291 @@ fn import_into_a_running_daemon_serves_the_accounts_at_once() {
     assert!(dst.creds("acct-a").is_some());
     assert!(dst.account_toml("acct-b").contains("nobody"));
 }
+
+#[test]
+fn a_transfer_takes_the_accounts_out_and_reclaim_puts_them_back() {
+    let src = source();
+    let out = src.file("pool.age");
+    let text = stdout_of(&src.export(&out, &["--transfer"]).success());
+    assert!(text.contains("took 2 accounts out of this pool"), "{text}");
+    assert!(text.contains("accounts reclaim"), "{text}");
+    assert!(
+        !text.contains("SECRET") && !text.contains("example.com"),
+        "{text}"
+    );
+    // Out of the pool: no account directory left, so nothing here can refresh them.
+    let acc = src.pt().join("accounts");
+    assert!(!acc.join("acct-a").exists() && !acc.join("acct-b").exists());
+    let stash = src.pt().join("transferred");
+    let stamps: Vec<_> = std::fs::read_dir(&stash).unwrap().flatten().collect();
+    assert_eq!(stamps.len(), 1);
+    assert!(stamps[0].path().join("acct-a/credentials.json").is_file());
+    assert_eq!(mode_of(&stamps[0].path()), 0o700);
+    assert_eq!(mode_of(&stash), 0o700);
+
+    // Nothing left to export.
+    src.export(&src.file("again.age"), &["--transfer"])
+        .failure()
+        .stderr(predicate::str::contains("no accounts"));
+
+    // The other machine sees a transfer.
+    let dst = Home::new();
+    let text = stdout_of(&dst.import(&out, PASSPHRASE, &[]).success());
+    assert!(text.contains("this export was a transfer"), "{text}");
+    assert!(dst.creds("acct-a").is_some());
+
+    // Undo here (the other machine never used them).
+    let text = stdout_of(&src.cli(&["accounts", "reclaim", "--dry-run"]).success());
+    assert!(text.contains("acct-a: would put back"), "{text}");
+    assert!(!acc.join("acct-a").exists(), "dry run moves nothing");
+    let text = stdout_of(&src.cli(&["accounts", "reclaim"]).success());
+    assert!(text.contains("put back 2 accounts"), "{text}");
+    assert!(text.contains("never used them"), "{text}");
+    assert_eq!(
+        src.creds("acct-a").unwrap()["refresh_token"],
+        "SECRET-REFRESH-A"
+    );
+    assert!(
+        !stash.join(stamps[0].file_name()).exists(),
+        "emptied transfer removed"
+    );
+    src.cli(&["accounts", "reclaim"])
+        .failure()
+        .stderr(predicate::str::contains("no transferred accounts"));
+}
+
+#[test]
+fn import_drops_stale_stashed_copies_and_reclaim_skips_existing() {
+    let src = source();
+    let out = src.file("pool.age");
+    src.export(&out, &["--transfer"]).success();
+    // Moving back the normal way (the other machine used them): import here.
+    let text = stdout_of(&src.import(&out, PASSPHRASE, &[]).success());
+    assert!(text.contains("removed 2 stale copies"), "{text}");
+    let left = std::fs::read_dir(src.pt().join("transferred"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0, "the emptied transfer is removed");
+    // An account already here is never overwritten by a reclaim.
+    let again = src.file("again.age");
+    src.export(&again, &["--transfer"]).success();
+    src.import(&again, PASSPHRASE, &[]).success();
+    src.export(&again, &["--transfer", "--force"]).success();
+    // Put one back by hand, then reclaim: it is skipped, the other restored.
+    let stash = std::fs::read_dir(src.pt().join("transferred"))
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
+    std::fs::rename(stash.join("acct-a"), src.pt().join("accounts/acct-a")).unwrap();
+    std::fs::create_dir_all(stash.join("acct-a")).unwrap();
+    std::fs::write(
+        stash.join("acct-a/account.toml"),
+        "id = \"acct-a\"\nprovider = \"anthropic\"\n",
+    )
+    .unwrap();
+    let text = stdout_of(&src.cli(&["accounts", "reclaim"]).success());
+    assert!(text.contains("acct-a: skipped"), "{text}");
+    assert!(text.contains("acct-b: put back"), "{text}");
+    assert!(
+        src.creds("acct-a").is_some(),
+        "the account here was left alone"
+    );
+}
+
+#[test]
+fn a_plain_export_from_a_running_pool_is_refused() {
+    let src = source();
+    src.write_config();
+    let _d = src.serve();
+    let out = src.file("pool.age");
+    src.export(&out, &[])
+        .failure()
+        .stderr(predicate::str::contains("--transfer").and(predicate::str::contains("--copy")));
+    assert!(!out.exists(), "nothing written");
+    let text = stdout_of(&src.export(&out, &["--copy"]).success());
+    assert!(text.contains("still running"), "{text}");
+    assert!(
+        src.creds("acct-a").is_some(),
+        "a copy keeps the accounts here"
+    );
+
+    // A transfer from the running pool: the daemon stops serving them.
+    std::fs::remove_file(&out).unwrap();
+    src.export(&out, &["--transfer"]).success();
+    let a = src.cli(&["accounts", "list", "--json"]).success();
+    let list: Value = serde_json::from_str(&stdout_of(&a)).unwrap();
+    assert_eq!(list.as_array().map(Vec::len), Some(0), "{list}");
+}
+
+#[test]
+fn usage_history_comes_along_on_request() {
+    let src = source();
+    src.write_config();
+    {
+        // A daemon run creates pooltime.db.
+        let _d = src.serve();
+    }
+    assert!(src.pt().join("pooltime.db").exists());
+    let out = src.file("pool.age");
+    src.export(&out, &["--with-history"]).success();
+
+    let dst = Home::new();
+    let text = stdout_of(&dst.import(&out, PASSPHRASE, &[]).success());
+    assert!(text.contains("usage history: restored"), "{text}");
+    let db = dst.pt().join("pooltime.db");
+    assert_eq!(mode_of(&db), 0o600);
+    assert!(std::fs::read(&db)
+        .unwrap()
+        .starts_with(b"SQLite format 3\0"));
+    // Again: this machine's history is kept without --replace.
+    let text = stdout_of(&dst.import(&out, PASSPHRASE, &[]).success());
+    assert!(text.contains("usage history: kept"), "{text}");
+    // And the restored database serves.
+    dst.write_config();
+    let _d = dst.serve();
+}
+
+/// The pool-move switch end to end: a "host" pooltime on a test port, a "laptop" home whose
+/// profile is pointed at it (`connect --remote`), checked (`doctor`), and taken back to its own
+/// login (`connect --direct`).
+#[test]
+fn a_profile_moves_to_a_remote_pool_and_back_to_its_own_login() {
+    let host = Home::new();
+    std::fs::write(
+        host.pt().join("config.toml"),
+        format!(
+            "port = {}\nproxy_key = \"HOST-KEY\"\n\n[anthropic]\napi_base = \"{DEAD_UPSTREAM}\"\n\
+             token_url = \"{DEAD_UPSTREAM}/v1/oauth/token\"\nusage_refresh = false\n",
+            host.port
+        ),
+    )
+    .unwrap();
+    let served = host.serve();
+    let url = format!("http://127.0.0.1:{}", host.port);
+
+    let laptop = Home::new();
+    let prof = laptop.dir.path().join(".claude-personal");
+    std::fs::create_dir_all(&prof).unwrap();
+    let original = r#"{"theme":"dark","env":{"MY_VAR":"1"}}"#;
+    std::fs::write(prof.join("settings.json"), original).unwrap();
+    let settings = || -> Value {
+        serde_json::from_slice(&std::fs::read(prof.join("settings.json")).unwrap()).unwrap()
+    };
+    let key = |k: &str| {
+        let p = laptop.file(&format!("key-{}", k.len()));
+        std::fs::write(&p, format!("{k}\n")).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+
+    // A dry run checks and changes nothing.
+    let right = key("HOST-KEY");
+    let text = stdout_of(
+        &laptop
+            .cli(&[
+                "connect",
+                "--remote",
+                &url,
+                "--auth-token-file",
+                &right,
+                "--dry-run",
+                "claude-personal",
+            ])
+            .success(),
+    );
+    assert!(text.contains("would point claude-personal"), "{text}");
+    assert!(text.contains("accepted"), "{text}");
+    assert_eq!(settings(), serde_json::from_str::<Value>(original).unwrap());
+
+    // A wrong key is refused before anything is written.
+    let wrong = key("WRONG");
+    laptop
+        .cli(&[
+            "connect",
+            "--remote",
+            &url,
+            "--auth-token-file",
+            &wrong,
+            "claude-personal",
+        ])
+        .failure()
+        .stderr(predicate::str::contains("refuses the key"));
+    assert_eq!(settings(), serde_json::from_str::<Value>(original).unwrap());
+
+    let text = stdout_of(
+        &laptop
+            .cli(&[
+                "connect",
+                "--remote",
+                &url,
+                "--auth-token-file",
+                &right,
+                "claude-personal",
+            ])
+            .success(),
+    );
+    assert!(
+        !text.contains("HOST-KEY"),
+        "the key is never printed: {text}"
+    );
+    let s = settings();
+    assert_eq!(s["env"]["ANTHROPIC_BASE_URL"], url.as_str());
+    assert_eq!(s["env"]["ANTHROPIC_AUTH_TOKEN"], "HOST-KEY");
+    assert_eq!(s["env"]["MY_VAR"], "1");
+
+    // Re-pointing with the key the profile already sends needs no key file.
+    laptop
+        .cli(&["connect", "--remote", &url, "claude-personal"])
+        .success();
+
+    let out = laptop
+        .command(&["doctor", "--no-version-check"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("uses a pool on another machine"), "{text}");
+    assert!(
+        text.contains("key accepted; used by claude-personal"),
+        "{text}"
+    );
+    assert!(!text.contains("HOST-KEY"), "{text}");
+
+    // The host goes away: doctor says so, with the way back.
+    drop(served);
+    let out = laptop
+        .command(&["doctor", "--no-version-check"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("unreachable"), "{text}");
+    assert!(text.contains("connect --direct claude-personal"), "{text}");
+    // Switching to an unreachable pool is refused.
+    laptop
+        .cli(&["connect", "--remote", &url, "claude-personal"])
+        .failure();
+
+    // Break glass: back to the profile's own login, exactly as it was.
+    let text = stdout_of(
+        &laptop
+            .cli(&["connect", "--direct", "claude-personal"])
+            .success(),
+    );
+    assert!(text.contains("own login"), "{text}");
+    assert_eq!(settings(), serde_json::from_str::<Value>(original).unwrap());
+    assert!(!laptop.pt().join("run/remote-profiles.json").exists());
+
+    // No pool here: --local says so instead of writing anything.
+    let a = laptop
+        .cli(&["connect", "--local", "--dry-run", "claude-personal"])
+        .failure();
+    assert!(
+        stdout_of(&a).contains("does NOT answer"),
+        "{}",
+        stdout_of(&a)
+    );
+    laptop
+        .cli(&["connect", "--local", "claude-personal"])
+        .failure();
+    assert_eq!(settings(), serde_json::from_str::<Value>(original).unwrap());
+}

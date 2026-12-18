@@ -8,6 +8,7 @@ mod fable_cache;
 pub mod mcp;
 mod pins;
 mod profile;
+pub mod remote;
 mod safe_write;
 mod scrub;
 mod settings_env;

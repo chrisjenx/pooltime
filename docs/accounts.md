@@ -106,11 +106,10 @@ again. (Not to be confused with `pooltime import bro`, which migrates from bro-c
 > your subscriptions. Pick a strong passphrase, move the file over a channel you trust, and
 > delete it (on both machines) once it is imported.
 
-On the old machine:
+On the old machine, move the accounts out of its pool into the file:
 
 ```sh
-pooltime service uninstall                 # stop the pool first (see below)
-pooltime accounts export ~/pool.age        # asks for a passphrase twice (no echo)
+pooltime accounts export ~/pool.age --transfer --with-history   # asks for a passphrase twice (no echo)
 ```
 
 On the new machine (with or without pooltime running):
@@ -121,12 +120,33 @@ rm ~/pool.age
 pooltime connect --all                     # point this machine's Claude Code profiles at it
 ```
 
-**Stop the old pool for good.** Refresh tokens rotate: when one machine refreshes an account's
-sign-in, the copy on the other machine stops working (and the other way round), so two pools
-sharing accounts log each other out. Stop the old pool before exporting (`pooltime service
-uninstall`, or Ctrl-C a foreground `pooltime serve`) so the exported sign-ins are the newest,
-and do not start it again; or remove the accounts there with `pooltime accounts remove <name>`
-after the import. Export prints this reminder too.
+**Never two live pools with the same accounts.** Refresh tokens rotate: when one machine refreshes
+an account's sign-in, the copy on the other machine stops working (and the other way round), so
+two pools sharing accounts log each other out. And a running pool refreshes even when idle (its
+usage check and expiry probe use the sign-in). So:
+
+- `--transfer` takes every account out of the old pool *while* it writes the file: it waits for any
+  refresh in flight, exports, then moves each account to `~/.pooltime/transferred/<time>/`, where
+  nothing refreshes it. The old pool keeps running with no accounts (profiles still connected to it
+  get errors: point them at the new pool first, see
+  [Profiles](profiles.md#switch-between-pools)). The export and the move happen under the
+  accounts' refresh locks, so the file always has the newest sign-ins.
+- While the old pool runs, a plain export is refused: pass `--transfer`, or `--copy` for a backup
+  you will not import while this pool runs. With the pool stopped (`pooltime service uninstall`, or
+  Ctrl-C a foreground `pooltime serve`), a plain export works as before; then do not start it again,
+  or remove the accounts there with `pooltime accounts remove <name>` after the import.
+
+**Undo a transfer** (only while the new machine has not used the accounts):
+
+```sh
+pooltime accounts reclaim --dry-run        # what would come back
+pooltime accounts reclaim                  # the newest transfer (--from NAME for another)
+```
+
+Once the new machine has served or refreshed an account, the copy kept by the old machine is
+logged out (it shows `needs login` after a reclaim). Move the pool back the normal way instead:
+`pooltime accounts export --transfer` on the new machine, `pooltime accounts import` on the old one
+(which also deletes the stale copies kept under `transferred/`).
 
 What moves and what does not:
 
@@ -134,8 +154,9 @@ What moves and what does not:
 |---|---|
 | every account's `account.toml` and `credentials.json` | `config.toml`'s `[[profiles]]` (Claude Code profile paths on the old machine): run `pooltime connect` on the new one |
 | routing priority, weight, temporary weights, expected identity | `run/` (pid, management key: generated anew) |
-| `config.toml` (port, tuning, proxy key, timeouts, retention, alerts) | `logs/` and `pooltime.db` (journal, usage history, rate-limit and error state: rebuilt as the pool runs) |
-| `models.toml` (model mappings) | |
+| `config.toml` (port, tuning, proxy key, timeouts, retention, alerts) | `logs/` |
+| `models.toml` (model mappings) | `pooltime.db` (journal, usage history, rate-limit and error state) unless `--with-history` |
+| with `--with-history`: `pooltime.db`, as a consistent copy taken while the pool runs | |
 
 Import:
 
@@ -155,6 +176,11 @@ Import:
 - checks everything (the file, every account, `config.toml`, `models.toml`) before the first
   write. If one account fails to import, the others still do, a replaced account is put back as
   it was, and the command exits non-zero;
+- restores the usage history (`--with-history` exports) only where pooltime is not running, and
+  keeps this machine's `pooltime.db` unless `--replace`. With pooltime running it says so and
+  imports the rest; stop it and import again with `--replace` for the history;
+- says when the file was a transfer, and deletes stale copies of the imported accounts that this
+  machine kept from an earlier transfer of its own;
 - works whether or not the daemon runs. A running daemon picks the accounts up at once (they are
   created through its management API, like `accounts add`); restart it (`pooltime service
   restart`) if `config.toml` or `models.toml` were restored. If a pooltime from another
