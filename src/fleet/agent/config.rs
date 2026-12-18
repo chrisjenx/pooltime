@@ -73,6 +73,10 @@ pub struct AgentConfig {
     /// Port tunnels to this machine's loopback dev servers.
     #[serde(default, skip_serializing_if = "TunnelConfig::is_default")]
     pub tunnel: TunnelConfig,
+    /// `[colors]`: folder (`~` allowed) → the colour a new session in it, or anywhere under it,
+    /// gets (`/color`'s names); the deepest folder wins. See [`super::colors`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub colors: BTreeMap<String, String>,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
@@ -236,6 +240,7 @@ impl AgentConfig {
             uploads: UploadsConfig::default(),
             profile_labels: BTreeMap::new(),
             tunnel: TunnelConfig::default(),
+            colors: BTreeMap::new(),
             report_every: default_report_every(),
         }
     }
@@ -432,6 +437,7 @@ mod tests {
         c.custom_probe = Some(vec!["probe".into(), "-q".into()]);
         c.share_hidden = vec!["~/.mytool".into(), "/home/u/.other".into()];
         c.cleanup.worktree_idle_hours = 48;
+        c.colors.insert("/r/app".into(), "green".into());
         c.cleanup.caches.push(CacheConfig {
             path: "/c/cache".into(),
             max_gb: 20.0,
@@ -608,6 +614,7 @@ mod tests {
             "profile_labels",
             "gateway_url",
             "share_hidden",
+            "colors",
         ] {
             assert!(!text.contains(k), "{k} in {text}");
         }

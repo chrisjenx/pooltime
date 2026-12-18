@@ -53,8 +53,8 @@ pub enum AgentCmd {
         /// A repo sessions can be dispatched to (repeatable); replaces the list.
         #[arg(long = "repo", value_name = "NAME=PATH", value_parser = parse_repo)]
         repos: Vec<(String, String)>,
-        /// A folder whose subfolders (git repos or not) are offered too (repeatable); replaces the list. Only
-        /// `--repo` repos are cleaned up automatically.
+        /// A folder whose subfolders are offered too, git repos or not; hidden ones aren't
+        /// (repeatable; replaces the list). Only `--repo` repos are cleaned up automatically.
         #[arg(long = "repo-root", value_name = "DIR")]
         repo_roots: Vec<String>,
         /// Command whose stdout is one number (lower = more room), used for placement; one quoted
@@ -72,6 +72,13 @@ pub enum AgentCmd {
         /// (`.ssh`, `.config`, `.claude*`, …) are refused.
         #[arg(long = "share-hidden", value_name = "DIR")]
         share_hidden: Vec<String>,
+        /// The colour new sessions in a folder (or anywhere under it, git worktrees included)
+        /// get when they have none, e.g. `--project-color ~/git/example-app=green`: red, blue,
+        /// green, yellow, purple, orange, pink or cyan, as `/color` takes them. The deepest
+        /// folder wins; a colour a session already has, or that its user reset, is left alone.
+        /// Repeatable; replaces the list. `""` clears it.
+        #[arg(long = "project-color", value_name = "DIR=COLOR")]
+        project_colors: Vec<String>,
     },
     /// Remove merged, clean, pushed worktrees idle past `[cleanup] worktree_idle_hours` and trim
     /// configured caches over their cap, once, now.
@@ -256,6 +263,36 @@ fn set_share_hidden(
     Ok(())
 }
 
+/// Colour sessions by folder: `DIR=COLOR` entries (replacing the list; a single `""` clears
+/// it), each folder `~`-expanded and resolved and each colour checked. Refused, leaving `cfg` as
+/// it was, when one is not valid.
+fn set_project_colors(cfg: &mut AgentConfig, entries: Vec<String>) -> anyhow::Result<()> {
+    if entries.len() == 1 && entries[0].is_empty() {
+        cfg.colors.clear();
+        return Ok(());
+    }
+    let mut colors = std::collections::BTreeMap::new();
+    for e in entries {
+        let (dir, color) = agent::colors::parse_project_color(&e)?;
+        colors.insert(dir, color.to_owned());
+    }
+    cfg.colors = colors;
+    Ok(())
+}
+
+/// One line saying which folders colour their sessions.
+fn describe_project_colors(cfg: &AgentConfig) -> String {
+    if cfg.colors.is_empty() {
+        return "no default session colours".into();
+    }
+    let pairs: Vec<String> = cfg
+        .colors
+        .iter()
+        .map(|(d, c)| format!("{d} = {c}"))
+        .collect();
+    format!("default session colours: {}", pairs.join(", "))
+}
+
 /// Run each profile's `claude` once to check it lists from its own folder
 /// ([`agent::profiles::ProfileSet::verify`]); the agent makes the same check when it starts.
 async fn verify_profiles(cfg: &AgentConfig) -> anyhow::Result<()> {
@@ -276,6 +313,16 @@ fn describe_share_hidden(cfg: &AgentConfig) -> String {
         .map(|d| d.display().to_string())
         .collect();
     format!("sharing hidden folders: {}", dirs.join(", "))
+}
+
+/// What to do after a join: add repos when there are none yet (a first join), else start (or
+/// restart) the agent.
+fn join_next_step(cfg: &AgentConfig) -> &'static str {
+    if cfg.repos.is_empty() && cfg.repo_roots.is_empty() {
+        "next: pooltime agent set --repo NAME=PATH ..., then pooltime agent run"
+    } else {
+        "next: pooltime agent run (or restart the agent service)"
+    }
 }
 
 fn split_command(s: &str) -> Vec<String> {
@@ -319,7 +366,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 cfg.save(&dir)?;
                 println!("sharing Claude files via {}", cfg.share.dir.display());
             }
-            println!("next: pooltime agent set --repo NAME=PATH ..., then pooltime agent run");
+            println!("{}", join_next_step(&cfg));
             Ok(0)
         }
         AgentCmd::Share {
@@ -404,6 +451,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             probe,
             profiles,
             share_hidden,
+            project_colors,
         } => {
             let mut cfg = AgentConfig::load(&dir)?;
             if let Some(c) = claude {
@@ -442,6 +490,10 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 }
                 verify_profiles(&cfg).await?;
             }
+            let coloring = !project_colors.is_empty();
+            if coloring {
+                set_project_colors(&mut cfg, project_colors)?;
+            }
             let sharing = !share_hidden.is_empty();
             if sharing {
                 let home = crate::config::home_dir().context("HOME is not set")?;
@@ -451,6 +503,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             println!("saved {}", AgentConfig::path(&dir).display());
             if sharing {
                 println!("{}", describe_share_hidden(&cfg));
+            }
+            if coloring {
+                println!("{}", describe_project_colors(&cfg));
             }
             Ok(0)
         }
@@ -560,6 +615,8 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             let config_dir = claude_config_dir
                 .unwrap_or_else(|| resolve_config_dir(None, |k| std::env::var(k).ok()));
             let changed = agent::setup_claude_env(&config_dir, &base_url, token)?;
+            // So the agent counts a profile using this pool as pooled.
+            agent::profiles::record_setup_endpoint(&paths.fleet_dir(), &base_url)?;
             let verb = if changed { "updated" } else { "already set in" };
             println!("{verb} {}", config_dir.join("settings.json").display());
             Ok(0)
@@ -568,11 +625,14 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
 }
 
 fn init_logging() {
+    use std::io::IsTerminal;
+    // A service's log is a file: no colour codes in it.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env(crate::logging::LOG_ENV)
                 .unwrap_or_else(|_| "info".into()),
         )
+        .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr)
         .try_init();
 }
@@ -598,6 +658,51 @@ mod tests {
 
     fn cfg() -> AgentConfig {
         AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into())
+    }
+
+    #[test]
+    fn project_colors_set_replace_clear_and_refuse_bad_colours() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("example-app");
+        std::fs::create_dir_all(&app).unwrap();
+        let real = app.canonicalize().unwrap().to_string_lossy().into_owned();
+        let mut c = cfg();
+        set_project_colors(
+            &mut c,
+            vec![format!("{}=Green", app.display()), "/x/other=red".into()],
+        )
+        .unwrap();
+        assert_eq!(c.colors.get(&real).map(String::as_str), Some("green"));
+        assert_eq!(c.colors.get("/x/other").map(String::as_str), Some("red"));
+        assert_eq!(c.colors.len(), 2);
+        // Refused, and nothing changed.
+        for bad in ["/x/a=mauve", "/x/a=", "/x/a", "=red", ""] {
+            let err = set_project_colors(&mut c, vec!["/x/b=blue".into(), bad.into()]);
+            assert!(err.is_err(), "{bad} accepted");
+            assert_eq!(c.colors.len(), 2);
+        }
+        // Replaced, then cleared.
+        set_project_colors(&mut c, vec!["/x/b=blue".into()]).unwrap();
+        assert_eq!(
+            describe_project_colors(&c),
+            "default session colours: /x/b = blue"
+        );
+        set_project_colors(&mut c, vec![String::new()]).unwrap();
+        assert!(c.colors.is_empty());
+    }
+
+    #[test]
+    fn a_rejoin_with_repos_does_not_ask_for_them_again() {
+        let mut c = cfg();
+        assert!(join_next_step(&c).contains("agent set --repo"));
+        c.repos.insert("app".into(), "/Users/me/git/app".into());
+        assert_eq!(
+            join_next_step(&c),
+            "next: pooltime agent run (or restart the agent service)"
+        );
+        let mut c = cfg();
+        c.repo_roots = vec!["~/git".into()];
+        assert!(!join_next_step(&c).contains("--repo"));
     }
 
     #[test]

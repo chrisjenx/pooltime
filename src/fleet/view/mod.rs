@@ -576,6 +576,24 @@ fn ui_loop(
                     Ok("dismissed".to_owned())
                 });
             }
+            Action::AssistantConfirm(id) => {
+                let c = client.clone();
+                spawn_assistant(&rt, &tx, "confirm", move || async move {
+                    let v = c.assistant_confirm(id).await?;
+                    Ok(if v["kind"] == "would_reply" {
+                        "noted: it would have been right".to_owned()
+                    } else {
+                        "kept".to_owned()
+                    })
+                });
+            }
+            Action::AssistantDismissSuggestion { profile, project } => {
+                let c = client.clone();
+                spawn_assistant(&rt, &tx, "dismiss the suggestion", move || async move {
+                    c.assistant_dismiss_suggestion(&profile, &project).await?;
+                    Ok("suggestion dismissed".to_owned())
+                });
+            }
             Action::AssistantUndo(id) => {
                 let c = client.clone();
                 spawn_assistant(&rt, &tx, "undo", move || async move {

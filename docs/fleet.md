@@ -80,7 +80,7 @@ directly, so the server need not be running:
 pooltime server add-machine mini-1
 pooltime server add-view laptop
 pooltime server add-view me-admin --admin
-pooltime server tokens            # every token and pending join code
+pooltime server tokens            # live tokens and pending join codes (--all: revoked too)
 pooltime server revoke mini-1     # takes its tokens away at once; --role machine|view|admin for one
 pooltime server push-test phone   # a test push to the view's phones (see Push notifications)
 ```
@@ -139,13 +139,14 @@ files (see [Shared Claude files](#shared-claude-files)).
 | Flag | Meaning |
 |---|---|
 | `--repo NAME=PATH` | a repo sessions can start in (repeatable; replaces the list). Only these repos are cleaned up automatically |
-| `--repo-root DIR` | a folder whose git repos (each child with a `.git`) are offered too (repeatable; replaces the list) |
+| `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos are cleaned up automatically |
 | `--ssh [USER@]HOST` | how a view on another machine reaches this one to open a session. Without it, other machines can list this machine's sessions but not open them |
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
 | `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
 | `--share-hidden DIR` | a hidden folder directly in your home, e.g. `~/.mytool`, whose files a session's references open as if it weren't hidden (repeatable; replaces the list; `""` clears it). See [Files a session names](#files-from-remote-sessions). Credentials and settings folders are refused |
+| `--project-color DIR=COLOR` | the colour new sessions in a folder, or anywhere under it, get: red, blue, green, yellow, purple, orange, pink or cyan (repeatable; replaces the list; `""` clears it). See [Default colours by folder](#default-colours-by-folder) |
 
 `pooltime agent run` runs in the foreground. It reports every 2 seconds when something changed,
 takes commands from the server, and never exits on server errors (it retries with backoff). To run it
@@ -195,8 +196,8 @@ started with, else `~/.claude`. A profile's id is its folder's name without the 
   the profile and start the session in the default one). Every other command (reply, stop, pin, rename, rewind, transcript, files) acts in
   the profile of the session it names.
 - The report lists each profile with its label, whether it is missing, whether it is pooled (its
-  `settings.json` `env.ANTHROPIC_BASE_URL` is this machine's pool or the fleet's inference gateway
-  recorded at join; only that key is read), its Claude Code version and its commands and skills.
+  `settings.json` `env.ANTHROPIC_BASE_URL` is this machine's pool, the fleet's inference gateway
+  recorded at join, or a pool `pooltime agent setup` pointed a profile at; only that key is read), its Claude Code version and its commands and skills.
 - A configured folder that isn't there is reported missing; its sessions leave the list and the
   other profiles carry on.
 - `--claude "CMD"`: an `env CLAUDE_CONFIG_DIR=… claude` prefix is rewritten per profile. A wrapper
@@ -285,6 +286,8 @@ This writes `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` into the `env` block
 `settings.json` (the config dir from `--claude-config-dir`, else `CLAUDE_CONFIG_DIR`, else
 `~/.claude`). The token file holds the pool's proxy key (`proxy_key` in `config.toml`); it is never
 printed. Background sessions read the gateway only from this `env` block, not from your shell.
+The base URL (never the token) is also remembered in `~/.pooltime/fleet/setup-endpoints.json`, so
+the agent reports a profile using it as pooled; restart a running agent to pick it up.
 
 Other `agent.toml` settings have no flag yet; edit the file:
 
@@ -543,7 +546,39 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
 - Any other `@word` stays in the prompt.
 
 `Ctrl+O` sets a machine for every new session until you change it; an `@machine` in the prompt wins
-over it. The session is selected in the list once its machine reports it.
+over it. A session whose repo that machine doesn't have is placed automatically instead, on a
+machine that has it (the hint line says `any machine (laptop lacks the repo)`). When the machine a
+session would go to doesn't serve the profile the view shows, the hint line says so in amber
+before you press `Enter`. The session is selected in the list once its machine reports it.
+
+### Default colours by folder
+
+Claude Code colours a session with `/color NAME`, and agent view tints its name with it. The agent can
+give every session in a project folder a colour of its own, without anyone typing `/color`:
+
+```sh
+pooltime agent set --project-color ~/git/example-app=green --project-color ~/git/example-tool=blue
+```
+
+That is `[colors]` in `agent.toml` (folders `~`-expanded and resolved):
+
+```toml
+[colors]
+"/Users/me/git/example-app" = "green"
+"/Users/me/git/example-tool" = "blue"
+```
+
+- A session matches when its working folder or project folder is the folder or anywhere under it,
+  so git worktrees inside the repo (`.claude/worktrees/x`) match too. Folders are compared whole:
+  `example-app-2` is not under `example-app`. The deepest matching folder wins.
+- The colour is set once, the first time the agent sees a session without one, in every profile the
+  agent serves (each in its own settings folder). It is stored where `/color` stores it (`color` in
+  the session's `jobs/<id>/state.json`), so agent view, the session's prompt bar and pooltime's own
+  views all show it.
+- A colour a session already has is never replaced, and a session whose colour you reset
+  (`/color default`) is not coloured again: the agent remembers which sessions it has handled in
+  `fleet/session-colors.json` (the newest 5,000).
+- A running agent picks up changed folders when it restarts.
 
 ### Quick reply, pins, order, removal
 
@@ -974,9 +1009,9 @@ daily_judge_cap = 30
 | `default_level` | `"watch"` | level of every project and session that has no setting of its own |
 | `default_care` | `"normal"` | care of every project and session that has no setting of its own |
 | `grace` | `"90s"` | how long a stall lasts before the assistant looks at it |
-| `owner_quiet` | `"10m"` | how long you must have been quiet in a session before the assistant replies in it |
+| `owner_quiet` | `"10m"` | how long you must have been quiet in a session before the assistant replies in it (its own replies are not you typing) |
 | `allowance` | `0.15` | share of the pool's 7-day usage the assistant may spend (pooled profile) |
-| `daily_judge_cap` | `100` | judge and compare runs per profile per day |
+| `daily_judge_cap` | `100` | judge and compare runs per profile per day (UTC; the count survives a server restart). A stall that comes while the budget is used up is held for you with "couldn't judge", and judged once the budget returns |
 | `routine_model` | `"sonnet"` | model for routine stalls; care `strict` uses the profile's default model instead |
 | `judge_timeout` | `"10m"` | longest a judge run may take |
 | `buried_scan_every` | `"5m"` | how often it rescans for stalls buried under later output |
@@ -997,7 +1032,7 @@ one project at a time:
 2. When those suggestions look right, raise it to `safe`: low-risk steps go out on their own, the rest
    is held for you with its suggested answer ready.
 3. Projects with a good track record go to `autopilot` (the Assistant mode suggests "move to
-   autopilot?" when the figures argue for it).
+   autopilot?" when the figures argue for it; see [Figures and suggestions](#figures-and-suggestions)).
 
 Give a customer-facing project care `strict`, infrastructure and hobby projects `relaxed`. Agents
 need no change beyond being up to date: an agent that answers the assistant's judge runs reports the
@@ -1020,6 +1055,20 @@ reversible and private; finish loose ends on its own branch; "continue" after a 
 only when a standing rule answers it word for word. Never at `safe`: merges to a shared branch, releases,
 deploys, anything that leaves the machine or the repo.
 
+On top of the judge's own answer, a fixed **keyword screen** reads the session's question, the
+judge's question and the reply. If any of them has one of these words (whole words, any case,
+simple endings such as "merged", "keys", "deployment", "migration" or "publication"), the reply
+is held with the reason "keyword screen: WORD": merge, release, tag, deploy, publish, public,
+force-push, push --force, push -f, delete, drop, rm -rf, rm -fr, rm -r, purge, migrate, pay,
+paid, purchase, invoice, price, email, message, slack, tweet, post, secret, token, password,
+credential, key. At `safe` it always holds, whatever the rules say. At `autopilot` it holds too,
+unless the care is `relaxed` and the judge cited one of your standing rules for the reply, and
+your rules file for that profile has a standing rule to cite (a list item outside `## Always
+ask`; a new profile's starting file has none, so nothing gets past the screen there until you
+add one); `shadow` files what autopilot would have done. It over-holds on purpose (a
+"commit message" is held): a held item only means you are asked. Like the hard limits it is code,
+not rules.
+
 A session's level is its own setting, else its project's, else `default_level`; then capped by its profile's
 `max_level`. The global Pause caps everything at `shadow`.
 
@@ -1039,6 +1088,53 @@ phase; for now, care sets only how sure the assistant must be and which model ju
 Care also picks the judge model: `strict` uses the profile's default (strongest) model, `normal` and
 `relaxed` use `routine_model`. Hard limits (money, going public, contacting people, secrets, destructive
 actions, physical or console steps, risky deploys) are held at every level and care.
+
+### Needs you and To check
+
+**Needs you** counts sessions, not items: a session waiting on you is one, however many times
+it was looked at. Each session has at most one open item about its stall, the newest; a new
+stall replaces what was held or would have been said for the earlier one. A shadow "I would
+have said ..." item needs you while the session still stands at that stall, whether fleet state
+shows it stalled or it finished on an offer; it closes by itself ("resolved without you") once
+the session moves on: it goes back to work, finishes with nothing left of that stall, or stalls
+again on something else.
+
+**To check** lists what is for when you have a minute: loose ends that ask nothing (a finished
+session with a PR up for review), guesses the assistant sent that you have not kept yet, and any
+other open item of a session that has more than one (the one in Needs you is a held item before
+a would-hold before a would-reply, the newest of its kind). Loose ends whose text does ask you something
+still need you. Nothing in To check pushes a notification.
+
+### Figures and suggestions
+
+Each project's track record is counted per profile, over the last 14 days but only since the
+project's level was last set (figures from another level never argue for this one; changing only
+the care keeps them):
+
+- **Shadow**: whether each "I would have said ..." matched what you then said. It is compared
+  when you answer from the item (`enter`/`r` in the view) and also when you reply to the
+  session any other way through the fleet (the session view's reply, the phone app) while the
+  session still stands at that stall: the same compare, on the session's own machine and
+  profile, within the budget; for a profile that keeps no text, the text is used in memory
+  only. You can also mark a shadow reply right or wrong yourself with `k` / `w` (no model
+  run); a compare never overrides your own mark. A compare also says what kind of decision
+  your answer made; a newer agent always says it.
+- **Sent** (at `safe` and `autopilot`): **kept** only when you confirm it (`k`), **undone**
+  (`u`), **marked wrong** (`w`), or else **unreviewed**. Leaving a reply alone no longer counts
+  as keeping it.
+
+What the Assistant mode suggests:
+
+| From | To | When |
+|---|---|---|
+| `shadow` | `safe` | at least 15 shadow replies that `safe` itself would have sent (at the project's care, keyword screen included), at least 90 % of them matched by an answer known not to be an always-ask type (money, going public, contacting people, ...), none at all (matched or not) where your answer was of an always-ask type, and nothing undone or marked wrong |
+| `safe` | `autopilot` | at least 15 sent replies you kept, and nothing undone or marked wrong; unreviewed replies never count |
+| `safe` / `autopilot` | one level down | any reply undone or marked wrong |
+
+A suggestion is logged in the activity feed once. `x` on its project dismisses it (or `POST
+/fleet/v1/assistant/projects/suggestion/dismiss`): it is shown and logged again only when its
+figures change materially (15 more decisions for a raise, one more undo or wrong reply for a
+lowering).
 
 ### Profiles are separate tenants
 
@@ -1083,7 +1179,8 @@ than one is shown, and `p` still switches the profile. Bare letters are commands
 | `t` | take the session over, or hand it back |
 | `l` / `L` | step the level of the project (of the item's project), or with `L` of the item's own session: off, watch, shadow, safe, autopilot, then off again. It steps from the level you stored (a level above the profile's cap is shown capped, "autopilot (capped at safe)") and wraps at the cap |
 | `c` | step the care of the project: strict, normal, relaxed |
-| `x` / `u` / `w` | dismiss an item / undo a reply it sent / say "that was wrong" (with an optional note) |
+| `x` / `u` / `w` | dismiss an item (on a project: its level suggestion) / undo a reply it sent / say "that was wrong" (with an optional note), also of a shadow reply |
+| `k` | keep a reply it sent (only kept replies count toward `autopilot`), or say a shadow reply would have been right |
 | `enter` on the Handled line | open or close the handled items |
 | `enter` on an item | open its card (below) |
 | `P` | pause or resume the assistant (nothing is sent while paused) |
@@ -1096,7 +1193,8 @@ question with its numbered suggested answers; "If you don't answer" and "Why it 
 would have said" for a shadow reply; and the session's last few activity lines with the ask marked `▸`. The
 bottom input is its reply line. `1`-`9` fill the line with that answer without sending it, `enter` sends
 what is on it (a 409 asks `y`/`n`/`esc` as in the list), `o` opens the session, `t` takes it over or hands it
-back, and `u` / `w` appear for a reply the assistant sent at `safe` or `autopilot`. `r` starts a reply that
+back, `k` / `u` / `w` appear for a reply the assistant sent at `safe` or `autopilot`, and `k` / `w`
+for a shadow reply. `r` starts a reply that
 begins with a command key. `esc` clears a typed reply first, and the next `esc` goes back to the list with
 the cursor where it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card on a short terminal (the reply line stays put). If the server refuses a reply, the words come back on the line. A profile that keeps no text shows "(text isn't kept for this profile)" in place of
 what it doesn't have (the live question, when the session still shows it).
@@ -1394,9 +1492,12 @@ A running agent picks the setting up within a few seconds.
 
 Repos without a GitHub origin take no part in memory or repo-file sharing.
 
-**Kept per machine:** `env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY`
-and `apiKeyHelper` never go into the share; each machine keeps its own values in its
-`settings.json`.
+**Kept per machine:** credentials and endpoints (`env.ANTHROPIC_BASE_URL`,
+`env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY`, `env.ANTHROPIC_CUSTOM_HEADERS`,
+`env.CLAUDE_CODE_OAUTH_TOKEN`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
+`otelHeadersHelper`) never go into the share; each machine keeps its own values in its
+`settings.json`. `[share] machine_keys` in `agent.toml` adds more keys to that list; it can never
+remove these.
 
 **Home paths:** in shared copies the home directory (`/Users/me`, `/home/me`) is replaced by a
 marker and filled back in on each machine, so paths fit every machine.

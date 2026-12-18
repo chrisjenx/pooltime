@@ -686,13 +686,24 @@ async fn session_action(
             .max(crate::fleet::claude::rewind::ANSWER_WAIT),
         _ => state.settings.command_wait,
     };
-    if let (Command::Reply { .. }, Some(a)) = (&command, &state.assistant) {
+    let mut pending = None;
+    if let (Command::Reply { text, .. }, Some(a)) = (&command, &state.assistant) {
         // The owner answers from a view: the assistant keeps quiet in this session for a while.
         // Marked before sending, so the assistant's own check before a send sees a reply still
         // in flight; a failed send only holds it back for a while.
         a.owner_replied(&session_id, crate::util::now_ms());
+        // A would-reply this answers is resolved and compared once the reply is taken.
+        pending = assistant::before_owner_reply(&state, a, &session_id)
+            .await
+            .map(|p| (a.clone(), p, text.clone()));
     }
-    run_command_for(&state, machine, command, wait).await
+    let out = run_command_for(&state, machine, command, wait).await;
+    if let (Some((a, p, text)), Ok(Json(o))) = (pending, &out) {
+        if o.result.ok {
+            assistant::after_owner_reply(&state, &a, p, text);
+        }
+    }
+    out
 }
 
 /// Calls an admin may make on the pool this server runs in: its status and usage, signing

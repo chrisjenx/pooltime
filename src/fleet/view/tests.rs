@@ -964,6 +964,44 @@ fn dispatch_carries_the_filters_profile() {
 }
 
 #[test]
+fn a_machine_that_does_not_serve_the_profile_is_flagged_before_enter() {
+    let now = Instant::now();
+    let mut a = profiled_app(only("claude-work"));
+    let mut snap = a.snap.clone();
+    snap.machines[1].capabilities = vec![capability::PROFILES.into()];
+    snap.machines[1].profiles = vec![ProfileInfo {
+        id: "default".into(),
+        label: "Default".into(),
+        default: true,
+        ..ProfileInfo::default()
+    }];
+    a.set_snapshot(snap);
+    let typed = |a: &mut App, text: &str| {
+        a.input.clear();
+        for c in text.chars() {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
+        }
+    };
+    typed(&mut a, "fix it @mini-1");
+    let w = a.placement_warning().unwrap();
+    assert!(w.contains("mini-1 doesn't serve profile Work"), "{w}");
+    let shown = screen(&a, 140, 30);
+    assert!(
+        shown.contains("mini-1 doesn't serve profile Work"),
+        "{shown}"
+    );
+    // A machine serving it, or All profiles (the machine's default): nothing to say.
+    typed(&mut a, "fix it @laptop");
+    assert_eq!(a.placement_warning(), None);
+    let shown = screen(&a, 140, 30);
+    assert!(shown.contains("enter to create"), "{shown}");
+    let mut all = profiled_app(ProfileFilter::All);
+    all.set_snapshot(a.snap.clone());
+    typed(&mut all, "fix it @mini-1");
+    assert_eq!(all.placement_warning(), None);
+}
+
+#[test]
 fn an_old_server_never_gets_a_dispatch_profile() {
     let now = Instant::now();
     let mut a = profiled_app(only("claude-work"));
@@ -2942,17 +2980,11 @@ mod assistant {
                 "still on the card"
             );
         }
-        // Not sent (a held item, a shadow reply) or not at a sending level: neither offered,
-        // and the letters are just text.
+        // Not sent (a held item) or not at a sending level: neither offered, and the letters
+        // are just text. (A shadow reply has `k`/`w` but no `u`: below.)
         let mut held = card_app();
-        let mut shadow = card_app_with(
-            vec![card_item(1, "would_reply", |v| v["reply"] = json!("yes"))],
-            vec![],
-            vec![],
-        );
-        press(&mut shadow, KeyCode::Enter);
         let mut shadow_level = sent_card("handled", "shadow");
-        for a in [&mut held, &mut shadow, &mut shadow_level] {
+        for a in [&mut held, &mut shadow_level] {
             let text = screen(a, 140, 34);
             assert!(
                 !text.contains("u undo") && !text.contains("w wrong"),
@@ -2960,8 +2992,83 @@ mod assistant {
             );
             assert_eq!(ch(a, 'u'), Action::None);
             assert_eq!(ch(a, 'w'), Action::None);
-            assert_eq!(a.assistant.draft.text, "uw", "typed, not run");
+            assert_eq!(ch(a, 'k'), Action::None);
+            assert_eq!(a.assistant.draft.text, "uwk", "typed, not run");
         }
+    }
+
+    #[test]
+    fn k_keeps_a_sent_reply_and_calls_a_would_reply_right() {
+        for (kind, level) in [("handled", "safe"), ("guessed", "autopilot")] {
+            let mut a = sent_card(kind, level);
+            let text = screen(&a, 140, 34);
+            assert!(text.contains("k keep"), "{kind}: {text}");
+            assert_eq!(ch(&mut a, 'k'), Action::AssistantConfirm(5), "{kind}");
+        }
+        // A shadow reply: right or wrong by hand, nothing to undo.
+        let mut shadow = card_app_with(
+            vec![card_item(1, "would_reply", |v| v["reply"] = json!("yes"))],
+            vec![],
+            vec![],
+        );
+        press(&mut shadow, KeyCode::Enter);
+        let text = screen(&shadow, 140, 34);
+        assert!(
+            text.contains("k would've been right")
+                && text.contains("w wrong")
+                && !text.contains("u undo"),
+            "{text}"
+        );
+        assert_eq!(ch(&mut shadow, 'u'), Action::None);
+        shadow.assistant.draft.clear();
+        assert_eq!(ch(&mut shadow, 'k'), Action::AssistantConfirm(1));
+        assert_eq!(ch(&mut shadow, 'w'), Action::None);
+        type_text(&mut shadow, "A is cheaper");
+        assert_eq!(
+            press(&mut shadow, KeyCode::Enter),
+            Action::AssistantWrong {
+                id: 1,
+                text: Some("A is cheaper".into())
+            }
+        );
+        // In the list, `k` on an item under the cursor does the same; on a held item it says so.
+        let mut list = mode_app();
+        assert_eq!(ch(&mut list, 'k'), Action::None, "the first row is held");
+        press(&mut list, KeyCode::Down);
+        assert_eq!(ch(&mut list, 'k'), Action::AssistantConfirm(2));
+    }
+
+    #[test]
+    fn x_on_a_project_dismisses_its_suggestion() {
+        let mut a = mode_app();
+        // Down past the items and the handled line to shop-app (no suggestion), then homelab.
+        for _ in 0..3 {
+            press(&mut a, KeyCode::Down);
+        }
+        assert_eq!(ch(&mut a, 'x'), Action::None, "shop-app has none");
+        press(&mut a, KeyCode::Down);
+        assert_eq!(
+            ch(&mut a, 'x'),
+            Action::AssistantDismissSuggestion {
+                profile: "default".into(),
+                project: "homelab".into()
+            }
+        );
+    }
+
+    #[test]
+    fn figures_say_what_is_unreviewed() {
+        let p = project(
+            "default",
+            "homelab",
+            "safe",
+            "relaxed",
+            figures(json!({"sent": 11, "kept": 4, "unreviewed": 7})),
+        );
+        assert_eq!(
+            crate::fleet::view::assistant::figures_text(&p),
+            "11 sent · 4 kept · 7 unreviewed"
+        );
     }
 
     #[test]

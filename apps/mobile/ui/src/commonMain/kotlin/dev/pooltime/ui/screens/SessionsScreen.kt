@@ -7,6 +7,9 @@ import dev.pooltime.ui.components.BackPress
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.composed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -131,6 +134,16 @@ fun SessionsScreen(
         }
     }
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    // A tap on the chip or a swipe on the header switches at once; a haptic and a short snackbar say to what.
+    val switched: (ProfileFilter) -> Unit = { f ->
+        haptics.tap()
+        scope.launch {
+            snackbar.currentSnackbarData?.dismiss()
+            snackbar.showSnackbar("Showing ${filterName(f, ui)}")
+        }
+    }
+    val swipe = Modifier.profileSwipe(ui.showSwitcher) { step -> switched(vm.cycleProfile(step)) }
     // Back closes the search before it leaves the list (D49).
     BackPress(enabled = searching) {
         searching = false
@@ -138,7 +151,7 @@ fun SessionsScreen(
     }
     Scaffold(
         topBar = {
-            Column {
+            Column(swipe) {
                 TopAppBar(
                     title = {
                         // The profile chip sits beside the title; the title gives way (ellipsis) first.
@@ -146,10 +159,14 @@ fun SessionsScreen(
                             Box(Modifier.weight(1f, fill = false)) { BarTitle("Sessions", linkText(ui)) }
                             if (ui.showSwitcher) {
                                 Spacer(Modifier.width(Spacing.s))
-                                ProfileChip(filterLabel(ui)) {
-                                    haptics.tap()
-                                    profileSheet = true
-                                }
+                                ProfileChip(
+                                    filterLabel(ui),
+                                    onClick = { switched(vm.quickSwitch()) },
+                                    onLongClick = {
+                                        haptics.confirm()
+                                        profileSheet = true
+                                    },
+                                )
                             }
                         }
                     },
@@ -195,7 +212,8 @@ fun SessionsScreen(
             }
             // The counts wrap onto a second line rather than squeezing; the grouping toggle lives
             // here (not in the top bar) so the title keeps its room at large font scales.
-            Row(Modifier.padding(start = Spacing.edge, end = Spacing.xs), verticalAlignment = Alignment.CenterVertically) {
+            // A horizontal swipe here (as on the title) cycles the profile; the list's rows keep theirs.
+            Row(swipe.testTag(SESSIONS_COUNTS).padding(start = Spacing.edge, end = Spacing.xs), verticalAlignment = Alignment.CenterVertically) {
                 Counts(ui, Modifier.weight(1f).padding(vertical = Spacing.xs))
                 TextButton(onClick = {
                     haptics.tap()
@@ -227,8 +245,9 @@ fun SessionsScreen(
     }
 }
 
-/** Test tags: the profile chip in the title, a row's profile tag, a profile in the sheet. */
+/** Test tags: the profile chip in the title, a row's profile tag, a profile in the sheet, the counts row. */
 const val PROFILE_CHIP = "profile-chip"
+const val SESSIONS_COUNTS = "sessions-counts"
 const val PROFILE_TAG = "profile-tag"
 fun profileOptionTag(id: String?) = "profile-option:${id ?: "all"}"
 
@@ -238,16 +257,68 @@ private fun filterLabel(ui: SessionsUi): String = when (val f = ui.filter) {
     is ProfileFilter.Only -> ui.profiles.firstOrNull { it.id == f.id }?.label ?: f.id
 }
 
+/** The snackbar's name for [f]. */
+private fun filterName(f: ProfileFilter, ui: SessionsUi): String = when (f) {
+    ProfileFilter.All -> "all profiles"
+    is ProfileFilter.Only -> ui.profiles.firstOrNull { it.id == f.id }?.label ?: f.id
+}
+
+/** How far a finger must travel sideways on the header before it switches the profile. */
+private val ProfileSwipeThreshold = 48.dp
+
+/**
+ * A horizontal swipe on the header cycles the profile: left the next, right the one before. Only a
+ * drag past the touch slop sideways is taken, so taps on the bar's buttons still land; nothing on
+ * the header scrolls vertically.
+ */
+private fun Modifier.profileSwipe(enabled: Boolean, onSwipe: (step: Int) -> Unit): Modifier = composed {
+    if (!enabled) return@composed this
+    val swiped by androidx.compose.runtime.rememberUpdatedState(onSwipe)
+    pointerInput(Unit) {
+        val threshold = ProfileSwipeThreshold.toPx()
+        var travel = 0f
+        detectHorizontalDragGestures(
+            onDragStart = { travel = 0f },
+            onDragEnd = { if (kotlin.math.abs(travel) >= threshold) swiped(if (travel < 0) 1 else -1) },
+            onHorizontalDrag = { change, dx ->
+                change.consume()
+                travel += dx
+            },
+        )
+    }
+}
+
 private fun countsLine(needYou: Int, working: Int) = "$needYou need you · $working working"
 
+/**
+ * Looks like an assist chip; a tap flips to the previous profile, a long press opens the sheet. Both
+ * are offered to accessibility services with their own labels.
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ProfileChip(label: String, onClick: () -> Unit) {
-    AssistChip(
-        onClick = onClick,
-        label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        trailingIcon = { Icon(Icons.Default.ArrowDropDown, "Switch profile", Modifier.size(AssistChipDefaults.IconSize)) },
-        modifier = Modifier.testTag(PROFILE_CHIP),
-    )
+private fun ProfileChip(label: String, onClick: () -> Unit, onLongClick: () -> Unit) {
+    androidx.compose.material3.Surface(
+        shape = AssistChipDefaults.shape,
+        color = androidx.compose.ui.graphics.Color.Transparent,
+        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Row(
+            Modifier
+                .testTag(PROFILE_CHIP)
+                .combinedClickable(
+                    onClickLabel = "Switch profile",
+                    onLongClickLabel = "Choose profile",
+                    onClick = onClick,
+                    onLongClick = onLongClick,
+                )
+                .heightIn(min = AssistChipDefaults.Height)
+                .padding(start = Spacing.m, end = Spacing.s),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Icon(Icons.Default.ArrowDropDown, null, Modifier.padding(start = Spacing.xs).size(AssistChipDefaults.IconSize))
+        }
+    }
 }
 
 /** All, then each profile with what its list would show; the current one is checked. */
