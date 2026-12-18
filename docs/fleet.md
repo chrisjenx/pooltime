@@ -1819,7 +1819,7 @@ The fleet server is its own OAuth client of each server: you sign it in once, fr
 keeps the only refresh token and refreshes it, and every machine reaches the server through it.
 
 ```sh
-# On the fleet server, or from any joined machine (pooltime agent mcp login takes the same flags):
+# On the fleet server:
 pooltime server mcp login linear --url https://mcp.linear.app/mcp
 pooltime server mcp login home-assistant --url https://ha.example.com/mcp_server/sse
 pooltime server mcp list                # status, token expiry, last refresh; never a token
@@ -1849,8 +1849,12 @@ that way.
   server's own machine; so a server on your LAN can't be brokered. A URL with a `*` or a
   fragment is refused. Errors name a coarse class (`could not connect`, `timed out`), never the
   system's text.
-- **Changing a name's URL.** Signing a name in again from a machine works only for the same URL;
-  pointing it at another server takes an admin token (or `pooltime server mcp` on the server).
+- **Who may do what.** Adding a name, pointing it at another URL and signing it out are the
+  owner's: `pooltime server mcp` on the server (or an admin token). A joined machine may only
+  sign a name the server already brokers in again, at the same URL (after `needs_login`):
+  `pooltime agent mcp login linear` (the URL is the server's; `--client-id`, `--scope` and
+  `--profile` as for `server mcp login`). So a machine token can't redirect a server, not even
+  by signing it out and in again.
 - **Refresh.** An access token is refreshed a minute before it expires (or at half its lifetime,
   when that is shorter), or when the server refuses it, under one lock per server (plus a file
   lock, so a restart's overlapping process can't refresh at once). A refused refresh
@@ -1867,6 +1871,8 @@ that way.
   owner (the service user); run as another user it warns.
 - **Profiles.** A sign-in belongs to a profile id (`--profile`, default `claude-personal`; from a
   machine, its agent's default profile). Machines use the ones of their default profile.
+- The broker's connections ignore `HTTP(S)_PROXY`, so the address checks above are the ones that
+  apply.
 
 **On each machine.** Every minute the agent asks for the brokered servers of its default profile
 and, for each, writes an entry into that profile's `.claude.json`:
@@ -1890,6 +1896,8 @@ OAuth for the server.
   takes the fleet's agreed entry (with this machine's own fields from before), so a server the
   laptop added or changed meanwhile is neither deleted nor rolled back. Without it, it takes what
   it held before (kept in `~/.pooltime/fleet/mcp-broker-<profile>.json`), or goes.
+- **A `.claude.json` that doesn't parse** (Claude Code writing it at that moment) skips the pass:
+  nothing is written or let go, and the next minute tries again. A missing one is empty.
 - **Your edits win.** An entry you change by hand while it is brokered (anything but the entry
   the agent last wrote) is never overwritten: the agent lets that name go on this machine and
   logs why; `pooltime agent mcp use` (any form) takes it back, keeping your entry as what is put
@@ -1906,9 +1914,10 @@ plugins by URL, not name, so the broker's entry (a different URL) doesn't hide t
 agent therefore also adds `{"serverUrl": "<upstream URL>"}` to the profile's `settings.json`
 `deniedMcpServers`, which Claude Code honours from user settings: nothing on the machine talks to
 the upstream directly, the plugin's copy included, and the plugin's skills and commands stay. The
-URL is normalised (lower-case scheme and host, no default port, query or trailing slash; Claude
-Code matches the scheme and a trailing slash loosely but the host literally, and a pattern
-without a port only on the default port). A deny entry you already had is left yours: never
+URL is written normalised (lower-case scheme and host, no default port, query or trailing slash),
+the same with a trailing slash, and as signed in when that differs (Claude Code matches the host
+literally, and a pattern without a port only on the default port); `agent mcp list` matches
+plugin URLs the same way. A deny entry you already had is left yours: never
 taken over or removed. When no installed plugin's `.mcp.json` uses the brokered URL, the agent
 logs a warning (`agent mcp list` shows it too): a plugin spelling it differently would still
 connect. The

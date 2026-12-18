@@ -473,7 +473,9 @@ pub fn allowed_ip(ip: std::net::IpAddr, loopback: bool) -> bool {
                 || v4.is_multicast()
                 || v4.is_broadcast()
                 || o[0] == 0
-                || (o[0] == 100 && (64..128).contains(&o[1])))
+                || o[0] >= 240
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+                || (o[0] == 198 && (18..20).contains(&o[1])))
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -482,11 +484,16 @@ pub fn allowed_ip(ip: std::net::IpAddr, loopback: bool) -> bool {
             if v6.is_loopback() {
                 return loopback;
             }
-            let seg = v6.segments()[0];
+            let segs = v6.segments();
+            let seg = segs[0];
             !(v6.is_unspecified()
                 || v6.is_multicast()
                 || (seg & 0xfe00) == 0xfc00
-                || (seg & 0xffc0) == 0xfe80)
+                || (seg & 0xffc0) == 0xfe80
+                || (seg & 0xffc0) == 0xfec0
+                // 6to4 and NAT64 embed an IPv4 address that may be a private one.
+                || seg == 0x2002
+                || segs[..6] == [0x64, 0xff9b, 0, 0, 0, 0])
         }
     }
 }
@@ -527,6 +534,8 @@ impl Net {
         Ok(Net {
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                // A proxy from the environment would resolve names itself, past the resolver.
+                .no_proxy()
                 .connect_timeout(Duration::from_secs(10))
                 .pool_idle_timeout(Duration::from_secs(90))
                 .dns_resolver(Arc::new(Guarded { loopback }))

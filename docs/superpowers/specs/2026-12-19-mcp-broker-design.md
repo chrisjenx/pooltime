@@ -84,8 +84,8 @@ authorization server, so the two never share a refresh token.
   - An upstream that refuses a fresh token gets 502 with "sign in again".
 - **Management** (behind the protocol gate):
   - `GET /fleet/v1/mcp-broker[?profile=]` works with any token and never returns tokens.
-  - `POST /fleet/v1/mcp-broker/{profile}/{name}/login` and `DELETE …/{profile}/{name}` need a
-    machine or admin token.
+  - `POST /fleet/v1/mcp-broker/{profile}/{name}/login` needs a machine or admin token, and
+    `DELETE …/{profile}/{name}` an admin token (see "After review").
   - The capability `mcp_broker` is advertised in the snapshot.
 - **Logs** carry profile, server name, the principal's name and an OAuth error code at most. A
   test captures the server's logs and answers through a whole flow (sign-in, proxy, stream,
@@ -156,7 +156,9 @@ broker entry.
   *released* on this machine (its denial goes) until `pooltime agent mcp use`, which re-brokers
   it with the owner's entry as the prior.
 - **Deny entries** are the normalised upstream URL (lower-case scheme and host, no default port,
-  query, fragment or trailing slash). A URL with `*` (Claude Code's deny wildcard) or a fragment
+  query, fragment or trailing slash), the same with a trailing slash, and the URL exactly as
+  signed in when it differs (`deny_urls`). The plugin match in `agent mcp list` and the runner's
+  warning use the same comparison (`denied_by`). A URL with `*` (Claude Code's deny wildcard) or a fragment
   is never brokered. An identical deny entry the owner already had is not taken over, so it is
   never removed. Agents warn when no installed plugin's `.mcp.json` uses the URL.
 - **Discovery checks** (RFC 9728 §3.3, RFC 8414 §3.3):
@@ -164,7 +166,9 @@ broker entry.
   - the metadata's `resource` must equal the URL or be a path prefix or the origin of it;
   - the authorization server's `issuer` must equal the URL it was derived from.
 - **Addresses.** Every connection goes through a resolver that drops private, link-local, CGNAT,
-  unspecified, multicast and broadcast addresses (IPv4-mapped IPv6 included). Loopback is
+  unspecified, multicast, broadcast, reserved (240/4), benchmarking (198.18/15), site-local
+  (fec0::/10), NAT64 (64:ff9b::/96) and 6to4 (2002::/16) addresses (IPv4-mapped IPv6 included).
+  The clients ignore proxy environment variables (`no_proxy`), so the resolver sees every host. Loopback is
   dropped too, unless the MCP URL itself is loopback. Literal IPs are checked the same way.
   Login preflights DNS for a clear error; transport errors stay coarse classes.
 - **Refresh.**
@@ -175,8 +179,16 @@ broker entry.
   - A non-refused failure backs off for 5 s, doubling to 5 min. Meanwhile callers fail at once,
     or keep a still-valid token.
   - The callback saves under the same locks.
-- **Authority.** Re-signing a name to a different URL (`same_url`: the whole URL, query
-  included) needs an admin token; a machine token may only sign the same URL in again.
+- **Authority.** Adding a name, re-signing it to a different URL (`same_url`: the whole URL,
+  query included) and signing it out need an admin token; a machine token may only sign an
+  existing name in again at the same URL. (Admin-only sign-out closes "sign out, then add it
+  again at another URL".) There is no `agent mcp logout`; `agent mcp login NAME` takes the URL
+  from the server's list.
+- **A `.claude.json` that doesn't parse** aborts the agent's pass before anything is written or
+  saved, so a half-written file can't release every name; a missing one means no entries. State
+  is saved before the write (names, priors, the entries about to be written, but only releases
+  already on record) so a crash can't lose a prior, and the pass's new releases are saved only
+  after the write succeeds.
 - **Helper visibility.** Refusals go to `<fleet dir>/mcp-helper.log` (capped, no tokens).
   `agent mcp list` runs each entry's helper as Claude Code would and reports `helper OK` or the
   reason.

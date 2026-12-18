@@ -115,7 +115,7 @@ pub enum AgentCmd {
         trust: bool,
     },
     /// MCP servers the fleet server signs in to once for every machine (`pooltime server mcp`):
-    /// sign one in from here, list them, sign one out, or choose whether this machine uses them
+    /// sign one in again from here, list them, or choose whether this machine uses them
     /// (by default every machine but a `light` one, the laptop that signs in itself).
     #[command(subcommand)]
     Mcp(AgentMcpCmd),
@@ -466,13 +466,16 @@ fn parse_repo(s: &str) -> Result<(String, String), String> {
 
 #[derive(Debug, Subcommand)]
 pub enum AgentMcpCmd {
-    /// Start a sign-in on the fleet server to the MCP server at URL as NAME: prints a link to
-    /// open on any device (a phone works).
+    /// Sign the fleet server in again to NAME, an MCP server it already brokers, at the same
+    /// URL (e.g. after `needs_login`): prints a link to open on any device (a phone works).
+    /// Adding a server, or pointing a name at another URL, is done on the fleet server
+    /// (`pooltime server mcp login`).
     Login {
         name: String,
-        /// The MCP server's streamable-HTTP URL, e.g. https://mcp.linear.app/mcp.
+        /// The URL it is brokered at (default: the one the fleet server has for NAME); another
+        /// URL is refused.
         #[arg(long)]
-        url: String,
+        url: Option<String>,
         /// The profile id it is brokered for (default: this agent's default profile).
         #[arg(long)]
         profile: Option<String>,
@@ -490,12 +493,6 @@ pub enum AgentMcpCmd {
     },
     /// List the fleet server's brokered MCP servers and which this machine uses.
     List,
-    /// Sign the fleet server out of NAME; every machine takes it out within a minute.
-    Logout {
-        name: String,
-        #[arg(long)]
-        profile: Option<String>,
-    },
     /// Whether this machine uses brokered servers: `auto` (every role but `light`), `on` or
     /// `off`; --skip names ones it keeps signing in to by itself. Applied within a minute.
     Use {
@@ -643,6 +640,26 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             } else {
                 None
             };
+            let url = match url {
+                Some(u) => u,
+                None => {
+                    let body = fleet_call(
+                        &cfg,
+                        reqwest::Method::GET,
+                        &format!("/fleet/v1/mcp-broker?profile={profile}"),
+                        None,
+                    )
+                    .await?;
+                    let l: McpBrokerList = serde_json::from_slice(&body)?;
+                    match l.servers.into_iter().find(|s| s.name == name) {
+                        Some(s) => s.url,
+                        None => anyhow::bail!(
+                            "{name} isn't brokered for {profile}: add it on the fleet server \
+                             (pooltime server mcp login {name} --url URL)"
+                        ),
+                    }
+                }
+            };
             let req = McpLoginRequest {
                 url,
                 client_id,
@@ -700,8 +717,10 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                     .servers
                     .iter()
                     .find(|s| s.name == name && s.profile == profile.id)
-                    .and_then(|s| agent::mcp::deny_url(&s.url));
-                let plugin = match up.and_then(|u| plugins.iter().find(|(_, p)| *p == u)) {
+                    .map(|s| s.url.clone());
+                let plugin = match up
+                    .and_then(|u| plugins.iter().find(|(_, p)| agent::mcp::denied_by(p, &u)))
+                {
                     Some((p, _)) => format!("replaces the {p} plugin's server"),
                     None => "no installed plugin uses its URL".to_owned(),
                 };
@@ -719,21 +738,6 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                     println!("  {r}");
                 }
             }
-            Ok(0)
-        }
-        AgentMcpCmd::Logout { name, profile } => {
-            let profile = match profile {
-                Some(p) => p,
-                None => default_profile_id(&cfg)?,
-            };
-            fleet_call(
-                &cfg,
-                reqwest::Method::DELETE,
-                &format!("/fleet/v1/mcp-broker/{profile}/{name}"),
-                None,
-            )
-            .await?;
-            println!("{name} signed out on the fleet server; machines take it out within a minute");
             Ok(0)
         }
         AgentMcpCmd::Use { mode, skip } => {

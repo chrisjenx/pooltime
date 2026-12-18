@@ -129,7 +129,7 @@ async fn list(
 }
 
 /// `POST /fleet/v1/mcp-broker/{profile}/{name}/login`: discover, register and answer the link
-/// to open. Nothing is stored for the server itself until the callback succeeds.
+/// to open. Admins: any name and URL; machines: an existing name, at its URL, again. Nothing is stored for the server itself until the callback succeeds.
 async fn login(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -146,12 +146,17 @@ async fn login(
         .await
         .map_err(|e| internal(e.into()))?
         .map_err(internal)?;
-    if let Some(g) = existing {
-        if !mcp::same_url(&g.url, &req.url) && p.role != Role::Admin {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                format!("{name} is signed in to another URL: only an admin (or pooltime server mcp on the server) may change it"),
-            ));
+    // What machines run and where their MCP traffic goes is the owner's call: a machine token
+    // may only sign an existing name in again at the same URL (after `needs_login`). A new name,
+    // or another URL, takes an admin token or `pooltime server mcp login` on the server.
+    if p.role != Role::Admin {
+        let refused = match &existing {
+            None => Some(format!("{name} isn't brokered yet: add it on the fleet server (pooltime server mcp login {name} --url URL) or with an admin token")),
+            Some(g) if !mcp::same_url(&g.url, &req.url) => Some(format!("{name} is signed in to another URL: only an admin (or pooltime server mcp login on the server) may change it")),
+            Some(_) => None,
+        };
+        if let Some(why) = refused {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, why));
         }
     }
     let redirect = mcp::redirect_uri(&public_base(&state)?);
@@ -165,14 +170,15 @@ async fn login(
     }))
 }
 
-/// `DELETE /fleet/v1/mcp-broker/{profile}/{name}`: forget the sign-in. Machines take the
-/// broker's entry out within a minute.
+/// `DELETE /fleet/v1/mcp-broker/{profile}/{name}`: forget the sign-in (admins only: otherwise a
+/// machine could sign a name out and in again at another URL). Machines take the broker's entry
+/// out within a minute.
 async fn logout(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path((profile, name)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let p = machine_or_admin(&state, &headers)?;
+    let p = super::authorize(&state, &headers, Role::Admin)?;
     let store = broker(&state)?.store.clone();
     let (pr, n) = (profile.clone(), name.clone());
     let gone = tokio::task::spawn_blocking(move || store.remove(&pr, &n))

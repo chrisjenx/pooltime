@@ -201,6 +201,26 @@ pub fn deny_url(upstream: &str) -> Option<String> {
     crate::fleet::server::mcp::normalize_url(upstream)
 }
 
+/// Every deny entry written for `upstream`: the normalised URL with and without a trailing
+/// slash (Claude Code's matching of a slash on one side only isn't proven both ways), and the
+/// URL exactly as signed in when that differs (a query, upper case).
+pub fn deny_urls(upstream: &str) -> Vec<String> {
+    let Some(n) = deny_url(upstream) else {
+        return Vec::new();
+    };
+    let mut v = vec![n.clone(), format!("{n}/")];
+    if !v.iter().any(|x| x == upstream) {
+        v.push(upstream.to_owned());
+    }
+    v
+}
+
+/// Whether a server at `url` is caught by the deny entries for `upstream` (the comparison
+/// `pooltime agent mcp list` and the plugin warning use).
+pub fn denied_by(url: &str, upstream: &str) -> bool {
+    deny_url(url).is_some() && deny_url(url) == deny_url(upstream)
+}
+
 /// Point exactly `wanted` at the broker (`server`'s proxy, authenticated by `helper`) in the
 /// profile at `place`, and give back names pointed there earlier and no longer wanted.
 ///
@@ -236,6 +256,17 @@ pub fn apply(
         return Ok(Applied::default());
     }
     let expect = |n: &str| entry(&broker_url(server, place.profile, n), helper);
+    // A missing file has no entries (and nothing is taken for an owner's edit); one that exists
+    // but doesn't parse (half-written by Claude Code) ends the pass with nothing changed.
+    let exists = place.claude_json.exists();
+    if exists {
+        let bytes = std::fs::read(place.claude_json)?;
+        anyhow::ensure!(
+            serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_ok(),
+            "{} doesn't parse (being written?); brokered MCP servers left for the next pass",
+            place.claude_json.display()
+        );
+    }
     let current: Map<String, Value> =
         crate::claude_code::read_top_key(place.claude_json, SERVERS_KEY)
             .and_then(|v| v.as_object().cloned())
@@ -252,7 +283,7 @@ pub fn apply(
         .cloned()
         .collect();
     for n in &before.names {
-        if released.contains(n) || !wanted.iter().any(|w| &w.name == n) {
+        if !exists || released.contains(n) || !wanted.iter().any(|w| &w.name == n) {
             continue;
         }
         if !ours(n, current.get(n)) {
@@ -267,7 +298,7 @@ pub fn apply(
     let names: Vec<String> = wanted.iter().map(|w| w.name.clone()).collect();
     let mut denied: Vec<String> = Vec::new();
     for w in &wanted {
-        if let Some(u) = deny_url(&w.upstream) {
+        for u in deny_urls(&w.upstream) {
             if !denied.contains(&u) {
                 denied.push(u);
             }
@@ -287,7 +318,8 @@ pub fn apply(
         prior: prior.clone(),
         denied: before.denied.clone(),
         written: before.written.clone(),
-        released: released.clone(),
+        // New releases are saved only once the pass has written everything (below).
+        released: before.released.clone(),
     };
     for n in &names {
         if !during.names.contains(n) {
@@ -430,8 +462,10 @@ pub fn log_helper_refusal(fleet_dir: &Path, reason: &str) {
     let path = fleet_dir.join(HELPER_LOG);
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > HELPER_LOG_MAX) {
         if let Ok(text) = std::fs::read_to_string(&path) {
-            let keep = &text[text.len() / 2..];
-            let keep = keep.split_once('\n').map_or("", |(_, rest)| rest);
+            // The newer half of the lines (never cut inside a character).
+            let lines: Vec<&str> = text.lines().collect();
+            let mut keep = lines[lines.len() / 2..].join("\n");
+            keep.push('\n');
             let _ = atomic_write(&path, keep.as_bytes(), 0o600);
         }
     }
@@ -613,9 +647,12 @@ mod tests {
             json!([
                 {"serverName": "mine"},
                 {"serverUrl": "https://ha.example.com/mcp"},
-                {"serverUrl": "https://mcp.slack.example/mcp"}
+                {"serverUrl": "https://ha.example.com/mcp/"},
+                {"serverUrl": "https://HA.example.com:443/mcp/"},
+                {"serverUrl": "https://mcp.slack.example/mcp"},
+                {"serverUrl": "https://mcp.slack.example/mcp/"}
             ]),
-            "normalised: lower-case host, no default port or trailing slash"
+            "normalised with and without a trailing slash, and as signed in"
         );
         assert_eq!(local_keys(&state, "claude-personal"), vec![DENIED_KEY]);
 
@@ -667,8 +704,11 @@ mod tests {
         let wanted = [w("linear", "https://mcp.linear.example/mcp")];
         apply(&p, SERVER, HELPER, &wanted, None).unwrap();
         assert_eq!(
-            read(&st)["deniedMcpServers"].as_array().unwrap().len(),
-            1,
+            read(&st)["deniedMcpServers"],
+            json!([
+                {"serverUrl": "https://mcp.linear.example/mcp"},
+                {"serverUrl": "https://mcp.linear.example/mcp/"}
+            ]),
             "not added twice"
         );
         apply(&p, SERVER, HELPER, &[], None).unwrap();
@@ -789,6 +829,77 @@ mod tests {
         .unwrap_err();
         assert!(!format!("{e:#}").contains("tok-1"));
         assert!(header_json("https://fleet.example.com", "tok-1", None).is_err());
+    }
+
+    #[test]
+    fn the_same_deny_comparison_everywhere() {
+        assert!(denied_by(
+            "https://MCP.example.com:443/mcp/",
+            "https://mcp.example.com/mcp"
+        ));
+        assert!(!denied_by(
+            "https://mcp.example.com/other",
+            "https://mcp.example.com/mcp"
+        ));
+        assert_eq!(
+            deny_urls("https://x.example/mcp?t=1"),
+            vec![
+                "https://x.example/mcp",
+                "https://x.example/mcp/",
+                "https://x.example/mcp?t=1"
+            ]
+        );
+        assert!(deny_urls("https://x.example/*").is_empty());
+    }
+
+    /// A pass that finds `.claude.json` half-written changes nothing and releases nothing; a
+    /// missing one is just empty.
+    #[test]
+    fn an_unreadable_or_missing_claude_json_releases_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let (cj, st, state) = (
+            d.path().join(".claude.json"),
+            d.path().join("settings.json"),
+            d.path().join("fleet"),
+        );
+        let p = place(&state, &cj, &st);
+        let wanted = [
+            w("linear", "https://mcp.linear.example/mcp"),
+            w("slack", "https://mcp.slack.example/mcp"),
+        ];
+        apply(&p, SERVER, HELPER, &wanted, None).unwrap();
+        let state_before = std::fs::read(written_file(&state, "claude-personal")).unwrap();
+
+        let whole = std::fs::read(&cj).unwrap();
+        std::fs::write(&cj, &whole[..whole.len() / 2]).unwrap();
+        assert!(apply(&p, SERVER, HELPER, &wanted, None).is_err());
+        assert_eq!(
+            std::fs::read(written_file(&state, "claude-personal")).unwrap(),
+            state_before,
+            "no state from a failed pass"
+        );
+        assert!(released_here(&state, "claude-personal").is_empty());
+
+        std::fs::remove_file(&cj).unwrap();
+        let a = apply(&p, SERVER, HELPER, &wanted, None).unwrap();
+        assert!(a.released.is_empty());
+        assert_eq!(a.names, vec!["linear", "slack"]);
+        assert!(is_broker_entry(&read(&cj)["mcpServers"]["slack"]));
+        assert!(released_here(&state, "claude-personal").is_empty());
+    }
+
+    #[test]
+    fn the_helper_log_is_trimmed_by_lines() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..2000 {
+            log_helper_refusal(d.path(), &format!("refusé: é{i}é ünïcode"));
+        }
+        let text = std::fs::read_to_string(d.path().join(HELPER_LOG)).unwrap();
+        assert!(
+            text.lines().all(|l| l.contains("refusé: é")),
+            "whole lines only"
+        );
+        assert!(text.ends_with("é1999é ünïcode\n"));
     }
 
     #[test]

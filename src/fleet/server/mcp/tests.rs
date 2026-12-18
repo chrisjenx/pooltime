@@ -333,8 +333,9 @@ impl Fx {
 
     /// Sign in through the API and the callback, as the owner would from a phone.
     async fn sign_in(&self, f: &Fake) -> String {
+        // Adding a server is the owner's (an admin's) call.
         let r = self
-            .start(&self.machine, &format!("{}/mcp", f.base.lock().unwrap()))
+            .start(&self.admin, &format!("{}/mcp", f.base.lock().unwrap()))
             .await;
         assert_eq!(r.status(), 200);
         let a: Value = serde_json::from_slice(&text(r).await).unwrap();
@@ -572,6 +573,17 @@ async fn sign_in_proxy_and_stream_without_leaking_a_token() {
             None,
         )
         .await;
+    assert_eq!(r.status(), 403, "nor can a machine");
+    let r = fx
+        .call(
+            "DELETE",
+            "/fleet/v1/mcp-broker/claude-personal/linear",
+            Some(&fx.admin),
+            true,
+            &[],
+            None,
+        )
+        .await;
     assert_eq!(r.status(), 204);
     assert_eq!(fx.proxy_post(9).await.status(), 404);
 
@@ -761,7 +773,7 @@ fn a_short_lived_token_is_not_refreshed_on_every_request() {
 
 async fn login_error(fx: &Fx, f: &Fake) -> String {
     let r = fx
-        .start(&fx.machine, &format!("{}/mcp", f.base.lock().unwrap()))
+        .start(&fx.admin, &format!("{}/mcp", f.base.lock().unwrap()))
         .await;
     assert_eq!(r.status(), 400);
     let v: Value = serde_json::from_slice(&text(r).await).unwrap();
@@ -784,7 +796,7 @@ async fn metadata_for_another_origin_resource_or_issuer_is_refused() {
     // A prefix of the URL (or its origin) covers it.
     *f.resource.lock().unwrap() = Some(format!("{base}/"));
     assert_eq!(
-        fx.start(&fx.machine, &format!("{base}/mcp")).await.status(),
+        fx.start(&fx.admin, &format!("{base}/mcp")).await.status(),
         200
     );
     *f.resource.lock().unwrap() = None;
@@ -919,4 +931,62 @@ async fn the_broker_never_reaches_private_or_local_addresses_for_a_public_server
     assert!(format!("{e:#}").contains("public servers"), "{e:#}");
     let (client, u) = local.to("http://127.0.0.1:9/x").unwrap();
     let _ = (client, u);
+}
+
+#[tokio::test]
+async fn only_an_admin_adds_a_name_or_signs_one_out() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    let url = format!("{}/mcp", f.base.lock().unwrap());
+    // A machine can't add a name (else: sign out, then in again at any URL).
+    let r = fx.start(&fx.machine, &url).await;
+    assert_eq!(r.status(), 403);
+    assert!(String::from_utf8_lossy(&text(r).await).contains("pooltime server mcp login"));
+    fx.sign_in(&f).await;
+    // It may sign the same one in again (after needs_login).
+    assert_eq!(fx.start(&fx.machine, &url).await.status(), 200);
+    let del = |t: String| {
+        let fx = &fx;
+        async move {
+            fx.call(
+                "DELETE",
+                "/fleet/v1/mcp-broker/claude-personal/linear",
+                Some(&t),
+                true,
+                &[],
+                None,
+            )
+            .await
+            .status()
+        }
+    };
+    assert_eq!(del(fx.machine.clone()).await, 403);
+    assert!(fx
+        .state
+        .mcp
+        .as_ref()
+        .unwrap()
+        .store
+        .grant("claude-personal", "linear")
+        .unwrap()
+        .is_some());
+    assert_eq!(del(fx.admin.clone()).await, 204);
+}
+
+#[test]
+fn reserved_and_translated_ranges_are_refused() {
+    for ip in [
+        "240.0.0.1",
+        "255.255.255.255",
+        "198.18.0.1",
+        "198.19.255.1",
+        "64:ff9b::a00:1",
+        "2002:a00:1::1",
+        "fec0::1",
+    ] {
+        assert!(!allowed_ip(ip.parse().unwrap(), true), "{ip}");
+    }
+    for ip in ["198.20.0.1", "93.184.215.14", "2606:4700::1"] {
+        assert!(allowed_ip(ip.parse().unwrap(), false), "{ip}");
+    }
 }

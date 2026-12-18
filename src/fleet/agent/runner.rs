@@ -870,8 +870,7 @@ async fn deliver_broker(
         if let Ok(a) = &r {
             let plugins = super::mcp::plugin_urls(&config_dir);
             for w in wanted.iter().filter(|w| a.names.contains(&w.name) && !first.contains(&w.name)) {
-                let u = super::mcp::deny_url(&w.upstream).unwrap_or_default();
-                if !plugins.iter().any(|(_, p)| *p == u) {
+                if !plugins.iter().any(|(_, p)| super::mcp::denied_by(p, &w.upstream)) {
                     tracing::warn!(server = %w.name, "mcp broker: no installed plugin's MCP server uses this URL; if a plugin provides the server, check its .mcp.json URL matches the one signed in");
                 }
             }
