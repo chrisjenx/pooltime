@@ -555,7 +555,18 @@ impl SyncStore {
         // MCP servers written concurrently (two machines' first contact, a seed's) are merged by
         // server name rather than one set replacing the other: nothing a machine has is lost.
         if c.path == MCP_PATH && !c.deleted && !cur.deleted {
-            if let Some(merged) = rules::union_servers(cur_body, &body, incoming_wins) {
+            // The copy the pusher started from, if the store still has it.
+            let base: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT body FROM sync_history
+                     WHERE profile = ?1 AND path = ?2 AND seq = ?3 AND deleted = 0",
+                    params![profile, c.path, c.base_seq as i64],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(merged) =
+                rules::union_servers(cur_body, &body, incoming_wins, base.as_deref())
+            {
                 let seq = write(tx, Some(&merged))?;
                 *size = (
                     size.0.saturating_sub(cur_body.len() as u64) + merged.len() as u64,

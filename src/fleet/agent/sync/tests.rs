@@ -931,14 +931,42 @@ fn many_deletions_or_an_emptied_folder_wait_for_a_confirmation() {
     std::fs::remove_file(c0.join("rules/a.md")).unwrap();
     pass(&f, &mut a);
     assert_eq!(live(&f), before - 7);
-    // A folder emptied: nothing deleted elsewhere, and its files come back from the server.
+    // A folder emptied of its last two files: held back, and it says how to spread it.
     for i in 6..8 {
         std::fs::remove_dir_all(c0.join(format!("skills/s{i}"))).unwrap();
     }
-    let problems = pass_loose(&f, &mut a);
-    assert_eq!(live(&f), before - 7, "{problems:?}");
+    for _ in 0..2 {
+        let problems = pass_loose(&f, &mut a);
+        assert_eq!(live(&f), before - 7, "{problems:?}");
+        assert!(
+            problems.iter().any(|p| p.contains("--confirm-deletes")),
+            "{problems:?}"
+        );
+    }
+    std::fs::write(a.ctx.state_dir.join(CONFIRM_FILE), "").unwrap();
     pass(&f, &mut a);
-    assert_eq!(read(&c0.join("skills/s6/SKILL.md")), "skill 6");
+    assert_eq!(live(&f), before - 9);
+}
+
+#[test]
+fn deleting_the_only_file_of_a_folder_spreads() {
+    let f = fx();
+    let c0 = f.homes[0].join(".claude-personal");
+    let c1 = f.homes[1].join(".claude-personal");
+    write(&c0.join("CLAUDE.md"), "notes");
+    write(&c0.join("skills/only/SKILL.md"), "only skill");
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert_eq!(read(&c1.join("CLAUDE.md")), "notes");
+    std::fs::remove_file(c0.join("CLAUDE.md")).unwrap();
+    std::fs::remove_dir_all(c0.join("skills/only")).unwrap();
+    pass(&f, &mut a);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert!(!c0.join("CLAUDE.md").exists(), "not brought back");
+    assert!(!c1.join("CLAUDE.md").exists());
+    assert!(!c1.join("skills/only/SKILL.md").exists());
 }
 
 #[test]
@@ -1042,7 +1070,7 @@ fn first_contact_backs_up_the_raw_mcp_servers_privately() {
     let (files, _) = walk_files(&backups, &backups, &mut Vec::new());
     let (_, file) = files
         .iter()
-        .find(|(rel, _)| rel.ends_with(MCP))
+        .find(|(rel, _)| rel.starts_with("mcp/"))
         .expect("MCP backup");
     let text = read(file);
     assert!(text.contains("\"mine\"") && text.contains("\"other\""));
@@ -1208,7 +1236,7 @@ fn a_seed_joining_after_another_machine_merges_mcp_servers_and_loses_nothing() {
     assert_eq!(l["mcpServers"]["mine"]["command"], "mine-mcp");
     assert_eq!(l["mcpServers"]["seedsrv"]["command"], "seed-mcp");
     // Taking the server's copy kept the mini's servers as they were.
-    let saved = backups_of(&f, 1, MCP);
+    let saved = backups_of(&f, 1, "mcp/");
     assert!(
         saved.iter().any(|t| t.contains("mini-client")),
         "raw backup"
@@ -1223,7 +1251,7 @@ fn a_seed_joining_after_another_machine_merges_mcp_servers_and_loses_nothing() {
     pass(&f, &mut a);
     pass(&f, &mut b);
     assert!(json(&cj(1))["mcpServers"].get("mine").is_none());
-    let saved = backups_of(&f, 1, MCP);
+    let saved = backups_of(&f, 1, "mcp/");
     assert!(saved.iter().filter(|t| t.contains("mini-client")).count() >= 2);
 }
 
@@ -1280,8 +1308,9 @@ fn a_wiped_and_recreated_config_dir_gets_its_files_back() {
             .count()
     };
     let before = live(&f);
-    // Wiped, and recreated with a fresh settings.json.
+    // Wiped (the agent sees it gone), then recreated with a fresh settings.json.
     std::fs::remove_dir_all(&c0).unwrap();
+    pass_loose(&f, &mut a);
     write(&settings(&f, 0), "{}");
     for _ in 0..3 {
         pass_loose(&f, &mut a);
@@ -1289,11 +1318,97 @@ fn a_wiped_and_recreated_config_dir_gets_its_files_back() {
     assert_eq!(live(&f), before, "nothing deleted on the server");
     assert_eq!(read(&c0.join("CLAUDE.md")), "notes");
     assert_eq!(read(&c0.join("rules/a.md")), "a");
-    // The only CLAUDE.md deleted on purpose spreads once confirmed.
-    std::fs::remove_file(c0.join("CLAUDE.md")).unwrap();
-    std::fs::write(a.ctx.state_dir.join(CONFIRM_FILE), "").unwrap();
+    // Recreated between two passes: the rules folder (two files) is held back first, then,
+    // missing in the last pass, gets the server's copies back.
+    std::fs::remove_dir_all(c0.join("rules")).unwrap();
+    let problems = pass_loose(&f, &mut a);
+    assert!(
+        problems.iter().any(|p| p.contains("held back")),
+        "{problems:?}"
+    );
     pass_loose(&f, &mut a);
-    assert_eq!(live(&f), before - 1);
+    pass_loose(&f, &mut a);
+    assert_eq!(live(&f), before);
+    assert_eq!(read(&c0.join("rules/b.md")), "b");
+}
+
+#[test]
+fn a_server_local_on_one_machine_is_never_removed_from_the_others() {
+    for laptop_first in [true, false] {
+        let f = fx();
+        let cj = |i: usize| f.homes[i].join(".claude-personal/.claude.json");
+        // The laptop's github has a literal token (local); the mini's uses a reference.
+        write(
+            &cj(0),
+            r#"{"mcpServers":{"github":{"command":"gh-mcp","args":["--token","lap-literal-9"]},"docs":{"command":"docs-mcp"}}}"#,
+        );
+        write(
+            &cj(1),
+            r#"{"mcpServers":{"github":{"command":"gh-mcp","args":["--token","${GH_TOKEN}"]}}}"#,
+        );
+        let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+        for _ in 0..4 {
+            if laptop_first {
+                pass(&f, &mut a);
+                pass(&f, &mut b);
+            } else {
+                pass(&f, &mut b);
+                pass(&f, &mut a);
+            }
+        }
+        let m = &json(&cj(1))["mcpServers"];
+        assert_eq!(
+            m["github"]["args"][1], "${GH_TOKEN}",
+            "laptop first: {laptop_first}"
+        );
+        assert_eq!(m["docs"]["command"], "docs-mcp");
+        let l = &json(&cj(0))["mcpServers"];
+        assert_eq!(l["github"]["args"][1], "lap-literal-9");
+        assert!(!server_text(&f).contains("lap-literal-9"));
+        // A later edit on the laptop doesn't take the mini's github away either.
+        let mut l2 = json(&cj(0));
+        l2["mcpServers"]["docs"]["args"] = serde_json::json!(["--v"]);
+        write(&cj(0), &l2.to_string());
+        for _ in 0..2 {
+            pass(&f, &mut a);
+            pass(&f, &mut b);
+        }
+        let m = &json(&cj(1))["mcpServers"];
+        assert_eq!(m["github"]["args"][1], "${GH_TOKEN}");
+        assert_eq!(m["docs"]["args"][0], "--v");
+    }
+}
+
+#[test]
+fn mcp_backups_are_taken_once_per_change_and_pruned() {
+    let f = fx();
+    let cj = |i: usize| f.homes[i].join(".claude-personal/.claude.json");
+    write(&cj(0), r#"{"mcpServers":{"s0":{"command":"x"}}}"#);
+    write(&cj(1), r#"{"mcpServers":{}}"#);
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    let count = || {
+        std::fs::read_dir(f.homes[1].join(".pooltime/fleet/sync-backup/mcp"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    assert_eq!(count(), 1, "one backup for one change");
+    for i in 1..15 {
+        let mut l = json(&cj(0));
+        l["mcpServers"][format!("s{i}")] = serde_json::json!({"command": "x"});
+        write(&cj(0), &l.to_string());
+        pass(&f, &mut a);
+        pass(&f, &mut b);
+    }
+    assert_eq!(count(), MCP_BACKUPS_KEEP);
+    let mode = std::fs::read_dir(f.homes[1].join(".pooltime/fleet/sync-backup/mcp"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.metadata().unwrap().permissions().mode() & 0o777)
+        .max()
+        .unwrap();
+    assert_eq!(mode, 0o600);
 }
 
 #[test]

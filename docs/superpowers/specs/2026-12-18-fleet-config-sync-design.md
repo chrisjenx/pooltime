@@ -324,6 +324,25 @@ What changed:
   change what runs are refused; a failed delivery re-reads the names file.
 - **Bulk restore:** `pooltime server sync restore PROFILE --deleted-since TIME`.
 
+### Third review
+
+- **Scanner:** after a name or flag the value must look like a credential: a known token prefix, a
+  JWT, or 16+ characters that look random or mix upper case, lower case and digits (`name=value`
+  and JSON pairs also take 8+ letters and digits with no `-`, `:`, `/`, `.` or space). Short flags
+  (`-p`, `-k`, `-t`, ...) take only the strong form; `auth` and `session` alone are not secret flag
+  names. A test runs the scanner over `AGENTS.md` and `docs/*.md`: none may be refused.
+- **Local MCP names:** the shared form of `mcpServers` carries the agreed entry for any name that is
+  local on this machine, so a local entry never deletes or overwrites the fleet's entry of the same
+  name, and the fleet's never replaces it.
+- **Deletions:** only a folder missing in the previous collect is treated as wiped; deleting a
+  folder's only file spreads. Emptying a folder of 2+ files trips the quarter cap and is held with
+  `held back: run pooltime agent share --confirm-deletes`. (Overrides "Wiped folders" above.)
+- **MCP backups:** one per apply, outside the retried patch, under `sync-backup/mcp/<ms>.json`;
+  the last 10, none older than 30 days.
+- **Server MCP merge:** a name in the pusher's base and missing on either side stays removed. A
+  union can still bring a removed server back after a concurrent change the pusher never saw, or a
+  stateless re-join.
+
 ## Testing
 
 - Unit: path validation, remote normalisation, statusLine rewrite, MCP local-entry rules, the

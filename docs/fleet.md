@@ -1691,8 +1691,10 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   token prefix, a private key block, a JWT, a password or token in a URL, or a credential-looking
   value next to a credential-sounding name (`password: …`, `"apiKey": "…"`, `X-API-Key: …`,
   `GH_PAT=…`, `Password=…;`), flag (`--token …`, `-p …`, `-u user:pass`) or auth scheme
-  (`Bearer …`, `Basic …`). A random-looking string on its own, such as a git commit hash, doesn't
-  count. A file that seems to hold one is not synced, and the machines screen names the file
+  (`Bearer …`, `Basic …`). After a name or flag the value has to look like a credential: a
+  well-known token prefix, or a long random-looking string of mixed case and digits. So
+  `cargo test -p my-crate`, `Auth: OAuth2` or `password: see the keychain` don't count, and neither
+  does a random-looking string on its own, such as a git commit hash. A file that seems to hold one is not synced, and the machines screen names the file
   (never the value). Move the value to a secret or an environment variable.
 - **Plugins:** only the seed publishes the sources of the marketplaces it knows (not their install
   paths). A plugin enabled in the shared settings and missing here is installed with
@@ -1709,12 +1711,13 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   - A folder that is missing or can't be read whole (a memory folder moved away, a permissions
     problem) never counts as deleted, and neither does a file that can't be read.
   - A pass spreads at most 5 deletions, and no more than a quarter of one folder's files (two or
-    more) or a folder emptied: past that, the deletions wait and the machines screen says so. If
-    they are meant, run `pooltime agent share --confirm-deletes` on that machine; the next pass
-    spreads them.
-  - A folder that lost every file this machine had agreed on (a wiped and recreated config dir, a
-    folder of it deleted, the only `CLAUDE.md` deleted) gets the server's copies back instead,
-    unless the deletion is confirmed.
+    more, so emptying a folder of 2 or more files counts): past that, the deletions wait and the
+    machines screen says `held back: run pooltime agent share --confirm-deletes`. If they are
+    meant, run that on the machine; the next pass spreads them. Deleting a single file, such as the
+    only `CLAUDE.md` or the only skill, spreads as usual.
+  - A folder that was missing at the previous pass and is back (a wiped and recreated config dir,
+    a memory folder moved back) gets the server's copies of the files it lacks, unless the deletion
+    is confirmed.
   - `settings.json`, a repo's settings or the MCP servers losing most of their keys (settings with
     4 or more, servers with 2 or more) is held back the same way.
   - A change that fails to apply 3 times is skipped until it changes again.
@@ -1738,10 +1741,17 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   here nor sent back, until it is edited here.
 - **MCP servers are never replaced wholesale:** at first contact (the seed's too) a machine keeps
   every server it has and adds the server's, and sends the union back. Two machines writing the
-  servers at once are merged by server name on the fleet server. Before any copy from the server
-  changes `mcpServers`, the agent keeps this machine's own as they were (literal values and fields
-  that never sync included) under `~/.pooltime/fleet/sync-backup/<time>/mcp/servers.json`, mode
-  0600.
+  servers at once are merged by server name on the fleet server; a server that the pushing
+  machine's last agreed copy had and its new copy lacks stays removed. A union can still bring back
+  a removed server in two cases: the other machine's concurrent change still has it and the
+  pushing machine never saw it, or a machine joins again with no sync state (its state dir wiped)
+  while it still has the server. Remove it again once the fleet has settled. A server kept local on
+  a machine (it holds a literal credential) never takes part: that machine keeps sending the
+  fleet's entry of the same name unchanged, so it neither removes nor overwrites the others' copy,
+  and the fleet's copy never replaces the local one. Before a copy from the server changes
+  `mcpServers`, the agent keeps this machine's own as they were (literal values and fields that
+  never sync included) under `~/.pooltime/fleet/sync-backup/mcp/<time>.json`, mode 0600: one per
+  change, the last 10 and none older than 30 days.
 - Files over 1 MiB, symlinks to files, symlinks to folders outside the profile and `.DS_Store` are
   left out.
 - An older fleet server has no config sync: the machines screen says `the fleet server keeps no

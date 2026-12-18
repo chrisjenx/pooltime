@@ -466,6 +466,41 @@ impl Engine {
         out
     }
 
+    /// The agreed copy of the MCP servers (shared form), if any.
+    fn mcp_base(&self) -> Option<Map<String, Value>> {
+        self.state
+            .files
+            .get(MCP)
+            .filter(|a| !a.deleted)
+            .and_then(|a| a.base.as_deref())
+            .and_then(|b| serde_json::from_str(b).ok())
+    }
+
+    /// The shared form of this machine's `mcpServers`. A server that is local here (it holds a
+    /// credential, or names this machine) takes no part in sync: where the agreed copy has a
+    /// server of that name (another machine's, shareable), it is carried as agreed, so this
+    /// machine never removes it from the others.
+    fn mcp_shared(&self, current: &Map<String, Value>) -> Map<String, Value> {
+        let mut shared = shared_servers(current);
+        let Some(base) = self.mcp_base() else {
+            return shared;
+        };
+        let mut carried = false;
+        for (name, v) in current {
+            if local_entry(name, v) && !shared.contains_key(name) {
+                if let Some(b) = base.get(name) {
+                    shared.insert(name.clone(), b.clone());
+                    carried = true;
+                }
+            }
+        }
+        if carried {
+            let sorted: BTreeMap<String, Value> = shared.into_iter().collect();
+            shared = sorted.into_iter().collect();
+        }
+        shared
+    }
+
     /// The local file a place reads.
     fn file_of(&self, place: &Place) -> PathBuf {
         match place {
@@ -487,7 +522,21 @@ impl Engine {
             }
             Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
         };
-        let stamp: Stamp = (meta.modified().ok(), meta.len(), self.keys_gen);
+        // The MCP servers' shared form also depends on the agreed copy (see `mcp_shared`).
+        let gen = match place {
+            Place::Mcp => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                self.state
+                    .files
+                    .get(MCP)
+                    .and_then(|a| a.base.as_deref())
+                    .hash(&mut h);
+                self.keys_gen ^ h.finish()
+            }
+            _ => self.keys_gen,
+        };
+        let stamp: Stamp = (meta.modified().ok(), meta.len(), gen);
         if let Some((s, l)) = self.read_cache.borrow().get(&key) {
             if *s == stamp {
                 return Ok(l.clone());
@@ -512,7 +561,7 @@ impl Engine {
                 return Ok(None);
             };
             let servers = v.as_object().cloned().unwrap_or_default();
-            let body = servers_bytes(&shared_servers(&servers), &self.home);
+            let body = servers_bytes(&self.mcp_shared(&servers), &self.home);
             if body.len() > rules::MAX_FILE_BYTES {
                 anyhow::bail!("over 1 MiB: not synced");
             }
@@ -694,7 +743,7 @@ impl Engine {
                 // nothing this machine has is dropped; the union goes back to the server.
                 None if place == Place::Mcp && !rf.deleted => {
                     let theirs = rules::decode(&rf.body).unwrap_or_default();
-                    match rules::union_servers(&theirs, &loc.body, false) {
+                    match rules::union_servers(&theirs, &loc.body, false, None) {
                         Some(u) if u != theirs => {
                             let file = SyncFile {
                                 path: rf.path.clone(),
@@ -826,7 +875,6 @@ impl Engine {
     fn deletions(&mut self, local: &Bundle, handled: &HashSet<String>) -> Vec<SyncChange> {
         let mut dels: Vec<(String, u64, String)> = Vec::new();
         let mut blocked = BTreeSet::new();
-        let mut emptied = BTreeSet::new();
         let mut gone: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
         for (p, a) in &self.state.files {
             if a.deleted || local.contains_key(p) || handled.contains(p) || self.unread.contains(p)
@@ -850,28 +898,15 @@ impl Engine {
                 r => r,
             };
             let was_missing = self.prev_roots.get(&root) == Some(&Root::Missing);
-            let live = self
-                .state
-                .files
-                .iter()
-                .filter(|(p, a)| {
-                    !a.deleted
-                        && root_of(p) == root
-                        && self.place(p).is_some_and(|pl| pl.deletable())
-                })
-                .count();
-            let all_gone = files.len() == live;
             match now {
-                // A folder that was missing, or lost every file this machine agreed on (a
-                // wiped and recreated config dir): its files are new here again, and the
-                // server's copies come back. Never tombstones.
-                Some(Root::Ok | Root::Empty) if was_missing || (all_gone && !self.confirmed) => {
+                // A folder that was missing in the last collect (a wiped and recreated config
+                // dir): its files are new here again, and the server's copies come back. Never
+                // tombstones, unless the deletion is confirmed.
+                Some(Root::Ok | Root::Empty) if was_missing && !self.confirmed => {
                     fresh.extend(files.into_iter().map(|(p, _)| p));
                 }
-                Some(Root::Ok) => dels.extend(files.into_iter().map(|(p, s)| (p, s, root.clone()))),
-                Some(Root::Empty) => {
-                    emptied.insert(root.clone());
-                    dels.extend(files.into_iter().map(|(p, s)| (p, s, root.clone())));
+                Some(Root::Ok | Root::Empty) => {
+                    dels.extend(files.into_iter().map(|(p, s)| (p, s, root.clone())))
                 }
                 _ => {
                     blocked.insert(root);
@@ -906,10 +941,10 @@ impl Engine {
                 .count();
             *n > 1 && n * 4 > had
         });
-        if (dels.len() > MAX_DELETES || big_part || !emptied.is_empty()) && !self.confirmed {
+        if (dels.len() > MAX_DELETES || big_part) && !self.confirmed {
             let folders: Vec<&str> = per_root.keys().copied().collect();
             self.status.problems.push(format!(
-                "{} deletions held back (in {}): if they are meant, run `pooltime agent share --confirm-deletes`",
+                "{} deletions held back (in {}): if they are meant, run `pooltime agent share --confirm-deletes`; a folder gone since the last pass gets the server's copies back instead",
                 dels.len(),
                 folders.join(", ")
             ));
@@ -1135,15 +1170,12 @@ impl Engine {
         if matches!(place, Place::OwnMarkets | Place::Cache(_)) {
             return Ok(());
         }
-        let body = match place {
-            Place::Mcp => {
-                let raw = crate::claude_code::read_top_key(&self.ctx.claude_json, "mcpServers")
-                    .unwrap_or(Value::Null);
-                serde_json::to_vec_pretty(&raw)?
-            }
-            _ => loc.body.clone(),
-        };
-        save_backup(&self.ctx.state_dir, path, &body)
+        if let Place::Mcp = place {
+            let raw = crate::claude_code::read_top_key(&self.ctx.claude_json, "mcpServers")
+                .unwrap_or(Value::Null);
+            return save_mcp_backup(&self.ctx.state_dir, &raw);
+        }
+        save_backup(&self.ctx.state_dir, path, &loc.body)
     }
 
     /// Write (or delete) the server's copy here, unless the file changed since it was read
@@ -1226,7 +1258,17 @@ impl Engine {
                 let expect_shared = loc.map(|l| l.sha256.clone());
                 let home = self.home.clone();
                 let mut skipped = false;
-                let mut backup_err = None;
+                // This machine's servers as they are, before a copy from the server changes
+                // them: literal values and fields that never sync included. Once per apply.
+                if let Some(raw) =
+                    crate::claude_code::read_top_key(&self.ctx.claude_json, "mcpServers")
+                {
+                    let current = raw.as_object().cloned().unwrap_or_default();
+                    if merge_servers(&current, &shared) != current {
+                        save_mcp_backup(&self.ctx.state_dir, &raw)
+                            .context("backing up mcpServers; not changed")?;
+                    }
+                }
                 let outcome = crate::claude_code::patch_json_keys(
                     &self.ctx.claude_json,
                     0o600,
@@ -1237,7 +1279,7 @@ impl Engine {
                             .and_then(Value::as_object)
                             .cloned()
                             .unwrap_or_default();
-                        let now = shared_servers(&current);
+                        let now = self.mcp_shared(&current);
                         let now_sha = (!now.is_empty() || top.contains_key("mcpServers"))
                             .then(|| rules::sha256_hex(&servers_bytes(&now, &home)));
                         if now_sha != expect_shared && expect_shared.is_some() {
@@ -1248,27 +1290,51 @@ impl Engine {
                         if top.get("mcpServers") == Some(&Value::Object(merged.clone())) {
                             return false;
                         }
-                        // This machine's servers as they were, before any copy from the server
-                        // replaces them: literal values and fields that never sync included.
-                        let raw = top.get("mcpServers").cloned().unwrap_or(Value::Null);
-                        let saved = serde_json::to_vec_pretty(&raw)
-                            .map_err(anyhow::Error::from)
-                            .and_then(|b| save_backup(&self.ctx.state_dir, MCP, &b));
-                        if let Err(e) = saved {
-                            backup_err = Some(e);
-                            return false;
-                        }
                         top.insert("mcpServers".into(), Value::Object(merged));
                         true
                     },
                 )?;
-                if let Some(e) = backup_err {
-                    return Err(e.context("backing up mcpServers; not changed"));
-                }
                 Ok(outcome != WriteOutcome::GaveUp && !skipped)
             }
         }
     }
+}
+
+/// MCP server backups kept, at most, and for how long.
+const MCP_BACKUPS_KEEP: usize = 10;
+const MCP_BACKUPS_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// Keep this machine's raw `mcpServers` as `sync-backup/mcp/<ms>.json` (0600; it may hold
+/// literal credentials, so only the last [`MCP_BACKUPS_KEEP`] within 30 days are kept).
+fn save_mcp_backup(state_dir: &Path, raw: &Value) -> Result<()> {
+    let dir = state_dir.join("sync-backup").join("mcp");
+    crate::fsutil::create_private_dir(&dir)?;
+    let now = crate::util::now_ms();
+    let mut to = dir.join(format!("{now}.json"));
+    let mut n = 1;
+    while to.exists() {
+        to = dir.join(format!("{now}-{n}.json"));
+        n += 1;
+    }
+    atomic_write(&to, &serde_json::to_vec_pretty(raw)?, 0o600)?;
+    // Oldest first by the time in the name; drop what is over the count or too old.
+    let mut all: Vec<(u64, PathBuf)> = std::fs::read_dir(&dir)?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ms = name.split(['.', '-']).next()?.parse::<u64>().ok()?;
+            Some((ms, e.path()))
+        })
+        .collect();
+    all.sort();
+    let cutoff = now.saturating_sub(MCP_BACKUPS_FOR.as_millis() as u64);
+    let over = all.len().saturating_sub(MCP_BACKUPS_KEEP);
+    for (i, (ms, p)) in all.iter().enumerate() {
+        if i < over || *ms < cutoff {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    Ok(())
 }
 
 /// Keep `body` as `sync-backup/<ms>/<path>` in the agent's private fleet dir (0600).
