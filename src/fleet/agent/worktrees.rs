@@ -30,9 +30,22 @@ pub struct Worktree {
     pub touched: Option<SystemTime>,
     /// Short name of the remote default branch (`main`), never deleted locally.
     pub default_branch: Option<String>,
+    /// Changes to tracked files (staged or not); untracked and ignored files don't count.
+    pub tracked_changes: bool,
+    /// The branch has commits it didn't start from (its reflog's first entry), so "in the
+    /// default branch" means its work landed, not that nothing was done yet.
+    pub own_commits: bool,
+    /// The branch's upstream is gone (deleted after a merge, say).
+    pub upstream_gone: bool,
 }
 
 impl Worktree {
+    /// Its work really landed: commits of its own now in the default branch, or its upstream
+    /// deleted with nothing unpushed. A fresh worktree with no commits is not merged here.
+    pub fn work_landed(&self) -> bool {
+        (self.merged && self.own_commits) || (self.upstream_gone && !self.unpushed)
+    }
+
     pub fn idle(&self, now: SystemTime) -> Option<Duration> {
         self.touched
             .map(|t| now.duration_since(t).unwrap_or(Duration::ZERO))
@@ -208,8 +221,15 @@ fn inspect(
     let in_default = default.is_some_and(|d| {
         git(wt, &["merge-base", "--is-ancestor", "HEAD", d]).is_ok_and(|o| o.status.success())
     });
-    let merged = in_default || (!unpushed && upstream_gone(wt, e.branch.as_deref()));
+    let gone = upstream_gone(wt, e.branch.as_deref());
+    let merged = in_default || (!unpushed && gone);
+    let tracked_changes = git_out(wt, &["status", "--porcelain", "--untracked-files=no"])
+        .is_none_or(|s| !s.trim().is_empty());
+    let own_commits = own_commits(wt, e.branch.as_deref());
     Worktree {
+        tracked_changes,
+        own_commits,
+        upstream_gone: gone,
         repo: repo.to_owned(),
         repo_path: repo_path.to_path_buf(),
         touched: last_touched(wt),
@@ -240,6 +260,34 @@ fn is_local_file(path: &str) -> bool {
         || name == "CLAUDE.local.md"
         || name == "local.properties"
         || path.ends_with(".claude/settings.local.json")
+}
+
+/// HEAD is not where the branch started (the oldest entry of its reflog). Unknown: false.
+fn own_commits(wt: &Path, branch: Option<&str>) -> bool {
+    let Some(b) = branch else { return false };
+    let r = format!("refs/heads/{b}");
+    let Some(log) = git_out(wt, &["reflog", "show", "--format=%H", &r]) else {
+        return false;
+    };
+    let Some(start) = log.lines().map(str::trim).rfind(|l| !l.is_empty()) else {
+        return false;
+    };
+    git_out(wt, &["rev-parse", "HEAD"]).is_some_and(|h| h.trim() != start)
+}
+
+/// How long ago the worktree's tracked files and its index last changed (their newest mtime).
+/// `None` when git can't list them. Blocking: stats every tracked file.
+pub fn tracked_idle(wt: &Path, now: SystemTime) -> Option<Duration> {
+    let files = git_out(wt, &["ls-files", "-z"])?;
+    let index = git_out(wt, &["rev-parse", "--git-path", "index"]).map(|p| wt.join(p.trim()))?;
+    let newest = files
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(|f| wt.join(f))
+        .chain([index, wt.to_path_buf()])
+        .filter_map(|p| std::fs::symlink_metadata(p).ok()?.modified().ok())
+        .max()?;
+    Some(now.duration_since(newest).unwrap_or(Duration::ZERO))
 }
 
 fn upstream_gone(wt: &Path, branch: Option<&str>) -> bool {
@@ -340,6 +388,9 @@ pub(crate) mod tests {
             merged: true,
             touched: None,
             default_branch: Some("main".into()),
+            tracked_changes: false,
+            own_commits: true,
+            upstream_gone: false,
         }
     }
 

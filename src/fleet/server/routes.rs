@@ -510,43 +510,48 @@ async fn dispatch(
         }
     }
     state.refresh_weights();
-    let (placed, repo) = {
+    let profile = req.profile.as_deref().is_some_and(|p| !p.trim().is_empty());
+    let needs = if profile {
+        // An older agent would quietly start it in its default profile.
+        capability::PROFILES
+    } else if req.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+        // An older agent would quietly start it on its default model.
+        capability::MODEL
+    } else if req.images.is_empty() {
+        capability::DISPATCH
+    } else {
+        capability::IMAGES
+    };
+    // Place and queue under one lock, so the next dispatch counts this one.
+    let (placed, id, rx) = {
         let mut reg = state.registry();
-        let profile = req.profile.as_deref().is_some_and(|p| !p.trim().is_empty());
-        let needs = if profile {
-            // An older agent would quietly start it in its default profile.
-            capability::PROFILES
-        } else if req.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
-            // An older agent would quietly start it on its default model.
-            capability::MODEL
-        } else if req.images.is_empty() {
-            capability::DISPATCH
-        } else {
-            capability::IMAGES
-        };
-        let placed = reg.place(&req.repo, req.machine.as_deref(), needs, Instant::now())?;
+        let now = Instant::now();
+        let placed = reg.place(&req.repo, req.machine.as_deref(), needs, now)?;
         let repo = reg
             .repo_name(&placed.machine, &req.repo)
             .unwrap_or(req.repo);
-        (placed, repo)
-    };
-    let command = Command::Dispatch {
-        repo,
-        name: req.name,
-        prompt: req.prompt,
-        attach: req.attach,
-        subdir: req.subdir,
-        images: req.images,
-        model: req.model.filter(|m| !m.trim().is_empty()),
-        client_ref: req.client_ref,
-        profile: req.profile.filter(|p| !p.trim().is_empty()),
+        let command = Command::Dispatch {
+            repo,
+            name: req.name,
+            prompt: req.prompt,
+            attach: req.attach,
+            subdir: req.subdir,
+            images: req.images,
+            model: req.model.filter(|m| !m.trim().is_empty()),
+            client_ref: req.client_ref,
+            profile: req.profile.filter(|p| !p.trim().is_empty()),
+        };
+        let (id, rx) = reg
+            .enqueue_placed(&placed, command, now)
+            .map_err(ApiError::from)?;
+        (placed, id, rx)
     };
     if let Some(w) = &placed.warning {
         tracing::warn!(machine = %placed.machine, "placement: {w}");
     }
     let machine = placed.machine.clone();
     match state
-        .call(&machine, command, state.settings.command_wait)
+        .await_result(id, rx, state.settings.command_wait, true)
         .await
     {
         Ok(result) => {
@@ -840,8 +845,6 @@ fn internal(e: anyhow::Error) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
 
-/// `GET /fleet/v1/push`: whether pushes are on, what they announce, and the Firebase client
-/// identifiers an app needs.
 /// Project weights next to what projects are seen to cost, with suggestions.
 #[derive(Serialize)]
 struct WeightsView {
@@ -917,6 +920,8 @@ async fn weights_set(
     weights_view(&state, true)
 }
 
+/// `GET /fleet/v1/push`: whether pushes are on, what they announce, and the Firebase client
+/// identifiers an app needs.
 async fn push_get(
     State(state): State<Shared>,
     headers: HeaderMap,

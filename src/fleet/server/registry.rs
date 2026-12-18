@@ -53,10 +53,21 @@ struct Entry {
     claimed: HashMap<String, Instant>,
     /// New sessions from dispatch answers that no report has listed yet, with when they came.
     provisional: Vec<(SessionInfo, Instant)>,
-    /// Weights of sessions placed here that no report has listed yet, oldest first: placement
-    /// counts them, so a burst of dispatches spreads out. Each goes when a report lists a new
-    /// session, its dispatch fails, or after [`PROVISIONAL_FOR`].
-    placed: VecDeque<(f64, Instant)>,
+    /// Sessions dispatched here that no report has listed yet: placement counts their weight,
+    /// so a burst of dispatches spreads out. Each goes when a report lists the session its
+    /// dispatch started, the dispatch fails, or after [`PROVISIONAL_FOR`].
+    placed: Vec<Placed>,
+}
+
+/// A dispatch [`Registry::enqueue_placed`] queued, until its session shows up in a report.
+#[derive(Debug)]
+struct Placed {
+    /// The dispatch command's id.
+    command: String,
+    /// The session its result named, once it answered.
+    session: Option<String>,
+    weight: f64,
+    at: Instant,
 }
 
 impl Entry {
@@ -278,22 +289,14 @@ impl Registry {
         match self.machines.get_mut(name) {
             Some(e) => {
                 let was_offline = now.saturating_duration_since(e.last_seen) >= stale;
-                // Each session the last report didn't list stands for one placement.
-                let new = report
-                    .sessions
-                    .iter()
-                    .filter(|s| {
-                        !e.report
-                            .sessions
-                            .iter()
-                            .any(|o| o.session_id == s.session_id)
-                    })
-                    .count();
-                for _ in 0..new {
-                    e.placed.pop_front();
-                }
-                e.placed
-                    .retain(|(_, at)| now.saturating_duration_since(*at) < PROVISIONAL_FOR);
+                // A placement goes once a report lists the session its dispatch started.
+                e.placed.retain(|p| {
+                    now.saturating_duration_since(p.at) < PROVISIONAL_FOR
+                        && !p
+                            .session
+                            .as_ref()
+                            .is_some_and(|id| report.sessions.iter().any(|s| &s.session_id == id))
+                });
                 e.report = report;
                 e.last_seen = now;
                 e.reclaim(was_offline, now);
@@ -312,7 +315,7 @@ impl Registry {
                     notify: Arc::new(Notify::new()),
                     claimed: HashMap::new(),
                     provisional: Vec::new(),
-                    placed: VecDeque::new(),
+                    placed: Vec::new(),
                 };
                 e.reclaim(true, now);
                 self.machines.insert(name.to_string(), e);
@@ -536,7 +539,8 @@ impl Registry {
 
     /// Pick a machine for a new session in `repo`, and say why; one picked automatically must
     /// also list `needs` (a forced one that lacks it is refused when the command is queued).
-    /// The session's weight counts on the machine until its report lists a new session.
+    /// Queue the dispatch with [`Registry::enqueue_placed`] (under the same lock) so its weight
+    /// counts on the machine.
     pub fn place(
         &mut self,
         repo: &str,
@@ -557,8 +561,8 @@ impl Registry {
                 pending: e
                     .placed
                     .iter()
-                    .filter(|(_, at)| now.saturating_duration_since(*at) < PROVISIONAL_FOR)
-                    .map(|(w, _)| w)
+                    .filter(|p| now.saturating_duration_since(p.at) < PROVISIONAL_FOR)
+                    .map(|p| p.weight)
                     .sum(),
             })
             .collect();
@@ -572,10 +576,27 @@ impl Registry {
             },
         )?;
         self.round_robin = self.round_robin.wrapping_add(1);
-        if let Some(e) = self.machines.get_mut(&chosen.machine) {
-            e.placed.push_back((chosen.weight, now));
-        }
         Ok(chosen)
+    }
+
+    /// [`Registry::enqueue`] a dispatch on the machine `placed` chose; its weight counts there
+    /// until a report lists the session it started, it fails, or [`PROVISIONAL_FOR`] passes.
+    pub fn enqueue_placed(
+        &mut self,
+        placed: &Placement,
+        command: Command,
+        now: Instant,
+    ) -> Result<(String, oneshot::Receiver<CommandResult>), EnqueueError> {
+        let (id, rx) = self.enqueue(&placed.machine, command, now)?;
+        if let Some(e) = self.machines.get_mut(&placed.machine) {
+            e.placed.push(Placed {
+                command: id.clone(),
+                session: None,
+                weight: placed.weight,
+                at: now,
+            });
+        }
+        Ok((id, rx))
     }
 
     /// Queue `command` for `machine` (online, with the capability the command needs) and wake
@@ -638,9 +659,23 @@ impl Registry {
             Some(p) if p.machine == machine => (p.starts, p.ends.clone()),
             _ => return false,
         };
-        // A dispatch that failed started nothing: its placement no longer counts.
-        if let (true, false, Some(e)) = (starts, result.ok, self.machines.get_mut(machine)) {
-            e.placed.pop_back();
+        // A dispatch that failed started nothing: its placement no longer counts. One that
+        // worked counts until a report lists its session.
+        if let (true, Some(e)) = (starts, self.machines.get_mut(machine)) {
+            let session = result
+                .session
+                .as_ref()
+                .map(|s| s.session_id.clone())
+                .or_else(|| result.session_id.clone());
+            match (result.ok, session) {
+                (true, Some(sid)) => {
+                    if let Some(p) = e.placed.iter_mut().find(|p| p.command == id) {
+                        p.session = Some(sid);
+                    }
+                }
+                (true, None) => {}
+                (false, _) => e.placed.retain(|p| p.command != id),
+            }
         }
         if let (true, Some(gone), Some(e)) = (result.ok, ends, self.machines.get_mut(machine)) {
             let before = e.provisional.len();
@@ -1190,6 +1225,31 @@ mod tests {
         }
     }
 
+    fn dispatch_cmd() -> Command {
+        Command::Dispatch {
+            repo: "app".into(),
+            name: "n".into(),
+            prompt: "p".into(),
+            attach: false,
+            subdir: None,
+            images: vec![],
+            model: None,
+            client_ref: None,
+            profile: None,
+        }
+    }
+
+    /// Place a session in `app` and queue its dispatch, as the dispatch route does.
+    fn place_and_queue(
+        r: &mut Registry,
+        machine: Option<&str>,
+        now: Instant,
+    ) -> (Placement, String) {
+        let p = r.place("app", machine, "dispatch", now).unwrap();
+        let (id, _rx) = r.enqueue_placed(&p, dispatch_cmd(), now).unwrap();
+        (p, id)
+    }
+
     #[test]
     fn a_burst_of_placements_spreads_until_reports_list_the_sessions() {
         let t0 = Instant::now();
@@ -1199,30 +1259,44 @@ mod tests {
         rep.capacity = Some(12);
         r.report("a", rep.clone(), t0);
         r.report("b", rep.clone(), t0);
-        let picks: Vec<String> = (0..4)
-            .map(|_| r.place("app", None, "dispatch", t0).unwrap().machine)
+        let picks: Vec<(String, String)> = (0..4)
+            .map(|_| {
+                let (p, id) = place_and_queue(&mut r, None, t0);
+                (p.machine, id)
+            })
             .collect();
         // Round robin alone would also alternate; check the weight is what counts.
-        assert_eq!(picks, ["a", "b", "a", "b"]);
-        let p = r.place("app", None, "dispatch", t0).unwrap();
+        let machines: Vec<&str> = picks.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(machines, ["a", "b", "a", "b"]);
+        let p = r.place("app", Some("a"), "dispatch", t0).unwrap();
         assert_eq!(p.busy, 9.0, "two placed on it, plus this one");
 
-        // A report listing one new session retires one placement; the rest stay counted.
-        let mut listed = report(&["s1"]);
-        listed.capacity = Some(12);
-        listed.sessions[0].state = crate::fleet::proto::SessionState::Working;
-        listed.sessions[0].project = "app".into();
-        r.report(&p.machine, listed, t0 + Duration::from_secs(1));
-        let q = r
-            .place(
-                "app",
-                Some(&p.machine),
-                "dispatch",
-                t0 + Duration::from_secs(1),
-            )
-            .unwrap();
-        // s1 (3) + two still placed (6) + this one (3).
-        assert_eq!(q.busy, 12.0);
+        // A report listing a session nobody dispatched retires nothing.
+        let working = |ids: &[&str]| {
+            let mut rep = report(ids);
+            rep.capacity = Some(12);
+            for s in &mut rep.sessions {
+                s.state = crate::fleet::proto::SessionState::Working;
+                s.project = "app".into();
+            }
+            rep
+        };
+        let t1 = t0 + Duration::from_secs(1);
+        r.report("a", working(&["other"]), t1);
+        // other (3) + two placed (6) + this one (3).
+        assert_eq!(
+            r.place("app", Some("a"), "dispatch", t1).unwrap().busy,
+            12.0
+        );
+
+        // The first dispatch on a answers with s1; a report listing s1 retires just that one.
+        assert!(r.complete("a", &picks[0].1, ok_dispatch("s1"), t1));
+        r.report("a", working(&["other", "s1"]), t1);
+        // other (3) + s1 (3) + one still placed (3) + this one (3).
+        assert_eq!(
+            r.place("app", Some("a"), "dispatch", t1).unwrap().busy,
+            12.0
+        );
 
         // After the window they no longer count.
         let late = t0 + PROVISIONAL_FOR + Duration::from_secs(1);
@@ -1239,20 +1313,9 @@ mod tests {
         let t0 = Instant::now();
         let mut r = Registry::new(Duration::from_secs(15));
         r.report("a", report(&[]), t0);
-        let p = r.place("app", None, "dispatch", t0).unwrap();
+        let (p, id) = place_and_queue(&mut r, None, t0);
         assert_eq!(p.busy, 2.0);
-        let start = || Command::Dispatch {
-            repo: "app".into(),
-            name: "n".into(),
-            prompt: "p".into(),
-            attach: false,
-            subdir: None,
-            images: vec![],
-            model: None,
-            client_ref: None,
-            profile: None,
-        };
-        let (id, _rx) = r.enqueue("a", start(), t0).unwrap();
+        assert_eq!(r.place("app", None, "dispatch", t0).unwrap().busy, 4.0);
         let failed = CommandResult {
             ok: false,
             ..CommandResult::default()
@@ -1260,7 +1323,7 @@ mod tests {
         assert!(r.complete("a", &id, failed, t0));
         assert_eq!(r.place("app", None, "dispatch", t0).unwrap().busy, 2.0);
 
-        let (id, _rx) = r.enqueue("a", start(), t0).unwrap();
+        let (id, _rx) = r.enqueue("a", dispatch_cmd(), t0).unwrap();
         assert!(r.complete("a", &id, ok_dispatch("s9"), t0));
         r.note_placement("s9", p.clone(), t0);
         r.report("a", report(&["s9"]), t0);

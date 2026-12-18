@@ -305,7 +305,7 @@ auto_update = true                # install new pooltime releases and restart on
 enabled = true                    # automatic cleanup on or off
 worktree_idle_hours = 24          # how long a finished worktree sits untouched before removal
 interval_minutes = 30             # how often the cleanup runs
-build_output = true               # delete merged worktrees' target/ and build/ at once
+build_output = true               # delete target/ and build/ of merged, clean, idle worktrees
 builtin_caches = true             # trim Xcode, Gradle and cargo caches (see Safe worktree auto-clean)
 
 [rewind]                          # see "Rewinding a session"
@@ -1496,18 +1496,26 @@ from fresh git state just before removal. Removal is `git worktree remove` (whic
 tree; its build output goes with it), then `git branch -d` for its branch unless that is the
 default branch.
 
-**Build output** (`[cleanup] build_output`, on by default): a merged worktree that isn't removed yet
+**Build output** (`[cleanup] build_output`, on by default): a worktree that isn't removed yet
 (still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`
-folders at the next pass, at any depth, but only folders that git lists as untracked and ignored,
-that hold no tracked file and no git checkout, and never while a session or process has its working
-directory inside the worktree. Its sources stay until the worktree's own rule removes it.
+folders only when all of these hold: its work has landed (the branch has commits of its own and
+they are in the default branch, or its upstream was deleted with nothing unpushed); it has no
+changes to tracked files; nothing changed its tracked files or index for at least an hour; and no
+session or process has its working directory inside it. Only folders that git lists as untracked
+and ignored go, at any depth, that hold no tracked file and no git checkout. Just before deleting,
+the agent lists sessions and processes again and re-reads git; any doubt keeps the folders. Its
+sources stay until the worktree's own rule removes it.
 
-**Caches:** the oldest top-level entries of a cache folder go while it is over its cap (never `/`,
-the home folder or a parent of it, never through a symlink). Built in (`[cleanup] builtin_caches`,
-on by default), each only when it exists: Xcode's `~/Library/Developer/Xcode/DerivedData` (40 GB),
-Gradle's `~/.gradle/caches/build-cache-1` and each transforms folder (`transforms-*`,
-`<version>/transforms`; 20 GB each), and cargo's `~/.cargo/registry/cache/<registry>` (10 GB). A
-`[[cleanup.caches]]` entry with the same path sets another cap. Nothing else is deleted.
+**Caches:** the entries of a cache folder that were written to least recently (by the newest time
+inside each, a few levels deep) go while it is over its cap (never `/`, the home folder or a parent
+of it, never through a symlink). A cache is left alone for the pass while the tool that fills it
+runs: Xcode or `xcodebuild` for DerivedData, a Gradle or Kotlin daemon (or `gradle`) for
+`~/.gradle`, `cargo` or `rustc` for `~/.cargo`; and also when the agent can't list processes.
+Built in (`[cleanup] builtin_caches`, on by default), each only when it exists: Xcode's
+`~/Library/Developer/Xcode/DerivedData` (40 GB), Gradle's `~/.gradle/caches/build-cache-1` and each
+transforms folder (`transforms-*`, `<version>/transforms`; 20 GB each), and cargo's
+`~/.cargo/registry/cache/<registry>` (10 GB). A `[[cleanup.caches]]` entry with the same path sets
+another cap. Nothing else is deleted.
 
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
 and at once (at most every 10 minutes) while free disk is under the low-disk floor (10 GiB or 5% of

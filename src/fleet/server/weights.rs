@@ -102,7 +102,11 @@ impl WeightsFile {
     }
 }
 
-/// Set (or clear) `project`'s weight in `paths`' `config.toml`, keeping everything else.
+/// One read-modify-write of `config.toml`'s weights at a time in this process.
+static WRITE: Mutex<()> = Mutex::new(());
+
+/// Set (or clear) `project`'s weight in `paths`' `config.toml`. Only `[fleet.weights]` changes:
+/// comments, key order, other keys and unknown keys stay as they are.
 pub fn write(
     paths: &crate::config::Paths,
     project: &str,
@@ -110,16 +114,62 @@ pub fn write(
 ) -> anyhow::Result<()> {
     let project = project.trim();
     anyhow::ensure!(!project.is_empty(), "name a project");
-    let mut cfg = crate::config::Config::load_file(paths)?;
+    let _one = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let text = match std::fs::read_to_string(&paths.config) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", paths.config.display())),
+    };
+    let next = edit_weights(&text, project, weight)
+        .with_context(|| format!("editing {}", paths.config.display()))?;
+    // The result must still be a valid config.
+    toml::from_str::<crate::config::Config>(&next)
+        .with_context(|| format!("{} would not parse after the edit", paths.config.display()))?;
+    paths.ensure()?;
+    crate::fsutil::atomic_write(&paths.config, next.as_bytes(), 0o600)
+        .with_context(|| format!("writing {}", paths.config.display()))
+}
+
+/// `text` with `project`'s entry in `[fleet.weights]` set to `weight` (or removed).
+pub fn edit_weights(
+    text: &str,
+    project: &str,
+    weight: Option<ProjectWeight>,
+) -> anyhow::Result<String> {
+    use toml_edit::{DocumentMut, Item, Table};
+    let mut doc: DocumentMut = text.parse()?;
+    let root = doc.as_table_mut();
+    if !root.contains_key("fleet") {
+        let mut t = Table::new();
+        t.set_implicit(true);
+        root.insert("fleet", Item::Table(t));
+    }
+    let fleet = root["fleet"]
+        .as_table_like_mut()
+        .context("fleet is not a table")?;
     match weight {
         Some(w) => {
-            cfg.fleet.weights.insert(project.to_owned(), w);
+            if fleet.get("weights").is_none() {
+                fleet.insert("weights", Item::Table(Table::new()));
+            }
+            let weights = fleet
+                .get_mut("weights")
+                .and_then(|i| i.as_table_like_mut())
+                .context("fleet.weights is not a table")?;
+            let v = if [1.0, 2.0, 3.0].contains(&w.0) {
+                toml_edit::value(w.label())
+            } else {
+                toml_edit::value(w.0)
+            };
+            weights.insert(project, v);
         }
         None => {
-            cfg.fleet.weights.remove(project);
+            if let Some(weights) = fleet.get_mut("weights").and_then(|i| i.as_table_like_mut()) {
+                weights.remove(project);
+            }
         }
     }
-    cfg.save(paths)
+    Ok(doc.to_string())
 }
 
 /// One project's sample from one machine tick: its share of the machine's load in weight units.
@@ -604,5 +654,42 @@ mod tests {
         let w = parse(&std::fs::read_to_string(&paths.config).unwrap()).unwrap();
         assert!(!w.contains_key("web"));
         assert!(write(&paths, " ", None).is_err());
+    }
+
+    #[test]
+    fn write_keeps_comments_order_and_unknown_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::under(d.path());
+        std::fs::create_dir_all(d.path()).unwrap();
+        let before = "# my pool\nport = 3999 # not the default\nsome_future_key = \"kept\"\n\n\
+                      [fleet]\nenabled = true\n\n[fleet.weights]\n# heavy KMP app\nweb = \"light\"\n";
+        std::fs::write(&paths.config, before).unwrap();
+        write(&paths, "acme/app", Some(ProjectWeight(3.0))).unwrap();
+        write(&paths, "odd", Some(ProjectWeight(1.5))).unwrap();
+        let text = std::fs::read_to_string(&paths.config).unwrap();
+        assert!(
+            text.starts_with(
+                "# my pool\nport = 3999 # not the default\nsome_future_key = \"kept\"\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("# heavy KMP app\nweb = \"light\"\n"),
+            "{text}"
+        );
+        assert!(text.contains("\"acme/app\" = \"heavy\""), "{text}");
+        assert!(text.contains("odd = 1.5"), "{text}");
+        assert!(
+            !text.contains("five_hour_exp"),
+            "no defaults written: {text}"
+        );
+        write(&paths, "web", None).unwrap();
+        let text = std::fs::read_to_string(&paths.config).unwrap();
+        assert!(!text.contains("web ="), "{text}");
+        assert!(text.contains("enabled = true"));
+        // No file yet: just the table.
+        let fresh = edit_weights("", "app", Some(ProjectWeight(2.0))).unwrap();
+        assert_eq!(parse(&fresh).unwrap()["app"], 2.0);
+        assert!(!fresh.contains("[fleet]\n"), "implicit parent: {fresh}");
     }
 }

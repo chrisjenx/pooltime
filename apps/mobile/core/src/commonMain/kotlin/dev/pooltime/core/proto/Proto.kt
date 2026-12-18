@@ -214,7 +214,7 @@ data class Placement(
     val warning: String? = null,
     /** The project's weight. */
     val weight: Double = 0.0,
-    /** The machine's weighted busy count before this session, and its capacity. */
+    /** The machine's weighted busy count including this session, and its capacity. */
     val busy: Double = 0.0,
     val capacity: Double = 0.0,
     val load1: Double? = null,

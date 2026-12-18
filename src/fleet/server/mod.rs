@@ -413,7 +413,19 @@ impl FleetState {
             .registry()
             .enqueue(machine, command, Instant::now())
             .map_err(CallError::Enqueue)?;
-        if wakes && !reads {
+        self.await_result(id, rx, wait, wakes && !reads).await
+    }
+
+    /// Wait up to `wait` for the answer to the queued command `id` (cancelling it on timeout or
+    /// when dropped), first waking the `/events` streams when `wakes`.
+    pub async fn await_result(
+        &self,
+        id: String,
+        rx: tokio::sync::oneshot::Receiver<CommandResult>,
+        wait: Duration,
+        wakes: bool,
+    ) -> Result<CommandResult, CallError> {
+        if wakes {
             self.bump();
         }
         let guard = CancelOnDrop {

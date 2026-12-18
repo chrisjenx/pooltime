@@ -1314,6 +1314,18 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_role_is_heavy() {
+        let role = |s: &str| serde_json::from_str::<MachineRole>(s).unwrap();
+        assert_eq!(role(r#""light""#), MachineRole::Light);
+        assert_eq!(role(r#""heavy""#), MachineRole::Heavy);
+        assert_eq!(role(r#""gpu-box""#), MachineRole::Heavy);
+        assert_eq!(MachineRole::default(), MachineRole::Heavy);
+        let r: MachineReport =
+            serde_json::from_value(serde_json::json!({"machine": "m", "role": "turbo"})).unwrap();
+        assert_eq!(r.role, Some(MachineRole::Heavy));
+    }
+
+    #[test]
     fn report_round_trips() {
         let report = MachineReport {
             protocol: PROTOCOL_VERSION,

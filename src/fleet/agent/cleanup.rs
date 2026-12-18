@@ -236,14 +236,167 @@ pub struct PassReport {
     /// Build output of merged worktrees deleted (or, on a dry run, that would be).
     pub builds: Vec<Cleanup>,
     pub caches: Vec<CacheReport>,
+    /// Caches left alone this pass because the tool that fills them is running (or running
+    /// processes are unknown).
+    pub skipped: Vec<String>,
     /// Removals actually made (none on a dry run).
     pub removed: Vec<Cleanup>,
     pub errors: Vec<String>,
 }
 
+/// What runs on the machine right now, asked again just before something is deleted.
+pub trait Live {
+    /// Working directories of the running sessions and processes; `None` when unknown.
+    fn cwds(&self) -> Option<Vec<PathBuf>>;
+    /// Command lines of the running processes; `None` when unknown.
+    fn commands(&self) -> Option<Vec<String>>;
+}
+
+/// Nothing known: deletes that need a fresh look are skipped.
+pub struct Unknown;
+
+impl Live for Unknown {
+    fn cwds(&self) -> Option<Vec<PathBuf>> {
+        None
+    }
+    fn commands(&self) -> Option<Vec<String>> {
+        None
+    }
+}
+
+/// A worktree's build output may go only after this long without a change to its tracked
+/// files or index.
+pub const BUILD_OUTPUT_IDLE: Duration = Duration::from_secs(3600);
+
+/// Why a worktree keeps its build output; empty when it may go.
+pub fn build_output_keep(
+    wt: &Worktree,
+    in_use: bool,
+    tracked_idle: Option<Duration>,
+) -> Vec<&'static str> {
+    let mut why = Vec::new();
+    if wt.locked {
+        why.push("locked");
+    }
+    if !wt.work_landed() {
+        why.push("its work has not landed");
+    }
+    if wt.tracked_changes {
+        why.push("changes to tracked files");
+    }
+    if in_use {
+        why.push("in use");
+    }
+    if tracked_idle.is_none_or(|d| d < BUILD_OUTPUT_IDLE) {
+        why.push("touched in the last hour");
+    }
+    why
+}
+
+/// Delete (or on a dry run, list) `wt`'s build output when [`build_output_keep`] allows,
+/// asking `live` again and re-reading git just before deleting.
+fn clean_build_output(
+    wt: &Worktree,
+    cwds: Option<&[PathBuf]>,
+    live: &dyn Live,
+    dry_run: bool,
+    now: SystemTime,
+    report: &mut PassReport,
+) {
+    let Some(cwds) = cwds else { return };
+    let ok = |w: &Worktree, cwds: &[PathBuf]| {
+        build_output_keep(
+            w,
+            w.contains_any(cwds),
+            worktrees::tracked_idle(&w.path, now),
+        )
+        .is_empty()
+    };
+    if !ok(wt, cwds) {
+        return;
+    }
+    let dirs = build_dirs(&wt.path);
+    if dirs.is_empty() {
+        return;
+    }
+    let reason = "build output of a merged worktree";
+    if dry_run {
+        for dir in dirs {
+            report.builds.push(Cleanup {
+                at: crate::util::now_ms(),
+                bytes: dir_size(&dir),
+                path: dir.to_string_lossy().into_owned(),
+                reason: reason.into(),
+            });
+        }
+        return;
+    }
+    // A last look: what runs now, and the worktree as git sees it now.
+    let Some(fresh_cwds) = live.cwds() else {
+        return;
+    };
+    let Some(fresh) = worktrees::recheck(wt) else {
+        return;
+    };
+    if !ok(&fresh, &fresh_cwds) {
+        return;
+    }
+    for dir in dirs {
+        if !is_build_dir(&fresh.path, &dir) {
+            continue;
+        }
+        match remove_counting(&dir) {
+            Ok(bytes) => {
+                let c = Cleanup {
+                    at: crate::util::now_ms(),
+                    path: dir.to_string_lossy().into_owned(),
+                    bytes,
+                    reason: reason.into(),
+                };
+                tracing::info!(path = %c.path, bytes = c.bytes, "removed build output");
+                report.removed.push(c.clone());
+                report.builds.push(c);
+            }
+            Err(e) => report
+                .errors
+                .push(format!("build output {}: {e}", dir.display())),
+        }
+    }
+}
+
+/// Delete `dir` without following symlinks, counting the disk space its files held.
+fn remove_counting(dir: &Path) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let mut freed = 0u64;
+    let mut dirs = vec![dir.to_path_buf()];
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)?.flatten() {
+            let p = e.path();
+            let meta = std::fs::symlink_metadata(&p)?;
+            if meta.is_dir() {
+                freed = freed.saturating_add(meta.blocks().saturating_mul(512));
+                dirs.push(p.clone());
+                stack.push(p);
+            } else {
+                if meta.nlink() <= 1 {
+                    freed = freed.saturating_add(meta.blocks().saturating_mul(512));
+                }
+                std::fs::remove_file(&p)?;
+            }
+        }
+    }
+    for d in dirs.iter().rev() {
+        std::fs::remove_dir(d)?;
+    }
+    Ok(freed)
+}
+
 /// Scan, judge and (unless `dry_run`) remove. `cwds` are the working directories of running
 /// sessions and processes; `None` (unknown) keeps every worktree. `home` expands `~/` in cache
-/// paths and locates the built-in caches. Blocking.
+/// paths and locates the built-in caches. `live` is asked again just before build output goes
+/// and before a tool's cache is trimmed. Blocking.
+#[allow(clippy::too_many_arguments)]
 pub fn run_pass(
     repos: &BTreeMap<String, String>,
     policy: &CleanupConfig,
@@ -252,6 +405,7 @@ pub fn run_pass(
     dry_run: bool,
     now: SystemTime,
     home: Option<&Path>,
+    live: &dyn Live,
 ) -> PassReport {
     let mut report = PassReport::default();
     let min_idle = min_idle(policy);
@@ -275,7 +429,7 @@ pub fn run_pass(
             known_sizes.get(&wt.path).copied()
         };
         if keep.is_empty() && !dry_run {
-            match remove_worktree(&wt, cwds.unwrap_or(&[]), min_idle) {
+            match remove_worktree(&wt, live, min_idle) {
                 Ok(()) => {
                     let c = Cleanup {
                         at: crate::util::now_ms(),
@@ -297,36 +451,10 @@ pub fn run_pass(
                 }
             }
         }
-        // A merged worktree that stays (for now) loses its build output: nothing in it is
-        // anyone's work. Never while a process or session is in it.
-        let removed = keep.is_empty() && !dry_run;
-        if policy.build_output
-            && !removed
-            && wt.merged
-            && !wt.locked
-            && cwds.is_some_and(|c| !wt.contains_any(c))
-        {
-            for (dir, bytes) in build_dirs(&wt.path) {
-                if !dry_run {
-                    if let Err(e) = std::fs::remove_dir_all(&dir) {
-                        report
-                            .errors
-                            .push(format!("build output {}: {e}", dir.display()));
-                        continue;
-                    }
-                }
-                let c = Cleanup {
-                    at: crate::util::now_ms(),
-                    path: dir.to_string_lossy().into_owned(),
-                    bytes,
-                    reason: "build output of a merged worktree".into(),
-                };
-                if !dry_run {
-                    tracing::info!(path = %c.path, bytes = c.bytes, "removed build output");
-                    report.removed.push(c.clone());
-                }
-                report.builds.push(c);
-            }
+        // A worktree that stays (for now) loses its build output once its work has landed and
+        // it sits idle, clean and unused. One about to be removed takes its build output along.
+        if policy.build_output && !keep.is_empty() {
+            clean_build_output(&wt, cwds, live, dry_run, now, &mut report);
         }
         report.worktrees.push(Verdict {
             worktree: wt,
@@ -338,6 +466,27 @@ pub fn run_pass(
     for (cache, builtin) in effective_caches(policy, home) {
         if builtin && !expand(&cache.path, home).is_dir() {
             continue;
+        }
+        let dir = expand(&cache.path, home);
+        if let Some(tool) = cache_tool(&dir) {
+            match live.commands() {
+                None => {
+                    report.skipped.push(format!(
+                        "cache {}: running processes unknown",
+                        dir.display()
+                    ));
+                    continue;
+                }
+                Some(cmds) if cmds.iter().any(|c| tool.runs_in(c)) => {
+                    report.skipped.push(format!(
+                        "cache {}: {} is running",
+                        dir.display(),
+                        tool.name()
+                    ));
+                    continue;
+                }
+                Some(_) => {}
+            }
         }
         match trim_cache(&cache, home, dry_run) {
             Ok(Some(c)) => {
@@ -366,9 +515,8 @@ pub fn run_pass(
 pub const BUILD_DIR_NAMES: [&str; 2] = ["target", "build"];
 
 /// The untracked, git-ignored `target/` and `build/` folders in the worktree at `wt` (at any
-/// depth git lists them), with their sizes. Each is checked to be a real folder inside the
-/// worktree holding no tracked file and no git checkout of its own. Blocking.
-pub fn build_dirs(wt: &Path) -> Vec<(PathBuf, u64)> {
+/// depth git lists them) that [`is_build_dir`] accepts. Blocking.
+pub fn build_dirs(wt: &Path) -> Vec<PathBuf> {
     let Some(out) = crate::fleet::git::git_out(
         wt,
         &[
@@ -383,38 +531,66 @@ pub fn build_dirs(wt: &Path) -> Vec<(PathBuf, u64)> {
     ) else {
         return Vec::new();
     };
-    let Ok(root) = wt.canonicalize() else {
-        return Vec::new();
-    };
     out.split('\0')
         .filter_map(|rel| rel.strip_suffix('/'))
-        .filter(|rel| {
-            Path::new(rel)
-                .file_name()
-                .is_some_and(|n| BUILD_DIR_NAMES.iter().any(|b| n == *b))
-        })
-        .filter_map(|rel| {
-            let dir = wt.join(rel);
-            let meta = std::fs::symlink_metadata(&dir).ok()?;
-            if !meta.is_dir() || meta.file_type().is_symlink() {
-                return None;
-            }
-            if !dir.canonicalize().ok()?.starts_with(&root) || dir.join(".git").exists() {
-                return None;
-            }
-            // No tracked file under it, and git still calls it ignored.
-            let tracked = crate::fleet::git::git_out(wt, &["ls-files", "--", rel])?;
-            if !tracked.trim().is_empty() {
-                return None;
-            }
-            let ignored = crate::fleet::git::git(wt, &["check-ignore", "-q", "--", rel]).ok()?;
-            if !ignored.status.success() {
-                return None;
-            }
-            let bytes = dir_size(&dir);
-            Some((dir, bytes))
-        })
+        .map(|rel| wt.join(rel))
+        .filter(|dir| is_build_dir(wt, dir))
         .collect()
+}
+
+/// `dir` is a `target` or `build` folder inside the worktree `wt` (no symlink), git still calls
+/// it ignored, it holds no tracked file, and no git checkout lies within it.
+pub fn is_build_dir(wt: &Path, dir: &Path) -> bool {
+    let Ok(rel) = dir.strip_prefix(wt) else {
+        return false;
+    };
+    let rel = rel.to_string_lossy();
+    if !dir
+        .file_name()
+        .is_some_and(|n| BUILD_DIR_NAMES.iter().any(|b| n == *b))
+    {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let inside = wt
+        .canonicalize()
+        .ok()
+        .zip(dir.canonicalize().ok())
+        .is_some_and(|(root, d)| d.starts_with(root));
+    if !inside || holds_git(dir, NESTED_GIT_DEPTH) {
+        return false;
+    }
+    let tracked = crate::fleet::git::git_out(wt, &["ls-files", "--", &rel]);
+    if tracked.is_none_or(|t| !t.trim().is_empty()) {
+        return false;
+    }
+    crate::fleet::git::git(wt, &["check-ignore", "-q", "--", &rel])
+        .is_ok_and(|o| o.status.success())
+}
+
+/// How deep below a build folder a `.git` is looked for.
+const NESTED_GIT_DEPTH: usize = 4;
+
+/// A `.git` file or folder in `dir` or a folder below it, `depth` levels down (symlinks not
+/// followed), looking no deeper; an unreadable folder counts as holding one.
+fn holds_git(dir: &Path, depth: usize) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    for e in rd.flatten() {
+        if e.file_name() == ".git" {
+            return true;
+        }
+        if depth > 0 && e.file_type().is_ok_and(|t| t.is_dir()) && holds_git(&e.path(), depth - 1) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The caches a pass trims: the configured ones, then (with `builtin_caches`) each built-in
@@ -482,7 +658,11 @@ pub fn builtin_caches(home: Option<&Path>) -> Vec<CacheConfig> {
 }
 
 /// Judge the worktree again from fresh git state just before removing it.
-fn remove_worktree(wt: &Worktree, cwds: &[PathBuf], min_idle: Duration) -> anyhow::Result<()> {
+fn remove_worktree(wt: &Worktree, live: &dyn Live, min_idle: Duration) -> anyhow::Result<()> {
+    let Some(cwds) = live.cwds() else {
+        bail!("running processes unknown at a last check");
+    };
+    let cwds = cwds.as_slice();
     let Some(now) = worktrees::recheck(wt) else {
         bail!("it changed or vanished before removal");
     };
@@ -496,6 +676,28 @@ fn remove_worktree(wt: &Worktree, cwds: &[PathBuf], min_idle: Duration) -> anyho
         bail!("kept after a last check: {}", keep.join(", "));
     }
     worktrees::remove(&now)
+}
+
+/// The machine as it is now: sessions of every profile plus process working directories, and
+/// process command lines. Called on a blocking thread.
+struct Fresh {
+    clis: Vec<ClaudeCli>,
+    rt: tokio::runtime::Handle,
+}
+
+impl Live for Fresh {
+    fn cwds(&self) -> Option<Vec<PathBuf>> {
+        let mut cwds = process_cwds().ok()?;
+        for cli in &self.clis {
+            let sessions = self.rt.block_on(cli.list()).ok()?;
+            cwds.extend(session_cwds(&sessions));
+        }
+        Some(cwds)
+    }
+
+    fn commands(&self) -> Option<Vec<String>> {
+        process_commands().ok()
+    }
 }
 
 /// Run a pass now: lists sessions (of every profile in `clis`; any listing failing keeps every
@@ -534,6 +736,10 @@ pub async fn run_once(
             None
         }
     };
+    let live = Fresh {
+        clis: clis.to_vec(),
+        rt: tokio::runtime::Handle::current(),
+    };
     tokio::task::spawn_blocking(move || {
         run_pass(
             &repos,
@@ -543,6 +749,7 @@ pub async fn run_once(
             dry_run,
             SystemTime::now(),
             crate::config::home_dir().as_deref(),
+            &live,
         )
     })
     .await
@@ -593,8 +800,110 @@ fn gb_label(gb: f64) -> String {
     }
 }
 
-/// Delete the oldest top-level entries of `cache` until it is under its cap (or, on a dry run,
-/// list them). `None` when it is already under. Symlinks are removed, never followed.
+/// How deep inside a cache entry [`newest_inside`] looks.
+const NEWEST_DEPTH: usize = 4;
+
+/// The newest modification time of `path` and anything within `depth` levels below it
+/// (symlinks not followed), so an entry still being written to counts as recent.
+fn newest_inside(path: &Path, depth: usize) -> SystemTime {
+    let mut newest = std::fs::symlink_metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(UNIX_EPOCH);
+    let mut stack = vec![(path.to_path_buf(), depth)];
+    while let Some((dir, left)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            if let Ok(m) = meta.modified() {
+                newest = newest.max(m);
+            }
+            if meta.is_dir() && left > 0 {
+                stack.push((e.path(), left - 1));
+            }
+        }
+    }
+    newest
+}
+
+/// The tool family that fills a well-known cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheTool {
+    Xcode,
+    Gradle,
+    Cargo,
+}
+
+impl CacheTool {
+    pub fn name(self) -> &'static str {
+        match self {
+            CacheTool::Xcode => "Xcode",
+            CacheTool::Gradle => "Gradle",
+            CacheTool::Cargo => "cargo",
+        }
+    }
+
+    /// Whether the command line `cmd` (program and arguments) is one of this family's tools.
+    pub fn runs_in(self, cmd: &str) -> bool {
+        let argv0 = cmd.split_whitespace().next().unwrap_or("");
+        let base = argv0.rsplit('/').next().unwrap_or(argv0);
+        match self {
+            CacheTool::Xcode => {
+                base == "xcodebuild"
+                    || base == "XCBBuildService"
+                    || cmd.contains("Xcode.app/Contents/MacOS/Xcode")
+            }
+            CacheTool::Gradle => {
+                matches!(base, "gradle" | "gradlew")
+                    || cmd.contains("GradleDaemon")
+                    || cmd.contains("org.gradle.launcher")
+                    || cmd.contains("KotlinCompileDaemon")
+                    || cmd.contains("gradle-wrapper.jar")
+            }
+            CacheTool::Cargo => matches!(base, "cargo" | "rustc"),
+        }
+    }
+}
+
+/// The tool that fills the cache at `dir`, by where it lives.
+pub fn cache_tool(dir: &Path) -> Option<CacheTool> {
+    let s = dir.to_string_lossy();
+    if s.contains("/Xcode/DerivedData") {
+        Some(CacheTool::Xcode)
+    } else if s.contains("/.gradle/") || s.ends_with("/.gradle") {
+        Some(CacheTool::Gradle)
+    } else if s.contains("/.cargo/") || s.ends_with("/.cargo") {
+        Some(CacheTool::Cargo)
+    } else {
+        None
+    }
+}
+
+/// Command lines of the running processes. Blocking.
+pub fn process_commands() -> anyhow::Result<Vec<String>> {
+    let out = std::process::Command::new("ps")
+        .args(["-axww", "-o", "args="])
+        .output()?;
+    if !out.status.success() {
+        bail!("ps failed");
+    }
+    let cmds: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if cmds.is_empty() {
+        bail!("ps listed no processes");
+    }
+    Ok(cmds)
+}
+
+/// Delete the entries of `cache` that were least recently written to (by the newest time
+/// anywhere near the top of each) until it is under its cap (or, on a dry run, list them).
+/// `None` when it is already under. Symlinks are removed, never followed.
 pub fn trim_cache(
     cache: &CacheConfig,
     home: Option<&Path>,
@@ -611,12 +920,14 @@ pub fn trim_cache(
         let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
             continue;
         };
-        let bytes = if meta.is_dir() {
-            dir_size(&e.path())
+        let (bytes, mtime) = if meta.is_dir() {
+            (dir_size(&e.path()), newest_inside(&e.path(), NEWEST_DEPTH))
         } else {
-            std::os::unix::fs::MetadataExt::blocks(&meta).saturating_mul(512)
+            (
+                std::os::unix::fs::MetadataExt::blocks(&meta).saturating_mul(512),
+                meta.modified().unwrap_or(UNIX_EPOCH),
+            )
         };
-        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
         entries.push((mtime, e.path(), bytes, meta.is_dir()));
     }
     let total: u64 = entries.iter().map(|e| e.2).sum();
@@ -709,6 +1020,9 @@ pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
             ));
         }
     }
+    for s in &report.skipped {
+        lines.push(format!("skipped {s}"));
+    }
     for e in &report.errors {
         lines.push(format!("error: {e}"));
     }
@@ -725,6 +1039,24 @@ mod tests {
     use std::process::Command;
 
     const DAY: Duration = Duration::from_secs(86_400);
+
+    /// The machine as a test describes it: fixed working directories and command lines.
+    struct Same(Option<Vec<PathBuf>>, Option<Vec<String>>);
+
+    impl Same {
+        fn of(cwds: Option<&[PathBuf]>) -> Self {
+            Same(cwds.map(<[PathBuf]>::to_vec), Some(Vec::new()))
+        }
+    }
+
+    impl Live for Same {
+        fn cwds(&self) -> Option<Vec<PathBuf>> {
+            self.0.clone()
+        }
+        fn commands(&self) -> Option<Vec<String>> {
+            self.1.clone()
+        }
+    }
 
     fn sh_git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
@@ -857,6 +1189,7 @@ mod tests {
             true,
             SystemTime::now(),
             None,
+            &Same::of(Some(&busy_cwd)),
         );
         assert_eq!(pass.worktrees.len(), 6, "the main checkout is never listed");
         assert!(pass.removed.is_empty() && pass.errors.is_empty());
@@ -904,6 +1237,7 @@ mod tests {
             false,
             SystemTime::now(),
             None,
+            &Same::of(Some(&busy_cwd)),
         );
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         let mut removed: Vec<&str> = pass.removed.iter().map(|c| c.path.as_str()).collect();
@@ -936,6 +1270,7 @@ mod tests {
             false,
             SystemTime::now(),
             None,
+            &Same::of(None),
         );
         assert!(pass.removed.is_empty());
         let merged = by_name(&f, &pass, "merged");
@@ -1100,8 +1435,48 @@ mod tests {
         assert_eq!(r.removals.len(), 1);
     }
 
-    /// A repo ignoring `target/` and `build/`, with a merged worktree and an unmerged one.
-    fn build_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    /// Backdate the tracked files, the index and the root of the worktree at `wt`.
+    fn age_tracked(wt: &Path, by: Duration) {
+        let t = filetime::FileTime::from_system_time(SystemTime::now() - by);
+        let files = crate::fleet::git::git_out(wt, &["ls-files", "-z"]).unwrap();
+        let index = crate::fleet::git::git_out(wt, &["rev-parse", "--git-path", "index"]).unwrap();
+        for p in files
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .map(|f| wt.join(f))
+            .chain([wt.join(index.trim()), wt.to_path_buf()])
+        {
+            filetime::set_file_times(&p, t, t).unwrap();
+        }
+    }
+
+    /// Build output in the worktree at `wt`, plus a log file.
+    fn make_builds(wt: &Path) {
+        for d in ["target/debug", "app/build/out", "tools/build/gen"] {
+            std::fs::create_dir_all(wt.join(d)).unwrap();
+            std::fs::write(wt.join(d).join("blob"), vec![1u8; 4096]).unwrap();
+        }
+        std::fs::write(wt.join("run.log"), "x").unwrap();
+    }
+
+    struct Builds {
+        _tmp: tempfile::TempDir,
+        repo: PathBuf,
+        wt: BTreeMap<&'static str, PathBuf>,
+    }
+
+    impl Builds {
+        fn repos(&self) -> BTreeMap<String, String> {
+            BTreeMap::from([("app".into(), self.repo.to_string_lossy().into_owned())])
+        }
+    }
+
+    /// A repo ignoring `target/` and `build/` with build output in a worktree per case:
+    /// `merged` (its own commit is in main; clean; idle for hours), `gone` (the same and old
+    /// enough to be removed whole), `new` (a branch with no commits of its own), `dirty`
+    /// (merged, with a changed tracked file), `fresh` (merged, touched just now) and `open`
+    /// (not merged).
+    fn build_fixture() -> Builds {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         sh_git(&root, &["init", "-q", "--bare", "remote.git"]);
@@ -1126,35 +1501,57 @@ mod tests {
         sh_git(&repo, &["add", "app/main.kt"]);
         commit(&repo, "base");
         sh_git(&repo, &["push", "-q", "-u", "origin", "main"]);
-        let merged = root.join("wt-merged");
-        sh_git(
-            &repo,
-            &["worktree", "add", "-q", "-b", "m", merged.to_str().unwrap()],
-        );
-        let open = root.join("wt-open");
-        sh_git(
-            &repo,
-            &["worktree", "add", "-q", "-b", "o", open.to_str().unwrap()],
-        );
-        commit(&open, "wip");
-        for wt in [&merged, &open] {
-            for d in ["target/debug", "app/build/out", "tools/build/gen"] {
-                std::fs::create_dir_all(wt.join(d)).unwrap();
-                std::fs::write(wt.join(d).join("blob"), vec![1u8; 4096]).unwrap();
+        let mut wt = BTreeMap::new();
+        let mut add = |name: &'static str, merge: bool| {
+            let p = root.join(format!("wt-{name}"));
+            sh_git(
+                &repo,
+                &["worktree", "add", "-q", "-b", name, p.to_str().unwrap()],
+            );
+            if merge {
+                commit(&p, name);
+                sh_git(&repo, &["merge", "-q", "--ff-only", name]);
+                sh_git(&repo, &["push", "-q", "origin", "main"]);
             }
-            std::fs::write(wt.join("run.log"), "x").unwrap();
-        }
+            make_builds(&p);
+            wt.insert(name, p.clone());
+            p
+        };
+        let merged = add("merged", true);
         // An untracked folder named `target` that is not ignored: someone's work.
         std::fs::create_dir_all(merged.join("docs/target")).unwrap();
         std::fs::write(merged.join("docs/.gitignore"), "!target/\n").unwrap();
         std::fs::write(merged.join("docs/target/notes.md"), "mine").unwrap();
-        (tmp, repo, merged, open)
+        add("gone", true);
+        add("new", false);
+        let dirty = add("dirty", true);
+        std::fs::write(dirty.join("app/main.kt"), "changed").unwrap();
+        add("fresh", true);
+        let open = add("open", false);
+        commit(&open, "wip");
+        for (name, p) in &wt {
+            if *name != "fresh" {
+                age_tracked(p, 3 * 3600 * Duration::from_secs(1));
+            }
+        }
+        age(&wt["gone"], 3 * DAY);
+        age_tracked(&wt["gone"], 3 * DAY);
+        Builds {
+            _tmp: tmp,
+            repo,
+            wt,
+        }
+    }
+
+    fn has_builds(wt: &Path) -> bool {
+        wt.join("target/debug/blob").is_file() && wt.join("app/build/out/blob").is_file()
     }
 
     #[test]
-    fn build_output_of_merged_worktrees_goes_and_nothing_else() {
-        let (_tmp, repo, merged, open) = build_fixture();
-        let found: Vec<PathBuf> = build_dirs(&merged).into_iter().map(|d| d.0).collect();
+    fn only_landed_clean_idle_unused_worktrees_lose_their_build_output() {
+        let f = build_fixture();
+        let merged = &f.wt["merged"];
+        let found = build_dirs(merged);
         assert!(found.contains(&merged.join("target")), "{found:?}");
         assert!(found.contains(&merged.join("app/build")), "{found:?}");
         assert!(
@@ -1163,87 +1560,278 @@ mod tests {
         );
         assert!(!found.contains(&merged.join("docs/target")), "not ignored");
 
-        let repos = BTreeMap::from([("app".into(), repo.to_string_lossy().into_owned())]);
         let policy = CleanupConfig::default();
         let elsewhere = vec![PathBuf::from("/nowhere")];
-        // A dry run deletes nothing but lists them.
+        // A dry run deletes nothing but lists them, and not twice for a worktree that goes whole.
         let dry = run_pass(
-            &repos,
+            &f.repos(),
             &policy,
             Some(&elsewhere),
             &HashMap::new(),
             true,
             SystemTime::now(),
             None,
+            &Same::of(Some(&elsewhere)),
         );
-        assert_eq!(dry.builds.len(), 2, "{:?}", dry.builds);
-        assert!(merged.join("target").is_dir());
+        let mut listed: Vec<&str> = dry.builds.iter().map(|b| b.path.as_str()).collect();
+        listed.sort();
+        let want = [merged.join("app/build"), merged.join("target")]
+            .map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(listed, want.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(dry.builds.iter().all(|b| b.bytes > 0));
+        let gone = dry
+            .worktrees
+            .iter()
+            .find(|v| v.worktree.path == f.wt["gone"])
+            .unwrap();
+        assert!(gone.keep.is_empty(), "{:?}", gone.keep);
+        assert!(has_builds(merged));
+
+        // Not knowing what runs by the time of deleting keeps everything.
+        let unknown = run_pass(
+            &f.repos(),
+            &policy,
+            Some(&elsewhere),
+            &HashMap::new(),
+            false,
+            SystemTime::now(),
+            None,
+            &Same(None, None),
+        );
+        assert!(unknown.builds.is_empty() && has_builds(merged));
+        assert!(
+            f.wt["gone"].is_dir(),
+            "kept: processes unknown at a last check"
+        );
 
         // A process in the merged worktree keeps it all.
         let inside = vec![merged.join("app")];
         let busy = run_pass(
-            &repos,
+            &f.repos(),
             &policy,
             Some(&inside),
             &HashMap::new(),
             false,
             SystemTime::now(),
             None,
+            &Same::of(Some(&inside)),
         );
-        assert!(busy.builds.is_empty() && merged.join("target").is_dir());
+        assert!(busy.builds.is_empty() && has_builds(merged));
 
-        let pass = run_pass(
-            &repos,
+        // A session that starts there between the scan and the delete keeps it too.
+        let raced = run_pass(
+            &f.repos(),
             &policy,
             Some(&elsewhere),
             &HashMap::new(),
             false,
             SystemTime::now(),
             None,
+            &Same::of(Some(&inside)),
+        );
+        assert!(raced.builds.is_empty() && has_builds(merged));
+        let pass = run_pass(
+            &f.repos(),
+            &policy,
+            Some(&elsewhere),
+            &HashMap::new(),
+            false,
+            SystemTime::now(),
+            None,
+            &Same::of(Some(&elsewhere)),
         );
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-        assert_eq!(pass.builds.len(), 2);
+        assert_eq!(pass.builds.len(), 2, "{:?}", pass.builds);
+        assert!(pass.builds.iter().all(|c| c.bytes > 0));
         assert!(pass
-            .removed
+            .builds
             .iter()
             .all(|c| c.reason == "build output of a merged worktree"));
         assert!(!merged.join("target").exists() && !merged.join("app/build").exists());
-        // The worktree itself stays (it is fresh), with its sources, logs and the rest.
-        assert!(merged.join("base").is_file() && merged.join("run.log").is_file());
+        assert!(!f.wt["gone"].exists(), "removed whole");
+        // The worktree itself stays, with its sources, logs and the rest.
+        assert!(merged.join("merged").is_file() && merged.join("run.log").is_file());
         assert!(merged.join("tools/build/keep.sh").is_file());
         assert!(merged.join("tools/build/gen/blob").is_file());
         assert!(merged.join("docs/target/notes.md").is_file());
-        // The unmerged worktree keeps its build output.
-        assert!(open.join("target/debug/blob").is_file());
-        assert!(open.join("app/build/out/blob").is_file());
+        // A branch with nothing of its own, a changed tracked file, a fresh touch or unmerged
+        // work: all keep their build output.
+        for name in ["new", "dirty", "fresh", "open"] {
+            assert!(has_builds(&f.wt[name]), "{name} lost its build output");
+        }
 
         // Turned off, nothing goes.
-        std::fs::create_dir_all(merged.join("target")).unwrap();
+        make_builds(merged);
+        age_tracked(merged, 3 * DAY);
         let off = CleanupConfig {
             build_output: false,
             ..CleanupConfig::default()
         };
         let pass = run_pass(
-            &repos,
+            &f.repos(),
             &off,
             Some(&elsewhere),
             &HashMap::new(),
             false,
             SystemTime::now(),
             None,
+            &Same::of(Some(&elsewhere)),
         );
-        assert!(pass.builds.is_empty() && merged.join("target").is_dir());
-        // Unknown processes: nothing goes either.
+        assert!(pass.builds.is_empty() && has_builds(merged));
+        // Unknown processes at the scan: nothing goes either.
         let pass = run_pass(
-            &repos,
+            &f.repos(),
             &policy,
             None,
             &HashMap::new(),
             false,
             SystemTime::now(),
             None,
+            &Same::of(Some(&elsewhere)),
         );
-        assert!(pass.builds.is_empty() && merged.join("target").is_dir());
+        assert!(pass.builds.is_empty() && has_builds(merged));
+        // A checkout nested in the build folder keeps that folder.
+        std::fs::create_dir_all(merged.join("target/vendor/dep/.git")).unwrap();
+        age_tracked(merged, 3 * DAY);
+        let pass = run_pass(
+            &f.repos(),
+            &policy,
+            Some(&elsewhere),
+            &HashMap::new(),
+            false,
+            SystemTime::now(),
+            None,
+            &Same::of(Some(&elsewhere)),
+        );
+        assert!(merged.join("target/debug/blob").is_file());
+        assert!(!merged.join("app/build").exists(), "{:?}", pass.builds);
+    }
+
+    #[test]
+    fn the_build_output_rules() {
+        let landed = safe();
+        assert!(build_output_keep(&landed, false, Some(2 * BUILD_OUTPUT_IDLE)).is_empty());
+        let fresh_branch = Worktree {
+            own_commits: false,
+            ..safe()
+        };
+        assert_eq!(
+            build_output_keep(&fresh_branch, false, Some(2 * BUILD_OUTPUT_IDLE)),
+            ["its work has not landed"]
+        );
+        let squashed = Worktree {
+            merged: false,
+            own_commits: false,
+            upstream_gone: true,
+            ..safe()
+        };
+        assert!(build_output_keep(&squashed, false, Some(2 * BUILD_OUTPUT_IDLE)).is_empty());
+        let edited = Worktree {
+            tracked_changes: true,
+            ..safe()
+        };
+        assert_eq!(
+            build_output_keep(&edited, true, Some(BUILD_OUTPUT_IDLE / 2)),
+            [
+                "changes to tracked files",
+                "in use",
+                "touched in the last hour"
+            ]
+        );
+        assert_eq!(
+            build_output_keep(&landed, false, None),
+            ["touched in the last hour"]
+        );
+    }
+
+    #[test]
+    fn caches_are_left_alone_while_their_tool_runs() {
+        let home = Path::new("/Users/u");
+        let derived = home.join("Library/Developer/Xcode/DerivedData");
+        let gradle = home.join(".gradle/caches/transforms-4");
+        let cargo = home.join(".cargo/registry/cache/index.crates.io-0000");
+        assert_eq!(cache_tool(&derived), Some(CacheTool::Xcode));
+        assert_eq!(cache_tool(&gradle), Some(CacheTool::Gradle));
+        assert_eq!(cache_tool(&cargo), Some(CacheTool::Cargo));
+        assert_eq!(cache_tool(Path::new("/var/cache/thing")), None);
+        let x = CacheTool::Xcode;
+        assert!(x.runs_in("/Applications/Xcode.app/Contents/MacOS/Xcode"));
+        assert!(x.runs_in("/usr/bin/xcodebuild -scheme App build"));
+        assert!(!x.runs_in("vim xcodebuild.log"));
+        let g = CacheTool::Gradle;
+        assert!(g.runs_in("/usr/bin/java -Xmx2g -cp gradle.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10"));
+        assert!(g.runs_in("java -cp kotlin.jar org.jetbrains.kotlin.daemon.KotlinCompileDaemon"));
+        assert!(g.runs_in("./gradlew build"));
+        assert!(!g.runs_in("less gradle.properties"));
+        let c = CacheTool::Cargo;
+        assert!(c.runs_in("/Users/u/.cargo/bin/cargo test"));
+        assert!(c.runs_in("rustc --crate-name x"));
+        assert!(!c.runs_in("cargo-watch-notes"));
+
+        // In a pass: a running cargo keeps its cache whole; unknown processes too.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let cache = home.join(".cargo/registry/cache/index.crates.io-0000");
+        std::fs::create_dir_all(&cache).unwrap();
+        file(&cache.join("old.crate"), MIB, 3_600);
+        file(&cache.join("new.crate"), MIB, 0);
+        let policy = CleanupConfig {
+            caches: vec![CacheConfig {
+                path: cache.clone(),
+                max_gb: 1.5 / 1024.0,
+            }],
+            ..CleanupConfig::default()
+        };
+        let pass_with = |live: &dyn Live| {
+            run_pass(
+                &BTreeMap::new(),
+                &policy,
+                Some(&[]),
+                &HashMap::new(),
+                false,
+                SystemTime::now(),
+                Some(home),
+                live,
+            )
+        };
+        let running = Same(Some(Vec::new()), Some(vec!["/opt/bin/cargo build".into()]));
+        let pass = pass_with(&running);
+        assert!(pass.caches.is_empty() && cache.join("old.crate").exists());
+        assert_eq!(pass.skipped.len(), 1, "{:?}", pass.skipped);
+        assert!(describe(&pass, false)
+            .iter()
+            .any(|l| l.contains("cargo is running")));
+        let pass = pass_with(&Same(Some(Vec::new()), None));
+        assert!(pass.caches.is_empty() && cache.join("old.crate").exists());
+        let idle = Same(Some(Vec::new()), Some(vec!["/bin/zsh".into()]));
+        let pass = pass_with(&idle);
+        assert!(pass.skipped.is_empty());
+        assert!(!cache.join("old.crate").exists() && cache.join("new.crate").exists());
+    }
+
+    #[test]
+    fn a_cache_entry_written_to_inside_counts_as_recent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        let old = filetime::FileTime::from_system_time(SystemTime::now() - DAY);
+        // `busy` was made long ago but a file deep inside was written just now.
+        std::fs::create_dir_all(dir.join("busy/a/b")).unwrap();
+        file(&dir.join("busy/a/b/now.bin"), MIB, 0);
+        for d in ["busy/a/b", "busy/a", "busy"] {
+            filetime::set_file_times(dir.join(d), old, old).unwrap();
+        }
+        // `stale` was touched an hour ago, top to bottom.
+        std::fs::create_dir_all(dir.join("stale/x")).unwrap();
+        file(&dir.join("stale/x/old.bin"), MIB, 3_600);
+        let hour =
+            filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(3_600));
+        for d in ["stale/x", "stale"] {
+            filetime::set_file_times(dir.join(d), hour, hour).unwrap();
+        }
+        let r = trim_cache(&cache(&dir, 1.5), None, false).unwrap().unwrap();
+        let gone: Vec<&str> = r.removals.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(gone, [dir.join("stale").to_string_lossy()]);
+        assert!(dir.join("busy/a/b/now.bin").exists());
     }
 
     #[test]
@@ -1312,6 +1900,7 @@ mod tests {
             false,
             SystemTime::now(),
             Some(home),
+            &Same::of(Some(&[])),
         );
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         assert!(!cache.join("old.crate").exists() && cache.join("new.crate").exists());
