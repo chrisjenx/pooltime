@@ -518,8 +518,12 @@ async fn share_loop(
             .await
             {
                 Ok(Ok(names)) => secret_names = names,
-                Ok(Err(e)) => tracing::warn!("secrets: {e:#}"),
-                Err(_) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!("secrets: {e:#}");
+                    // What the names file says now (it may list more than before).
+                    secret_names = super::sync::written_secrets(&state_dir, &profile);
+                }
+                Err(_) => secret_names = super::sync::written_secrets(&state_dir, &profile),
             }
         }
         let extra = super::sync::secret_keys(&secret_names);
@@ -709,7 +713,7 @@ async fn deliver_secrets(
         }
         Err(_) => return None,
     };
-    let (settings, state, profile) = (
+    let (settings, state, p) = (
         config_dir.join("settings.json"),
         state_dir.to_path_buf(),
         profile.to_owned(),
@@ -718,16 +722,18 @@ async fn deliver_secrets(
         return Some(Vec::new());
     }
     match tokio::task::spawn_blocking(move || {
-        super::sync::apply_secrets(&settings, &state, &profile, &secrets)
+        super::sync::apply_secrets(&settings, &state, &p, &secrets)
     })
     .await
     {
         Ok(Ok(names)) => Some(names),
+        // The names file is saved before the settings change: after a failure it is the
+        // truth about what may be in the settings now.
         Ok(Err(e)) => {
             tracing::warn!("secrets: {e:#}");
-            None
+            Some(super::sync::written_secrets(state_dir, profile))
         }
-        Err(_) => None,
+        Err(_) => Some(super::sync::written_secrets(state_dir, profile)),
     }
 }
 

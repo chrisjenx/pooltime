@@ -57,11 +57,13 @@ pub struct Version {
     pub current: bool,
 }
 
-/// A secret's name and when it was last set (never its value).
+/// A secret's name, when it was last set and which machines get it (never its value).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretRow {
     pub name: String,
     pub updated_ms: u64,
+    /// The machines it is handed to; empty: every machine.
+    pub machines: Vec<String>,
 }
 
 /// A profile's bundle in numbers, for `pooltime server sync`.
@@ -120,9 +122,15 @@ impl SyncStore {
              CREATE TABLE IF NOT EXISTS secrets (
                  name TEXT PRIMARY KEY,
                  value TEXT NOT NULL,
-                 updated_ms INTEGER NOT NULL
+                 updated_ms INTEGER NOT NULL,
+                 machines TEXT NOT NULL DEFAULT ''
              );",
         )?;
+        // A store made before secrets could be limited to machines.
+        let has_machines = conn.prepare("SELECT machines FROM secrets LIMIT 0").is_ok();
+        if !has_machines {
+            conn.execute_batch("ALTER TABLE secrets ADD COLUMN machines TEXT NOT NULL DEFAULT ''")?;
+        }
         Ok(SyncStore {
             conn: Arc::new(Mutex::new(conn)),
             conflicts: fleet_dir.join(CONFLICTS_DIR),
@@ -290,6 +298,35 @@ impl SyncStore {
         Ok(out)
     }
 
+    /// Bring back every file of `profile` deleted at or after `since_ms` (server time), each
+    /// with its last content, as new writes. The paths and their new `seq`s.
+    pub fn restore_deleted_since(
+        &self,
+        profile: &str,
+        since_ms: u64,
+        now_ms: u64,
+    ) -> anyhow::Result<Vec<(String, u64)>> {
+        let gone: Vec<(String, u64)> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT path, seq FROM sync_files WHERE profile = ?1 AND deleted = 1
+                   AND stored_ms >= ?2 AND LENGTH(body) > 0 ORDER BY path",
+            )?;
+            let rows = stmt
+                .query_map(params![profile, since_ms as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut out = Vec::new();
+        for (path, seq) in gone {
+            let new = self.restore(profile, &path, seq, now_ms)?;
+            out.push((path, new));
+        }
+        Ok(out)
+    }
+
     /// Make the copy of `path` written at `seq` (an earlier one, or a deleted file's last
     /// content) the current one again, as a new write every machine takes. The new `seq`.
     pub fn restore(&self, profile: &str, path: &str, seq: u64, now_ms: u64) -> anyhow::Result<u64> {
@@ -337,6 +374,7 @@ impl SyncStore {
         };
         match self.push(profile, RESTORED_BY, &[change], now_ms)?.pop() {
             Some(SyncOutcome::Accepted { seq, .. } | SyncOutcome::Won { seq, .. }) => Ok(seq),
+            Some(SyncOutcome::Merged { current, .. }) => Ok(current.seq),
             Some(SyncOutcome::Refused { reason, .. }) => anyhow::bail!("{path}: {reason}"),
             other => anyhow::bail!("{path}: not restored ({other:?})"),
         }
@@ -431,7 +469,8 @@ impl SyncStore {
                 self.limits.1
             )));
         }
-        let write = |tx: &rusqlite::Transaction<'_>| -> anyhow::Result<u64> {
+        // `over`: store this body instead of the change's (a merge).
+        let write = |tx: &rusqlite::Transaction<'_>, over: Option<&[u8]>| -> anyhow::Result<u64> {
             let seq = current_seq(tx)? + 1;
             // The copy being replaced goes into the file's history.
             if let Some((f, raw)) = current.as_ref() {
@@ -466,7 +505,9 @@ impl SyncStore {
                 params![seq as i64],
             )?;
             // A tombstone keeps the last body, so a deletion can be undone from the store.
-            let (sha, stored): (String, Vec<u8>) = if c.deleted {
+            let (sha, stored): (String, Vec<u8>) = if let Some(b) = over {
+                (rules::sha256_hex(b), b.to_vec())
+            } else if c.deleted {
                 current
                     .as_ref()
                     .map(|(f, raw)| (f.sha256.clone(), raw.clone()))
@@ -500,7 +541,7 @@ impl SyncStore {
         };
         let Some((cur, cur_body)) = current.as_ref().filter(|_| c.base_seq != cur_seq) else {
             // Made from the server's current copy (or the first copy of a new file).
-            let seq = write(tx)?;
+            let seq = write(tx, None)?;
             *size = after;
             return Ok(SyncOutcome::Accepted {
                 path: c.path.clone(),
@@ -511,6 +552,31 @@ impl SyncStore {
         // (a seed's first contact, a restore). Edit times are capped at when the server got
         // them, so a machine whose clock runs ahead can't win every conflict.
         let incoming_wins = c.force || edited_ms > cur.edited_ms;
+        // MCP servers written concurrently (two machines' first contact, a seed's) are merged by
+        // server name rather than one set replacing the other: nothing a machine has is lost.
+        if c.path == MCP_PATH && !c.deleted && !cur.deleted {
+            if let Some(merged) = rules::union_servers(cur_body, &body, incoming_wins) {
+                let seq = write(tx, Some(&merged))?;
+                *size = (
+                    size.0.saturating_sub(cur_body.len() as u64) + merged.len() as u64,
+                    size.1,
+                );
+                let current = SyncFile {
+                    path: c.path.clone(),
+                    seq,
+                    sha256: rules::sha256_hex(&merged),
+                    edited_ms,
+                    machine: machine.to_owned(),
+                    exec: c.exec,
+                    deleted: false,
+                    body: rules::encode(&merged),
+                };
+                return Ok(SyncOutcome::Merged {
+                    path: c.path.clone(),
+                    current,
+                });
+            }
+        }
         let n = self.copies.fetch_add(1, Ordering::Relaxed);
         let copy_name = |who: &str| {
             format!(
@@ -531,7 +597,7 @@ impl SyncStore {
             if !cur.deleted {
                 copies.push((kept.clone(), cur_body.clone()));
             }
-            let seq = write(tx)?;
+            let seq = write(tx, None)?;
             *size = after;
             Ok(SyncOutcome::Won {
                 path: c.path.clone(),
@@ -594,17 +660,29 @@ impl SyncStore {
         &self.conflicts
     }
 
-    pub fn set_secret(&self, name: &str, value: &str, now_ms: u64) -> anyhow::Result<()> {
+    /// Set `name` to `value`, handed to `machines` only (empty: every machine).
+    pub fn set_secret(
+        &self,
+        name: &str,
+        value: &str,
+        machines: &[String],
+        now_ms: u64,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             rules::valid_secret_name(name),
-            "a secret name is an environment variable name (A-Z, 0-9, _) and not the pool's own key or endpoint"
+            "a secret name is an environment variable name (A-Z, 0-9, _), not the pool's own key or endpoint, and not one that changes what programs run"
         );
         anyhow::ensure!(!value.is_empty(), "the value is empty");
+        anyhow::ensure!(
+            machines.iter().all(|m| !m.is_empty() && !m.contains(',')),
+            "a machine name is empty or has a comma"
+        );
         self.conn().execute(
-            "INSERT INTO secrets (name, value, updated_ms) VALUES (?1, ?2, ?3)
+            "INSERT INTO secrets (name, value, updated_ms, machines) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (name) DO UPDATE SET value = excluded.value,
-                                              updated_ms = excluded.updated_ms",
-            params![name, value, now_ms as i64],
+                                              updated_ms = excluded.updated_ms,
+                                              machines = excluded.machines",
+            params![name, value, now_ms as i64, machines.join(",")],
         )?;
         Ok(())
     }
@@ -618,28 +696,56 @@ impl SyncStore {
 
     pub fn secret_names(&self) -> anyhow::Result<Vec<SecretRow>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT name, updated_ms FROM secrets ORDER BY name")?;
+        let mut stmt =
+            conn.prepare("SELECT name, updated_ms, machines FROM secrets ORDER BY name")?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(SecretRow {
                     name: r.get(0)?,
                     updated_ms: r.get::<_, i64>(1)? as u64,
+                    machines: split_machines(&r.get::<_, String>(2)?),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
-    /// Every secret, values included: only for the authenticated machine route.
-    pub fn secrets(&self) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    /// The secrets `machine` gets, values included: only for the authenticated machine route.
+    pub fn secrets_for(
+        &self,
+        machine: &str,
+    ) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT name, value FROM secrets")?;
+        let mut stmt = conn.prepare("SELECT name, value, machines FROM secrets")?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<Result<_, _>>()?;
-        Ok(rows)
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|(_, _, m)| {
+                let m = split_machines(m);
+                m.is_empty() || m.iter().any(|x| x == machine)
+            })
+            .map(|(n, v, _)| (n, v))
+            .collect())
     }
 }
+
+fn split_machines(s: &str) -> Vec<String> {
+    s.split(',')
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The bundle's MCP servers file.
+const MCP_PATH: &str = "mcp/servers.json";
 
 /// The machine a `pooltime server sync restore` write is recorded as.
 pub const RESTORED_BY: &str = "restore";
@@ -847,19 +953,26 @@ mod tests {
     fn secrets_are_listed_by_name_only() {
         let dir = tempfile::tempdir().unwrap();
         let s = SyncStore::open(dir.path()).unwrap();
-        s.set_secret("GH_TOKEN", "value-1", 5).unwrap();
-        assert!(s.set_secret("ANTHROPIC_AUTH_TOKEN", "x", 5).is_err());
-        assert!(s.set_secret("lower", "x", 5).is_err());
-        assert!(s.set_secret("EMPTY", "", 5).is_err());
+        s.set_secret("GH_TOKEN", "value-1", &[], 5).unwrap();
+        assert!(s.set_secret("ANTHROPIC_AUTH_TOKEN", "x", &[], 5).is_err());
+        assert!(s.set_secret("lower", "x", &[], 5).is_err());
+        assert!(s.set_secret("EMPTY", "", &[], 5).is_err());
         let names = s.secret_names().unwrap();
         assert_eq!(
             names,
             [SecretRow {
                 name: "GH_TOKEN".into(),
-                updated_ms: 5
+                updated_ms: 5,
+                machines: vec![],
             }]
         );
-        assert_eq!(s.secrets().unwrap()["GH_TOKEN"], "value-1");
+        assert_eq!(s.secrets_for("any").unwrap()["GH_TOKEN"], "value-1");
+        // Limited to some machines: only those get it.
+        s.set_secret("DB_PASS", "v", &["mini-1".into(), "mini-2".into()], 6)
+            .unwrap();
+        assert!(s.secrets_for("mini-2").unwrap().contains_key("DB_PASS"));
+        assert!(!s.secrets_for("laptop").unwrap().contains_key("DB_PASS"));
+        assert!(s.set_secret("X_KEY", "v", &["a,b".into()], 6).is_err());
         assert!(s.remove_secret("GH_TOKEN").unwrap());
         assert!(!s.remove_secret("GH_TOKEN").unwrap());
         // The database file is the owner's alone.
@@ -1063,5 +1176,78 @@ mod tests {
         assert_eq!(history, 0);
         // The tombstone stays, so machines still see the deletion.
         assert!(s.since("p", 0, 0).unwrap().files[0].deleted);
+    }
+
+    #[test]
+    fn a_confirmed_mass_deletion_can_be_undone_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SyncStore::open(dir.path()).unwrap();
+        let o = s
+            .push(
+                "p",
+                "lap",
+                &[
+                    change("memory/k/a", 0, "a", 1),
+                    change("memory/k/b", 0, "b", 1),
+                    change("memory/k/c", 0, "c", 1),
+                ],
+                100,
+            )
+            .unwrap();
+        let del = |path: &str, base: u64| SyncChange {
+            path: path.into(),
+            base_seq: base,
+            deleted: true,
+            edited_ms: 1,
+            ..Default::default()
+        };
+        // `a` went long ago; `b` and `c` in the mistake.
+        s.push("p", "lap", &[del("memory/k/a", seq_of(&o[0]))], 200)
+            .unwrap();
+        s.push(
+            "p",
+            "lap",
+            &[
+                del("memory/k/b", seq_of(&o[1])),
+                del("memory/k/c", seq_of(&o[2])),
+            ],
+            1000,
+        )
+        .unwrap();
+        let back = s.restore_deleted_since("p", 900, 2000).unwrap();
+        let paths: Vec<&str> = back.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["memory/k/b", "memory/k/c"]);
+        let files = s.since("p", 0, 0).unwrap().files;
+        let live: Vec<&str> = files
+            .iter()
+            .filter(|f| !f.deleted)
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(live, ["memory/k/b", "memory/k/c"]);
+    }
+
+    #[test]
+    fn concurrent_mcp_writes_are_merged_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SyncStore::open(dir.path()).unwrap();
+        let p = "mcp/servers.json";
+        s.push(
+            "p",
+            "lap",
+            &[change(p, 0, r#"{"lap":{"command":"l"}}"#, 1)],
+            10,
+        )
+        .unwrap();
+        // The mini pushes from base 0 too, even forced (a seed): both sets stay.
+        let mut c = change(p, 0, r#"{"mini":{"command":"m"}}"#, 2);
+        c.force = true;
+        let o = s.push("p", "mini", &[c], 20).unwrap();
+        let SyncOutcome::Merged { current, .. } = &o[0] else {
+            panic!("{o:?}")
+        };
+        let v: serde_json::Value =
+            serde_json::from_slice(&rules::decode(&current.body).unwrap()).unwrap();
+        assert!(v.get("lap").is_some() && v.get("mini").is_some());
+        assert_eq!(s.since("p", 0, 0).unwrap().files[0].sha256, current.sha256);
     }
 }

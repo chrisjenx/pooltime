@@ -107,7 +107,12 @@ pub enum ServerCmd {
 pub enum SecretCmd {
     /// Set NAME (an environment variable name) to the value read from stdin (a terminal gets a
     /// hidden prompt). Never takes the value as an argument.
-    Set { name: String },
+    Set {
+        name: String,
+        /// Hand it only to these machines (comma-separated names); every machine by default.
+        #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+        machines: Vec<String>,
+    },
     /// List the secrets' names and when each was set (never values).
     List,
     /// Remove NAME; agents take it out of their settings within a minute.
@@ -123,10 +128,15 @@ pub enum SyncCmd {
         /// The profile id, e.g. claude-personal.
         profile: String,
         /// The file's bundle path, e.g. memory/<repo>/MEMORY.md or config/settings.json.
-        path: String,
+        #[arg(required_unless_present = "deleted_since")]
+        path: Option<String>,
         /// The copy to bring back (its number in the list).
-        #[arg(long)]
+        #[arg(long, requires = "path")]
         version: Option<u64>,
+        /// Instead of one file: bring back every file deleted since this time (RFC 3339, e.g.
+        /// 2026-12-18T09:00:00Z), after a mass deletion was confirmed by mistake.
+        #[arg(long, value_name = "TIME", conflicts_with_all = ["path", "version"])]
+        deleted_since: Option<String>,
     },
 }
 
@@ -438,8 +448,13 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
                     profile,
                     path,
                     version,
+                    deleted_since,
                 }),
-        } => sync_restore(&dir, &profile, &path, version),
+        } => match (path, deleted_since) {
+            (_, Some(t)) => sync_restore_deleted(&dir, &profile, &t),
+            (Some(path), None) => sync_restore(&dir, &profile, &path, version),
+            (None, None) => anyhow::bail!("say which file, or --deleted-since TIME"),
+        },
         ServerCmd::Tokens { all } => {
             let auth = open_auth(&dir)?;
             let tokens = auth.list()?;
@@ -458,14 +473,23 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
 fn secret(dir: &std::path::Path, cmd: SecretCmd) -> anyhow::Result<i32> {
     let store = crate::fleet::server::sync::SyncStore::open(dir)?;
     match cmd {
-        SecretCmd::Set { name } => {
+        SecretCmd::Set { name, machines } => {
             anyhow::ensure!(
                 crate::fleet::sync::valid_secret_name(&name),
                 "{name}: a secret name is an environment variable name (A-Z, 0-9, _), and not the pool's own key or endpoint"
             );
             let value = read_secret_value(&name)?;
-            store.set_secret(&name, &value, crate::util::now_ms())?;
-            println!("{name} set; agents put it in their settings within a minute");
+            store.set_secret(&name, &value, &machines, crate::util::now_ms())?;
+            if machines.is_empty() {
+                println!(
+                    "{name} set; agents that take secrets put it in their settings within a minute"
+                );
+            } else {
+                println!(
+                    "{name} set for {}; their agents put it in their settings within a minute",
+                    machines.join(", ")
+                );
+            }
             Ok(0)
         }
         SecretCmd::List => {
@@ -474,7 +498,12 @@ fn secret(dir: &std::path::Path, cmd: SecretCmd) -> anyhow::Result<i32> {
                 println!("no secrets");
             }
             for r in rows {
-                println!("{:<40} set {}", r.name, when(r.updated_ms));
+                let to = if r.machines.is_empty() {
+                    "every machine".to_owned()
+                } else {
+                    r.machines.join(", ")
+                };
+                println!("{:<40} set {}  for {to}", r.name, when(r.updated_ms));
             }
             Ok(0)
         }
@@ -544,6 +573,25 @@ fn sync_status(dir: &std::path::Path) -> anyhow::Result<i32> {
                 println!("    {c}");
             }
         }
+    }
+    Ok(0)
+}
+
+/// `pooltime server sync restore PROFILE --deleted-since TIME`.
+fn sync_restore_deleted(dir: &std::path::Path, profile: &str, time: &str) -> anyhow::Result<i32> {
+    let t = time::OffsetDateTime::parse(time, &time::format_description::well_known::Rfc3339)
+        .map_err(|_| anyhow::anyhow!("{time}: not an RFC 3339 time (e.g. 2026-12-18T09:00:00Z)"))?;
+    let since_ms = u64::try_from(t.unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
+    let store = crate::fleet::server::sync::SyncStore::open(dir)?;
+    let restored = store.restore_deleted_since(profile, since_ms, crate::util::now_ms())?;
+    if restored.is_empty() {
+        println!("nothing of {profile} was deleted since {time}");
+    }
+    for (path, seq) in &restored {
+        println!("restored {path} as {seq}");
+    }
+    if !restored.is_empty() {
+        println!("machines take them on their next pass");
     }
     Ok(0)
 }

@@ -87,8 +87,31 @@ const DENIED_SECRET_NAMES: &[&str] = &[
     "EDITOR",
     "VISUAL",
     "PAGER",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "XDG_CONFIG_HOME",
+    "PROMPT_COMMAND",
 ];
-const DENIED_SECRET_PREFIXES: &[&str] = &["DYLD_", "LD_", "ANTHROPIC_", "CLAUDE_", "POOLTIME_"];
+const DENIED_SECRET_PREFIXES: &[&str] = &[
+    "DYLD_",
+    "LD_",
+    "ANTHROPIC_",
+    "CLAUDE_",
+    "POOLTIME_",
+    "GIT_CONFIG_",
+    "NPM_CONFIG_",
+];
 
 /// Whether `name` can be a secret: an environment variable name (`[A-Z_][A-Z0-9_]*`, at most 128
 /// bytes) that isn't [`reserved_secret`] or one that changes what programs run.
@@ -109,20 +132,117 @@ pub fn valid_secret_name(name: &str) -> bool {
 // Config sync is deny-by-default about credentials: values that look like one stay on their
 // machine. These checks never return or log the value they found, only what kind it looked like.
 
+/// A name split into lower-cased words: on anything but letters and digits, and where a lower
+/// case letter meets an upper case one (`apiKey`, `X-API-Key`, `GH_PAT`).
+fn name_parts(name: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+            parts.push(std::mem::take(&mut cur));
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        cur.push(c.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+/// A key, flag, header or query parameter name that usually carries a credential (`password`,
+/// `apiKey`, `X-API-Key`, `GH_PAT`, `client_secret`), but not one that names something about
+/// it (`token_count`, `session_id`, `password_file`).
+pub fn secret_key_name(name: &str) -> bool {
+    const ONE: &[&str] = &[
+        "token",
+        "secret",
+        "secrets",
+        "password",
+        "passwd",
+        "passphrase",
+        "pwd",
+        "pw",
+        "pass",
+        "auth",
+        "authorization",
+        "credential",
+        "credentials",
+        "cookie",
+        "session",
+        "pat",
+        "dsn",
+        "apikey",
+        "privatekey",
+        "webhook",
+        "bearer",
+    ];
+    const TWO: &[(&str, &str)] = &[
+        ("api", "key"),
+        ("access", "key"),
+        ("secret", "key"),
+        ("private", "key"),
+        ("client", "secret"),
+        ("account", "key"),
+        ("app", "key"),
+        ("master", "key"),
+        ("signing", "key"),
+        ("encryption", "key"),
+    ];
+    const ABOUT: &[&str] = &[
+        "id", "ids", "name", "names", "count", "file", "path", "dir", "url", "uri", "type",
+        "length", "limit", "timeout", "ttl", "expiry", "expires", "at", "ms", "env", "var",
+        "helper", "endpoint", "host", "header", "tokens",
+    ];
+    let parts = name_parts(name);
+    if parts.last().is_some_and(|p| ABOUT.contains(&p.as_str())) {
+        return false;
+    }
+    parts.iter().any(|p| ONE.contains(&p.as_str()))
+        || parts
+            .windows(2)
+            .any(|w| TWO.contains(&(w[0].as_str(), w[1].as_str())))
+}
+
+/// Claude Code settings named like a credential that aren't one (`MAX_THINKING_TOKENS`).
+fn config_env_name(name: &str) -> bool {
+    name.starts_with("MAX_") || name.ends_with("_TOKENS")
+}
+
 /// An environment variable name that usually holds a credential.
 pub fn secret_env_name(name: &str) -> bool {
+    if config_env_name(name) {
+        return false;
+    }
     let n = name.to_ascii_uppercase();
-    [
-        "TOKEN",
-        "KEY",
-        "SECRET",
-        "PASSWORD",
-        "PASS",
-        "AUTH",
-        "CREDENTIAL",
-    ]
-    .iter()
-    .any(|w| n.contains(w))
+    let parts = name_parts(name);
+    secret_key_name(name)
+        || [
+            "TOKEN",
+            "KEY",
+            "SECRET",
+            "PASSWORD",
+            "PASS",
+            "CREDENTIAL",
+            "COOKIE",
+            "SESSION",
+            "DSN",
+            "WEBHOOK",
+            "PRIVATE",
+        ]
+        .iter()
+        .any(|w| n.contains(w))
+        || parts.iter().any(|p| {
+            p == "pat" || p.ends_with("auth") || (p.starts_with("auth") && !p.starts_with("author"))
+        })
 }
 
 /// `s` with every `${…}` reference taken out.
@@ -162,10 +282,15 @@ pub fn header_ref(s: &str) -> bool {
             .any(|w| rest.eq_ignore_ascii_case(w))
 }
 
-/// Whether an environment entry (`name` = `v`) holds a credential written out: a credential name
-/// whose value isn't made only of `${VAR}` references.
+/// Whether an environment entry (`name` = `v`) holds a credential written out: a value not made
+/// only of `${VAR}` references, under a credential name or itself looking like one (a password
+/// in a URL, a token in a query, a well-known prefix, a long random run).
 pub fn literal_secret_env(name: &str, v: &serde_json::Value) -> bool {
-    secret_env_name(name) && !v.as_str().is_some_and(pure_ref)
+    match v.as_str() {
+        Some(s) if pure_ref(s) => false,
+        Some(s) => secret_env_name(name) || s.split_whitespace().any(word_has_secret),
+        None => secret_env_name(name),
+    }
 }
 
 /// Take literal credentials out of a settings value's `env` ([`literal_secret_env`]).
@@ -375,8 +500,64 @@ pub fn word_has_secret(word: &str) -> bool {
         .any(|run| random_run(run, 24))
 }
 
+/// Whether `v` (a value found next to a credential-sounding name, flag or auth scheme) looks
+/// like a real credential rather than a placeholder, a number or a word.
+fn secret_value(v: &str) -> bool {
+    let v = v.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')'));
+    if v.len() < 6 || pure_ref(v) || v.starts_with(['$', '<', '{', '%', '[']) {
+        return false;
+    }
+    if v.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let l = v.to_ascii_lowercase();
+    if [
+        "xxx",
+        "...",
+        "\u{2026}",
+        "your",
+        "example",
+        "changeme",
+        "redacted",
+        "placeholder",
+        "<",
+        "secret_here",
+        "token_here",
+    ]
+    .iter()
+    .any(|p| l.contains(p))
+    {
+        return false;
+    }
+    let digit = v.chars().any(|c| c.is_ascii_digit());
+    let mixed =
+        v.chars().any(|c| c.is_ascii_uppercase()) && v.chars().any(|c| c.is_ascii_lowercase());
+    let symbol = v.len() >= 8 && v.chars().any(|c| "+/=!@#%^&*_-.:".contains(c));
+    digit || mixed || symbol
+}
+
+/// A JSON Web Token: three base64url parts, the first a JSON header (`eyJ…`).
+fn jwt(word: &str) -> bool {
+    let parts: Vec<&str> = word.split('.').collect();
+    parts.len() == 3
+        && parts[0].starts_with("eyJ")
+        && parts
+            .iter()
+            .all(|p| p.len() >= 8 && p.chars().all(|c| token_char(c) || c == '='))
+}
+
+/// Auth schemes a credential follows (`Authorization: Basic …`).
+const SCHEMES: &[&str] = &["bearer", "basic", "token", "digest"];
+
+/// Short flags that usually take a credential (`-p PASS`, `-k KEY`, `-t TOKEN`).
+const SHORT_SECRET_FLAGS: &[&str] = &["-p", "-P", "-k", "-K", "-t", "-T", "-a"];
+
 /// What kind of credential a bundle file's text seems to hold, if any (never the value): checked
-/// before every push, so a file that holds one is refused and reported by path only.
+/// before every push, so a file that holds one is refused and reported by path only. Looks for
+/// well-known token prefixes, private key blocks, JWTs, passwords and tokens in URLs, and a
+/// credential-looking value next to a credential-sounding name (`password: …`, `"apiKey": "…"`,
+/// `X-API-Key: …`, `GH_PAT=…`, `Password=…;`), flag (`--token …`, `-p …`, `-u user:pass`) or auth
+/// scheme (`Bearer …`, `Basic …`). Random-looking text alone (a git SHA) doesn't count.
 pub fn text_has_secret(text: &str) -> Option<&'static str> {
     if has_prefixed_token(text) {
         return Some("an API token");
@@ -384,41 +565,109 @@ pub fn text_has_secret(text: &str) -> Option<&'static str> {
     if text.contains("-----BEGIN") && text.contains("PRIVATE KEY-----") {
         return Some("a private key");
     }
-    let lower = text.to_ascii_lowercase();
-    for (at, _) in lower.match_indices("bearer ") {
-        let after = &text[at + 7..];
-        let value: String = after
-            .trim_start()
-            .chars()
-            .take_while(|c| token_char(*c) || matches!(c, '.' | '+' | '/' | '=' | '$' | '{' | '}'))
-            .collect();
-        if value.len() >= 16 && !pure_ref(&value) && random_run(&without_refs(&value), 16) {
-            return Some("a Bearer token");
+    let words: Vec<&str> = text
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '`' | '(' | ')' | ',' | ';' | '<' | '>' | '{' | '}' | '[' | ']'
+                )
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    let at = |i: usize| words.get(i).copied().unwrap_or("");
+    // The value after a name: past a lone `=` or `:`, and past an auth scheme word.
+    let value_after = |mut i: usize| -> &str {
+        if matches!(at(i), "=" | ":") {
+            i += 1;
         }
-    }
-    for word in text.split(|c: char| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | ',' | ';' | '<' | '>')
-    }) {
-        if word.contains("://") && url_password(word) {
+        if SCHEMES.iter().any(|s| at(i).eq_ignore_ascii_case(s)) {
+            i += 1;
+        }
+        at(i)
+    };
+    for (i, w) in words.iter().copied().enumerate() {
+        if w.contains("://") && url_password(w) {
             return Some("a password in a URL");
         }
-        if let Some((name, val)) = word.split_once('=') {
-            let name = name.trim_start_matches(['-', '$']);
-            let val =
-                val.trim_matches(|c: char| !token_char(c) && c != '$' && c != '{' && c != '}');
-            if env_style(name)
-                && secret_env_name(name)
-                && val.len() >= 12
-                && !pure_ref(val)
-                && !val.starts_with('$')
-                && val.chars().any(|c| c.is_ascii_digit())
-                && val.chars().any(|c| c.is_ascii_alphabetic())
-            {
-                return Some("a credential assignment");
+        if let Some((_, query)) = w.split_once('?') {
+            for kv in query.split(['&', '#']) {
+                if let Some((k, v)) = kv.split_once('=') {
+                    if secret_key_name(k) && secret_value(v) {
+                        return Some("a credential in a URL");
+                    }
+                }
+            }
+        }
+        if jwt(w) {
+            return Some("a JWT");
+        }
+        // name=value (`GH_PAT=…`, `Password=…;`, `--token=…`)
+        if let Some((n, v)) = w.split_once('=') {
+            let n = n.trim_start_matches(['-', '$']);
+            if !n.is_empty() && (secret_key_name(n) || (env_style(n) && secret_env_name(n))) {
+                let v = if v.is_empty() { value_after(i + 1) } else { v };
+                if secret_value(v) {
+                    return Some("a credential assignment");
+                }
+            }
+        }
+        // name: value (YAML, JSON, a header) and `name = value`
+        let named = w
+            .strip_suffix(':')
+            .or_else(|| matches!(at(i + 1), ":" | "=").then_some(w));
+        if let Some(n) = named.filter(|n| !n.is_empty()) {
+            if secret_key_name(n) && secret_value(value_after(i + 1)) {
+                return Some("a credential value");
+            }
+        }
+        // A flag that takes a credential.
+        if w.starts_with('-') && w.len() > 1 && !w.contains('=') {
+            let next = at(i + 1);
+            let long = w.starts_with("--") && secret_key_name(w.trim_start_matches('-'));
+            let short = SHORT_SECRET_FLAGS.contains(&w)
+                && !next.contains(['/', '.', ':'])
+                && !next.starts_with('-');
+            if (long || short) && secret_value(next) {
+                return Some("a credential after a flag");
+            }
+            if matches!(w, "-u" | "--user") {
+                if let Some((_, pass)) = next.split_once(':') {
+                    if !pass.is_empty() && !pure_ref(pass) {
+                        return Some("a password after a flag");
+                    }
+                }
+            }
+        }
+        // An auth scheme and its credential (`Bearer<TAB>…`, `Basic …`).
+        if SCHEMES[..2].iter().any(|s| w.eq_ignore_ascii_case(s)) {
+            let next = at(i + 1);
+            if next.len() >= 8 && secret_value(next) {
+                return Some("a credential after an auth scheme");
             }
         }
     }
     None
+}
+
+/// Two copies of the MCP servers file as one: every server either has, sorted by name; for a
+/// name both have, the newer write's entry (`incoming_newer`). `None` if either isn't a JSON
+/// object.
+pub fn union_servers(current: &[u8], incoming: &[u8], incoming_newer: bool) -> Option<Vec<u8>> {
+    use serde_json::{Map, Value};
+    let cur: Map<String, Value> = serde_json::from_slice(current).ok()?;
+    let inc: Map<String, Value> = serde_json::from_slice(incoming).ok()?;
+    let (older, newer) = if incoming_newer {
+        (cur, inc)
+    } else {
+        (inc, cur)
+    };
+    let mut all: std::collections::BTreeMap<String, Value> = older.into_iter().collect();
+    all.extend(newer);
+    let out: Map<String, Value> = all.into_iter().collect();
+    let mut text = serde_json::to_string_pretty(&Value::Object(out)).ok()?;
+    text.push('\n');
+    Some(text.into_bytes())
 }
 
 pub fn sha256_hex(body: &[u8]) -> String {
@@ -556,5 +805,114 @@ mod tests {
         ] {
             assert_eq!(text_has_secret(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn the_scanner_finds_credentials_in_the_usual_text_forms() {
+        let jwt = format!(
+            "{}.{}.{}",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+        );
+        for text in [
+            "curl -H 'X-API-Key: Zq8Rt2Lm9X' https://h".to_owned(),
+            "curl -u admin:pw123 https://h".to_owned(),
+            "run --token Zq8Rt2Lm9X".to_owned(),
+            "mysql -p Zq8Rt2Lm9X".to_owned(),
+            "gh --pat Zq8Rt2Lm9X".to_owned(),
+            "https://api.example.com/v1?api_key=Zq8Rt2Lm9X".to_owned(),
+            "{\"password\": \"hunter2x\"}".to_owned(),
+            "token: Zq8Rt2Lm9X".to_owned(),
+            jwt,
+            "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYzq8Rt2Lm9X1".to_owned(),
+            "Authorization: Basic YWRtaW46cHcxMjM=".to_owned(),
+            "Authorization: Bearer\tZq8Rt2Lm9Xw3Vb7N".to_owned(),
+            "export GH_PAT=Zq8Rt2Lm9X".to_owned(),
+            "Server=db;User Id=sa;Password=Hunter2x;".to_owned(),
+        ] {
+            assert!(text_has_secret(&text).is_some(), "{text}");
+        }
+        for text in [
+            "commit 4f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a39 and 9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c",
+            "mkdir -p src && ssh -p 2222 host",
+            "docker build -t app:1.2 .",
+            "\"key\": \"ctrl+shift+p\"",
+            "token_count: 123456",
+            "session_id: 5f3a2b1c",
+            "\"MAX_THINKING_TOKENS\": \"31999\"",
+            "password: ${DB_PASSWORD}",
+            "a basic setup with Bearer tokens explained",
+            "author: Someone Else2",
+        ] {
+            assert_eq!(text_has_secret(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn env_names_cover_more_credentials_but_not_claude_settings() {
+        for name in [
+            "GH_PAT",
+            "SESSION_COOKIE",
+            "SENTRY_DSN",
+            "SLACK_WEBHOOK_URL",
+            "PRIVATE_THING",
+            "OAUTH",
+            "MY_AUTH",
+        ] {
+            assert!(secret_env_name(name), "{name}");
+        }
+        for name in [
+            "MAX_THINKING_TOKENS",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            "MAX_MCP_OUTPUT_TOKENS",
+            "PATH",
+            "GIT_AUTHOR_NAME",
+            "LOG_LEVEL",
+        ] {
+            assert!(!secret_env_name(name), "{name}");
+        }
+        // A value can give itself away whatever its name.
+        assert!(literal_secret_env(
+            "DB_URL",
+            &serde_json::json!("postgresql://u:p@h/db")
+        ));
+        assert!(!literal_secret_env(
+            "DB_URL",
+            &serde_json::json!("postgresql://h/db")
+        ));
+    }
+
+    #[test]
+    fn more_secret_names_that_change_what_runs_are_refused() {
+        for bad in [
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "JAVA_TOOL_OPTIONS",
+            "NPM_CONFIG_REGISTRY",
+            "XDG_CONFIG_HOME",
+            "PROMPT_COMMAND",
+        ] {
+            assert!(!valid_secret_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn concurrent_mcp_copies_merge_by_server_name() {
+        let cur = br#"{"a":{"command":"a1"},"b":{"command":"b"}}"#;
+        let inc = br#"{"a":{"command":"a2"},"c":{"command":"c"}}"#;
+        let m: serde_json::Value =
+            serde_json::from_slice(&union_servers(cur, inc, true).unwrap()).unwrap();
+        assert_eq!(m["a"]["command"], "a2");
+        assert!(m.get("b").is_some() && m.get("c").is_some());
+        let m: serde_json::Value =
+            serde_json::from_slice(&union_servers(cur, inc, false).unwrap()).unwrap();
+        assert_eq!(m["a"]["command"], "a1");
     }
 }

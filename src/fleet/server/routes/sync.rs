@@ -111,14 +111,14 @@ async fn push(
     Ok(Json(SyncPushAnswer { outcomes }))
 }
 
-/// `GET /fleet/v1/secrets`: every secret, for the machine to put in its settings' `env`.
+/// `GET /fleet/v1/secrets`: the secrets this machine gets, to put in its settings' `env`.
 async fn secrets(
     State(state): State<Shared>,
     headers: HeaderMap,
 ) -> Result<Json<SecretsAnswer>, ApiError> {
-    authorize(&state, &headers, Role::Machine)?;
+    let p = authorize(&state, &headers, Role::Machine)?;
     let store = store(&state)?.clone();
-    let secrets = tokio::task::spawn_blocking(move || store.secrets())
+    let secrets = tokio::task::spawn_blocking(move || store.secrets_for(&p.name))
         .await
         .map_err(|e| internal(e.into()))?
         .map_err(internal)?;

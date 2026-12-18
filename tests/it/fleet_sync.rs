@@ -137,7 +137,7 @@ async fn machines_push_and_pull_bundles_and_get_secrets_until_revoked() {
         .sync
         .as_ref()
         .unwrap()
-        .set_secret("GH_TOKEN", "test-value", 1)
+        .set_secret("GH_TOKEN", "test-value", &[], 1)
         .unwrap();
     let s: SecretsAnswer = f
         .req("GET", "/fleet/v1/secrets", Some(&mini), None)
@@ -146,6 +146,27 @@ async fn machines_push_and_pull_bundles_and_get_secrets_until_revoked() {
         .await
         .unwrap();
     assert_eq!(s.secrets["GH_TOKEN"], "test-value");
+    // A secret for some machines only reaches those.
+    f.auth
+        .sync
+        .as_ref()
+        .unwrap()
+        .set_secret("LAPTOP_ONLY_KEY", "v", &["laptop".to_owned()], 2)
+        .unwrap();
+    let s: SecretsAnswer = f
+        .req("GET", "/fleet/v1/secrets", Some(&mini), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(!s.secrets.contains_key("LAPTOP_ONLY_KEY"));
+    let s: SecretsAnswer = f
+        .req("GET", "/fleet/v1/secrets", Some(&lap), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(s.secrets.contains_key("LAPTOP_ONLY_KEY"));
     f.auth.auth.revoke("mini").unwrap();
     let r = f.req("GET", "/fleet/v1/secrets", Some(&mini), None).await;
     assert_eq!(r.status(), 401);

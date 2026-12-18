@@ -350,6 +350,25 @@ mod tests {
             "sync",
             "restore",
             "claude-personal",
+            "--deleted-since",
+            "2026-12-18T09:00:00Z"
+        ])
+        .is_ok());
+        assert!(parse(&["server", "sync", "restore", "claude-personal"]).is_err());
+        assert!(parse(&[
+            "server",
+            "secret",
+            "set",
+            "GH_TOKEN",
+            "--machines",
+            "mini-1,mini-2"
+        ])
+        .is_ok());
+        assert!(parse(&[
+            "server",
+            "sync",
+            "restore",
+            "claude-personal",
             "config/CLAUDE.md"
         ])
         .is_ok());

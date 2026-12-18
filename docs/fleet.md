@@ -1620,9 +1620,12 @@ There are two ways, one per machine:
   machine. Folders are symlinked into it.
 
 Credentials are never shared either way: the keys listed under [Kept per machine](#kept-per-machine),
-every delivered secret, and any `env` value whose name looks like a credential (`TOKEN`, `KEY`,
-`SECRET`, `PASSWORD`, `PASS`, `AUTH`, `CREDENTIAL`) unless it is only a `${VAR}` reference stay in
-each machine's own `settings.json`.
+every delivered secret, and any `env` value that is more than a `${VAR}` reference and either is
+named like a credential (`TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `PASS`, `AUTH`, `CREDENTIAL`, `PAT`,
+`COOKIE`, `SESSION`, `DSN`, `WEBHOOK`, `PRIVATE`) or looks like one (a password or token in a URL,
+a well-known token prefix, a long random value) stay in each machine's own `settings.json`.
+Claude Code settings such as `MAX_THINKING_TOKENS` (anything starting `MAX_` or ending `_TOKENS`)
+still sync.
 
 ### Through the fleet server
 
@@ -1666,10 +1669,13 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   reference (`Bearer sk-… ${X}`) counts as literal. Write `"Authorization": "Bearer ${MY_TOKEN}"`
   (or `--header "Authorization: Bearer ${MY_TOKEN}"`) and set `MY_TOKEN` as a
   [secret](#secrets-for-mcp-servers) to share the entry whole.
-- **Credential check:** before every push each file is checked for a token (well-known prefixes, a
-  private key block, a `Bearer` value, a password in a URL, a `NAME_TOKEN=value` assignment). A file
-  that seems to hold one is not synced, and the machines screen names the file (never the value).
-  Move the value to a secret or an environment variable.
+- **Credential check:** before every push each file is checked for a credential: a well-known
+  token prefix, a private key block, a JWT, a password or token in a URL, or a credential-looking
+  value next to a credential-sounding name (`password: …`, `"apiKey": "…"`, `X-API-Key: …`,
+  `GH_PAT=…`, `Password=…;`), flag (`--token …`, `-p …`, `-u user:pass`) or auth scheme
+  (`Bearer …`, `Basic …`). A random-looking string on its own, such as a git commit hash, doesn't
+  count. A file that seems to hold one is not synced, and the machines screen names the file
+  (never the value). Move the value to a secret or an environment variable.
 - **Plugins:** only the seed publishes the sources of the marketplaces it knows (not their install
   paths). A plugin enabled in the shared settings and missing here is installed with
   `claude plugin install`, after `claude plugin marketplace add` for a marketplace this machine
@@ -1688,6 +1694,9 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
     more) or a folder emptied: past that, the deletions wait and the machines screen says so. If
     they are meant, run `pooltime agent share --confirm-deletes` on that machine; the next pass
     spreads them.
+  - A folder that lost every file this machine had agreed on (a wiped and recreated config dir, a
+    folder of it deleted, the only `CLAUDE.md` deleted) gets the server's copies back instead,
+    unless the deletion is confirmed.
   - `settings.json`, a repo's settings or the MCP servers losing most of their keys (settings with
     4 or more, servers with 2 or more) is held back the same way.
   - A change that fails to apply 3 times is skipped until it changes again.
@@ -1699,15 +1708,22 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   pooltime server sync restore claude-personal config/CLAUDE.md --version 42  # bring one back
   ```
 
-  A restored copy is a new change every machine takes on its next pass. Conflict copies, and a
-  deleted file's content and history, are dropped after 30 days.
+  A restored copy is a new change every machine takes on its next pass. After a mass deletion
+  confirmed by mistake, `pooltime server sync restore claude-personal --deleted-since
+  2026-12-18T09:00:00Z` brings back every file deleted since then. Conflict copies, and a deleted
+  file's content and history, are dropped after 30 days.
 - **Limits:** a profile holds at most 50 MiB and 20,000 files on the server; a push past that is
   refused. A machine can read and write only the profiles it reports serving.
 - **First contact:** a joining machine takes the server's copy of each file it also has, keeping
-  its own under `~/.pooltime/fleet/sync-backup/` (for MCP servers, its own `mcpServers` as they
-  were, mode 0600). The seed's copy wins instead, at its first contact only. A file this machine
-  has that was already deleted on the server is neither deleted here nor sent back, until it is
-  edited here.
+  its own under `~/.pooltime/fleet/sync-backup/`. The seed's copy wins instead, at its first
+  contact only. A file this machine has that was already deleted on the server is neither deleted
+  here nor sent back, until it is edited here.
+- **MCP servers are never replaced wholesale:** at first contact (the seed's too) a machine keeps
+  every server it has and adds the server's, and sends the union back. Two machines writing the
+  servers at once are merged by server name on the fleet server. Before any copy from the server
+  changes `mcpServers`, the agent keeps this machine's own as they were (literal values and fields
+  that never sync included) under `~/.pooltime/fleet/sync-backup/<time>/mcp/servers.json`, mode
+  0600.
 - Files over 1 MiB, symlinks to files, symlinks to folders outside the profile and `.DS_Store` are
   left out.
 - An older fleet server has no config sync: the machines screen says `the fleet server keeps no
@@ -1735,7 +1751,8 @@ On the fleet server:
 ```sh
 gh auth token | pooltime server secret set GITHUB_PERSONAL_ACCESS_TOKEN   # value from stdin, never an argument
 pooltime server secret set MY_TOKEN       # on a terminal: a hidden prompt
-pooltime server secret list               # names and when each was set, never values
+pooltime server secret set DB_PASSWORD --machines mini-1,mini-2   # only those machines get it
+pooltime server secret list               # names, when each was set and for which machines
 pooltime server secret rm MY_TOKEN
 ```
 
@@ -1743,8 +1760,12 @@ pooltime server secret rm MY_TOKEN
   (`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` and the other `env.*` keys under
   [Kept per machine](#kept-per-machine)) are refused, and so is any name that changes what
   programs run or load: `PATH`, `HOME`, `SHELL`, `NODE_OPTIONS`, `BASH_ENV`, `PYTHONPATH`,
-  `GIT_SSH_COMMAND` and the like, and anything starting `DYLD_`, `LD_`, `ANTHROPIC_`, `CLAUDE_` or
-  `POOLTIME_`.
+  `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `SSH_ASKPASS`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`,
+  `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `JAVA_TOOL_OPTIONS`, `XDG_CONFIG_HOME`, `PROMPT_COMMAND`
+  and the like, and anything starting `DYLD_`, `LD_`, `GIT_CONFIG_`, `NPM_CONFIG_`, `ANTHROPIC_`,
+  `CLAUDE_` or `POOLTIME_`.
+- A secret set with `--machines` goes only to those machines; without it, to every machine that
+  takes secrets.
 - Agents fetch them every minute (`GET /fleet/v1/secrets`, machine tokens only), write each into
   `env` and take out the ones the server no longer has, putting back whatever the name held there
   before the first delivery. They keep the names, and those earlier values, in
@@ -1813,7 +1834,10 @@ Credentials and endpoints (`env.ANTHROPIC_BASE_URL`,
 `env.CLAUDE_CODE_OAUTH_TOKEN`, `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
 `otelHeadersHelper`), and every secret the fleet server delivered, never go into the share (folder
 or server); each machine keeps its own values in its `settings.json`. `[share] machine_keys` in
-`agent.toml` adds more keys to that list; it can never remove these.
+`agent.toml` adds more keys to that list; it can never remove these. Credential-named `env` values
+(see [Shared Claude files](#shared-claude-files)) stay per machine too. In a shared folder, an
+`env` key of that kind that the shared copy already holds (shared by a machine on an older
+pooltime) is left as it is there, so that machine keeps its value; new ones are never added.
 
 **Home paths:** in shared copies the home directory (`/Users/me`, `/home/me`) is replaced by a
 marker and filled back in on each machine, so paths fit every machine.

@@ -406,7 +406,7 @@ impl Sharer {
         let local_text = read_opt(local)?;
         let shared_text = read_opt(&shared)?;
         let mine = match &local_text {
-            Some(t) => Some(self.local_to_shared(t, json)?),
+            Some(t) => Some(self.local_to_shared(t, json, shared_text.as_deref())?),
             None => None,
         };
         let base = self.state.get(rel).cloned();
@@ -549,7 +549,9 @@ impl Sharer {
     }
 
     /// This machine's copy as the share holds it: home paths marked, machine keys left out.
-    fn local_to_shared(&self, text: &str, json: bool) -> Result<String> {
+    /// `shared` is the share's copy now: credential-named `env` keys it already has stay as they
+    /// are there, so a machine on an older pooltime (which still shares them) keeps its values.
+    fn local_to_shared(&self, text: &str, json: bool, shared: Option<&str>) -> Result<String> {
         if !json {
             return Ok(mark_home(text, &self.home));
         }
@@ -559,6 +561,14 @@ impl Sharer {
         }
         // Credentials written out in `env` stay on their machine too.
         crate::fleet::sync::strip_secret_env(&mut v);
+        let theirs = shared
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+            .and_then(|t| t.get("env").and_then(Value::as_object).cloned());
+        for (k, x) in theirs.iter().flatten() {
+            if crate::fleet::sync::literal_secret_env(k, x) {
+                set_key(&mut v, &format!("env.{k}"), x.clone());
+            }
+        }
         let out = serde_json::to_string_pretty(&v)? + "\n";
         Ok(mark_home(&out, &self.home))
     }
@@ -894,6 +904,27 @@ mod tests {
     }
 
     #[test]
+    fn a_credential_an_older_machine_already_shares_stays_in_the_shared_file() {
+        let f = fx();
+        let s = sharer(&f, 0, true);
+        // An older pooltime on another machine shared its literal value.
+        let shared = r#"{"env":{"OLD_TOKEN":"older-machine","LOG":"1"}}"#;
+        let out = s
+            .local_to_shared(
+                r#"{"env":{"OLD_TOKEN":"mine","NEW_TOKEN":"mine-too","LOG":"1"}}"#,
+                true,
+                Some(shared),
+            )
+            .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["env"]["OLD_TOKEN"], "older-machine",
+            "left as the share has it"
+        );
+        assert!(v["env"].get("NEW_TOKEN").is_none(), "new ones never added");
+    }
+
+    #[test]
     fn credentials_written_out_in_env_never_reach_the_shared_folder() {
         let f = fx();
         let s = sharer(&f, 0, true);
@@ -901,6 +932,7 @@ mod tests {
             .local_to_shared(
                 r#"{"env":{"MY_SERVICE_TOKEN":"lap-value","REF_KEY":"${REF_KEY}","LOG":"1"}}"#,
                 true,
+                None,
             )
             .unwrap();
         assert!(!shared.contains("lap-value"));
@@ -1295,7 +1327,7 @@ machine_keys = ["env.ANTHROPIC_BASE_URL", "env.MY_LOCAL"]
         )
         .unwrap();
         let local = format!("{}/x", f.homes[0].display());
-        let shared = s.local_to_shared(&local, false).unwrap();
+        let shared = s.local_to_shared(&local, false, None).unwrap();
         assert_eq!(shared, format!("{HOME_MARK}/x"));
         assert_eq!(s.shared_to_local(&shared, None, false).unwrap(), local);
     }

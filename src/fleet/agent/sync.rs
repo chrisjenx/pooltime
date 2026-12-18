@@ -159,8 +159,9 @@ pub struct Engine {
     /// Ask the server for everything on the next pass: at start, and when this machine gained
     /// a repo (files skipped before because they mapped nowhere map somewhere now).
     rescan: bool,
-    /// How each folder read in the last collect ([`root_of`] names them).
+    /// How each folder read in the last collect ([`root_of`] names them), and the one before.
     roots: HashMap<String, Root>,
+    prev_roots: HashMap<String, Root>,
     /// Bundle paths whose file couldn't be read in the last collect: never taken for deleted.
     unread: HashSet<String>,
     /// What each place read as, by its (mtime, size): unchanged files aren't read again.
@@ -202,6 +203,7 @@ impl Engine {
             repos: Vec::new(),
             rescan: true,
             roots: HashMap::new(),
+            prev_roots: HashMap::new(),
             unread: HashSet::new(),
             read_cache: RefCell::new(HashMap::new()),
             keys_gen: 0,
@@ -459,7 +461,7 @@ impl Engine {
         }
         out.retain(|p, _| rules::valid_path(p));
         self.status.problems = problems;
-        self.roots = roots;
+        self.prev_roots = std::mem::replace(&mut self.roots, roots);
         self.unread = unread;
         out
     }
@@ -688,6 +690,39 @@ impl Engine {
                         },
                     );
                 }
+                // MCP servers at first contact (a seed's too): every server either side has, so
+                // nothing this machine has is dropped; the union goes back to the server.
+                None if place == Place::Mcp && !rf.deleted => {
+                    let theirs = rules::decode(&rf.body).unwrap_or_default();
+                    match rules::union_servers(&theirs, &loc.body, false) {
+                        Some(u) if u != theirs => {
+                            let file = SyncFile {
+                                path: rf.path.clone(),
+                                seq: rf.seq,
+                                sha256: rules::sha256_hex(&u),
+                                body: rules::encode(&u),
+                                ..Default::default()
+                            };
+                            match self.apply(&place, &file, Some(loc)) {
+                                Ok(true) => {
+                                    self.record_remote(&rf);
+                                    let mut l = loc.clone();
+                                    l.sha256 = file.sha256.clone();
+                                    l.body = u;
+                                    l.edited_ms = crate::util::now_ms();
+                                    push.push(change(&rf.path, &l, rf.seq, false));
+                                    self.status.synced += 1;
+                                }
+                                Ok(false) => self.hold(&rf.path, rf.seq, None, &mut retry_from),
+                                Err(e) => self.hold(&rf.path, rf.seq, Some(e), &mut retry_from),
+                            }
+                        }
+                        _ => {
+                            let r = self.apply(&place, &rf, Some(loc));
+                            self.applied(&rf, r, &mut retry_from);
+                        }
+                    }
+                }
                 None if force_seed => push.push(change(&rf.path, loc, rf.seq, true)),
                 None => {
                     // First contact: the server's copy wins; ours is backed up here.
@@ -792,6 +827,7 @@ impl Engine {
         let mut dels: Vec<(String, u64, String)> = Vec::new();
         let mut blocked = BTreeSet::new();
         let mut emptied = BTreeSet::new();
+        let mut gone: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
         for (p, a) in &self.state.files {
             if a.deleted || local.contains_key(p) || handled.contains(p) || self.unread.contains(p)
             {
@@ -800,17 +836,54 @@ impl Engine {
             if !self.place(p).is_some_and(|pl| pl.deletable()) {
                 continue;
             }
-            let root = root_of(p);
-            match self.roots.get(&root).copied() {
-                Some(Root::Ok) => dels.push((p.clone(), a.seq, root)),
+            gone.entry(root_of(p)).or_default().push((p.clone(), a.seq));
+        }
+        // A folder of the config dir that is gone while the config dir is there reads as
+        // emptied: its files come back from the server unless the deletion is confirmed.
+        let config_ok = self.roots.get("config") == Some(&Root::Ok);
+        let mut fresh = Vec::new();
+        for (root, files) in gone {
+            let now = match self.roots.get(&root).copied() {
+                Some(Root::Missing) if config_ok && root.starts_with("config/") => {
+                    Some(Root::Empty)
+                }
+                r => r,
+            };
+            let was_missing = self.prev_roots.get(&root) == Some(&Root::Missing);
+            let live = self
+                .state
+                .files
+                .iter()
+                .filter(|(p, a)| {
+                    !a.deleted
+                        && root_of(p) == root
+                        && self.place(p).is_some_and(|pl| pl.deletable())
+                })
+                .count();
+            let all_gone = files.len() == live;
+            match now {
+                // A folder that was missing, or lost every file this machine agreed on (a
+                // wiped and recreated config dir): its files are new here again, and the
+                // server's copies come back. Never tombstones.
+                Some(Root::Ok | Root::Empty) if was_missing || (all_gone && !self.confirmed) => {
+                    fresh.extend(files.into_iter().map(|(p, _)| p));
+                }
+                Some(Root::Ok) => dels.extend(files.into_iter().map(|(p, s)| (p, s, root.clone()))),
                 Some(Root::Empty) => {
                     emptied.insert(root.clone());
-                    dels.push((p.clone(), a.seq, root));
+                    dels.extend(files.into_iter().map(|(p, s)| (p, s, root.clone())));
                 }
                 _ => {
                     blocked.insert(root);
                 }
             }
+        }
+        if !fresh.is_empty() {
+            for p in &fresh {
+                self.state.files.remove(p);
+            }
+            // Asked for again in full next pass, where they apply as at first contact.
+            self.rescan = true;
         }
         for r in blocked {
             self.status.problems.push(format!(
@@ -930,6 +1003,16 @@ impl Engine {
                     self.status
                         .conflicts
                         .push(format!("{path} (this copy kept on the server: {conflict})"));
+                    let Some(place) = self.place(&path) else {
+                        continue;
+                    };
+                    match self.apply(&place, &current, local.get(&path)) {
+                        Ok(true) => self.record_remote(&current),
+                        Ok(false) => {}
+                        Err(e) => self.status.problems.push(format!("{path}: {e:#}")),
+                    }
+                }
+                SyncOutcome::Merged { path, current } => {
                     let Some(place) = self.place(&path) else {
                         continue;
                     };
@@ -1060,17 +1143,7 @@ impl Engine {
             }
             _ => loc.body.clone(),
         };
-        let to = self
-            .ctx
-            .state_dir
-            .join("sync-backup")
-            .join(crate::util::now_ms().to_string())
-            .join(path);
-        if let Some(p) = to.parent() {
-            crate::fsutil::create_private_dir(p)?;
-        }
-        atomic_write(&to, &body, 0o600)?;
-        Ok(())
+        save_backup(&self.ctx.state_dir, path, &body)
     }
 
     /// Write (or delete) the server's copy here, unless the file changed since it was read
@@ -1153,6 +1226,7 @@ impl Engine {
                 let expect_shared = loc.map(|l| l.sha256.clone());
                 let home = self.home.clone();
                 let mut skipped = false;
+                let mut backup_err = None;
                 let outcome = crate::claude_code::patch_json_keys(
                     &self.ctx.claude_json,
                     0o600,
@@ -1174,14 +1248,46 @@ impl Engine {
                         if top.get("mcpServers") == Some(&Value::Object(merged.clone())) {
                             return false;
                         }
+                        // This machine's servers as they were, before any copy from the server
+                        // replaces them: literal values and fields that never sync included.
+                        let raw = top.get("mcpServers").cloned().unwrap_or(Value::Null);
+                        let saved = serde_json::to_vec_pretty(&raw)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|b| save_backup(&self.ctx.state_dir, MCP, &b));
+                        if let Err(e) = saved {
+                            backup_err = Some(e);
+                            return false;
+                        }
                         top.insert("mcpServers".into(), Value::Object(merged));
                         true
                     },
                 )?;
+                if let Some(e) = backup_err {
+                    return Err(e.context("backing up mcpServers; not changed"));
+                }
                 Ok(outcome != WriteOutcome::GaveUp && !skipped)
             }
         }
     }
+}
+
+/// Keep `body` as `sync-backup/<ms>/<path>` in the agent's private fleet dir (0600).
+fn save_backup(state_dir: &Path, path: &str, body: &[u8]) -> Result<()> {
+    let base = state_dir
+        .join("sync-backup")
+        .join(crate::util::now_ms().to_string());
+    let mut to = base.join(path);
+    // Two backups of one file in the same millisecond don't overwrite each other.
+    let mut n = 1;
+    while to.exists() {
+        to = base.join(format!("{path}.{n}"));
+        n += 1;
+    }
+    if let Some(p) = to.parent() {
+        crate::fsutil::create_private_dir(p)?;
+    }
+    atomic_write(&to, body, 0o600)?;
+    Ok(())
 }
 
 /// Write `path` via `f(current)` unless its bytes no longer hash to `expect` (`None`: the file

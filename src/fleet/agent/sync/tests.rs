@@ -931,14 +931,14 @@ fn many_deletions_or_an_emptied_folder_wait_for_a_confirmation() {
     std::fs::remove_file(c0.join("rules/a.md")).unwrap();
     pass(&f, &mut a);
     assert_eq!(live(&f), before - 7);
-    // A folder emptied, even of one file: held back.
+    // A folder emptied: nothing deleted elsewhere, and its files come back from the server.
     for i in 6..8 {
         std::fs::remove_dir_all(c0.join(format!("skills/s{i}"))).unwrap();
     }
-    std::fs::write(c0.join("skills/.keep-dir"), "").ok();
-    std::fs::remove_file(c0.join("skills/.keep-dir")).ok();
     let problems = pass_loose(&f, &mut a);
     assert_eq!(live(&f), before - 7, "{problems:?}");
+    pass(&f, &mut a);
+    assert_eq!(read(&c0.join("skills/s6/SKILL.md")), "skill 6");
 }
 
 #[test]
@@ -1000,6 +1000,8 @@ fn a_seed_forces_only_at_first_contact_and_never_over_a_deletion() {
     let mut b = engine(&f, 1, false);
     pass(&f, &mut b);
     std::fs::remove_file(md(1)).unwrap();
+    // Its only top-level file: a deletion that needs a confirmation.
+    std::fs::write(b.ctx.state_dir.join(CONFIRM_FILE), "").unwrap();
     pass(&f, &mut b);
     // The seed's first contact: its own copy stays, and isn't sent back over the deletion.
     write(&md(0), "seed notes");
@@ -1166,4 +1168,163 @@ fn a_change_that_keeps_failing_to_apply_is_skipped_after_a_few_tries() {
     );
     let seq = f.store.since("claude-personal", 0, 0).unwrap().seq;
     assert_eq!(b.state.seq, seq, "no longer held back");
+}
+
+// --- Re-review fixes ----------------------------------------------------------------------
+
+fn backups_of(f: &Fx, i: usize, ends: &str) -> Vec<String> {
+    let dir = f.homes[i].join(".pooltime/fleet/sync-backup");
+    let (files, _) = walk_files(&dir, &dir, &mut Vec::new());
+    files
+        .into_iter()
+        .filter(|(rel, _)| rel.contains(ends))
+        .map(|(_, p)| read(&p))
+        .collect()
+}
+
+#[test]
+fn a_seed_joining_after_another_machine_merges_mcp_servers_and_loses_nothing() {
+    let f = fx();
+    let cj = |i: usize| f.homes[i].join(".claude-personal/.claude.json");
+    // The mini synced first, with a server holding a literal value and an OAuth client.
+    write(
+        &cj(1),
+        r#"{"mcpServers":{"mine":{"command":"mine-mcp","env":{"LEVEL":"debug"},"oauth":{"clientId":"mini-client"}}}}"#,
+    );
+    write(
+        &cj(0),
+        r#"{"mcpServers":{"seedsrv":{"command":"seed-mcp"}}}"#,
+    );
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    let m = json(&cj(1));
+    let s = &m["mcpServers"];
+    assert_eq!(s["mine"]["env"]["LEVEL"], "debug");
+    assert_eq!(s["mine"]["oauth"]["clientId"], "mini-client");
+    assert_eq!(s["seedsrv"]["command"], "seed-mcp");
+    let l = json(&cj(0));
+    assert_eq!(l["mcpServers"]["mine"]["command"], "mine-mcp");
+    assert_eq!(l["mcpServers"]["seedsrv"]["command"], "seed-mcp");
+    // Taking the server's copy kept the mini's servers as they were.
+    let saved = backups_of(&f, 1, MCP);
+    assert!(
+        saved.iter().any(|t| t.contains("mini-client")),
+        "raw backup"
+    );
+    // A later copy without the server: gone here too, but the raw entry is in a backup.
+    let mut l2 = l.clone();
+    l2["mcpServers"]
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("mine");
+    write(&cj(0), &l2.to_string());
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert!(json(&cj(1))["mcpServers"].get("mine").is_none());
+    let saved = backups_of(&f, 1, MCP);
+    assert!(saved.iter().filter(|t| t.contains("mini-client")).count() >= 2);
+}
+
+#[test]
+fn two_machines_first_contact_at_once_merge_their_mcp_servers() {
+    let f = fx();
+    let cj = |i: usize| f.homes[i].join(".claude-personal/.claude.json");
+    write(&cj(0), r#"{"mcpServers":{"lap":{"command":"lap-mcp"}}}"#);
+    write(&cj(1), r#"{"mcpServers":{"mini":{"command":"mini-mcp"}}}"#);
+    let (mut a, mut b) = (engine(&f, 0, false), engine(&f, 1, false));
+    // Both read an empty server before either pushed.
+    let (la, lb) = (a.collect(), b.collect());
+    let ca = a.reconcile(&la, f.store.since("claude-personal", 0, 0).unwrap());
+    let cb = b.reconcile(&lb, f.store.since("claude-personal", 0, 0).unwrap());
+    let now = crate::util::now_ms();
+    let oa = f.store.push("claude-personal", "laptop", &ca, now).unwrap();
+    let ob = f.store.push("claude-personal", "mini", &cb, now).unwrap();
+    assert!(
+        ob.iter().any(|o| matches!(o, SyncOutcome::Merged { .. })),
+        "{ob:?}"
+    );
+    a.settle(&la, &ca, oa);
+    b.settle(&lb, &cb, ob);
+    a.finish(true, None);
+    b.finish(true, None);
+    for _ in 0..2 {
+        pass(&f, &mut a);
+        pass(&f, &mut b);
+    }
+    for i in 0..2 {
+        let s = &json(&cj(i))["mcpServers"];
+        assert_eq!(s["lap"]["command"], "lap-mcp", "machine {i}");
+        assert_eq!(s["mini"]["command"], "mini-mcp", "machine {i}");
+    }
+}
+
+#[test]
+fn a_wiped_and_recreated_config_dir_gets_its_files_back() {
+    let f = fx();
+    let c0 = f.homes[0].join(".claude-personal");
+    write(&c0.join("CLAUDE.md"), "notes");
+    write(&c0.join("rules/a.md"), "a");
+    write(&c0.join("rules/b.md"), "b");
+    write(&settings(&f, 0), r#"{"theme":"dark"}"#);
+    let mut a = engine(&f, 0, true);
+    pass(&f, &mut a);
+    let live = |f: &Fx| {
+        f.store
+            .since("claude-personal", 0, 0)
+            .unwrap()
+            .files
+            .iter()
+            .filter(|x| !x.deleted)
+            .count()
+    };
+    let before = live(&f);
+    // Wiped, and recreated with a fresh settings.json.
+    std::fs::remove_dir_all(&c0).unwrap();
+    write(&settings(&f, 0), "{}");
+    for _ in 0..3 {
+        pass_loose(&f, &mut a);
+    }
+    assert_eq!(live(&f), before, "nothing deleted on the server");
+    assert_eq!(read(&c0.join("CLAUDE.md")), "notes");
+    assert_eq!(read(&c0.join("rules/a.md")), "a");
+    // The only CLAUDE.md deleted on purpose spreads once confirmed.
+    std::fs::remove_file(c0.join("CLAUDE.md")).unwrap();
+    std::fs::write(a.ctx.state_dir.join(CONFIRM_FILE), "").unwrap();
+    pass_loose(&f, &mut a);
+    assert_eq!(live(&f), before - 1);
+}
+
+#[test]
+fn credential_named_env_and_credential_looking_values_stay_local_but_config_names_sync() {
+    let f = fx();
+    write(
+        &settings(&f, 0),
+        &serde_json::json!({"env": {
+            "MAX_THINKING_TOKENS": "31999",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "8000",
+            "GH_PAT": "lap-pat-1",
+            "SENTRY_DSN": "https://k1@o1.ingest.example.com/1",
+            "SLACK_WEBHOOK": "https://hooks.example.com/services/T0/B0/x1",
+            "SOME_URL": "https://u:lap-pw@db.example.com/x",
+            "PLAIN": "1",
+            "GIT_AUTHOR_NAME": "Me"
+        }})
+        .to_string(),
+    );
+    let mut a = engine(&f, 0, true);
+    pass(&f, &mut a);
+    let text = server_text(&f);
+    for leak in ["lap-pat-1", "k1@o1", "hooks.example.com", "lap-pw"] {
+        assert!(!text.contains(leak), "a credential reached the server");
+    }
+    for kept in [
+        "MAX_THINKING_TOKENS",
+        "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+        "PLAIN",
+        "GIT_AUTHOR_NAME",
+    ] {
+        assert!(text.contains(kept), "{kept} syncs");
+    }
 }

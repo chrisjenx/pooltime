@@ -742,6 +742,9 @@ pub enum SyncOutcome {
         conflict: String,
         current: SyncFile,
     },
+    /// Merged with a concurrent write (MCP servers, by server name) and stored as `current`,
+    /// to apply.
+    Merged { path: String, current: SyncFile },
     /// Refused (bad path, too big, another machine's folder).
     Refused { path: String, reason: String },
 }

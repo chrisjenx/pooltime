@@ -299,6 +299,31 @@ What changed:
   machine (documented). Only the seed publishes marketplaces; others add marketplaces only from
   `extraKnownMarketplaces` or the seed's list.
 
+### Second review
+
+- **MCP servers are never replaced wholesale.** At first contact (seed included, never forced) the
+  agent pushes the union of the server's and its own servers by name. The server merges
+  concurrent writes of `mcp/servers.json` by name instead of picking a winner (new outcome
+  `merged`, carrying the stored copy to apply). Every change the server's copy makes to local
+  `mcpServers` first saves the raw value (0600) under `sync-backup/`.
+- **Text scanner:** name-aware. A credential-looking value (6+ characters, not a placeholder or a
+  number, with digits, mixed case or symbols) next to a credential-sounding name (split into words:
+  `password`, `token`, `pat`, `dsn`, `api key`, `client secret`…, but not `token_count` or
+  `session_id`) in `name=value`, `name: value`, `name = value` (split on `;` too), after a flag
+  (`--token`, `-p`, `-k`; `-u user:pass`), or after `Bearer`/`Basic`; JWTs; URL query tokens.
+  Entropy alone never counts.
+- **Env:** names with `PAT`, `COOKIE`, `SESSION`, `DSN`, `WEBHOOK`, `PRIVATE` too, and any value that
+  itself looks like a credential; `MAX_*` and `*_TOKENS` sync.
+- **Wiped folders:** a folder that was missing in the previous collect, or lost every file this
+  machine agreed on (a missing config subfolder counts as emptied while the config dir exists),
+  drops those agreements and asks for a full pass: the server's copies come back, no tombstones,
+  unless the deletion is confirmed.
+- **Folder backend, mixed versions:** credential-named `env` keys already in the shared file stay as
+  they are there; only new ones aren't added.
+- **Secrets:** `pooltime server secret set NAME --machines a,b` limits delivery; more names that
+  change what runs are refused; a failed delivery re-reads the names file.
+- **Bulk restore:** `pooltime server sync restore PROFILE --deleted-since TIME`.
+
 ## Testing
 
 - Unit: path validation, remote normalisation, statusLine rewrite, MCP local-entry rules, the
