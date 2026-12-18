@@ -686,13 +686,17 @@ pub struct SyncFile {
     pub body: String,
 }
 
-/// `GET /fleet/v1/sync/{profile}?since=N`: what changed after write `since`.
+/// `GET /fleet/v1/sync/{profile}?since=N[&limit=M]`: what changed after write `since`, a page
+/// at a time.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncIndex {
-    /// The server's write counter now: the next `since`.
+    /// The next `since`: the server's write counter now, or with `more` the last file's.
     pub seq: u64,
     pub files: Vec<SyncFile>,
+    /// More files follow: ask again since `seq`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
 }
 
 /// One write in `POST /fleet/v1/sync/{profile}`.

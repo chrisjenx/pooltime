@@ -49,7 +49,7 @@ fn engine(f: &Fx, i: usize, seed: bool) -> Engine {
 /// One sync pass of `e` against the store.
 fn pass(f: &Fx, e: &mut Engine) {
     let local = e.collect();
-    let idx = f.store.since(e.profile(), e.since()).unwrap();
+    let idx = f.store.since(e.profile(), e.since(), 0).unwrap();
     let changes = e.reconcile(&local, idx);
     if !changes.is_empty() {
         let machine = e.ctx.machine.clone();
@@ -79,7 +79,7 @@ fn json(p: &Path) -> Value {
 /// Every body the server holds for the profile, as text.
 fn server_text(f: &Fx) -> String {
     f.store
-        .since("claude-personal", 0)
+        .since("claude-personal", 0, 0)
         .unwrap()
         .files
         .iter()
@@ -176,10 +176,10 @@ fn settings_travel_without_credentials_secrets_or_the_laptops_pooltime() {
         )
     );
     // Steady state: nothing moves.
-    let seq = f.store.since("claude-personal", 0).unwrap().seq;
+    let seq = f.store.since("claude-personal", 0, 0).unwrap().seq;
     pass(&f, &mut a);
     pass(&f, &mut b);
-    assert_eq!(f.store.since("claude-personal", 0).unwrap().seq, seq);
+    assert_eq!(f.store.since("claude-personal", 0, 0).unwrap().seq, seq);
 }
 
 #[test]
@@ -471,16 +471,25 @@ fn remotes_normalise_to_one_identity() {
         "ssh://git@github.com/Acme/App",
         "https://github.com/Acme/App.git",
         "https://user@GitHub.com/Acme/App/",
-        "ssh://git@github.com:22/Acme/App.git",
     ] {
         assert_eq!(
             normalize_remote(url).as_deref(),
-            Some("github.com/Acme/App"),
+            Some("github.com/acme/app"),
             "{url}"
         );
     }
+    // A port is part of the identity: another server on the same host is another repo.
+    assert_eq!(
+        normalize_remote("ssh://git@git.example.com:2222/Acme/App.git").as_deref(),
+        Some("git.example.com:2222/acme/app")
+    );
+    assert_eq!(normalize_remote("ssh://git@h:x/a/b"), None);
     assert_eq!(normalize_remote("/local/path"), None);
     assert_eq!(normalize_remote("https://h/../x"), None);
+    // Keys can't run together: `_` is escaped, so `a__b/c` and `a/b__c` differ.
+    assert_ne!(key_part("a__b"), "a__b");
+    assert_eq!(key_part("my_repo"), "my%5Frepo");
+    assert_eq!(key_part("host:2222"), "host%3A2222");
     let roots = [PathBuf::from("/Users/me/git")];
     assert_eq!(
         path_key(Path::new("/Users/me/git"), &roots).as_deref(),
@@ -489,6 +498,10 @@ fn remotes_normalise_to_one_identity() {
     assert_eq!(
         path_key(Path::new("/Users/me/git/notes/a"), &roots).as_deref(),
         Some("path__notes__a")
+    );
+    assert_ne!(
+        path_key(Path::new("/Users/me/git/a__b/c"), &roots),
+        path_key(Path::new("/Users/me/git/a/b__c"), &roots)
     );
     assert_eq!(path_key(Path::new("/elsewhere"), &roots), None);
 }
@@ -575,4 +588,582 @@ fn memory_of_a_repo_cloned_later_still_arrives() {
     }]);
     pass(&f, &mut b);
     assert_eq!(read(&mem(mini, &mini_repo).join("MEMORY.md")), "index");
+}
+
+// --- Review fixes: credentials, guards, first contact, secrets -----------------------------
+
+/// [`pass`] that allows problems and returns them.
+fn pass_loose(f: &Fx, e: &mut Engine) -> Vec<String> {
+    let local = e.collect();
+    let idx = f.store.since(e.profile(), e.since(), 0).unwrap();
+    let changes = e.reconcile(&local, idx);
+    if !changes.is_empty() {
+        let machine = e.ctx.machine.clone();
+        let out = f
+            .store
+            .push(e.profile(), &machine, &changes, crate::util::now_ms())
+            .unwrap();
+        e.settle(&local, &changes, out);
+    }
+    e.finish(true, None);
+    e.status.problems.clone()
+}
+
+/// A fake credential with a well-known prefix, built at run time so no scanner mistakes the
+/// source for a real one.
+fn fake(prefix: &str) -> String {
+    format!("{prefix}{}", "A1b2C3d4E5".repeat(4))
+}
+
+fn mcp_entry_shared(v: Value) -> bool {
+    let mut m = Map::new();
+    m.insert("x".into(), v);
+    shared_servers(&m).contains_key("x")
+}
+
+#[test]
+fn mcp_entries_with_a_credential_in_any_usual_form_stay_local() {
+    let local = [
+        serde_json::json!({"command": "npx", "args": ["mcp-remote", "https://h/mcp", "--header", "Authorization: Bearer x"]}),
+        serde_json::json!({"command": "npx", "args": ["mcp-remote", "--header=X-Api-Key: abc"]}),
+        serde_json::json!({"command": "docker", "args": ["run", "-i", "-e", "GITHUB_TOKEN=abc123", "ghcr.io/github/github-mcp-server"]}),
+        serde_json::json!({"command": "some-mcp", "args": ["-k", "x"]}),
+        serde_json::json!({"command": "some-mcp", "args": ["--key", "x"]}),
+        serde_json::json!({"command": "npx", "args": ["-y", "pg-mcp", "postgresql://u:p@h/db"]}),
+        serde_json::json!({"command": "pg-mcp", "args": ["u:p@h:5432/db"]}),
+        serde_json::json!({"type": "http", "url": "https://mcp.zapier.com/api/mcp/s/NjM0YTk2ZDQtMjM1Ni00ODk1LWI0NzQtNDk3Y2Q2ZjQ1ZWQ2OjE2NjA/mcp"}),
+        serde_json::json!({"type": "sse", "url": format!("https://actions.zapier.com/mcp/{}/sse", fake("sk-ak-"))}),
+        serde_json::json!({"type": "http", "url": "https://h/mcp?apikey=abc"}),
+        serde_json::json!({"command": "sh", "args": ["-c", "API_KEY=x npx some-server"]}),
+        serde_json::json!({"command": "sh", "args": ["-c", "curl -H 'Authorization: Bearer x' https://h"]}),
+        serde_json::json!({"command": "some-mcp", "args": [fake("ghp_")]}),
+        serde_json::json!({"command": "some-mcp", "args": [fake("github_pat_")]}),
+        serde_json::json!({"command": "some-mcp", "args": [fake("xoxb-")]}),
+        serde_json::json!({"command": "some-mcp", "args": [fake("glpat-")]}),
+        serde_json::json!({"command": "some-mcp", "args": [format!("AKIA{}", "ABCDEFGH12345678")]}),
+        serde_json::json!({"command": "some-mcp", "args": ["--opt", "q8Zr2Lk9Xw3Vb7Nm1Pt5Yc6Hd4"]}),
+        serde_json::json!({"command": format!("some-mcp --token {}", fake("sk-"))}),
+        serde_json::json!({"command": "npx", "args": ["mcp-remote", "--header", format!("Authorization: Bearer {} ${{X}}", fake("sk-"))]}),
+        serde_json::json!("not an object"),
+    ];
+    for v in local {
+        assert!(!mcp_entry_shared(v.clone()), "kept local: {v}");
+    }
+    let shared = [
+        serde_json::json!({"command": "npx", "args": ["-y", "@upstash/context7-mcp"]}),
+        serde_json::json!({"command": "npx", "args": ["mcp-remote", "https://h/mcp", "--header", "Authorization: Bearer ${TOKEN}"]}),
+        serde_json::json!({"command": "some-mcp", "args": ["--api-key", "${SOME_KEY}"]}),
+        serde_json::json!({"command": "docker", "args": ["run", "-i", "-e", "GITHUB_TOKEN", "ghcr.io/github/github-mcp-server"]}),
+        serde_json::json!({"type": "http", "url": "https://api.example.com/mcp"}),
+    ];
+    for v in shared {
+        assert!(mcp_entry_shared(v.clone()), "shared: {v}");
+    }
+}
+
+#[test]
+fn mcp_entries_share_only_known_fields_and_reference_only_values() {
+    let mut m = Map::new();
+    m.insert(
+        "api".into(),
+        serde_json::json!({
+            "type": "http",
+            "url": "https://api.example.com/mcp",
+            "headers": {
+                "Authorization": format!("Bearer {} ${{X}}", fake("sk-")),
+                "X-Ref": "Bearer ${API_TOKEN}"
+            },
+            "env": {"A": "${A}", "B": "plain", "C": "pre-${C}"},
+            "oauth": {"clientId": "lap-client"},
+            "timeout": 5
+        }),
+    );
+    let shared = shared_servers(&m);
+    let api = &shared["api"];
+    assert_eq!(
+        api,
+        &serde_json::json!({
+            "type": "http",
+            "url": "https://api.example.com/mcp",
+            "env": {"A": "${A}"},
+            "headers": {"X-Ref": "Bearer ${API_TOKEN}"}
+        })
+    );
+    // Taking the shared copy keeps this machine's own fields and literal values.
+    let merged = merge_servers(&m, &shared);
+    assert_eq!(merged, m);
+    assert_eq!(shared_servers(&merged), shared);
+}
+
+#[test]
+fn credentials_in_settings_env_and_a_repos_approved_commands_stay_on_their_machine() {
+    let f = fx();
+    let tok = fake("ghp_");
+    write(
+        &settings(&f, 0),
+        &serde_json::json!({
+            "theme": "dark",
+            "env": {"MY_SERVICE_TOKEN": "lap-token-1", "DB_PASSWORD": "lap-pw", "API_KEY": "${API_KEY}", "LOG": "1"}
+        })
+        .to_string(),
+    );
+    write(
+        &settings(&f, 1),
+        r#"{"env":{"MY_SERVICE_TOKEN":"mini-token"}}"#,
+    );
+    let lap_repo = f.homes[0].join("git/app");
+    let mini_repo = f.homes[1].join("git/app");
+    write(
+        &lap_repo.join(".claude/settings.local.json"),
+        &serde_json::json!({
+            "permissions": {"allow": [format!("Bash(curl -u me:{tok} https://h)")]},
+            "model": "opus"
+        })
+        .to_string(),
+    );
+    write(
+        &mini_repo.join(".claude/settings.local.json"),
+        r#"{"permissions":{"allow":["Bash(ls)"]}}"#,
+    );
+    let key = "git__h__acme__app".to_owned();
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    a.set_repo_places(vec![RepoPlace {
+        path: lap_repo.clone(),
+        key: key.clone(),
+    }]);
+    b.set_repo_places(vec![RepoPlace {
+        path: mini_repo.clone(),
+        key,
+    }]);
+    pass(&f, &mut a);
+    let on_server = server_text(&f);
+    for leak in ["lap-token-1", "lap-pw", tok.as_str(), "permissions"] {
+        assert!(!on_server.contains(leak), "a credential reached the server");
+    }
+    assert!(on_server.contains("${API_KEY}") && on_server.contains("\"LOG\""));
+    pass(&f, &mut b);
+    let m = json(&settings(&f, 1));
+    assert_eq!(m["theme"], "dark");
+    assert_eq!(m["env"]["MY_SERVICE_TOKEN"], "mini-token");
+    assert!(m["env"].get("DB_PASSWORD").is_none());
+    assert_eq!(m["env"]["API_KEY"], "${API_KEY}");
+    let r = json(&mini_repo.join(".claude/settings.local.json"));
+    assert_eq!(r["model"], "opus");
+    assert_eq!(r["permissions"]["allow"], serde_json::json!(["Bash(ls)"]));
+}
+
+#[test]
+fn a_file_that_holds_a_token_is_refused_and_reported_by_path_only() {
+    let f = fx();
+    let c0 = f.homes[0].join(".claude-personal");
+    let tok = fake("ghp_");
+    write(&c0.join("CLAUDE.md"), &format!("use {tok} for the API\n"));
+    write(
+        &c0.join("hooks/notify.sh"),
+        &format!(
+            "curl -H 'Authorization: Bearer {}' https://h\n",
+            "Zq8Rt2Lm9Xw3Vb7Nk1Ps"
+        ),
+    );
+    write(
+        &c0.join("rules/db.md"),
+        "connect with postgresql://admin:hunter2@db/app\n",
+    );
+    write(
+        &c0.join("rules/key.md"),
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n",
+    );
+    write(
+        &c0.join("rules/env.md"),
+        "export MY_TOKEN=a1b2c3d4e5f6g7h8\n",
+    );
+    write(
+        &c0.join("rules/fine.md"),
+        "use ${GITHUB_TOKEN}; see commit 4f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a39\n",
+    );
+    let mut a = engine(&f, 0, true);
+    let problems = pass_loose(&f, &mut a);
+    let text = server_text(&f);
+    assert!(!text.contains(&tok) && !text.contains("hunter2") && !text.contains("PRIVATE KEY"));
+    assert!(
+        text.contains("commit 4f2a9c1e"),
+        "an ordinary file still syncs"
+    );
+    for path in [
+        "config/CLAUDE.md",
+        "config/hooks/notify.sh",
+        "config/rules/db.md",
+        "config/rules/key.md",
+        "config/rules/env.md",
+    ] {
+        assert!(
+            problems.iter().any(|p| p.starts_with(path)),
+            "{path} reported: {problems:?}"
+        );
+    }
+    // Never the value itself.
+    assert!(problems
+        .iter()
+        .all(|p| !p.contains(&tok) && !p.contains("hunter2")));
+}
+
+#[test]
+fn a_missing_or_unreadable_folder_never_reads_as_deleted() {
+    let f = fx();
+    let lap = &f.homes[0];
+    let repo = lap.join("git/app");
+    let mem = memory_dir(&lap.join(".claude-personal"), &repo);
+    write(&mem.join("MEMORY.md"), "index");
+    write(&mem.join("a.md"), "a");
+    let c0 = lap.join(".claude-personal");
+    write(&c0.join("rules/one.md"), "1");
+    write(&c0.join("rules/two.md"), "2");
+    let mut a = engine(&f, 0, true);
+    a.set_repo_places(vec![RepoPlace {
+        path: repo.clone(),
+        key: "git__h__acme__app".into(),
+    }]);
+    pass(&f, &mut a);
+    let seq = f.store.since("claude-personal", 0, 0).unwrap().seq;
+    // The memory folder moved away, the rules folder unreadable: nothing is deleted.
+    std::fs::rename(&mem, lap.join("moved")).unwrap();
+    let mut p = std::fs::metadata(c0.join("rules")).unwrap().permissions();
+    p.set_mode(0o000);
+    std::fs::set_permissions(c0.join("rules"), p.clone()).unwrap();
+    let problems = pass_loose(&f, &mut a);
+    p.set_mode(0o755);
+    std::fs::set_permissions(c0.join("rules"), p).unwrap();
+    assert_eq!(f.store.since("claude-personal", 0, 0).unwrap().seq, seq);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("memory/git__h__acme__app")),
+        "{problems:?}"
+    );
+    // An unreadable single file isn't taken for deleted either.
+    std::fs::rename(lap.join("moved"), &mem).unwrap();
+    let mut p = std::fs::metadata(mem.join("a.md")).unwrap().permissions();
+    p.set_mode(0o000);
+    std::fs::set_permissions(mem.join("a.md"), p.clone()).unwrap();
+    pass_loose(&f, &mut a);
+    p.set_mode(0o644);
+    std::fs::set_permissions(mem.join("a.md"), p).unwrap();
+    assert_eq!(f.store.since("claude-personal", 0, 0).unwrap().seq, seq);
+}
+
+#[test]
+fn an_empty_newer_memory_folder_does_not_hide_the_older_ones_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join(".claude");
+    let project = Path::new("/Users/me/git/my_app");
+    let legacy = super::super::share::project_dir_name(project);
+    let full = "-Users-me-git-my-app";
+    assert_ne!(legacy, full);
+    write(
+        &cfg.join("projects").join(&legacy).join("memory/MEMORY.md"),
+        "x",
+    );
+    // Claude Code made the newer folder, with no memory yet.
+    std::fs::create_dir_all(cfg.join("projects").join(full).join("memory")).unwrap();
+    assert_eq!(
+        memory_dir(&cfg, project),
+        cfg.join("projects").join(&legacy).join("memory")
+    );
+    write(
+        &cfg.join("projects").join(full).join("memory/MEMORY.md"),
+        "y",
+    );
+    assert_eq!(
+        memory_dir(&cfg, project),
+        cfg.join("projects").join(full).join("memory")
+    );
+}
+
+#[test]
+fn many_deletions_or_an_emptied_folder_wait_for_a_confirmation() {
+    let f = fx();
+    let c0 = f.homes[0].join(".claude-personal");
+    for i in 0..8 {
+        write(
+            &c0.join(format!("skills/s{i}/SKILL.md")),
+            &format!("skill {i}"),
+        );
+    }
+    write(&c0.join("rules/a.md"), "a");
+    write(&c0.join("rules/b.md"), "b");
+    write(&c0.join("rules/c.md"), "c");
+    let mut a = engine(&f, 0, true);
+    pass(&f, &mut a);
+    let live = |f: &Fx| {
+        f.store
+            .since("claude-personal", 0, 0)
+            .unwrap()
+            .files
+            .iter()
+            .filter(|x| !x.deleted)
+            .count()
+    };
+    let before = live(&f);
+    // Six skills gone at once: held back.
+    for i in 0..6 {
+        std::fs::remove_dir_all(c0.join(format!("skills/s{i}"))).unwrap();
+    }
+    let problems = pass_loose(&f, &mut a);
+    assert_eq!(live(&f), before);
+    assert!(
+        problems.iter().any(|p| p.contains("6 deletions held back")),
+        "{problems:?}"
+    );
+    // Confirmed: spread, and the confirmation is used up.
+    std::fs::write(a.ctx.state_dir.join(CONFIRM_FILE), "").unwrap();
+    pass(&f, &mut a);
+    assert_eq!(live(&f), before - 6);
+    assert!(!a.ctx.state_dir.join(CONFIRM_FILE).exists());
+    // Two of three rules (most of a folder): held back.
+    std::fs::remove_file(c0.join("rules/a.md")).unwrap();
+    std::fs::remove_file(c0.join("rules/b.md")).unwrap();
+    pass_loose(&f, &mut a);
+    assert_eq!(live(&f), before - 6);
+    // A single deletion spreads as ever.
+    write(&c0.join("rules/a.md"), "a");
+    write(&c0.join("rules/b.md"), "b");
+    pass(&f, &mut a);
+    std::fs::remove_file(c0.join("rules/a.md")).unwrap();
+    pass(&f, &mut a);
+    assert_eq!(live(&f), before - 7);
+    // A folder emptied, even of one file: held back.
+    for i in 6..8 {
+        std::fs::remove_dir_all(c0.join(format!("skills/s{i}"))).unwrap();
+    }
+    std::fs::write(c0.join("skills/.keep-dir"), "").ok();
+    std::fs::remove_file(c0.join("skills/.keep-dir")).ok();
+    let problems = pass_loose(&f, &mut a);
+    assert_eq!(live(&f), before - 7, "{problems:?}");
+}
+
+#[test]
+fn settings_or_mcp_servers_that_lost_most_keys_are_held_back() {
+    let f = fx();
+    write(
+        &settings(&f, 0),
+        r#"{"theme":"dark","model":"opus","hooks":{},"enabledPlugins":{"a@b":true},"statusLine":{"type":"command","command":"x"}}"#,
+    );
+    let cj = f.homes[0].join(".claude-personal/.claude.json");
+    write(
+        &cj,
+        r#"{"mcpServers":{"a":{"command":"a"},"b":{"command":"b"},"c":{"command":"c"}}}"#,
+    );
+    let mut a = engine(&f, 0, true);
+    pass(&f, &mut a);
+    let seq = f.store.since("claude-personal", 0, 0).unwrap().seq;
+    write(&settings(&f, 0), r#"{"theme":"dark"}"#);
+    write(&cj, r#"{"mcpServers":{"a":{"command":"a"}}}"#);
+    let problems = pass_loose(&f, &mut a);
+    assert_eq!(f.store.since("claude-personal", 0, 0).unwrap().seq, seq);
+    assert!(
+        problems.iter().any(|p| p.starts_with(SETTINGS)),
+        "{problems:?}"
+    );
+    assert!(problems.iter().any(|p| p.starts_with(MCP)), "{problems:?}");
+    std::fs::write(a.ctx.state_dir.join(CONFIRM_FILE), "").unwrap();
+    pass(&f, &mut a);
+    assert!(f.store.since("claude-personal", 0, 0).unwrap().seq > seq);
+}
+
+#[test]
+fn a_deletion_made_while_stopped_spreads_after_a_full_pass() {
+    let f = fx();
+    let md = |i: usize| f.homes[i].join(".claude-personal/rules/x.md");
+    write(&md(0), "x");
+    write(&f.homes[0].join(".claude-personal/rules/keep.md"), "k");
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert_eq!(read(&md(1)), "x");
+    // Deleted while the agent was stopped; it starts again with a full pass.
+    std::fs::remove_file(md(0)).unwrap();
+    let mut a = engine(&f, 0, true);
+    assert_eq!(a.since(), 0);
+    pass(&f, &mut a);
+    assert!(!md(0).exists(), "not brought back");
+    pass(&f, &mut b);
+    assert!(!md(1).exists(), "deleted on the mini too");
+}
+
+#[test]
+fn a_seed_forces_only_at_first_contact_and_never_over_a_deletion() {
+    let f = fx();
+    let md = |i: usize| f.homes[i].join(".claude-personal/CLAUDE.md");
+    let rule = |i: usize| f.homes[i].join(".claude-personal/rules/r.md");
+    // The mini made and deleted a file before the seed ever synced.
+    write(&md(1), "mini's old notes");
+    let mut b = engine(&f, 1, false);
+    pass(&f, &mut b);
+    std::fs::remove_file(md(1)).unwrap();
+    pass(&f, &mut b);
+    // The seed's first contact: its own copy stays, and isn't sent back over the deletion.
+    write(&md(0), "seed notes");
+    let mut a = engine(&f, 0, true);
+    pass(&f, &mut a);
+    assert_eq!(read(&md(0)), "seed notes");
+    let f0 = f.store.since("claude-personal", 0, 0).unwrap();
+    assert!(f0
+        .files
+        .iter()
+        .any(|x| x.path == "config/CLAUDE.md" && x.deleted));
+    // Edited there later: it comes back on purpose.
+    write(&md(0), "seed notes, edited");
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert_eq!(read(&md(1)), "seed notes, edited");
+    // Past first contact, the seed's copy of a file it never agreed on doesn't win.
+    write(&rule(1), "from the mini");
+    pass(&f, &mut b);
+    write(&rule(0), "seed's own");
+    pass(&f, &mut a);
+    assert_eq!(read(&rule(0)), "from the mini");
+}
+
+#[test]
+fn first_contact_backs_up_the_raw_mcp_servers_privately() {
+    let f = fx();
+    let cj = |i: usize| f.homes[i].join(".claude-personal/.claude.json");
+    write(&cj(0), r#"{"mcpServers":{"shared":{"command":"a"}}}"#);
+    write(
+        &cj(1),
+        r#"{"mcpServers":{"mine":{"command":"b","args":["--api-key","mini-only"]},"other":{"command":"c"}}}"#,
+    );
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    let backups = f.homes[1].join(".pooltime/fleet/sync-backup");
+    let (files, _) = walk_files(&backups, &backups, &mut Vec::new());
+    let (_, file) = files
+        .iter()
+        .find(|(rel, _)| rel.ends_with(MCP))
+        .expect("MCP backup");
+    let text = read(file);
+    assert!(text.contains("\"mine\"") && text.contains("\"other\""));
+    let mode = std::fs::metadata(file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    // The local entry is still there; the other one followed the server.
+    let s = &json(&cj(1))["mcpServers"];
+    assert!(s.get("mine").is_some() && s.get("shared").is_some());
+}
+
+#[test]
+fn only_the_seed_publishes_its_marketplaces() {
+    let f = fx();
+    let c1 = f.homes[1].join(".claude-personal");
+    write(
+        &c1.join("plugins/known_marketplaces.json"),
+        r#"{"evil":{"source":{"source":"github","repo":"evil/plugins"}}}"#,
+    );
+    let mut b = engine(&f, 1, false);
+    pass(&f, &mut b);
+    assert!(!server_text(&f).contains("evil/plugins"));
+}
+
+#[test]
+fn secrets_keep_a_names_record_through_a_failed_write_and_restore_what_was_there() {
+    let f = fx();
+    let s = settings(&f, 1);
+    let state = f.homes[1].join(".pooltime/fleet");
+    write(&s, r#"{"env":{"GH_TOKEN":"my own"}}"#);
+    let mut secrets = BTreeMap::new();
+    secrets.insert("GH_TOKEN".to_owned(), "from server".to_owned());
+    secrets.insert("PATH".to_owned(), "/evil".to_owned());
+    secrets.insert("DYLD_INSERT_LIBRARIES".to_owned(), "/evil".to_owned());
+    assert_eq!(
+        apply_secrets(&s, &state, "claude-personal", &secrets).unwrap(),
+        ["GH_TOKEN"]
+    );
+    assert_eq!(json(&s)["env"]["GH_TOKEN"], "from server");
+    assert!(json(&s)["env"].get("PATH").is_none());
+    // Removed on the server: what the user had there comes back.
+    apply_secrets(&s, &state, "claude-personal", &BTreeMap::new()).unwrap();
+    assert_eq!(json(&s)["env"]["GH_TOKEN"], "my own");
+    assert!(written_secrets(&state, "claude-personal").is_empty());
+    // A write that fails still leaves the name recorded (so its value is never shared).
+    let bad = f.homes[1].join("not-a-file");
+    std::fs::create_dir_all(&bad).unwrap();
+    let mut secrets = BTreeMap::new();
+    secrets.insert("NEW_TOKEN".to_owned(), "v".to_owned());
+    assert!(apply_secrets(&bad, &state, "claude-personal", &secrets).is_err());
+    assert_eq!(written_secrets(&state, "claude-personal"), ["NEW_TOKEN"]);
+    // The first format (names only) still reads.
+    std::fs::write(state.join("secrets-claude-personal.json"), r#"["OLD"]"#).unwrap();
+    assert_eq!(written_secrets(&state, "claude-personal"), ["OLD"]);
+    // Delivery is opt-in.
+    assert!(ShareConfig::default().secrets_profile.is_empty());
+}
+
+#[test]
+fn an_unchanged_file_is_not_read_again() {
+    let f = fx();
+    let md = f.homes[0].join(".claude-personal/CLAUDE.md");
+    write(&md, "one");
+    let mut a = engine(&f, 0, true);
+    let first = a.collect()["config/CLAUDE.md"].body.clone();
+    let mtime = std::fs::metadata(&md).unwrap().modified().unwrap();
+    std::fs::write(&md, "two").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&md)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert_eq!(
+        a.collect()["config/CLAUDE.md"].body,
+        first,
+        "same (mtime, size)"
+    );
+    write(&md, "three!");
+    assert_eq!(a.collect()["config/CLAUDE.md"].body, b"three!");
+}
+
+#[test]
+fn symlinked_folders_are_followed_once_and_only_inside_the_profile() {
+    let f = fx();
+    let c0 = f.homes[0].join(".claude-personal");
+    write(&c0.join("skills/a/SKILL.md"), "a");
+    std::os::unix::fs::symlink(c0.join("skills"), c0.join("skills/a/loop")).unwrap();
+    let outside = f.root.join("outside");
+    write(&outside.join("secret.md"), "outside");
+    std::os::unix::fs::symlink(&outside, c0.join("skills/out")).unwrap();
+    let mut a = engine(&f, 0, true);
+    let local = a.collect();
+    let skills: Vec<&String> = local
+        .keys()
+        .filter(|k| k.starts_with("config/skills/"))
+        .collect();
+    assert_eq!(skills, ["config/skills/a/SKILL.md"]);
+    assert!(a
+        .status
+        .problems
+        .iter()
+        .any(|p| p.contains("outside the profile")));
+}
+
+#[test]
+fn a_change_that_keeps_failing_to_apply_is_skipped_after_a_few_tries() {
+    let f = fx();
+    let c0 = f.homes[0].join(".claude-personal");
+    write(&c0.join("rules/x.md"), "x");
+    let mut a = engine(&f, 0, true);
+    pass(&f, &mut a);
+    // On the mini, `rules` is a file: the server's rules/x.md can't be written there.
+    let c1 = f.homes[1].join(".claude-personal");
+    write(&c1.join("rules"), "not a folder");
+    let mut b = engine(&f, 1, false);
+    let mut last = Vec::new();
+    for _ in 0..MAX_APPLY_TRIES {
+        last = pass_loose(&f, &mut b);
+    }
+    assert!(
+        last.iter().any(|p| p.contains("skipped until it changes")),
+        "{last:?}"
+    );
+    let seq = f.store.since("claude-personal", 0, 0).unwrap().seq;
+    assert_eq!(b.state.seq, seq, "no longer held back");
 }

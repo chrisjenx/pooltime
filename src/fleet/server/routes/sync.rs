@@ -38,31 +38,44 @@ fn store(state: &FleetState) -> Result<&SyncStore, ApiError> {
     })
 }
 
-fn profile_ok(profile: &str) -> Result<(), ApiError> {
-    if crate::fleet::sync::valid_profile(profile) {
-        Ok(())
-    } else {
-        Err(ApiError::new(StatusCode::BAD_REQUEST, "not a profile id"))
+/// A valid profile id that `machine` reported serving: a token can't fill the store with
+/// bundles of made-up profiles.
+fn profile_ok(state: &FleetState, machine: &str, profile: &str) -> Result<(), ApiError> {
+    if !crate::fleet::sync::valid_profile(profile) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "not a profile id"));
     }
+    if !state
+        .reported_profiles(machine)
+        .iter()
+        .any(|p| p == profile)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "this machine hasn't reported serving that profile (yet)",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
 struct Since {
     #[serde(default)]
     since: u64,
+    #[serde(default)]
+    limit: usize,
 }
 
-/// `GET /fleet/v1/sync/{profile}?since=N`: every file written after `N`.
+/// `GET /fleet/v1/sync/{profile}?since=N[&limit=M]`: files written after `N`, a page at a time.
 async fn pull(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path(profile): Path<String>,
     Query(q): Query<Since>,
 ) -> Result<Json<SyncIndex>, ApiError> {
-    authorize(&state, &headers, Role::Machine)?;
-    profile_ok(&profile)?;
+    let p = authorize(&state, &headers, Role::Machine)?;
     let store = store(&state)?.clone();
-    let idx = tokio::task::spawn_blocking(move || store.since(&profile, q.since))
+    profile_ok(&state, &p.name, &profile)?;
+    let idx = tokio::task::spawn_blocking(move || store.since(&profile, q.since, q.limit))
         .await
         .map_err(|e| internal(e.into()))?
         .map_err(internal)?;
@@ -77,9 +90,9 @@ async fn push(
     body: Bytes,
 ) -> Result<Json<SyncPushAnswer>, ApiError> {
     let p = authorize(&state, &headers, Role::Machine)?;
-    profile_ok(&profile)?;
-    let req: SyncPush = json_body(&body, "a sync push")?;
     let store = store(&state)?.clone();
+    profile_ok(&state, &p.name, &profile)?;
+    let req: SyncPush = json_body(&body, "a sync push")?;
     let machine = p.name.clone();
     let prof = profile.clone();
     let outcomes = tokio::task::spawn_blocking(move || {

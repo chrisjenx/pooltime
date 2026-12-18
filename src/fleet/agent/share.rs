@@ -63,8 +63,10 @@ pub struct ShareConfig {
     pub dir: PathBuf,
     /// Sync through the fleet server instead of a folder (`agent::sync`).
     pub server: bool,
-    /// Put the secrets the fleet server holds into this machine's settings' `env`.
-    pub secrets: bool,
+    /// The profile id (`claude-personal`) whose settings' `env` gets the secrets the fleet server
+    /// holds; empty (the default): none. Only ever the agent's default profile: a different id
+    /// here delivers nowhere.
+    pub secrets_profile: String,
     /// This machine's copies win the first time (the machine the fleet was set up from).
     pub seed: bool,
     /// Folders of the Claude config dir linked into the share.
@@ -98,7 +100,7 @@ impl Default for ShareConfig {
         ShareConfig {
             dir: PathBuf::new(),
             server: false,
-            secrets: true,
+            secrets_profile: String::new(),
             seed: false,
             dirs: v(&[
                 "skills",
@@ -555,6 +557,8 @@ impl Sharer {
         for key in self.keys() {
             remove_key(&mut v, key);
         }
+        // Credentials written out in `env` stay on their machine too.
+        crate::fleet::sync::strip_secret_env(&mut v);
         let out = serde_json::to_string_pretty(&v)? + "\n";
         Ok(mark_home(&out, &self.home))
     }
@@ -567,7 +571,9 @@ impl Sharer {
             return Ok(text);
         }
         let mut v: Value = serde_json::from_str(&text).context("shared copy is not valid JSON")?;
-        if let Some(cur) = current.and_then(|c| serde_json::from_str::<Value>(c).ok()) {
+        let cur = current.and_then(|c| serde_json::from_str::<Value>(c).ok());
+        crate::fleet::sync::restore_secret_env(&mut v, cur.as_ref());
+        if let Some(cur) = cur {
             for key in self.keys() {
                 if let Some(x) = get_key(&cur, key) {
                     set_key(&mut v, key, x.clone());
@@ -885,6 +891,30 @@ mod tests {
     fn write(p: &Path, t: &str) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, t).unwrap();
+    }
+
+    #[test]
+    fn credentials_written_out_in_env_never_reach_the_shared_folder() {
+        let f = fx();
+        let s = sharer(&f, 0, true);
+        let shared = s
+            .local_to_shared(
+                r#"{"env":{"MY_SERVICE_TOKEN":"lap-value","REF_KEY":"${REF_KEY}","LOG":"1"}}"#,
+                true,
+            )
+            .unwrap();
+        assert!(!shared.contains("lap-value"));
+        assert!(shared.contains("${REF_KEY}") && shared.contains("LOG"));
+        let back = s
+            .shared_to_local(
+                r#"{"env":{"OTHER_TOKEN":"theirs","LOG":"1"}}"#,
+                Some(r#"{"env":{"MY_SERVICE_TOKEN":"lap-value"}}"#),
+                true,
+            )
+            .unwrap();
+        let v: Value = serde_json::from_str(&back).unwrap();
+        assert_eq!(v["env"]["MY_SERVICE_TOKEN"], "lap-value");
+        assert!(v["env"].get("OTHER_TOKEN").is_none());
     }
 
     fn json(p: &Path) -> Value {

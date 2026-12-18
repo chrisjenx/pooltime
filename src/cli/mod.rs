@@ -337,6 +337,35 @@ mod tests {
     }
 
     #[test]
+    fn config_sync_flags_parse_on_their_own() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["pooltime"], args].concat());
+        assert!(parse(&["agent", "share", "--confirm-deletes"]).is_ok());
+        assert!(parse(&["agent", "share", "--secrets-profile", "claude-personal"]).is_ok());
+        assert!(parse(&["agent", "share", "--secrets-profile", ""]).is_ok());
+        assert!(parse(&["agent", "share", "--confirm-deletes", "--server"]).is_err());
+        assert!(parse(&["agent", "share", "--server", "--seed"]).is_ok());
+        assert!(parse(&["server", "sync"]).is_ok());
+        assert!(parse(&[
+            "server",
+            "sync",
+            "restore",
+            "claude-personal",
+            "config/CLAUDE.md"
+        ])
+        .is_ok());
+        assert!(parse(&[
+            "server",
+            "sync",
+            "restore",
+            "claude-personal",
+            "config/CLAUDE.md",
+            "--version",
+            "7"
+        ])
+        .is_ok());
+    }
+
+    #[test]
     fn agent_service_flags_parse() {
         use agent::{AgentCmd, ServiceCmd};
         let parse = |args: &[&str]| Cli::try_parse_from([&["pooltime"], args].concat());

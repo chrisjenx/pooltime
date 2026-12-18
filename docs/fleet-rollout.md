@@ -336,12 +336,15 @@ they keep working with the laptop off.
 
    ```sh
    pooltime agent share --server --join
+   pooltime agent share --secrets-profile claude-personal   # the default profile's id
    ```
 
    The mini takes the server's copies (keeping a backup of its own under
    `~/.pooltime/fleet/sync-backup/`), installs the enabled plugins (adding their marketplaces) and
-   writes the secrets into its `settings.json` `env`. The machines screen shows
-   `claude files shared via the fleet server · N files`.
+   writes the secrets into that profile's `settings.json` `env` (secrets go nowhere without
+   `--secrets-profile`). The machines screen shows `claude files shared via the fleet server · N
+   files`. Every machine with a token can now change what runs on the others (hooks, skills,
+   plugins): revoke one you retire.
 4. **On each mini, per OAuth MCP server** (linear, slack, sentry): sign in once over SSH, as
    [MCP servers that sign in](fleet.md#mcp-servers-that-sign-in-oauth) explains:
 

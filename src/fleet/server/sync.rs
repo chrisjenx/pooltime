@@ -3,11 +3,14 @@
 //! A bundle is a profile's Claude Code config as files (`config/settings.json`, `memory/…`). Every
 //! accepted write gets the next value of one counter (`seq`), so an agent asks for what changed
 //! since the last write it saw. A write made from an older copy than the server's is a conflict:
-//! the newer edit wins and the loser is kept as a file under `sync-conflicts/`. Secrets are
-//! environment values handed to every machine; nothing here logs a body or a secret value.
+//! the newer edit wins and the loser is kept as a file under `sync-conflicts/`. Every overwrite
+//! and deletion keeps the copy it replaced (the last [`HISTORY_KEEP`] per file), so
+//! `pooltime server sync restore` can bring one back. Secrets are environment values handed to
+//! machines; nothing here logs a body or a secret value.
 
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,12 +22,39 @@ use crate::fleet::sync::{self as rules, MAX_FILE_BYTES};
 
 pub const DB_FILE: &str = "sync.db";
 pub const CONFLICTS_DIR: &str = "sync-conflicts";
+/// Earlier copies kept per file, overwritten or deleted ones alike.
+pub const HISTORY_KEEP: i64 = 10;
+/// A profile's live files, at most, in bytes and in number: a push past either is refused.
+pub const MAX_PROFILE_BYTES: u64 = 50 << 20;
+pub const MAX_PROFILE_FILES: u64 = 20_000;
+/// Conflict copies, deleted files' bodies and their history are dropped after this long.
+pub const KEEP_DELETED_MS: u64 = 30 * 24 * 3600 * 1000;
+/// How often old conflict copies and deleted bodies are looked for (on a push).
+const PRUNE_EVERY_MS: u64 = 3600 * 1000;
+/// Files in one answer to a pull, at most (and about this many bytes of bodies).
+pub const PAGE_FILES: usize = 1000;
+const PAGE_BYTES: usize = 16 << 20;
 
 /// Cheap to clone.
 #[derive(Clone)]
 pub struct SyncStore {
     conn: Arc<Mutex<Connection>>,
     conflicts: PathBuf,
+    /// [`MAX_PROFILE_BYTES`] and [`MAX_PROFILE_FILES`] (smaller in tests).
+    limits: (u64, u64),
+    last_prune: Arc<AtomicU64>,
+    copies: Arc<AtomicU64>,
+}
+
+/// One earlier (or the current) copy of a file, for `pooltime server sync restore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    pub seq: u64,
+    pub edited_ms: u64,
+    pub machine: String,
+    pub deleted: bool,
+    pub bytes: u64,
+    pub current: bool,
 }
 
 /// A secret's name and when it was last set (never its value).
@@ -69,9 +99,23 @@ impl SyncStore {
                  exec INTEGER NOT NULL,
                  deleted INTEGER NOT NULL,
                  body BLOB NOT NULL,
+                 stored_ms INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (profile, path)
              );
              CREATE INDEX IF NOT EXISTS sync_files_seq ON sync_files (profile, seq);
+             CREATE TABLE IF NOT EXISTS sync_history (
+                 profile TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 seq INTEGER NOT NULL,
+                 sha256 TEXT NOT NULL,
+                 edited_ms INTEGER NOT NULL,
+                 machine TEXT NOT NULL,
+                 exec INTEGER NOT NULL,
+                 deleted INTEGER NOT NULL,
+                 body BLOB NOT NULL,
+                 replaced_ms INTEGER NOT NULL,
+                 PRIMARY KEY (profile, path, seq)
+             );
              CREATE TABLE IF NOT EXISTS sync_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS secrets (
                  name TEXT PRIMARY KEY,
@@ -82,25 +126,55 @@ impl SyncStore {
         Ok(SyncStore {
             conn: Arc::new(Mutex::new(conn)),
             conflicts: fleet_dir.join(CONFLICTS_DIR),
+            limits: (MAX_PROFILE_BYTES, MAX_PROFILE_FILES),
+            last_prune: Arc::new(AtomicU64::new(0)),
+            copies: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    #[cfg(test)]
+    fn with_limits(mut self, bytes: u64, files: u64) -> SyncStore {
+        self.limits = (bytes, files);
+        self
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Every file of `profile` written after `since`, bodies included.
-    pub fn since(&self, profile: &str, since: u64) -> anyhow::Result<SyncIndex> {
+    /// Files of `profile` written after `since`, bodies included, oldest first: at most `limit`
+    /// (0: [`PAGE_FILES`]) and about 16 MiB. With `more`, `seq` is the last file's and the
+    /// rest comes from asking again since it.
+    pub fn since(&self, profile: &str, since: u64, limit: usize) -> anyhow::Result<SyncIndex> {
+        let limit = if limit == 0 {
+            PAGE_FILES
+        } else {
+            limit.min(PAGE_FILES)
+        };
         let conn = self.conn();
         let seq = current_seq(&conn)?;
         let mut stmt = conn.prepare(
             "SELECT path, seq, sha256, edited_ms, machine, exec, deleted, body FROM sync_files
-             WHERE profile = ?1 AND seq > ?2 ORDER BY seq",
+             WHERE profile = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
         )?;
-        let files = stmt
-            .query_map(params![profile, since as i64], row_file)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(SyncIndex { seq, files })
+        let mut rows = stmt.query(params![profile, since as i64, (limit + 1) as i64])?;
+        let mut files = Vec::new();
+        let mut bytes = 0;
+        let mut more = false;
+        while let Some(r) = rows.next()? {
+            if files.len() == limit || (bytes >= PAGE_BYTES && !files.is_empty()) {
+                more = true;
+                break;
+            }
+            let f = row_file(r)?;
+            bytes += f.body.len();
+            files.push(f);
+        }
+        let seq = match (more, files.last()) {
+            (true, Some(last)) => last.seq,
+            _ => seq,
+        };
+        Ok(SyncIndex { seq, files, more })
     }
 
     /// Apply `changes` from `machine` in one transaction, one outcome each.
@@ -115,21 +189,160 @@ impl SyncStore {
         let tx = conn.transaction()?;
         let mut out = Vec::with_capacity(changes.len());
         let mut copies: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut size: (u64, u64) = tx.query_row(
+            "SELECT COALESCE(SUM(LENGTH(body)), 0), COUNT(*) FROM sync_files
+             WHERE profile = ?1 AND deleted = 0",
+            params![profile],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+        )?;
         for c in changes {
-            out.push(self.push_one(&tx, profile, machine, c, now_ms, &mut copies)?);
-        }
-        // Conflict copies first: a lost write is on disk before the answer says it was kept.
-        for (rel, body) in &copies {
-            let at = self.conflicts.join(profile).join(rel);
-            if let Some(p) = at.parent() {
-                crate::fsutil::create_private_dir(p)?;
-            }
-            crate::fsutil::atomic_write(&at, body, 0o600)?;
+            out.push(self.push_one(&tx, profile, machine, c, now_ms, &mut copies, &mut size)?);
         }
         tx.commit()?;
+        drop(conn);
+        // Conflict copies once the writes stand, each under a name of its own. (A copy the
+        // incoming write replaced is in the file's history too.)
+        for (rel, body) in &copies {
+            let at = self.conflicts.join(profile).join(rel);
+            let written = at
+                .parent()
+                .map_or(Ok(()), crate::fsutil::create_private_dir)
+                .and_then(|_| crate::fsutil::atomic_write(&at, body, 0o600));
+            if let Err(e) = written {
+                tracing::warn!("config sync: keeping a conflict copy: {e:#}");
+            }
+        }
+        if now_ms.saturating_sub(self.last_prune.load(Ordering::Relaxed)) >= PRUNE_EVERY_MS {
+            self.last_prune.store(now_ms, Ordering::Relaxed);
+            if let Err(e) = self.prune(now_ms) {
+                tracing::warn!("config sync: pruning: {e:#}");
+            }
+        }
         Ok(out)
     }
 
+    /// Drop what is older than [`KEEP_DELETED_MS`]: conflict copies, deleted files' bodies
+    /// (the tombstone stays, so agents still see the deletion) and deleted files' history.
+    pub fn prune(&self, now_ms: u64) -> anyhow::Result<()> {
+        let cutoff = now_ms.saturating_sub(KEEP_DELETED_MS) as i64;
+        {
+            let conn = self.conn();
+            conn.execute(
+                "DELETE FROM sync_history WHERE replaced_ms < ?1 AND EXISTS (
+                     SELECT 1 FROM sync_files f WHERE f.profile = sync_history.profile
+                       AND f.path = sync_history.path AND f.deleted = 1)",
+                params![cutoff],
+            )?;
+            conn.execute(
+                "UPDATE sync_files SET body = x'' WHERE deleted = 1 AND stored_ms < ?1
+                   AND LENGTH(body) > 0",
+                params![cutoff],
+            )?;
+        }
+        let mut files = Vec::new();
+        walk(&self.conflicts, &self.conflicts, &mut files);
+        let cutoff = std::time::UNIX_EPOCH + Duration::from_millis(cutoff.max(0) as u64);
+        for rel in files {
+            let p = self.conflicts.join(rel);
+            let old = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t < cutoff);
+            if old {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        Ok(())
+    }
+
+    /// The copies of `profile`'s `path` the store has, newest first: the current one, then the
+    /// earlier ones kept.
+    pub fn versions(&self, profile: &str, path: &str) -> anyhow::Result<Vec<Version>> {
+        let conn = self.conn();
+        let mut out = Vec::new();
+        let row = |r: &rusqlite::Row<'_>, current: bool| -> rusqlite::Result<Version> {
+            Ok(Version {
+                seq: r.get::<_, i64>(0)? as u64,
+                edited_ms: r.get::<_, i64>(1)? as u64,
+                machine: r.get(2)?,
+                deleted: r.get(3)?,
+                bytes: r.get::<_, i64>(4)? as u64,
+                current,
+            })
+        };
+        if let Some(v) = conn
+            .query_row(
+                "SELECT seq, edited_ms, machine, deleted, LENGTH(body) FROM sync_files
+                 WHERE profile = ?1 AND path = ?2",
+                params![profile, path],
+                |r| row(r, true),
+            )
+            .optional()?
+        {
+            out.push(v);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT seq, edited_ms, machine, deleted, LENGTH(body) FROM sync_history
+             WHERE profile = ?1 AND path = ?2 ORDER BY seq DESC",
+        )?;
+        for v in stmt.query_map(params![profile, path], |r| row(r, false))? {
+            out.push(v?);
+        }
+        Ok(out)
+    }
+
+    /// Make the copy of `path` written at `seq` (an earlier one, or a deleted file's last
+    /// content) the current one again, as a new write every machine takes. The new `seq`.
+    pub fn restore(&self, profile: &str, path: &str, seq: u64, now_ms: u64) -> anyhow::Result<u64> {
+        let found: Option<(Vec<u8>, bool, bool)> = {
+            let conn = self.conn();
+            let q = |sql: &str| {
+                conn.query_row(sql, params![profile, path, seq as i64], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, bool>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                })
+                .optional()
+            };
+            match q("SELECT body, exec, deleted FROM sync_history
+                     WHERE profile = ?1 AND path = ?2 AND seq = ?3")?
+            {
+                Some(v) => Some(v),
+                None => q("SELECT body, exec, deleted FROM sync_files
+                           WHERE profile = ?1 AND path = ?2 AND seq = ?3")?,
+            }
+        };
+        let Some((body, exec, deleted)) = found else {
+            anyhow::bail!("{path} has no copy written at {seq} (see the list without --version)");
+        };
+        anyhow::ensure!(
+            !(deleted && body.is_empty()),
+            "that copy's content is gone (a deleted file's content is kept for 30 days)"
+        );
+        let base = self
+            .versions(profile, path)?
+            .into_iter()
+            .find(|v| v.current)
+            .map_or(0, |v| v.seq);
+        let change = SyncChange {
+            path: path.to_owned(),
+            base_seq: base,
+            sha256: rules::sha256_hex(&body),
+            edited_ms: now_ms,
+            exec,
+            deleted: false,
+            body: rules::encode(&body),
+            force: true,
+        };
+        match self.push(profile, RESTORED_BY, &[change], now_ms)?.pop() {
+            Some(SyncOutcome::Accepted { seq, .. } | SyncOutcome::Won { seq, .. }) => Ok(seq),
+            Some(SyncOutcome::Refused { reason, .. }) => anyhow::bail!("{path}: {reason}"),
+            other => anyhow::bail!("{path}: not restored ({other:?})"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn push_one(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -138,6 +351,7 @@ impl SyncStore {
         c: &SyncChange,
         now_ms: u64,
         copies: &mut Vec<(String, Vec<u8>)>,
+        size: &mut (u64, u64),
     ) -> anyhow::Result<SyncOutcome> {
         let refuse = |reason: &str| SyncOutcome::Refused {
             path: c.path.clone(),
@@ -176,6 +390,8 @@ impl SyncStore {
             )
             .optional()?;
         let cur_seq = current.as_ref().map_or(0, |(f, _)| f.seq);
+        // An edit time from a clock ahead of the server's counts as now.
+        let edited_ms = c.edited_ms.min(now_ms);
         let same = current.as_ref().is_some_and(|(f, _)| {
             f.deleted == c.deleted && (c.deleted || (f.sha256 == c.sha256 && f.exec == c.exec))
         });
@@ -192,8 +408,58 @@ impl SyncStore {
                 seq: cur_seq,
             });
         }
+        // The profile's live size after this write: over a limit, it is refused.
+        let cur_live = current
+            .as_ref()
+            .filter(|(f, _)| !f.deleted)
+            .map(|(_, raw)| raw.len() as u64);
+        let after = if c.deleted {
+            (
+                size.0.saturating_sub(cur_live.unwrap_or(0)),
+                size.1.saturating_sub(u64::from(cur_live.is_some())),
+            )
+        } else {
+            (
+                size.0.saturating_sub(cur_live.unwrap_or(0)) + body.len() as u64,
+                size.1 + u64::from(cur_live.is_none()),
+            )
+        };
+        if !c.deleted && (after.0 > self.limits.0 || after.1 > self.limits.1) {
+            return Ok(refuse(&format!(
+                "the profile's files would pass the server's limit ({} MiB, {} files)",
+                self.limits.0 >> 20,
+                self.limits.1
+            )));
+        }
         let write = |tx: &rusqlite::Transaction<'_>| -> anyhow::Result<u64> {
             let seq = current_seq(tx)? + 1;
+            // The copy being replaced goes into the file's history.
+            if let Some((f, raw)) = current.as_ref() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO sync_history
+                       (profile, path, seq, sha256, edited_ms, machine, exec, deleted, body,
+                        replaced_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        profile,
+                        c.path,
+                        f.seq as i64,
+                        f.sha256,
+                        f.edited_ms as i64,
+                        f.machine,
+                        f.exec,
+                        f.deleted,
+                        raw,
+                        now_ms as i64
+                    ],
+                )?;
+                tx.execute(
+                    "DELETE FROM sync_history WHERE profile = ?1 AND path = ?2 AND seq NOT IN (
+                         SELECT seq FROM sync_history WHERE profile = ?1 AND path = ?2
+                         ORDER BY seq DESC LIMIT ?3)",
+                    params![profile, c.path, HISTORY_KEEP],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO sync_meta (k, v) VALUES ('seq', ?1)
                  ON CONFLICT (k) DO UPDATE SET v = excluded.v",
@@ -210,22 +476,24 @@ impl SyncStore {
             };
             tx.execute(
                 "INSERT INTO sync_files
-                   (profile, path, seq, sha256, edited_ms, machine, exec, deleted, body)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                   (profile, path, seq, sha256, edited_ms, machine, exec, deleted, body,
+                    stored_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT (profile, path) DO UPDATE SET
                    seq = excluded.seq, sha256 = excluded.sha256, edited_ms = excluded.edited_ms,
                    machine = excluded.machine, exec = excluded.exec, deleted = excluded.deleted,
-                   body = excluded.body",
+                   body = excluded.body, stored_ms = excluded.stored_ms",
                 params![
                     profile,
                     c.path,
                     seq as i64,
                     sha,
-                    c.edited_ms as i64,
+                    edited_ms as i64,
                     machine,
                     c.exec,
                     c.deleted,
-                    stored
+                    stored,
+                    now_ms as i64
                 ],
             )?;
             Ok(seq)
@@ -233,19 +501,24 @@ impl SyncStore {
         let Some((cur, cur_body)) = current.as_ref().filter(|_| c.base_seq != cur_seq) else {
             // Made from the server's current copy (or the first copy of a new file).
             let seq = write(tx)?;
+            *size = after;
             return Ok(SyncOutcome::Accepted {
                 path: c.path.clone(),
                 seq,
             });
         };
-        // Concurrent writes: the newer edit wins (a tie keeps the server's copy) unless forced.
-        let incoming_wins = c.force || c.edited_ms > cur.edited_ms;
+        // Concurrent writes: the newer edit wins (a tie keeps the server's copy) unless forced
+        // (a seed's first contact, a restore). Edit times are capped at when the server got
+        // them, so a machine whose clock runs ahead can't win every conflict.
+        let incoming_wins = c.force || edited_ms > cur.edited_ms;
+        let n = self.copies.fetch_add(1, Ordering::Relaxed);
         let copy_name = |who: &str| {
             format!(
-                "{}.{}.{}{}",
+                "{}.{}.{}-{}{}",
                 c.path,
                 who,
                 now_ms,
+                n,
                 if c.deleted && who == machine {
                     ".deleted"
                 } else {
@@ -259,6 +532,7 @@ impl SyncStore {
                 copies.push((kept.clone(), cur_body.clone()));
             }
             let seq = write(tx)?;
+            *size = after;
             Ok(SyncOutcome::Won {
                 path: c.path.clone(),
                 seq,
@@ -367,6 +641,9 @@ impl SyncStore {
     }
 }
 
+/// The machine a `pooltime server sync restore` write is recorded as.
+pub const RESTORED_BY: &str = "restore";
+
 fn current_seq(conn: &Connection) -> rusqlite::Result<u64> {
     conn.query_row("SELECT v FROM sync_meta WHERE k = 'seq'", [], |r| {
         r.get::<_, i64>(0)
@@ -443,13 +720,13 @@ mod tests {
             .unwrap();
         let s2 = seq_of(&o[0]);
         assert!(s2 > s1);
-        let idx = s.since("p", s1).unwrap();
+        let idx = s.since("p", s1, 0).unwrap();
         assert_eq!(idx.seq, s2);
         assert_eq!(idx.files.len(), 1);
         assert_eq!(rules::decode(&idx.files[0].body).unwrap(), b"v2");
         assert_eq!(idx.files[0].machine, "mini");
         // Other profiles are apart.
-        assert!(s.since("q", 0).unwrap().files.is_empty());
+        assert!(s.since("q", 0, 0).unwrap().files.is_empty());
         // The same content again writes nothing.
         let o = s
             .push("p", "lap", &[change("config/CLAUDE.md", s1, "v2", 30)], 3)
@@ -462,14 +739,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = SyncStore::open(dir.path()).unwrap();
         let o = s
-            .push("p", "lap", &[change("config/CLAUDE.md", 0, "v1", 10)], 1)
+            .push("p", "lap", &[change("config/CLAUDE.md", 0, "v1", 10)], 1001)
             .unwrap();
         let base = seq_of(&o[0]);
         s.push(
             "p",
             "mini",
             &[change("config/CLAUDE.md", base, "mini", 30)],
-            2,
+            1002,
         )
         .unwrap();
         // The laptop edited earlier than the mini, from the same base: it loses.
@@ -478,7 +755,7 @@ mod tests {
                 "p",
                 "lap",
                 &[change("config/CLAUDE.md", base, "lap", 20)],
-                3,
+                1003,
             )
             .unwrap();
         let SyncOutcome::Lost {
@@ -496,7 +773,7 @@ mod tests {
                 "p",
                 "lap",
                 &[change("config/CLAUDE.md", base, "lap2", 40)],
-                4,
+                1004,
             )
             .unwrap();
         let SyncOutcome::Won { conflict, .. } = &o[0] else {
@@ -509,7 +786,7 @@ mod tests {
         let mut c = change("config/CLAUDE.md", 0, "seed", 1);
         c.force = true;
         assert!(matches!(
-            s.push("p", "lap", &[c], 5).unwrap()[0],
+            s.push("p", "lap", &[c], 1005).unwrap()[0],
             SyncOutcome::Won { .. }
         ));
     }
@@ -555,7 +832,7 @@ mod tests {
             ..Default::default()
         };
         seq_of(&s.push("p", "mini", &[del], 2).unwrap()[0]);
-        let f = &s.since("p", base).unwrap().files[0];
+        let f = &s.since("p", base, 0).unwrap().files[0];
         assert!(f.deleted && f.body.is_empty());
         let raw: Vec<u8> = s
             .conn()
@@ -592,5 +869,199 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn overwrites_and_deletions_keep_the_last_ten_copies_and_any_can_be_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SyncStore::open(dir.path()).unwrap();
+        let mut base = 0;
+        for i in 0..13 {
+            base = seq_of(
+                &s.push(
+                    "p",
+                    "lap",
+                    &[change("memory/k/a.md", base, &format!("v{i}"), 1000 + i)],
+                    2000 + i,
+                )
+                .unwrap()[0],
+            );
+        }
+        let v = s.versions("p", "memory/k/a.md").unwrap();
+        assert!(v[0].current);
+        assert_eq!(v.len(), 1 + HISTORY_KEEP as usize);
+        // A bad deletion, then the copy before it is brought back as a new write.
+        let del = SyncChange {
+            path: "memory/k/a.md".into(),
+            base_seq: base,
+            deleted: true,
+            edited_ms: 3000,
+            ..Default::default()
+        };
+        let gone = seq_of(&s.push("p", "mini", &[del], 3000).unwrap()[0]);
+        let new = s.restore("p", "memory/k/a.md", base, 4000).unwrap();
+        assert!(new > gone);
+        let f = &s.since("p", gone, 0).unwrap().files[0];
+        assert!(!f.deleted);
+        assert_eq!(f.machine, RESTORED_BY);
+        assert_eq!(rules::decode(&f.body).unwrap(), b"v12");
+        // The oldest copy still kept too.
+        let oldest = s
+            .versions("p", "memory/k/a.md")
+            .unwrap()
+            .last()
+            .unwrap()
+            .seq;
+        s.restore("p", "memory/k/a.md", oldest, 5000).unwrap();
+        assert!(s.restore("p", "memory/k/a.md", 999_999, 5000).is_err());
+    }
+
+    #[test]
+    fn a_profile_past_its_limits_refuses_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SyncStore::open(dir.path()).unwrap().with_limits(10, 2);
+        let o = s
+            .push(
+                "p",
+                "lap",
+                &[
+                    change("config/a", 0, "12345", 1),
+                    change("config/b", 0, "123456", 1),
+                    change("config/c", 0, "1", 1),
+                ],
+                1,
+            )
+            .unwrap();
+        assert!(matches!(o[0], SyncOutcome::Accepted { .. }));
+        assert!(
+            matches!(o[1], SyncOutcome::Refused { .. }),
+            "over the bytes"
+        );
+        assert!(matches!(o[2], SyncOutcome::Accepted { .. }));
+        let o = s
+            .push("p", "lap", &[change("config/d", 0, "1", 1)], 2)
+            .unwrap();
+        assert!(
+            matches!(o[0], SyncOutcome::Refused { .. }),
+            "over the files"
+        );
+        // Another profile has its own room.
+        let o = s
+            .push("q", "lap", &[change("config/d", 0, "1", 1)], 2)
+            .unwrap();
+        assert!(matches!(o[0], SyncOutcome::Accepted { .. }));
+    }
+
+    #[test]
+    fn a_pull_comes_a_page_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SyncStore::open(dir.path()).unwrap();
+        let changes: Vec<SyncChange> = (0..5)
+            .map(|i| change(&format!("config/f{i}"), 0, "x", 1))
+            .collect();
+        s.push("p", "lap", &changes, 1).unwrap();
+        let mut since = 0;
+        let mut got = Vec::new();
+        loop {
+            let page = s.since("p", since, 2).unwrap();
+            assert!(page.files.len() <= 2);
+            got.extend(page.files.iter().map(|f| f.path.clone()));
+            since = page.seq;
+            if !page.more {
+                break;
+            }
+        }
+        assert_eq!(got.len(), 5);
+        assert_eq!(since, s.since("p", 0, 0).unwrap().seq);
+    }
+
+    #[test]
+    fn an_edit_time_from_a_clock_ahead_counts_as_when_the_server_got_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SyncStore::open(dir.path()).unwrap();
+        let base = seq_of(
+            &s.push("p", "lap", &[change("config/x", 0, "v1", 10)], 10)
+                .unwrap()[0],
+        );
+        // The mini's clock is a year ahead; its stale edit would win every conflict.
+        s.push(
+            "p",
+            "mini",
+            &[change("config/x", base, "mini", u64::MAX / 2)],
+            20,
+        )
+        .unwrap();
+        let o = s
+            .push("p", "lap", &[change("config/x", base, "lap", 30)], 30)
+            .unwrap();
+        assert!(matches!(o[0], SyncOutcome::Won { .. }), "{o:?}");
+    }
+
+    #[test]
+    fn conflict_copies_get_names_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SyncStore::open(dir.path()).unwrap();
+        let base = seq_of(
+            &s.push("p", "lap", &[change("config/x", 0, "v1", 1)], 1)
+                .unwrap()[0],
+        );
+        s.push("p", "mini", &[change("config/x", base, "m1", 50)], 100)
+            .unwrap();
+        // Two losing writes from one machine in the same millisecond.
+        s.push("p", "lap", &[change("config/x", base, "l1", 2)], 100)
+            .unwrap();
+        s.push("p", "lap", &[change("config/x", base, "l2", 2)], 100)
+            .unwrap();
+        assert_eq!(s.conflicts("p").len(), 2);
+    }
+
+    #[test]
+    fn old_conflict_copies_and_deleted_bodies_are_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SyncStore::open(dir.path()).unwrap();
+        let base = seq_of(
+            &s.push("p", "lap", &[change("memory/k/a", 0, "note", 1)], 1)
+                .unwrap()[0],
+        );
+        s.push("p", "mini", &[change("memory/k/a", base, "m", 5)], 5)
+            .unwrap();
+        s.push("p", "lap", &[change("memory/k/a", base, "l", 2)], 6)
+            .unwrap();
+        let cur = s.since("p", 0, 0).unwrap().files[0].seq;
+        let del = SyncChange {
+            path: "memory/k/a".into(),
+            base_seq: cur,
+            deleted: true,
+            edited_ms: 7,
+            ..Default::default()
+        };
+        s.push("p", "lap", &[del], 7).unwrap();
+        assert_eq!(s.conflicts("p").len(), 1);
+        // The conflict copy is on disk now; make it old.
+        let copy = dir
+            .path()
+            .join(CONFLICTS_DIR)
+            .join("p")
+            .join(&s.conflicts("p")[0]);
+        std::fs::File::options()
+            .write(true)
+            .open(&copy)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        s.prune(KEEP_DELETED_MS + 60_000).unwrap();
+        assert!(s.conflicts("p").is_empty());
+        let body: Vec<u8> = s
+            .conn()
+            .query_row("SELECT body FROM sync_files", [], |r| r.get(0))
+            .unwrap();
+        assert!(body.is_empty(), "a long-deleted file's body is dropped");
+        let history: i64 = s
+            .conn()
+            .query_row("SELECT COUNT(*) FROM sync_history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(history, 0);
+        // The tombstone stays, so machines still see the deletion.
+        assert!(s.since("p", 0, 0).unwrap().files[0].deleted);
     }
 }

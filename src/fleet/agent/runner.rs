@@ -68,6 +68,8 @@ const SECRETS_EVERY: Duration = Duration::from_secs(60);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 /// Base64 bodies in one config sync push, at most (one file may go over).
 const SYNC_BATCH_BYTES: usize = 8 << 20;
+/// Pages of one config sync pull, at most (the rest comes next pass).
+const SYNC_MAX_PAGES: usize = 100;
 /// How long a session this agent started carries its dispatch's `client_ref` in reports.
 const CLIENT_REF_FOR: Duration = Duration::from_secs(600);
 
@@ -494,13 +496,30 @@ async fn share_loop(
                 next_sync = Instant::now();
             }
         }
-        if let (Some(link), true) = (link, current.secrets) {
+        // Secrets only into the profile chosen for them, and only if it is the default one.
+        if let (Some(link), true) = (link, current.secrets_profile == profile) {
             if Instant::now() >= next_secrets {
                 next_secrets = Instant::now() + SECRETS_EVERY;
                 if let Some(names) = deliver_secrets(link, &default.dir, &state_dir, &profile).await
                 {
                     secret_names = names;
                 }
+            }
+        } else if !secret_names.is_empty() {
+            // Delivery turned off: take out what was written (putting back what was there).
+            let (settings, state, p) = (
+                default.dir.join("settings.json"),
+                state_dir.clone(),
+                profile.clone(),
+            );
+            match tokio::task::spawn_blocking(move || {
+                super::sync::apply_secrets(&settings, &state, &p, &Default::default())
+            })
+            .await
+            {
+                Ok(Ok(names)) => secret_names = names,
+                Ok(Err(e)) => tracing::warn!("secrets: {e:#}"),
+                Err(_) => {}
             }
         }
         let extra = super::sync::secret_keys(&secret_names);
@@ -588,21 +607,33 @@ async fn sync_pass(
         e.status.clone()
     };
     let path = format!("/fleet/v1/sync/{profile}");
-    let idx: SyncIndex = match link
-        .send(
-            reqwest::Method::GET,
-            &format!("{path}?since={since}"),
-            None::<&()>,
-            SYNC_TIMEOUT,
-        )
-        .await
-    {
-        Ok(r) => match json_of(r).await {
-            Ok(i) => i,
+    // A page at a time, until the server has no more.
+    let mut idx = SyncIndex::default();
+    let mut from = since;
+    for _ in 0..SYNC_MAX_PAGES {
+        let page: SyncIndex = match link
+            .send(
+                reqwest::Method::GET,
+                &format!("{path}?since={from}"),
+                None::<&()>,
+                SYNC_TIMEOUT,
+            )
+            .await
+        {
+            Ok(r) => match json_of(r).await {
+                Ok(i) => i,
+                Err(e) => return fail(&engine, &e),
+            },
             Err(e) => return fail(&engine, &e),
-        },
-        Err(e) => return fail(&engine, &e),
-    };
+        };
+        let more = page.more && !page.files.is_empty() && page.seq > from;
+        idx.seq = page.seq;
+        idx.files.extend(page.files);
+        if !more {
+            break;
+        }
+        from = idx.seq;
+    }
     let e = engine.clone();
     let l = local.clone();
     let Ok(changes) = tokio::task::spawn_blocking(move || lock_any(&e).reconcile(&l, idx)).await

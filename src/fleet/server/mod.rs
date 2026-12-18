@@ -580,6 +580,14 @@ impl FleetState {
         }
     }
 
+    /// The Claude Code profile ids `machine` last reported serving.
+    pub fn reported_profiles(&self, machine: &str) -> Vec<String> {
+        self.registry()
+            .report_of(machine)
+            .map(|r| r.profiles.iter().map(|p| p.id.clone()).collect())
+            .unwrap_or_default()
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let mut snap = self.registry().snapshot(Instant::now());
         if let Some(a) = &self.assistant {

@@ -248,6 +248,57 @@ revoked machine loses every MCP at once; the pooltime MCP becomes reachable from
 Costs: the gateway sees every tool call; streaming and per-session state of MCP must be proxied
 faithfully; tokens refresh in one place, so one host's outage takes MCP off every machine.
 
+## Hardening after review (overrides the sections above where they differ)
+
+The first review of the PR found ways credentials could leak and files could be lost at scale.
+What changed:
+
+- **MCP servers are deny-by-default.** Only `type`, `command`, `args`, `url`, and `env`/`headers`
+  values made purely of `${VAR}` references sync (a header may start with its auth scheme). Every
+  other field and literal value stays local and survives a merge. A whole entry stays local on a
+  credential in its command line or URL: a secret-sounding flag's value (`--api-key`, `-k`,
+  `--header`), `Authorization`/`Bearer` with a literal value, `NAME=value` (also inside
+  `sh -c "…"`), URL userinfo passwords (positional connection strings too), well-known token
+  prefixes, token-looking URL path segments, long high-entropy runs. Partial interpolation counts
+  as literal. The shared form is sorted, so every machine makes the same bytes.
+- **Settings:** `env` keys whose names contain `TOKEN|KEY|SECRET|PASSWORD|PASS|AUTH|CREDENTIAL` stay
+  local unless the value is a pure reference (both backends). A repo's `settings.local.json` keeps
+  `permissions` local.
+- **Outgoing scan:** every pushed body is checked for token patterns (prefixes, private key
+  blocks, `Bearer` values, URL passwords, `NAME_TOKEN=value`); a match is refused and reported by
+  path only.
+- **Deletion guards:** collect records how each folder read (`config`, `config/<dir>`,
+  `memory/<repo>`, `repos/<repo>`). Missing or unreadable folders, and unreadable files, never
+  produce tombstones. More than 5 deletions in a pass, more than a quarter of a folder (two or
+  more), or an emptied folder wait for `pooltime agent share --confirm-deletes` (a one-pass flag
+  file, `sync-confirm`, in the agent's fleet dir). Settings or MCP copies keeping under half the
+  agreed keys (base of 4 / 2 or more) are held the same way. The memory slug prefers the folder
+  that has files, so an empty newer `projects/<slug>` can't hide the older one's.
+- **Server history:** every overwrite and deletion keeps the replaced row in `sync_history` (last
+  10 per file); `pooltime server sync restore PROFILE PATH [--version SEQ]` lists them or writes
+  one back as a new change. Per-profile caps (50 MiB, 20,000 live files) are checked inside the
+  push transaction. Machines may use only profile ids they reported. Conflict copies, tombstone
+  bodies and deleted files' history are pruned after 30 days. Pulls are paged (`limit`, `more`).
+  Edit times are capped at the server's receive time; conflict copies are written after the
+  commit, with unique names.
+- **Engine:** a full pass (`since=0`) no longer undoes a local deletion when the server's copy is
+  the agreed one. The seed forces only before its first successful pass (`seeded` in the state
+  file) and never over a tombstone. A file deleted on the server before this machine agreed on it
+  is kept, not deleted and not sent back, until edited here. The first-contact MCP backup is the
+  raw `mcpServers` value (0600). A change that fails to apply 3 times is skipped until it changes.
+  Reads go through an (mtime, size) cache, and `.claude.json` is read with `read_top_key`.
+  Symlinked folders are followed once and only inside the profile.
+- **Repo keys** escape each part (`_` and anything else outside `[A-Za-z0-9.-]` as `%XX`), keep an
+  ssh port, and lower-case host and path.
+- **Secrets** are opt-in: `[share] secrets_profile` (set by `pooltime agent share
+  --secrets-profile ID`) must equal the agent's default profile. Names that change what runs
+  (`PATH`, `HOME`, `NODE_OPTIONS`, `DYLD_*`, `LD_*`, `ANTHROPIC_*`, `CLAUDE_*`…) are refused. The
+  names file (`{"names", "prior"}`) is saved with the union of old and new names before settings
+  change, and a removed name gets back the value it held before the first delivery.
+- **Trust:** a machine token can push hooks, skills and plugins, i.e. run code on every syncing
+  machine (documented). Only the seed publishes marketplaces; others add marketplaces only from
+  `extraKnownMarketplaces` or the seed's list.
+
 ## Testing
 
 - Unit: path validation, remote normalisation, statusLine rewrite, MCP local-entry rules, the

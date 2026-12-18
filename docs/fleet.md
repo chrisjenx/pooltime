@@ -86,6 +86,7 @@ pooltime server push-test phone   # a test push to the view's phones (see Push n
 pooltime server weights           # project weights, what projects cost, suggestions (see Placement)
 pooltime server secret list       # secrets handed to machines, names only (see Shared Claude files)
 pooltime server sync              # Claude config the machines sync through the server, and conflicts
+pooltime server sync restore P F  # a synced file's earlier copies; --version N brings one back
 ```
 
 A join code is one string. It carries the server URL, the certificate fingerprint and a secret. It
@@ -1618,8 +1619,10 @@ There are two ways, one per machine:
 - **Through a shared folder** (`--dir`): a shared filesystem, such as CephFS, mounted on every
   machine. Folders are symlinked into it.
 
-Credentials are never shared either way: the keys listed under [Kept per machine](#kept-per-machine)
-and every delivered secret stay in each machine's own `settings.json`.
+Credentials are never shared either way: the keys listed under [Kept per machine](#kept-per-machine),
+every delivered secret, and any `env` value whose name looks like a credential (`TOKEN`, `KEY`,
+`SECRET`, `PASSWORD`, `PASS`, `AUTH`, `CREDENTIAL`) unless it is only a `${VAR}` reference stay in
+each machine's own `settings.json`.
 
 ### Through the fleet server
 
@@ -1639,7 +1642,7 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
 | `skills`, `rules`, `hooks`, `commands`, `agents`, `output-styles` | every file in those folders, one by one (no symlinks), the executable bit kept |
 | User-scope MCP servers | `mcpServers` in the profile's `.claude.json` (`~/.claude.json` for `~/.claude`); nothing else in that file is read or written |
 | Project memory | `projects/<project>/memory/` of the same repo on each machine, wherever it is cloned |
-| Each repo's `.claude/settings.local.json` and `CLAUDE.local.md` | the same files in the same repo |
+| Each repo's `.claude/settings.local.json` and `CLAUDE.local.md` | the same files in the same repo; `permissions` in `settings.local.json` stays on each machine (approved commands often hold a typed-in token) |
 | Plugins | enabled plugins this machine lacks are installed; a marketplace it doesn't know is added first |
 
 - **Project memory** is matched by repo: the repo's `origin` URL (`git@github.com:me/app.git` and
@@ -1650,36 +1653,84 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
 - **The pooltime status line** (`pooltime statusline --wrap <profile>`, from
   `connect --statusline`) is rewritten to each machine's own `pooltime`; a machine with no
   `pooltime` keeps its own status line.
-- **MCP servers** that name the machine stay on it: the `pooltime` entry (it holds this machine's
-  MCP key), any server on `127.0.0.1`/`localhost`, and any server with a credential written into
-  its `command`, `args` or `url` (a value after a flag such as `--api-key` or `--token`, a query
-  parameter such as `?apikey=`, or a password in the URL). A `headers` or `env` value written out
-  literally stays on its machine too (the entry is shared without it); write
-  `"Authorization": "Bearer ${MY_TOKEN}"` and set `MY_TOKEN` as a [secret](#secrets-for-mcp-servers)
-  to share the entry whole.
-- **Plugins:** each machine publishes the sources of the marketplaces it knows (not their install
+- **MCP servers** are shared deny-by-default. Of each entry only `type`, `command`, `args`, `url`,
+  and the `env` and `headers` values made only of `${VAR}` references are shared; any other field
+  and any literal value stays on its machine (and is kept there when the shared entry comes in).
+  A whole entry stays on its machine when it names the machine (the `pooltime` entry, which holds
+  this machine's MCP key, or a server on `127.0.0.1`/`localhost`) or has a credential written into
+  its `command`, `args` or `url`: a value after a flag such as `--api-key`, `--token`, `-k` or
+  `--header`, an `Authorization` or `Bearer` value, a `NAME=value` assignment (`-e GITHUB_TOKEN=…`,
+  `sh -c "API_KEY=… …"`), a password in a URL or connection string (`postgresql://u:p@h`), a
+  well-known token prefix (`ghp_`, `github_pat_`, `sk-`, `xoxb-`, `AKIA`, `glpat-`…), a
+  token-looking URL path segment or a long random-looking value. A value partly made of a
+  reference (`Bearer sk-… ${X}`) counts as literal. Write `"Authorization": "Bearer ${MY_TOKEN}"`
+  (or `--header "Authorization: Bearer ${MY_TOKEN}"`) and set `MY_TOKEN` as a
+  [secret](#secrets-for-mcp-servers) to share the entry whole.
+- **Credential check:** before every push each file is checked for a token (well-known prefixes, a
+  private key block, a `Bearer` value, a password in a URL, a `NAME_TOKEN=value` assignment). A file
+  that seems to hold one is not synced, and the machines screen names the file (never the value).
+  Move the value to a secret or an environment variable.
+- **Plugins:** only the seed publishes the sources of the marketplaces it knows (not their install
   paths). A plugin enabled in the shared settings and missing here is installed with
   `claude plugin install`, after `claude plugin marketplace add` for a marketplace this machine
-  doesn't know (from `extraKnownMarketplaces` or another machine's list). Each is tried at most
-  hourly.
+  doesn't know (from `extraKnownMarketplaces` in the settings or the seed's list). Each is tried at
+  most hourly.
 - **Changes** are copied file by file. A change made on one machine reaches the others; deleting a
-  file deletes it everywhere (the server keeps the last copy). When two machines changed the same
-  file before syncing, JSON files are merged key by key where they can be; otherwise the newer edit
-  wins and the other copy is kept on the server under `sync-conflicts/<profile>/` in its fleet dir,
-  named `<file>.<machine>.<time>`. `pooltime server sync` lists them; the machines screen counts
-  them.
+  file deletes it everywhere. When two machines changed the same file before syncing, JSON files
+  are merged key by key where they can be; otherwise the newer edit wins (an edit time ahead of
+  the server's clock counts as when the server got it) and the other copy is kept on the server
+  under `sync-conflicts/<profile>/` in its fleet dir, named `<file>.<machine>.<time>-<n>`.
+  `pooltime server sync` lists them; the machines screen counts them.
+- **Guards against losing files:**
+  - A folder that is missing or can't be read whole (a memory folder moved away, a permissions
+    problem) never counts as deleted, and neither does a file that can't be read.
+  - A pass spreads at most 5 deletions, and no more than a quarter of one folder's files (two or
+    more) or a folder emptied: past that, the deletions wait and the machines screen says so. If
+    they are meant, run `pooltime agent share --confirm-deletes` on that machine; the next pass
+    spreads them.
+  - `settings.json`, a repo's settings or the MCP servers losing most of their keys (settings with
+    4 or more, servers with 2 or more) is held back the same way.
+  - A change that fails to apply 3 times is skipped until it changes again.
+- **History and restore:** the server keeps the 10 copies before the current one of every file,
+  overwritten or deleted. On the fleet server:
+
+  ```sh
+  pooltime server sync restore claude-personal config/CLAUDE.md               # list the copies
+  pooltime server sync restore claude-personal config/CLAUDE.md --version 42  # bring one back
+  ```
+
+  A restored copy is a new change every machine takes on its next pass. Conflict copies, and a
+  deleted file's content and history, are dropped after 30 days.
+- **Limits:** a profile holds at most 50 MiB and 20,000 files on the server; a push past that is
+  refused. A machine can read and write only the profiles it reports serving.
 - **First contact:** a joining machine takes the server's copy of each file it also has, keeping
-  its own under `~/.pooltime/fleet/sync-backup/`. The seed's copy wins instead (and the server's
-  older one is kept as a conflict copy).
-- Files over 1 MiB, symlinks inside the folders and `.DS_Store` are left out.
+  its own under `~/.pooltime/fleet/sync-backup/` (for MCP servers, its own `mcpServers` as they
+  were, mode 0600). The seed's copy wins instead, at its first contact only. A file this machine
+  has that was already deleted on the server is neither deleted here nor sent back, until it is
+  edited here.
+- Files over 1 MiB, symlinks to files, symlinks to folders outside the profile and `.DS_Store` are
+  left out.
 - An older fleet server has no config sync: the machines screen says `the fleet server keeps no
   config: update pooltime on it` and nothing is touched.
 
+**Trust:** any machine token can push skills, hooks, commands, settings and enabled plugins, which
+run on every machine that syncs. Giving a machine a token is giving it code execution on all the
+others; revoke a lost or retired machine at once (`pooltime server revoke NAME`).
+
 ### Secrets for MCP servers
 
-The fleet server can hand environment values to every machine, which put them in their default
-profile's `settings.json` `env`: for example `GITHUB_PERSONAL_ACCESS_TOKEN`, which the github MCP
-plugin reads (`${GITHUB_PERSONAL_ACCESS_TOKEN}` in its server entry). On the fleet server:
+The fleet server can hand environment values to machines that ask for them, which put them in
+their default profile's `settings.json` `env`: for example `GITHUB_PERSONAL_ACCESS_TOKEN`, which
+the github MCP plugin reads (`${GITHUB_PERSONAL_ACCESS_TOKEN}` in its server entry). Delivery is
+off until each machine names the profile that takes them, which must be its agent's default
+profile:
+
+```sh
+pooltime agent share --secrets-profile claude-personal   # on each machine that should get them
+pooltime agent share --secrets-profile ""                # off again; the values are taken out
+```
+
+On the fleet server:
 
 ```sh
 gh auth token | pooltime server secret set GITHUB_PERSONAL_ACCESS_TOKEN   # value from stdin, never an argument
@@ -1690,15 +1741,20 @@ pooltime server secret rm MY_TOKEN
 
 - Names are environment variable names (`A-Z`, `0-9`, `_`). The pool's own key and endpoint
   (`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` and the other `env.*` keys under
-  [Kept per machine](#kept-per-machine)) are refused.
+  [Kept per machine](#kept-per-machine)) are refused, and so is any name that changes what
+  programs run or load: `PATH`, `HOME`, `SHELL`, `NODE_OPTIONS`, `BASH_ENV`, `PYTHONPATH`,
+  `GIT_SSH_COMMAND` and the like, and anything starting `DYLD_`, `LD_`, `ANTHROPIC_`, `CLAUDE_` or
+  `POOLTIME_`.
 - Agents fetch them every minute (`GET /fleet/v1/secrets`, machine tokens only), write each into
-  `env` and take out the ones the server no longer has. They remember only the names
-  (`~/.pooltime/fleet/secrets-<profile>.json`).
+  `env` and take out the ones the server no longer has, putting back whatever the name held there
+  before the first delivery. They keep the names, and those earlier values, in
+  `~/.pooltime/fleet/secrets-<profile>.json` (mode 0600); the names are saved before the settings
+  change, so a value written is always known as a secret.
 - Delivered secrets are machine-local keys: never shared through either backend.
 - `pooltime server revoke NAME` stops delivery to that machine; its agent also takes the values it
   wrote out of its settings when the server refuses its token.
 - Values live in the server's `sync.db` (mode 0600) and never appear in a log, report or CLI
-  output. `[share] secrets = false` in a machine's `agent.toml` stops it taking them.
+  output.
 
 ### MCP servers that sign in (OAuth)
 

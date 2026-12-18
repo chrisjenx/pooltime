@@ -94,7 +94,10 @@ pub enum ServerCmd {
     Secret(SecretCmd),
     /// Claude Code config the machines sync through this server (`pooltime agent share
     /// --server`): each profile's files and the conflict copies kept.
-    Sync,
+    Sync {
+        #[command(subcommand)]
+        cmd: Option<SyncCmd>,
+    },
     /// Run the server as a background service (launchd or systemd) that starts at login.
     #[command(subcommand)]
     Service(ServiceCmd),
@@ -109,6 +112,22 @@ pub enum SecretCmd {
     List,
     /// Remove NAME; agents take it out of their settings within a minute.
     Rm { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SyncCmd {
+    /// List the copies of a synced file the server keeps (the current one and up to 10
+    /// earlier, deleted ones included), or with --version make one current again: every
+    /// machine takes it on its next pass.
+    Restore {
+        /// The profile id, e.g. claude-personal.
+        profile: String,
+        /// The file's bundle path, e.g. memory/<repo>/MEMORY.md or config/settings.json.
+        path: String,
+        /// The copy to bring back (its number in the list).
+        #[arg(long)]
+        version: Option<u64>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -412,7 +431,15 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             }
         }
         ServerCmd::Secret(cmd) => secret(&dir, cmd),
-        ServerCmd::Sync => sync_status(&dir),
+        ServerCmd::Sync { cmd: None } => sync_status(&dir),
+        ServerCmd::Sync {
+            cmd:
+                Some(SyncCmd::Restore {
+                    profile,
+                    path,
+                    version,
+                }),
+        } => sync_restore(&dir, &profile, &path, version),
         ServerCmd::Tokens { all } => {
             let auth = open_auth(&dir)?;
             let tokens = auth.list()?;
@@ -519,6 +546,46 @@ fn sync_status(dir: &std::path::Path) -> anyhow::Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// `pooltime server sync restore`: a file's copies, or one made current again.
+fn sync_restore(
+    dir: &std::path::Path,
+    profile: &str,
+    path: &str,
+    version: Option<u64>,
+) -> anyhow::Result<i32> {
+    let store = crate::fleet::server::sync::SyncStore::open(dir)?;
+    match version {
+        None => {
+            let versions = store.versions(profile, path)?;
+            if versions.is_empty() {
+                eprintln!("{profile} has no file {path} (see pooltime server sync)");
+                return Ok(1);
+            }
+            for v in versions {
+                println!(
+                    "{:>8}  {}  {:<20} {}{}",
+                    v.seq,
+                    when(v.edited_ms),
+                    v.machine,
+                    if v.deleted {
+                        "deleted".to_owned()
+                    } else {
+                        format!("{} bytes", v.bytes)
+                    },
+                    if v.current { "  (current)" } else { "" }
+                );
+            }
+            println!("bring one back with --version <number>");
+            Ok(0)
+        }
+        Some(seq) => {
+            let new = store.restore(profile, path, seq, crate::util::now_ms())?;
+            println!("{path} restored from {seq} as {new}; machines take it on their next pass");
+            Ok(0)
+        }
+    }
 }
 
 /// `server tokens` lines: live tokens, and revoked ones only with `all` (else a count of them).

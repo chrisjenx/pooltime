@@ -9,10 +9,11 @@
 //! ([`Engine::reconcile`]), push this machine's changes, and record the outcomes
 //! ([`Engine::settle`]). The engine does no network itself; the runner moves the requests.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,14 @@ const MCP: &str = "mcp/servers.json";
 const MARKETS: &str = "marketplaces.json";
 /// How long a repo's identity (its origin URL) is trusted before git is asked again.
 const KEY_TTL: Duration = Duration::from_secs(600);
+/// Deletions one pass spreads without `pooltime agent share --confirm-deletes`: more than this
+/// many, or more than a quarter of one folder's files (two or more), are held back.
+pub const MAX_DELETES: usize = 5;
+/// Tries at applying one server change before it is skipped until it changes again.
+const MAX_APPLY_TRIES: u32 = 3;
+/// The file `pooltime agent share --confirm-deletes` makes in the agent's fleet dir: the next
+/// pass spreads the deletions (and shrunk settings) it would otherwise hold back.
+pub const CONFIRM_FILE: &str = "sync-confirm";
 
 /// What the engine needs to know about this machine.
 #[derive(Clone, Debug)]
@@ -84,6 +93,10 @@ struct Agreed {
     /// The agreed text of a JSON file: the base of a three-way merge.
     #[serde(skip_serializing_if = "Option::is_none")]
     base: Option<String>,
+    /// Deleted on the server before this machine ever agreed on it: the copy here (`sha256`)
+    /// is kept, neither deleted nor sent back, until it is edited here.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    kept: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -92,6 +105,18 @@ struct State {
     /// The server's write counter as of the last pass.
     seq: u64,
     files: BTreeMap<String, Agreed>,
+    /// A pass has reached the server: a seed's copies are forced only before that.
+    seeded: bool,
+}
+
+/// How a folder whose files sync read in the last collect. Files under one that isn't `Ok`
+/// (or `Empty`, with a confirmation) are never taken for deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Root {
+    Ok,
+    Empty,
+    Missing,
+    Unreadable,
 }
 
 /// Where a bundle file lives here.
@@ -134,8 +159,22 @@ pub struct Engine {
     /// Ask the server for everything on the next pass: at start, and when this machine gained
     /// a repo (files skipped before because they mapped nowhere map somewhere now).
     rescan: bool,
+    /// How each folder read in the last collect ([`root_of`] names them).
+    roots: HashMap<String, Root>,
+    /// Bundle paths whose file couldn't be read in the last collect: never taken for deleted.
+    unread: HashSet<String>,
+    /// What each place read as, by its (mtime, size): unchanged files aren't read again.
+    read_cache: RefCell<HashMap<String, (Stamp, Option<Local>)>>,
+    /// Bumped when the local keys change (the shared form of settings changes with them).
+    keys_gen: u64,
+    /// Failed tries at applying a server change, by path.
+    failures: HashMap<String, u32>,
+    /// This pass may spread what the guards would hold back ([`CONFIRM_FILE`]).
+    confirmed: bool,
     pub status: ShareStatus,
 }
+
+type Stamp = (Option<SystemTime>, u64, u64);
 
 impl Engine {
     /// `None` when the home directory can't stand for home paths (empty or `/`).
@@ -162,6 +201,12 @@ impl Engine {
             keys: HashMap::new(),
             repos: Vec::new(),
             rescan: true,
+            roots: HashMap::new(),
+            unread: HashSet::new(),
+            read_cache: RefCell::new(HashMap::new()),
+            keys_gen: 0,
+            failures: HashMap::new(),
+            confirmed: false,
         })
     }
 
@@ -180,7 +225,14 @@ impl Engine {
     }
 
     pub fn set_extra_keys(&mut self, keys: Vec<String>) {
+        if keys != self.extra_keys {
+            self.keys_gen += 1;
+        }
         self.extra_keys = keys;
+    }
+
+    fn confirm_file(&self) -> PathBuf {
+        self.ctx.state_dir.join(CONFIRM_FILE)
     }
 
     fn local_keys(&self) -> Vec<String> {
@@ -308,11 +360,13 @@ impl Engine {
         }
     }
 
-    /// This machine's bundle, in shared form. Unreadable files are noted in the status.
+    /// This machine's bundle, in shared form. Unreadable files are noted in the status (and
+    /// never taken for deleted), as are folders that couldn't be read whole.
     pub fn collect(&mut self) -> Bundle {
         fn add(
             out: &mut Bundle,
             problems: &mut Vec<String>,
+            unread: &mut HashSet<String>,
             path: String,
             r: Result<Option<Local>>,
         ) {
@@ -321,88 +375,159 @@ impl Engine {
                     out.insert(path, l);
                 }
                 Ok(None) => {}
-                Err(e) => problems.push(format!("{path}: {e:#}")),
+                Err(e) => {
+                    problems.push(format!("{path}: {e:#}"));
+                    unread.insert(path);
+                }
             }
         }
         let mut out = Bundle::new();
         let mut problems = Vec::new();
+        let mut unread = HashSet::new();
+        let mut roots = HashMap::new();
         let cfg = self.ctx.cfg.clone();
+        let within = std::fs::canonicalize(&self.ctx.config_dir)
+            .unwrap_or_else(|_| self.ctx.config_dir.clone());
+        roots.insert(
+            "config".to_owned(),
+            match std::fs::read_dir(&self.ctx.config_dir) {
+                Ok(_) => Root::Ok,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Root::Missing,
+                Err(_) => Root::Unreadable,
+            },
+        );
         let settings = SETTINGS.to_owned();
         let r = self.read_place(&self.place(SETTINGS).expect("settings place"));
-        add(&mut out, &mut problems, settings, r);
+        add(&mut out, &mut problems, &mut unread, settings, r);
         for f in cfg.files.iter().filter(|f| *f != "settings.json") {
             let path = format!("config/{f}");
             let r = self.read_place(&Place::File(self.ctx.config_dir.join(f)));
-            add(&mut out, &mut problems, path, r);
+            add(&mut out, &mut problems, &mut unread, path, r);
         }
         for d in &cfg.dirs {
-            for (rel, file) in walk_files(&self.ctx.config_dir.join(d), &mut problems) {
+            let (files, root) = walk_files(&self.ctx.config_dir.join(d), &within, &mut problems);
+            roots.insert(format!("config/{d}"), root);
+            for (rel, file) in files {
                 let path = format!("config/{d}/{rel}");
                 let r = self.read_place(&Place::File(file));
-                add(&mut out, &mut problems, path, r);
+                add(&mut out, &mut problems, &mut unread, path, r);
             }
         }
         let r = self.read_place(&Place::Mcp);
-        add(&mut out, &mut problems, MCP.to_owned(), r);
-        let own = format!("machines/{}/{MARKETS}", self.ctx.machine);
-        let r = self.read_place(&Place::OwnMarkets);
-        add(&mut out, &mut problems, own, r);
+        add(&mut out, &mut problems, &mut unread, MCP.to_owned(), r);
+        // Only the seed publishes its marketplaces: the only list other machines add from.
+        if cfg.seed {
+            let own = format!("machines/{}/{MARKETS}", self.ctx.machine);
+            let r = self.read_place(&Place::OwnMarkets);
+            add(&mut out, &mut problems, &mut unread, own, r);
+        }
         for repo in self.repos.clone() {
             let mem = memory_dir(&self.ctx.config_dir, &repo.path);
-            for (rel, file) in walk_files(&mem, &mut problems) {
+            let (files, root) = walk_files(&mem, &within, &mut problems);
+            roots.insert(format!("memory/{}", repo.key), root);
+            for (rel, file) in files {
                 let path = format!("memory/{}/{rel}", repo.key);
                 let r = self.read_place(&Place::File(file));
-                add(&mut out, &mut problems, path, r);
+                add(&mut out, &mut problems, &mut unread, path, r);
             }
+            roots.insert(
+                format!("repos/{}", repo.key),
+                if repo.path.is_dir() {
+                    Root::Ok
+                } else {
+                    Root::Missing
+                },
+            );
             for f in &cfg.repo_files {
                 let path = format!("repos/{}/{f}", repo.key);
                 if let Some(place) = self.place(&path) {
                     let r = self.read_place(&place);
-                    add(&mut out, &mut problems, path, r);
+                    add(&mut out, &mut problems, &mut unread, path, r);
                 }
             }
         }
         // Other machines' files are what the cache holds.
         let cache = self.cache_dir();
-        for (rel, file) in walk_files(&cache.join("machines"), &mut Vec::new()) {
+        let cache_root = std::fs::canonicalize(&cache).unwrap_or_else(|_| cache.clone());
+        let (cached, _) = walk_files(&cache.join("machines"), &cache_root, &mut Vec::new());
+        for (rel, file) in cached {
             let path = format!("machines/{rel}");
             if self.place(&path) == Some(Place::Cache(file.clone())) {
                 let r = self.read_place(&Place::Cache(file));
-                add(&mut out, &mut problems, path, r);
+                add(&mut out, &mut problems, &mut unread, path, r);
             }
         }
         out.retain(|p, _| rules::valid_path(p));
         self.status.problems = problems;
+        self.roots = roots;
+        self.unread = unread;
         out
     }
 
+    /// The local file a place reads.
+    fn file_of(&self, place: &Place) -> PathBuf {
+        match place {
+            Place::File(f) | Place::Cache(f) | Place::Settings { path: f, .. } => f.clone(),
+            Place::Mcp => self.ctx.claude_json.clone(),
+            Place::OwnMarkets => self.ctx.config_dir.join("plugins/known_marketplaces.json"),
+        }
+    }
+
+    /// A place's shared form; the last read's when the file's (mtime, size) didn't change.
     fn read_place(&self, place: &Place) -> Result<Option<Local>> {
-        let (raw, file) = match place {
-            Place::File(f) | Place::Cache(f) | Place::Settings { path: f, .. } => {
-                (read_opt(f)?, f.clone())
+        let file = self.file_of(place);
+        let key = format!("{place:?}");
+        let meta = match std::fs::metadata(&file) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.read_cache.borrow_mut().remove(&key);
+                return Ok(None);
             }
-            Place::Mcp => (
-                read_opt(&self.ctx.claude_json)?,
-                self.ctx.claude_json.clone(),
-            ),
-            Place::OwnMarkets => {
-                let f = self.ctx.config_dir.join("plugins/known_marketplaces.json");
-                (read_opt(&f)?, f)
-            }
+            Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
         };
-        let Some(raw) = raw else {
+        let stamp: Stamp = (meta.modified().ok(), meta.len(), self.keys_gen);
+        if let Some((s, l)) = self.read_cache.borrow().get(&key) {
+            if *s == stamp {
+                return Ok(l.clone());
+            }
+        }
+        let r = self.read_fresh(place, &file, &meta)?;
+        self.read_cache.borrow_mut().insert(key, (stamp, r.clone()));
+        Ok(r)
+    }
+
+    fn read_fresh(
+        &self,
+        place: &Place,
+        file: &Path,
+        meta: &std::fs::Metadata,
+    ) -> Result<Option<Local>> {
+        let edited_ms = meta.modified().ok().map_or(0, crate::util::unix_ms);
+        let exec = meta.permissions().mode() & 0o111 != 0 && matches!(place, Place::File(_));
+        if let Place::Mcp = place {
+            // Only `mcpServers`: the rest of `.claude.json` is never built.
+            let Some(v) = crate::claude_code::read_top_key(file, "mcpServers") else {
+                return Ok(None);
+            };
+            let servers = v.as_object().cloned().unwrap_or_default();
+            let body = servers_bytes(&shared_servers(&servers), &self.home);
+            if body.len() > rules::MAX_FILE_BYTES {
+                anyhow::bail!("over 1 MiB: not synced");
+            }
+            return Ok(Some(Local {
+                sha256: rules::sha256_hex(&body),
+                body,
+                edited_ms,
+                exec: false,
+                raw_sha: None,
+            }));
+        }
+        let Some(raw) = read_opt(file)? else {
             return Ok(None);
         };
-        if raw.len() > rules::MAX_FILE_BYTES && !matches!(place, Place::Mcp) {
+        if raw.len() > rules::MAX_FILE_BYTES {
             anyhow::bail!("over 1 MiB: not synced");
         }
-        let meta = std::fs::metadata(&file).ok();
-        let edited_ms = meta
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .map_or(0, crate::util::unix_ms);
-        let exec = meta.is_some_and(|m| m.permissions().mode() & 0o111 != 0)
-            && matches!(place, Place::File(_));
         let body = match place {
             Place::File(_) | Place::Cache(_) => match std::str::from_utf8(&raw) {
                 Ok(t) if matches!(place, Place::File(_)) => mark_home(t, &self.home).into_bytes(),
@@ -411,11 +536,8 @@ impl Engine {
             Place::Settings { profile, .. } => {
                 self.settings_to_shared(std::str::from_utf8(&raw)?, *profile)?
             }
-            Place::Mcp => match mcp_to_shared(&raw, &self.home)? {
-                Some(b) => b,
-                None => return Ok(None),
-            },
             Place::OwnMarkets => markets_to_shared(&raw)?,
+            Place::Mcp => unreachable!("read above"),
         };
         if body.len() > rules::MAX_FILE_BYTES {
             anyhow::bail!("over 1 MiB: not synced");
@@ -435,6 +557,14 @@ impl Engine {
         let mut v: Value = serde_json::from_str(text).context("not valid JSON")?;
         for key in self.local_keys() {
             remove_key(&mut v, &key);
+        }
+        // Credentials written out in `env` stay here, whatever their key list says.
+        rules::strip_secret_env(&mut v);
+        // A repo's approved commands often hold a token typed into one: they stay here.
+        if !profile {
+            if let Some(o) = v.as_object_mut() {
+                o.shift_remove("permissions");
+            }
         }
         if profile {
             if let Some(sl) = v.get_mut("statusLine") {
@@ -460,6 +590,13 @@ impl Engine {
             remove_key(&mut v, &key);
             if let Some(x) = cur.as_ref().and_then(|c| get_key(c, &key)) {
                 set_key(&mut v, &key, x.clone());
+            }
+        }
+        rules::restore_secret_env(&mut v, cur.as_ref());
+        if !profile {
+            remove_key(&mut v, "permissions");
+            if let Some(x) = cur.as_ref().and_then(|c| c.get("permissions")) {
+                set_key(&mut v, "permissions", x.clone());
             }
         }
         if profile {
@@ -491,63 +628,75 @@ impl Engine {
         let mut push = Vec::new();
         let mut handled = HashSet::new();
         let mut retry_from: Option<u64> = None;
+        // A seed's copies win only at its first contact, never again.
+        let force_seed = self.ctx.cfg.seed && !self.state.seeded;
+        self.confirmed = self.confirm_file().exists();
         self.rescan = false;
         self.status.conflicts.clear();
         self.status.synced = 0;
         for rf in idx.files {
-            handled.insert(rf.path.clone());
             let Some(place) = self.place(&rf.path) else {
+                handled.insert(rf.path.clone());
                 continue;
             };
             let loc = local.get(&rf.path);
             if same(loc, &rf) {
+                handled.insert(rf.path.clone());
                 self.record(&rf.path, rf.seq, loc, rf.deleted);
+                self.failures.remove(&rf.path);
                 continue;
             }
             let agreed = self.state.files.get(&rf.path).cloned();
-            if !self.changed_here(loc, agreed.as_ref()) {
-                match self.apply(&place, &rf, loc) {
-                    Ok(true) => {
-                        self.record_remote(&rf);
-                        self.status.synced += 1;
-                    }
-                    Ok(false) => retry_from = Some(retry_from.map_or(rf.seq, |s| s.min(rf.seq))),
-                    Err(e) => {
+            let here = self.changed_here(loc, agreed.as_ref());
+            // Unchanged on the server since both agreed (a full pass lists every file): only
+            // this machine changed it, so it is pushed (or its deletion spread) below.
+            if here && agreed.as_ref().is_some_and(|a| a.seq == rf.seq) {
+                continue;
+            }
+            handled.insert(rf.path.clone());
+            if !here {
+                if let (Some(l), true) = (loc, agreed.as_ref().is_some_and(|a| a.kept)) {
+                    // A copy this machine kept from before it joined: backed up before it goes.
+                    if let Err(e) = self.back_up(&place, &rf.path, l) {
                         self.status.problems.push(format!("{}: {e:#}", rf.path));
-                        retry_from = Some(retry_from.map_or(rf.seq, |s| s.min(rf.seq)));
+                        continue;
                     }
                 }
+                let r = self.apply(&place, &rf, loc);
+                self.applied(&rf, r, &mut retry_from);
                 continue;
             }
             let Some(loc) = loc else {
                 // Deleted here, changed there: the change comes back.
-                if let Err(e) = self.apply(&place, &rf, None).map(|ok| {
-                    if ok {
-                        self.record_remote(&rf);
-                    }
-                }) {
-                    self.status.problems.push(format!("{}: {e:#}", rf.path));
-                }
+                let r = self.apply(&place, &rf, None);
+                self.applied(&rf, r, &mut retry_from);
                 continue;
             };
             match agreed {
-                None if self.ctx.cfg.seed => push.push(change(&rf.path, loc, rf.seq, true)),
+                // Deleted on the server before this machine ever agreed on it: a file never
+                // agreed on is never deleted here, nor brought back until it is edited here.
+                None if rf.deleted => {
+                    self.state.files.insert(
+                        rf.path.clone(),
+                        Agreed {
+                            seq: rf.seq,
+                            sha256: loc.sha256.clone(),
+                            deleted: true,
+                            exec: loc.exec,
+                            base: None,
+                            kept: true,
+                        },
+                    );
+                }
+                None if force_seed => push.push(change(&rf.path, loc, rf.seq, true)),
                 None => {
                     // First contact: the server's copy wins; ours is backed up here.
                     if let Err(e) = self.back_up(&place, &rf.path, loc) {
                         self.status.problems.push(format!("{}: {e:#}", rf.path));
                         continue;
                     }
-                    match self.apply(&place, &rf, Some(loc)) {
-                        Ok(true) => {
-                            self.record_remote(&rf);
-                            self.status.synced += 1;
-                        }
-                        Ok(false) => {
-                            retry_from = Some(retry_from.map_or(rf.seq, |s| s.min(rf.seq)))
-                        }
-                        Err(e) => self.status.problems.push(format!("{}: {e:#}", rf.path)),
-                    }
+                    let r = self.apply(&place, &rf, Some(loc));
+                    self.applied(&rf, r, &mut retry_from);
                 }
                 Some(a) => {
                     let merged = (place.json() && !rf.deleted)
@@ -578,11 +727,10 @@ impl Engine {
                                     l.edited_ms = crate::util::now_ms();
                                     push.push(change(&rf.path, &l, rf.seq, false));
                                     self.status.synced += 1;
+                                    self.failures.remove(&rf.path);
                                 }
-                                Ok(false) => {
-                                    retry_from = Some(retry_from.map_or(rf.seq, |s| s.min(rf.seq)))
-                                }
-                                Err(e) => self.status.problems.push(format!("{}: {e:#}", rf.path)),
+                                Ok(false) => self.hold(&rf.path, rf.seq, None, &mut retry_from),
+                                Err(e) => self.hold(&rf.path, rf.seq, Some(e), &mut retry_from),
                             }
                         }
                         // Pushed against the copy we had: the server keeps the newer edit and the
@@ -608,24 +756,153 @@ impl Engine {
                 push.push(change(path, loc, base, false));
             }
         }
-        let gone: Vec<(String, u64)> = self
-            .state
-            .files
-            .iter()
-            .filter(|(p, a)| !a.deleted && !local.contains_key(*p) && !handled.contains(*p))
-            .filter(|(p, _)| self.place(p).is_some_and(|pl| pl.deletable()))
-            .map(|(p, a)| (p.clone(), a.seq))
-            .collect();
-        for (path, base) in gone {
-            push.push(SyncChange {
+        push.extend(self.deletions(local, &handled));
+        // Last look at every outgoing copy: one that holds a credential, or settings or MCP
+        // servers that lost most of their keys, stays here.
+        let mut problems = Vec::new();
+        push.retain(|c| {
+            if c.deleted {
+                return true;
+            }
+            let body = rules::decode(&c.body).unwrap_or_default();
+            if let Some(kind) = rules::text_has_secret(&String::from_utf8_lossy(&body)) {
+                problems.push(format!(
+                    "{}: seems to hold {kind}; not synced (move it to a secret or an environment variable)",
+                    c.path
+                ));
+                return false;
+            }
+            if !self.confirmed && self.shrinks(&c.path, &body) {
+                problems.push(format!(
+                    "{}: lost most of its keys or servers here; not synced (if that is meant, run `pooltime agent share --confirm-deletes`)",
+                    c.path
+                ));
+                return false;
+            }
+            true
+        });
+        self.status.problems.extend(problems);
+        push
+    }
+
+    /// Deletions to spread: files this machine agreed on that are gone here. None under a
+    /// folder that is missing or couldn't be read, and only with a confirmation when there are
+    /// many, a big part of one folder, or all of it.
+    fn deletions(&mut self, local: &Bundle, handled: &HashSet<String>) -> Vec<SyncChange> {
+        let mut dels: Vec<(String, u64, String)> = Vec::new();
+        let mut blocked = BTreeSet::new();
+        let mut emptied = BTreeSet::new();
+        for (p, a) in &self.state.files {
+            if a.deleted || local.contains_key(p) || handled.contains(p) || self.unread.contains(p)
+            {
+                continue;
+            }
+            if !self.place(p).is_some_and(|pl| pl.deletable()) {
+                continue;
+            }
+            let root = root_of(p);
+            match self.roots.get(&root).copied() {
+                Some(Root::Ok) => dels.push((p.clone(), a.seq, root)),
+                Some(Root::Empty) => {
+                    emptied.insert(root.clone());
+                    dels.push((p.clone(), a.seq, root));
+                }
+                _ => {
+                    blocked.insert(root);
+                }
+            }
+        }
+        for r in blocked {
+            self.status.problems.push(format!(
+                "{r}: the folder is missing or couldn't be read here; its files aren't deleted elsewhere"
+            ));
+        }
+        if dels.is_empty() {
+            return Vec::new();
+        }
+        let mut per_root: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, _, r) in &dels {
+            *per_root.entry(r.as_str()).or_default() += 1;
+        }
+        let big_part = per_root.iter().any(|(r, n)| {
+            let had = self
+                .state
+                .files
+                .iter()
+                .filter(|(p, a)| !a.deleted && root_of(p) == *r)
+                .count();
+            *n > 1 && n * 4 > had
+        });
+        if (dels.len() > MAX_DELETES || big_part || !emptied.is_empty()) && !self.confirmed {
+            let folders: Vec<&str> = per_root.keys().copied().collect();
+            self.status.problems.push(format!(
+                "{} deletions held back (in {}): if they are meant, run `pooltime agent share --confirm-deletes`",
+                dels.len(),
+                folders.join(", ")
+            ));
+            return Vec::new();
+        }
+        dels.into_iter()
+            .map(|(path, base, _)| SyncChange {
                 path,
                 base_seq: base,
                 deleted: true,
                 edited_ms: crate::util::now_ms(),
                 ..Default::default()
-            });
+            })
+            .collect()
+    }
+
+    /// Whether `body` (a JSON place's new shared copy) keeps under half the top-level keys of
+    /// the agreed one: settings with 4 keys or more, MCP servers with 2 or more.
+    fn shrinks(&self, path: &str, body: &[u8]) -> bool {
+        if !self.place(path).is_some_and(|p| p.json()) {
+            return false;
         }
-        push
+        let Some(base) = self.state.files.get(path).and_then(|a| a.base.as_deref()) else {
+            return false;
+        };
+        let count = |v: Option<Value>| v.and_then(|v| v.as_object().map(Map::len)).unwrap_or(0);
+        let before = count(serde_json::from_str(base).ok());
+        let after = count(serde_json::from_slice(body).ok());
+        let least = if path == MCP { 2 } else { 4 };
+        before >= least && after * 2 < before
+    }
+
+    /// The outcome of applying a server change: recorded, or held for a later pass (at most
+    /// [`MAX_APPLY_TRIES`] times).
+    fn applied(&mut self, rf: &SyncFile, r: Result<bool>, retry_from: &mut Option<u64>) {
+        match r {
+            Ok(true) => {
+                self.record_remote(rf);
+                self.status.synced += 1;
+                self.failures.remove(&rf.path);
+            }
+            Ok(false) => self.hold(&rf.path, rf.seq, None, retry_from),
+            Err(e) => self.hold(&rf.path, rf.seq, Some(e), retry_from),
+        }
+    }
+
+    fn hold(
+        &mut self,
+        path: &str,
+        seq: u64,
+        err: Option<anyhow::Error>,
+        retry_from: &mut Option<u64>,
+    ) {
+        if let Some(e) = err {
+            self.status.problems.push(format!("{path}: {e:#}"));
+        }
+        let n = self.failures.entry(path.to_owned()).or_default();
+        *n += 1;
+        if *n >= MAX_APPLY_TRIES {
+            self.failures.remove(path);
+            self.status.problems.push(format!(
+                "{path}: not applied after {MAX_APPLY_TRIES} tries; skipped until it changes again"
+            ));
+        } else {
+            *retry_from = Some(retry_from.map_or(seq, |s| s.min(seq)));
+        }
     }
 
     /// Record what the server made of a push; a lost change takes the server's copy.
@@ -674,6 +951,14 @@ impl Engine {
     pub fn finish(&mut self, online: bool, error: Option<String>) {
         self.status.online = online;
         self.status.error = error;
+        if online {
+            self.state.seeded = true;
+            if self.confirmed {
+                // A confirmation is for one pass.
+                let _ = std::fs::remove_file(self.confirm_file());
+                self.confirmed = false;
+            }
+        }
         self.status.files = self.state.files.values().filter(|a| !a.deleted).count() as u32;
         if let Err(e) = self.save() {
             self.status
@@ -690,6 +975,7 @@ impl Engine {
 
     fn changed_here(&self, loc: Option<&Local>, agreed: Option<&Agreed>) -> bool {
         match (loc, agreed) {
+            (Some(l), Some(a)) if a.kept => l.sha256 != a.sha256 || l.exec != a.exec,
             (Some(l), Some(a)) => a.deleted || l.sha256 != a.sha256 || l.exec != a.exec,
             (None, Some(a)) => !a.deleted,
             (Some(_), None) => true,
@@ -711,6 +997,7 @@ impl Engine {
                 deleted,
                 exec: loc.is_some_and(|l| l.exec),
                 base,
+                kept: false,
             },
         );
     }
@@ -730,6 +1017,7 @@ impl Engine {
                 deleted: rf.deleted,
                 exec: rf.exec,
                 base,
+                kept: false,
             },
         );
     }
@@ -752,15 +1040,26 @@ impl Engine {
                 deleted: c.deleted,
                 exec: c.exec,
                 base,
+                kept: false,
             },
         );
     }
 
-    /// Keep this machine's copy before the server's replaces it on first contact.
+    /// Keep this machine's copy before the server's replaces it on first contact: the file's
+    /// shared form, or for MCP servers this machine's own `mcpServers` as they are (0600, in the
+    /// private fleet dir).
     fn back_up(&self, place: &Place, path: &str, loc: &Local) -> Result<()> {
         if matches!(place, Place::OwnMarkets | Place::Cache(_)) {
             return Ok(());
         }
+        let body = match place {
+            Place::Mcp => {
+                let raw = crate::claude_code::read_top_key(&self.ctx.claude_json, "mcpServers")
+                    .unwrap_or(Value::Null);
+                serde_json::to_vec_pretty(&raw)?
+            }
+            _ => loc.body.clone(),
+        };
         let to = self
             .ctx
             .state_dir
@@ -770,7 +1069,7 @@ impl Engine {
         if let Some(p) = to.parent() {
             crate::fsutil::create_private_dir(p)?;
         }
-        atomic_write(&to, &loc.body, 0o600)?;
+        atomic_write(&to, &body, 0o600)?;
         Ok(())
     }
 
@@ -864,7 +1163,7 @@ impl Engine {
                             .and_then(Value::as_object)
                             .cloned()
                             .unwrap_or_default();
-                        let now = shared_servers(&current, &home);
+                        let now = shared_servers(&current);
                         let now_sha = (!now.is_empty() || top.contains_key("mcpServers"))
                             .then(|| rules::sha256_hex(&servers_bytes(&now, &home)));
                         if now_sha != expect_shared && expect_shared.is_some() {
@@ -950,33 +1249,64 @@ fn read_opt(p: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// Regular files under `dir`, as (path relative to `dir` with `/`, full path). Symlinks,
-/// `.DS_Store` and temp files of atomic writes are left out.
-fn walk_files(dir: &Path, problems: &mut Vec<String>) -> Vec<(String, PathBuf)> {
+/// The folder a bundle path's deletion is judged by: `config` for a file at the top of the
+/// config dir, `config/<dir>`, `memory/<repo>` or `repos/<repo>`.
+fn root_of(path: &str) -> String {
+    let parts: Vec<&str> = path.splitn(3, '/').collect();
+    match parts.as_slice() {
+        ["config", _] => "config".to_owned(),
+        [top, second, _] => format!("{top}/{second}"),
+        _ => path.to_owned(),
+    }
+}
+
+/// Regular files under `dir`, as (path relative to `dir` with `/`, full path), and how the
+/// folder read. Symlinked files, `.DS_Store` and temp files of atomic writes are left out;
+/// symlinked folders are followed only inside `within` (the profile), each folder once.
+fn walk_files(
+    dir: &Path,
+    within: &Path,
+    problems: &mut Vec<String>,
+) -> (Vec<(String, PathBuf)>, Root) {
     let mut out = Vec::new();
-    walk_into(dir, dir, &mut out, problems);
+    let mut visited = HashSet::new();
+    let root = match walk_into(dir, dir, within, &mut visited, &mut out, problems) {
+        Ok(()) if out.is_empty() => Root::Empty,
+        Ok(()) => Root::Ok,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !dir.exists() => Root::Missing,
+        Err(e) => {
+            problems.push(format!("{}: {e}", dir.display()));
+            Root::Unreadable
+        }
+    };
     out.sort();
-    out
+    (out, root)
 }
 
 fn walk_into(
     root: &Path,
     dir: &Path,
+    within: &Path,
+    visited: &mut HashSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
     problems: &mut Vec<String>,
-) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in rd.flatten() {
+) -> std::io::Result<()> {
+    if let Ok(c) = std::fs::canonicalize(dir) {
+        if !visited.insert(c) {
+            // Reached again through a link: a loop, or a folder already walked.
+            return Ok(());
+        }
+    }
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
         if name == ".DS_Store" || name.starts_with(".tmp") {
             continue;
         }
-        let Ok(ft) = e.file_type() else { continue };
+        let ft = e.file_type()?;
         let p = e.path();
         if ft.is_dir() {
-            walk_into(root, &p, out, problems);
+            walk_into(root, &p, within, visited, out, problems)?;
         } else if ft.is_file() {
             if let Ok(rel) = p.strip_prefix(root) {
                 let rel = rel.to_string_lossy().into_owned();
@@ -984,18 +1314,26 @@ fn walk_into(
                     out.push((rel, p));
                 }
             }
-        } else if ft.is_symlink() && p.is_dir() {
-            // A folder linked by the shared-folder backend: follow it.
-            walk_into(root, &p, out, problems);
         } else if ft.is_symlink() {
-            problems.push(format!("{}: a symlink, not synced", p.display()));
+            match std::fs::canonicalize(&p) {
+                Ok(t) if t.is_dir() && t.starts_with(within) => {
+                    walk_into(root, &p, within, visited, out, problems)?;
+                }
+                Ok(t) if t.is_dir() => problems.push(format!(
+                    "{}: links outside the profile, not synced",
+                    p.display()
+                )),
+                _ => problems.push(format!("{}: a symlink, not synced", p.display())),
+            }
         }
     }
+    Ok(())
 }
 
 /// Claude Code's folder for a project's auto-memory: `projects/<slug>/memory`. The slug is the
-/// project path with every character but ASCII letters and digits as `-`; a folder already
-/// there under the older `/`-and-`.`-only form is used as is.
+/// project path with every character but ASCII letters and digits as `-`. A folder under the
+/// older `/`-and-`.`-only slug is used while it has the files and the newer one has none, so a
+/// newer folder made empty can't make the files look deleted.
 pub fn memory_dir(config_dir: &Path, project: &Path) -> PathBuf {
     let projects = config_dir.join("projects");
     let s = project.to_string_lossy();
@@ -1004,15 +1342,35 @@ pub fn memory_dir(config_dir: &Path, project: &Path) -> PathBuf {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
     let legacy = super::share::project_dir_name(project);
-    if legacy != full && projects.join(&legacy).is_dir() && !projects.join(&full).is_dir() {
+    let has_files = |slug: &str| {
+        std::fs::read_dir(projects.join(slug).join("memory")).is_ok_and(|mut rd| {
+            rd.any(|e| e.is_ok_and(|e| e.file_type().is_ok_and(|t| t.is_file())))
+        })
+    };
+    if legacy != full && !has_files(&full) && has_files(&legacy) {
         return projects.join(legacy).join("memory");
     }
     projects.join(full).join("memory")
 }
 
+/// One part of a repo key: letters, digits, `-` and `.` as they are, every other byte as `%XX`
+/// (`_` included), so parts joined by `__` never run together.
+fn key_part(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'.' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// A repo's identity as one bundle path component, the same on every machine:
-/// `git__<host>__<owner>__<repo>` from `remote.origin.url`; else, under a repo root,
-/// `path__<path relative to the root>` (`path__.` for a root itself). `None` otherwise.
+/// `git__<host>__<owner>__<repo>` from `remote.origin.url` (each part [`key_part`]-escaped);
+/// else, under a repo root, `path__<path relative to the root>` (`path__.` for a root itself).
+/// `None` otherwise.
 pub fn repo_key(dir: &Path, roots: &[PathBuf]) -> Option<String> {
     let origin = crate::fleet::git::git(dir, &["config", "--get", "remote.origin.url"])
         .ok()
@@ -1026,21 +1384,25 @@ pub fn repo_key(dir: &Path, roots: &[PathBuf]) -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().is_empty());
     if let (Some(url), Some(true)) = (origin, top) {
         if let Some(id) = normalize_remote(&url) {
-            return Some(format!("git__{}", id.replace('/', "__")));
+            let parts: Vec<String> = id.split('/').map(key_part).collect();
+            return Some(format!("git__{}", parts.join("__")));
         }
     }
     path_key(dir, roots)
 }
 
-/// `path__<rel>` for a folder under (or at) one of `roots`.
+/// `path__<rel>` for a folder under (or at) one of `roots`, each part of `rel` escaped.
 pub fn path_key(dir: &Path, roots: &[PathBuf]) -> Option<String> {
     for root in roots {
         if let Ok(rel) = dir.strip_prefix(root) {
-            let rel = rel.to_string_lossy();
-            let rel = if rel.is_empty() {
+            let parts: Vec<String> = rel
+                .components()
+                .map(|c| key_part(&c.as_os_str().to_string_lossy()))
+                .collect();
+            let rel = if parts.is_empty() {
                 ".".to_owned()
             } else {
-                rel.replace('/', "__")
+                parts.join("__")
             };
             let key = format!("path__{rel}");
             return rules::valid_path(&format!("memory/{key}/x")).then_some(key);
@@ -1049,23 +1411,31 @@ pub fn path_key(dir: &Path, roots: &[PathBuf]) -> Option<String> {
     None
 }
 
-/// A git remote URL as `host/owner/repo` (host lower-cased; scheme, user, port and `.git`
-/// dropped): `git@github.com:Acme/App.git`, `ssh://git@github.com/Acme/App` and
-/// `https://github.com/Acme/App.git` all give `github.com/Acme/App`.
+/// A git remote URL as `host[:port]/owner/repo`, lower-cased (scheme, user and `.git` dropped,
+/// a port kept): `git@github.com:Acme/App.git`, `ssh://git@github.com/Acme/App` and
+/// `https://github.com/Acme/App.git` all give `github.com/acme/app`.
 pub fn normalize_remote(url: &str) -> Option<String> {
     let url = url.trim();
-    let (host, path) = if let Some((_, rest)) = url.split_once("://") {
-        let (host, path) = rest.split_once('/')?;
-        (host, path)
+    let (authority, path) = if let Some((_, rest)) = url.split_once("://") {
+        rest.split_once('/')?
     } else {
-        // scp-like `user@host:path`.
-        let (host, path) = url.split_once(':')?;
-        (host, path)
+        // scp-like `user@host:path` (no port).
+        url.split_once(':')?
     };
-    let host = host.rsplit('@').next()?;
-    let host = host.split(':').next()?.to_ascii_lowercase();
-    let path = path.trim_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
+    let authority = authority.rsplit('@').next()?;
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) if !p.is_empty() => {
+            if !p.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            (h, Some(p))
+        }
+        Some((h, _)) => (h, None),
+        None => (authority, None),
+    };
+    let host = host.to_ascii_lowercase();
+    let path = path.trim_matches('/').to_ascii_lowercase();
+    let path = path.strip_suffix(".git").unwrap_or(&path);
     let ok = |s: &str| {
         !s.is_empty()
             && s != "."
@@ -1073,10 +1443,13 @@ pub fn normalize_remote(url: &str) -> Option<String> {
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
-    if host.is_empty() || !ok(&host) || path.is_empty() || !path.split('/').all(ok) {
+    if !ok(&host) || path.is_empty() || !path.split('/').all(ok) {
         return None;
     }
-    Some(format!("{host}/{path}"))
+    Some(match port {
+        Some(p) => format!("{host}:{p}/{path}"),
+        None => format!("{host}/{path}"),
+    })
 }
 
 /// Make a pooltime wrapper `statusLine` (`[POOLTIME_HOME=… ]<bin> statusline --wrap <id>`)
@@ -1155,77 +1528,54 @@ fn loopback_entry(v: &Value) -> bool {
 }
 
 /// Whether the entry `name` stays on this machine whole: the pooltime entry, a loopback server,
-/// or one with a credential written out in its `command`, `args` or `url`.
+/// anything but an object, or one with a credential written out in its `command`, `args` or
+/// `url`.
 fn local_entry(name: &str, v: &Value) -> bool {
-    name == crate::claude_code::mcp::MCP_SERVER_NAME || loopback_entry(v) || inline_secret(v)
+    name == crate::claude_code::mcp::MCP_SERVER_NAME
+        || !v.is_object()
+        || loopback_entry(v)
+        || inline_secret(v)
 }
 
-/// A flag or query parameter name that usually carries a credential.
-fn secretish(name: &str) -> bool {
-    let n = name.trim_start_matches('-').to_ascii_lowercase();
-    [
-        "key",
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "pwd",
-        "auth",
-        "credential",
-        "bearer",
-    ]
-    .iter()
-    .any(|w| n.contains(w))
+/// Fields of an MCP server entry that sync; any other stays on its machine.
+const MCP_FIELDS: &[&str] = &["type", "command", "args", "url"];
+/// Fields whose values sync only when made of `${VAR}` references.
+const MCP_REF_FIELDS: &[&str] = &["env", "headers"];
+
+/// Short flags that usually take a credential (`-k KEY`, `-t TOKEN`, `-u user:pass`).
+const SECRET_SHORT_FLAGS: &[&str] = &["-k", "-K", "-t", "-T", "-a", "-A", "-u", "-P"];
+
+/// Whether an `env` or `headers` value may sync: made only of `${VAR}` references (a header
+/// may start with its auth scheme).
+fn shareable_value(field: &str, x: &Value) -> bool {
+    x.as_str().is_some_and(|s| {
+        if field == "headers" {
+            rules::header_ref(s)
+        } else {
+            rules::pure_ref(s)
+        }
+    })
 }
 
-/// Whether `v` (an MCP server entry) has a literal credential in its `command`, `args` or
-/// `url`: a value after a secret-sounding flag (`--api-key X`, `--token=X`), a secret-sounding
-/// query parameter, or a password in the URL. `${VAR}` references are not literal.
-fn inline_secret(v: &Value) -> bool {
-    let mut words: Vec<String> = Vec::new();
-    if let Some(c) = v.get("command").and_then(Value::as_str) {
-        words.extend(c.split_whitespace().map(str::to_owned));
-    }
-    if let Some(a) = v.get("args").and_then(Value::as_array) {
-        words.extend(a.iter().filter_map(Value::as_str).map(str::to_owned));
-    }
-    let literal_value = |s: &str| !s.is_empty() && !s.contains("${");
-    for (i, w) in words.iter().enumerate() {
-        if !w.starts_with('-') {
-            continue;
-        }
-        match w.split_once('=') {
-            Some((flag, val)) => {
-                if secretish(flag) && literal_value(val) {
-                    return true;
-                }
+/// Whether `text` has an `Authorization` or `Bearer` followed by a literal value (not only
+/// `${VAR}` references).
+fn auth_value_literal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for word in ["authorization", "bearer"] {
+        for (at, _) in lower.match_indices(word) {
+            let rest = text[at + word.len()..].trim_start_matches(|c: char| {
+                matches!(c, ':' | '=' | '"' | '\'') || c.is_whitespace()
+            });
+            let mut parts = rest.split_whitespace();
+            let mut value = parts.next().unwrap_or("");
+            if ["bearer", "basic", "token"]
+                .iter()
+                .any(|s| value.eq_ignore_ascii_case(s))
+            {
+                value = parts.next().unwrap_or("");
             }
-            None => {
-                if secretish(w)
-                    && words
-                        .get(i + 1)
-                        .is_some_and(|n| !n.starts_with('-') && literal_value(n))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    if let Some(url) = v.get("url").and_then(Value::as_str) {
-        let rest = url.split_once("://").map_or(url, |(_, r)| r);
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if authority
-            .rsplit_once('@')
-            .is_some_and(|(user, _)| user.contains(':') && literal_value(user))
-        {
-            return true;
-        }
-        if let Some((_, query)) = url.split_once('?') {
-            let query = query.split('#').next().unwrap_or("");
-            if query.split('&').any(|kv| {
-                kv.split_once('=')
-                    .is_some_and(|(k, val)| secretish(k) && literal_value(val))
-            }) {
+            let value = value.trim_matches(|c: char| matches!(c, '"' | '\''));
+            if !value.is_empty() && !rules::pure_ref(value) {
                 return true;
             }
         }
@@ -1233,31 +1583,94 @@ fn inline_secret(v: &Value) -> bool {
     false
 }
 
-/// A literal `headers`/`env` value: not built from `${VAR}` references, so it may be a
-/// credential and stays on its machine.
-fn literal(v: &Value) -> bool {
-    !v.as_str().is_some_and(|s| s.contains("${"))
+/// Whether `v` (an MCP server entry) has a credential written out in its `command`, `args` or
+/// `url`, in any of the usual forms: a value after a secret-sounding flag (`--api-key X`,
+/// `--token=X`, `-k X`), a header (`--header "Authorization: Bearer X"`), an `Authorization` or
+/// `Bearer` anywhere, a `NAME=value` assignment (`-e GITHUB_TOKEN=X`, `sh -c "API_KEY=X …"`), a
+/// password in a URL (`postgresql://u:p@h`), a well-known token prefix, a token-looking URL path
+/// segment or a long random-looking run. Only `${VAR}` references count as not literal.
+fn inline_secret(v: &Value) -> bool {
+    let mut raw: Vec<String> = Vec::new();
+    if let Some(c) = v.get("command").and_then(Value::as_str) {
+        raw.push(c.to_owned());
+    }
+    if let Some(a) = v.get("args").and_then(Value::as_array) {
+        raw.extend(a.iter().filter_map(Value::as_str).map(str::to_owned));
+    }
+    let url = v.get("url").and_then(Value::as_str).unwrap_or("");
+    let literal =
+        |s: Option<&String>| s.is_some_and(|n| !n.starts_with('-') && !rules::pure_ref(n));
+    // Headers given as flags.
+    for (i, a) in raw.iter().enumerate() {
+        let value = match a.as_str() {
+            "--header" | "--headers" | "-H" => raw.get(i + 1).map(String::as_str),
+            _ => a
+                .strip_prefix("--header=")
+                .or_else(|| a.strip_prefix("--headers=")),
+        };
+        if let Some(val) = value {
+            let after = val.split_once(':').map_or(val, |(_, v)| v).trim();
+            if !after.is_empty() && !rules::header_ref(after) {
+                return true;
+            }
+        }
+    }
+    if auth_value_literal(&raw.join(" ")) || auth_value_literal(url) {
+        return true;
+    }
+    // Every word, with arguments that are whole command lines (`sh -c "…"`) split too.
+    let words: Vec<String> = raw
+        .iter()
+        .flat_map(|a| a.split_whitespace())
+        .map(|w| w.trim_matches(|c: char| matches!(c, '"' | '\'')).to_owned())
+        .filter(|w| !w.is_empty())
+        .collect();
+    for (i, w) in words.iter().enumerate() {
+        if rules::word_has_secret(w) {
+            return true;
+        }
+        let takes_secret = (w.starts_with("--") && !w.contains('=') && rules::secretish(w))
+            || SECRET_SHORT_FLAGS.contains(&w.as_str());
+        if takes_secret && literal(words.get(i + 1)) {
+            return true;
+        }
+    }
+    !url.is_empty() && rules::word_has_secret(url)
 }
 
-/// The shared part of `servers`: local entries out, literal header and env values out.
-fn shared_servers(servers: &Map<String, Value>, _home: &str) -> Map<String, Value> {
+/// The shared part of `servers`, deny-by-default: local entries out; of the others only
+/// `type`, `command`, `args`, `url`, and the `env` and `headers` values made of `${VAR}`
+/// references. Sorted, so every machine makes the same bytes from the same servers.
+fn shared_servers(servers: &Map<String, Value>) -> Map<String, Value> {
+    let mut names: Vec<&String> = servers.keys().collect();
+    names.sort();
     let mut out = Map::new();
-    for (name, v) in servers {
+    for name in names {
+        let v = &servers[name];
         if local_entry(name, v) {
             continue;
         }
-        let mut v = v.clone();
-        if let Some(o) = v.as_object_mut() {
-            for field in ["headers", "env"] {
-                if let Some(Value::Object(m)) = o.get_mut(field) {
-                    m.retain(|_, x| !literal(x));
-                    if m.is_empty() {
-                        o.shift_remove(field);
-                    }
+        let Some(o) = v.as_object() else { continue };
+        let mut e = Map::new();
+        for f in MCP_FIELDS {
+            if let Some(x) = o.get(*f) {
+                e.insert((*f).to_owned(), x.clone());
+            }
+        }
+        for f in MCP_REF_FIELDS {
+            if let Some(Value::Object(m)) = o.get(*f) {
+                let kept: BTreeMap<&String, &Value> =
+                    m.iter().filter(|(_, x)| shareable_value(f, x)).collect();
+                if !kept.is_empty() {
+                    let kept: Map<String, Value> = kept
+                        .into_iter()
+                        .map(|(k, x)| (k.clone(), x.clone()))
+                        .collect();
+                    e.insert((*f).to_owned(), Value::Object(kept));
                 }
             }
         }
-        out.insert(name.clone(), v);
+        out.insert(name.clone(), Value::Object(e));
     }
     out
 }
@@ -1267,49 +1680,59 @@ fn servers_bytes(servers: &Map<String, Value>, home: &str) -> Vec<u8> {
     mark_home(&(text + "\n"), home).into_bytes()
 }
 
-/// `mcpServers` of a `.claude.json` in shared form; `None` without a usable file.
-fn mcp_to_shared(raw: &[u8], home: &str) -> Result<Option<Vec<u8>>> {
-    let v: Value = serde_json::from_slice(raw).context(".claude.json is not valid JSON")?;
-    let Some(top) = v.as_object() else {
-        return Ok(None);
-    };
-    let servers = top
-        .get("mcpServers")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let shared = shared_servers(&servers, home);
-    if shared.is_empty() && !top.contains_key("mcpServers") {
-        return Ok(None);
-    }
-    Ok(Some(servers_bytes(&shared, home)))
-}
-
-/// The local `mcpServers` after taking `shared`: the shared entries with this machine's literal
-/// header and env values put back, then this machine's own entries.
+/// The local `mcpServers` after taking `shared`: each shared entry over this machine's own copy
+/// of it (fields that don't sync and literal `env` and `headers` values kept), then this
+/// machine's own local entries.
 fn merge_servers(current: &Map<String, Value>, shared: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
-    for (name, v) in shared {
-        if local_entry(name, v) {
+    for (name, sv) in shared {
+        let Some(so) = sv.as_object().filter(|_| !local_entry(name, sv)) else {
             continue;
-        }
-        let mut v = v.clone();
-        if let (Some(o), Some(cur)) = (v.as_object_mut(), current.get(name)) {
-            for field in ["headers", "env"] {
-                let Some(Value::Object(cm)) = cur.get(field) else {
-                    continue;
-                };
-                for (k, x) in cm.iter().filter(|(_, x)| literal(x)) {
-                    let m = o
-                        .entry(field.to_owned())
-                        .or_insert_with(|| Value::Object(Map::new()));
-                    if let Some(m) = m.as_object_mut() {
-                        m.entry(k.clone()).or_insert_with(|| x.clone());
-                    }
+        };
+        let mut e = current
+            .get(name)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for f in MCP_FIELDS {
+            match so.get(*f) {
+                Some(x) => {
+                    e.insert((*f).to_owned(), x.clone());
+                }
+                None => {
+                    e.shift_remove(*f);
                 }
             }
         }
-        out.insert(name.clone(), v);
+        for f in MCP_REF_FIELDS {
+            let theirs = so.get(*f).and_then(Value::as_object);
+            let mut m = Map::new();
+            if let Some(cur) = e.get(*f).and_then(Value::as_object) {
+                for (k, x) in cur {
+                    match theirs.and_then(|t| t.get(k)) {
+                        Some(t) if shareable_value(f, t) => {
+                            m.insert(k.clone(), t.clone());
+                        }
+                        // This machine's literal value stays; a reference the others dropped goes.
+                        _ if !shareable_value(f, x) => {
+                            m.insert(k.clone(), x.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (k, t) in theirs.into_iter().flatten() {
+                if shareable_value(f, t) && !m.contains_key(k) {
+                    m.insert(k.clone(), t.clone());
+                }
+            }
+            if m.is_empty() {
+                e.shift_remove(*f);
+            } else {
+                e.insert((*f).to_owned(), Value::Object(m));
+            }
+        }
+        out.insert(name.clone(), Value::Object(e));
     }
     for (name, v) in current {
         if local_entry(name, v) {
@@ -1352,7 +1775,7 @@ pub fn market_source_arg(source: &Value) -> Option<String> {
 }
 
 /// Where to add the marketplace `name` from, when this machine doesn't know it: the settings'
-/// `extraKnownMarketplaces`, else another machine's published list.
+/// `extraKnownMarketplaces`, else the list the seed published (only a seed publishes one).
 pub fn market_source(config_dir: &Path, cache: &Path, name: &str) -> Option<String> {
     let read = |p: &Path| -> Value {
         std::fs::read(p)
@@ -1367,13 +1790,8 @@ pub fn market_source(config_dir: &Path, cache: &Path, name: &str) -> Option<Stri
     {
         return Some(s);
     }
-    let mut lists = Vec::new();
-    walk_into(
-        &cache.join("machines"),
-        &cache.join("machines"),
-        &mut lists,
-        &mut Vec::new(),
-    );
+    let within = std::fs::canonicalize(cache).unwrap_or_else(|_| cache.to_path_buf());
+    let (lists, _) = walk_files(&cache.join("machines"), &within, &mut Vec::new());
     lists
         .iter()
         .filter(|(rel, _)| rel.ends_with(MARKETS))
@@ -1396,39 +1814,86 @@ pub fn cache_dir(state_dir: &Path, profile: &str) -> PathBuf {
 
 // --- Secrets ---------------------------------------------------------------------------------
 
-/// The names of the secrets the agent last wrote into `profile`'s settings (never values).
-pub fn written_secrets(state_dir: &Path, profile: &str) -> Vec<String> {
-    std::fs::read(state_dir.join(format!("secrets-{profile}.json")))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+/// What the agent wrote into a profile's settings `env`: the secrets' names, and the values
+/// those names had there before the first delivery (put back when a name goes).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Written {
+    names: Vec<String>,
+    prior: BTreeMap<String, Value>,
+}
+
+fn written_file(state_dir: &Path, profile: &str) -> PathBuf {
+    state_dir.join(format!("secrets-{profile}.json"))
+}
+
+fn load_written(state_dir: &Path, profile: &str) -> Written {
+    let Ok(b) = std::fs::read(written_file(state_dir, profile)) else {
+        return Written::default();
+    };
+    serde_json::from_slice::<Written>(&b)
+        .or_else(|_| {
+            // The first format: the names alone.
+            serde_json::from_slice::<Vec<String>>(&b).map(|names| Written {
+                names,
+                ..Default::default()
+            })
+        })
         .unwrap_or_default()
 }
 
-fn save_written(state_dir: &Path, profile: &str, names: &[String]) -> Result<()> {
+/// The names of the secrets the agent last wrote into `profile`'s settings (never values).
+pub fn written_secrets(state_dir: &Path, profile: &str) -> Vec<String> {
+    load_written(state_dir, profile).names
+}
+
+fn save_written(state_dir: &Path, profile: &str, w: &Written) -> Result<()> {
     crate::fsutil::create_private_dir(state_dir)?;
     atomic_write(
-        &state_dir.join(format!("secrets-{profile}.json")),
-        &serde_json::to_vec(names)?,
+        &written_file(state_dir, profile),
+        &serde_json::to_vec(w)?,
         0o600,
     )?;
     Ok(())
 }
 
 /// Put `secrets` into `settings`' `env` and take out the ones written before that the server no
-/// longer has. Returns the names now written (also saved, names only). Names the store would
-/// refuse are skipped. Values are never logged.
+/// longer has (putting back what the name held before, if anything). Returns the names now
+/// written. Names the store would refuse are skipped. Values are never logged. The names are
+/// saved before the settings change (old and new together), so a value written is always known
+/// as a secret and kept out of every shared copy.
 pub fn apply_secrets(
     settings: &Path,
     state_dir: &Path,
     profile: &str,
     secrets: &BTreeMap<String, String>,
 ) -> Result<Vec<String>> {
-    let before = written_secrets(state_dir, profile);
+    let before = load_written(state_dir, profile);
     let names: Vec<String> = secrets
         .keys()
         .filter(|n| rules::valid_secret_name(n))
         .cloned()
         .collect();
+    let env_now = crate::claude_code::read_top_key(settings, "env");
+    let mut prior = before.prior.clone();
+    for n in names.iter().filter(|n| !before.names.contains(n)) {
+        if let Some(x) = env_now.as_ref().and_then(|e| e.get(n)) {
+            prior.insert(n.clone(), x.clone());
+        }
+    }
+    let mut union = before.names.clone();
+    for n in &names {
+        if !union.contains(n) {
+            union.push(n.clone());
+        }
+    }
+    let during = Written {
+        names: union,
+        prior: prior.clone(),
+    };
+    if during != before {
+        save_written(state_dir, profile, &during)?;
+    }
     let outcome = crate::claude_code::patch_json(settings, |top| {
         let mut changed = false;
         let env = top
@@ -1437,9 +1902,19 @@ pub fn apply_secrets(
         let Some(env) = env.as_object_mut() else {
             return false;
         };
-        for n in &before {
-            if !names.contains(n) && env.shift_remove(n).is_some() {
-                changed = true;
+        for n in before.names.iter().filter(|n| !names.contains(n)) {
+            match prior.get(n) {
+                Some(x) => {
+                    if env.get(n) != Some(x) {
+                        env.insert(n.clone(), x.clone());
+                        changed = true;
+                    }
+                }
+                None => {
+                    if env.shift_remove(n).is_some() {
+                        changed = true;
+                    }
+                }
             }
         }
         for n in &names {
@@ -1458,10 +1933,12 @@ pub fn apply_secrets(
         outcome != WriteOutcome::GaveUp,
         "settings.json kept changing; secrets not written"
     );
-    if before != names {
-        save_written(state_dir, profile, &names)?;
+    prior.retain(|k, _| names.contains(k));
+    let after = Written { names, prior };
+    if after != during {
+        save_written(state_dir, profile, &after)?;
     }
-    Ok(names)
+    Ok(after.names)
 }
 
 /// The dotted keys (`env.NAME`) that delivered secrets occupy: machine-local for every backend.

@@ -1,6 +1,8 @@
 //! Config sync and secrets through a real fleet server (TLS on a loopback port, in this process).
 
-use pooltime::fleet::proto::{SecretsAnswer, SyncIndex, SyncPushAnswer};
+use pooltime::fleet::proto::{
+    MachineReport, ProfileInfo, SecretsAnswer, SyncIndex, SyncPushAnswer,
+};
 use pooltime::fleet::server::auth::Role;
 use pooltime::fleet::server::Settings;
 use pooltime::fleet::sync::{encode, sha256_hex};
@@ -18,6 +20,17 @@ fn change(path: &str, body: &str) -> serde_json::Value {
     })
 }
 
+/// A machine's report that says it serves the `claude-personal` profile.
+fn serving(name: &str) -> MachineReport {
+    let mut r = machine(name, &[], 0);
+    r.profiles = vec![ProfileInfo {
+        id: "claude-personal".into(),
+        default: true,
+        ..Default::default()
+    }];
+    r
+}
+
 #[tokio::test]
 async fn machines_push_and_pull_bundles_and_get_secrets_until_revoked() {
     let f = start_in(|dir| Settings {
@@ -28,10 +41,17 @@ async fn machines_push_and_pull_bundles_and_get_secrets_until_revoked() {
     let lap = f.join(Role::Machine, "laptop").await;
     let mini = f.join(Role::Machine, "mini").await;
     let view = f.join(Role::View, "phone").await;
-    assert_eq!(
-        f.report(&mini, &machine("mini", &[], 0)).await.status(),
-        204
-    );
+    // Before a machine reports serving a profile, it can't read or write its bundle.
+    let r = f
+        .req("GET", "/fleet/v1/sync/claude-personal", Some(&lap), None)
+        .await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(f.report(&mini, &serving("mini")).await.status(), 204);
+    assert_eq!(f.report(&lap, &serving("laptop")).await.status(), 204);
+    let r = f
+        .req("GET", "/fleet/v1/sync/made-up", Some(&lap), None)
+        .await;
+    assert_eq!(r.status(), 403, "a profile no machine reported");
 
     let r = f
         .req(
@@ -78,6 +98,27 @@ async fn machines_push_and_pull_bundles_and_get_secrets_until_revoked() {
         .await
         .unwrap();
     assert!(again.files.is_empty());
+    // A page at a time when asked.
+    f.req(
+        "POST",
+        "/fleet/v1/sync/claude-personal",
+        Some(&lap),
+        Some(json!({"changes": [change("config/a.md", "a"), change("config/b.md", "b")]})),
+    )
+    .await;
+    let page: SyncIndex = f
+        .req(
+            "GET",
+            "/fleet/v1/sync/claude-personal?since=0&limit=2",
+            Some(&mini),
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page.files.len(), 2);
+    assert!(page.more);
 
     // Views and bad profile ids get nothing.
     let r = f

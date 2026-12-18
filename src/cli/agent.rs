@@ -29,7 +29,7 @@ pub enum AgentCmd {
     /// time; joining machines keep a backup of what they had.
     Share {
         /// The mounted shared folder (the same share on every machine).
-        #[arg(long, value_name = "DIR", required_unless_present_any = ["off", "server"], conflicts_with = "server")]
+        #[arg(long, value_name = "DIR", required_unless_present_any = ["off", "server", "confirm_deletes", "secrets_profile"], conflicts_with = "server")]
         dir: Option<PathBuf>,
         /// Sync through the fleet server instead of a folder: works with the other machines off.
         #[arg(long)]
@@ -47,6 +47,16 @@ pub enum AgentCmd {
         /// current content.
         #[arg(long, requires = "off")]
         restore: bool,
+        /// Let the next sync pass spread the deletions it held back (many files, a big part of
+        /// a folder, or a whole folder emptied) and settings or MCP servers that lost most of
+        /// their keys.
+        #[arg(long, conflicts_with_all = ["dir", "server", "seed", "join", "off"])]
+        confirm_deletes: bool,
+        /// Put the fleet server's secrets (`pooltime server secret`) into this profile's
+        /// settings `env`: its id, e.g. `claude-personal`, which must be the agent's default
+        /// profile. `""` turns delivery off and takes the values out again. Off by default.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["dir", "server", "seed", "join", "off"])]
+        secrets_profile: Option<String>,
     },
     /// Change this machine's agent settings (applied the next time the agent starts).
     Set {
@@ -499,8 +509,33 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             join,
             off,
             restore,
+            confirm_deletes,
+            secrets_profile,
         } => {
             let mut cfg = AgentConfig::load(&dir)?;
+            if confirm_deletes {
+                crate::fsutil::create_private_dir(&dir)?;
+                crate::fsutil::atomic_write(&dir.join(agent::sync::CONFIRM_FILE), b"", 0o600)?;
+                println!(
+                    "the next config sync pass (within a minute) spreads the deletions and changes it held back"
+                );
+                return Ok(0);
+            }
+            if let Some(id) = secrets_profile {
+                if !id.is_empty() && !crate::fleet::sync::valid_profile(&id) {
+                    bail!("{id} is not a profile id (the settings folder's name without the dot, e.g. claude-personal)");
+                }
+                cfg.share.secrets_profile = id.clone();
+                cfg.save(&dir)?;
+                if id.is_empty() {
+                    println!("secrets off; the agent takes the values it wrote out again");
+                } else {
+                    println!(
+                        "secrets go into {id}'s settings if it is the agent's default profile (within a minute)"
+                    );
+                }
+                return Ok(0);
+            }
             if off {
                 let before = cfg.share.clone();
                 cfg.share.dir = PathBuf::new();
