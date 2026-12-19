@@ -17,6 +17,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 use super::pack::InFlightCmd;
+use super::{clean_rel, create_dirs};
 use crate::fleet::claude::jobfiles::valid_job_id;
 
 /// The folders under the config folder holding a session's files in `<folder>/<sid>/`.
@@ -113,11 +114,6 @@ pub fn files(config_dir: &Path, session_id: &str) -> Vec<(PathBuf, PathBuf)> {
     out
 }
 
-/// A pack name is relative, without `..`, and inside what [`files`] makes.
-fn clean_rel(p: &Path) -> bool {
-    !p.as_os_str().is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)))
-}
-
 /// Put the conversation unpacked in `pack_dir` (the folder [`super::pack::read`] unpacked into:
 /// its `conversation/` folder) into `config_dir`: the transcript and its folder under
 /// `projects/<slug(new_cwd)>/`, the others at their names. Files are written 0600, atomically;
@@ -129,7 +125,9 @@ pub fn install(config_dir: &Path, session_id: &str, new_cwd: &Path, pack_dir: &P
     let conv = pack_dir.join("conversation");
     let project = Path::new("projects").join(slug(new_cwd));
     let transcript = PathBuf::from(format!("{session_id}.jsonl"));
+    // Every entry is checked before anything is written.
     let mut found = false;
+    let mut plan = Vec::new();
     for rel in walk(&conv) {
         if !clean_rel(&rel) {
             bail!("a conversation file has a bad name");
@@ -145,6 +143,12 @@ pub fn install(config_dir: &Path, session_id: &str, new_cwd: &Path, pack_dir: &P
             Some(d) if SESSION_DIRS.contains(&d) && rest.starts_with(session_id) => rel.clone(),
             _ => bail!("the pack has a conversation file of another session or kind"),
         };
+        plan.push((rel, dest));
+    }
+    if !found {
+        bail!("the pack has no transcript");
+    }
+    for (rel, dest) in plan {
         let to = config_dir.join(&dest);
         if let Some(parent) = to.parent() {
             create_dirs(parent)?;
@@ -153,20 +157,7 @@ pub fn install(config_dir: &Path, session_id: &str, new_cwd: &Path, pack_dir: &P
         crate::fsutil::atomic_write(&to, &bytes, 0o600)
             .with_context(|| format!("writing {}", dest.display()))?;
     }
-    if !found {
-        bail!("the pack has no transcript");
-    }
     Ok(())
-}
-
-/// Create `dir` and its missing parents 0700, leaving existing folders as they are.
-fn create_dirs(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .with_context(|| format!("creating {}", dir.display()))
 }
 
 /// The transcript's rows, parsed (unreadable lines skipped).
@@ -305,6 +296,17 @@ fn result_text(b: &Value) -> String {
     }
 }
 
+/// `text` names `id` as a whole token: the characters around it are not `[A-Za-z0-9_-]`
+/// (so `bash_1` is not found in `bash_10`).
+fn mentions(text: &str, id: &str) -> bool {
+    let tok =
+        |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    !id.is_empty()
+        && text.match_indices(id).any(|(i, _)| {
+            !tok(text[..i].chars().next_back()) && !tok(text[i + id.len()..].chars().next())
+        })
+}
+
 /// Words saying a background command ended.
 fn says_ended(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
@@ -395,7 +397,7 @@ pub fn in_flight(transcript: &Path) -> Vec<InFlightCmd> {
             }
             // A later result (BashOutput, a task notification) saying a command ended.
             if says_ended(&text) {
-                live.retain(|s| !s.task.as_deref().is_some_and(|t| text.contains(t)));
+                live.retain(|s| !s.task.as_deref().is_some_and(|t| mentions(&text, t)));
             }
         }
         // Background task notifications arrive as plain user text.
@@ -405,7 +407,7 @@ pub fn in_flight(transcript: &Path) -> Vec<InFlightCmd> {
             .and_then(|c| c.as_str())
             .filter(|t| says_ended(t))
         {
-            live.retain(|s| !s.task.as_deref().is_some_and(|t| text.contains(t)));
+            live.retain(|s| !s.task.as_deref().is_some_and(|t| mentions(text, t)));
         }
     }
     let skip = live.len().saturating_sub(IN_FLIGHT_MAX);
@@ -533,9 +535,49 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
 
-        // Another session's file in the pack is refused.
+        // Another session's file in the pack is refused, before anything is written.
         write(&pack.join("conversation/tasks/other-session/1.json"), "{}");
+        let fresh = tmp.path().join("fresh-cfg");
+        assert!(install(&fresh, SID, new_cwd, &pack).is_err());
+        assert!(!fresh.exists(), "nothing left behind");
         assert!(install(&target, SID, new_cwd, &pack).is_err());
+    }
+
+    #[test]
+    fn ids_match_whole_tokens() {
+        assert!(mentions("<status>completed</status> bash_1.", "bash_1"));
+        assert!(!mentions("bash_10 completed", "bash_1"));
+        assert!(!mentions("xbash_1 completed", "bash_1"));
+        assert!(mentions("bash_10 completed, bash_1 too", "bash_1"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("t.jsonl");
+        let cwd = "/Users/me/git/demo";
+        std::fs::write(
+            &t,
+            lines(&[
+                tool_use(
+                    "Bash",
+                    "b1",
+                    json!({"command": "one", "run_in_background": true}),
+                    cwd,
+                ),
+                tool_result("b1", "running with ID: bash_1", None),
+                tool_use(
+                    "Bash",
+                    "b10",
+                    json!({"command": "ten", "run_in_background": true}),
+                    cwd,
+                ),
+                tool_result("b10", "running with ID: bash_10", None),
+                tool_use("BashOutput", "o", json!({"bash_id": "bash_10"}), cwd),
+                tool_result("o", "bash_10 <status>completed</status>", None),
+            ]),
+        )
+        .unwrap();
+        let got = in_flight(&t);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].what, "one");
     }
 
     #[test]

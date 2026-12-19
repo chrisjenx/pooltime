@@ -7,13 +7,14 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::crons::DurableTask;
 use super::git::CodeState;
+use super::{clean_rel, create_dirs};
 use crate::fleet::claude::activity::LiveCron;
 use crate::fleet::proto::Skipped;
 
@@ -243,36 +244,37 @@ fn write_capped(
     res
 }
 
-/// Relative, with only plain components (no `..`, no root).
-fn clean_rel(p: &Path) -> bool {
-    !p.as_os_str().is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)))
-}
-
 /// An entry's place: `manifest.json`, `code.bundle`, or under `ignored/` / `conversation/`.
 fn allowed(p: &Path) -> bool {
     if !clean_rel(p) {
         return false;
     }
     let mut c = p.components();
-    matches!(
-        (c.next().and_then(|c| c.as_os_str().to_str()), c.next()),
-        (Some("manifest.json" | "code.bundle"), None) | (Some("ignored" | "conversation"), Some(_))
-    )
+    match (c.next().and_then(|c| c.as_os_str().to_str()), c.next()) {
+        (Some("manifest.json" | "code.bundle"), None) | (Some("conversation"), Some(_)) => true,
+        (Some("ignored"), Some(_)) => !has_git_dir(p),
+        _ => false,
+    }
 }
 
-/// Create `dir` and its missing parents 0700.
-fn create_dirs(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
+/// A `.git` component: an ignored file there would write into the target's repository.
+fn has_git_dir(p: &Path) -> bool {
+    p.components().any(|c| c.as_os_str() == ".git")
 }
+
+/// The most bytes a pack may unpack to.
+pub const UNPACKED_MAX: u64 = 4 * PACK_MAX;
 
 /// Unpack `pack` into the folder `into` (files 0600) and return its manifest. An entry that is
 /// not a plain file at one of the pack's places (an absolute path, `..`, a link) is refused, as
 /// is a manifest of a newer version or naming paths outside the pack's places.
 pub fn read(pack: &Path, into: &Path) -> Result<Manifest> {
+    read_capped(pack, into, UNPACKED_MAX)
+}
+
+/// [`read`], refusing a pack that unpacks to more than `max` bytes.
+fn read_capped(pack: &Path, into: &Path, max: u64) -> Result<Manifest> {
+    let mut left = max;
     let file = File::open(pack).context("opening the pack")?;
     let dec = zstd::Decoder::new(file).context("reading the pack")?;
     let mut ar = tar::Archive::new(dec);
@@ -301,7 +303,11 @@ pub fn read(pack: &Path, into: &Path) -> Result<Manifest> {
             .mode(0o600)
             .open(&to)
             .context("unpacking")?;
-        io::copy(&mut entry, &mut f).context("unpacking")?;
+        let n = io::copy(&mut (&mut entry).take(left + 1), &mut f).context("unpacking")?;
+        if n > left {
+            bail!("the pack unpacks to more than {}", mib(max));
+        }
+        left -= n;
     }
     let bytes = std::fs::read(into.join("manifest.json")).context("the pack has no manifest")?;
     let m: Manifest = serde_json::from_slice(&bytes).context("reading the pack's manifest")?;
@@ -316,6 +322,7 @@ pub fn read(pack: &Path, into: &Path) -> Result<Manifest> {
         .iter()
         .chain(&m.conversation)
         .all(|p| clean_rel(p))
+        || m.ignored.iter().any(|p| has_git_dir(p))
     {
         bail!("the pack's manifest names a path outside the pack");
     }
@@ -465,6 +472,12 @@ mod tests {
             );
         }
         assert!(!tmp.path().join("evil").exists());
+        raw_pack(
+            &out,
+            b"ignored/.git/hooks/pre-commit",
+            tar::EntryType::Regular,
+        );
+        assert!(read(&out, &into).is_err(), "nothing into a .git folder");
         raw_pack(&out, b"ignored/link", tar::EntryType::Symlink);
         assert!(read(&out, &into).is_err());
 
@@ -480,6 +493,27 @@ mod tests {
             .unwrap();
         b.into_inner().unwrap().finish().unwrap();
         assert!(read(&out, &tmp.path().join("in2")).is_err());
+    }
+
+    #[test]
+    fn pack_unpacking_past_the_limit_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("top");
+        put(&top.join("a"), &[0u8; 6000]);
+        put(&top.join("b"), &[0u8; 6000]);
+        let mut m = manifest();
+        m.ignored = vec!["a".into(), "b".into()];
+        let out = tmp.path().join("p.tar.zst");
+        write(&m, None, Some(&top), &[], &out).unwrap();
+        let err = read_capped(&out, &tmp.path().join("in"), 10_000).unwrap_err();
+        assert!(err.to_string().contains("unpacks to more than"), "{err}");
+        assert!(read_capped(&out, &tmp.path().join("in2"), 20_000).is_ok());
+        // A manifest naming a file in a .git folder.
+        m.ignored = vec![".git/config".into()];
+        put(&top.join(".git/config"), b"x");
+        let err = write(&m, None, Some(&top), &[], &out)
+            .and_then(|_| read(&out, &tmp.path().join("in3")));
+        assert!(err.is_err());
     }
 
     #[test]

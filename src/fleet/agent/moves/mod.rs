@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 pub use record::AgentMove;
 
@@ -29,6 +29,25 @@ use crate::fleet::proto::{MoveProgress, MoveSide};
 
 /// How long a finished move is kept (and reported) before it is forgotten.
 pub const KEEP_FINISHED: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// `p` is relative and has only plain components (no `..`, no root, not empty).
+pub(crate) fn clean_rel(p: &Path) -> bool {
+    !p.as_os_str().is_empty()
+        && p.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Create `dir` and its missing parents 0700, leaving existing folders as they are (unlike
+/// [`crate::fleet::tls::create_private_dir`], which also tightens them: wrong for folders of
+/// Claude Code's config dir).
+pub(crate) fn create_dirs(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))
+}
 
 /// The records' folder in the agent's folder.
 const DIR: &str = "moves";

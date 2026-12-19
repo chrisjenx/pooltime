@@ -313,11 +313,15 @@ pub struct LiveCron {
     pub cron: String,
     #[serde(default)]
     pub prompt: String,
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub recurring: bool,
     /// Kept in the project's `.claude/scheduled_tasks.json` rather than only in the session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub durable: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug)]
@@ -908,6 +912,10 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(t.current(), Some("*/2 * * * *"));
+        // Read back without `recurring`: Claude Code's default, recurring.
+        let back: LiveCron = serde_json::from_str(r#"{"cron":"* * * * *"}"#).unwrap();
+        assert!(back.recurring);
+        assert!(!back.durable);
     }
 
     #[test]

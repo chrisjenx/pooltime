@@ -22,7 +22,8 @@
 //!   leading `/` is dropped); one without matches a file or folder of that name at any depth;
 //! - a pattern matching a folder matches everything in it.
 //!
-//! No `!` negation, character classes or escapes.
+//! No `!` negation, character classes or escapes. As in gitignore, a folder a rule leaves
+//! (`-dir/`) is not looked into, so a later `+dir/file` can't bring a file in it back.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -67,7 +68,8 @@ const SKIPPED_MAX: usize = 50;
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Selection {
     pub files: Vec<PathBuf>,
-    /// Biggest first, at most 50.
+    /// Biggest first, at most 50: past that, the last entry is `…and N more` (their bytes,
+    /// `not listed`).
     pub skipped: Vec<Skipped>,
 }
 
@@ -335,7 +337,14 @@ pub fn select(top: &Path, written: &[PathBuf]) -> Selection {
     sel.files.sort();
     sel.skipped
         .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
-    sel.skipped.truncate(SKIPPED_MAX);
+    if sel.skipped.len() > SKIPPED_MAX {
+        let rest = sel.skipped.split_off(SKIPPED_MAX - 1);
+        sel.skipped.push(Skipped {
+            path: format!("…and {} more", rest.len()),
+            bytes: rest.iter().map(|s| s.bytes).sum(),
+            why: "not listed".to_owned(),
+        });
+    }
     sel
 }
 
@@ -487,6 +496,26 @@ mod tests {
         std::fs::create_dir_all(top.join("links")).unwrap();
         std::os::unix::fs::symlink(top.join("a.txt"), top.join("links/a")).unwrap();
         assert_eq!(files(&select(&top, &[])), [".claude/settings.local.json"]);
+    }
+
+    #[test]
+    fn long_skipped_list_ends_with_a_count() {
+        let (_t, top) = repo("big/\n");
+        for i in 0..53u64 {
+            let p = top.join(format!("big/{i:02}.bin"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::File::create(&p)
+                .unwrap()
+                .set_len((5 << 20) + 1 + i)
+                .unwrap();
+        }
+        let sel = select(&top, &[]);
+        assert_eq!(sel.skipped.len(), 50);
+        assert_eq!(sel.skipped[0].path, "big/52.bin");
+        let last = &sel.skipped[49];
+        assert_eq!(last.path, "…and 4 more");
+        assert_eq!(last.why, "not listed");
+        assert_eq!(last.bytes, (0..4).map(|i| (5 << 20) + 1 + i).sum::<u64>());
     }
 
     #[test]
