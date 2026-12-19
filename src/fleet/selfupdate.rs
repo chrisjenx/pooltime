@@ -83,6 +83,18 @@ pub struct Ctx {
     pub policy: Policy,
     pub tty: bool,
     pub now_ms: u64,
+    /// `--restart-stale`: the binary is already the target but a running pool or fleet server
+    /// may be older: move and restart them without installing anything.
+    pub restart_stale: bool,
+}
+
+/// The version the server's host goes to: the pin under a pinned policy (self-update never goes
+/// past it), else the newest release. The same rule `pooltime fleet update` waits for.
+pub fn server_target(policy: &Policy, latest: &Version) -> Version {
+    match policy {
+        Policy::Pinned(pin) => pin.clone(),
+        Policy::Server | Policy::Latest => latest.clone(),
+    }
 }
 
 /// Why the binary installed with `method` can never update itself, and what to do instead.
@@ -139,33 +151,39 @@ pub async fn self_update(
     let dir = dir.clone();
     // A pin is as far as it goes (and it never goes back); otherwise the newest release.
     let target = match &ctx.policy {
-        Policy::Pinned(pin) => {
-            if pin <= current {
-                writeln!(
-                    out,
-                    "pooltime {current} is at or past the fleet's pinned {pin}; nothing to do \
-                     (self-update never goes back)"
-                )?;
-                return Ok(0);
-            }
-            pin.clone()
-        }
-        Policy::Server | Policy::Latest => {
-            let latest = sys
-                .latest()
-                .await
-                .context("asking GitHub for the latest release")?;
-            if latest <= *current {
-                writeln!(out, "pooltime {current} is the latest release")?;
-                return Ok(0);
-            }
-            latest
-        }
+        Policy::Pinned(pin) => pin.clone(),
+        Policy::Server | Policy::Latest => sys
+            .latest()
+            .await
+            .context("asking GitHub for the latest release")?,
     };
+    let target = server_target(&ctx.policy, &target);
+    // Already installed: only a stale pool or server is left to move.
+    let install = target > *current;
+    if !install && !ctx.restart_stale {
+        match &ctx.policy {
+            Policy::Pinned(pin) => writeln!(
+                out,
+                "pooltime {current} is at or past the fleet's pinned {pin}; nothing to do \
+                 (self-update never goes back)"
+            )?,
+            _ => writeln!(out, "pooltime {current} is the latest release")?,
+        }
+        return Ok(0);
+    }
+    let target = if install { target } else { current.clone() };
     let what = match &ctx.policy {
         Policy::Pinned(_) => "the fleet's pinned version",
         _ => "the newest release",
     };
+    if check && !install {
+        writeln!(
+            out,
+            "pooltime {current} is installed: `pooltime server self-update --restart-stale` moves \
+             the pool and restarts the fleet server onto it"
+        )?;
+        return Ok(0);
+    }
     if check {
         writeln!(
             out,
@@ -217,21 +235,28 @@ pub async fn self_update(
         attempt.result = result;
         sys.save(attempt);
     };
-    writeln!(
-        out,
-        "installing pooltime {target} into {}...",
-        dir.display()
-    )?;
-    if let Err(e) = sys.install(&dir, &target).await {
-        writeln!(out, "not installed, nothing changed: {e:#}")?;
-        done(&mut attempt, false, format!("not installed: {e:#}"));
-        return Ok(1);
+    if install {
+        writeln!(
+            out,
+            "installing pooltime {target} into {}...",
+            dir.display()
+        )?;
+        if let Err(e) = sys.install(&dir, &target).await {
+            writeln!(out, "not installed, nothing changed: {e:#}")?;
+            done(&mut attempt, false, format!("not installed: {e:#}"));
+            return Ok(1);
+        }
+        writeln!(
+            out,
+            "installed (the old binary is kept as {})",
+            dir.join(crate::release::PREVIOUS).display()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "pooltime {target} is installed already; moving what still runs an older one"
+        )?;
     }
-    writeln!(
-        out,
-        "installed (the old binary is kept as {})",
-        dir.join(crate::release::PREVIOUS).display()
-    )?;
     let pool_moved = match sys.move_pool(&dir).await {
         Ok(true) => {
             writeln!(out, "pool: moved onto {target} without closing its port")?;
@@ -240,6 +265,11 @@ pub async fn self_update(
         Ok(false) => {
             writeln!(out, "pool: no service running")?;
             false
+        }
+        Err(e) if !install => {
+            writeln!(out, "pool: not moved ({e:#}); nothing was installed or changed")?;
+            done(&mut attempt, false, format!("pool not moved: {e:#}"));
+            return Ok(1);
         }
         Err(e) => {
             let back = match sys.rollback(&dir) {
@@ -656,6 +686,7 @@ mod tests {
             policy: Policy::Server,
             tty: false,
             now_ms: 7,
+            restart_stale: false,
         }
     }
 
@@ -711,6 +742,47 @@ mod tests {
         );
         assert!(out.contains("keeps serving 1.19.0"), "{out}");
         assert!(!sys.saved.lock().unwrap()[0].ok);
+    }
+
+    #[tokio::test]
+    async fn restart_stale_moves_and_restarts_without_installing() {
+        let sys = Fake {
+            latest: Some(v("1.19.0")),
+            ..Default::default()
+        };
+        let stale = Ctx {
+            restart_stale: true,
+            ..ctx(tarball())
+        };
+        let (code, out) = go(&sys, &stale, false, true).await;
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(sys.calls(), ["lock", "pool /opt/pt", "server"]);
+        assert!(sys.saved.lock().unwrap()[0].ok);
+        // A pool that won't move: nothing to roll back.
+        let sys = Fake {
+            latest: Some(v("1.19.0")),
+            pool: Some(Err("no".into())),
+            ..Default::default()
+        };
+        assert_eq!(go(&sys, &stale, false, true).await.0, 1);
+        assert_eq!(sys.calls(), ["lock", "pool /opt/pt"]);
+        // With a newer release out it installs it as usual.
+        let sys = Fake {
+            latest: Some(v("1.20.0")),
+            ..Default::default()
+        };
+        go(&sys, &stale, false, true).await;
+        assert_eq!(sys.calls()[1], "install /opt/pt 1.20.0");
+    }
+
+    #[test]
+    fn the_server_target_is_the_pin_else_the_newest_release() {
+        assert_eq!(server_target(&Policy::Server, &v("1.30.0")), v("1.30.0"));
+        assert_eq!(server_target(&Policy::Latest, &v("1.30.0")), v("1.30.0"));
+        assert_eq!(
+            server_target(&Policy::Pinned(v("1.25.0")), &v("1.30.0")),
+            v("1.25.0")
+        );
     }
 
     #[tokio::test]
