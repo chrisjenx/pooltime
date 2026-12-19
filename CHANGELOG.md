@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.26.1](https://github.com/chrisjenx/pooltime/compare/v1.26.0...v1.26.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **app:** answers to a question are kept when you switch sessions ([#173](https://github.com/chrisjenx/pooltime/issues/173)) ([73dc706](https://github.com/chrisjenx/pooltime/commit/73dc7063796b505dda93fb8eb5f8b37551762716))
+* **fleet:** a wait for input keeps the turn's origin for the finished push ([#174](https://github.com/chrisjenx/pooltime/issues/174)) ([60ad0cd](https://github.com/chrisjenx/pooltime/commit/60ad0cdfe67b2651f66f58e044a4e89aeae76d6e))
+
 ## [1.26.0](https://github.com/chrisjenx/pooltime/compare/v1.25.0...v1.26.0) (2026-12-19)
 
 
