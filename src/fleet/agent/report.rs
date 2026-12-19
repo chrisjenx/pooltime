@@ -29,10 +29,10 @@ pub fn build(
         machine: cfg.machine.clone(),
         host: id.host.clone(),
         user: id.user.clone(),
-        cc_version,
+        cc_version: cc_version.clone(),
         ssh: cfg.ssh.clone(),
         claude_cmd: Some(cfg.attach_cmd()),
-        capabilities: capabilities(cfg),
+        capabilities: capabilities(cfg, cc_version.as_deref()),
         repos: cfg
             .all_repos()
             .iter()
@@ -54,6 +54,7 @@ pub fn build(
         location: cfg.location,
         capacity: Some(capacity),
         update: None,
+        moves: Vec::new(),
     }
 }
 
@@ -66,8 +67,9 @@ fn load_cores() -> u32 {
 }
 
 /// The command kinds this agent runs; tunnels, uploads and attach as its `[tunnel]`, `[uploads]`
-/// and `[attach]` allow.
-fn capabilities(cfg: &AgentConfig) -> Vec<String> {
+/// and `[attach]` allow, and moves only on a Claude Code version they are tested with (the rewind
+/// gate's).
+fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     let mut caps: Vec<String> = [
         capability::DISPATCH,
         capability::STOP,
@@ -100,6 +102,9 @@ fn capabilities(cfg: &AgentConfig) -> Vec<String> {
     }
     if cfg.attach.enabled {
         caps.push(capability::ATTACH.into());
+    }
+    if crate::fleet::claude::rewind::supported(cc_version, &cfg.rewind.gate()).is_ok() {
+        caps.push(capability::MOVE.into());
     }
     caps
 }
@@ -139,6 +144,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         location,
         capacity,
         update,
+        moves,
     } = a;
     *protocol == b.protocol
         && *machine == b.machine
@@ -157,6 +163,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *location == b.location
         && *capacity == b.capacity
         && *update == b.update
+        && *moves == b.moves
         && same_worktrees_and_cleanups(resources, &b.resources)
 }
 
@@ -226,6 +233,34 @@ mod tests {
         assert!(has(&c, "attach"));
         c.attach.enabled = false;
         assert!(!has(&c, "attach"));
+    }
+
+    #[test]
+    fn move_is_advertised_only_on_a_tested_claude_code() {
+        let has_move = |c: &AgentConfig, v: Option<&str>| {
+            build(
+                c,
+                &id(),
+                v.map(String::from),
+                Load::default(),
+                vec![],
+                Resources::default(),
+            )
+            .capabilities
+            .iter()
+            .any(|x| x == "move")
+        };
+        let (a, b, c) = crate::fleet::claude::rewind::TESTED_FROM;
+        let tested = format!("{a}.{b}.{c}");
+        let mut cfg = cfg();
+        assert!(has_move(&cfg, Some(&tested)));
+        assert!(!has_move(&cfg, Some("2.0.1")));
+        assert!(!has_move(&cfg, Some("99.0.0")));
+        assert!(!has_move(&cfg, None));
+        cfg.rewind.any_claude_version = true;
+        assert!(has_move(&cfg, None));
+        cfg.rewind.enabled = false;
+        assert!(!has_move(&cfg, Some(&tested)));
     }
 
     fn id() -> Identity {

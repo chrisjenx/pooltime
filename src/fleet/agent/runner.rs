@@ -2387,6 +2387,11 @@ async fn handle(
                 ..Default::default()
             })
         }
+        Command::MoveStart { .. }
+        | Command::MoveUnpack { .. }
+        | Command::MoveGo { .. }
+        | Command::MoveFinish { .. }
+        | Command::MoveAbort { .. } => Ok(CommandResult::err("not implemented")),
         // Opened by `run_command` before it gets here.
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
         Command::OpenAttach { .. } => bail!("attach streams are not opened here"),
@@ -2428,9 +2433,15 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Judge { session_id, .. }
         | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id }
+        | Command::MoveStart { session_id, .. }
         | Command::FetchUpload { session_id, .. } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_mut().filter(|s| !s.is_empty()),
-        Command::Dispatch { .. }
+        // A move's target has no such session yet, so it must not be routed to one.
+        Command::MoveUnpack { .. }
+        | Command::MoveGo { .. }
+        | Command::MoveFinish { .. }
+        | Command::MoveAbort { .. }
+        | Command::Dispatch { .. }
         | Command::ListFiles { .. }
         | Command::OpenTunnel { .. }
         | Command::OpenAttach { .. }
@@ -2455,9 +2466,15 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Judge { session_id, .. }
         | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id }
+        | Command::MoveStart { session_id, .. }
         | Command::FetchUpload { session_id, .. } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
-        Command::Dispatch { .. }
+        // A move's target has no such session yet, so it must not be routed to one.
+        Command::MoveUnpack { .. }
+        | Command::MoveGo { .. }
+        | Command::MoveFinish { .. }
+        | Command::MoveAbort { .. }
+        | Command::Dispatch { .. }
         | Command::ListFiles { .. }
         | Command::OpenTunnel { .. }
         | Command::OpenAttach { .. }
@@ -2507,6 +2524,11 @@ fn kind_of(command: &Command) -> &'static str {
         Command::OpenTunnel { .. } => "open_tunnel",
         Command::OpenAttach { .. } => "open_attach",
         Command::FetchUpload { .. } => "fetch_upload",
+        Command::MoveStart { .. } => "move_start",
+        Command::MoveUnpack { .. } => "move_unpack",
+        Command::MoveGo { .. } => "move_go",
+        Command::MoveFinish { .. } => "move_finish",
+        Command::MoveAbort { .. } => "move_abort",
         Command::Unsupported => "unsupported",
     }
 }
@@ -2531,6 +2553,12 @@ fn target_of(command: &Command) -> &str {
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
         Command::FetchUpload { upload_id, .. } => upload_id,
+        Command::MoveStart { session_id, .. } | Command::MoveUnpack { session_id, .. } => {
+            session_id
+        }
+        Command::MoveGo { move_id }
+        | Command::MoveFinish { move_id }
+        | Command::MoveAbort { move_id } => move_id,
         Command::Stop { session_id }
         | Command::Remove { session_id }
         | Command::Pin { session_id, .. }
@@ -3080,6 +3108,64 @@ esac
                     .contains("b-renamed")
             );
             assert_eq!(t.f.snapshot(0), a_before);
+        }
+
+        #[test]
+        fn move_commands_are_session_changing_and_only_the_source_names_a_session() {
+            let id = "m0123456789abcdef".to_string();
+            let start = Command::MoveStart {
+                move_id: id.clone(),
+                session_id: "s1".into(),
+                to: "mini-1".into(),
+                force: false,
+            };
+            assert_eq!(session_of(&start), Some("s1"));
+            assert_eq!((kind_of(&start), target_of(&start)), ("move_start", "s1"));
+            let unpack = Command::MoveUnpack {
+                move_id: id.clone(),
+                session_id: "s1".into(),
+                from: "laptop".into(),
+                pack: Default::default(),
+                name: "n".into(),
+                model: None,
+                profile: None,
+                repo: None,
+                clone: None,
+            };
+            // The target has no such session yet, so it is not routed to one.
+            assert_eq!(session_of(&unpack), None);
+            assert_eq!(target_of(&unpack), "s1");
+            for c in [
+                Command::MoveGo {
+                    move_id: id.clone(),
+                },
+                Command::MoveFinish {
+                    move_id: id.clone(),
+                },
+                Command::MoveAbort {
+                    move_id: id.clone(),
+                },
+            ] {
+                assert_eq!((session_of(&c), target_of(&c)), (None, id.as_str()));
+            }
+            for c in [start, unpack] {
+                assert!(changes_sessions(&c));
+            }
+        }
+
+        #[tokio::test]
+        async fn move_commands_are_not_implemented_yet() {
+            let t = two();
+            let r = handle(
+                &t.cfg,
+                &t.set,
+                &Command::MoveGo {
+                    move_id: "m0123456789abcdef".into(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!((r.ok, r.error.as_deref()), (false, Some("not implemented")));
         }
 
         #[tokio::test]
