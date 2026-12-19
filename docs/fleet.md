@@ -3053,7 +3053,7 @@ build artifact or a report that only exists on a mini. The `pooltime-fleet` MCP 
 tools for this:
 
 - `fleet_fetch { machine, path, to }`: copies the file at `path` (absolute) on `machine` into
-  `to`, a folder of the calling session. The answer is
+  `to`, an absolute folder path on the calling machine (see "Where files land" below). The answer is
   `Fetched <path> from <machine> to <where it landed>.` or the reason it was refused. If the
   copy is not done after 45 seconds, the answer is `in progress (<id>): call fleet_action_status
   with this id`.
@@ -3063,8 +3063,11 @@ tools for this:
 
 How it travels: the machine that has the file checks it and uploads it to the fleet server, and
 the asking machine's agent downloads it from there. The server keeps the file only until it is
-fetched; when the fetch fails, or at the latest an hour after the upload, it deletes it. It logs the action, the
-machines, the path and the outcome, never the content.
+fetched; when the fetch fails, or at the latest an hour after the upload, it deletes it. These
+uploads share the server's upload space (1 GiB at once, see
+[Uploads from the phone app](#uploads-from-the-phone-app)) with the views' uploads; when it is
+full, the fetch fails saying so. The server logs the action, the machines, the path and the
+outcome, never the content.
 
 **What is served.** On the machine that has the file, only:
 
@@ -3077,15 +3080,16 @@ the file browser keeps out), the private hidden folders of home (`~/.ssh`, `~/.a
 `~/.pooltime`, `~/.codex`, …), every `~/.claude*` profile, and any `.claude` folder inside a repo
 or worktree (a worktree under `.claude/worktrees/<name>/` is a repo like any other, but its own
 `.claude/` folders, with their settings, commands and hooks, are never served). A file over
-25 MiB is refused `too big:`. Anything outside the served folders is refused with a message that
+25 MiB is refused `too big:`, and an empty file can't be fetched. Anything outside the served folders is refused with a message that
 starts `not shared:` and names the reason. There are no approvals yet: a path that is not served
 can't be fetched.
 
 **Where files land.** In `<to>/.pooltime-fetched/<name>`, where `<name>` is the file's base name
 with any leading dot removed. An existing file is never replaced: a second `report.pdf` becomes
-`report (2).pdf`. `to` must be a folder inside one of the asking session's places (its repo or
-worktree, a repo root, or its job folder) and never inside `.git`, a `.claude` folder (a
-worktree's own `.claude/` folders included) or a credentials folder. Fetched files are yours:
+`report (2).pdf`. `to` must be an absolute path to a folder inside a session place on that
+machine (a repo or repo root, or the repo or worktree of a session running there), and never
+inside `.git`, a `.claude` folder (a worktree's own `.claude/` folders included) or a credentials
+folder. Fetched files are yours:
 nothing sweeps `.pooltime-fetched/`, so delete them when you are done, or add the folder to
 `.gitignore`.
 

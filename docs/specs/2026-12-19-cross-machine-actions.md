@@ -213,7 +213,9 @@ before the classifier (<https://code.claude.com/docs/en/auto-mode-config>,
     names its one destination machine, and only that machine's token may download it.
   - The source uploads; the server then sends the destination its fetch command.
   - Lifetime is 1 hour after completion, and it is deleted once fetched.
-  - Quota: 2 GiB of machine uploads at once on the server; over that, refused with a message.
+  - Quota: machine uploads share the server's existing upload space with view uploads (1 GiB at
+    once); over that, refused with a message. This replaced the 2 GiB of machine uploads first
+    planned here (built in phase 1).
 - **What the target serves without asking.**
   - `path` is absolute or `~/…`, resolved with symlinks before the check.
   - Served silently: the machine's repos and repo roots (other fleet machines clone the same repos
