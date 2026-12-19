@@ -283,6 +283,51 @@ impl Client {
         Self::decode(resp).await
     }
 
+    /// `GET /update` (an admin view): the fleet server's own version, where its host goes and
+    /// the nudge it sends ([`crate::fleet::proto::ServerUpdate`]). A fresh connection each time:
+    /// one kept alive could still be served by an old server while it hands over.
+    pub async fn server_update(&self) -> anyhow::Result<crate::fleet::proto::ServerUpdate> {
+        let resp = self
+            .request(reqwest::Method::GET, "/update")
+            .header(reqwest::header::CONNECTION, "close")
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Self::decode(resp).await
+    }
+
+    /// `POST /update` (an admin view): update the server's host and hurry every agent (with
+    /// `check`: only say what would happen).
+    pub async fn update_fleet(
+        &self,
+        check: bool,
+    ) -> anyhow::Result<crate::fleet::proto::ServerUpdate> {
+        let body = crate::fleet::proto::UpdateRequest { check };
+        let resp = self
+            .request(reqwest::Method::POST, "/update")
+            .header(reqwest::header::CONNECTION, "close")
+            .timeout(Duration::from_secs(30))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&body)?)
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Self::decode(resp).await
+    }
+
+    /// `GET /whoami`'s `update.server_version`: the fleet server's version (any token).
+    pub async fn server_version(&self) -> anyhow::Result<Option<String>> {
+        let resp = self
+            .request(reqwest::Method::GET, "/whoami")
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        let v: Value = Self::decode(resp).await?;
+        Ok(v["update"]["server_version"].as_str().map(str::to_owned))
+    }
+
     /// `GET /push`: whether the server pushes, what, and to how many devices. A server older
     /// than the `devices` count answers 0 devices.
     pub async fn push_config(&self) -> anyhow::Result<PushConfig> {

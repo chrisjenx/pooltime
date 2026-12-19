@@ -1652,7 +1652,36 @@ pooltime agent cleanup             # do it now
 
 The fleet server is the version authority: every machine's agent keeps its pooltime on the
 server's version by itself, so the fleet stays in step. Update the server (and its pool) and the
-machines follow within the hour.
+machines follow within the hour, or at once with `pooltime fleet update`.
+
+### Update everything from any machine
+
+From a joined admin view (any machine where `pooltime view` runs as an admin):
+
+```sh
+pooltime fleet update            # the server's host first, then every machine, with progress
+pooltime fleet update --check    # what would happen; nothing changes
+pooltime fleet update --no-wait  # ask, and return without following the machines
+```
+
+- **The server's host** updates itself to the newest release (or the fleet's pin) in the
+  background, as `pooltime server self-update` does: the download is checked, the pool moves onto
+  the new binary without closing its port (the old binary is put back if it can't), and the fleet
+  server's service restarts. If the newest release is installed but an older one still runs, it
+  only moves and restarts. A host that can't update itself this way (Homebrew, a root-owned or
+  source-built binary, no pool or fleet server service to restart, or macOS without the
+  self-update timer: `pooltime server self-update --timer on` once) is reported with what to do.
+- **Every machine's agent** is asked to update now (for 30 minutes after the command): it doesn't
+  wait for session turns (sessions keep running; only a command changing sessions still holds it
+  for its few seconds), and what didn't work yet is tried again every minute instead of hourly.
+  Restarting an agent does cut its open port tunnels, uploads in flight and transcript watches,
+  and the fleet server's restart briefly breaks brokered MCP calls.
+- **Progress:** one line per machine listed when the command started, as it changes; it ends
+  when the server and every machine are there. Machines that are offline, have auto-update off or
+  run an agent too old to update itself are listed but not waited for. After 20 minutes it lists
+  who is still behind and why, and exits 1.
+- **First time:** a server older than this command answers that it can't be updated from here;
+  run `pooltime server self-update` on its host once.
 
 ### What the machines follow
 

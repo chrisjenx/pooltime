@@ -228,6 +228,9 @@ fn save_nudge(dir: &Path, at_ms: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A file's (mtime, size).
+type Stamp = (Option<std::time::SystemTime>, u64);
+
 /// The real host: captured when the server starts (on Linux a binary renamed over can't be
 /// looked up from the running process later).
 pub struct RealStarter {
@@ -238,7 +241,7 @@ pub struct RealStarter {
     uid: u32,
     timer_files: Vec<PathBuf>,
     /// The installed binary's version, by its (mtime, size).
-    installed: Mutex<Option<((Option<std::time::SystemTime>, u64), Version)>>,
+    installed: Mutex<Option<(Stamp, Version)>>,
 }
 
 impl RealStarter {
