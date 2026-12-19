@@ -1931,7 +1931,15 @@ async fn leaving_a_main_checkout_remembers_it_as_home() {
     assert_eq!(h.home.top, w.repo);
     assert_eq!(h.home.branch.as_deref(), Some("main"));
     assert_eq!(h.home.head, code.head);
-    assert_eq!(h.home.kept, code.wip.unwrap());
+    // Its work tree as left (the moved schedule gone), kept at a ref so it stays.
+    assert_eq!(
+        h.home.kept,
+        git(
+            &w.repo,
+            &["rev-parse", &format!("refs/pooltime/home/{}", w.sid)]
+        )
+    );
+    assert!(h.home.index_tree.is_some());
     assert!(h.carried.contains(&PathBuf::from("notes/plan.md")));
     assert!(h.picked_at.is_some());
 
@@ -1971,6 +1979,7 @@ async fn a_session_goes_home_to_the_checkout_it_left_and_an_abort_restores_it() 
                 upstream: Some("origin/main".into()),
                 head: head.clone(),
                 kept: head.clone(),
+                index_tree: None,
             },
             carried: vec!["notes/plan.md".into(), "notes/written.md".into()],
             picked_at: Some(picked),
@@ -2036,6 +2045,7 @@ async fn a_changed_home_gets_a_new_worktree() {
                 upstream: Some("origin/main".into()),
                 head: head.clone(),
                 kept: head,
+                index_tree: None,
             },
             carried: vec![],
             picked_at: None,

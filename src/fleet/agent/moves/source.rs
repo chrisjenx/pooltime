@@ -1162,34 +1162,6 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         super::git_out(&main, &["worktree", "remove", "--force", &t])
             .context("removing the session's worktree")?;
     }
-    if stays {
-        // The checkout stays as the session left it: a move back can return it there.
-        if let (Some(top), Some(code), Some(r)) = (&top, &rec.code, rec.ref_name.as_deref()) {
-            let kept = super::git_out(top, &["rev-parse", "--verify", r]).ok();
-            let carried: Carried = std::fs::read(ctx.file(&rec.id, CARRIED))
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default();
-            if let Some(kept) = kept.map(|k| k.trim().to_owned()) {
-                let record = home::HomeRecord {
-                    profile: rec.profile.clone(),
-                    home: git::Home {
-                        top: top.clone(),
-                        branch: code.branch.clone(),
-                        upstream: code.upstream.clone(),
-                        head: code.head.clone(),
-                        kept,
-                    },
-                    carried: carried.files,
-                    picked_at: carried.at,
-                    left_at: SystemTime::now(),
-                };
-                if let Err(e) = home::put(&ctx.state_dir, &sid, record) {
-                    tracing::warn!(move_id = %rec.id, "{e:#}");
-                }
-            }
-        }
-    }
     // Last: a try again after a failure above still finds the folder as packed.
     if let Some(cwd) = cwd.filter(|c| c.is_dir()) {
         let top = checkout_top(&cwd)
@@ -1198,6 +1170,42 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             .unwrap_or_else(|| cwd.clone());
         for place in crons::places(&cwd, &top) {
             crons::remove_from(&place, &rec.cron_ids).context("removing the moved schedules")?;
+        }
+    }
+    if stays {
+        // The checkout stays as the session left it (its moved schedules gone): a move back
+        // can return it there.
+        if let (Some(top), Some(code)) = (top.filter(|t| t.is_dir()), &rec.code) {
+            let carried: Carried = std::fs::read(ctx.file(&rec.id, CARRIED))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            let (t, s) = (top.clone(), sid.clone());
+            match tokio::task::spawn_blocking(move || git::home_snapshot(&t, &s)).await? {
+                Ok((kept, index_tree)) => {
+                    let record = home::HomeRecord {
+                        profile: rec.profile.clone(),
+                        home: git::Home {
+                            top,
+                            branch: code.branch.clone(),
+                            upstream: code.upstream.clone(),
+                            head: code.head.clone(),
+                            kept,
+                            index_tree: Some(index_tree),
+                        },
+                        carried: carried.files,
+                        picked_at: carried.at,
+                        left_at: SystemTime::now(),
+                    };
+                    if let Err(e) = home::put(&ctx.state_dir, &sid, record) {
+                        tracing::warn!(move_id = %rec.id, "{e:#}");
+                    }
+                }
+                // No way back there then; the move itself is done.
+                Err(e) => {
+                    tracing::info!(move_id = %rec.id, "not kept as the session's home: {e:#}")
+                }
+            }
         }
     }
     Ok(Cleaned::Done)

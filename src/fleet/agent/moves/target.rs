@@ -222,6 +222,18 @@ async fn unpack_steps(
 
     let repo = find_repo(ctx, rec, cmd, code.github.as_deref()).await?;
     let root = repo.join(".claude").join("worktrees");
+    if let (Some(h), Some(a), false) = (rec.home.clone(), rec.home_applied.clone(), rec.applied) {
+        // A return home cut off (an agent restart): undone, then tried again.
+        let (t, b, ap) = (h.top.clone(), h.branch.clone(), a);
+        let why =
+            tokio::task::spawn_blocking(move || git::undo_home(&t, b.as_deref(), &ap)).await?;
+        if let Some(why) = why {
+            tracing::warn!(move_id = %id, "undoing a cut-off return home: {why}");
+        }
+        drop_incoming(&h.top, &id);
+        (rec.home, rec.home_applied) = (None, None);
+        ctx.save(rec)?;
+    }
     let home_wt = if rec.workdir.is_none() {
         go_home(ctx, prof, rec, &repo, &dir, &code).await?
     } else {
@@ -358,7 +370,8 @@ async fn go_home(
     };
     let top = h.home.top.clone();
     let canon = top.canonicalize().unwrap_or_else(|_| top.clone());
-    let busy_there = prof.cli.list_without_prs().await.is_ok_and(|rows| {
+    // Not knowing counts as busy.
+    let busy_there = prof.cli.list_without_prs().await.map_or(true, |rows| {
         rows.iter().any(|r| {
             r.session_id != sid
                 && r.pid.is_some()
@@ -391,6 +404,10 @@ async fn go_home(
     }
     rec.step = MoveStep::Unpacking;
     rec.detail = Some("back to its old checkout".into());
+    // Kept before anything there changes: an abort or a restart meanwhile undoes it.
+    rec.home = Some(h.home.clone());
+    rec.home_applied = Some(git::planned_home(code, &h.home));
+    rec.applied = false;
     ctx.save(rec)?;
     let (r, b, c, hm, name) = (
         repo.to_path_buf(),
@@ -399,14 +416,20 @@ async fn go_home(
         h.home.clone(),
         rec.id.clone(),
     );
+    let (moves, mid) = (ctx.moves.clone(), rec.id.clone());
+    let go_on = move || {
+        moves
+            .get(&mid)
+            .is_some_and(|r| !matches!(r.step, MoveStep::Aborting | MoveStep::Aborted))
+    };
     let applied =
-        tokio::task::spawn_blocking(move || git::apply_home(&r, &b, &c, &hm, &name)).await?;
+        tokio::task::spawn_blocking(move || git::apply_home(&r, &b, &c, &hm, &name, &go_on))
+            .await?;
     match applied {
         Ok(Some(a)) => {
             rec.ref_name = h.home.branch.clone();
             rec.created_branch = false;
             (rec.ff_from, rec.ff_to) = (None, None);
-            rec.home = Some(h.home);
             rec.home_applied = Some(a);
             rec.workdir = Some(top.clone());
             rec.applied = true;
@@ -416,11 +439,15 @@ async fn go_home(
         }
         Ok(None) => {
             drop_incoming(repo, &rec.id);
-            tracing::info!(move_id = %rec.id, "not back to its old checkout: its branch went another way");
+            (rec.home, rec.home_applied) = (None, None);
+            ctx.save(rec)?;
+            tracing::info!(move_id = %rec.id, "not back to its old checkout: its branch went another way, or a file it adds is there already");
             Ok(None)
         }
         Err(e) => {
             drop_incoming(repo, &rec.id);
+            (rec.home, rec.home_applied) = (None, None);
+            ctx.save(rec)?;
             tracing::info!(move_id = %rec.id, "not back to its old checkout: {e:#}");
             Ok(None)
         }
@@ -819,6 +846,10 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         // Kept before it is reported: from now on the move can't be undone here.
         rec.started_job = true;
         ctx.save(rec)?;
+        if rec.home.is_some() {
+            // Back home: the record of how it left is used up.
+            home::forget(&ctx.state_dir, &rec.session_id);
+        }
     }
     rec.detail = verify_schedules(ctx, prof, &manifest, &job).await;
     rec.step = MoveStep::Running;
@@ -960,7 +991,8 @@ fn resume_note(machine: &str, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> 
     match rec.ref_name.as_deref() {
         Some(b) if rec.home.is_some() => {
             s.push_str(&format!(
-                " That is the folder you left on this machine, unchanged since: you are back on                  branch `{b}`, at your latest commit; all changes are unstaged."
+                " That is the folder you left on this machine, unchanged since: you are back on \
+                 branch `{b}`, at your latest commit; all changes are unstaged."
             ));
         }
         Some(b) => {

@@ -100,6 +100,7 @@ mod tests {
                 upstream: Some("origin/main".into()),
                 head: "a".repeat(40),
                 kept: "b".repeat(40),
+                index_tree: None,
             },
             carried: vec![PathBuf::from("docs/plan.md")],
             picked_at: Some(left_at),
