@@ -2385,3 +2385,45 @@ fn trust_found_before_the_first_pass_without_a_record_is_never_published() {
     pass(&f, &mut a);
     assert!(published(&f, "app"));
 }
+
+#[test]
+fn a_repos_pooltime_status_line_stays_on_each_machine() {
+    let f = fx();
+    let local = |r: &Path| r.join(".claude/settings.local.json");
+    let (lap_repo, mini_repo) = (f.homes[0].join("git/app"), f.homes[1].join("git/app"));
+    let lap_line = "/opt/homebrew/bin/pooltime statusline --project";
+    let mini_line = "/usr/local/bin/pooltime statusline --project";
+    write(
+        &local(&lap_repo),
+        &serde_json::json!({"statusLine": {"type": "command", "command": lap_line}, "model": "opus"})
+            .to_string(),
+    );
+    let key = "git__h__acme__app".to_owned();
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    a.set_repo_places(vec![RepoPlace {
+        path: lap_repo.clone(),
+        key: key.clone(),
+    }]);
+    b.set_repo_places(vec![RepoPlace {
+        path: mini_repo.clone(),
+        key,
+    }]);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    // The rest of the file arrives; the laptop's wrapper (its binary) does not.
+    let m = json(&local(&mini_repo));
+    assert_eq!(m["model"], "opus");
+    assert!(m.get("statusLine").is_none(), "{m}");
+    // The mini gets its own; both keep theirs through more passes.
+    let mut m = m;
+    m["statusLine"] = serde_json::json!({"type": "command", "command": mini_line});
+    write(&local(&mini_repo), &m.to_string());
+    for _ in 0..2 {
+        pass(&f, &mut b);
+        pass(&f, &mut a);
+    }
+    assert!(!server_text(&f).contains("statusline --project"));
+    assert_eq!(json(&local(&mini_repo))["statusLine"]["command"], mini_line);
+    assert_eq!(json(&local(&lap_repo))["statusLine"]["command"], lap_line);
+    assert_eq!(json(&local(&lap_repo))["model"], "opus");
+}

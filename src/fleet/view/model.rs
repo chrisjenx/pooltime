@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::fleet::proto::valid_github_project;
 use crate::fleet::proto::{
     ActivityKind, CommandInfo, FleetSession, MachineInfo, PrInfo, SessionInfo, SessionState,
     SessionStatus, Snapshot,
@@ -771,6 +772,8 @@ pub struct NewSession {
 pub struct Targets {
     pub machines: Vec<String>,
     repos: Vec<(String, String)>,
+    /// The GitHub owners of the machines' projects.
+    owners: Vec<String>,
 }
 
 impl Targets {
@@ -791,9 +794,18 @@ impl Targets {
                 }
             }
         }
+        let mut owners: Vec<String> = snap
+            .machines
+            .iter()
+            .flat_map(|m| &m.repos)
+            .filter_map(|r| Some(r.project.as_deref()?.split_once('/')?.0.to_owned()))
+            .collect();
+        owners.sort();
+        owners.dedup();
         Targets {
             machines: snap.machines.iter().map(|m| m.name.clone()).collect(),
             repos,
+            owners,
         }
     }
 
@@ -839,6 +851,29 @@ impl NewSession {
                 }
             }
             words.push(tok);
+        }
+        // With a machine named, an `@owner/repo` no machine has is a repo to clone there: of
+        // an owner some machine has a project of (else it may be a file), or any written
+        // `@github.com/owner/repo`.
+        if machine.is_some() && repo.is_none() {
+            let project = |w: &str| {
+                let p = w.strip_prefix('@')?.trim_end_matches('/');
+                let (p, explicit) = match p.strip_prefix("github.com/") {
+                    Some(rest) => (rest, true),
+                    None => (p, false),
+                };
+                let owner = p.split_once('/')?.0;
+                (valid_github_project(p) && (explicit || t.owners.iter().any(|o| o == owner)))
+                    .then(|| p.to_owned())
+            };
+            if let Some((i, p)) = words
+                .iter()
+                .enumerate()
+                .find_map(|(i, w)| project(w).map(|p| (i, p)))
+            {
+                words.remove(i);
+                repo = Some(p);
+            }
         }
         NewSession {
             machine,
@@ -896,8 +931,28 @@ pub fn machine_has_repo(m: &MachineInfo, repo: &str) -> bool {
         .any(|r| r.name == repo || r.project.as_deref() == Some(repo))
 }
 
+/// The machine clones a repo it has no copy of before starting a session in it.
+pub fn can_clone(m: &MachineInfo) -> bool {
+    m.capabilities
+        .iter()
+        .any(|c| c == crate::fleet::proto::capability::CLONE)
+}
+
+/// The GitHub project a machine without `repo` would clone: the one a machine's copy of it
+/// comes from, else `repo` itself when it is an `owner/repo` (as the server decides).
+pub fn clone_source(snap: &Snapshot, repo: &str) -> Option<String> {
+    snap.machines
+        .iter()
+        .flat_map(|m| &m.repos)
+        .filter(|r| r.name == repo || r.project.as_deref() == Some(repo))
+        .find_map(|r| r.project.clone())
+        .or_else(|| valid_github_project(repo).then(|| repo.to_owned()))
+        .filter(|p| valid_github_project(p))
+}
+
 /// The repo (and folder in it) a request goes to: the one named; else `here`, the project the
-/// view was started in, when a machine has it; else the only one there is.
+/// view was started in, when a machine has it (the machine asked for clones it when it has
+/// none); else the only one there is.
 pub fn pick_repo(
     req: &NewSession,
     snap: &Snapshot,
@@ -907,10 +962,15 @@ pub fn pick_repo(
         return Ok((r.clone(), req.subdir.clone()));
     }
     if let Some((project, sub)) = here {
+        let cloner = req.machine.as_deref().is_some_and(|n| {
+            snap.machines
+                .iter()
+                .any(|m| m.name == n && m.online && can_clone(m))
+        });
         let has = snap
             .machines
             .iter()
-            .filter(|m| m.online && req.machine.as_deref().is_none_or(|n| m.name == n))
+            .filter(|m| m.online && (cloner || req.machine.as_deref().is_none_or(|n| m.name == n)))
             .flat_map(|m| &m.repos)
             .any(|r| r.project.as_deref() == Some(project.as_str()));
         if has {
@@ -1726,7 +1786,17 @@ mod tests {
             repos: [("app", "app"), ("web", "web")]
                 .map(|(a, b)| (a.to_owned(), b.to_owned()))
                 .to_vec(),
+            owners: strs(&["acme"]),
         };
+        // With a machine named, an `@owner/repo` of a known owner (or any written
+        // `@github.com/…`) is a repo to clone; other paths stay in the prompt.
+        let r = NewSession::parse("@mini-1 fix @src/lib.rs in @acme/new", &t);
+        assert_eq!(r.repo.as_deref(), Some("acme/new"));
+        assert_eq!(r.prompt, "fix @src/lib.rs in");
+        let r = NewSession::parse("@mini-1 go @github.com/other/thing/", &t);
+        assert_eq!(r.repo.as_deref(), Some("other/thing"));
+        let r = NewSession::parse("go @acme/new", &t);
+        assert_eq!(r.repo, None, "no machine named: nowhere to clone it");
         let r = NewSession::parse("fix the @app login bug on @mini-1 now please @bob", &t);
         assert_eq!(r.machine.as_deref(), Some("mini-1"));
         assert_eq!(r.repo.as_deref(), Some("app"));

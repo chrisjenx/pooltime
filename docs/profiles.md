@@ -184,6 +184,35 @@ It reads a cache file the daemon keeps current (`~/.pooltime/run/status-cache.js
 and never makes a network call. A cache older than 150 s prints `pool down`. `disconnect` puts the
 original `statusLine` back.
 
+### Repos with their own status line
+
+Claude Code takes `statusLine` from the highest scope that sets it: a repo's
+`.claude/settings.local.json` over its tracked `.claude/settings.json` over the profile's
+`settings.json`. A repo whose tracked settings set a status line would hide the profile's wrapper,
+so pooltime puts one more in that repo's local settings:
+
+```json
+"statusLine": {"type": "command", "command": "/opt/homebrew/bin/pooltime statusline --project"}
+```
+
+`pooltime statusline --project` shows what Claude Code would have shown without it: the repo's own
+line, read from its tracked `.claude/settings.json` on every refresh (so an edit there shows at
+once; `$CLAUDE_PROJECT_DIR` and the stdin reach it unchanged), and once the repo drops it, the
+profile's. It adds the pool segment only when the session's profile (`$CLAUDE_CONFIG_DIR`) shows
+it, so a profile without the wrapper sees exactly its own line. When pooltime's part can't be had in
+time, the repo's line is shown alone.
+
+- **Which repos:** every folder the profile's `.claude.json` has opened, the fleet agent's repos,
+  and a repo a fleet session is about to start in (one just cloned too). `connect --statusline`
+  does it at once; the daemon's profile sync and the fleet agent keep it in step every minute.
+- **Where:** the main checkout's `.claude/settings.local.json` (Claude Code reads it there for a
+  worktree or a subfolder too). The repo's other local settings are kept. A local file git tracks
+  is never written, and one nothing ignores yet is added to the repo's `.git/info/exclude`.
+- **Left alone:** a repo whose local settings already have a status line of yours (it wins, as in
+  Claude Code), the home folder, and repos inside a profile dir (`~/.claude`, `~/.claude-*`).
+- **Undone:** when the repo drops its line, and by `disconnect` (for the profile's repos); a file
+  that held only the wrapper is removed.
+
 With the fleet assistant on, the line also gets a short clause after the pool segment:
 
 ```text

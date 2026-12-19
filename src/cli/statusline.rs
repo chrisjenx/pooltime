@@ -5,6 +5,11 @@
 //! installs) it reads Claude Code's stdin JSON, runs the profile's original `statusLine` command
 //! (`sh -c`, same stdin, stdout captured, stderr dropped) and appends ` · <segment>` to its output.
 //!
+//! With `--project` (what goes in a repo's `.claude/settings.local.json`, see
+//! [`crate::claude_code::repo_statusline`]) it stands in for whatever Claude Code would have shown
+//! without it: the repo's own line from its tracked `.claude/settings.json` (read each time), else
+//! the running profile's own; the segment is added when that profile shows the pool line.
+//!
 //! The segment is computed alongside the original command and must be ready within [`BUDGET`]
 //! of starting; otherwise (or if it fails) the original output is printed alone. The original
 //! itself may take up to [`ORIGINAL_TIMEOUT`]; past that its process group is killed and the
@@ -12,6 +17,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -30,9 +36,23 @@ pub const BUDGET: Duration = Duration::from_millis(150);
 pub const ORIGINAL_TIMEOUT: Duration = Duration::from_secs(5);
 const SEP: &str = " · ";
 
+/// Set for the command a wrapper runs: a `--project` wrapper started under it prints nothing
+/// (a loop through settings can never run pooltime inside itself).
+const INNER_ENV: &str = "POOLTIME_STATUSLINE_INNER";
+
 /// Run the command; always `0`.
-pub fn run(paths: &Paths, wrap: Option<String>) -> i32 {
+pub fn run(paths: &Paths, wrap: Option<String>, project: bool) -> i32 {
     let out = match wrap {
+        None if project => {
+            let mut stdin = Vec::new();
+            let _ = std::io::stdin().read_to_end(&mut stdin);
+            if std::env::var_os(INNER_ENV).is_some() {
+                Vec::new()
+            } else {
+                let place = Place::from_env(&stdin);
+                project_line(paths, &place, &stdin, BUDGET, ORIGINAL_TIMEOUT)
+            }
+        }
         None => {
             let mut s = segment_for(paths, DEFAULT_PROFILE, None);
             s.push('\n');
@@ -120,6 +140,91 @@ fn prior_statusline(paths: &Paths, id: &str) -> Value {
     }
 }
 
+/// Where a `--project` wrapper runs: the session's project folder and profile dir, from Claude
+/// Code's environment and stdin.
+#[derive(Debug, Clone)]
+pub struct Place {
+    /// `$CLAUDE_PROJECT_DIR`, else the stdin's `workspace.project_dir`, else the working dir.
+    pub project_dir: PathBuf,
+    /// `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
+    pub config_dir: PathBuf,
+    pub home: PathBuf,
+}
+
+impl Place {
+    fn from_env(stdin: &[u8]) -> Place {
+        let home = crate::config::home_dir().unwrap_or_default();
+        let from_stdin = || {
+            let v: Value = serde_json::from_slice(stdin).ok()?;
+            let d = v.pointer("/workspace/project_dir")?.as_str()?;
+            Some(PathBuf::from(d))
+        };
+        let project_dir = std::env::var_os("CLAUDE_PROJECT_DIR")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .or_else(from_stdin)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".claude"));
+        Place {
+            project_dir,
+            config_dir,
+            home,
+        }
+    }
+}
+
+/// The `--project` wrapper's output. The line Claude Code would have shown without it: the
+/// project's own (`.claude/settings.json`), else the profile's own `statusLine`. When that profile's
+/// is pooltime's wrapper, the line under it is the one that wrapper runs (its snapshot's) and the
+/// segment is added, as there; otherwise the line is shown as it is, nothing added.
+pub fn project_line(
+    paths: &Paths,
+    place: &Place,
+    stdin: &[u8],
+    budget: Duration,
+    original_timeout: Duration,
+) -> Vec<u8> {
+    let profile = crate::claude_code::Profile::from_dir(&place.config_dir, &place.home);
+    let user = crate::claude_code::read_top_key(&profile.settings_json, "statusLine");
+    let pooled = user
+        .as_ref()
+        .is_some_and(|u| crate::claude_code::statusline::is_wrapper(u, &profile.id));
+    let inner = crate::claude_code::repo_statusline::project_line(&place.project_dir)
+        .or_else(|| {
+            if pooled {
+                Some(prior_statusline(paths, &profile.id))
+            } else {
+                user.filter(|u| !crate::claude_code::statusline::is_pooltime_line(u))
+            }
+        })
+        .unwrap_or(Value::Null);
+    // Claude Code sets it for status lines; set here too, so a line that uses it works whatever
+    // started this one.
+    let envs = [(
+        "CLAUDE_PROJECT_DIR".to_string(),
+        place.project_dir.to_string_lossy().into_owned(),
+    )];
+    if !pooled {
+        return command_of(&inner)
+            .and_then(|c| run_original(c, stdin, original_timeout, &envs))
+            .unwrap_or_default();
+    }
+    let session = session_id(stdin);
+    let (paths, id) = (paths.clone(), profile.id);
+    wrap_inner(
+        stdin,
+        &inner,
+        move || segment_for(&paths, &id, session.as_deref()),
+        budget,
+        original_timeout,
+        &envs,
+    )
+}
+
 /// The shell command of a `{"type":"command","command":"..."}` status line.
 fn command_of(prior: &Value) -> Option<&str> {
     (prior.get("type").and_then(Value::as_str) == Some("command"))
@@ -131,11 +236,18 @@ fn command_of(prior: &Value) -> Option<&str> {
 /// Run `sh -c command` (in its own process group) with `stdin`, returning its stdout (whatever it
 /// printed, even when it failed). `None` if it could not be started, or if it has not exited and
 /// closed its output within `timeout`: then the whole group is killed. stderr is discarded.
-fn run_original(command: &str, stdin: &[u8], timeout: Duration) -> Option<Vec<u8>> {
+fn run_original(
+    command: &str,
+    stdin: &[u8],
+    timeout: Duration,
+    envs: &[(String, String)],
+) -> Option<Vec<u8>> {
     let deadline = Instant::now() + timeout;
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(command)
+        .envs(envs.iter().map(|(k, v)| (k, v)))
+        .env(INNER_ENV, "1")
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -190,13 +302,25 @@ pub fn wrap_with(
     budget: Duration,
     original_timeout: Duration,
 ) -> Vec<u8> {
+    wrap_inner(stdin, prior, segment, budget, original_timeout, &[])
+}
+
+/// [`wrap_with`], the original run with `envs` added to its environment.
+fn wrap_inner(
+    stdin: &[u8],
+    prior: &Value,
+    segment: impl FnOnce() -> String + Send + 'static,
+    budget: Duration,
+    original_timeout: Duration,
+    envs: &[(String, String)],
+) -> Vec<u8> {
     let started = Instant::now();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(segment());
     });
     let original = command_of(prior)
-        .and_then(|c| run_original(c, stdin, original_timeout))
+        .and_then(|c| run_original(c, stdin, original_timeout, envs))
         .unwrap_or_default();
     let segment = rx
         .recv_timeout(budget.saturating_sub(started.elapsed()))
@@ -485,5 +609,131 @@ mod tests {
         )
         .unwrap();
         assert!(prior_statusline(&paths, "p").is_null());
+    }
+
+    /// A home whose profile `claude-personal` shows the pool line (or not, `pooled: false`), a
+    /// fresh pool cache, and a repo whose tracked settings run its own status line script, which
+    /// reads `$CLAUDE_PROJECT_DIR` and the stdin.
+    fn project_place(pooled: bool) -> (tempfile::TempDir, Paths, Place) {
+        let dir = home_with(None);
+        let paths = Paths::under(dir.path());
+        let home = dir.path().to_path_buf();
+        let config_dir = home.join(".claude-personal");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let user = if pooled {
+            cmd("/opt/homebrew/bin/pooltime statusline --wrap claude-personal")
+        } else {
+            cmd("echo user-own")
+        };
+        std::fs::write(
+            config_dir.join("settings.json"),
+            json!({ "statusLine": user }).to_string(),
+        )
+        .unwrap();
+        let repo = home.join("git/app");
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        std::fs::write(
+            repo.join(".claude/statusline.sh"),
+            "read -r line; printf 'repo %s %s' \"$(basename \"$CLAUDE_PROJECT_DIR\")\" \"$line\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".claude/settings.json"),
+            json!({"statusLine": cmd("bash \"$CLAUDE_PROJECT_DIR/.claude/statusline.sh\"")})
+                .to_string(),
+        )
+        .unwrap();
+        let place = Place {
+            project_dir: repo,
+            config_dir,
+            home,
+        };
+        (dir, paths, place)
+    }
+
+    fn project_out(paths: &Paths, place: &Place) -> String {
+        let out = project_line(
+            paths,
+            place,
+            b"{\"x\":1}\n",
+            SEGMENT_READY,
+            ORIGINAL_TIMEOUT,
+        );
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_repo_with_its_own_status_line_still_shows_the_pool_line() {
+        let (_d, paths, place) = project_place(true);
+        // The repo's own line (its `$CLAUDE_PROJECT_DIR` and Claude Code's stdin intact), then
+        // the pool segment.
+        assert_eq!(
+            project_out(&paths, &place),
+            "repo app {\"x\":1} · pool 6/8 · 7d 59% used"
+        );
+        // The tracked file is read each time: a change shows at once.
+        std::fs::write(
+            place.project_dir.join(".claude/settings.json"),
+            json!({"statusLine": cmd("printf changed")}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            project_out(&paths, &place),
+            "changed · pool 6/8 · 7d 59% used"
+        );
+    }
+
+    #[test]
+    fn a_repo_that_dropped_its_line_shows_the_profiles_wrapped_one() {
+        let (_d, paths, place) = project_place(true);
+        std::fs::write(place.project_dir.join(".claude/settings.json"), "{}").unwrap();
+        // No prior for the profile: the segment alone, as `--wrap` shows it.
+        assert_eq!(project_out(&paths, &place), "pool 6/8 · 7d 59% used\n");
+        let snap = snapshot::snapshot_path_for_id(&paths, "claude-personal").unwrap();
+        std::fs::create_dir_all(snap.parent().unwrap()).unwrap();
+        std::fs::write(
+            &snap,
+            json!({"managed": true, "prior": {}, "statusline_prior": cmd("printf mine")})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(project_out(&paths, &place), "mine · pool 6/8 · 7d 59% used");
+    }
+
+    #[test]
+    fn a_profile_without_the_pool_line_sees_exactly_its_own() {
+        let (_d, paths, place) = project_place(false);
+        assert_eq!(project_out(&paths, &place), "repo app {\"x\":1}");
+        std::fs::write(place.project_dir.join(".claude/settings.json"), "{}").unwrap();
+        assert_eq!(project_out(&paths, &place), "user-own\n");
+    }
+
+    #[test]
+    fn the_repo_line_shows_when_pooltime_cannot_add_its_part() {
+        let (_d, paths, place) = project_place(true);
+        // A segment that never comes in time: the repo's line alone.
+        std::fs::remove_file(crate::claude_code::statusline::cache_path(&paths)).unwrap();
+        let out = project_line(&paths, &place, b"{}\n", Duration::ZERO, ORIGINAL_TIMEOUT);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("repo app {}"), "{out}");
+    }
+
+    #[test]
+    fn a_wrapper_never_runs_itself() {
+        let (_d, paths, place) = project_place(true);
+        // A project line that is pooltime's own counts as none.
+        std::fs::write(
+            place.project_dir.join(".claude/settings.json"),
+            json!({"statusLine": cmd("pooltime statusline --project")}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(project_out(&paths, &place), "pool 6/8 · 7d 59% used\n");
+        // And what a wrapper runs is marked, so a `--project` under it stays quiet.
+        std::fs::write(
+            place.project_dir.join(".claude/settings.json"),
+            json!({"statusLine": cmd(&format!("printf %s \"${INNER_ENV}\""))}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(project_out(&paths, &place), "1 · pool 6/8 · 7d 59% used");
     }
 }

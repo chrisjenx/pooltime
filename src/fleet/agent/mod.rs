@@ -3,6 +3,7 @@
 
 pub mod adopt;
 pub mod cleanup;
+pub mod clone;
 pub mod colors;
 pub mod config;
 pub mod doctor;

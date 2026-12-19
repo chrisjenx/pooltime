@@ -16,6 +16,10 @@ use crate::sse::SseParser;
 
 const CERT_FILE: &str = "view-server.pem";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(70);
+/// A start may clone its repo first: the server waits up to
+/// [`crate::fleet::server::routes::CLONE_WAIT`] for that.
+const DISPATCH_TIMEOUT: Duration =
+    Duration::from_secs(crate::fleet::server::routes::CLONE_WAIT.as_secs() + 10);
 const BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// Tries of a request the server's proxy rate limits (429). A 429 means the request never reached
 /// pooltime (which answers none itself), so any request, a reply or a new session too, may go
@@ -292,11 +296,18 @@ impl Client {
     }
 
     async fn command(&self, path: &str, body: Option<Value>) -> anyhow::Result<Outcome> {
+        self.command_within(path, body, COMMAND_TIMEOUT).await
+    }
+
+    async fn command_within(
+        &self,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> anyhow::Result<Outcome> {
         let body = body.map(|b| serde_json::to_vec(&b)).transpose()?;
         retry_rate_limited(|| async {
-            let mut req = self
-                .request(reqwest::Method::POST, path)
-                .timeout(COMMAND_TIMEOUT);
+            let mut req = self.request(reqwest::Method::POST, path).timeout(timeout);
             if let Some(b) = &body {
                 req = req
                     .header("content-type", "application/json")
@@ -434,7 +445,11 @@ impl Client {
         Option<crate::fleet::proto::Placement>,
     )> {
         let o = self
-            .command("/dispatch", Some(dispatch_body(new, None)))
+            .command_within(
+                "/dispatch",
+                Some(dispatch_body(new, None)),
+                DISPATCH_TIMEOUT,
+            )
             .await?;
         Ok((o.machine, o.result, o.placement))
     }
@@ -446,7 +461,11 @@ impl Client {
         model: Option<&str>,
     ) -> anyhow::Result<(String, CommandResult)> {
         let o = self
-            .command("/dispatch", Some(dispatch_body(new, model)))
+            .command_within(
+                "/dispatch",
+                Some(dispatch_body(new, model)),
+                DISPATCH_TIMEOUT,
+            )
             .await?;
         Ok((o.machine, o.result))
     }

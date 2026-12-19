@@ -516,6 +516,7 @@ async fn share_loop(
     let mut tried: std::collections::HashMap<String, Instant> = Default::default();
     let mut plugin_notes: std::collections::BTreeMap<String, String> = Default::default();
     let mut next_trust = Instant::now();
+    let mut next_repo_lines = Instant::now();
     // The settings as last read: repos added since the agent started count at once.
     let mut fresh = cfg.clone();
     loop {
@@ -561,6 +562,18 @@ async fn share_loop(
                 Ok(Err(e)) => tracing::warn!("trust: {e:#}"),
                 Err(_) => {}
             }
+        }
+        // Repos with a status line of their own get the pool line added to it (the profile's
+        // repos and the agent's), sync or not.
+        if Instant::now() >= next_repo_lines {
+            next_repo_lines = Instant::now() + SECRETS_EVERY;
+            let p = crate::claude_code::Profile::from_dir(&default.dir, &home);
+            let (h, repos) = (home.clone(), fresh.all_repos());
+            let repos: Vec<PathBuf> = repos.into_values().map(PathBuf::from).collect();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::claude_code::repo_statusline::refresh_logged(&p, &h, &repos)
+            })
+            .await;
         }
         // Secrets only into the profile chosen for them, and only if it is the default one.
         if let (Some(link), true) = (link, current.secrets_profile == profile) {
@@ -2009,6 +2022,7 @@ async fn handle(
             images,
             model,
             profile,
+            clone,
             ..
         } => {
             let p = match profile.as_deref() {
@@ -2027,12 +2041,30 @@ async fn handle(
                     p.dir.display()
                 );
             }
-            let repos = cfg.all_repos();
+            let mut repos = cfg.all_repos();
+            let state = state_dir(cfg);
+            if !repos.contains_key(repo) {
+                if let Some(project) = clone {
+                    let dir = super::clone::clone(&cfg.clone_root(), project).await?;
+                    super::clone::remember(&state, &dir)?;
+                    repos.insert(repo.clone(), dir.to_string_lossy().into_owned());
+                }
+            }
             let dir = repos
                 .get(repo)
                 .ok_or_else(|| anyhow!("unknown repo {repo} on {}", cfg.machine))?;
             if !Path::new(dir).is_dir() {
                 bail!("repo {repo} is not at {dir} on {}", cfg.machine);
+            }
+            // A repo the agent cloned because a session was asked for in it: Claude Code
+            // refuses an untrusted folder, and nobody is at this machine to accept the prompt.
+            // Trusted in the profile the session starts in, on the agent's own account (never
+            // synced as the owner's).
+            if super::clone::is_ours(&state, Path::new(dir)) {
+                let home = crate::config::home_dir().unwrap_or_default();
+                let file = super::trust::claude_json(&p.dir, &home);
+                let root = super::sync::main_root(Path::new(dir), None);
+                super::trust::grant(&file, &state, &p.id, &[root])?;
             }
             let dir = start_dir(Path::new(dir), subdir.as_deref()).ok_or_else(|| {
                 anyhow!(
@@ -2042,6 +2074,18 @@ async fn handle(
                 )
             })?;
             let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
+            // A repo new here (just cloned, say) gets the pool line beside its own status line
+            // before its first session starts.
+            if let Some(home) = crate::config::home_dir() {
+                let (prof, repo_dir) = (
+                    crate::claude_code::Profile::from_dir(&p.dir, &home),
+                    PathBuf::from(repos.get(repo).expect("checked above")),
+                );
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::claude_code::repo_statusline::refresh_dir(&prof, &home, &repo_dir)
+                })
+                .await;
+            }
             let d = p
                 .cli
                 .dispatch_with_model(&dir, name, &prompt, model.as_deref())
@@ -2776,6 +2820,7 @@ esac
                 model: None,
                 client_ref: None,
                 profile: profile.map(Into::into),
+                clone: None,
             }
         }
 

@@ -1,0 +1,262 @@
+//! Clone a GitHub project a new session asks for and this machine has no copy of
+//! ([`crate::fleet::proto::Command::Dispatch`]'s `clone`).
+//!
+//! Into `<root>/<name>`, by way of a hidden folder renamed when the clone is whole, so a half
+//! clone is never listed as a repo. Over SSH first (the machine's GitHub key), then HTTPS (a
+//! public repo, or a credential helper); never a prompt.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{bail, Context};
+
+use crate::fleet::proto::valid_github_project;
+
+/// How long one clone may take.
+const CLONE_FOR: Duration = Duration::from_secs(240);
+
+/// One clone at a time: two sessions asking for the same repo get one clone.
+static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Clone `project` (`owner/repo`) from GitHub into `root`; its folder. A folder already there
+/// that is a clone of it is used as is.
+pub async fn clone(root: &Path, project: &str) -> anyhow::Result<PathBuf> {
+    if !valid_github_project(project) {
+        bail!("{project:?} is not a GitHub project (owner/repo)");
+    }
+    let urls = [
+        format!("git@github.com:{project}.git"),
+        format!("https://github.com/{project}.git"),
+    ];
+    clone_from(root, project, &urls).await
+}
+
+/// [`clone`] from the first of `urls` that works.
+async fn clone_from(root: &Path, project: &str, urls: &[String]) -> anyhow::Result<PathBuf> {
+    let name = project.rsplit('/').next().unwrap_or(project);
+    let dest = root.join(name);
+    let _one = LOCK.lock().await;
+    if dest.exists() {
+        if origin_is(&dest, project).await {
+            return Ok(dest);
+        }
+        bail!(
+            "{} is there but is not a clone of {project}: move it, or start in it by name",
+            dest.display()
+        );
+    }
+    std::fs::create_dir_all(root).with_context(|| format!("make {}", root.display()))?;
+    let tmp = root.join(format!(".{name}.cloning-{}", std::process::id()));
+    let mut errors = Vec::new();
+    for url in urls {
+        let _ = std::fs::remove_dir_all(&tmp);
+        match git_clone(url, &tmp).await {
+            Ok(()) => {
+                std::fs::rename(&tmp, &dest)
+                    .with_context(|| format!("move the clone to {}", dest.display()))?;
+                tracing::info!(%project, dest = %dest.display(), "cloned for a new session");
+                return Ok(dest);
+            }
+            Err(e) => errors.push(format!("{url}: {e:#}")),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    bail!("could not clone {project}: {}", errors.join("; "))
+}
+
+/// The record of the repos this agent cloned for sessions (absolute paths), in its state dir.
+fn record_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("cloned-repos.json")
+}
+
+fn recorded(state_dir: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read(record_file(state_dir))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Remember that the agent cloned `dir` for a session ([`is_ours`]).
+pub fn remember(state_dir: &Path, dir: &Path) -> anyhow::Result<()> {
+    let mut all = recorded(state_dir);
+    if all.insert(dir.to_string_lossy().into_owned()) {
+        crate::fsutil::create_private_dir(state_dir)?;
+        crate::fsutil::atomic_write(&record_file(state_dir), &serde_json::to_vec(&all)?, 0o600)?;
+    }
+    Ok(())
+}
+
+/// The agent cloned `dir` because a session was asked for in it (and it is still there).
+pub fn is_ours(state_dir: &Path, dir: &Path) -> bool {
+    dir.is_dir() && recorded(state_dir).contains(dir.to_string_lossy().as_ref())
+}
+
+async fn git_clone(url: &str, into: &Path) -> anyhow::Result<()> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(["clone", "--quiet", "--", url])
+        .arg(into)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=15",
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(CLONE_FOR, cmd.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("took over {}s", CLONE_FOR.as_secs()))?
+        .context("run git")?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let last = err
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    bail!("git clone failed ({}): {}", out.status, last.trim())
+}
+
+/// `dir`'s `origin` is `project` on GitHub (SSH or HTTPS, with or without `.git`).
+async fn origin_is(dir: &Path, project: &str) -> bool {
+    let Ok(out) = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["remote", "get-url", "origin"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+    else {
+        return false;
+    };
+    let url = String::from_utf8_lossy(&out.stdout);
+    let url = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    out.status.success()
+        && [
+            "git@github.com:",
+            "https://github.com/",
+            "ssh://git@github.com/",
+        ]
+        .iter()
+        .any(|p| {
+            url.strip_prefix(p)
+                .is_some_and(|r| r.eq_ignore_ascii_case(project))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    /// A local repo with one commit, as a clone source.
+    fn source(dir: &Path) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("README"), "hi").unwrap();
+        git(dir, &["add", "."]);
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-qm",
+                "one",
+            ],
+        );
+        dir.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn the_first_url_that_works_is_cloned_into_the_root() {
+        let t = tempfile::tempdir().unwrap();
+        let src = source(&t.path().join("src"));
+        let root = t.path().join("git");
+        let urls = [t.path().join("missing").to_string_lossy().into_owned(), src];
+        let dest = clone_from(&root, "acme/app", &urls).await.unwrap();
+        assert_eq!(dest, root.join("app"));
+        assert!(dest.join("README").is_file());
+        // No half clone left beside it.
+        let names: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("app")]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_clone_says_why_and_leaves_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("git");
+        let urls = [t.path().join("missing").to_string_lossy().into_owned()];
+        let e = clone_from(&root, "acme/app", &urls).await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("could not clone acme/app"),
+            "{e:#}"
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_folder_of_that_name_is_used_only_when_it_is_that_project() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("git");
+        let app = root.join("app");
+        source(&app);
+        let urls: [String; 0] = [];
+        let e = clone_from(&root, "acme/app", &urls).await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("is not a clone of acme/app"),
+            "{e:#}"
+        );
+        git(
+            &app,
+            &["remote", "add", "origin", "git@github.com:acme/app.git"],
+        );
+        assert_eq!(clone_from(&root, "acme/app", &urls).await.unwrap(), app);
+    }
+
+    #[test]
+    fn a_clone_is_remembered_as_the_agents_own() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("fleet");
+        let (dir, other) = (t.path().join("app"), t.path().join("other"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!is_ours(&state, &dir));
+        remember(&state, &dir).unwrap();
+        remember(&state, &dir).unwrap();
+        assert!(is_ours(&state, &dir));
+        assert!(!is_ours(&state, &other));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!is_ours(&state, &dir), "gone: nothing to trust");
+    }
+
+    #[tokio::test]
+    async fn only_a_github_project_is_cloned() {
+        let t = tempfile::tempdir().unwrap();
+        for bad in ["app", "../x", "-o/x", "a/b/c", "a/.."] {
+            assert!(clone(t.path(), bad).await.is_err(), "{bad}");
+        }
+    }
+}

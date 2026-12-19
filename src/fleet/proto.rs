@@ -52,6 +52,9 @@ pub mod capability {
     pub const TUNNEL_ANY_PORT: &str = "tunnel_any_port";
     /// Fetches files a view uploaded into a session's folder ([`super::Command::FetchUpload`]).
     pub const UPLOADS: &str = "uploads";
+    /// Clones a GitHub project it has no copy of before starting a session in it
+    /// ([`super::Command::Dispatch`]'s `clone`).
+    pub const CLONE: &str = "clone";
 }
 
 /// A TCP port a session's processes listen on, reachable on the machine's loopback.
@@ -1146,6 +1149,36 @@ pub struct MachineAssistant {
     pub sessions: BTreeMap<String, SessionSetting>,
 }
 
+/// A GitHub project as `owner/repo`: an owner of letters, digits and `-`, a name of those and
+/// `.`/`_`, neither starting with `-` or `.`. Safe to put in a clone URL and a folder name.
+pub fn valid_github_project(p: &str) -> bool {
+    let Some((owner, name)) = p.split_once('/') else {
+        return false;
+    };
+    let ok = |w: &str, extra: &str| {
+        !w.is_empty()
+            && w.len() <= 100
+            && !w.starts_with(['-', '.'])
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || extra.contains(c))
+    };
+    ok(owner, "") && ok(name, "._") && name != ".." && !name.ends_with(".git")
+}
+
+#[cfg(test)]
+#[test]
+fn github_projects_are_owner_slash_repo_and_safe() {
+    for ok in ["acme/app", "a-b/c.d_e", "o/x.git2"] {
+        assert!(valid_github_project(ok), "{ok}");
+    }
+    for bad in [
+        "app", "a/b/c", "-a/b", "a/-b", "a/.b", "a/..", "a/b.git", "a b/c", "a/b c", "/b", "a/",
+        "a_b/c",
+    ] {
+        assert!(!valid_github_project(bad), "{bad}");
+    }
+}
+
 /// A command for one agent. Unknown kinds decode to `Unsupported` so an older agent can answer
 /// with an error instead of failing to parse.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1173,6 +1206,10 @@ pub enum Command {
         /// An agent that doesn't serve it refuses.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<String>,
+        /// A GitHub project (`owner/repo`) to clone first when the machine has no `repo`
+        /// ([`valid_github_project`]). Only sent to agents listing [`capability::CLONE`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clone: Option<String>,
     },
     Stop {
         session_id: String,
@@ -1320,6 +1357,9 @@ impl Command {
     /// Capability an agent must list to receive this command; `None` for `Unsupported`.
     pub fn capability(&self) -> Option<&'static str> {
         match self {
+            // Before the others: an agent without it would refuse a repo it has no copy of.
+            // Agents that clone are newer than every other dispatch capability.
+            Command::Dispatch { clone: Some(_), .. } => Some(capability::CLONE),
             // Before the others: an agent without profiles would start it in its default one.
             Command::Dispatch {
                 profile: Some(_), ..
@@ -1788,6 +1828,7 @@ mod tests {
                 model: Some("opus".into()),
                 client_ref: Some("v1-7".into()),
                 profile: None,
+                clone: None,
             },
             Command::Stop {
                 session_id: "s".into(),
@@ -1859,6 +1900,7 @@ mod tests {
             model: None,
             client_ref: None,
             profile: None,
+            clone: None,
         };
         assert_eq!(dispatch.capability(), Some("images"));
     }
@@ -1996,6 +2038,7 @@ mod tests {
             model: Some("haiku".into()),
             client_ref: None,
             profile: None,
+            clone: None,
         };
         assert_eq!(with_model.capability(), Some("model"));
     }
@@ -2084,6 +2127,7 @@ mod tests {
             model: None,
             client_ref: Some("v1-1".into()),
             profile: None,
+            clone: None,
         };
         let v = serde_json::to_value(&cmd).unwrap();
         assert_eq!(v["client_ref"], "v1-1");
@@ -2144,6 +2188,28 @@ mod tests {
     }
 
     #[test]
+    fn a_dispatch_that_clones_goes_only_to_agents_that_clone() {
+        let cmd = |clone: Option<&str>| Command::Dispatch {
+            repo: "acme/app".into(),
+            name: "n".into(),
+            prompt: "p".into(),
+            attach: false,
+            subdir: None,
+            images: vec![],
+            model: None,
+            client_ref: None,
+            profile: Some("claude-work".into()),
+            clone: clone.map(Into::into),
+        };
+        assert_eq!(cmd(Some("acme/app")).capability(), Some(capability::CLONE));
+        assert_eq!(cmd(None).capability(), Some(capability::PROFILES));
+        let v = serde_json::to_value(cmd(None)).unwrap();
+        assert!(v.get("clone").is_none(), "older agents never see it");
+        let v = serde_json::to_value(cmd(Some("acme/app"))).unwrap();
+        assert_eq!(v["clone"], "acme/app");
+    }
+
+    #[test]
     fn dispatch_with_profile_requires_profiles_capability() {
         let cmd = |profile: Option<&str>, model: Option<&str>| Command::Dispatch {
             repo: "r".into(),
@@ -2155,6 +2221,7 @@ mod tests {
             model: model.map(Into::into),
             client_ref: None,
             profile: profile.map(Into::into),
+            clone: None,
         };
         assert_eq!(capability::PROFILES, "profiles");
         assert_eq!(

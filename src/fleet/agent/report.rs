@@ -83,6 +83,7 @@ fn capabilities(cfg: &AgentConfig) -> Vec<String> {
         capability::REWIND,
         capability::PROFILES,
         capability::JUDGE,
+        capability::CLONE,
     ]
     .map(String::from)
     .to_vec();
@@ -259,6 +260,7 @@ mod tests {
                 "rewind",
                 "profiles",
                 "judge",
+                "clone",
                 "tunnel",
                 "uploads"
             ]
