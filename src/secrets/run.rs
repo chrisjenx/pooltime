@@ -104,11 +104,11 @@ static RUNNING: Mutex<()> = Mutex::new(());
 static CHILD: AtomicI32 = AtomicI32::new(0);
 /// A signal to pass on that arrived before the command's pid was known, or 0.
 static PENDING: AtomicI32 = AtomicI32::new(0);
-/// `SIGINT` is passed on too (stdin is not a terminal).
+/// `SIGINT` is passed on too (this process has no controlling terminal).
 static FORWARD_INT: AtomicBool = AtomicBool::new(false);
 
-/// Passes `SIGTERM` on to the command, and `SIGINT` too when stdin is not a terminal. With a
-/// terminal, Ctrl-C already reaches the command, which shares our process group, so passing it
+/// Passes `SIGTERM` on to the command, and `SIGINT` too when there is no controlling terminal.
+/// With one (even with stdin piped), Ctrl-C already reaches the command, which shares our process group, so passing it
 /// on would deliver it twice; this process only has to outlive the command to pass on its last
 /// output and its exit code. A signal that comes before the command's pid is known is kept for
 /// [`started`].
@@ -128,6 +128,12 @@ extern "C" fn forward(sig: libc::c_int) {
             }
         }
     }
+}
+
+/// This process has a controlling terminal, whose Ctrl-C reaches the whole foreground process
+/// group (stdin may still be a pipe: `echo y | pooltime secrets run …`).
+fn has_terminal() -> bool {
+    std::fs::File::open("/dev/tty").is_ok()
 }
 
 /// Records the command's pid, and passes on a signal that came before it.
@@ -150,10 +156,9 @@ struct Forwarding {
 
 impl Forwarding {
     fn install() -> Forwarding {
-        use std::io::IsTerminal;
         CHILD.store(0, Ordering::SeqCst);
         PENDING.store(0, Ordering::SeqCst);
-        FORWARD_INT.store(!std::io::stdin().is_terminal(), Ordering::SeqCst);
+        FORWARD_INT.store(!has_terminal(), Ordering::SeqCst);
         let mut previous = Vec::new();
         for sig in [libc::SIGINT, libc::SIGTERM] {
             // SAFETY: installing a handler that only uses atomics and kill(2); `old`

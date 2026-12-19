@@ -75,50 +75,46 @@ impl Masker {
         self.scan(true)
     }
 
-    /// Every byte of `held` inside any pattern's match is covered; each run of covered bytes
-    /// becomes the replacement of the longest pattern matching where the run starts, so
-    /// overlapping values leave no byte of either. Unless `end`, the bytes from the first that
-    /// could start a longer pattern on are held back (fewer than the longest pattern), noting how
-    /// many of them a released run already covers.
+    /// Every byte of `held` inside any pattern's match is dropped; each run of overlapping
+    /// matches becomes one replacement, that of the longest pattern matching where the run
+    /// starts, so overlapping values leave no byte of either. Unless `end`, the bytes from the
+    /// first that could start a longer pattern on are held back (fewer than the longest pattern),
+    /// noting how many of them a released run already covers.
     fn scan(&mut self, end: bool) -> Vec<u8> {
         let buf = std::mem::take(&mut self.held);
         let n = buf.len();
-        let mut covered = vec![false; n];
-        covered[..self.carried.min(n)].fill(true);
-        let mut starts: Vec<Option<&[u8]>> = vec![None; n];
-        let mut hold = n;
-        for i in 0..n {
-            let rest = &buf[i..];
-            if hold == n
-                && !end
-                && self
-                    .patterns
-                    .iter()
-                    .any(|(p, _)| p.len() > rest.len() && p.starts_with(rest))
-            {
-                hold = i;
-            }
-            if let Some((p, replacement)) = self.patterns.iter().find(|(p, _)| rest.starts_with(p))
-            {
-                covered[i..i + p.len()].fill(true);
-                starts[i] = Some(replacement);
-            }
-        }
+        let hold = if end {
+            n
+        } else {
+            (0..n)
+                .find(|&i| {
+                    let rest = &buf[i..];
+                    self.patterns
+                        .iter()
+                        .any(|(p, _)| p.len() > rest.len() && p.starts_with(rest))
+                })
+                .unwrap_or(n)
+        };
+        // Bytes before `reach` are in a run already replaced.
+        let mut reach = self.carried;
         let mut out = Vec::with_capacity(hold);
         for i in 0..hold {
-            if !covered[i] {
-                out.push(buf[i]);
-            } else if (i == 0 && self.carried == 0) || (i > 0 && !covered[i - 1]) {
-                // A run that starts here starts with a match (carried runs are already replaced).
-                out.extend_from_slice(starts[i].unwrap_or_default());
+            let rest = &buf[i..];
+            let found = self.patterns.iter().find(|(p, _)| rest.starts_with(p));
+            if i >= reach {
+                match found {
+                    Some((_, replacement)) => out.extend_from_slice(replacement),
+                    None => {
+                        out.push(buf[i]);
+                        continue;
+                    }
+                }
+            }
+            if let Some((p, _)) = found {
+                reach = reach.max(i + p.len());
             }
         }
-        // The released run that reaches into the held bytes, if any.
-        self.carried = if hold > 0 && hold < n && covered[hold - 1] {
-            covered[hold..].iter().take_while(|c| **c).count()
-        } else {
-            0
-        };
+        self.carried = reach.saturating_sub(hold);
         self.held = buf[hold..].to_vec();
         out
     }
@@ -224,6 +220,69 @@ mod tests {
         out.extend(m.push(b"12!"));
         out.extend(m.finish());
         assert_eq!(out, b"<redacted:A>!");
+    }
+
+    #[test]
+    fn a_replaced_run_is_never_released_again() {
+        let k = keys(&[("A", "wxyz"), ("B", "yzab12")]);
+        let stream = |chunks: &[&[u8]]| {
+            let mut m = Masker::new(&k);
+            let mut out = Vec::new();
+            for c in chunks {
+                out.extend(m.push(c));
+            }
+            out.extend(m.finish());
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(stream(&[b"wxyzab", b"1", b"x\n"]), "<redacted:A>ab1x\n");
+        assert_eq!(stream(&[b"wxyzab", b"1", b"2!"]), "<redacted:A>!");
+    }
+
+    /// Every split of each input into 2 and 3 chunks gives the one-shot output, which holds no
+    /// value.
+    #[test]
+    fn output_does_not_depend_on_how_it_is_split() {
+        type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
+        let cases: &[Case] = &[
+            (
+                &[("A", "wxyz"), ("B", "yzab12")],
+                &["wxyzab12\n", "wxyzab1x\n", "yzab12wxyz", "wxwxyzabwxyz"],
+            ),
+            (
+                &[("SHORT", "abcd"), ("LONG", "abcdef")],
+                &["abcdef abcd abcdeabcdef", "aabcdabcdefe"],
+            ),
+            (&[("T", "s3cr3t")], &["s3cr3ts3cr3t s3s3cr3t s3cr3"]),
+        ];
+        for (pairs, inputs) in cases {
+            let k = keys(pairs);
+            for input in *inputs {
+                let input = input.as_bytes();
+                let mut whole = Masker::new(&k);
+                let mut expected = whole.push(input);
+                expected.extend(whole.finish());
+                let text = String::from_utf8(expected.clone()).unwrap();
+                for (_, v) in pairs.iter() {
+                    assert!(!text.contains(v), "{text:?} holds {v:?}");
+                }
+                let n = input.len();
+                for i in 0..=n {
+                    for j in i..=n {
+                        let mut m = Masker::new(&k);
+                        let mut out = m.push(&input[..i]);
+                        out.extend(m.push(&input[i..j]));
+                        out.extend(m.push(&input[j..]));
+                        out.extend(m.finish());
+                        assert_eq!(
+                            String::from_utf8(out).unwrap(),
+                            text,
+                            "{:?} split at {i}, {j}",
+                            String::from_utf8_lossy(input)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
