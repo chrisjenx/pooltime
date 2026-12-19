@@ -2258,6 +2258,15 @@ impl App {
             return None;
         }
         let short = repo.rsplit_once('/').map_or(repo, |(_, r)| r);
+        if super::model::can_clone(m) {
+            return match super::model::clone_source(&self.snap, repo) {
+                Some(_) => None,
+                None => Some(format!(
+                    "no machine has a GitHub copy of {short}: add @owner/repo to clone one onto {}",
+                    m.name
+                )),
+            };
+        }
         let others: Vec<&str> = self
             .snap
             .machines
@@ -2277,6 +2286,15 @@ impl App {
         })
     }
 
+    /// The GitHub project `machine` clones before a session in `repo` starts: it has no copy,
+    /// and can clone one.
+    fn clones(&self, machine: &str, repo: &str) -> Option<String> {
+        let m = self.snap.machines.iter().find(|m| m.name == machine)?;
+        (!super::model::machine_has_repo(m, repo) && super::model::can_clone(m))
+            .then(|| super::model::clone_source(&self.snap, repo))
+            .flatten()
+    }
+
     /// The machine chosen with ctrl+o when the next session passes it over (it lacks the repo).
     pub fn place_passed_over(&self) -> Option<String> {
         if self.placement_from_mention() {
@@ -2290,11 +2308,13 @@ impl App {
     /// machine doesn't serve the profile the view shows.
     pub fn placement_warning(&self) -> Option<String> {
         let m = self.placement()?;
-        if let Some(why) = self
-            .target()
-            .and_then(|(repo, _)| self.lacks_repo(Some(&m), &repo))
-        {
-            return Some(why);
+        if let Some((repo, _)) = self.target() {
+            if let Some(why) = self.lacks_repo(Some(&m), &repo) {
+                return Some(why);
+            }
+            if let Some(project) = self.clones(&m, &repo) {
+                return Some(format!("{m} will clone {project} first"));
+            }
         }
         let profile = self.dispatch_profile(Some(&m))?;
         let info = self.snap.machines.iter().find(|x| x.name == m)?;
@@ -3241,6 +3261,49 @@ mod tests {
         assert_eq!(a.input.text, "fix it @demo @a ");
         assert_eq!(a.starting.len(), started, "nothing sent");
         assert_eq!(a.status.as_ref().map(|s| s.text.as_str()), Some(w.as_str()));
+    }
+
+    #[test]
+    fn a_machine_that_clones_takes_a_repo_it_lacks_and_says_so() {
+        let (mut a, now) = (app(), Instant::now());
+        let mut snap = a.snap.clone();
+        snap.machines[1].repos.push(Repo {
+            name: "demo".into(),
+            path: String::new(),
+            project: Some("acme/demo".into()),
+        });
+        snap.machines[0]
+            .capabilities
+            .push(crate::fleet::proto::capability::CLONE.into());
+        a.set_snapshot(snap);
+        type_text(&mut a, "fix it @demo @a ", now);
+        assert_eq!(
+            a.placement_warning().as_deref(),
+            Some("a will clone acme/demo first")
+        );
+        assert!(matches!(
+            a.handle_key(key(KeyCode::Enter), now),
+            Action::Dispatch { machine: Some(ref m), ref repo, .. } if m == "a" && repo == "acme/demo"
+        ));
+        // The project the view was started in goes to it too.
+        a.here = Some(("acme/demo".into(), None));
+        type_text(&mut a, "fix it @a ", now);
+        assert_eq!(a.target(), Some(("acme/demo".into(), None)));
+        assert_eq!(
+            a.placement_warning().as_deref(),
+            Some("a will clone acme/demo first")
+        );
+        a.input.clear();
+        // Nothing to clone from: it asks for the project.
+        let mut snap = a.snap.clone();
+        snap.machines[1].repos.last_mut().unwrap().project = None;
+        a.set_snapshot(snap);
+        type_text(&mut a, "fix it @demo @a ", now);
+        assert_eq!(
+            a.placement_warning().as_deref(),
+            Some("no machine has a GitHub copy of demo: add @owner/repo to clone one onto a")
+        );
+        assert_eq!(a.handle_key(key(KeyCode::Enter), now), Action::None);
     }
 
     #[test]

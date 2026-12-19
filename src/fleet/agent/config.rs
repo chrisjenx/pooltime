@@ -43,6 +43,11 @@ pub struct AgentConfig {
     /// Only `repos` are ever cleaned up automatically.
     #[serde(default)]
     pub repo_roots: Vec<String>,
+    /// Where a GitHub project a new session asks for is cloned when this machine has no copy
+    /// (`~` allowed); by default the first of `repo_roots`, else `~/git`. With no
+    /// `repo_roots`, the git checkouts directly in it are offered as repos too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone_root: Option<String>,
     /// Hidden folders directly in home (`~` allowed, e.g. `~/.mytool`) whose files a session's
     /// references open, and where a session's work tree can be a root, as if they weren't
     /// hidden. Credentials and settings folders (`.ssh`, `.config`, `.claude*`, …) never are:
@@ -277,6 +282,7 @@ impl AgentConfig {
             ssh: None,
             repos: BTreeMap::new(),
             repo_roots: Vec::new(),
+            clone_root: None,
             share_hidden: Vec::new(),
             custom_probe: None,
             max_sessions: default_max_sessions(),
@@ -373,29 +379,30 @@ impl AgentConfig {
     /// The configured repos plus every folder directly under `repo_roots` (configured names
     /// win). Plain folders count too, so a new project folder can get its first session before
     /// it is a git repo; hidden ones (`.cache`, …) don't.
+    ///
+    /// With no `repo_roots`, the git checkouts in [`Self::clone_root`] count too: where a repo
+    /// cloned for a session goes (and what setup cloned there).
     pub fn all_repos(&self) -> BTreeMap<String, String> {
         let mut all = self.repos.clone();
         for root in &self.repo_roots {
-            let root = expand_home(root);
-            let Ok(dir) = std::fs::read_dir(&root) else {
-                continue;
-            };
-            for e in dir.flatten() {
-                let p = e.path();
-                if !p.is_dir() {
-                    continue;
-                }
-                if let Some(name) = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|n| !n.starts_with('.'))
-                {
-                    all.entry(name.to_owned())
-                        .or_insert_with(|| p.to_string_lossy().into_owned());
-                }
-            }
+            add_folders(&mut all, &expand_home(root), false);
+        }
+        // Unit tests never read the home folder.
+        if self.repo_roots.is_empty() && (self.clone_root.is_some() || !cfg!(test)) {
+            add_folders(&mut all, &self.clone_root(), true);
         }
         all
+    }
+
+    /// Where a repo cloned for a session goes: `clone_root`, else the first of `repo_roots`,
+    /// else `~/git`.
+    pub fn clone_root(&self) -> PathBuf {
+        let root = self
+            .clone_root
+            .as_deref()
+            .or(self.repo_roots.first().map(String::as_str))
+            .unwrap_or("~/git");
+        expand_home(root)
     }
 
     /// Folders whose Claude memory config sync maps by repo, in priority order (configured
@@ -497,6 +504,28 @@ pub(crate) fn expand_home(p: &str) -> PathBuf {
     match (p.strip_prefix("~/"), crate::config::home_dir()) {
         (Some(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(p),
+    }
+}
+
+/// Add the folders directly in `root` to `all` (names already there win); hidden ones never,
+/// and only git checkouts when `git_only`.
+fn add_folders(all: &mut BTreeMap<String, String>, root: &Path, git_only: bool) {
+    let Ok(dir) = std::fs::read_dir(root) else {
+        return;
+    };
+    for e in dir.flatten() {
+        let p = e.path();
+        if !p.is_dir() || (git_only && !p.join(".git").exists()) {
+            continue;
+        }
+        if let Some(name) = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.starts_with('.'))
+        {
+            all.entry(name.to_owned())
+                .or_insert_with(|| p.to_string_lossy().into_owned());
+        }
     }
 }
 
@@ -708,6 +737,31 @@ mod tests {
         n.gateway_url = Some("https://fleet.example.test/v1".into());
         n.save(dir.path()).unwrap();
         assert_eq!(AgentConfig::load(dir.path()).unwrap(), n);
+    }
+
+    #[test]
+    fn the_clone_root_lists_only_its_git_checkouts() {
+        let t = tempfile::tempdir().unwrap();
+        for d in ["cloned/.git", "plain", ".app.cloning-1/.git"] {
+            std::fs::create_dir_all(t.path().join(d)).unwrap();
+        }
+        let mut all = BTreeMap::from([("cloned".to_string(), "/elsewhere".to_string())]);
+        add_folders(&mut all, t.path(), true);
+        assert_eq!(
+            all.len(),
+            1,
+            "configured names win; plain and hidden folders don't count"
+        );
+        all.clear();
+        add_folders(&mut all, t.path(), true);
+        assert_eq!(
+            all.keys().collect::<Vec<_>>(),
+            vec!["cloned"],
+            "a half clone is hidden"
+        );
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), PathBuf::new());
+        c.repo_roots = vec!["/r1".into(), "/r2".into()];
+        assert_eq!(c.clone_root(), PathBuf::from("/r1"));
     }
 
     #[test]

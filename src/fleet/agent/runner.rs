@@ -1894,6 +1894,7 @@ async fn handle(
             images,
             model,
             profile,
+            clone,
             ..
         } => {
             let p = match profile.as_deref() {
@@ -1912,7 +1913,13 @@ async fn handle(
                     p.dir.display()
                 );
             }
-            let repos = cfg.all_repos();
+            let mut repos = cfg.all_repos();
+            if !repos.contains_key(repo) {
+                if let Some(project) = clone {
+                    let dir = super::clone::clone(&cfg.clone_root(), project).await?;
+                    repos.insert(repo.clone(), dir.to_string_lossy().into_owned());
+                }
+            }
             let dir = repos
                 .get(repo)
                 .ok_or_else(|| anyhow!("unknown repo {repo} on {}", cfg.machine))?;
@@ -2661,6 +2668,7 @@ esac
                 model: None,
                 client_ref: None,
                 profile: profile.map(Into::into),
+                clone: None,
             }
         }
 

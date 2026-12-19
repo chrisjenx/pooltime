@@ -253,6 +253,8 @@ async fn join_and_configure(
     cfg.ssh = Some(format!("x@{name}.local"));
     cfg.repos
         .insert("app".into(), repo.to_string_lossy().into());
+    // Clones go beside the fleet folder, never into the home folder's `~/git`.
+    cfg.clone_root = Some(fleet_dir.join("clones").to_string_lossy().into());
     cfg.save(fleet_dir).unwrap();
     AgentConfig::load(fleet_dir).unwrap()
 }

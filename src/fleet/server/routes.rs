@@ -744,6 +744,9 @@ struct DispatchRequest {
     profile: Option<String>,
 }
 
+/// How long a start that clones the repo first may take ([`crate::fleet::agent::clone`]).
+pub const CLONE_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
 async fn dispatch(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -777,10 +780,12 @@ async fn dispatch(
         capability::IMAGES
     };
     // Place and queue under one lock, so the next dispatch counts this one.
-    let (placed, id, rx) = {
+    let (placed, id, rx, cloning) = {
         let mut reg = state.registry();
         let now = Instant::now();
         let placed = reg.place(&req.repo, req.machine.as_deref(), needs, now)?;
+        let clone = reg.clone_for(&placed.machine, &req.repo);
+        let cloning = clone.is_some();
         let repo = reg
             .repo_name(&placed.machine, &req.repo)
             .unwrap_or(req.repo);
@@ -794,20 +799,24 @@ async fn dispatch(
             model: req.model.filter(|m| !m.trim().is_empty()),
             client_ref: req.client_ref,
             profile: req.profile.filter(|p| !p.trim().is_empty()),
+            clone,
         };
         let (id, rx) = reg
             .enqueue_placed(&placed, command, now)
             .map_err(ApiError::from)?;
-        (placed, id, rx)
+        (placed, id, rx, cloning)
     };
     if let Some(w) = &placed.warning {
         tracing::warn!(machine = %placed.machine, "placement: {w}");
     }
     let machine = placed.machine.clone();
-    match state
-        .await_result(id, rx, state.settings.command_wait, true)
-        .await
-    {
+    // A clone first takes longer than a start (the agent allows it four minutes).
+    let wait = if cloning {
+        state.settings.command_wait.max(CLONE_WAIT)
+    } else {
+        state.settings.command_wait
+    };
+    match state.await_result(id, rx, wait, true).await {
         Ok(result) => {
             if result.ok {
                 let id = result
