@@ -282,6 +282,8 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         moving: None,
         moved_from: None,
         turn_origin: None,
+        folder_bytes: None,
+        cleaned: None,
         pid: obj
             .get("pid")
             .and_then(Value::as_u64)

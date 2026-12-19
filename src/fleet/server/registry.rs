@@ -1803,6 +1803,7 @@ mod tests {
             client_ref: None,
             profile: None,
             clone: None,
+            folder: false,
         }
     }
 
@@ -1958,6 +1959,7 @@ mod tests {
             client_ref: None,
             profile: None,
             clone: None,
+            folder: false,
         }
     }
 

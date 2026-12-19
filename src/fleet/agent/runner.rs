@@ -3938,6 +3938,7 @@ esac
                 client_ref: None,
                 profile: profile.map(Into::into),
                 clone: None,
+                folder: false,
             }
         }
 
