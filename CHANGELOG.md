@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.23.0](https://github.com/chrisjenx/pooltime/compare/v1.22.1...v1.23.0) (2026-12-19)
+
+
+### Features
+
+* **fleet:** default session colours sync to every machine ([#161](https://github.com/chrisjenx/pooltime/issues/161)) ([bae6788](https://github.com/chrisjenx/pooltime/commit/bae6788548770541cf72de1d81d6b67d067c884b))
+* **fleet:** MCP servers signed in on this machine move to the broker and work on every fleet machine ([#157](https://github.com/chrisjenx/pooltime/issues/157)) ([230a178](https://github.com/chrisjenx/pooltime/commit/230a17878cce827aa3c93a0898c210764413fbd3))
+
+
+### Bug Fixes
+
+* **fleet:** a repo cloned for a session is trusted in Claude Code, so the session starts ([#159](https://github.com/chrisjenx/pooltime/issues/159)) ([2d99500](https://github.com/chrisjenx/pooltime/commit/2d995000ec861b4946ce96769f711c4bedbf09cf))
+
 ## [1.22.1](https://github.com/chrisjenx/pooltime/compare/v1.22.0...v1.22.1) (2026-12-19)
 
 
