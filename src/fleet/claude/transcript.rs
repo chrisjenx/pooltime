@@ -539,7 +539,26 @@ fn message_entry(row: &Value, offset: u64, agent_id: Option<&str>) -> Option<Tra
     if meta && !is_task_notification(origin.as_deref(), content) {
         return None;
     }
-    let blocks = blocks_of(row, content);
+    // A reply sent with images from the phone or a view, as Claude Code writes it once it takes
+    // it (when idle, or as the turn ends): its text with the agent's `[Image: source: <path>]`
+    // tags. Shown as the images they are, as a queued one is (`queued_entry`).
+    let person = role == "user" && origin.as_deref().is_none_or(|o| o == "human");
+    let reply = match content {
+        Value::String(s) if person => split_reply_images(s),
+        _ => None,
+    };
+    let blocks = match reply {
+        Some((text, images)) => {
+            let mut blocks = Vec::new();
+            if !text.is_empty() {
+                let (text, truncated) = clean_text(&text, MAX_TEXT);
+                blocks.push(Block::Text { text, truncated });
+            }
+            blocks.extend(images);
+            blocks
+        }
+        None => blocks_of(row, content),
+    };
     if blocks.is_empty() {
         return None;
     }
@@ -617,25 +636,81 @@ fn split_image_sources(text: &str) -> (String, Vec<Block>) {
         let after = &rest[start + IMAGE_SOURCE.len()..];
         let Some(end) = after.find(']') else { break };
         out.push_str(rest[..start].trim_end_matches([' ', '\t']));
-        let path = &after[..end];
-        let ext = path
-            .rsplit_once('.')
-            .map(|(_, e)| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        let media_type = match ext.as_str() {
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            _ => "",
-        };
-        images.push(Block::Image {
-            media_type: media_type.to_owned(),
-        });
+        images.push(image_block(&after[..end]));
         rest = &after[end + 1..];
     }
     out.push_str(rest);
     (out, images)
+}
+
+/// An image block for the image file at `path`, its type from the extension (empty if unknown).
+fn image_block(path: &str) -> Block {
+    let media_type = match image_ext(path).as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "",
+    };
+    Block::Image {
+        media_type: media_type.to_owned(),
+    }
+}
+
+fn image_ext(path: &str) -> Option<String> {
+    path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())
+}
+
+/// Whether `path` is an image the agent saved for a reply (`fleet::agent::images`):
+/// `<hex>-<n>.<png|jpg|jpeg|gif|webp>` in a `pooltime-images` folder.
+fn agent_image(path: &str) -> bool {
+    let p = Path::new(path);
+    let in_folder = p
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|d| d == "pooltime-images");
+    let Some((stem, _)) = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.rsplit_once('.'))
+    else {
+        return false;
+    };
+    let named = stem.split_once('-').is_some_and(|(hex, n)| {
+        !hex.is_empty()
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+    });
+    let image = matches!(
+        image_ext(path).as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp")
+    );
+    in_folder && named && image
+}
+
+/// `text` without the `[Image: source: <path>]` tags the agent appended to a reply sent with
+/// images (only a run of them at the end, each pointing at an image it saved), and an image
+/// block for each; `None` when it ends with none. Anything a person typed stays as typed.
+fn split_reply_images(text: &str) -> Option<(String, Vec<Block>)> {
+    let mut rest = text.trim_end();
+    let mut images = Vec::new();
+    while let Some(inner) = rest.strip_suffix(']') {
+        let Some(start) = inner.rfind(IMAGE_SOURCE) else {
+            break;
+        };
+        let path = &inner[start + IMAGE_SOURCE.len()..];
+        if path.contains(']') || !agent_image(path) {
+            break;
+        }
+        images.push(image_block(path));
+        rest = inner[..start].trim_end();
+    }
+    if images.is_empty() {
+        return None;
+    }
+    images.reverse();
+    Some((rest.to_owned(), images))
 }
 
 /// A compaction: Claude Code's `system` row of subtype `compact_boundary`, with what its
@@ -1207,6 +1282,54 @@ mod tests {
             .as_object()
             .unwrap()
             .contains_key("queued"));
+    }
+
+    #[test]
+    fn a_reply_taken_at_the_end_of_a_turn_shows_its_images_not_their_paths() {
+        let user = |content: &str, origin: &str| {
+            json!({"type": "user", "uuid": "u", "promptSource": "queued", "origin": {"kind": origin},
+                "message": {"role": "user", "content": content}})
+            .to_string()
+        };
+        // An image reply from the phone or a view, taken when the turn ended: an ordinary row.
+        let e = entry(
+            &user("[Image #1] look\n[Image #2] [Image: source: /var/folders/x/T/pooltime-images/0a1b2c3d4e5f6a7b-1.jpg] [Image: source: /tmp/pooltime-images/ab-2.PNG]", "human"),
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            &e.blocks[..],
+            [Block::Text { text, .. }, Block::Image { media_type: a }, Block::Image { media_type: b }]
+                if text == "[Image #1] look\n[Image #2]" && a == "image/jpeg" && b == "image/png"
+        ));
+        let e = entry(
+            &user("[Image: source: /tmp/pooltime-images/ab-1.webp]", "human"),
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(&e.blocks[..], [Block::Image { media_type }] if media_type == "image/webp")
+        );
+        // Typed text that only looks like one keeps its words: not at the end, not the agent's
+        // folder or file name, or not a person's row.
+        for (content, origin) in [
+            (
+                "see [Image: source: /tmp/pooltime-images/ab-1.png] first",
+                "human",
+            ),
+            ("[Image: source: /tmp/shots/ab-1.png]", "human"),
+            ("[Image: source: /tmp/pooltime-images/notes.png]", "human"),
+            ("[Image: source: /tmp/pooltime-images/ab-1.pdf]", "human"),
+            ("[Image: source: /tmp/pooltime-images/ab-1.png]", "peer"),
+        ] {
+            let e = entry(&user(content, origin), 0, None).unwrap();
+            assert!(
+                matches!(&e.blocks[..], [Block::Text { text, .. }] if text == content),
+                "{content}"
+            );
+        }
     }
 
     #[test]
