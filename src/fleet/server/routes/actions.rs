@@ -1,6 +1,7 @@
-//! `/fleet/v1/actions/{id}/upload*`: the target machine of a cross-machine fetch
-//! ([`crate::fleet::server::actions`]) uploads the file for the requesting machine. Chunks and
-//! status go through `/fleet/v1/uploads`, as for a move's pack.
+//! `/fleet/v1/actions/{id}/upload*`: the machine with an action's file
+//! ([`crate::fleet::server::actions`]) uploads it for the other one: the target of a fetch for
+//! the requesting machine, the requester of a show-app for its target. Chunks and status go
+//! through `/fleet/v1/uploads`, as for a move's pack.
 
 use std::time::Instant;
 
@@ -12,12 +13,12 @@ use bytes::Bytes;
 use super::uploads::uploads;
 use super::{authorize, json_body, ApiError, Shared};
 use crate::fleet::proto::{UploadRequest, UploadStatus};
-use crate::fleet::server::actions::{ActionRow, ActionState};
+use crate::fleet::server::actions::{ActionKind, ActionRow, ActionState};
 use crate::fleet::server::auth::Role;
 
-/// The action `id` for its target machine's upload calls: only that machine, only while the
-/// action runs.
-fn target_action(
+/// The action `id` for its uploading machine's calls ([`ActionRow::uploader`]): only that
+/// machine, only while the action runs.
+fn uploader_action(
     state: &Shared,
     headers: &HeaderMap,
     id: &str,
@@ -27,10 +28,10 @@ fn target_action(
         .actions
         .row(id)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such action"))?;
-    if row.target != p.name {
+    if row.uploader() != p.name {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "only the action's target machine uploads its file",
+            "only the machine with the action's file uploads it",
         ));
     }
     if row.state != ActionState::Running {
@@ -39,15 +40,15 @@ fn target_action(
     Ok((row, format!("{}:{}", p.role.as_str(), p.name)))
 }
 
-/// `POST /fleet/v1/actions/{id}/upload` (the action's target machine), an [`UploadRequest`]:
-/// start the file's upload for the requesting machine.
+/// `POST /fleet/v1/actions/{id}/upload` (the action's uploader), an [`UploadRequest`]: start
+/// the file's upload for the other machine.
 pub(super) async fn upload(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<UploadStatus>, ApiError> {
-    let (row, owner) = target_action(&state, &headers, &id)?;
+    let (row, owner) = uploader_action(&state, &headers, &id)?;
     if row.upload_id.is_some() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -59,7 +60,11 @@ pub(super) async fn upload(
         r#"{"name": "report.pdf", "size": 1234, "sha256": "<hex>"}"#,
     )?;
     let up = uploads(&state)?;
-    let st = up.create_action(&owner, &row.id, &row.requester, &req, Instant::now())?;
+    let now = Instant::now();
+    let st = match row.kind {
+        ActionKind::Fetch => up.create_action(&owner, &row.id, row.downloader(), &req, now)?,
+        ActionKind::ShowApp => up.create_app(&owner, &row.id, row.downloader(), &req, now)?,
+    };
     if !state.actions.set_upload(&row.id, &st.upload_id) {
         // The action ended (or got its upload) since the check above.
         let _ = up.delete(&owner, &st.upload_id, Instant::now());
@@ -71,14 +76,14 @@ pub(super) async fn upload(
     Ok(Json(st))
 }
 
-/// `POST /fleet/v1/actions/{id}/upload/{upload_id}/finish` (the action's target machine): check
-/// the file whole (every chunk in, the hash right). The requester then fetches it.
+/// `POST /fleet/v1/actions/{id}/upload/{upload_id}/finish` (the action's uploader): check the
+/// file whole (every chunk in, the hash right). The other machine then fetches it.
 pub(super) async fn upload_finish(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path((id, upload_id)): Path<(String, String)>,
 ) -> Result<Json<UploadStatus>, ApiError> {
-    let (row, owner) = target_action(&state, &headers, &id)?;
+    let (row, owner) = uploader_action(&state, &headers, &id)?;
     let (action_id, _) = uploads(&state)?.action_info(&owner, &upload_id, Instant::now())?;
     if action_id.as_deref() != Some(row.id.as_str()) {
         return Err(ApiError::new(
@@ -217,5 +222,37 @@ mod tests {
             },
         );
         assert_eq!(post(&state, &mini, &finish, "").await, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn only_the_requester_uploads_a_show_apps_app() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let (mini, laptop) = (token(&state, "mini-1"), token(&state, "laptop"));
+        let id = state
+            .actions
+            .start_show_app(
+                "personal",
+                "laptop",
+                "mini-1",
+                "/Users/me/git/app/app.apk",
+                Instant::now(),
+            )
+            .unwrap();
+        // Bigger than a fetched file may be.
+        let body =
+            json!({"name": "app.apk", "size": 100u64 << 20, "sha256": "ab".repeat(32)}).to_string();
+        let start = format!("/fleet/v1/actions/{id}/upload");
+        assert_eq!(
+            post(&state, &mini, &start, &body).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(post(&state, &laptop, &start, &body).await, StatusCode::OK);
+        let upload = state.actions.row(&id).unwrap().upload_id.expect("recorded");
+        let up = state.uploads.as_ref().unwrap();
+        let (action, _) = up
+            .action_info("machine:laptop", &upload, Instant::now())
+            .unwrap();
+        assert_eq!(action.as_deref(), Some(id.as_str()));
     }
 }

@@ -74,6 +74,12 @@ pub mod capability {
     pub const ACTIONS_FETCH: &str = "actions.fetch";
     /// Takes a file another machine fetched for it ([`super::Command::ActionReceive`]).
     pub const ACTIONS_RECEIVE: &str = "actions.receive";
+    /// Uploads an app from its session places for another machine to show
+    /// ([`super::Command::ActionSend`]).
+    pub const ACTIONS_SEND: &str = "actions.send";
+    /// Installs and launches an app another machine sent in its Android emulator
+    /// ([`super::Command::ShowApp`]); listed unless the owner set `[actions] show_apps = false`.
+    pub const ACTIONS_SHOW_APP: &str = "actions.show_app";
 }
 
 /// A TCP port a session's processes listen on, reachable on the machine's loopback.
@@ -121,6 +127,9 @@ pub const MOVE_PACK_MAX: u64 = 200 << 20;
 
 /// The largest file a session may copy from another machine (`fleet_fetch`).
 pub const ACTION_FILE_MAX: u64 = 25 << 20;
+
+/// The largest app a session may send to another machine's emulator (`fleet_show_app`).
+pub const APP_FILE_MAX: u64 = 500 << 20;
 
 /// The size of each chunk of an upload but the last (a reverse proxy's body limit must allow it).
 pub const UPLOAD_CHUNK_BYTES: u64 = 4 << 20;
@@ -1718,6 +1727,20 @@ pub enum Command {
         sha256: String,
         to: String,
     },
+    /// Requester of a show-app: upload the app at `path` (an `.apk` in one of the machine's
+    /// session places) to `/fleet/v1/actions/{action_id}/upload`; answer its `action_file`.
+    ActionSend {
+        action_id: String,
+        path: String,
+    },
+    /// Target of a show-app: fetch the upload `upload_id` (checking `size` and `sha256`), install
+    /// it in an Android emulator (starting one when none runs) and launch it; answer `show_app`.
+    ShowApp {
+        action_id: String,
+        upload_id: String,
+        size: u64,
+        sha256: String,
+    },
     /// Source: start moving the session to machine `to`: wind it down, stop it, pack it and
     /// upload the pack. `force` moves it even when it is busy or the target's Claude Code is
     /// older.
@@ -1819,6 +1842,8 @@ impl Command {
             Command::FetchUpload { .. } => Some(capability::UPLOADS),
             Command::ActionFetch { .. } => Some(capability::ACTIONS_FETCH),
             Command::ActionReceive { .. } => Some(capability::ACTIONS_RECEIVE),
+            Command::ActionSend { .. } => Some(capability::ACTIONS_SEND),
+            Command::ShowApp { .. } => Some(capability::ACTIONS_SHOW_APP),
             Command::MoveStart { .. }
             | Command::MoveUnpack { .. }
             | Command::MoveGo { .. }
@@ -1908,6 +1933,21 @@ pub struct CommandResult {
     /// [`Command::ActionFetch`]'s answer: the file it uploaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_file: Option<ActionFile>,
+    /// [`Command::ShowApp`]'s answer: what it installed and where.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_app: Option<ShowAppOutcome>,
+}
+
+/// What a show-app did on its target.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShowAppOutcome {
+    /// The app's package name.
+    pub package: String,
+    /// The emulator's adb serial (`emulator-5554`).
+    pub device: String,
+    /// Whether no emulator was running, so it started one.
+    pub started_emulator: bool,
 }
 
 /// The file a source machine uploaded for a cross-machine fetch.
@@ -3070,6 +3110,47 @@ mod tests {
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["action_file"]["upload_id"], "u1");
+        assert_eq!(serde_json::from_value::<CommandResult>(v).unwrap(), r);
+    }
+
+    #[test]
+    fn show_app_commands_round_trip_and_need_their_capabilities() {
+        let send = Command::ActionSend {
+            action_id: "a1".into(),
+            path: "/Users/me/git/app/app-debug.apk".into(),
+        };
+        let v = serde_json::to_value(&send).unwrap();
+        assert_eq!(v["kind"], "action_send");
+        assert_eq!(send.capability(), Some(capability::ACTIONS_SEND));
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), send);
+        let show = Command::ShowApp {
+            action_id: "a1".into(),
+            upload_id: "u1".into(),
+            size: 42,
+            sha256: "ab".repeat(32),
+        };
+        let v = serde_json::to_value(&show).unwrap();
+        assert_eq!(v["kind"], "show_app");
+        assert_eq!(show.capability(), Some(capability::ACTIONS_SHOW_APP));
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), show);
+        assert_eq!(capability::ACTIONS_SEND, "actions.send");
+        assert_eq!(capability::ACTIONS_SHOW_APP, "actions.show_app");
+        assert_eq!(APP_FILE_MAX, 500 << 20);
+        assert!(serde_json::to_value(CommandResult::default())
+            .unwrap()
+            .get("show_app")
+            .is_none());
+        let r = CommandResult {
+            ok: true,
+            show_app: Some(ShowAppOutcome {
+                package: "com.example.app".into(),
+                device: "emulator-5554".into(),
+                started_emulator: true,
+            }),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["show_app"]["package"], "com.example.app");
         assert_eq!(serde_json::from_value::<CommandResult>(v).unwrap(), r);
     }
 

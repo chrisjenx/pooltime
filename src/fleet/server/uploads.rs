@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::fleet::proto::{
-    UploadRequest, UploadState, UploadStatus, ACTION_FILE_MAX, MAX_UPLOAD_BYTES, MOVE_PACK_MAX,
-    UPLOAD_CHUNK_BYTES,
+    UploadRequest, UploadState, UploadStatus, ACTION_FILE_MAX, APP_FILE_MAX, MAX_UPLOAD_BYTES,
+    MOVE_PACK_MAX, UPLOAD_CHUNK_BYTES,
 };
 
 /// Where uploads are kept and how much of them.
@@ -51,6 +51,8 @@ pub struct UploadSettings {
     pub action_max_file: u64,
     /// A complete action file is deleted this long after it was completed.
     pub action_ttl: Duration,
+    /// The largest app a machine uploads for another machine to show (`fleet_show_app`).
+    pub app_max_file: u64,
 }
 
 impl UploadSettings {
@@ -68,6 +70,7 @@ impl UploadSettings {
             pack_ttl: Duration::from_secs(2 * 3600),
             action_max_file: ACTION_FILE_MAX,
             action_ttl: Duration::from_secs(3600),
+            app_max_file: APP_FILE_MAX,
         }
     }
 }
@@ -83,12 +86,22 @@ pub enum UploadKind {
     MovePack,
     /// A machine's file for another machine that fetches it (`fleet_fetch`).
     Action,
+    /// A machine's app for another machine that shows it (`fleet_show_app`).
+    App,
 }
 
 impl UploadKind {
     /// Uploaded by a machine, and served to the one machine it is for once it is complete.
     fn for_machine(self) -> bool {
-        matches!(self, UploadKind::MovePack | UploadKind::Action)
+        matches!(
+            self,
+            UploadKind::MovePack | UploadKind::Action | UploadKind::App
+        )
+    }
+
+    /// A file for an action (`fleet_fetch`, `fleet_show_app`).
+    fn for_action(self) -> bool {
+        matches!(self, UploadKind::Action | UploadKind::App)
     }
 }
 
@@ -178,7 +191,7 @@ impl UploadSettings {
     /// How long a complete upload of `kind` that a machine fetches is kept.
     fn kept_for(&self, kind: UploadKind) -> Duration {
         match kind {
-            UploadKind::Action => self.action_ttl,
+            UploadKind::Action | UploadKind::App => self.action_ttl,
             _ => self.pack_ttl,
         }
     }
@@ -534,7 +547,7 @@ impl Uploads {
         if u.owner != owner {
             return Err(UploadError::Forbidden(match u.kind {
                 UploadKind::Session => "this upload belongs to another view".into(),
-                UploadKind::MovePack | UploadKind::Action => {
+                UploadKind::MovePack | UploadKind::Action | UploadKind::App => {
                     "this upload belongs to another machine".into()
                 }
             }));
@@ -597,16 +610,32 @@ impl Uploads {
         req: &UploadRequest,
         now: Instant,
     ) -> Result<UploadStatus, UploadError> {
-        let id = self.start(
-            UploadKind::Action,
-            owner,
-            "",
-            None,
-            Some(action_id),
-            fetcher,
-            req,
-            now,
-        )?;
+        self.create_for_action(UploadKind::Action, owner, action_id, fetcher, req, now)
+    }
+
+    /// Start the upload of show-app `action_id`'s app by the machine whose session sends it
+    /// (`owner`, `"machine:<name>"`), for `target`, the machine that shows it.
+    pub fn create_app(
+        &self,
+        owner: &str,
+        action_id: &str,
+        target: &str,
+        req: &UploadRequest,
+        now: Instant,
+    ) -> Result<UploadStatus, UploadError> {
+        self.create_for_action(UploadKind::App, owner, action_id, target, req, now)
+    }
+
+    fn create_for_action(
+        &self,
+        kind: UploadKind,
+        owner: &str,
+        action_id: &str,
+        fetcher: &str,
+        req: &UploadRequest,
+        now: Instant,
+    ) -> Result<UploadStatus, UploadError> {
+        let id = self.start(kind, owner, "", None, Some(action_id), fetcher, req, now)?;
         self.status(owner, &id, now)
     }
 
@@ -636,6 +665,7 @@ impl Uploads {
             UploadKind::Session => self.cfg.max_file,
             UploadKind::MovePack => self.cfg.pack_max_file,
             UploadKind::Action => self.cfg.action_max_file,
+            UploadKind::App => self.cfg.app_max_file,
         };
         if req.size > max_file {
             return Err(UploadError::TooBig(format!(
@@ -718,9 +748,7 @@ impl Uploads {
         now: Instant,
     ) -> Result<(Option<String>, UploadStatus), UploadError> {
         self.with_owned(owner, id, now, |u| {
-            let action_id = (u.kind == UploadKind::Action)
-                .then(|| u.action_id.clone())
-                .flatten();
+            let action_id = u.kind.for_action().then(|| u.action_id.clone()).flatten();
             Ok((action_id, self.status_of(id, u)))
         })
     }
@@ -932,7 +960,7 @@ impl Uploads {
             }
             let ready = match u.kind {
                 UploadKind::Session => u.state == UploadState::Fetching,
-                UploadKind::MovePack | UploadKind::Action => {
+                UploadKind::MovePack | UploadKind::Action | UploadKind::App => {
                     u.completed.is_some()
                         && matches!(u.state, UploadState::Complete | UploadState::Fetching)
                 }
@@ -1634,6 +1662,42 @@ mod tests {
         assert!(u
             .create_action(FETCHER, "ac1", "mini-1", &big, Instant::now())
             .is_ok());
+    }
+
+    #[test]
+    fn an_app_upload_takes_up_to_500_mib_and_is_an_actions_file() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = UploadSettings::under(d.path().join("uploads"));
+        assert_eq!(cfg.app_max_file, 500 << 20);
+        let u = Uploads::new(cfg).unwrap();
+        let mut big = req(&[0; 10]);
+        big.size = APP_FILE_MAX + 1;
+        assert!(matches!(
+            u.create_app(FETCHER, "ac1", "mini-1", &big, Instant::now()),
+            Err(UploadError::TooBig(_))
+        ));
+        // The same size is too big for a fetched file.
+        big.size = APP_FILE_MAX;
+        assert!(matches!(
+            u.create_action(FETCHER, "ac1", "mini-1", &big, Instant::now()),
+            Err(UploadError::TooBig(_))
+        ));
+        let st = u
+            .create_app(FETCHER, "ac2", "mini-1", &big, Instant::now())
+            .unwrap();
+        assert_eq!(
+            u.action_info(FETCHER, &st.upload_id, Instant::now())
+                .unwrap()
+                .0
+                .as_deref(),
+            Some("ac2")
+        );
+        assert_eq!(
+            u.pack_info(FETCHER, &st.upload_id, Instant::now())
+                .unwrap()
+                .0,
+            None
+        );
     }
 
     #[test]
