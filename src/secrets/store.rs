@@ -159,6 +159,23 @@ impl CredStore for KeychainStore {
     }
 }
 
+/// A [`CredStore`] in memory, for tests.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct MemStore(pub(crate) std::cell::RefCell<Option<Creds>>);
+
+#[cfg(test)]
+impl CredStore for MemStore {
+    fn load(&self) -> Result<Option<Creds>> {
+        Ok(self.0.borrow().clone())
+    }
+
+    fn save(&self, c: &Creds) -> Result<()> {
+        *self.0.borrow_mut() = Some(c.clone());
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

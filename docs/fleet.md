@@ -3115,6 +3115,13 @@ fetch_roots = ["~/Documents/shared"]   # served besides the repos and repo roots
 Restart the agent after changing them. A root that is not absolute (or `~/…` with no home known)
 is ignored.
 
+### Deploying from any machine: `pooltime secrets`
+
+A session on a mini can run a deployment itself, with keys from a Bitwarden collection that a
+read-only "fleet" account can see, even with the laptop off:
+`pooltime secrets run Deploy -- ./deploy.sh`. Set it up once per machine with
+`pooltime secrets setup`. See [Deploy keys](secrets.md).
+
 ### Peers: trust and limits
 
 - **A grant.** `fleet_start` is the one place where a session, not you, starts work. Any fleet

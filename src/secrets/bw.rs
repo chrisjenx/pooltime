@@ -56,6 +56,83 @@ fn find_bw_in(path: Option<&OsStr>, extra: &[&Path]) -> Option<PathBuf> {
         .find(|f| f.is_file())
 }
 
+/// `bw` on `PATH`, or where Homebrew puts it.
+pub fn find_bw() -> Option<PathBuf> {
+    let extra: Vec<&Path> = BREW_BINS.iter().map(Path::new).collect();
+    find_bw_in(std::env::var_os("PATH").as_deref(), &extra)
+}
+
+/// Creates the state folder `dir` (mode 0700) if missing, and refuses one others can use.
+fn private_state(dir: &Path) -> Result<()> {
+    crate::fsutil::create_private_dir(dir).with_context(|| format!("create {}", dir.display()))?;
+    if !crate::fsutil::is_private_dir(dir) {
+        bail!(
+            "{} must be a folder only you can use (chmod 700)",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// The version `bw` at `bw` reports, run in the state folder `dir` like every other `bw` run.
+pub fn version(bw: &Path, dir: &Path) -> Result<String> {
+    private_state(dir)?;
+    let out = run_bw(bw, dir, &["--version"], &[])?;
+    let v = out.stdout.lines().next().unwrap_or_default().trim();
+    if !out.ok || v.is_empty() || v.len() > 40 {
+        bail!("bw --version did not say its version");
+    }
+    Ok(v.to_owned())
+}
+
+/// Runs `bw args…` in the state folder `dir` with only `env` of pooltime's variables set.
+fn run_bw(bw: &Path, dir: &Path, args: &[&str], env: &[(&str, &Secret)]) -> Result<Out> {
+    let mut cmd = Command::new(bw);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for v in inherited_bw_vars(std::env::vars_os().map(|(k, _)| k)) {
+        cmd.env_remove(v);
+    }
+    cmd.env("BITWARDENCLI_APPDATA_DIR", dir)
+        .env("BW_NOINTERACTION", "true");
+    for (k, v) in env {
+        cmd.env(k, v.expose());
+    }
+    let step = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    let mut child =
+        crate::util::spawn_retrying(&mut cmd).with_context(|| format!("run bw {step}"))?;
+    // Read while it runs: a big vault fills a pipe.
+    let drain = |r: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut b);
+            }
+            String::from_utf8_lossy(&b).into_owned()
+        })
+    };
+    let out = drain(child.stdout.take().map(|r| Box::new(r) as _));
+    let err = drain(child.stderr.take().map(|r| Box::new(r) as _));
+    let status =
+        crate::util::wait_with_deadline(&mut child, STEP_TIMEOUT, Duration::from_millis(20))
+            .with_context(|| format!("wait for bw {step}"))?;
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    let Some(status) = status else {
+        bail!(
+            "bw {step} did not finish within {}s",
+            STEP_TIMEOUT.as_secs()
+        );
+    };
+    Ok(Out {
+        ok: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
 /// Reads a collection through `bw`.
 pub struct BwSource {
     bw: PathBuf,
@@ -118,9 +195,7 @@ const VALUE_FIELDS: [u8; 2] = [0, 1];
 impl BwSource {
     /// `bw` as found on `PATH` (or where Homebrew puts it), with its state in `dir`.
     pub fn new(dir: PathBuf, creds: Creds) -> Result<Self> {
-        let extra: Vec<&Path> = BREW_BINS.iter().map(Path::new).collect();
-        let bw = find_bw_in(std::env::var_os("PATH").as_deref(), &extra)
-            .ok_or_else(|| anyhow!(INSTALL_HINT))?;
+        let bw = find_bw().ok_or_else(|| anyhow!(INSTALL_HINT))?;
         Ok(Self::with_program(bw, dir, creds))
     }
 
@@ -129,52 +204,8 @@ impl BwSource {
         BwSource { bw, dir, creds }
     }
 
-    /// Runs `bw args…` in the state folder with only `env` of pooltime's variables set.
     fn run(&self, args: &[&str], env: &[(&str, &Secret)]) -> Result<Out> {
-        let mut cmd = Command::new(&self.bw);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for v in inherited_bw_vars(std::env::vars_os().map(|(k, _)| k)) {
-            cmd.env_remove(v);
-        }
-        cmd.env("BITWARDENCLI_APPDATA_DIR", &self.dir)
-            .env("BW_NOINTERACTION", "true");
-        for (k, v) in env {
-            cmd.env(k, v.expose());
-        }
-        let step = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
-        let mut child =
-            crate::util::spawn_retrying(&mut cmd).with_context(|| format!("run bw {step}"))?;
-        // Read while it runs: a big vault fills a pipe.
-        let drain = |r: Option<Box<dyn Read + Send>>| {
-            std::thread::spawn(move || {
-                let mut b = Vec::new();
-                if let Some(mut r) = r {
-                    let _ = r.read_to_end(&mut b);
-                }
-                String::from_utf8_lossy(&b).into_owned()
-            })
-        };
-        let out = drain(child.stdout.take().map(|r| Box::new(r) as _));
-        let err = drain(child.stderr.take().map(|r| Box::new(r) as _));
-        let status =
-            crate::util::wait_with_deadline(&mut child, STEP_TIMEOUT, Duration::from_millis(20))
-                .with_context(|| format!("wait for bw {step}"))?;
-        let stdout = out.join().unwrap_or_default();
-        let stderr = err.join().unwrap_or_default();
-        let Some(status) = status else {
-            bail!(
-                "bw {step} did not finish within {}s",
-                STEP_TIMEOUT.as_secs()
-            );
-        };
-        Ok(Out {
-            ok: status.success(),
-            stdout,
-            stderr,
-        })
+        run_bw(&self.bw, &self.dir, args, env)
     }
 
     /// Runs a step that must succeed: its stdout, or an error saying what failed (`hint`), with
@@ -205,14 +236,7 @@ impl BwSource {
 
     /// Unlocks the vault, gives `f` the session, and locks again whatever `f` returns.
     fn unlocked<T>(&self, f: impl FnOnce(&Secret) -> Result<T>) -> Result<T> {
-        crate::fsutil::create_private_dir(&self.dir)
-            .with_context(|| format!("create {}", self.dir.display()))?;
-        if !crate::fsutil::is_private_dir(&self.dir) {
-            bail!(
-                "{} must be a folder only you can use (chmod 700)",
-                self.dir.display()
-            );
-        }
+        private_state(&self.dir)?;
         let status = self.step(&["status"], &[], "is bw working?")?;
         let status: Status =
             parse_json(&status).context("bw status printed something unexpected")?;
@@ -391,7 +415,7 @@ fn clean(text: &str, known: &[&str]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::secrets::Secret;
     use std::os::unix::fs::PermissionsExt;
@@ -400,7 +424,7 @@ mod tests {
     /// variables pooltime may set), fails a step when `fail-<step>` exists (printing that file to
     /// stderr), and otherwise prints canned output (`status.json`, `collections.json`,
     /// `items.json`).
-    struct Stub {
+    pub(crate) struct Stub {
         tmp: tempfile::TempDir,
     }
 
@@ -423,12 +447,13 @@ case "$step" in
   list-collections) cat "$d/collections.json" ;;
   list-items) cat "$d/items.json" ;;
   lock) echo "Your vault is locked." ;;
+  --version) echo "2025.12.0" ;;
   *) echo "unknown $step" >&2; exit 2 ;;
 esac
 "#;
 
     impl Stub {
-        fn new() -> Stub {
+        pub(crate) fn new() -> Stub {
             let tmp = tempfile::tempdir().unwrap();
             let bw = tmp.path().join("bw");
             std::fs::write(&bw, STUB).unwrap();
@@ -447,12 +472,17 @@ esac
             s
         }
 
-        fn put(&self, name: &str, text: &str) {
+        pub(crate) fn put(&self, name: &str, text: &str) {
             std::fs::write(self.tmp.path().join(name), text).unwrap();
         }
 
-        fn state(&self) -> PathBuf {
+        pub(crate) fn state(&self) -> PathBuf {
             self.tmp.path().join("home/.pooltime/secrets/bw")
+        }
+
+        /// The stub `bw` itself.
+        pub(crate) fn bw(&self) -> PathBuf {
+            self.tmp.path().join("bw")
         }
 
         fn source(&self) -> BwSource {
@@ -468,7 +498,7 @@ esac
         }
 
         /// The argv of each run, in order.
-        fn steps(&self) -> Vec<String> {
+        pub(crate) fn steps(&self) -> Vec<String> {
             self.log()
                 .iter()
                 .map(|l| l.split(" | ").next().unwrap().to_owned())
@@ -740,5 +770,18 @@ esac
             find_bw_in(None, &[s.tmp.path()]),
             Some(s.tmp.path().join("bw"))
         );
+    }
+
+    #[test]
+    fn the_version_comes_from_the_private_state_folder() {
+        let s = Stub::new();
+        assert_eq!(version(&s.bw(), &s.state()).unwrap(), "2025.12.0");
+        assert!(crate::fsutil::is_private_dir(&s.state()));
+        let log = s.log();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("argv: --version | dir="), "{log:?}");
+        assert!(log[0].contains(&s.state().display().to_string()));
+        s.put("fail---version", "");
+        assert!(version(&s.bw(), &s.state()).is_err());
     }
 }

@@ -1,5 +1,5 @@
 //! `pooltime agent doctor`: is this machine ready to run the fleet's sessions? One line per check
-//! (`✓` fine, `!` worth a look, `✗` broken), like `pooltime doctor`.
+//! (`✓` fine, `!` worth a look, `✗` broken, `i` for information), like `pooltime doctor`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,8 @@ pub enum Mark {
     Ok,
     Warn,
     Fail,
+    /// For information only: something not set up that is optional.
+    Info,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +57,7 @@ impl std::fmt::Display for Check {
             Mark::Ok => "✓",
             Mark::Warn => "!",
             Mark::Fail => "✗",
+            Mark::Info => "i",
         };
         write!(f, "{mark} {}", self.text)
     }
