@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.22.0](https://github.com/chrisjenx/pooltime/compare/v1.21.0...v1.22.0) (2026-12-19)
+
+
+### Features
+
+* **fleet:** a machine without a session's repo clones it from GitHub first ([#155](https://github.com/chrisjenx/pooltime/issues/155)) ([d861213](https://github.com/chrisjenx/pooltime/commit/d8612131782ee913e323ecf1c3fdb6ec0b19f3bc))
+
+
+### Bug Fixes
+
+* **app:** a left swipe no longer stops a session ([#151](https://github.com/chrisjenx/pooltime/issues/151)) ([bf0c0a6](https://github.com/chrisjenx/pooltime/commit/bf0c0a60c69b5011de737a2dce5465e9ad8ece89))
+* **app:** a reply is in the composer while it sends, then one bubble; a queued image shows as an image ([#148](https://github.com/chrisjenx/pooltime/issues/148)) ([eeb0e1a](https://github.com/chrisjenx/pooltime/commit/eeb0e1a3f7f432bc01fed140336b62b36f40a3bc))
+* **app:** a sent reply stops showing as queued once Claude Code took it, even when written differently ([#152](https://github.com/chrisjenx/pooltime/issues/152)) ([6293947](https://github.com/chrisjenx/pooltime/commit/6293947be2f7bc616d56a2916116c1b5bab9f066))
+* **fleet:** a session no longer claims ports of servers left running in worktrees inside its folder ([#147](https://github.com/chrisjenx/pooltime/issues/147)) ([b32f5ae](https://github.com/chrisjenx/pooltime/commit/b32f5ae9993ed2c698da9af26cdd19f27e0e76c0))
+* **fleet:** an image reply taken at the end of a turn shows its images, not their paths ([#153](https://github.com/chrisjenx/pooltime/issues/153)) ([1386a45](https://github.com/chrisjenx/pooltime/commit/1386a45d1b556bf1320070e1bb70807e52071519))
+* **view:** a failed start puts the prompt back, and an [@machine](https://github.com/machine) without the repo is caught before Enter ([#154](https://github.com/chrisjenx/pooltime/issues/154)) ([2788f7a](https://github.com/chrisjenx/pooltime/commit/2788f7abdbf38000acd84da65da49afb06f6f0b3))
+
 ## [1.21.0](https://github.com/chrisjenx/pooltime/compare/v1.20.0...v1.21.0) (2026-12-19)
 
 
