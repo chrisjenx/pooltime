@@ -16,7 +16,10 @@ import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.drafts.insertOnOwnLine
 import dev.pooltime.core.drafts.removeOwnLine
+import dev.pooltime.core.sessions.NO_PROJECT
 import dev.pooltime.core.sessions.NewSessionRequest
+import dev.pooltime.core.sessions.canStartWithoutProject
+import dev.pooltime.core.sessions.noProjectError
 import dev.pooltime.core.sessions.RepoChoice
 import dev.pooltime.core.sessions.Targets
 import dev.pooltime.core.sessions.locationChoices
@@ -47,7 +50,10 @@ data class MachineChoice(val name: String, val online: Boolean, val canDispatch:
 
 data class NewSessionUi(
     val prompt: String = "",
-    /** A repo picked in the list (`project` or name); `@repo` in the prompt wins over it. */
+    /**
+     * A repo picked in the list (`project` or name), or [NO_PROJECT] for a new folder of the
+     * session's own; `@repo` in the prompt wins over it.
+     */
     val repo: String? = null,
     val subdir: String = "",
     /** A machine's name, `@remote` / `@local` for any machine there, or null to let the server place it. */
@@ -55,6 +61,8 @@ data class NewSessionUi(
     val name: String = "",
     val images: List<PastedImage> = emptyList(),
     val repos: List<RepoChoice> = emptyList(),
+    /** Whether to offer "No project": an online machine matching [machine] can start one. */
+    val noProject: Boolean = false,
     val machines: List<MachineChoice> = emptyList(),
     /** `@remote` / `@local`, offered while the online machines are at both locations. */
     val locations: List<String> = emptyList(),
@@ -68,6 +76,9 @@ data class NewSessionUi(
     val error: String? = null,
 ) {
     val canSend: Boolean get() = prompt.isNotBlank() && !sending
+
+    /** "No project" is picked: no repo, no folder in it. */
+    val folder: Boolean get() = repo == NO_PROJECT
 }
 
 class NewSessionViewModel(
@@ -98,6 +109,7 @@ class NewSessionViewModel(
         val target = snap?.let { dispatchTarget(it, l.machine, filter, l.pickedProfile) }
         l.copy(
             repos = snap?.let { repoChoices(it, l.machine) }.orEmpty(),
+            noProject = snap?.let { canStartWithoutProject(it, l.machine) } ?: false,
             machines = snap?.machines?.map { MachineChoice(it.name, it.online, Capability.DISPATCH in it.capabilities) }.orEmpty(),
             locations = snap?.let(::locationChoices)?.map(::locationTarget).orEmpty(),
             profiles = options,
@@ -110,6 +122,7 @@ class NewSessionViewModel(
         local.update { it.copy(prompt = t, error = null) }
         saveDraft()
     }
+    /** A repo's target, or [NO_PROJECT]. */
     fun setRepo(r: String?) = local.update { it.copy(repo = r, error = null) }
     fun setSubdir(t: String) = local.update { it.copy(subdir = t) }
     fun setMachine(m: String?) = local.update { it.copy(machine = m, error = null) }
@@ -134,13 +147,20 @@ class NewSessionViewModel(
         val l = local.value
         val snap = repo.state.value.snapshot ?: return Result.failure(IllegalStateException("not connected yet"))
         val req = NewSessionRequest.parse(l.prompt, Targets.of(snap))
-        val repoName = req.repo ?: l.repo ?: repoChoices(snap, req.machine ?: l.machine).singleOrNull()?.target
-            ?: return Result.failure(IllegalStateException("pick a repo"))
-        val subdir = req.subdir ?: l.subdir.trim().trim('/').ifEmpty { null }
+        val machine = req.machine ?: l.machine
+        // `@home` in the prompt, else "No project" picked unless the prompt names a repo.
+        val folder = req.folder || (req.repo == null && l.folder)
+        if (folder) noProjectError(snap, machine)?.let { return Result.failure(IllegalStateException(it)) }
+        val repoName = when {
+            folder -> ""
+            else -> req.repo ?: l.repo ?: repoChoices(snap, machine).singleOrNull()?.target
+                ?: return Result.failure(IllegalStateException("pick a repo"))
+        }
+        val subdir = if (folder) null else req.subdir ?: l.subdir.trim().trim('/').ifEmpty { null }
         if (req.prompt.isBlank()) return Result.failure(IllegalStateException("write a prompt"))
         val name = l.name.trim().ifEmpty { req.name() }
-        val target = dispatchTarget(snap, req.machine ?: l.machine, profileFilter.current(), l.pickedProfile)
-        return Result.success(Resolved(repoName, subdir, target.machine, name, req.prompt, target.profile))
+        val target = dispatchTarget(snap, machine, profileFilter.current(), l.pickedProfile)
+        return Result.success(Resolved(repoName, subdir, target.machine, name, req.prompt, target.profile, folder))
     }
 
     data class Resolved(
@@ -151,6 +171,8 @@ class NewSessionViewModel(
         val prompt: String,
         /** Named only where the server and the machine's agent both take a profile. */
         val profile: String? = null,
+        /** No project: [repo] is empty and [subdir] null. */
+        val folder: Boolean = false,
     )
 
     fun start() {
@@ -162,7 +184,7 @@ class NewSessionViewModel(
         local.update { it.copy(sending = true, error = null) }
         viewModelScope.launch {
             try {
-                val out = repo.dispatch(r.repo, r.name, r.prompt, r.machine, r.subdir, local.value.images, r.profile)
+                val out = repo.dispatch(r.repo, r.name, r.prompt, r.machine, r.subdir, local.value.images, r.profile, r.folder)
                 local.value = NewSessionUi()
                 drafts.clear(DraftKeys.NEW_SESSION)
                 _started.tryEmit(Started(out.machine, out.result.sessionId, out.placement))

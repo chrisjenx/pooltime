@@ -1,11 +1,31 @@
 package dev.pooltime.core.sessions
 
+import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.MachineLocation
+import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.effectiveLocation
 
 private const val NAME_WORDS = 5
+
+/**
+ * The repo picker's "No project" choice: a session in a new folder of its own. Also what `@home`
+ * (or `@~`) in a prompt means.
+ */
+const val NO_PROJECT = "@home"
+
+/** Whether an online machine [machine] names (all of them for null) can start a session with no project. */
+fun canStartWithoutProject(snap: Snapshot, machine: String?): Boolean =
+    snap.machines.any { it.online && it.matchesTarget(machine) && Capability.HOME_FOLDER in it.capabilities }
+
+/** Why a session with no project cannot start on [machine] (null: it can). */
+fun noProjectError(snap: Snapshot, machine: String?): String? = when {
+    ServerCapability.HOME_FOLDER !in snap.serverCapabilities -> "the fleet server is too old for no-project sessions (update its pooltime)"
+    canStartWithoutProject(snap, machine) -> null
+    machine != null && targetLocation(machine) == null -> "$machine can't start a session without a project (update its pooltime)"
+    else -> "no online machine can start a session without a project"
+}
 
 /** A request's `machine` that names a location rather than a machine: `@remote` or `@local`. */
 fun locationTarget(location: String): String = "@$location"
@@ -53,6 +73,9 @@ class Targets private constructor(
         return null
     }
 
+    /** Whether `@word` names a machine or repo (so `@home` is that one, not a folder of its own). */
+    internal fun names(word: String): Boolean = machine(word) != null || repo(word) != null
+
     /** What `@word` means as a machine: `@remote` / `@local` (a location), else a machine's name. */
     internal fun machine(word: String): String? {
         val named = machines.firstOrNull { it.equals(word, ignoreCase = true) }
@@ -80,13 +103,18 @@ class Targets private constructor(
     }
 }
 
-/** A new-session request: `@machine` (or `@remote` / `@local`) and `@repo[/sub]` pulled out of the prompt. */
+/**
+ * A new-session request: `@machine` (or `@remote` / `@local`), `@repo[/sub]` and `@home` (or `@~`)
+ * pulled out of the prompt.
+ */
 data class NewSessionRequest(
     /** A machine's name, or `@remote` / `@local` for the server to pick a machine there. */
     val machine: String? = null,
     val repo: String? = null,
     val subdir: String? = null,
     val prompt: String = "",
+    /** No project: a new folder of the session's own. [repo] and [subdir] are then ignored. */
+    val folder: Boolean = false,
 ) {
     /** The session name: the first few words of the prompt, `[Image #n]` tags skipped. */
     fun name(): String {
@@ -109,6 +137,7 @@ data class NewSessionRequest(
             var machine: String? = null
             var repo: String? = null
             var subdir: String? = null
+            var folder = false
             val words = mutableListOf<String>()
             for (tok in text.split(Regex("\\s+")).filter { it.isNotEmpty() }) {
                 if (tok.startsWith('@')) {
@@ -128,10 +157,15 @@ data class NewSessionRequest(
                             continue
                         }
                     }
+                    // A machine or repo named `home` wins, as one named `remote` does over the location.
+                    if (!folder && (w == "~" || (w.equals("home", ignoreCase = true) && !t.names(w)))) {
+                        folder = true
+                        continue
+                    }
                 }
                 words += tok
             }
-            return NewSessionRequest(machine, repo, subdir, words.joinToString(" "))
+            return NewSessionRequest(machine, repo, subdir, words.joinToString(" "), folder)
         }
     }
 }
@@ -160,14 +194,18 @@ fun repoChoices(snap: Snapshot, machine: String? = null): List<RepoChoice> {
     return by.map { (t, ms) -> RepoChoice(t, labels[t] ?: t, ms) }.sortedBy { it.label.lowercase() }
 }
 
-/** The repo (and folder) a request goes to: the one named, else the only one there is. */
+/**
+ * The repo (and folder) a request goes to: the one named, else the only one there is. A request
+ * with no project goes to none (`""`).
+ */
 fun pickRepo(req: NewSessionRequest, snap: Snapshot): Result<Pair<String, String?>> {
+    if (req.folder) return Result.success("" to null)
     req.repo?.let { return Result.success(it to req.subdir) }
     val names = snap.machines.filter { it.online && it.matchesTarget(req.machine) }
         .flatMap { m -> m.repos.map { it.name } }.distinct().sorted()
     return when (names.size) {
         1 -> Result.success(names[0] to null)
         0 -> Result.failure(IllegalStateException("no machine reports a repo to start a session in"))
-        else -> Result.failure(IllegalStateException("pick a repo: ${names.joinToString(", ")}"))
+        else -> Result.failure(IllegalStateException("pick a repo (or $NO_PROJECT for a new folder): ${names.joinToString(", ")}"))
     }
 }

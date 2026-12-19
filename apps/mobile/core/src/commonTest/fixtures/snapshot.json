@@ -37,7 +37,8 @@
         "reply",
         "files",
         "images",
-        "profiles"
+        "profiles",
+        "home_folder"
       ],
       "resources": {
         "disk_free_bytes": 214748364800,
@@ -271,7 +272,8 @@
       "finished_at": 1796073476760,
       "color": null,
       "worktree_branch": null,
-      "degraded": false
+      "degraded": false,
+      "cleaned": "worktree removed (PR #42 merged)"
     },
     {
       "machine": "mini-1",
@@ -323,7 +325,8 @@
       "finished_at": 1796071976760,
       "color": null,
       "worktree_branch": null,
-      "degraded": false
+      "degraded": false,
+      "folder_bytes": 50331648
     },
     {
       "machine": "mini-1",

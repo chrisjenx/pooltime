@@ -591,6 +591,7 @@ async fn report_loop(
         // Nothing listed at all (every profile failed with nothing to fall back on): like a
         // failed listing before profiles, nothing is reported.
         let none = listed > 0 && listing.failed.len() == listed && listing.sessions.is_empty();
+        let complete = listing.failed.is_empty();
         match (!none).then_some(listing.sessions) {
             Some(mut sessions) => {
                 updates.listed(&sessions);
@@ -599,7 +600,11 @@ async fn report_loop(
                     ports.fill(&mut sessions, &home).await;
                 }
                 let (resources, commands) = {
-                    let t = lock(tracker);
+                    let mut t = lock(tracker);
+                    let settle =
+                        Duration::from_secs(cfg.cleanup.merged_settle_minutes.saturating_mul(60));
+                    t.observe(&sessions, complete, SystemTime::now(), settle);
+                    t.decorate(&mut sessions);
                     let r = t.resources(&sessions, &cfg.cleanup, SystemTime::now());
                     (r, t.profile_commands().clone())
                 };
@@ -1740,7 +1745,53 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
     let mut next_clean = start + FIRST_CLEANUP_AFTER;
     let clean_every = Duration::from_secs(cfg.cleanup.interval_minutes.max(1) * 60);
     let mut last_clean: Option<Instant> = None;
+    let home = crate::config::home_dir();
+    let sessions_root = cfg.cleanup.sessions_root_in(home.as_deref());
+    lock(tracker).set_sessions_root(sessions_root.clone());
+    let gh = cfg
+        .cleanup
+        .gh
+        .then(|| Arc::new(cleanup::prs::Gh::new("gh")));
+    let opts = cleanup::Options {
+        prs: gh.clone().map(|g| g as Arc<dyn cleanup::prs::PrLookup>),
+        sessions_root: sessions_root.clone(),
+        log: Some(cleanup::log::Log::path(&state_dir(cfg))),
+    };
+    // Every profile's sessions keep their worktrees.
+    let clis = || -> Vec<ClaudeCli> {
+        profiles
+            .all()
+            .iter()
+            .filter(|p| p.dir.is_dir())
+            .map(|p| p.cli.clone())
+            .collect()
+    };
     loop {
+        // Session events (a merged PR settled, a stop, a removal): their worktrees now.
+        let evs = lock(tracker).take_events();
+        if !evs.is_empty() && cfg.cleanup.enabled {
+            let pass = cleanup::run_events(
+                cfg.repos.clone(),
+                cfg.cleanup.clone(),
+                &clis(),
+                evs,
+                opts.clone(),
+            )
+            .await;
+            for e in &pass.errors {
+                tracing::warn!("cleanup: {e}");
+            }
+            let mut t = lock(tracker);
+            for (id, note) in pass.notes {
+                t.note(&id, note);
+            }
+            if !pass.removed.is_empty() {
+                for c in pass.removed {
+                    t.record(c);
+                }
+                next_scan = Instant::now();
+            }
+        }
         // Short of disk: clean now rather than at the next interval.
         let low = crate::config::home_dir()
             .and_then(|h| super::resources::disk_usage(&h))
@@ -1804,6 +1855,26 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
                     lock(tracker).set_sizes(sizes);
                 }
             }
+            // No-project folders: their sizes for the sessions' rows.
+            if let Some(root) = sessions_root.clone() {
+                let known = lock(tracker).folder_sizes();
+                let measured = tokio::task::spawn_blocking(move || {
+                    cleanup::folders::list(&root)
+                        .into_iter()
+                        .map(|(dir, _)| {
+                            let n = match known.get(&dir) {
+                                Some(n) if !full => *n,
+                                _ => super::resources::dir_size(&dir),
+                            };
+                            (dir, n)
+                        })
+                        .collect::<HashMap<_, _>>()
+                })
+                .await;
+                if let Ok(sizes) = measured {
+                    lock(tracker).set_folder_sizes(sizes);
+                }
+            }
             if full {
                 next_size = Instant::now() + SIZE_EVERY;
             }
@@ -1811,16 +1882,18 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
         }
         if cfg.cleanup.enabled && Instant::now() >= next_clean {
             let sizes = lock(tracker).sizes();
-            // Every profile's sessions keep their worktrees.
-            let clis: Vec<ClaudeCli> = profiles
-                .all()
-                .iter()
-                .filter(|p| p.dir.is_dir())
-                .map(|p| p.cli.clone())
-                .collect();
-            let pass =
-                cleanup::run_once(cfg.repos.clone(), cfg.cleanup.clone(), &clis, sizes, false)
-                    .await;
+            if let Some(g) = &gh {
+                g.new_pass();
+            }
+            let pass = cleanup::run_once(
+                cfg.repos.clone(),
+                cfg.cleanup.clone(),
+                &clis(),
+                sizes,
+                false,
+                opts.clone(),
+            )
+            .await;
             for e in &pass.errors {
                 tracing::warn!("cleanup: {e}");
             }
@@ -3036,6 +3109,7 @@ async fn handle(
             model,
             profile,
             clone,
+            folder,
             ..
         } => {
             let p = match profile.as_deref() {
@@ -3054,55 +3128,81 @@ async fn handle(
                     p.dir.display()
                 );
             }
-            let mut repos = cfg.all_repos();
             let state = state_dir(cfg);
-            if !repos.contains_key(repo) {
-                if let Some(project) = clone {
-                    let dir = super::clone::clone(&cfg.clone_root(), project).await?;
-                    super::clone::remember(&state, &dir)?;
-                    repos.insert(repo.clone(), dir.to_string_lossy().into_owned());
-                }
-            }
-            let dir = repos
-                .get(repo)
-                .ok_or_else(|| anyhow!("unknown repo {repo} on {}", cfg.machine))?;
-            if !Path::new(dir).is_dir() {
-                bail!("repo {repo} is not at {dir} on {}", cfg.machine);
-            }
-            // A repo the agent cloned because a session was asked for in it: Claude Code
-            // refuses an untrusted folder, and nobody is at this machine to accept the prompt.
-            // Trusted in the profile the session starts in, on the agent's own account (never
-            // synced as the owner's).
-            if super::clone::is_ours(&state, Path::new(dir)) {
-                let home = crate::config::home_dir().unwrap_or_default();
-                let file = super::trust::claude_json(&p.dir, &home);
-                let root = super::sync::main_root(Path::new(dir), None);
-                super::trust::grant(&file, &state, &p.id, &[root])?;
-            }
-            let dir = start_dir(Path::new(dir), subdir.as_deref()).ok_or_else(|| {
-                anyhow!(
-                    "no folder {repo}/{} on {}",
-                    subdir.as_deref().unwrap_or(""),
-                    cfg.machine
-                )
-            })?;
-            let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
-            // A repo new here (just cloned, say) gets the pool line beside its own status line
-            // before its first session starts.
-            if let Some(home) = crate::config::home_dir() {
-                let (prof, repo_dir) = (
-                    crate::claude_code::Profile::from_dir(&p.dir, &home),
-                    PathBuf::from(repos.get(repo).expect("checked above")),
-                );
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::claude_code::repo_statusline::refresh_dir(&prof, &home, &repo_dir)
+            let (dir, prompt) = if *folder {
+                // No project: a new folder of the session's own, trusted in its profile (as a
+                // clone is), cleaned up after the session is done with it.
+                let home = crate::config::home_dir().context("no home folder")?;
+                let root = cfg
+                    .cleanup
+                    .sessions_root_in(Some(&home))
+                    .context("[cleanup] sessions_root must be absolute or under ~/")?;
+                let (n, pid) = (name.clone(), p.id.clone());
+                let dir = tokio::task::spawn_blocking(move || {
+                    super::cleanup::folders::create(&root, &n, &pid, SystemTime::now())
                 })
-                .await;
-            }
+                .await
+                .context("folder creation panicked")??;
+                let file = super::trust::claude_json(&p.dir, &home);
+                super::trust::grant(&file, &state, &p.id, std::slice::from_ref(&dir))?;
+                let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
+                (dir, prompt)
+            } else {
+                let mut repos = cfg.all_repos();
+                if !repos.contains_key(repo) {
+                    if let Some(project) = clone {
+                        let dir = super::clone::clone(&cfg.clone_root(), project).await?;
+                        super::clone::remember(&state, &dir)?;
+                        repos.insert(repo.clone(), dir.to_string_lossy().into_owned());
+                    }
+                }
+                let dir = repos
+                    .get(repo)
+                    .ok_or_else(|| anyhow!("unknown repo {repo} on {}", cfg.machine))?;
+                if !Path::new(dir).is_dir() {
+                    bail!("repo {repo} is not at {dir} on {}", cfg.machine);
+                }
+                // A repo the agent cloned because a session was asked for in it: Claude Code
+                // refuses an untrusted folder, and nobody is at this machine to accept the prompt.
+                // Trusted in the profile the session starts in, on the agent's own account (never
+                // synced as the owner's).
+                if super::clone::is_ours(&state, Path::new(dir)) {
+                    let home = crate::config::home_dir().unwrap_or_default();
+                    let file = super::trust::claude_json(&p.dir, &home);
+                    let root = super::sync::main_root(Path::new(dir), None);
+                    super::trust::grant(&file, &state, &p.id, &[root])?;
+                }
+                let dir = start_dir(Path::new(dir), subdir.as_deref()).ok_or_else(|| {
+                    anyhow!(
+                        "no folder {repo}/{} on {}",
+                        subdir.as_deref().unwrap_or(""),
+                        cfg.machine
+                    )
+                })?;
+                let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
+                // A repo new here (just cloned, say) gets the pool line beside its own status line
+                // before its first session starts.
+                if let Some(home) = crate::config::home_dir() {
+                    let (prof, repo_dir) = (
+                        crate::claude_code::Profile::from_dir(&p.dir, &home),
+                        PathBuf::from(repos.get(repo).expect("checked above")),
+                    );
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::claude_code::repo_statusline::refresh_dir(&prof, &home, &repo_dir)
+                    })
+                    .await;
+                }
+                (dir, prompt)
+            };
             let d = p
                 .cli
                 .dispatch_with_model(&dir, name, &prompt, model.as_deref())
                 .await?;
+            if *folder {
+                if let Err(e) = super::cleanup::folders::set_session(&dir, &d.session_id) {
+                    tracing::warn!(folder = %dir.display(), "session folder marker: {e:#}");
+                }
+            }
             // Commands for it route here before a listing shows it.
             profiles.record(&d.session_id, &p.id);
             let session = d.session.map(|mut s| {
@@ -3125,6 +3225,13 @@ async fn handle(
         }
         Command::Remove { session_id } => {
             cli.remove_session(session_id).await?;
+            // Its no-project folder (if it had one) goes with the next pass.
+            if let Some(root) = cfg
+                .cleanup
+                .sessions_root_in(crate::config::home_dir().as_deref())
+            {
+                super::cleanup::folders::mark_removed(&root, session_id, crate::util::now_ms());
+            }
             Ok(done(session_id))
         }
         Command::Pin { session_id, pinned } => {
@@ -4390,6 +4497,7 @@ esac
                 client_ref: None,
                 profile: profile.map(Into::into),
                 clone: None,
+                folder: false,
             }
         }
 

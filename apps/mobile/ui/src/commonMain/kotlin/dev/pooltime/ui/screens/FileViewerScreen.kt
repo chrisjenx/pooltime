@@ -377,11 +377,15 @@ private fun OtherFile(
     }
 }
 
-private fun sizeOf(n: Int): String = when {
+/** A size for people: `512 bytes`, `12 KB`, `48.0 MB`, `1.5 GB`. */
+internal fun sizeOf(n: Long): String = when {
     n < 1024 -> "$n bytes"
     n < 1024 * 1024 -> "${n / 1024} KB"
-    else -> "${(n / 1024.0 / 1024.0 * 10).toInt() / 10.0} MB"
+    n < 1024L * 1024 * 1024 -> "${(n / 1024.0 / 1024.0 * 10).toInt() / 10.0} MB"
+    else -> "${(n / 1024.0 / 1024.0 / 1024.0 * 10).toInt() / 10.0} GB"
 }
+
+private fun sizeOf(n: Int): String = sizeOf(n.toLong())
 
 /** The full address shown before leaving a page whose scripts run. */
 const val LEAVE_URL = "leave-url"

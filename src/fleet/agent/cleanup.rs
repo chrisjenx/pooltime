@@ -1,7 +1,21 @@
 //! Resource reporting and the safe automatic cleanup: worktrees whose work is already on the
 //! remote, the build output (untracked, git-ignored `target/` and `build/` folders) of merged
-//! worktrees, and caches over their size cap (configured ones and the usual build caches).
-//! Nothing else is ever deleted.
+//! worktrees, caches over their size cap (configured ones and the usual build caches), and the
+//! folders of sessions with no project once they are done with them. Nothing else is ever
+//! deleted.
+//!
+//! Since Part 1 of the cleanup design (`docs/superpowers/specs/2026-12-19-fleet-cleanup-design.md`):
+//! every cleaner has a mode ([`registry`]), every deletion asks the shared fail-closed
+//! liveness check ([`live`]), unmerged worktrees go by removal tiers with backup refs first,
+//! a squash merge counts through `gh` ([`prs`]), session events queue a pass at once
+//! ([`events`]), and every pass is logged ([`log`]).
+
+pub mod events;
+pub mod folders;
+pub mod live;
+pub mod log;
+pub mod prs;
+pub mod registry;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -9,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::bail;
 
-use super::config::{CacheConfig, CleanupConfig};
+use super::config::{CacheConfig, CleanupConfig, CleanupMode};
 use super::resources::{dir_size, disk_usage, mem_total};
 use super::worktrees::{self, keep_reasons, removal_reason, Worktree};
 use crate::fleet::claude::ClaudeCli;
@@ -19,9 +33,8 @@ use crate::util::human_bytes;
 /// Removals kept for the report, newest first.
 pub const MAX_CLEANED: usize = 20;
 
-pub fn min_idle(policy: &CleanupConfig) -> Duration {
-    Duration::from_secs(policy.worktree_idle_hours.saturating_mul(3600))
-}
+/// Notes on sessions kept for the report ([`SessionInfo::cleaned`]).
+const MAX_NOTES: usize = 200;
 
 /// What the agent last learned about its worktrees and what it removed; read on every report.
 #[derive(Default)]
@@ -33,9 +46,75 @@ pub struct Tracker {
     scanned: bool,
     cleaned: VecDeque<Cleanup>,
     profile_commands: HashMap<String, Vec<crate::fleet::proto::CommandInfo>>,
+    /// Sessions' no-project folders and their sizes.
+    folder_sizes: HashMap<PathBuf, u64>,
+    sessions_root: Option<PathBuf>,
+    /// What cleanup did to a session's folder, by session id.
+    notes: VecDeque<(String, String)>,
+    events: events::Events,
+    pending: Vec<events::Event>,
 }
 
 impl Tracker {
+    /// Where no-project folders are, for [`Tracker::decorate`].
+    pub fn set_sessions_root(&mut self, root: Option<PathBuf>) {
+        self.sessions_root = root;
+    }
+
+    pub fn sessions_root(&self) -> Option<PathBuf> {
+        self.sessions_root.clone()
+    }
+
+    pub fn set_folder_sizes(&mut self, sizes: HashMap<PathBuf, u64>) {
+        self.folder_sizes = sizes;
+    }
+
+    pub fn folder_sizes(&self) -> HashMap<PathBuf, u64> {
+        self.folder_sizes.clone()
+    }
+
+    /// Remember what cleanup did for `session_id` (`worktree removed (PR #12 merged)`).
+    pub fn note(&mut self, session_id: &str, text: String) {
+        self.notes.retain(|(id, _)| id != session_id);
+        self.notes.push_front((session_id.to_owned(), text));
+        self.notes.truncate(MAX_NOTES);
+    }
+
+    /// Compare this listing with the last (see [`events::Events::observe`]); the events wait
+    /// for [`Tracker::take_events`].
+    pub fn observe(
+        &mut self,
+        sessions: &[SessionInfo],
+        complete: bool,
+        now: SystemTime,
+        settle: Duration,
+    ) {
+        let ev = self.events.observe(sessions, complete, now, settle);
+        self.pending.extend(ev);
+    }
+
+    pub fn take_events(&mut self) -> Vec<events::Event> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Fill in each session's no-project folder size and cleanup note.
+    pub fn decorate(&self, sessions: &mut [SessionInfo]) {
+        for s in sessions.iter_mut() {
+            if let Some(root) = &self.sessions_root {
+                let dir = [&s.cwd, &s.project_dir]
+                    .into_iter()
+                    .filter(|p| !p.is_empty())
+                    .find_map(|p| folders::folder_of(root, Path::new(p)));
+                if let Some(dir) = dir {
+                    s.folder_bytes = Some(self.folder_sizes.get(&dir).copied().unwrap_or(0));
+                }
+            }
+            if let Some((_, n)) = self.notes.iter().find(|(id, _)| *id == s.session_id) {
+                s.cleaned = Some(n.clone());
+            }
+        }
+    }
+
     pub fn set_share(&mut self, s: crate::fleet::proto::ShareStatus) {
         self.share = Some(s);
     }
@@ -92,7 +171,7 @@ impl Tracker {
     ) -> Resources {
         let disk = crate::config::home_dir().and_then(|h| disk_usage(&h));
         let cwds = session_cwds(sessions);
-        let min_idle = min_idle(policy);
+        let limits = policy.limits();
         let worktrees: Vec<WorktreeInfo> = self
             .worktrees
             .iter()
@@ -109,7 +188,7 @@ impl Tracker {
                     unpushed: w.unpushed,
                     in_use,
                     idle_secs: idle.map(|d| d.as_secs()),
-                    removable: keep_reasons(w, in_use, idle, min_idle).is_empty(),
+                    removable: keep_reasons(w, in_use, idle, &limits).is_empty(),
                 }
             })
             .collect();
@@ -165,7 +244,29 @@ pub fn scan(repos: &BTreeMap<String, String>) -> Vec<Worktree> {
 /// Working directories of this user's running processes. An error means they could not be
 /// listed, so nothing may be treated as unused.
 pub fn process_cwds() -> anyhow::Result<Vec<PathBuf>> {
-    platform_process_cwds()
+    let cwds = platform_process_cwds()?;
+    let own = std::env::current_dir()?;
+    if !probe_ok(&cwds, &own) {
+        bail!(
+            "the process list doesn't show this agent's own working directory {}: it can't be trusted",
+            own.display()
+        );
+    }
+    Ok(cwds)
+}
+
+/// The probe works: it lists `own`, the agent's own working directory (as given or resolved).
+/// A listing that misses it may miss anything.
+pub fn probe_ok(cwds: &[PathBuf], own: &Path) -> bool {
+    let canon = own.canonicalize().ok();
+    cwds.iter().any(|c| {
+        c == own
+            || canon.as_deref() == Some(c.as_path())
+            || c.canonicalize()
+                .ok()
+                .zip(canon.as_ref())
+                .is_some_and(|(a, b)| &a == b)
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -218,6 +319,10 @@ pub struct Verdict {
     /// Empty when the policy removes it.
     pub keep: Vec<String>,
     pub bytes: Option<u64>,
+    /// The worktree cleaner is in report mode: it would have gone, but stays.
+    pub report_only: bool,
+    /// The backup ref written before it went.
+    pub backup: Option<String>,
 }
 
 /// A cache entry over the cap (removed, or would be on a dry run).
@@ -244,6 +349,10 @@ pub struct PassReport {
     /// Removals actually made (none on a dry run).
     pub removed: Vec<Cleanup>,
     pub errors: Vec<String>,
+    /// Every target and what was done with it, for the cleanup log.
+    pub decisions: Vec<log::Decision>,
+    /// What cleanup did for a session (session id, note), from an event pass.
+    pub notes: Vec<(String, String)>,
 }
 
 /// What runs on the machine right now, asked again just before something is deleted.
@@ -252,6 +361,12 @@ pub trait Live {
     fn cwds(&self) -> Option<Vec<PathBuf>>;
     /// Command lines of the running processes; `None` when unknown.
     fn commands(&self) -> Option<Vec<String>>;
+    /// Everything the shared liveness check reads, sampled now ([`live::Snapshot`]).
+    fn snapshot(&self) -> live::Snapshot;
+    /// The same for the last look just before a delete: nothing reused from earlier samples.
+    fn last_look(&self) -> live::Snapshot {
+        self.snapshot()
+    }
 }
 
 /// Nothing known: deletes that need a fresh look are skipped.
@@ -263,6 +378,9 @@ impl Live for Unknown {
     }
     fn commands(&self) -> Option<Vec<String>> {
         None
+    }
+    fn snapshot(&self) -> live::Snapshot {
+        live::Snapshot::default()
     }
 }
 
@@ -374,18 +492,7 @@ fn clean_build_output(
     }
 }
 
-/// `cmd` names `path` (or something inside it) as a whole path, not a prefix of another name.
-fn mentions(cmd: &str, path: &Path) -> bool {
-    let p = path.to_string_lossy();
-    let p = p.trim_end_matches('/');
-    !p.is_empty()
-        && cmd.match_indices(p).any(|(i, _)| {
-            matches!(
-                cmd[i + p.len()..].chars().next(),
-                None | Some('/' | ' ' | '"' | '\'' | ':' | '=')
-            )
-        })
-}
+use live::mentions;
 
 /// Delete `dir` without following symlinks, counting the disk space its files held. The whole
 /// tree is walked first: a `.git` anywhere in it (a checkout someone keeps there) refuses the
@@ -428,6 +535,23 @@ fn remove_counting(dir: &Path) -> std::io::Result<u64> {
     Ok(freed)
 }
 
+/// What a pass needs besides the repos and the policy.
+pub struct Extras<'a> {
+    /// Merged pull requests by branch (squash merges); [`prs::NoPrs`] for git ancestry only.
+    pub prs: &'a dyn prs::PrLookup,
+    /// Where no-project folders are; `None` skips their cleaner.
+    pub sessions_root: Option<PathBuf>,
+}
+
+impl Default for Extras<'_> {
+    fn default() -> Self {
+        Extras {
+            prs: &prs::NoPrs,
+            sessions_root: None,
+        }
+    }
+}
+
 /// Scan, judge and (unless `dry_run`) remove. `cwds` are the working directories of running
 /// sessions and processes; `None` (unknown) keeps every worktree. `home` expands `~/` in cache
 /// paths and locates the built-in caches. `live` is asked again just before build output goes
@@ -443,62 +567,283 @@ pub fn run_pass(
     home: Option<&Path>,
     live: &dyn Live,
 ) -> PassReport {
+    run_pass_with(
+        repos,
+        policy,
+        cwds,
+        known_sizes,
+        dry_run,
+        now,
+        home,
+        live,
+        &Extras::default(),
+    )
+}
+
+/// Ask `prs` whether a merged pull request's head is exactly the worktree's HEAD (a branch that
+/// isn't the default one, with a HEAD git doesn't already find merged).
+fn fill_merged_pr(wt: &mut Worktree, prs: &dyn prs::PrLookup) {
+    let (Some(branch), Some(head)) = (wt.branch.as_deref(), wt.head.as_deref()) else {
+        return;
+    };
+    if wt.in_default || wt.dirty || wt.default_branch.as_deref() == Some(branch) {
+        return;
+    }
+    if let Some(n) = prs
+        .merged(&wt.repo_path, branch)
+        .and_then(|list| prs::merged_at_head(&list, head))
+    {
+        wt.merged_pr = Some(n);
+        wt.merged = true;
+    }
+}
+
+/// Another listed worktree lies inside `wt` (made from inside it): it goes first.
+fn holds_worktree(wt: &Worktree, all: &[PathBuf]) -> bool {
+    all.iter().any(|p| p != &wt.path && p.starts_with(&wt.path))
+}
+
+fn decision(
+    cleaner: &str,
+    target: &Path,
+    bytes: Option<u64>,
+    action: log::Action,
+    why: Vec<String>,
+) -> log::Decision {
+    log::Decision {
+        at: crate::util::now_ms(),
+        cleaner: cleaner.into(),
+        target: target.to_string_lossy().into_owned(),
+        bytes,
+        action,
+        why,
+    }
+}
+
+/// [`run_pass`] with merge lookups and the no-project folder cleaner. Every cleaner runs as
+/// `[cleanup] mode`, `off` and `report_only` say.
+#[allow(clippy::too_many_arguments)]
+pub fn run_pass_with(
+    repos: &BTreeMap<String, String>,
+    policy: &CleanupConfig,
+    cwds: Option<&[PathBuf]>,
+    known_sizes: &HashMap<PathBuf, u64>,
+    dry_run: bool,
+    now: SystemTime,
+    home: Option<&Path>,
+    live: &dyn Live,
+    extras: &Extras<'_>,
+) -> PassReport {
     let mut report = PassReport::default();
-    let min_idle = min_idle(policy);
-    for wt in scan(repos) {
-        let idle = wt.idle(now);
-        let in_use = cwds.is_none_or(|c| wt.contains_any(c));
-        let mut keep = keep_reasons(&wt, in_use, idle, min_idle);
-        if cwds.is_none() {
-            keep.retain(|r| r != "in use");
-            keep.push("running processes unknown".to_owned());
-        }
-        // A dry run is someone reading the list: every size, kept worktrees' too.
-        let bytes = if keep.is_empty() || dry_run {
-            Some(
-                known_sizes
-                    .get(&wt.path)
-                    .copied()
-                    .unwrap_or_else(|| dir_size(&wt.path)),
-            )
-        } else {
-            known_sizes.get(&wt.path).copied()
-        };
-        if keep.is_empty() && !dry_run {
-            match remove_worktree(&wt, live, min_idle) {
-                Ok(()) => {
-                    let c = Cleanup {
-                        at: crate::util::now_ms(),
-                        path: wt.path.to_string_lossy().into_owned(),
-                        bytes: bytes.unwrap_or(0),
-                        reason: removal_reason(idle),
-                    };
-                    tracing::info!(
-                        path = %c.path,
-                        bytes = c.bytes,
-                        reason = %c.reason,
-                        "removed worktree"
-                    );
-                    report.removed.push(c);
-                }
-                Err(e) => {
-                    keep.push(format!("removal failed: {e:#}"));
-                    report.errors.push(format!("{}: {e:#}", wt.path.display()));
+    let limits = policy.limits();
+    let wt_mode = policy.mode_of("worktrees");
+    let build_mode = policy.mode_of("build-output");
+    let cache_mode = policy.mode_of("caches");
+    let snap = live.snapshot();
+    if wt_mode != CleanupMode::Off || build_mode != CleanupMode::Off {
+        let mut wts = scan(repos);
+        // A worktree made from inside another goes first.
+        wts.sort_by_key(|w| std::cmp::Reverse(w.path.components().count()));
+        let all: Vec<PathBuf> = wts.iter().map(|w| w.path.clone()).collect();
+        for mut wt in wts {
+            fill_merged_pr(&mut wt, extras.prs);
+            let idle = wt.idle(now);
+            let in_use = cwds.is_none_or(|c| wt.contains_any(c));
+            let mut keep = keep_reasons(&wt, in_use, idle, &limits);
+            if cwds.is_none() {
+                keep.retain(|r| r != "in use");
+                keep.push("running processes unknown".to_owned());
+            }
+            if holds_worktree(&wt, &all) {
+                keep.push("holds another worktree".to_owned());
+            }
+            if keep.is_empty() {
+                if let Some(why) = snap.why_live(&wt.path, None, now) {
+                    keep.push(why);
                 }
             }
+            let report_only = wt_mode != CleanupMode::On;
+            // A dry run is someone reading the list: every size, kept worktrees' too.
+            let bytes = if keep.is_empty() || dry_run {
+                Some(
+                    known_sizes
+                        .get(&wt.path)
+                        .copied()
+                        .unwrap_or_else(|| dir_size(&wt.path)),
+                )
+            } else {
+                known_sizes.get(&wt.path).copied()
+            };
+            let mut backup = None;
+            if keep.is_empty() && !dry_run && !report_only {
+                match remove_worktree(&wt, live, &limits, None) {
+                    Ok(done) => {
+                        let reason = removal_reason(&wt, idle);
+                        if let Some(r) = &done.backup {
+                            report.decisions.push(decision(
+                                "worktrees",
+                                &wt.path,
+                                None,
+                                log::Action::BackedUp,
+                                vec![r.clone()],
+                            ));
+                        }
+                        if done.unlocked {
+                            report.decisions.push(decision(
+                                "worktrees",
+                                &wt.path,
+                                None,
+                                log::Action::Unlocked,
+                                vec!["its lock's process is gone".into()],
+                            ));
+                        }
+                        report.decisions.push(decision(
+                            "worktrees",
+                            &wt.path,
+                            bytes,
+                            log::Action::Removed,
+                            vec![reason.clone()],
+                        ));
+                        let c = Cleanup {
+                            at: crate::util::now_ms(),
+                            path: wt.path.to_string_lossy().into_owned(),
+                            bytes: bytes.unwrap_or(0),
+                            reason: match &done.backup {
+                                Some(r) => format!("{reason}; commits kept in {r}"),
+                                None => reason,
+                            },
+                        };
+                        tracing::info!(
+                            path = %c.path,
+                            bytes = c.bytes,
+                            reason = %c.reason,
+                            "removed worktree"
+                        );
+                        report.removed.push(c);
+                        backup = done.backup;
+                    }
+                    Err(e) => {
+                        report.decisions.push(decision(
+                            "worktrees",
+                            &wt.path,
+                            bytes,
+                            log::Action::Failed,
+                            vec![format!("{e:#}")],
+                        ));
+                        keep.push(format!("removal failed: {e:#}"));
+                        report.errors.push(format!("{}: {e:#}", wt.path.display()));
+                    }
+                }
+            } else if wt_mode != CleanupMode::Off {
+                let (action, why) = if keep.is_empty() {
+                    (log::Action::WouldRemove, vec![removal_reason(&wt, idle)])
+                } else {
+                    (log::Action::Kept, keep.clone())
+                };
+                report
+                    .decisions
+                    .push(decision("worktrees", &wt.path, bytes, action, why));
+            }
+            // A worktree that stays (for now) loses its build output once its work has landed
+            // and it sits idle, clean and unused. One about to be removed takes its build
+            // output along.
+            let stays = !keep.is_empty() || report_only;
+            if policy.build_output && build_mode != CleanupMode::Off && stays {
+                let dry = dry_run || build_mode == CleanupMode::Report;
+                clean_build_output(&wt, cwds, live, dry, now, &mut report);
+            }
+            if wt_mode != CleanupMode::Off {
+                report.worktrees.push(Verdict {
+                    worktree: wt,
+                    idle,
+                    keep,
+                    bytes,
+                    report_only: report_only && !dry_run,
+                    backup,
+                });
+            }
         }
-        // A worktree that stays (for now) loses its build output once its work has landed and
-        // it sits idle, clean and unused. One about to be removed takes its build output along.
-        if policy.build_output && !keep.is_empty() {
-            clean_build_output(&wt, cwds, live, dry_run, now, &mut report);
+    }
+    if cache_mode != CleanupMode::Off {
+        let dry = dry_run || cache_mode == CleanupMode::Report;
+        trim_caches(policy, home, dry, live, &mut report);
+    }
+    if let Some(root) = &extras.sessions_root {
+        let cleaner = folders::SessionFolders {
+            root: root.clone(),
+            finished: Duration::from_secs(policy.folder_finished_days.saturating_mul(86_400)),
+            trash: Duration::from_secs(policy.folder_trash_days.saturating_mul(86_400)),
+            quiet: Duration::from_secs(policy.merged_settle_minutes.saturating_mul(60)),
+        };
+        let fresh = || live.last_look();
+        let cx = registry::Pass {
+            now,
+            dry_run,
+            tier: registry::Tier::Normal,
+            snapshot: &snap,
+            fresh: &fresh,
+        };
+        for d in registry::run(&cleaner, &cx, policy.mode_of(cleaner_id(&cleaner))) {
+            if matches!(d.action, log::Action::Trashed | log::Action::Removed) {
+                report.removed.push(Cleanup {
+                    at: d.at,
+                    path: d.target.clone(),
+                    bytes: d.bytes.unwrap_or(0),
+                    reason: d.why.join(", "),
+                });
+            }
+            if d.action == log::Action::Failed {
+                report
+                    .errors
+                    .push(format!("{}: {}", d.target, d.why.join(", ")));
+            }
+            report.decisions.push(d);
         }
-        report.worktrees.push(Verdict {
-            worktree: wt,
-            idle,
-            keep,
-            bytes,
+    }
+    // Build output and cache entries, as their own decisions.
+    let removed: std::collections::HashSet<&str> =
+        report.removed.iter().map(|c| c.path.as_str()).collect();
+    let mut more = Vec::new();
+    for (cleaner, c) in report.builds.iter().map(|c| ("build-output", c)).chain(
+        report
+            .caches
+            .iter()
+            .flat_map(|r| r.removals.iter().map(|c| ("caches", c))),
+    ) {
+        let action = if removed.contains(c.path.as_str()) {
+            log::Action::Removed
+        } else {
+            log::Action::WouldRemove
+        };
+        more.push(log::Decision {
+            at: c.at,
+            cleaner: cleaner.into(),
+            target: c.path.clone(),
+            bytes: Some(c.bytes),
+            action,
+            why: vec![c.reason.clone()],
         });
     }
+    report.decisions.extend(more);
+    report
+}
+
+fn cleaner_id(c: &dyn registry::Cleaner) -> &'static str {
+    c.id()
+}
+
+fn folders_id() -> &'static str {
+    "session-folders"
+}
+
+/// Trim every effective cache over its cap.
+fn trim_caches(
+    policy: &CleanupConfig,
+    home: Option<&Path>,
+    dry_run: bool,
+    live: &dyn Live,
+    report: &mut PassReport,
+) {
     for (cache, builtin) in effective_caches(policy, home) {
         if builtin && !expand(&cache.path, home).is_dir() {
             continue;
@@ -533,6 +878,131 @@ pub fn run_pass(
             Err(e) => report
                 .errors
                 .push(format!("cache {}: {e:#}", cache.path.display())),
+        }
+    }
+}
+
+/// A pass for session events ([`events::Event`]): the worktree each event's session worked in
+/// goes at once (no idle wait) when its work is merged (in the default branch, a merged pull
+/// request at its HEAD, or its upstream deleted with nothing unpushed), it is clean, and nothing
+/// uses it; the event's own session counts only while active, pinned, or its transcript was
+/// written within the settle time. Anything else waits for the scheduled pass. Blocking.
+pub fn run_event_pass(
+    repos: &BTreeMap<String, String>,
+    policy: &CleanupConfig,
+    evs: &[events::Event],
+    live: &dyn Live,
+    prs: &dyn prs::PrLookup,
+    dry_run: bool,
+) -> PassReport {
+    let mut report = PassReport::default();
+    let mode = policy.mode_of("worktrees");
+    if mode == CleanupMode::Off || evs.is_empty() {
+        return report;
+    }
+    let now = SystemTime::now();
+    let settle = Duration::from_secs(policy.merged_settle_minutes.saturating_mul(60));
+    let snap = live.snapshot();
+    let wts = scan(repos);
+    let all: Vec<PathBuf> = wts.iter().map(|w| w.path.clone()).collect();
+    let no_wait = worktrees::Limits::all(Duration::ZERO);
+    let mut done: Vec<PathBuf> = Vec::new();
+    for ev in evs {
+        let Some(wt) = wts
+            .iter()
+            .find(|w| w.contains_any(std::slice::from_ref(&ev.cwd)))
+        else {
+            continue;
+        };
+        if done.contains(&wt.path) {
+            continue;
+        }
+        done.push(wt.path.clone());
+        let mut wt = wt.clone();
+        fill_merged_pr(&mut wt, prs);
+        let owner = live::Owner {
+            session_id: ev.session_id.clone(),
+            quiet: settle,
+        };
+        let idle = wt.idle(now);
+        let mut keep = keep_reasons(&wt, false, idle, &no_wait);
+        if !matches!(
+            worktrees::tier(&wt),
+            Some(worktrees::Tier::Merged | worktrees::Tier::UpstreamGone)
+        ) {
+            keep.push("not merged: waits for its idle limit".into());
+        }
+        if holds_worktree(&wt, &all) {
+            keep.push("holds another worktree".into());
+        }
+        if keep.is_empty() {
+            if let Some(why) = snap.why_live(&wt.path, Some(&owner), now) {
+                keep.push(why);
+            }
+        }
+        let size = dir_size(&wt.path);
+        let bytes = Some(size);
+        if !keep.is_empty() {
+            report.decisions.push(decision(
+                "worktrees",
+                &wt.path,
+                bytes,
+                log::Action::Kept,
+                keep,
+            ));
+            continue;
+        }
+        let pr = ev.pr.or(wt.merged_pr);
+        let why = format!(
+            "{} ({}), clean",
+            match pr {
+                Some(n) => format!("PR #{n} merged"),
+                None => "merged".to_owned(),
+            },
+            ev.cause.as_str()
+        );
+        if dry_run || mode == CleanupMode::Report {
+            report.decisions.push(decision(
+                "worktrees",
+                &wt.path,
+                bytes,
+                log::Action::WouldRemove,
+                vec![why],
+            ));
+            continue;
+        }
+        match remove_worktree(&wt, live, &no_wait, Some(&owner)) {
+            Ok(_) => {
+                tracing::info!(path = %wt.path.display(), why = %why, "removed worktree on a session event");
+                report.decisions.push(decision(
+                    "worktrees",
+                    &wt.path,
+                    bytes,
+                    log::Action::Removed,
+                    vec![why.clone()],
+                ));
+                report.removed.push(Cleanup {
+                    at: crate::util::now_ms(),
+                    path: wt.path.to_string_lossy().into_owned(),
+                    bytes: size,
+                    reason: why,
+                });
+                let note = match pr {
+                    Some(n) => format!("worktree removed (PR #{n} merged)"),
+                    None => "worktree removed (merged)".to_owned(),
+                };
+                report.notes.push((ev.session_id.clone(), note));
+            }
+            Err(e) => {
+                report.decisions.push(decision(
+                    "worktrees",
+                    &wt.path,
+                    bytes,
+                    log::Action::Failed,
+                    vec![format!("{e:#}")],
+                ));
+                report.errors.push(format!("{}: {e:#}", wt.path.display()));
+            }
         }
     }
     report
@@ -684,47 +1154,125 @@ pub fn builtin_caches(home: Option<&Path>) -> Vec<CacheConfig> {
     out
 }
 
-/// Judge the worktree again from fresh git state just before removing it.
-fn remove_worktree(wt: &Worktree, live: &dyn Live, min_idle: Duration) -> anyhow::Result<()> {
-    let Some(cwds) = live.cwds() else {
-        bail!("running processes unknown at a last check");
+/// Judge the worktree again from fresh git state, and the machine as it is now, just before
+/// removing it. `owner` is the session an event pass removes it for (see [`live::Owner`]); a
+/// scheduled pass has none and every session counts.
+fn remove_worktree(
+    wt: &Worktree,
+    live: &dyn Live,
+    limits: &worktrees::Limits,
+    owner: Option<&live::Owner>,
+) -> anyhow::Result<worktrees::Removal> {
+    let in_use = match owner {
+        // The snapshot below judges the sessions, the owner discounted.
+        Some(_) => false,
+        None => {
+            let Some(cwds) = live.cwds() else {
+                bail!("running processes unknown at a last check");
+            };
+            wt.contains_any(&cwds)
+        }
     };
-    let cwds = cwds.as_slice();
-    let Some(now) = worktrees::recheck(wt) else {
+    let Some(mut now) = worktrees::recheck(wt) else {
         bail!("it changed or vanished before removal");
     };
-    let keep = keep_reasons(
-        &now,
-        now.contains_any(cwds),
-        now.idle(SystemTime::now()),
-        min_idle,
-    );
+    if now.head == wt.head && wt.merged_pr.is_some() {
+        now.merged_pr = wt.merged_pr;
+        now.merged = true;
+    }
+    let at = SystemTime::now();
+    let mut keep = keep_reasons(&now, in_use, now.idle(at), limits);
+    if let Some(why) = live.last_look().why_live(&now.path, owner, at) {
+        keep.push(why);
+    }
     if !keep.is_empty() {
         bail!("kept after a last check: {}", keep.join(", "));
     }
     worktrees::remove(&now)
 }
 
+/// How long a transcript scan is reused within a pass.
+const TRANSCRIPT_TTL: Duration = Duration::from_secs(120);
+
 /// The machine as it is now: sessions of every profile plus process working directories, and
 /// process command lines. Called on a blocking thread.
 struct Fresh {
     clis: Vec<ClaudeCli>,
     rt: tokio::runtime::Handle,
+    transcripts: std::sync::Mutex<Option<(std::time::Instant, Vec<live::TranscriptHit>)>>,
+}
+
+impl Fresh {
+    fn new(clis: &[ClaudeCli]) -> Self {
+        Fresh {
+            clis: clis.to_vec(),
+            rt: tokio::runtime::Handle::current(),
+            transcripts: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn sessions(&self) -> Option<Vec<SessionInfo>> {
+        let mut all = Vec::new();
+        for cli in &self.clis {
+            all.extend(self.rt.block_on(cli.list()).ok()?);
+        }
+        Some(all)
+    }
+
+    /// The transcripts written in the activity window: a scan up to [`TRANSCRIPT_TTL`] old,
+    /// unless `rescan`.
+    fn transcripts(&self, rescan: bool) -> Option<Vec<live::TranscriptHit>> {
+        let mut cached = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, hits)) = cached.as_ref() {
+            if !rescan && at.elapsed() < TRANSCRIPT_TTL {
+                return Some(hits.clone());
+            }
+        }
+        let dirs: Vec<PathBuf> = self.clis.iter().map(|c| c.resolved_config_dir()).collect();
+        let hits = live::scan_transcripts(&dirs, SystemTime::now(), live::ACTIVITY_WINDOW)?;
+        *cached = Some((std::time::Instant::now(), hits.clone()));
+        Some(hits)
+    }
 }
 
 impl Live for Fresh {
     fn cwds(&self) -> Option<Vec<PathBuf>> {
         let mut cwds = process_cwds().ok()?;
-        for cli in &self.clis {
-            let sessions = self.rt.block_on(cli.list()).ok()?;
-            cwds.extend(session_cwds(&sessions));
-        }
+        cwds.extend(session_cwds(&self.sessions()?));
         Some(cwds)
     }
 
     fn commands(&self) -> Option<Vec<String>> {
         process_commands().ok()
     }
+
+    fn snapshot(&self) -> live::Snapshot {
+        self.sample(false)
+    }
+
+    fn last_look(&self) -> live::Snapshot {
+        self.sample(true)
+    }
+}
+
+impl Fresh {
+    fn sample(&self, rescan: bool) -> live::Snapshot {
+        live::Snapshot {
+            processes: process_cwds().ok(),
+            commands: process_commands().ok(),
+            sessions: self.sessions(),
+            transcripts: self.transcripts(rescan),
+        }
+    }
+}
+
+/// What [`run_once`] needs besides the repos and the policy.
+#[derive(Clone, Default)]
+pub struct Options {
+    pub prs: Option<std::sync::Arc<dyn prs::PrLookup>>,
+    pub sessions_root: Option<PathBuf>,
+    /// Where the cleanup log is written (never on a dry run).
+    pub log: Option<PathBuf>,
 }
 
 /// Run a pass now: lists sessions (of every profile in `clis`; any listing failing keeps every
@@ -735,6 +1283,7 @@ pub async fn run_once(
     clis: &[ClaudeCli],
     known_sizes: HashMap<PathBuf, u64>,
     dry_run: bool,
+    opts: Options,
 ) -> PassReport {
     let mut sessions: anyhow::Result<Vec<SessionInfo>> = Ok(Vec::new());
     for cli in clis {
@@ -763,12 +1312,14 @@ pub async fn run_once(
             None
         }
     };
-    let live = Fresh {
-        clis: clis.to_vec(),
-        rt: tokio::runtime::Handle::current(),
-    };
+    let live = Fresh::new(clis);
     tokio::task::spawn_blocking(move || {
-        run_pass(
+        let no = prs::NoPrs;
+        let extras = Extras {
+            prs: opts.prs.as_deref().unwrap_or(&no),
+            sessions_root: opts.sessions_root.clone(),
+        };
+        let report = run_pass_with(
             &repos,
             &policy,
             cwds.as_deref(),
@@ -777,13 +1328,77 @@ pub async fn run_once(
             SystemTime::now(),
             crate::config::home_dir().as_deref(),
             &live,
-        )
+            &extras,
+        );
+        if let (Some(path), false) = (&opts.log, dry_run) {
+            write_log(path, &report, None);
+        }
+        report
     })
     .await
     .unwrap_or_else(|e| PassReport {
         errors: vec![format!("cleanup pass panicked: {e}")],
         ..Default::default()
     })
+}
+
+/// Run an event pass now ([`run_event_pass`]) off the async threads, and log it.
+pub async fn run_events(
+    repos: BTreeMap<String, String>,
+    policy: CleanupConfig,
+    clis: &[ClaudeCli],
+    evs: Vec<events::Event>,
+    opts: Options,
+) -> PassReport {
+    let live = Fresh::new(clis);
+    tokio::task::spawn_blocking(move || {
+        let no = prs::NoPrs;
+        let report = run_event_pass(
+            &repos,
+            &policy,
+            &evs,
+            &live,
+            opts.prs.as_deref().unwrap_or(&no),
+            false,
+        );
+        if let Some(path) = &opts.log {
+            let cause = evs.first().map(|e| e.cause.as_str());
+            if !report.decisions.is_empty() {
+                write_log(path, &report, cause);
+            }
+        }
+        report
+    })
+    .await
+    .unwrap_or_else(|e| PassReport {
+        errors: vec![format!("cleanup event pass panicked: {e}")],
+        ..Default::default()
+    })
+}
+
+/// Append a pass to the cleanup log; a failure is only logged.
+fn write_log(path: &Path, report: &PassReport, event: Option<&str>) {
+    let now = crate::util::now_ms();
+    let mut decisions = report.decisions.clone();
+    for e in &report.errors {
+        if !decisions
+            .iter()
+            .any(|d| d.action == log::Action::Failed && e.starts_with(&d.target))
+        {
+            decisions.push(log::Decision {
+                at: now,
+                cleaner: "cleanup".into(),
+                target: String::new(),
+                bytes: None,
+                action: log::Action::Failed,
+                why: vec![e.clone()],
+            });
+        }
+    }
+    let summary = log::PassSummary::of(now, false, event, &decisions);
+    if let Err(e) = log::Log::append(path, &decisions, summary, now) {
+        tracing::warn!("cleanup log {}: {e}", path.display());
+    }
 }
 
 /// `~/x` against the home directory.
@@ -1037,7 +1652,15 @@ pub fn trim_cache(
 /// Human-readable lines for `pooltime agent cleanup`.
 pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
     let mut lines = Vec::new();
-    let verb = if dry_run { "would remove" } else { "removed" };
+    let removed: std::collections::HashSet<&str> =
+        report.removed.iter().map(|c| c.path.as_str()).collect();
+    let verb_of = |path: &str| {
+        if !dry_run && removed.contains(path) {
+            "removed"
+        } else {
+            "would remove"
+        }
+    };
     for v in &report.worktrees {
         let w = &v.worktree;
         let size = v
@@ -1046,11 +1669,19 @@ pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
             .unwrap_or_else(|| "?".into());
         let branch = w.branch.as_deref().unwrap_or("(detached)");
         if v.keep.is_empty() {
+            let path = w.path.to_string_lossy();
+            let backup = v
+                .backup
+                .as_deref()
+                .map(|r| format!(" (commits kept in {r})"))
+                .unwrap_or_default();
+            let report_only = if v.report_only { " [report mode]" } else { "" };
             lines.push(format!(
-                "{verb}  {}  [{} {branch}, {size}]: {}",
+                "{}  {}  [{} {branch}, {size}]: {}{backup}{report_only}",
+                verb_of(&path),
                 w.path.display(),
                 w.repo,
-                removal_reason(v.idle)
+                removal_reason(w, v.idle)
             ));
         } else {
             lines.push(format!(
@@ -1063,7 +1694,8 @@ pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
     }
     for b in &report.builds {
         lines.push(format!(
-            "{verb}  {}  [{}]: {}",
+            "{}  {}  [{}]: {}",
+            verb_of(&b.path),
             b.path,
             human_bytes(b.bytes, false),
             b.reason
@@ -1078,12 +1710,35 @@ pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
         ));
         for r in &c.removals {
             lines.push(format!(
-                "{verb}  {}  [{}]: {}",
+                "{}  {}  [{}]: {}",
+                verb_of(&r.path),
                 r.path,
                 human_bytes(r.bytes, false),
                 r.reason
             ));
         }
+    }
+    for d in report
+        .decisions
+        .iter()
+        .filter(|d| d.cleaner == folders_id())
+    {
+        let size = d
+            .bytes
+            .map(|b| human_bytes(b, false))
+            .unwrap_or_else(|| "?".into());
+        let verb = match d.action {
+            log::Action::Kept => "keep         ",
+            log::Action::Trashed => "trashed      ",
+            log::Action::Removed => "removed      ",
+            log::Action::Failed => "failed       ",
+            _ => "would remove ",
+        };
+        lines.push(format!(
+            "{verb} {}  [no-project folder, {size}]: {}",
+            d.target,
+            d.why.join(", ")
+        ));
     }
     for s in &report.skipped {
         lines.push(format!("skipped {s}"));
@@ -1129,6 +1784,15 @@ mod tests {
         fn cwds(&self) -> Option<Vec<PathBuf>> {
             Some(Vec::new())
         }
+        fn snapshot(&self) -> live::Snapshot {
+            // Only the caches look at the command lines here.
+            live::Snapshot {
+                processes: Some(vec![]),
+                commands: Some(vec![]),
+                sessions: Some(vec![]),
+                transcripts: Some(vec![]),
+            }
+        }
         fn commands(&self) -> Option<Vec<String>> {
             match self.quiet.get() {
                 0 => Some(vec![self.cmd.clone()]),
@@ -1146,6 +1810,14 @@ mod tests {
         }
         fn commands(&self) -> Option<Vec<String>> {
             self.1.clone()
+        }
+        fn snapshot(&self) -> live::Snapshot {
+            live::Snapshot {
+                processes: self.0.clone(),
+                commands: self.1.clone(),
+                sessions: Some(vec![]),
+                transcripts: Some(vec![]),
+            }
         }
     }
 
@@ -1293,9 +1965,10 @@ mod tests {
         assert!(squashed.keep.is_empty(), "{:?}", squashed.keep);
 
         assert_eq!(by_name(&f, &pass, "dirty").keep, ["uncommitted changes"]);
+        // Commits only on its local branch: kept for 30 days (then a backup ref keeps them).
         assert_eq!(
             by_name(&f, &pass, "unpushed").keep,
-            ["unpushed commits", "not merged"]
+            ["idle 3d (< 30d, local commits only)"]
         );
         assert_eq!(by_name(&f, &pass, "busy").keep, ["in use"]);
         let fresh = &by_name(&f, &pass, "fresh").keep;
@@ -2128,5 +2801,546 @@ mod tests {
         );
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         assert!(!cache.join("old.crate").exists() && cache.join("new.crate").exists());
+    }
+
+    // Part 1: removal tiers, merge detection, modes, events.
+
+    /// Merged pull requests a test says there are, by branch.
+    struct FakePrs(HashMap<String, Vec<prs::MergedPr>>);
+
+    impl prs::PrLookup for FakePrs {
+        fn merged(&self, _: &Path, branch: &str) -> Option<Vec<prs::MergedPr>> {
+            Some(self.0.get(branch).cloned().unwrap_or_default())
+        }
+    }
+
+    fn head(dir: &Path) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// A repo with a remote and one worktree per name, each with a commit of its own.
+    fn tier_fixture(names: &[&'static str]) -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let remote = root.join("remote.git");
+        sh_git(&root, &["init", "-q", "--bare", "remote.git"]);
+        sh_git(&root, &["clone", "-q", remote.to_str().unwrap(), "app"]);
+        let repo = root.join("app");
+        commit(&repo, "base");
+        sh_git(&repo, &["push", "-q", "-u", "origin", "main"]);
+        let mut wt = BTreeMap::new();
+        for name in names {
+            let p = root.join(format!("wt-{name}"));
+            sh_git(
+                &repo,
+                &["worktree", "add", "-q", "-b", name, p.to_str().unwrap()],
+            );
+            commit(&p, name);
+            wt.insert(*name, p);
+        }
+        Fixture {
+            _tmp: tmp,
+            repo,
+            wt,
+        }
+    }
+
+    fn pass_with_prs(f: &Fixture, policy: &CleanupConfig, prs: &dyn prs::PrLookup) -> PassReport {
+        run_pass_with(
+            &f.repos(),
+            policy,
+            Some(&[]),
+            &HashMap::new(),
+            false,
+            SystemTime::now(),
+            None,
+            &nobody(),
+            &Extras {
+                prs,
+                sessions_root: None,
+            },
+        )
+    }
+
+    #[test]
+    fn a_squash_merged_branch_goes_only_when_the_pr_head_is_its_head() {
+        let f = tier_fixture(&["squashed", "reused"]);
+        for p in f.wt.values() {
+            sh_git(p, &["push", "-q", "-u", "origin", "HEAD"]);
+            age(p, 2 * DAY);
+        }
+        // `squashed` merged at exactly its HEAD; `reused` merged once, at another commit.
+        let prs = FakePrs(HashMap::from([
+            (
+                "squashed".to_owned(),
+                vec![prs::MergedPr {
+                    number: 12,
+                    head_oid: head(&f.wt["squashed"]),
+                }],
+            ),
+            (
+                "reused".to_owned(),
+                vec![prs::MergedPr {
+                    number: 7,
+                    head_oid: "0000000000000000000000000000000000000000".into(),
+                }],
+            ),
+        ]));
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &prs);
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert!(!f.wt["squashed"].exists());
+        assert!(pass.removed[0].reason.starts_with("merged (PR #12), clean"));
+        assert!(f.wt["reused"].is_dir());
+        assert_eq!(
+            by_name(&f, &pass, "reused").keep,
+            ["idle 2d (< 30d, on a remote, not merged)"]
+        );
+        // Without gh's answer nothing is merged.
+        let f = tier_fixture(&["squashed"]);
+        sh_git(&f.wt["squashed"], &["push", "-q", "-u", "origin", "HEAD"]);
+        age(&f.wt["squashed"], 2 * DAY);
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &prs::NoPrs);
+        assert!(f.wt["squashed"].is_dir() && pass.removed.is_empty());
+    }
+
+    #[test]
+    fn local_only_work_goes_after_its_limit_with_a_backup_ref_first() {
+        let f = tier_fixture(&["local"]);
+        let wt = f.wt["local"].clone();
+        let sha = head(&wt);
+        age(&wt, 31 * DAY);
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &prs::NoPrs);
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert!(!wt.exists());
+        let kept = Command::new("git")
+            .arg("-C")
+            .arg(&f.repo)
+            .args(["rev-parse", "refs/pooltime/kept/local"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&kept.stdout).trim(), sha);
+        assert!(pass
+            .decisions
+            .iter()
+            .any(|d| d.action == log::Action::BackedUp));
+        assert!(pass.removed[0]
+            .reason
+            .contains("commits kept in refs/pooltime/kept/local"));
+        // Its unmerged branch stays too (`git branch -d` refuses it).
+        let branches = Command::new("git")
+            .arg("-C")
+            .arg(&f.repo)
+            .args(["branch", "--list", "local"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&branches.stdout).contains("local"));
+    }
+
+    #[test]
+    fn a_backup_ref_that_cannot_be_written_keeps_the_worktree() {
+        let f = tier_fixture(&["local"]);
+        let wt = f.wt["local"].clone();
+        let sha = head(&wt);
+        // Both names it could use already hold other commits.
+        let base = head(&f.repo);
+        sh_git(&f.repo, &["update-ref", "refs/pooltime/kept/local", &base]);
+        sh_git(
+            &f.repo,
+            &[
+                "update-ref",
+                &format!("refs/pooltime/kept/local-{}", &sha[..12]),
+                &base,
+            ],
+        );
+        age(&wt, 31 * DAY);
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &prs::NoPrs);
+        assert!(wt.is_dir());
+        let v = by_name(&f, &pass, "local");
+        assert!(
+            v.keep[0].starts_with("removal failed: write a backup ref"),
+            "{:?}",
+            v.keep
+        );
+    }
+
+    #[test]
+    fn a_repo_or_local_file_in_an_ignored_folder_keeps_a_merged_worktree() {
+        let f = tier_fixture(&["nested", "envs", "plain"]);
+        std::fs::write(f.repo.join(".git/info/exclude"), "scratch/\nbuild/\n").unwrap();
+        // A repo of its own, with a commit only it has, in an ignored folder.
+        let inner = f.wt["nested"].join("scratch/inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        sh_git(&inner, &["init", "-q"]);
+        commit(&inner, "only-here");
+        // A secret deep in an ignored build folder.
+        let deep = f.wt["envs"].join("build/a/b/c/d/e");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join(".env.local"), "KEY=placeholder").unwrap();
+        // Only build output: fine to go.
+        std::fs::create_dir_all(f.wt["plain"].join("build/out")).unwrap();
+        std::fs::write(f.wt["plain"].join("build/out/app.bin"), "bin").unwrap();
+        // A symlink out of an ignored folder is not followed.
+        std::os::unix::fs::symlink(&inner, f.wt["plain"].join("build/link")).unwrap();
+        let mut merged = HashMap::new();
+        for (name, p) in &f.wt {
+            merged.insert(
+                (*name).to_owned(),
+                vec![prs::MergedPr {
+                    number: 1,
+                    head_oid: head(p),
+                }],
+            );
+            age(p, 2 * DAY);
+        }
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &FakePrs(merged));
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        for name in ["nested", "envs"] {
+            assert_eq!(
+                by_name(&f, &pass, name).keep,
+                ["a git-ignored folder holds a repo or local files"],
+                "{name}"
+            );
+            assert!(f.wt[name].is_dir(), "{name} was removed");
+        }
+        assert!(inner.join(".git").is_dir());
+        assert!(
+            !f.wt["plain"].exists(),
+            "{:?}",
+            by_name(&f, &pass, "plain").keep
+        );
+    }
+
+    #[test]
+    fn a_branch_only_on_a_stale_remote_ref_is_backed_up_before_removal() {
+        let f = tier_fixture(&["stale"]);
+        let wt = f.wt["stale"].clone();
+        let sha = head(&wt);
+        sh_git(&wt, &["push", "-q", "-u", "origin", "HEAD"]);
+        // The remote branch is deleted elsewhere; nobody prunes here.
+        let remote = f.repo.parent().unwrap().join("remote.git");
+        sh_git(&remote, &["branch", "-q", "-D", "stale"]);
+        age(&wt, 31 * DAY);
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &prs::NoPrs);
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert!(!wt.exists());
+        let kept = Command::new("git")
+            .arg("-C")
+            .arg(&f.repo)
+            .args(["rev-parse", "refs/pooltime/kept/stale"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&kept.stdout).trim(), sha);
+        // The prune that would have dropped the commits now leaves them reachable.
+        sh_git(&f.repo, &["fetch", "-q", "--prune"]);
+        sh_git(&f.repo, &["cat-file", "-e", &sha]);
+    }
+
+    #[test]
+    fn a_nested_worktree_pins_its_parent_and_goes_first() {
+        let f = tier_fixture(&[]);
+        let outer = f.repo.parent().unwrap().join("wt-outer");
+        sh_git(
+            &f.repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "outer",
+                outer.to_str().unwrap(),
+            ],
+        );
+        let inner = outer.join("inner");
+        sh_git(
+            &f.repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "inner",
+                inner.to_str().unwrap(),
+            ],
+        );
+        // The outer one ignores the inner folder, so only the nesting keeps it.
+        std::fs::write(outer.join(".gitignore"), "inner/\n").unwrap();
+        sh_git(&outer, &["add", ".gitignore"]);
+        sh_git(&outer, &["commit", "-qm", "ignore"]);
+        sh_git(&outer, &["push", "-q", "-u", "origin", "HEAD"]);
+        age(&outer, 40 * DAY);
+        age(&inner, 3 * DAY);
+        let mut f = f;
+        f.wt.insert("outer", outer.clone());
+        f.wt.insert("inner", inner.clone());
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &prs::NoPrs);
+        assert_eq!(pass.worktrees[0].worktree.path, inner, "deepest first");
+        assert!(by_name(&f, &pass, "outer")
+            .keep
+            .contains(&"holds another worktree".to_owned()));
+        assert!(outer.is_dir());
+    }
+
+    #[test]
+    fn report_mode_deletes_nothing_and_an_off_cleaner_is_skipped() {
+        let f = fixture();
+        let report = CleanupConfig {
+            mode: CleanupMode::Report,
+            ..CleanupConfig::default()
+        };
+        let pass = pass_with_prs(&f, &report, &prs::NoPrs);
+        assert!(pass.removed.is_empty());
+        for p in f.wt.values() {
+            assert!(p.is_dir());
+        }
+        let merged = by_name(&f, &pass, "merged");
+        assert!(merged.keep.is_empty() && merged.report_only);
+        assert!(pass
+            .decisions
+            .iter()
+            .any(|d| d.action == log::Action::WouldRemove && d.cleaner == "worktrees"));
+        assert!(describe(&pass, false)
+            .iter()
+            .any(|l| l.starts_with("would remove") && l.contains("[report mode]")));
+        let one = CleanupConfig {
+            report_only: vec!["worktrees".into()],
+            ..CleanupConfig::default()
+        };
+        assert!(pass_with_prs(&f, &one, &prs::NoPrs).removed.is_empty());
+        let off = CleanupConfig {
+            off: vec!["worktrees".into()],
+            ..CleanupConfig::default()
+        };
+        let pass = pass_with_prs(&f, &off, &prs::NoPrs);
+        assert!(pass.worktrees.is_empty() && pass.removed.is_empty());
+        assert!(f.wt["merged"].is_dir());
+    }
+
+    #[test]
+    fn a_transcript_naming_a_worktree_keeps_it() {
+        let f = tier_fixture(&[]);
+        let wt = f.repo.parent().unwrap().join("wt-done");
+        sh_git(
+            &f.repo,
+            &["worktree", "add", "-q", "-b", "done", wt.to_str().unwrap()],
+        );
+        age(&wt, 3 * DAY);
+        struct Wrote(PathBuf);
+        impl Live for Wrote {
+            fn cwds(&self) -> Option<Vec<PathBuf>> {
+                Some(vec![])
+            }
+            fn commands(&self) -> Option<Vec<String>> {
+                Some(vec![])
+            }
+            fn snapshot(&self) -> live::Snapshot {
+                live::Snapshot {
+                    processes: Some(vec![]),
+                    commands: Some(vec![]),
+                    sessions: Some(vec![]),
+                    transcripts: Some(vec![live::TranscriptHit {
+                        session_id: "s9".into(),
+                        project_dir: "-elsewhere".into(),
+                        cwds: Some(vec![self.0.join("src")]),
+                        written: SystemTime::now(),
+                    }]),
+                }
+            }
+        }
+        let pass = run_pass(
+            &f.repos(),
+            &CleanupConfig::default(),
+            Some(&[]),
+            &HashMap::new(),
+            false,
+            SystemTime::now(),
+            None,
+            &Wrote(wt.clone()),
+        );
+        assert!(wt.is_dir());
+        assert!(pass.worktrees[0].keep[0].starts_with("a session wrote to its transcript"));
+    }
+
+    /// A machine whose sessions a test lists; nothing else runs.
+    struct Listed(Vec<SessionInfo>);
+
+    impl Live for Listed {
+        fn cwds(&self) -> Option<Vec<PathBuf>> {
+            Some(session_cwds(&self.0))
+        }
+        fn commands(&self) -> Option<Vec<String>> {
+            Some(vec![])
+        }
+        fn snapshot(&self) -> live::Snapshot {
+            live::Snapshot {
+                processes: Some(vec![]),
+                commands: Some(vec![]),
+                sessions: Some(self.0.clone()),
+                transcripts: Some(vec![]),
+            }
+        }
+    }
+
+    #[test]
+    fn an_event_removes_a_merged_worktree_at_once_unless_its_session_still_needs_it() {
+        let f = fixture();
+        let wt = f.wt["fresh"].clone();
+        let session = |state, pinned| SessionInfo {
+            session_id: "s1".into(),
+            name: "fresh".into(),
+            cwd: wt.to_string_lossy().into_owned(),
+            state,
+            pinned,
+            ..SessionInfo::default()
+        };
+        let ev = events::Event {
+            session_id: "s1".into(),
+            cwd: wt.clone(),
+            cause: events::Cause::PrMerged,
+            pr: Some(12),
+        };
+        let policy = CleanupConfig::default();
+        // Working again, or pinned: kept (and a scheduled pass would keep it too: it is fresh).
+        for s in [
+            session(crate::fleet::proto::SessionState::Working, false),
+            session(crate::fleet::proto::SessionState::Done, true),
+        ] {
+            let pass = run_event_pass(
+                &f.repos(),
+                &policy,
+                std::slice::from_ref(&ev),
+                &Listed(vec![s]),
+                &prs::NoPrs,
+                false,
+            );
+            assert!(wt.is_dir() && pass.removed.is_empty());
+            assert_eq!(pass.decisions[0].action, log::Action::Kept);
+        }
+        // Another session in it: kept.
+        let mut other = session(crate::fleet::proto::SessionState::Done, false);
+        other.session_id = "s2".into();
+        let pass = run_event_pass(
+            &f.repos(),
+            &policy,
+            std::slice::from_ref(&ev),
+            &Listed(vec![other]),
+            &prs::NoPrs,
+            false,
+        );
+        assert!(wt.is_dir() && pass.removed.is_empty());
+        // An unmerged worktree waits for its idle limit.
+        let unpushed = events::Event {
+            cwd: f.wt["unpushed"].clone(),
+            ..ev.clone()
+        };
+        let pass = run_event_pass(
+            &f.repos(),
+            &policy,
+            &[unpushed],
+            &Listed(vec![]),
+            &prs::NoPrs,
+            false,
+        );
+        assert!(f.wt["unpushed"].is_dir() && pass.removed.is_empty());
+        // Done and quiet: gone at once, without the 24 h idle wait; the session gets a note.
+        let pass = run_event_pass(
+            &f.repos(),
+            &policy,
+            std::slice::from_ref(&ev),
+            &Listed(vec![session(
+                crate::fleet::proto::SessionState::Done,
+                false,
+            )]),
+            &prs::NoPrs,
+            false,
+        );
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert!(!wt.exists());
+        assert_eq!(
+            pass.notes,
+            [(
+                "s1".to_owned(),
+                "worktree removed (PR #12 merged)".to_owned()
+            )]
+        );
+        let mut t = Tracker::default();
+        for (id, n) in pass.notes {
+            t.note(&id, n);
+        }
+        let mut rows = vec![session(crate::fleet::proto::SessionState::Done, false)];
+        t.decorate(&mut rows);
+        assert_eq!(
+            rows[0].cleaned.as_deref(),
+            Some("worktree removed (PR #12 merged)")
+        );
+    }
+
+    #[test]
+    fn no_project_folders_are_sized_on_their_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("pooltime-sessions");
+        let dir = folders::create(&root, "sketch", "default", SystemTime::now()).unwrap();
+        std::fs::write(dir.join("a.txt"), vec![0u8; 10_000]).unwrap();
+        let mut t = Tracker::default();
+        t.set_sessions_root(Some(root.clone()));
+        t.set_folder_sizes(HashMap::from([(dir.clone(), 12_288)]));
+        let mut rows = vec![
+            SessionInfo {
+                session_id: "s1".into(),
+                cwd: dir.join("sub").to_string_lossy().into_owned(),
+                ..SessionInfo::default()
+            },
+            SessionInfo {
+                session_id: "s2".into(),
+                cwd: "/r/app".into(),
+                ..SessionInfo::default()
+            },
+        ];
+        t.decorate(&mut rows);
+        assert_eq!(rows[0].folder_bytes, Some(12_288));
+        assert_eq!(rows[1].folder_bytes, None);
+    }
+
+    #[test]
+    fn the_last_look_before_a_delete_rescans_the_transcripts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("projects").join("-w");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("s1.jsonl"), "{\"cwd\":\"/w/a\"}\n").unwrap();
+        let mut cli = ClaudeCli::new(vec!["true".into()]);
+        cli.config_dir = Some(tmp.path().to_path_buf());
+        // Multi-threaded: `Fresh` blocks on its handle, which a current-thread runtime never
+        // drives.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _in = rt.enter();
+        let f = Fresh::new(&[cli]);
+        assert_eq!(f.transcripts(false).unwrap().len(), 1);
+        // A session starts writing here after the pass's scan.
+        std::fs::write(proj.join("s2.jsonl"), "{\"cwd\":\"/w/b\"}\n").unwrap();
+        assert_eq!(
+            f.transcripts(false).unwrap().len(),
+            1,
+            "the pass reuses its scan"
+        );
+        let last = f.last_look();
+        let hits = last.transcripts.unwrap();
+        assert_eq!(hits.len(), 2, "the last look does not");
+    }
+
+    #[test]
+    fn the_probe_must_list_the_agents_own_folder() {
+        let own = std::env::current_dir().unwrap();
+        assert!(probe_ok(&[PathBuf::from("/x"), own.clone()], &own));
+        assert!(!probe_ok(&[PathBuf::from("/x")], &own));
+        assert!(!probe_ok(&[], &own));
     }
 }

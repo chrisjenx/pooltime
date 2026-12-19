@@ -282,6 +282,8 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         moving: None,
         moved_from: None,
         turn_origin: None,
+        folder_bytes: None,
+        cleaned: None,
         // A pooltime peer stand-in for the session (moved to another machine, its job not yet
         // removed here) shares its ids, so Claude Code may list the stand-in's pid on the job:
         // that is not the session running here.

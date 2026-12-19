@@ -2,6 +2,7 @@ package dev.pooltime.core
 
 import dev.pooltime.core.fixtures.Fixtures
 import dev.pooltime.core.proto.ActivityKind
+import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.ErrorBody
 import dev.pooltime.core.proto.FleetJson
@@ -77,6 +78,17 @@ class ProtocolFixturesTest {
         assertEquals(snap.sessions.size + snap.offlineSessions.size, secs.sumOf { it.sessions.size })
         assertTrue(secs[0].sessions.all { groupOf(it) == Group.Pinned })
         assertTrue(snap.sessions.all { prsOf(it).size >= it.prs.size })
+    }
+
+    @Test
+    fun snapshotHomeFolderSizeAndCleanup() {
+        assertTrue(Capability.HOME_FOLDER in snap.machines[0].capabilities)
+        assertTrue(Capability.HOME_FOLDER !in snap.machines[1].capabilities)
+        assertEquals(50331648L, snap.sessions.single { it.name == "rename utils" }.folderBytes)
+        assertEquals("worktree removed (PR #42 merged)", snap.sessions.single { it.name == "add dark mode" }.cleaned)
+        // Neither on other sessions, nor from older servers.
+        assertTrue(snap.sessions.count { it.folderBytes != null } == 1)
+        assertTrue(snap.sessions.count { it.cleaned != null } == 1)
     }
 
     @Test

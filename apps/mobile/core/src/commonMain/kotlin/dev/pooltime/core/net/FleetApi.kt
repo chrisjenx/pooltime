@@ -243,11 +243,13 @@ class FleetApi(
         images: List<PastedImage> = emptyList(),
         /** The Claude Code profile to start in; null for the machine's default (and older servers). */
         profile: String? = null,
+        /** No project: a new folder of the session's own ([repo] empty, no [subdir]). */
+        folder: Boolean = false,
     ): CommandOutcome = command(
         "/dispatch",
         FleetJson.encodeToString(
             DispatchRequest.serializer(),
-            DispatchRequest(repo, subdir, name, prompt, machine, false, images, profile),
+            DispatchRequest(repo, subdir.takeUnless { folder }, name, prompt, machine, false, images, profile, folder.takeIf { it }),
         ),
     )
 
@@ -665,6 +667,8 @@ private data class DispatchRequest(
     val images: List<PastedImage>,
     /** Left out when null (explicitNulls = false): older servers never see it. */
     val profile: String? = null,
+    /** True for a session with no project; left out otherwise. */
+    val folder: Boolean? = null,
 )
 
 @Serializable

@@ -251,8 +251,13 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
 /// A row's machine cell: with every profile shown and more than one in the fleet, the
 /// session's profile beside it (`?` for a session from an agent that reports none).
 fn machine_cell(app: &App, s: &FleetSession) -> String {
+    // A session with no project: its folder's size, which goes when it has been done a while.
+    let machine = match s.info.folder_bytes {
+        Some(b) => format!("{} · {}", s.machine, human_bytes(b, false)),
+        None => s.machine.clone(),
+    };
     if app.profile.id().is_some() || app.profiles().len() < 2 {
-        return s.machine.clone();
+        return machine;
     }
     let label = match s.info.profile.as_deref() {
         Some(id) => s
@@ -263,7 +268,7 @@ fn machine_cell(app: &App, s: &FleetSession) -> String {
             .unwrap_or_else(|| app.profile_label(id)),
         None => "?".to_owned(),
     };
-    format!("{} · {label}", s.machine)
+    format!("{machine} · {label}")
 }
 
 struct Cols {
@@ -793,6 +798,22 @@ fn peek_body(s: &FleetSession, width: usize) -> Vec<Line<'static>> {
     for pr in &s.info.prs {
         lines.push(pr_line(pr, width));
     }
+    if let Some(b) = s.info.folder_bytes {
+        lines.push(Line::styled(
+            truncate(
+                &format!(
+                    "no project · {} in {} (deleted a while after it finishes; pin to keep)",
+                    human_bytes(b, false),
+                    super::model::tilde(&s.info.cwd)
+                ),
+                width,
+            ),
+            grey(),
+        ));
+    }
+    if let Some(c) = &s.info.cleaned {
+        lines.push(Line::styled(truncate(c, width), grey()));
+    }
     lines
 }
 
@@ -951,6 +972,7 @@ fn place_spans(app: &App, with_project: bool) -> Vec<Span<'static>> {
     if let Some((repo, sub)) = app.target().filter(|_| with_project) {
         let short = repo.rsplit_once('/').map_or(repo.as_str(), |(_, r)| r);
         let place = match sub {
+            _ if repo == super::model::FOLDER => "a new folder (@home)".to_owned(),
             Some(s) => format!("{short}/{s}"),
             None => short.to_owned(),
         };
@@ -1597,7 +1619,10 @@ pub fn opening_lines(
             Style::new().add_modifier(Modifier::BOLD),
         ),
     ])];
-    let place = format!("{} · {}", s.machine, super::model::tilde(&s.info.cwd));
+    let mut place = format!("{} · {}", s.machine, super::model::tilde(&s.info.cwd));
+    if let Some(b) = s.info.folder_bytes {
+        place.push_str(&format!(" · {}", human_bytes(b, false)));
+    }
     lines.push(Line::styled(
         format!("    {}", truncate(&place, room)),
         grey(),

@@ -91,6 +91,7 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         capability::PROFILES,
         capability::JUDGE,
         capability::CLONE,
+        capability::HOME_FOLDER,
     ]
     .map(String::from)
     .to_vec();
@@ -398,6 +399,7 @@ mod tests {
             "profiles",
             "judge",
             "clone",
+            "home_folder",
             "tunnel",
             "uploads",
             "attach",

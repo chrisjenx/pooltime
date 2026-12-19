@@ -74,6 +74,9 @@ pub mod capability {
     pub const ACTIONS_FETCH: &str = "actions.fetch";
     /// Takes a file another machine fetched for it ([`super::Command::ActionReceive`]).
     pub const ACTIONS_RECEIVE: &str = "actions.receive";
+    /// Starts a session with no project in a folder of its own ([`super::Command::Dispatch`]'s
+    /// `folder`), cleaned up after the session is done with it.
+    pub const HOME_FOLDER: &str = "home_folder";
     /// Uploads an app from its session places for another machine to show
     /// ([`super::Command::ActionSend`]).
     pub const ACTIONS_SEND: &str = "actions.send";
@@ -545,6 +548,14 @@ pub struct SessionInfo {
     /// does not change who started it. `None` from older agents, and when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_origin: Option<String>,
+    /// Size of the session's own no-project folder ([`Command::Dispatch`]'s `folder`), when it
+    /// runs in one and it has been measured. `None` for sessions in a repo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_bytes: Option<u64>,
+    /// What the agent's cleanup did to the session's folder after it finished
+    /// (`worktree removed (PR #12 merged)`); `None` while nothing was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleaned: Option<String>,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
@@ -589,6 +600,8 @@ impl Default for SessionInfo {
             moving: None,
             moved_from: None,
             turn_origin: None,
+            folder_bytes: None,
+            cleaned: None,
             pid: None,
             extra: serde_json::Map::new(),
         }
@@ -835,6 +848,9 @@ pub mod server_capability {
     pub const ATTACH: &str = "attach";
     /// Moves sessions between machines (`POST /fleet/v1/sessions/{id}/move`, `/fleet/v1/moves`).
     pub const MOVE: &str = "move";
+    /// Starts sessions with no project (a dispatch's `folder`): an older server ignores the
+    /// field and fails to place the session.
+    pub const HOME_FOLDER: &str = "home_folder";
 }
 
 /// One file of a profile's config bundle as the server holds it (`GET /fleet/v1/sync/{profile}`).
@@ -1567,6 +1583,10 @@ pub enum Command {
         /// ([`valid_github_project`]). Only sent to agents listing [`capability::CLONE`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clone: Option<String>,
+        /// Start with no project, in a new folder of the session's own (`repo` is ignored).
+        /// Only sent to agents listing [`capability::HOME_FOLDER`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        folder: bool,
     },
     Stop {
         session_id: String,
@@ -1809,6 +1829,8 @@ impl Command {
     /// Capability an agent must list to receive this command; `None` for `Unsupported`.
     pub fn capability(&self) -> Option<&'static str> {
         match self {
+            // Before the others: an older agent would look for a repo named "".
+            Command::Dispatch { folder: true, .. } => Some(capability::HOME_FOLDER),
             // Before the others: an agent without it would refuse a repo it has no copy of.
             // Agents that clone are newer than every other dispatch capability.
             Command::Dispatch { clone: Some(_), .. } => Some(capability::CLONE),
@@ -2518,6 +2540,7 @@ mod tests {
                 client_ref: Some("v1-7".into()),
                 profile: None,
                 clone: None,
+                folder: false,
             },
             Command::Stop {
                 session_id: "s".into(),
@@ -2590,6 +2613,7 @@ mod tests {
             client_ref: None,
             profile: None,
             clone: None,
+            folder: false,
         };
         assert_eq!(dispatch.capability(), Some("images"));
     }
@@ -2728,6 +2752,7 @@ mod tests {
             client_ref: None,
             profile: None,
             clone: None,
+            folder: false,
         };
         assert_eq!(with_model.capability(), Some("model"));
     }
@@ -2817,6 +2842,7 @@ mod tests {
             client_ref: Some("v1-1".into()),
             profile: None,
             clone: None,
+            folder: false,
         };
         let v = serde_json::to_value(&cmd).unwrap();
         assert_eq!(v["client_ref"], "v1-1");
@@ -2889,6 +2915,7 @@ mod tests {
             client_ref: None,
             profile: Some("claude-work".into()),
             clone: clone.map(Into::into),
+            folder: false,
         };
         assert_eq!(cmd(Some("acme/app")).capability(), Some(capability::CLONE));
         assert_eq!(cmd(None).capability(), Some(capability::PROFILES));
@@ -2911,6 +2938,7 @@ mod tests {
             client_ref: None,
             profile: profile.map(Into::into),
             clone: None,
+            folder: false,
         };
         assert_eq!(capability::PROFILES, "profiles");
         assert_eq!(

@@ -855,6 +855,10 @@ pub(crate) struct StartRequest {
     /// The Claude Code profile to start in; absent means the machine's default.
     #[serde(default)]
     pub(crate) profile: Option<String>,
+    /// Start with no project, in a new folder of the session's own on the machine (`repo` is
+    /// ignored); only machines listing [`capability::HOME_FOLDER`] take it.
+    #[serde(default)]
+    pub(crate) folder: bool,
 }
 
 /// Who asks for a new session, which decides where it may go.
@@ -903,7 +907,10 @@ pub(crate) async fn start_session(
     }
     state.refresh_weights();
     let profile = req.profile.as_deref().is_some_and(|p| !p.trim().is_empty());
-    let needs = if profile {
+    let needs = if req.folder {
+        // Newer than every other dispatch capability; an older agent would look for a repo.
+        capability::HOME_FOLDER
+    } else if profile {
         // An older agent would quietly start it in its default profile.
         capability::PROFILES
     } else if req.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
@@ -926,18 +933,28 @@ pub(crate) async fn start_session(
     let (placed, id, rx, cloning) = {
         let mut reg = state.registry();
         let now = Instant::now();
+        let target = if req.folder {
+            super::placement::FOLDER
+        } else {
+            req.repo.as_str()
+        };
         let placed = reg.place_among(
-            &req.repo,
+            target,
             super::placement::parse_target(req.machine.as_deref()),
             needs,
             now,
             &allowed,
         )?;
-        let clone = reg.clone_for(&placed.machine, &req.repo);
+        let (clone, repo) = if req.folder {
+            (None, String::new())
+        } else {
+            let clone = reg.clone_for(&placed.machine, &req.repo);
+            let repo = reg
+                .repo_name(&placed.machine, &req.repo)
+                .unwrap_or(req.repo);
+            (clone, repo)
+        };
         let cloning = clone.is_some();
-        let repo = reg
-            .repo_name(&placed.machine, &req.repo)
-            .unwrap_or(req.repo);
         let command = Command::Dispatch {
             repo,
             name: req.name,
@@ -949,6 +966,7 @@ pub(crate) async fn start_session(
             client_ref: req.client_ref,
             profile: req.profile.filter(|p| !p.trim().is_empty()),
             clone,
+            folder: req.folder,
         };
         let (id, rx) = reg
             .enqueue_placed(&placed, command, now)

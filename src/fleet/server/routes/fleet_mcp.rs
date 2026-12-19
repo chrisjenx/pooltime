@@ -158,7 +158,7 @@ fn tools() -> Value {
     json!({ "tools": [
         {
             "name": "fleet_start",
-            "description": "Start a new Claude Code session on a fleet machine (in this same profile), running `prompt` in `project`. Leave `machine` out to let the fleet server place it. Answers the machine, the session id and the name it shows under in ListAgents.",
+            "description": "Start a new Claude Code session on a fleet machine (in this same profile), running `prompt` in `project`, or with `folder: true` in a new folder of its own (no project; the folder is cleaned up a while after the session finishes). Leave `machine` out to let the fleet server place it. Answers the machine, the session id and the name it shows under in ListAgents.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -167,8 +167,9 @@ fn tools() -> Value {
                     "name": { "type": "string", "description": "A short name for the session (default: from the prompt)" },
                     "machine": { "type": "string", "description": "The machine to start it on (see fleet_machines), or @remote / @local for any machine at that location; default: the server picks" },
                     "model": { "type": "string", "description": "A model alias or id (default: the machine's)" },
+                    "folder": { "type": "boolean", "description": "Start with no project, in a new folder of the session's own (leave `project` out)" },
                 },
-                "required": ["project", "prompt"],
+                "required": ["prompt"],
                 "additionalProperties": false,
             },
         },
@@ -409,18 +410,28 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
     if !caller_serves(state, caller, profile) {
         return not_served(profile);
     }
-    let (Some(project), Some(prompt)) = (
-        arg(args, "project"),
-        args.get("prompt").and_then(Value::as_str),
-    ) else {
-        return tool_error("fleet_start needs `project` (owner/repo[/subdir]) and `prompt`");
+    let folder = args.get("folder").and_then(Value::as_bool).unwrap_or(false);
+    let project = arg(args, "project");
+    let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
+        return tool_error("fleet_start needs `prompt`");
     };
     if prompt.trim().is_empty() {
         return tool_error("fleet_start needs a `prompt`");
     }
-    let (repo, subdir) = match split_project(project) {
-        Ok(p) => p,
-        Err(e) => return tool_error(e),
+    let (repo, subdir) = match (project, folder) {
+        (Some(_), true) => {
+            return tool_error("fleet_start takes `project` or `folder: true`, not both");
+        }
+        (None, true) => (String::new(), None),
+        (Some(project), false) => match split_project(project) {
+            Ok(p) => p,
+            Err(e) => return tool_error(e),
+        },
+        (None, false) => {
+            return tool_error(
+                "fleet_start needs `project` (owner/repo[/subdir]), or `folder: true` for a session with no project",
+            );
+        }
     };
     let machine = arg(args, "machine").map(str::to_owned);
     let now = Instant::now();
@@ -474,6 +485,7 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         subdir,
         model: arg(args, "model").map(str::to_owned),
         profile: Some(profile.to_owned()),
+        folder,
         ..StartRequest::default()
     };
     // Dropped here (an error, or the request itself dropped mid-wait), the slot goes back.
@@ -1481,11 +1493,8 @@ mod tests {
             ]
         );
         assert_eq!(tools[2]["inputSchema"]["required"], json!(["session"]));
-        assert_eq!(
-            tools[0]["inputSchema"]["required"],
-            json!(["project", "prompt"])
-        );
-        for k in ["project", "prompt", "name", "machine", "model"] {
+        assert_eq!(tools[0]["inputSchema"]["required"], json!(["prompt"]));
+        for k in ["project", "prompt", "name", "machine", "model", "folder"] {
             assert!(
                 tools[0]["inputSchema"]["properties"].get(k).is_some(),
                 "{k}"
@@ -1572,6 +1581,66 @@ mod tests {
         assert_eq!(profile.as_deref(), Some("personal"));
         assert_eq!(*model, None);
         assert_eq!(state.fleet_starts.lock().unwrap().running(), 1);
+    }
+
+    #[tokio::test]
+    async fn fleet_start_with_folder_goes_to_a_machine_that_makes_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = three(&state);
+        // mini-1 takes starts but is too old for folders: nothing to place on.
+        let r = call(
+            &state,
+            "personal",
+            &laptop,
+            json!({"prompt": "sketch an idea", "folder": true}),
+        )
+        .await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(
+            result_text(&r).contains("without a project"),
+            "{}",
+            result_text(&r)
+        );
+        // Both at once is refused, as is neither.
+        let r = call(
+            &state,
+            "personal",
+            &laptop,
+            json!({"project": "acme/app", "prompt": "go", "folder": true}),
+        )
+        .await;
+        assert_eq!(r["isError"], true, "{r}");
+        let r = call(&state, "personal", &laptop, json!({"prompt": "go"})).await;
+        assert_eq!(r["isError"], true, "{r}");
+        // mini-1 makes folders now (and has no repo: none is needed).
+        let caps = [STARTS, &[capability::HOME_FOLDER]].concat();
+        state
+            .registry()
+            .report("mini-1", machine(&caps, false), Instant::now());
+        let (task, seen) = answer(&state, "mini-1");
+        let r = call(
+            &state,
+            "personal",
+            &laptop,
+            json!({"prompt": "sketch an idea", "folder": true}),
+        )
+        .await;
+        task.abort();
+        assert_eq!(r["isError"], false, "{r}");
+        let seen = seen.lock().unwrap();
+        let [Command::Dispatch {
+            repo,
+            folder,
+            clone,
+            ..
+        }] = seen.as_slice()
+        else {
+            panic!("{seen:?}");
+        };
+        assert!(*folder);
+        assert_eq!(repo, "");
+        assert_eq!(*clone, None);
     }
 
     #[tokio::test]

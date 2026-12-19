@@ -365,10 +365,22 @@ auto_update = true                # agent set --auto-update: keep pooltime on th
 
 [cleanup]
 enabled = true                    # automatic cleanup on or off
-worktree_idle_hours = 24          # how long a finished worktree sits untouched before removal
+mode = "on"                       # on | report (plan and log only, delete nothing) | off
+off = []                          # cleaners turned off here: worktrees, build-output, caches,
+                                  # session-folders
+report_only = []                  # cleaners that only plan and log here
+worktree_idle_hours = 24          # how long a merged worktree sits untouched before removal
+on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
+local_days = 30                   # ... one with commits only on its local branch (backup ref first)
+subagent_days = 2                 # ... a subagent's never-pushed worktree (backup ref first)
+merged_settle_minutes = 30        # a finished session whose PR merged loses its worktree after this
+gh = true                         # ask gh whether a PR merged at exactly the worktree's HEAD
 interval_minutes = 30             # how often the cleanup runs
 build_output = true               # delete target/ and build/ of merged, clean, idle worktrees
 builtin_caches = true             # trim Xcode, Gradle and cargo caches (see Safe worktree auto-clean)
+sessions_root = "~/pooltime-sessions"  # folders of sessions with no project (@home)
+folder_finished_days = 7          # a no-project folder goes to the trash this long after its session finished
+folder_trash_days = 2             # and is deleted from the trash this much later
 
 [rewind]                          # see "Rewinding a session"
 enabled = true                    # false: refuse rewinds on this machine
@@ -1836,7 +1848,16 @@ under the home directory (`~/…`).
   under one header.
 - When the prompt names no repo, a new session goes to the project of the folder you ran
   `pooltime view` from (and its subfolder), if an online machine has that project. Otherwise, if
-  only one repo is offered, it goes there; if several are, the view asks you to add `@repo`.
+  only one repo is offered, it goes there. If several are and the prompt names a machine (`@mini`),
+  it starts with no project, in a new folder on that machine (see below); with no machine named,
+  the view asks you to add `@repo` (or `@home`).
+- `@home` (or `@~`) starts a session with **no project**: the machine's agent makes a folder of the
+  session's own, `~/pooltime-sessions/<yyyy-mm-dd>-<name>-<8 hex>` (`[cleanup] sessions_root`),
+  trusts it in Claude Code, and starts the session there. The hint line says `a new folder (@home)`,
+  the session's row shows the folder's size, and the folder is cleaned up after the session is done
+  with it (see [Safe worktree auto-clean](#safe-worktree-auto-clean)); pin the session to keep it.
+  A machine or repo named `home` wins over the word. Machines whose pooltime is older can't, and
+  the view says so before `Enter`. `pooltime view start @home "…"` does the same from a script.
 - Machines offer the repos from `--repo` and `--repo-root`. A repo matches by its local name or its
   GitHub project.
 
@@ -1925,24 +1946,79 @@ writes `[fleet.weights]` in the server's `config.toml`, the one in its `POOLTIME
 
 ### Safe worktree auto-clean
 
-The agent removes linked git worktrees only when the work in them already exists on the remote. It
-looks only at worktrees of `--repo` repos (never `--repo-root` repos, never a repo's main checkout).
-A worktree is removed only when all of these hold:
+The agent removes linked git worktrees of its `--repo` repos (never `--repo-root` repos, never a
+repo's main checkout) by removal tiers. Each worktree falls under the first tier that fits:
 
-- it is not locked;
+| Tier | Test | Idle limit |
+|------|------|------------|
+| merged | HEAD is in the remote default branch, or a merged pull request's head commit is exactly HEAD (a squash merge leaves no ancestry; `gh pr list --head <branch> --state merged`, the SHA not the branch name, which may be reused) | `worktree_idle_hours` (24) |
+| upstream gone | its branch's upstream was deleted and nothing is unpushed | `worktree_idle_hours` |
+| on a remote | HEAD is on some remote branch, not merged (an open pull request) | `on_remote_days` (30) |
+| subagent | a folder named `agent-<17 hex>` (a Claude Code subagent's), never pushed | `subagent_days` (2) |
+| local branch | a branch with commits only here | `local_days` (30) |
+| detached | a detached HEAD with commits no branch or remote has | never |
+
+For every tier but merged and upstream gone the agent first writes a backup ref (a branch "on a
+remote" may only be on a stale remote-tracking ref, which the next `git fetch --prune` drops),
+`refs/pooltime/kept/<branch>` (or `<branch>-<short sha>` when that name is taken; never moved),
+in the repo, and reads it back; if it can't, the worktree stays. These refs are outside
+`refs/heads/`, so branch listings and `[gone]`-branch cleaners don't see or drop them:
+`git log refs/pooltime/kept/<branch>` shows the commits, `git branch <name> refs/pooltime/kept/<branch>`
+brings one back, `git update-ref -d` drops one.
+
+Whatever the tier, a worktree is removed only when all of these hold:
+
+- it is not locked, or its lock names process ids (`git worktree lock --reason "… (pid N)"`, as
+  Claude Code writes) that are all gone; such a stale lock is lifted only by the pass that then
+  removes the worktree;
 - it has no uncommitted changes and no untracked files, and no git-ignored files that hold the
   machine's own setup (`.env*`, `CLAUDE.local.md`, `.claude/settings.local.json`,
-  `local.properties`); other ignored files, such as build output, go with it;
-- it has no commits that no remote ref has;
-- it is merged: its HEAD is in the remote default branch, or its branch's upstream is gone and
-  nothing is unpushed;
-- no session and no process of this user has its working directory inside it;
-- it has been untouched for `worktree_idle_hours` (default 24).
+  `local.properties`) at any depth, and no git-ignored folder that holds a repo or worktree of its
+  own (a `.git`; the search doesn't follow symlinks, and a folder it can't read, or ignored
+  folders too big to search, over a million entries, keep the worktree); other ignored files,
+  such as build output, go with it. `git status` failing counts as changes, and so does git
+  failing to say whether the branch was ever pushed;
+- it has a `.git` of its own, and no other worktree inside it (a worktree made from inside another
+  goes first);
+- nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
+  no process of this user has its working directory inside it (the process list must show the
+  agent's own working directory, else it is not trusted) or names it on its command line, no
+  listed session (of any served profile) works in it, and no transcript under a served profile's
+  `projects/` written in the last 3 hours has it as its project folder or as a `"cwd"` field (a
+  session that started in the main checkout and moved into the worktree; a transcript that only
+  mentions the path in text doesn't count; a transcript that can't be read, or whose end is one
+  line too long to read, counts as naming every path; a long path matches Claude Code's shortened,
+  hashed folder name by its first 200 characters);
+- it has been untouched for its tier's limit.
 
-If the agent can't list sessions or processes, it keeps everything. Each worktree is checked again
-from fresh git state just before removal. Removal is `git worktree remove` (which refuses a dirty
-tree; its build output goes with it), then `git branch -d` for its branch unless that is the
-default branch.
+Each worktree is checked again from fresh git state, and the machine is sampled again, just before
+removal. Removal is `git worktree remove` (which refuses a dirty tree; its build output goes with
+it), then `git branch -d` for its branch unless that is the default branch (git refuses it for
+unmerged work, so that branch stays too).
+
+**When a session is done with it.** The agent also removes a session's worktree at once, without
+the idle wait, when its work is merged (the first two tiers): when the session's pull request has
+merged and the session has been finished (done, failed or stopped) and quiet for
+`merged_settle_minutes` (30); when the session is stopped; and when it is removed. The session's
+own row counts as using the worktree only while it is working, waiting for input or pinned, or its
+transcript was written within the settle time; every other rule above still applies. A pinned
+session keeps its worktree. The session stays listed, and its row says
+`worktree removed (PR #12 merged)`. Unmerged worktrees always wait for their tier's limit.
+
+**No-project folders** (`@home`): only direct children of `sessions_root` that carry a
+`.pooltime-session.json` marker the agent wrote are ever touched, never through a symlink (a
+`sessions_root` that is a symlink is left alone). A folder goes to `sessions_root/.trash/` when its
+session was removed through the fleet, or when the session finished `folder_finished_days` (7)
+ago, or, with no session listed for it (moved, or gone without a removal), when nothing in it
+changed for that long. It stays while its session is pinned or not finished, while anything uses it
+(the checks above), and while it holds a git repository with commits no remote has. After
+`folder_trash_days` (2) in the trash it is deleted.
+
+**Modes and the log.** `[cleanup] mode = "report"` runs every cleaner's plan and logs it without
+deleting anything; `off = [...]` and `report_only = [...]` do the same per cleaner (`worktrees`,
+`build-output`, `caches`, `session-folders`). Every removal and failure is written to
+`~/.pooltime/fleet/cleanup-log.json` (the last 2,000 entries and 30 days), with one summary per pass
+that counts what each cleaner kept, by reason.
 
 **Build output** (`[cleanup] build_output`, on by default): a worktree that isn't removed yet
 (still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`
@@ -1975,6 +2051,7 @@ now:
 ```sh
 pooltime agent cleanup --dry-run   # print what would go and why each worktree stays
 pooltime agent cleanup             # do it now
+pooltime agent cleanup --log       # what earlier passes removed (--json for the raw log)
 ```
 
 ## Updates
@@ -3046,9 +3123,10 @@ tools, plus `fleet_fetch`, `fleet_show_app` and `fleet_action_status` (below):
 
 - `fleet_machines`: the online machines that serve the profile, with role, load and whether each
   accepts `fleet_start`.
-- `fleet_start`: starts a session. `project` and `prompt` are required; `name`, `machine` and
-  `model` are optional. `project` is `owner/repo[/subdir]`, as in the session's `git remote`, or a
-  repo name the fleet knows. Without `machine`, the server places it as for the view's new
+- `fleet_start`: starts a session. `prompt` is required, and `project` or `folder: true`; `name`,
+  `machine` and `model` are optional. `project` is `owner/repo[/subdir]`, as in the session's
+  `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
+  folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
   sessions, among the machines that accept starts; `machine` may also be `@remote` or `@local`,
   placed the same way among the machines at that location. The session starts in the same
   profile, shows in `ListAgents` as `<name> (<machine>)` (just `<name>` on the machine that
