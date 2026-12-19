@@ -43,6 +43,7 @@ impl Sender for FakeSender {
         Ok(SecretAdoptAnswer {
             changed: req.values.keys().cloned().collect(),
             unchanged: vec![],
+            kept: vec![],
         })
     }
 }
@@ -52,6 +53,7 @@ fn tool(name: &str, env: &[&str]) -> Tool {
         name: name.into(),
         command: vec![name.into()],
         env: env.iter().map(|s| s.to_string()).collect(),
+        unset: vec![],
     }
 }
 
@@ -81,6 +83,7 @@ fn gh_is_built_in_and_agent_toml_adds_replaces_and_skips() {
         |c: &CredentialsConfig| -> Vec<String> { tools(c).into_iter().map(|t| t.name).collect() };
     let gh = &builtin()[0];
     assert_eq!(gh.command, ["gh", "auth", "token"]);
+    assert!(gh.unset.contains(&"GITHUB_TOKEN".to_owned()));
     assert_eq!(gh.env, ["GH_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN"]);
     assert_eq!(names(&CredentialsConfig::default()), ["gh"]);
 
@@ -142,10 +145,10 @@ async fn a_sign_in_is_published_once_and_again_only_when_it_changes() {
     let out = pass(dir.path(), gh(), &r, &s, 2_000, false).await;
     assert_eq!(
         out[0].1,
-        Outcome::Published(vec![
-            "GH_TOKEN".into(),
-            "GITHUB_PERSONAL_ACCESS_TOKEN".into()
-        ])
+        Outcome::Published {
+            changed: vec!["GH_TOKEN".into(), "GITHUB_PERSONAL_ACCESS_TOKEN".into()],
+            kept: vec![],
+        }
     );
     {
         let sent = s.sent.lock().unwrap();
@@ -206,7 +209,7 @@ async fn a_refused_send_is_tried_again_next_pass_and_dry_run_sends_nothing() {
 
     *s.fail.lock().unwrap() = None;
     let out = pass(dir.path(), builtin(), &r, &s, 3, false).await;
-    assert!(matches!(&out[0].1, Outcome::Published(_)), "{out:?}");
+    assert!(matches!(&out[0].1, Outcome::Published { .. }), "{out:?}");
 }
 
 #[tokio::test]
@@ -244,6 +247,7 @@ async fn the_command_reports_its_own_sign_in_not_a_published_one() {
         name: "t".into(),
         command: vec!["pt-test-tool".into()],
         env: vec!["GH_TOKEN".into()],
+        unset: vec![],
     };
     // The variable is taken out of the command's environment whatever the agent's holds.
     let v = reader.read(&t).await.unwrap();

@@ -75,6 +75,10 @@ pub struct Tool {
     pub command: Vec<String>,
     /// The environment variables it goes into on every machine.
     pub env: Vec<String>,
+    /// More variables taken out of the command's environment (besides `env`): others the tool
+    /// would print instead of its own sign-in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset: Vec<String>,
 }
 
 /// The tools pooltime knows.
@@ -85,6 +89,12 @@ pub fn builtin() -> Vec<Tool> {
         // gh and git (through `gh auth setup-git`) read GH_TOKEN; the github MCP plugin reads
         // GITHUB_PERSONAL_ACCESS_TOKEN.
         env: vec!["GH_TOKEN".into(), "GITHUB_PERSONAL_ACCESS_TOKEN".into()],
+        // `gh auth token` prints any of these when set, not the login.
+        unset: vec![
+            "GITHUB_TOKEN".into(),
+            "GH_ENTERPRISE_TOKEN".into(),
+            "GITHUB_ENTERPRISE_TOKEN".into(),
+        ],
     }]
 }
 
@@ -151,8 +161,12 @@ pub trait Sender: Send + Sync {
 /// What happened to one tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Sent; the names the server stored anew (empty: it had them already).
-    Published(Vec<String>),
+    /// Sent: the names the server stored anew (none: it had them already), and those it left
+    /// as an admin chose on the fleet server.
+    Published {
+        changed: Vec<String>,
+        kept: Vec<String>,
+    },
     /// The same as published last time: not sent.
     Unchanged,
     /// `--dry-run`: these names would be sent.
@@ -211,7 +225,26 @@ pub fn published(state_dir: &Path) -> BTreeMap<String, (u64, Vec<String>)> {
         .collect()
 }
 
-fn digest(values: &BTreeMap<String, String>) -> String {
+/// A random key of this machine's, so the digests on disk can't be checked against guesses
+/// of a short credential.
+const KEY_FILE: &str = "credentials-adopted.key";
+
+fn local_key(state_dir: &Path) -> Vec<u8> {
+    let p = state_dir.join(KEY_FILE);
+    if let Ok(k) = std::fs::read(&p) {
+        if k.len() == 32 {
+            return k;
+        }
+    }
+    let mut k = vec![0u8; 32];
+    if aws_lc_rs::rand::fill(&mut k).is_err() {
+        return Vec::new();
+    }
+    let _ = crate::fsutil::atomic_write(&p, &k, 0o600);
+    k
+}
+
+fn digest(key: &[u8], values: &BTreeMap<String, String>) -> String {
     let mut text = String::new();
     for (k, v) in values {
         text.push_str(k);
@@ -219,12 +252,17 @@ fn digest(values: &BTreeMap<String, String>) -> String {
         text.push_str(v);
         text.push('\n');
     }
-    crate::fleet::sync::sha256_hex(text.as_bytes())
+    let tag = aws_lc_rs::hmac::sign(
+        &aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key),
+        text.as_bytes(),
+    );
+    hex::encode(tag.as_ref())
 }
 
 /// Read every tool and publish the sign-ins that changed.
 pub async fn run(p: &Pass<'_>) -> Vec<(String, Outcome)> {
     let mut st = load(p.state_dir);
+    let key = local_key(p.state_dir);
     let mut out = Vec::new();
     for tool in &p.tools {
         if let Some(why) = invalid(tool) {
@@ -243,7 +281,7 @@ pub async fn run(p: &Pass<'_>) -> Vec<(String, Outcome)> {
             .iter()
             .map(|n| (n.clone(), value.clone()))
             .collect();
-        let d = digest(&values);
+        let d = digest(&key, &values);
         let fresh = st.get(&tool.name).is_some_and(|prev| {
             prev.digest == d && p.now_ms.saturating_sub(prev.at_ms) < RESEND_AFTER_MS
         });
@@ -270,7 +308,13 @@ pub async fn run(p: &Pass<'_>) -> Vec<(String, Outcome)> {
                     },
                 );
                 save(p.state_dir, &st);
-                out.push((tool.name.clone(), Outcome::Published(a.changed)));
+                out.push((
+                    tool.name.clone(),
+                    Outcome::Published {
+                        changed: a.changed,
+                        kept: a.kept,
+                    },
+                ));
             }
             Err(e) => out.push((tool.name.clone(), Outcome::Failed(e))),
         }
@@ -282,11 +326,19 @@ pub async fn run(p: &Pass<'_>) -> Vec<(String, Outcome)> {
 pub fn describe(r: &[(String, Outcome)]) -> Vec<String> {
     r.iter()
         .map(|(name, o)| match o {
-            Outcome::Published(changed) if changed.is_empty() => {
-                format!("{name}: published (the fleet already had it)")
-            }
-            Outcome::Published(changed) => {
-                format!("{name}: published as {}", changed.join(", "))
+            Outcome::Published { changed, kept } => {
+                let mut l = if changed.is_empty() {
+                    format!("{name}: published (the fleet already had it)")
+                } else {
+                    format!("{name}: published as {}", changed.join(", "))
+                };
+                if !kept.is_empty() {
+                    l.push_str(&format!(
+                        "; {} left as set or removed by an admin on the fleet server",
+                        kept.join(", ")
+                    ));
+                }
+                l
             }
             Outcome::Unchanged => format!("{name}: unchanged since it was published"),
             Outcome::WouldPublish(names) => {
@@ -339,7 +391,7 @@ impl Reader for CommandReader {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        for n in &tool.env {
+        for n in tool.env.iter().chain(&tool.unset) {
             cmd.env_remove(n);
         }
         let out = tokio::time::timeout(READ_TIMEOUT, cmd.output())

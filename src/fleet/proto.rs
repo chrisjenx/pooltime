@@ -952,6 +952,8 @@ pub struct SecretAdoptAnswer {
     pub changed: Vec<String>,
     /// Already held this value from this machine.
     pub unchanged: Vec<String>,
+    /// Left as the owner chose (set, or removed, by an admin on the fleet server).
+    pub kept: Vec<String>,
 }
 
 /// One MCP server the fleet server signs in to (`GET /fleet/v1/mcp-broker`). Never a token.

@@ -358,6 +358,9 @@ they keep working with the laptop off.
    pooltime server secret list                    # on the server: adopted from laptop (gh)
    ```
 
+   A `GITHUB_PERSONAL_ACCESS_TOKEN` set by hand earlier stays as it is (an admin's value wins):
+   `pooltime server secret rm GITHUB_PERSONAL_ACCESS_TOKEN` first to have the laptop's take over.
+
    Other secrets MCP servers read from the environment go in with `pooltime server secret set NAME`
    (see [Command-line sign-ins from the laptop](fleet.md#command-line-sign-ins-from-the-laptop) for
    other tools).

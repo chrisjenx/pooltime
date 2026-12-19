@@ -813,7 +813,7 @@ async fn agent_credentials(dir: &std::path::Path, cmd: AgentCredentialsCmd) -> a
                 println!("{l}");
             }
             if r.iter()
-                .any(|(_, o)| matches!(o, creds::Outcome::Published(_)))
+                .any(|(_, o)| matches!(o, creds::Outcome::Published { .. }))
             {
                 println!("machines that take secrets put them in their Claude Code settings within a minute");
             }

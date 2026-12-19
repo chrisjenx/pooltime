@@ -208,5 +208,6 @@ async fn adopt(
     Ok(Json(SecretAdoptAnswer {
         changed: done.changed,
         unchanged: done.unchanged,
+        kept: done.kept,
     }))
 }
