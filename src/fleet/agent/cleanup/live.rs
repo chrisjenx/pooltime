@@ -1,0 +1,489 @@
+//! The shared liveness check every cleaner asks before it deletes anything: is a path in use?
+//! Fail closed: any signal that says "in use", and any probe that failed or can't be shown to
+//! work, keeps the path. Signals: a process of this user works in it or names it on its command
+//! line; a listed session works in it (the session the removal is for counts only while it is
+//! active, see [`Owner`]); a transcript under a served profile's `projects/` was written in the
+//! activity window with the path as its project folder or as a `"cwd"` field.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crate::fleet::proto::{SessionInfo, SessionState, SessionStatus};
+
+/// How recently a transcript must have been written to keep the paths it names.
+pub const ACTIVITY_WINDOW: Duration = Duration::from_secs(180 * 60);
+
+/// How much of the end of each recent transcript is read for `"cwd"` fields.
+const TAIL_BYTES: u64 = 256 * 1024;
+
+/// One recently written transcript: the session it belongs to (its file stem), its project
+/// folder name under `projects/`, the working directories its newest lines name, and when it
+/// was last written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscriptHit {
+    pub session_id: String,
+    pub project_dir: String,
+    pub cwds: Vec<PathBuf>,
+    pub written: SystemTime,
+}
+
+/// Claude Code's name for a project folder under `projects/`: every `/` and `.` (and any other
+/// character that isn't alphanumeric or `-`) becomes `-`.
+pub fn project_dir_name(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// The transcripts under each of `profile_dirs`' `projects/` written within `window` of `now`.
+/// `None` when a profile's `projects/` exists but can't be read (unknown, so everything is in
+/// use); a profile with no `projects/` yet has none.
+pub fn scan_transcripts(
+    profile_dirs: &[PathBuf],
+    now: SystemTime,
+    window: Duration,
+) -> Option<Vec<TranscriptHit>> {
+    let mut out = Vec::new();
+    for dir in profile_dirs {
+        let projects = dir.join("projects");
+        if !projects.exists() {
+            continue;
+        }
+        let rd = std::fs::read_dir(&projects).ok()?;
+        for p in rd {
+            let p = p.ok()?;
+            let Ok(ft) = p.file_type() else { return None };
+            if !ft.is_dir() {
+                continue;
+            }
+            let project_dir = p.file_name().to_string_lossy().into_owned();
+            let files = std::fs::read_dir(p.path()).ok()?;
+            for f in files.flatten() {
+                let path = f.path();
+                if path.extension().is_none_or(|e| e != "jsonl") {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let Ok(written) = meta.modified() else {
+                    return None;
+                };
+                if now.duration_since(written).unwrap_or(Duration::ZERO) > window {
+                    continue;
+                }
+                out.push(TranscriptHit {
+                    session_id: path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    project_dir: project_dir.clone(),
+                    cwds: tail_cwds(&path),
+                    written,
+                });
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The distinct `"cwd"` fields of the JSON lines at the end of the transcript at `path` (a
+/// text mention of a path is not one: only the field counts).
+fn tail_cwds(path: &Path) -> Vec<PathBuf> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(TAIL_BYTES);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if f.take(TAIL_BYTES).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut out: Vec<PathBuf> = Vec::new();
+    // The first line may be cut: it simply fails to parse.
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(c) = v.get("cwd").and_then(|c| c.as_str()) {
+            let p = PathBuf::from(c);
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// What runs on the machine, as one pass sampled it. Each part is `None` when it could not be
+/// learned, which keeps everything.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    /// Working directories of this user's processes.
+    pub processes: Option<Vec<PathBuf>>,
+    /// Their command lines.
+    pub commands: Option<Vec<String>>,
+    /// The sessions every served profile lists.
+    pub sessions: Option<Vec<SessionInfo>>,
+    /// Transcripts written in the activity window.
+    pub transcripts: Option<Vec<TranscriptHit>>,
+}
+
+/// The session a removal is for: it counts as using the path only while it is active, or while
+/// its own transcript was written within `quiet` (it may be about to go on). Every other session
+/// and process counts as usual.
+#[derive(Clone, Debug)]
+pub struct Owner {
+    pub session_id: String,
+    pub quiet: Duration,
+}
+
+/// Whether the session is doing something or waits for someone.
+pub fn active(s: &SessionInfo) -> bool {
+    matches!(s.state, SessionState::Working | SessionState::Blocked)
+        || matches!(s.status, Some(SessionStatus::Busy | SessionStatus::Waiting))
+        || s.needs.is_some()
+}
+
+/// `inner` is `outer` or inside it, as given or resolved (a symlinked home must still match).
+pub fn inside(inner: &Path, outer: &Path) -> bool {
+    if inner.starts_with(outer) {
+        return true;
+    }
+    match (inner.canonicalize(), outer.canonicalize()) {
+        (Ok(i), Ok(o)) => i.starts_with(o),
+        (Err(_), Ok(o)) => inner.starts_with(o),
+        _ => false,
+    }
+}
+
+/// `cmd` names `path` (or something inside it) as a whole path, not a prefix of another name.
+pub fn mentions(cmd: &str, path: &Path) -> bool {
+    let p = path.to_string_lossy();
+    let p = p.trim_end_matches('/');
+    !p.is_empty()
+        && cmd.match_indices(p).any(|(i, _)| {
+            matches!(
+                cmd[i + p.len()..].chars().next(),
+                None | Some('/' | ' ' | '"' | '\'' | ':' | '=')
+            )
+        })
+}
+
+impl Snapshot {
+    /// Why `path` is in use (or must be taken as in use); `None` when nothing uses it.
+    pub fn why_live(&self, path: &Path, owner: Option<&Owner>, now: SystemTime) -> Option<String> {
+        let canon = path.canonicalize().ok();
+        let paths: Vec<&Path> = std::iter::once(path).chain(canon.as_deref()).collect();
+        let Some(procs) = &self.processes else {
+            return Some("running processes unknown".into());
+        };
+        if procs.iter().any(|c| paths.iter().any(|p| c.starts_with(p))) {
+            return Some("a process works in it".into());
+        }
+        let Some(cmds) = &self.commands else {
+            return Some("process command lines unknown".into());
+        };
+        if cmds.iter().any(|c| paths.iter().any(|p| mentions(c, p))) {
+            return Some("a process names it".into());
+        }
+        let Some(sessions) = &self.sessions else {
+            return Some("sessions unknown".into());
+        };
+        for s in sessions.iter().filter(|s| !s.cwd.is_empty()) {
+            if !inside(Path::new(&s.cwd), path) {
+                continue;
+            }
+            let own = owner.is_some_and(|o| o.session_id == s.session_id);
+            if !own {
+                return Some(format!("session {:?} works in it", s.name));
+            }
+            if active(s) {
+                return Some(format!("its session {:?} is active", s.name));
+            }
+            if s.pinned {
+                return Some(format!("its session {:?} is pinned", s.name));
+            }
+        }
+        let Some(transcripts) = &self.transcripts else {
+            return Some("transcripts unknown".into());
+        };
+        let names: Vec<String> = paths.iter().map(|p| project_dir_name(p)).collect();
+        for t in transcripts {
+            let named = names
+                .iter()
+                .any(|n| t.project_dir == *n || t.project_dir.starts_with(&format!("{n}-")))
+                || t.cwds
+                    .iter()
+                    .any(|c| paths.iter().any(|p| c.starts_with(p)));
+            if !named {
+                continue;
+            }
+            let ago = now.duration_since(t.written).unwrap_or(Duration::ZERO);
+            match owner.filter(|o| o.session_id == t.session_id) {
+                Some(o) if ago >= o.quiet => continue,
+                _ => {}
+            }
+            return Some(format!(
+                "a session wrote to its transcript here {} ago",
+                crate::util::human_duration(ago)
+            ));
+        }
+        None
+    }
+}
+
+/// Whether the process `pid` exists (a process of another user counts).
+pub fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    if pid <= 0 {
+        return true;
+    }
+    // SAFETY: signal 0 only checks that the process exists and may be signalled.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// The process ids a `git worktree lock` reason names (`… (pid 1234)`, `pid=1234`, `pid:1234`).
+pub fn lock_pids(reason: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let lower = reason.to_ascii_lowercase();
+    for (i, _) in lower.match_indices("pid") {
+        let rest = lower[i + 3..].trim_start_matches([' ', '=', ':', '#']);
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(n) = digits.parse() {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// A lock is stale when its reason names process ids and none of them runs any more. A lock
+/// with no reason, or a reason that names no pid, is never stale (someone locked it by hand).
+pub fn lock_stale(reason: Option<&str>, alive: &dyn Fn(u32) -> bool) -> bool {
+    let pids = reason.map(lock_pids).unwrap_or_default();
+    !pids.is_empty() && pids.iter().all(|p| !alive(*p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIN: Duration = Duration::from_secs(60);
+
+    fn quiet() -> Snapshot {
+        Snapshot {
+            processes: Some(vec![]),
+            commands: Some(vec![]),
+            sessions: Some(vec![]),
+            transcripts: Some(vec![]),
+        }
+    }
+
+    fn session(id: &str, cwd: &str, state: SessionState) -> SessionInfo {
+        SessionInfo {
+            session_id: id.into(),
+            name: id.into(),
+            cwd: cwd.into(),
+            state,
+            ..SessionInfo::default()
+        }
+    }
+
+    #[test]
+    fn nothing_running_means_not_live() {
+        assert_eq!(
+            quiet().why_live(Path::new("/w/a"), None, SystemTime::now()),
+            None
+        );
+    }
+
+    #[test]
+    fn each_unknown_probe_alone_keeps_the_path() {
+        let now = SystemTime::now();
+        let p = Path::new("/w/a");
+        for s in [
+            Snapshot {
+                processes: None,
+                ..quiet()
+            },
+            Snapshot {
+                commands: None,
+                ..quiet()
+            },
+            Snapshot {
+                sessions: None,
+                ..quiet()
+            },
+            Snapshot {
+                transcripts: None,
+                ..quiet()
+            },
+        ] {
+            let why = s.why_live(p, None, now).expect("unknown is live");
+            assert!(why.contains("unknown"), "{why}");
+        }
+    }
+
+    #[test]
+    fn each_signal_alone_keeps_the_path() {
+        let now = SystemTime::now();
+        let p = Path::new("/w/a");
+        let cases = [
+            Snapshot {
+                processes: Some(vec!["/w/a/src".into()]),
+                ..quiet()
+            },
+            Snapshot {
+                commands: Some(vec!["cargo test --manifest-path /w/a/Cargo.toml".into()]),
+                ..quiet()
+            },
+            Snapshot {
+                sessions: Some(vec![session("s1", "/w/a", SessionState::Done)]),
+                ..quiet()
+            },
+            Snapshot {
+                transcripts: Some(vec![TranscriptHit {
+                    session_id: "s2".into(),
+                    project_dir: "-w".into(),
+                    cwds: vec!["/w/a/sub".into()],
+                    written: now - 5 * MIN,
+                }]),
+                ..quiet()
+            },
+            Snapshot {
+                transcripts: Some(vec![TranscriptHit {
+                    session_id: "s3".into(),
+                    project_dir: "-w-a".into(),
+                    cwds: vec![],
+                    written: now - 5 * MIN,
+                }]),
+                ..quiet()
+            },
+        ];
+        for (i, s) in cases.iter().enumerate() {
+            assert!(s.why_live(p, None, now).is_some(), "case {i}");
+        }
+        // Another path's process or name doesn't count.
+        let other = Snapshot {
+            processes: Some(vec!["/w/ab".into()]),
+            commands: Some(vec!["vim /w/ab/x".into()]),
+            ..quiet()
+        };
+        assert_eq!(other.why_live(p, None, now), None);
+    }
+
+    #[test]
+    fn the_owner_counts_only_while_active_pinned_or_just_written() {
+        let now = SystemTime::now();
+        let p = Path::new("/w/a");
+        let owner = Owner {
+            session_id: "s1".into(),
+            quiet: 30 * MIN,
+        };
+        let mut s = quiet();
+        s.sessions = Some(vec![session("s1", "/w/a", SessionState::Done)]);
+        assert_eq!(s.why_live(p, Some(&owner), now), None, "done and quiet");
+        s.sessions = Some(vec![session("s1", "/w/a", SessionState::Working)]);
+        assert!(s.why_live(p, Some(&owner), now).is_some(), "working again");
+        let mut pinned = session("s1", "/w/a", SessionState::Done);
+        pinned.pinned = true;
+        s.sessions = Some(vec![pinned]);
+        assert!(s.why_live(p, Some(&owner), now).is_some(), "pinned");
+        // Its own transcript: only within the quiet time; another session's: the whole window.
+        s.sessions = Some(vec![session("s1", "/w/a", SessionState::Done)]);
+        let hit = |id: &str, ago| TranscriptHit {
+            session_id: id.into(),
+            project_dir: "-w-a".into(),
+            cwds: vec![],
+            written: now - ago,
+        };
+        s.transcripts = Some(vec![hit("s1", 40 * MIN)]);
+        assert_eq!(s.why_live(p, Some(&owner), now), None);
+        s.transcripts = Some(vec![hit("s1", 10 * MIN)]);
+        assert!(s.why_live(p, Some(&owner), now).is_some());
+        s.transcripts = Some(vec![hit("s9", 100 * MIN)]);
+        assert!(s.why_live(p, Some(&owner), now).is_some());
+        // Another session in the same folder always counts.
+        s.transcripts = Some(vec![]);
+        s.sessions = Some(vec![
+            session("s1", "/w/a", SessionState::Done),
+            session("s2", "/w/a/x", SessionState::Done),
+        ]);
+        assert!(s.why_live(p, Some(&owner), now).is_some());
+    }
+
+    #[test]
+    fn transcripts_are_scanned_by_field_not_by_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let proj = profile.join("projects").join("-r-app");
+        std::fs::create_dir_all(&proj).unwrap();
+        // A session that started in the main checkout and moved into a worktree.
+        std::fs::write(
+            proj.join("s1.jsonl"),
+            "{\"type\":\"user\",\"cwd\":\"/r/app\"}\n{\"type\":\"user\",\"cwd\":\"/r/app/.wt/x\"}\n",
+        )
+        .unwrap();
+        // One that only talks about a path.
+        std::fs::write(
+            proj.join("s2.jsonl"),
+            "{\"type\":\"user\",\"cwd\":\"/r/app\",\"message\":\"look at /r/app/.wt/y please\"}\n",
+        )
+        .unwrap();
+        let now = SystemTime::now();
+        let hits = scan_transcripts(std::slice::from_ref(&profile), now, ACTIVITY_WINDOW).unwrap();
+        assert_eq!(hits.len(), 2);
+        let s = Snapshot {
+            transcripts: Some(hits),
+            ..quiet()
+        };
+        assert!(s.why_live(Path::new("/r/app/.wt/x"), None, now).is_some());
+        assert_eq!(s.why_live(Path::new("/r/app/.wt/y"), None, now), None);
+        // Older than the window: not a hit.
+        let later = now + ACTIVITY_WINDOW + MIN;
+        assert!(scan_transcripts(&[profile], later, ACTIVITY_WINDOW)
+            .unwrap()
+            .is_empty());
+        // No profile folder yet: nothing, not unknown.
+        assert_eq!(
+            scan_transcripts(&[tmp.path().join("none")], now, ACTIVITY_WINDOW),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn project_dir_names_match_claude_codes() {
+        assert_eq!(
+            project_dir_name(Path::new("/Users/me/git/app/.claude/worktrees/x")),
+            "-Users-me-git-app--claude-worktrees-x"
+        );
+    }
+
+    #[test]
+    fn locks_are_stale_only_when_every_named_pid_is_gone() {
+        assert_eq!(lock_pids("claude agent agent-a1 (pid 4242)"), vec![4242]);
+        assert_eq!(lock_pids("pid=7 and PID: 9"), vec![7, 9]);
+        let dead = |_| false;
+        let alive = |_| true;
+        assert!(lock_stale(Some("agent (pid 4242)"), &dead));
+        assert!(!lock_stale(Some("agent (pid 4242)"), &alive));
+        assert!(!lock_stale(Some("on a usb disk"), &dead), "no pid: never");
+        assert!(!lock_stale(None, &dead));
+        assert!(pid_alive(std::process::id()));
+    }
+}

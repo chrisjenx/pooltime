@@ -138,6 +138,43 @@ pub struct CleanupConfig {
     /// Trim the usual build caches when they exist: Xcode DerivedData (40 GB), Gradle's build
     /// cache and transforms (20 GB each), cargo's registry cache (10 GB).
     pub builtin_caches: bool,
+    /// `on` (the default), `report` (every cleaner plans and logs, nothing is deleted) or `off`.
+    pub mode: CleanupMode,
+    /// Cleaner ids turned off on this machine (`worktrees`, `build-output`, `caches`,
+    /// `session-folders`).
+    pub off: Vec<String>,
+    /// Cleaner ids that only plan and log here.
+    pub report_only: Vec<String>,
+    /// A worktree whose HEAD is on a remote branch but not merged goes after this many idle days.
+    pub on_remote_days: u64,
+    /// A worktree with commits only on its local branch goes after this many idle days (a
+    /// backup ref under `refs/pooltime/kept/` keeps the commits).
+    pub local_days: u64,
+    /// A subagent's worktree (`agent-<17 hex>`), never pushed, goes after this many idle days
+    /// (with a backup ref).
+    pub subagent_days: u64,
+    /// A finished session whose pull request merged loses its worktree after this many quiet
+    /// minutes (unless pinned).
+    pub merged_settle_minutes: u64,
+    /// Ask `gh` whether a branch's pull request was merged with exactly the worktree's HEAD
+    /// (squash merges leave no ancestry); without it only git ancestry counts.
+    pub gh: bool,
+    /// Where sessions with no project get their folders.
+    pub sessions_root: PathBuf,
+    /// A no-project folder goes to the trash this many days after its session finished.
+    pub folder_finished_days: u64,
+    /// And is deleted from the trash this many days later.
+    pub folder_trash_days: u64,
+}
+
+/// `[cleanup] mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupMode {
+    #[default]
+    On,
+    Report,
+    Off,
 }
 
 impl Default for CleanupConfig {
@@ -149,6 +186,53 @@ impl Default for CleanupConfig {
             caches: Vec::new(),
             build_output: true,
             builtin_caches: true,
+            mode: CleanupMode::On,
+            off: Vec::new(),
+            report_only: Vec::new(),
+            on_remote_days: 30,
+            local_days: 30,
+            subagent_days: 2,
+            merged_settle_minutes: 30,
+            gh: true,
+            sessions_root: PathBuf::from("~/pooltime-sessions"),
+            folder_finished_days: 7,
+            folder_trash_days: 2,
+        }
+    }
+}
+
+impl CleanupConfig {
+    /// How cleaner `id` runs here: `off` and `report_only` name single cleaners, `mode` all.
+    pub fn mode_of(&self, id: &str) -> CleanupMode {
+        if self.mode == CleanupMode::Off || self.off.iter().any(|o| o == id) {
+            CleanupMode::Off
+        } else if self.mode == CleanupMode::Report || self.report_only.iter().any(|o| o == id) {
+            CleanupMode::Report
+        } else {
+            CleanupMode::On
+        }
+    }
+
+    /// The worktree idle limits per removal tier.
+    pub fn limits(&self) -> super::worktrees::Limits {
+        let days = |d: u64| std::time::Duration::from_secs(d.saturating_mul(86_400));
+        super::worktrees::Limits {
+            merged: std::time::Duration::from_secs(self.worktree_idle_hours.saturating_mul(3600)),
+            on_remote: days(self.on_remote_days),
+            local: days(self.local_days),
+            subagent: days(self.subagent_days),
+        }
+    }
+
+    /// [`CleanupConfig::sessions_root`] with `~/` expanded against `home`.
+    pub fn sessions_root_in(&self, home: Option<&std::path::Path>) -> Option<PathBuf> {
+        match (self.sessions_root.strip_prefix("~"), home) {
+            (Ok(rest), Some(h)) => Some(h.join(rest)),
+            (Ok(_), None) => None,
+            (Err(_), _) => self
+                .sessions_root
+                .is_absolute()
+                .then(|| self.sessions_root.clone()),
         }
     }
 }

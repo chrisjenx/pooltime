@@ -37,6 +37,19 @@ pub struct Worktree {
     pub own_commits: bool,
     /// The branch's upstream is gone (deleted after a merge, say).
     pub upstream_gone: bool,
+    /// HEAD is in the remote default branch.
+    pub in_default: bool,
+    /// The commit checked out.
+    pub head: Option<String>,
+    /// Why it is locked (`git worktree lock --reason`), when it is and one was given.
+    pub lock_reason: Option<String>,
+    /// It has a `.git` of its own; without one, git would answer for the main checkout.
+    pub has_git: bool,
+    /// The branch has (or had) an upstream: it was pushed at some point.
+    pub has_upstream: bool,
+    /// The newest merged pull request of its branch whose head is exactly this worktree's HEAD
+    /// (a squash merge leaves no ancestry to find); filled in by a cleanup pass.
+    pub merged_pr: Option<u64>,
 }
 
 impl Worktree {
@@ -59,45 +72,154 @@ impl Worktree {
     }
 }
 
+/// Which removal rule a worktree falls under, from the safest to the least safe; each has its
+/// own idle limit. A detached HEAD with commits no ref or remote holds has none: never removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    /// HEAD is in the default branch, or a merged pull request's head is exactly HEAD.
+    Merged,
+    /// The branch's upstream was deleted and nothing is unpushed.
+    UpstreamGone,
+    /// HEAD is on some remote branch (an open pull request may still be worked on here).
+    OnRemote,
+    /// A subagent's worktree (`agent-<17 hex>`), never pushed; a backup ref keeps its commits.
+    Subagent,
+    /// A branch with commits only here; a backup ref keeps them.
+    LocalBranch,
+}
+
+impl Tier {
+    /// A backup ref (`refs/pooltime/kept/…`) must be written before removal.
+    pub fn needs_backup(self) -> bool {
+        matches!(self, Tier::Subagent | Tier::LocalBranch)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Tier::Merged => "merged",
+            Tier::UpstreamGone => "upstream gone, nothing unpushed",
+            Tier::OnRemote => "on a remote, not merged",
+            Tier::Subagent => "subagent worktree, never pushed",
+            Tier::LocalBranch => "local commits only",
+        }
+    }
+}
+
+/// How long each tier must sit untouched before removal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub merged: Duration,
+    pub on_remote: Duration,
+    pub local: Duration,
+    pub subagent: Duration,
+}
+
+impl Limits {
+    pub fn of(self, tier: Tier) -> Duration {
+        match tier {
+            Tier::Merged | Tier::UpstreamGone => self.merged,
+            Tier::OnRemote => self.on_remote,
+            Tier::LocalBranch => self.local,
+            Tier::Subagent => self.subagent,
+        }
+    }
+
+    /// Every tier at `d` (tests, and event passes with no idle wait).
+    pub fn all(d: Duration) -> Self {
+        Limits {
+            merged: d,
+            on_remote: d,
+            local: d,
+            subagent: d,
+        }
+    }
+}
+
+/// `agent-` and 17 lowercase hex digits: the folder Claude Code makes for a subagent's worktree.
+pub fn subagent_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("agent-"))
+        .is_some_and(|h| h.len() == 17 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The worktree's removal tier; `None` for a detached HEAD whose commits nothing else holds.
+pub fn tier(wt: &Worktree) -> Option<Tier> {
+    if wt.in_default || wt.merged_pr.is_some() {
+        Some(Tier::Merged)
+    } else if wt.upstream_gone && !wt.unpushed {
+        Some(Tier::UpstreamGone)
+    } else if !wt.unpushed {
+        Some(Tier::OnRemote)
+    } else if subagent_name(&wt.path) && !wt.has_upstream {
+        Some(Tier::Subagent)
+    } else if wt.branch.is_some() {
+        Some(Tier::LocalBranch)
+    } else {
+        None
+    }
+}
+
+/// The lock is one whose process is gone (see [`crate::fleet::agent::cleanup::live::lock_stale`]).
+pub fn stale_lock(wt: &Worktree) -> bool {
+    wt.locked
+        && crate::fleet::agent::cleanup::live::lock_stale(
+            wt.lock_reason.as_deref(),
+            &crate::fleet::agent::cleanup::live::pid_alive,
+        )
+}
+
 /// Why the policy keeps a worktree; empty means it may be removed.
 pub fn keep_reasons(
     wt: &Worktree,
     in_use: bool,
     idle: Option<Duration>,
-    min_idle: Duration,
+    limits: &Limits,
 ) -> Vec<String> {
     let mut why = Vec::new();
-    if wt.locked {
+    if wt.locked && !stale_lock(wt) {
         why.push("locked".to_owned());
     }
     if wt.dirty {
         why.push("uncommitted changes".to_owned());
     }
-    if wt.unpushed {
-        why.push("unpushed commits".to_owned());
+    if !wt.has_git {
+        why.push("no .git of its own".to_owned());
     }
-    if !wt.merged {
-        why.push("not merged".to_owned());
+    let tier = tier(wt);
+    if tier.is_none() {
+        why.push("detached, with commits on no branch or remote".to_owned());
     }
     if in_use {
         why.push("in use".to_owned());
     }
+    let limit = tier.map(|t| limits.of(t)).unwrap_or(limits.merged);
     match idle {
         None => why.push("idle time unknown".to_owned()),
-        Some(d) if d < min_idle => why.push(format!(
-            "idle {} (< {})",
-            human_duration(d),
-            human_duration(min_idle)
-        )),
+        Some(d) if d < limit => why.push(match tier {
+            Some(t @ (Tier::OnRemote | Tier::Subagent | Tier::LocalBranch)) => format!(
+                "idle {} (< {}, {})",
+                human_duration(d),
+                human_duration(limit),
+                t.label()
+            ),
+            _ => format!("idle {} (< {})", human_duration(d), human_duration(limit)),
+        }),
         Some(_) => {}
     }
     why
 }
 
-/// `merged, clean, idle 3d`.
-pub fn removal_reason(idle: Option<Duration>) -> String {
+/// `merged, clean, idle 3d`, `merged (PR #12), clean, idle 31m`, `local commits only, clean,
+/// idle 31d`.
+pub fn removal_reason(wt: &Worktree, idle: Option<Duration>) -> String {
+    let what = match (tier(wt), wt.merged_pr) {
+        (Some(Tier::Merged), Some(n)) if !wt.in_default => format!("merged (PR #{n})"),
+        (Some(t), _) => t.label().to_owned(),
+        (None, _) => "?".to_owned(),
+    };
     format!(
-        "merged, clean, idle {}",
+        "{what}, clean, idle {}",
         idle.map_or_else(|| "?".to_owned(), human_duration)
     )
 }
@@ -105,9 +227,11 @@ pub fn removal_reason(idle: Option<Duration>) -> String {
 #[derive(Debug, Default, PartialEq)]
 struct Entry {
     path: PathBuf,
+    head: Option<String>,
     branch: Option<String>,
     bare: bool,
     locked: bool,
+    lock_reason: Option<String>,
     prunable: bool,
 }
 
@@ -127,10 +251,16 @@ fn parse_porcelain(text: &str) -> Vec<Entry> {
         let Some(e) = cur.as_mut() else { continue };
         if let Some(b) = line.strip_prefix("branch ") {
             e.branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_owned());
+        } else if let Some(h) = line.strip_prefix("HEAD ") {
+            e.head = Some(h.trim().to_owned());
         } else if line == "bare" {
             e.bare = true;
         } else if line == "locked" || line.starts_with("locked ") {
             e.locked = true;
+            e.lock_reason = line
+                .strip_prefix("locked ")
+                .map(|r| r.trim().to_owned())
+                .filter(|r| !r.is_empty());
         } else if line == "prunable" || line.starts_with("prunable ") {
             e.prunable = true;
         }
@@ -226,7 +356,24 @@ fn inspect(
     let tracked_changes = git_out(wt, &["status", "--porcelain", "--untracked-files=no"])
         .is_none_or(|s| !s.trim().is_empty());
     let own_commits = own_commits(wt, e.branch.as_deref());
+    let has_upstream = e.branch.as_deref().is_some_and(|b| {
+        git_out(
+            wt,
+            &[
+                "for-each-ref",
+                "--format=%(upstream)",
+                &format!("refs/heads/{b}"),
+            ],
+        )
+        .is_some_and(|s| !s.trim().is_empty())
+    });
     Worktree {
+        has_git: std::fs::symlink_metadata(wt.join(".git")).is_ok(),
+        has_upstream,
+        head: e.head.clone(),
+        lock_reason: e.lock_reason.clone(),
+        merged_pr: None,
+        in_default,
         tracked_changes,
         own_commits,
         upstream_gone: gone,
@@ -335,10 +482,85 @@ pub fn recheck(wt: &Worktree) -> Option<Worktree> {
         .find(|w| w.path == wt.path)
 }
 
-/// `git worktree remove` (which itself refuses a dirty tree), then a safe `git branch -d` of its
-/// branch unless that is the default branch. A failed branch delete is not an error.
-pub fn remove(wt: &Worktree) -> anyhow::Result<()> {
+/// What [`remove`] did besides removing the worktree.
+#[derive(Debug, Default, PartialEq)]
+pub struct Removal {
+    /// The backup ref written first (`refs/pooltime/kept/<name>`).
+    pub backup: Option<String>,
+    /// A stale lock was lifted.
+    pub unlocked: bool,
+}
+
+/// Prefix of the refs that keep a removed worktree's commits. Not under `refs/heads/`, so
+/// branch listings (and cleaners of `[gone]` branches) never see or drop them.
+pub const KEPT_REFS: &str = "refs/pooltime/kept/";
+
+/// Write `refs/pooltime/kept/<branch or folder name>` at the worktree's HEAD, never moving an
+/// existing ref (a second one gets the commit's short id appended), and read it back. Any
+/// failure is an error: the worktree is then kept.
+pub fn write_backup_ref(wt: &Worktree) -> anyhow::Result<String> {
+    let head = wt.head.as_deref().context("HEAD unknown")?;
+    let name = wt
+        .branch
+        .clone()
+        .or_else(|| {
+            wt.path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .context("no name for the backup ref")?;
+    let short = &head[..head.len().min(12)];
+    for candidate in [
+        format!("{KEPT_REFS}{name}"),
+        format!("{KEPT_REFS}{name}-{short}"),
+    ] {
+        if let Some(existing) = git_out(&wt.repo_path, &["rev-parse", "--verify", "-q", &candidate])
+        {
+            if existing.trim() == head {
+                return Ok(candidate);
+            }
+            continue;
+        }
+        // The empty old value: create only, never overwrite.
+        let out = git(&wt.repo_path, &["update-ref", &candidate, head, ""]).context("run git")?;
+        if !out.status.success() {
+            bail!(
+                "git update-ref {candidate}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let back = git_out(&wt.repo_path, &["rev-parse", "--verify", "-q", &candidate]);
+        if back.as_deref().map(str::trim) != Some(head) {
+            bail!("backup ref {candidate} does not read back as {short}");
+        }
+        return Ok(candidate);
+    }
+    bail!("backup refs for {name} already point elsewhere")
+}
+
+/// Remove the worktree: its backup ref first when its tier needs one (no ref, no removal); a
+/// stale lock lifted; `git worktree remove` (which itself refuses a dirty tree); then a safe
+/// `git branch -d` of its branch unless that is the default branch (refused for unmerged
+/// work, which then keeps its branch too). A failed branch delete is not an error.
+pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
+    let mut done = Removal::default();
+    if tier(wt).is_some_and(Tier::needs_backup) {
+        done.backup = Some(write_backup_ref(wt).context("write a backup ref")?);
+    }
     let path = wt.path.to_string_lossy();
+    if wt.locked {
+        if !stale_lock(wt) {
+            bail!("locked");
+        }
+        let out = git(&wt.repo_path, &["worktree", "unlock", &path]).context("run git")?;
+        if !out.status.success() {
+            bail!(
+                "git worktree unlock {path}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        done.unlocked = true;
+    }
     let out = git(&wt.repo_path, &["worktree", "remove", &path]).context("run git")?;
     if !out.status.success() {
         bail!(
@@ -359,7 +581,7 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(done)
 }
 
 #[cfg(test)]
@@ -485,17 +707,32 @@ pub(crate) mod tests {
             tracked_changes: false,
             own_commits: true,
             upstream_gone: false,
+            in_default: true,
+            head: Some("abc".into()),
+            lock_reason: None,
+            has_git: true,
+            has_upstream: true,
+            merged_pr: None,
         }
     }
 
     const DAY: Duration = Duration::from_secs(86_400);
 
-    #[test]
-    fn only_a_merged_clean_pushed_idle_unused_unlocked_worktree_may_go() {
-        let idle = Some(2 * DAY);
-        assert!(keep_reasons(&safe(), false, idle, DAY).is_empty());
+    fn limits() -> Limits {
+        Limits {
+            merged: DAY,
+            on_remote: 30 * DAY,
+            local: 30 * DAY,
+            subagent: 2 * DAY,
+        }
+    }
 
-        let cases: [(&str, Worktree, bool, Option<Duration>); 7] = [
+    #[test]
+    fn only_a_clean_idle_unused_unlocked_worktree_may_go() {
+        let idle = Some(2 * DAY);
+        assert!(keep_reasons(&safe(), false, idle, &limits()).is_empty());
+
+        let cases: [(&str, Worktree, bool, Option<Duration>); 6] = [
             (
                 "uncommitted changes",
                 Worktree {
@@ -506,27 +743,18 @@ pub(crate) mod tests {
                 idle,
             ),
             (
-                "unpushed commits",
-                Worktree {
-                    unpushed: true,
-                    ..safe()
-                },
-                false,
-                idle,
-            ),
-            (
-                "not merged",
-                Worktree {
-                    merged: false,
-                    ..safe()
-                },
-                false,
-                idle,
-            ),
-            (
                 "locked",
                 Worktree {
                     locked: true,
+                    ..safe()
+                },
+                false,
+                idle,
+            ),
+            (
+                "no .git of its own",
+                Worktree {
+                    has_git: false,
                     ..safe()
                 },
                 false,
@@ -542,8 +770,94 @@ pub(crate) mod tests {
             ("idle time unknown", safe(), false, None),
         ];
         for (why, wt, in_use, idle) in cases {
-            assert_eq!(keep_reasons(&wt, in_use, idle, DAY), vec![why.to_owned()]);
+            assert_eq!(
+                keep_reasons(&wt, in_use, idle, &limits()),
+                vec![why.to_owned()]
+            );
         }
+    }
+
+    #[test]
+    fn removal_tiers_and_their_idle_limits() {
+        let unmerged = Worktree {
+            in_default: false,
+            merged: false,
+            ..safe()
+        };
+        // Pushed, not merged: 30 days.
+        assert_eq!(tier(&unmerged), Some(Tier::OnRemote));
+        assert_eq!(
+            keep_reasons(&unmerged, false, Some(3 * DAY), &limits()),
+            ["idle 3d (< 30d, on a remote, not merged)"]
+        );
+        assert!(keep_reasons(&unmerged, false, Some(31 * DAY), &limits()).is_empty());
+        // A merged pull request at HEAD (a squash merge): merged.
+        let squashed = Worktree {
+            merged_pr: Some(12),
+            unpushed: true,
+            ..unmerged.clone()
+        };
+        assert_eq!(tier(&squashed), Some(Tier::Merged));
+        assert_eq!(
+            removal_reason(&squashed, Some(2 * DAY)),
+            "merged (PR #12), clean, idle 2d"
+        );
+        // Upstream deleted, nothing unpushed.
+        let gone = Worktree {
+            upstream_gone: true,
+            ..unmerged.clone()
+        };
+        assert_eq!(tier(&gone), Some(Tier::UpstreamGone));
+        // Local commits on a branch: 30 days, with a backup ref.
+        let local = Worktree {
+            unpushed: true,
+            ..unmerged.clone()
+        };
+        assert_eq!(tier(&local), Some(Tier::LocalBranch));
+        assert!(Tier::LocalBranch.needs_backup());
+        // A subagent's worktree, never pushed: 2 days.
+        let sub = Worktree {
+            path: "/r/app/.claude/worktrees/agent-a834c138fe4670dd8".into(),
+            has_upstream: false,
+            ..local.clone()
+        };
+        assert_eq!(tier(&sub), Some(Tier::Subagent));
+        assert!(keep_reasons(&sub, false, Some(3 * DAY), &limits()).is_empty());
+        // Pushed once: it counts as a local branch.
+        let pushed_once = Worktree {
+            has_upstream: true,
+            ..sub.clone()
+        };
+        assert_eq!(tier(&pushed_once), Some(Tier::LocalBranch));
+        // Detached with commits nothing else holds: never.
+        let detached = Worktree {
+            branch: None,
+            ..local
+        };
+        assert_eq!(tier(&detached), None);
+        assert!(keep_reasons(&detached, false, Some(400 * DAY), &limits())
+            .contains(&"detached, with commits on no branch or remote".to_owned()));
+        assert!(!subagent_name(Path::new("/x/agent-a834c138fe4670dd")));
+        assert!(!subagent_name(Path::new("/x/agent-a834c138fe4670ddz")));
+    }
+
+    #[test]
+    fn a_lock_naming_a_dead_process_is_stale() {
+        let wt = Worktree {
+            locked: true,
+            lock_reason: Some("claude agent agent-x (pid 4194303)".into()),
+            ..safe()
+        };
+        assert!(stale_lock(&wt));
+        assert!(keep_reasons(&wt, false, Some(2 * DAY), &limits()).is_empty());
+        let live = Worktree {
+            lock_reason: Some(format!("agent (pid {})", std::process::id())),
+            ..wt.clone()
+        };
+        assert_eq!(
+            keep_reasons(&live, false, Some(2 * DAY), &limits()),
+            ["locked"]
+        );
     }
 
     #[test]
@@ -559,7 +873,10 @@ pub(crate) mod tests {
         assert_eq!(human_duration(Duration::from_secs(40)), "40s");
         assert_eq!(human_duration(Duration::from_secs(600)), "10m");
         assert_eq!(human_duration(Duration::from_secs(7200)), "2h");
-        assert_eq!(removal_reason(Some(3 * DAY)), "merged, clean, idle 3d");
+        assert_eq!(
+            removal_reason(&safe(), Some(3 * DAY)),
+            "merged, clean, idle 3d"
+        );
     }
 
     #[test]
