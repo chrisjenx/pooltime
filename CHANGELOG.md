@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.24.0](https://github.com/chrisjenx/pooltime/compare/v1.23.1...v1.24.0) (2026-12-19)
+
+
+### Features
+
+* **fleet:** `pooltime fleet update` updates the server's host and every machine from any admin view ([#165](https://github.com/chrisjenx/pooltime/issues/165)) ([202138d](https://github.com/chrisjenx/pooltime/commit/202138db112df57cb63cfcab3cbfc0bb666fc995))
+* **fleet:** open fleet sessions through the server, no ssh needed ([#164](https://github.com/chrisjenx/pooltime/issues/164)) ([ab77b18](https://github.com/chrisjenx/pooltime/commit/ab77b18ce73c2bd3a9a249546da6d51ab30f06eb))
+
 ## [1.23.1](https://github.com/chrisjenx/pooltime/compare/v1.23.0...v1.23.1) (2026-12-19)
 
 
