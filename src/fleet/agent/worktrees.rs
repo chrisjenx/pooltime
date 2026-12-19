@@ -51,10 +51,10 @@ pub struct Worktree {
     /// The newest merged pull request of its branch whose head is exactly this worktree's HEAD
     /// (a squash merge leaves no ancestry to find); filled in by a cleanup pass.
     pub merged_pr: Option<u64>,
-    /// A git-ignored folder in it holds a repo or worktree of its own (a `.git`) or a
-    /// machine-local file (`.env*`, ...), or couldn't be searched: `git worktree remove` would
-    /// delete them with the ignored folder.
-    pub ignored_local: bool,
+    /// Why its git-ignored folders keep it: one holds a repo or worktree of its own (a `.git`)
+    /// or a machine-local file (`.env*`, ...), which `git worktree remove` would delete with
+    /// it, or one couldn't be searched, or they were too big to search. `None`: nothing found.
+    pub ignored_local: Option<&'static str>,
 }
 
 impl Worktree {
@@ -193,8 +193,8 @@ pub fn keep_reasons(
     if wt.has_upstream.is_none() {
         why.push("whether it was pushed is unknown".to_owned());
     }
-    if wt.ignored_local {
-        why.push("a git-ignored folder holds a repo or local files".to_owned());
+    if let Some(why_ignored) = wt.ignored_local {
+        why.push(why_ignored.to_owned());
     }
     if !wt.has_git {
         why.push("no .git of its own".to_owned());
@@ -356,9 +356,10 @@ fn inspect(
         ],
     );
     let dirty = status.as_deref().is_none_or(dirty_or_local);
-    let ignored_local = status
-        .as_deref()
-        .is_none_or(|s| ignored_dirs_hold_local(wt, s));
+    let ignored_local = match status.as_deref() {
+        Some(s) => ignored_dirs_hold_local(wt, s, IGNORED_WALK_BUDGET),
+        None => Some(IGNORED_UNSEARCHABLE),
+    };
     let unpushed = git_out(
         wt,
         &["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"],
@@ -422,59 +423,69 @@ fn dirty_or_local(status: &str) -> bool {
 /// (and keeps the worktree).
 const IGNORED_WALK_BUDGET: usize = 1_000_000;
 
-/// Whether a git-ignored folder in the `git status --porcelain --ignored=matching` output holds
-/// a `.git` file or folder (a repo or worktree, whose commits and changes `git worktree remove`
-/// would delete unseen) or a machine-local file, at any depth, symlinks not followed. An
-/// unreadable folder, a strange name or a folder too big to search counts as holding one.
-fn ignored_dirs_hold_local(wt: &Path, status: &str) -> bool {
-    let mut budget = IGNORED_WALK_BUDGET;
+/// Keep reasons from the search of a worktree's git-ignored folders.
+pub const IGNORED_HOLDS: &str = "a git-ignored folder holds a repo or local files";
+pub const IGNORED_UNSEARCHABLE: &str = "a git-ignored folder can't be searched";
+pub const IGNORED_TOO_BIG: &str = "its git-ignored folders are too big to search";
+
+/// Why the git-ignored folders in the `git status --porcelain --ignored=matching` output keep
+/// the worktree: one holds a `.git` file or folder (a repo or worktree, whose commits and
+/// changes `git worktree remove` would delete unseen) or a machine-local file, at any depth,
+/// symlinks not followed; or one can't be read or has a strange name; or more than `budget`
+/// entries would have to be looked at. `None` when nothing was found.
+fn ignored_dirs_hold_local(wt: &Path, status: &str, budget: usize) -> Option<&'static str> {
+    let mut budget = budget;
     for line in status.lines() {
         let Some(rel) = line.strip_prefix("!! ") else {
             continue;
         };
         // A quoted name (unusual characters): don't guess what it is.
         if rel.starts_with('"') {
-            return true;
+            return Some(IGNORED_UNSEARCHABLE);
         }
         if !rel.ends_with('/') {
             continue;
         }
         let dir = wt.join(rel.trim_end_matches('/'));
-        if holds_local(&dir, &mut budget) {
-            return true;
+        if let Some(why) = holds_local(&dir, &mut budget) {
+            return Some(why);
         }
     }
-    false
+    None
 }
 
 /// A `.git` or machine-local file in `dir` or below it (see [`ignored_dirs_hold_local`]).
-fn holds_local(dir: &Path, budget: &mut usize) -> bool {
+fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else {
-            return true;
+            return Some(IGNORED_UNSEARCHABLE);
         };
         for e in rd {
-            let Ok(e) = e else { return true };
+            let Ok(e) = e else {
+                return Some(IGNORED_UNSEARCHABLE);
+            };
             if *budget == 0 {
-                return true;
+                return Some(IGNORED_TOO_BIG);
             }
             *budget -= 1;
             let name = e.file_name();
             let Some(name) = name.to_str() else {
-                return true;
+                return Some(IGNORED_UNSEARCHABLE);
             };
-            let Ok(ft) = e.file_type() else { return true };
+            let Ok(ft) = e.file_type() else {
+                return Some(IGNORED_UNSEARCHABLE);
+            };
             let rel = e.path();
             if name == ".git" || is_local_file(&rel.to_string_lossy()) {
-                return true;
+                return Some(IGNORED_HOLDS);
             }
             if ft.is_dir() {
                 stack.push(rel);
             }
         }
     }
-    false
+    None
 }
 
 fn is_local_file(path: &str) -> bool {
@@ -790,7 +801,7 @@ pub(crate) mod tests {
             has_git: true,
             has_upstream: Some(true),
             merged_pr: None,
-            ignored_local: false,
+            ignored_local: None,
         }
     }
 
@@ -988,23 +999,53 @@ pub(crate) mod tests {
         let wt = tmp.path();
         std::fs::create_dir_all(wt.join("target/debug/deps")).unwrap();
         std::fs::write(wt.join("target/debug/deps/a.rlib"), "x").unwrap();
-        assert!(!ignored_dirs_hold_local(wt, "!! target/\n"));
+        let search = |status: &str| ignored_dirs_hold_local(wt, status, IGNORED_WALK_BUDGET);
+        assert_eq!(search("!! target/\n"), None);
         // Files and untracked lines are not searched here.
-        assert!(!ignored_dirs_hold_local(wt, "!! a.log\n?? new/\n"));
+        assert_eq!(search("!! a.log\n?? new/\n"), None);
         // A nested worktree (a `.git` file) deep down.
         std::fs::create_dir_all(wt.join("target/x/y/z")).unwrap();
         std::fs::write(wt.join("target/x/y/z/.git"), "gitdir: /elsewhere").unwrap();
-        assert!(ignored_dirs_hold_local(wt, "!! target/\n"));
+        assert_eq!(search("!! target/\n"), Some(IGNORED_HOLDS));
         std::fs::remove_file(wt.join("target/x/y/z/.git")).unwrap();
         // A symlink to a repo is not followed.
         std::fs::create_dir_all(wt.join("other/.git")).unwrap();
         std::os::unix::fs::symlink(wt.join("other"), wt.join("target/link")).unwrap();
-        assert!(!ignored_dirs_hold_local(wt, "!! target/\n"));
+        assert_eq!(search("!! target/\n"), None);
         // A folder that can't be read, a quoted name or a vanished folder: kept.
-        assert!(ignored_dirs_hold_local(wt, "!! gone/\n"));
-        assert!(ignored_dirs_hold_local(wt, "!! \"we\\tird/\"\n"));
-        let mut budget = 2;
-        assert!(holds_local(&wt.join("target"), &mut budget), "over budget");
+        assert_eq!(search("!! gone/\n"), Some(IGNORED_UNSEARCHABLE));
+        assert_eq!(search("!! \"we\\tird/\"\n"), Some(IGNORED_UNSEARCHABLE));
+    }
+
+    #[test]
+    fn ignored_folders_too_big_to_search_say_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        std::fs::create_dir_all(wt.join("target/a/b")).unwrap();
+        for i in 0..5 {
+            std::fs::write(wt.join(format!("target/a/b/{i}.o")), "x").unwrap();
+        }
+        // 2 folders and 5 files: a budget of 7 searches it all, 6 doesn't.
+        assert_eq!(ignored_dirs_hold_local(wt, "!! target/\n", 7), None);
+        assert_eq!(
+            ignored_dirs_hold_local(wt, "!! target/\n", 6),
+            Some(IGNORED_TOO_BIG)
+        );
+        // The budget spans every ignored folder.
+        std::fs::create_dir_all(wt.join("build")).unwrap();
+        std::fs::write(wt.join("build/out"), "x").unwrap();
+        assert_eq!(
+            ignored_dirs_hold_local(wt, "!! target/\n!! build/\n", 7),
+            Some(IGNORED_TOO_BIG)
+        );
+        let wtree = Worktree {
+            ignored_local: Some(IGNORED_TOO_BIG),
+            ..safe()
+        };
+        assert_eq!(
+            keep_reasons(&wtree, false, Some(2 * DAY), &limits()),
+            ["its git-ignored folders are too big to search"]
+        );
     }
 
     #[test]

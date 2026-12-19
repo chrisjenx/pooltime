@@ -1971,9 +1971,10 @@ Whatever the tier, a worktree is removed only when all of these hold:
 - it has no uncommitted changes and no untracked files, and no git-ignored files that hold the
   machine's own setup (`.env*`, `CLAUDE.local.md`, `.claude/settings.local.json`,
   `local.properties`) at any depth, and no git-ignored folder that holds a repo or worktree of its
-  own (a `.git`; the search doesn't follow symlinks, and a folder it can't read keeps the
-  worktree); other ignored files, such as build output, go with it. `git status` failing counts as
-  changes, and so does git failing to say whether the branch was ever pushed;
+  own (a `.git`; the search doesn't follow symlinks, and a folder it can't read, or ignored
+  folders too big to search, over a million entries, keep the worktree); other ignored files,
+  such as build output, go with it. `git status` failing counts as changes, and so does git
+  failing to say whether the branch was ever pushed;
 - it has a `.git` of its own, and no other worktree inside it (a worktree made from inside another
   goes first);
 - nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
