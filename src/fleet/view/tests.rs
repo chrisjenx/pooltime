@@ -3806,6 +3806,14 @@ fn ctrl_g_opens_move_picker_without_own_machine() {
     let mut a = movable();
     a.select(&RowId::session("laptop-api refactor"));
     assert!(screen(&a, 120, 30).contains("ctrl+g"), "the hint names it");
+    // The help keeps every key and adds the move key on a row of its own.
+    a.help = true;
+    let help = screen(&a, 120, 30);
+    assert!(
+        help.contains("? to close") && help.contains("ctrl+g to move"),
+        "{help}"
+    );
+    a.help = false;
     ctrl_g(&mut a);
     let pick = a.move_pick.as_ref().expect("the picker is open");
     let labels: Vec<&str> = pick.choices.iter().map(|c| c.label.as_str()).collect();
@@ -3830,6 +3838,8 @@ fn ctrl_g_opens_move_picker_without_own_machine() {
     old.select(&RowId::session("laptop-api refactor"));
     ctrl_g(&mut old);
     assert!(old.move_pick.is_none());
+    assert!(!screen(&old, 120, 30).contains("ctrl+g to move"));
+    old.help = true;
     assert!(!screen(&old, 120, 30).contains("ctrl+g to move"));
 }
 

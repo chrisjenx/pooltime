@@ -2529,22 +2529,16 @@ impl App {
     /// Where `s` can move: `@remote`, `@local`, then each online machine (not its own) whose
     /// agent moves sessions and serves its profile, with the placement summary of each.
     fn move_choices(&self, s: &FleetSession) -> Vec<MoveChoice> {
-        use crate::fleet::proto::{effective_location, valid_github_project, MachineLocation};
+        use crate::fleet::proto::{effective_location, MachineLocation};
         use crate::fleet::server::placement::{
-            choose, repo_name, session_keys, Candidate, Request, Target, Weights,
+            self as placement, choose, Candidate, Request, Target, Weights,
         };
         let reports = self.machine_reports();
         // The repo as the server keys it for the move (its GitHub project, else its name).
         let repo = reports
             .iter()
             .find(|r| r.machine == s.machine)
-            .and_then(|r| {
-                let keys = session_keys(r, &s.info);
-                keys.iter()
-                    .find(|k| valid_github_project(k))
-                    .or_else(|| keys.iter().find(|k| repo_name(r, k).is_some()))
-                    .map(|k| (*k).to_owned())
-            });
+            .and_then(|r| placement::session_repo(r, &s.info));
         let profile = s.info.profile.as_deref();
         // Every machine stays a candidate (a clone's source may be any), only those that can
         // take it online.

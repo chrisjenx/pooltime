@@ -905,7 +905,8 @@ impl Client {
     }
 
     /// `POST /sessions/{id}/move`: ask for the session to move to `to` (a machine, `@remote` or
-    /// `@local`); `force` lets an older Claude Code on the target take it. A refusal is a
+    /// `@local`). `force` skips the wind-down (whatever runs is stopped now, with no handover)
+    /// and lets a machine with an older Claude Code take it. A refusal is a
     /// [`crate::fleet::retry::Refused`] saying why.
     pub async fn move_session(
         &self,

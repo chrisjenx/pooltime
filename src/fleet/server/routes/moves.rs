@@ -15,10 +15,7 @@ use serde_json::json;
 use super::uploads::uploads;
 use super::{authorize, json_body, not_blank, ApiError, Shared};
 use crate::fleet::claude::rewind::{parse_version, TESTED_BELOW, TESTED_FROM};
-use crate::fleet::proto::{
-    capability, valid_github_project, valid_move_id, MachineReport, SessionInfo, UploadRequest,
-    UploadStatus,
-};
+use crate::fleet::proto::{capability, valid_move_id, UploadRequest, UploadStatus};
 use crate::fleet::server::auth::Role;
 use crate::fleet::server::moves::{abort_refusal, new_move_id, MoveEvent, MoveRecord, SOURCE_AWAY};
 use crate::fleet::server::placement::{self, Target};
@@ -32,19 +29,6 @@ struct MoveRequest {
 
 fn conflict(m: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::CONFLICT, m)
-}
-
-/// The repo a session works in, as the key machines know it by: the GitHub project of the repo
-/// holding its folder on `source` (else that repo's name), else its own `owner/repo`.
-fn session_repo(source: &MachineReport, s: &SessionInfo) -> Option<String> {
-    let keys = placement::session_keys(source, s);
-    keys.iter()
-        .find(|k| valid_github_project(k))
-        .or_else(|| {
-            keys.iter()
-                .find(|k| placement::repo_name(source, k).is_some())
-        })
-        .map(|k| (*k).to_owned())
 }
 
 /// Moving is tested on the same Claude Code range as rewind; a target older than the source is
@@ -107,7 +91,7 @@ pub(super) async fn request(
             .report_of(&from)
             .cloned()
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such machine"))?;
-        let repo = session_repo(&source, &session).ok_or_else(|| {
+        let repo = placement::session_repo(&source, &session).ok_or_else(|| {
             conflict(format!(
                 "the session's folder is in no repo machine {from} knows, so it can't be moved"
             ))

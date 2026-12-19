@@ -31,7 +31,6 @@ pub const ROSE: Color = Color::Rgb(0xff, 0x6b, 0x80);
 const NAME_MAX: usize = 50;
 const AGE_WIDTH: usize = 3;
 const HEAD_HEIGHT: u16 = 5;
-const HELP_ROWS: u16 = 4;
 const INPUT_MAX_LINES: usize = 6;
 const PLACEHOLDER: &str = "describe a task for a new session";
 const ARMED: &str = "ctrl+x again to remove";
@@ -628,16 +627,17 @@ fn new_session_footer(app: &App, now: Instant) -> bool {
         && !app.input.is_empty()
 }
 
-/// Claude Code's shortcut table (3 rows of 4), our additions folded in where it has room.
-fn help_cells(app: &App) -> [&'static str; 16] {
+/// Claude Code's shortcut table (rows of 4), our additions folded in where it has room; a fifth
+/// row for the move key when the fleet server moves sessions.
+fn help_cells(app: &App) -> Vec<&'static str> {
     if app.mode == ViewMode::Assistant {
-        return super::assistant::help_cells();
+        return super::assistant::help_cells().to_vec();
     }
     let pin = match app.selected_session() {
         Some(s) if s.info.pinned => "ctrl+t to unpin",
         _ => "ctrl+t to pin",
     };
-    [
+    let mut cells = vec![
         "shift+↑/↓ to reorder",
         "opt+↑/↓ to jump groups",
         "@ to mention",
@@ -649,31 +649,40 @@ fn help_cells(app: &App) -> [&'static str; 16] {
         "ctrl+f to find",
         "ctrl+j for newline",
         "opt+1-9 to open",
-        // The close key is `?` (or esc) again; the move key takes its place where it works.
-        if app.can_move() {
-            "ctrl+g to move"
-        } else {
-            "? to close"
-        },
+        "? to close",
         "ctrl+o to choose machine",
         "ctrl+] to leave a session",
         "ctrl+v to paste an image",
         "p to switch profiles",
-    ]
+    ];
+    if app.can_move() {
+        cells.extend(["ctrl+g to move", "", "", ""]);
+    }
+    cells
+}
+
+/// The rows the help table takes, when it shows.
+fn help_rows(app: &App) -> u16 {
+    if app.help {
+        (help_cells(app).len() / 4) as u16
+    } else {
+        0
+    }
 }
 
 fn help_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let cells = help_cells(app);
+    let rows = cells.len() / 4;
     let widths: Vec<usize> = (0..4)
         .map(|c| {
-            (0..HELP_ROWS as usize)
+            (0..rows)
                 .map(|r| cells[r * 4 + c].chars().count())
                 .max()
                 .unwrap_or(0)
                 + 4
         })
         .collect();
-    (0..HELP_ROWS as usize)
+    (0..rows)
         .map(|r| {
             let mut line = String::from("  ");
             for c in 0..4 {
@@ -1212,15 +1221,15 @@ fn fit_suggestions(n: usize, room: u16) -> (usize, u16) {
 }
 
 /// The peek box's tallest height in `area` (see [`layout`]).
-fn peek_room(area: Rect, help: bool) -> u16 {
-    let foot = if help { HELP_ROWS } else { 1 };
+fn peek_room(area: Rect, help: u16) -> u16 {
+    let foot = help.max(1);
     area.height.saturating_sub(HEAD_HEIGHT + foot + 3).max(5)
 }
 
 /// `peek` is the peek box's wanted height (when it shows), `input` the bottom input's line count,
-/// `suggestions` how many completions there are.
-fn layout(area: Rect, help: bool, peek: Option<u16>, input: usize, suggestions: usize) -> Areas {
-    let foot = if help { HELP_ROWS } else { 1 };
+/// `suggestions` how many completions there are; `help` the help table's rows (0: hidden).
+fn layout(area: Rect, help: u16, peek: Option<u16>, input: usize, suggestions: usize) -> Areas {
+    let foot = help.max(1);
     // The peek box takes the input's place, as in Claude Code.
     let (peek, input, rules) = match peek {
         Some(wanted) => (wanted.min(peek_room(area, help)), 0, 0),
@@ -1340,13 +1349,19 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     };
     // They take what the box has left after its borders, a line of text, the gap and the reply.
     let reply_room = peek_parts.as_ref().map_or(0, |(_, reply)| {
-        peek_room(area, app.help).saturating_sub(reply.0.len() as u16 + 4)
+        peek_room(area, help_rows(app)).saturating_sub(reply.0.len() as u16 + 4)
     });
     let (reply_window, reply_rows) = fit_suggestions(reply_suggestions.len(), reply_room);
     let wanted = peek_parts
         .as_ref()
         .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3);
-    let areas = layout(area, app.help, wanted, input.0.len(), suggestions.len());
+    let areas = layout(
+        area,
+        help_rows(app),
+        wanted,
+        input.0.len(),
+        suggestions.len(),
+    );
     let mut hit = Hit {
         list: areas.list,
         ..Hit::default()

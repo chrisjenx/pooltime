@@ -1040,6 +1040,11 @@ async fn failed_cleanup_keeps_the_marker_and_finishes_when_sent_again() {
     let rec = w.src.settle(&id).await;
     assert_eq!(rec.step, MoveStep::CleaningUp);
     assert!(rec.error.unwrap().contains("tried again"));
+    let p = w.src.ctx.moves.progress();
+    let p = p.iter().find(|p| p.move_id == id).unwrap();
+    assert_eq!(p.step, MoveStep::CleaningUp);
+    assert!(p.error.as_deref().unwrap().contains("tried again"));
+    assert!(p.detail.as_deref().unwrap().contains("tried again"));
     // Still marked: no reply, stop or removal starts the stopped job again.
     assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
     assert!(lock::refuse_reply_if_stopped(&[&w.sid]).is_err());
@@ -1076,6 +1081,18 @@ async fn a_worktree_changed_after_the_move_keeps_its_job() {
         detail.contains("worktree changed after the move") && detail.contains("by hand"),
         "{detail}"
     );
+    // The report the server reads carries the note and the error.
+    let p = w
+        .src
+        .ctx
+        .moves
+        .progress()
+        .into_iter()
+        .find(|p| p.move_id == id)
+        .unwrap();
+    assert_eq!(p.step, MoveStep::CleaningUp);
+    assert_eq!(p.detail.as_deref(), Some(detail.as_str()));
+    assert_eq!(p.error.as_deref(), Some(detail.as_str()));
     assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
     assert!(w.src.cfg.join("jobs").join(&w.job).is_dir());
     assert!(w.folder.join("later.txt").is_file());

@@ -41,7 +41,8 @@ pub struct MoveArgs {
     /// Where to: a machine's name, `@remote` or `@local` (the least loaded machine there).
     #[arg(required_unless_present = "abort", conflicts_with = "abort")]
     pub to: Option<String>,
-    /// Move it even to a machine with an older Claude Code.
+    /// Skip the wind-down: stop whatever is running now, with no handover. Also lets a
+    /// machine with an older Claude Code take it.
     #[arg(long, conflicts_with = "abort")]
     pub force: bool,
     /// Give up the session's move instead (until it is committed); it stays where it was.
@@ -411,24 +412,28 @@ const MOVE_POLL: Duration = Duration::from_secs(2);
 /// How long it keeps asking while the server can't be reached.
 const MOVE_UNREACHABLE_FOR: Duration = Duration::from_secs(120);
 
-/// The session `arg` names: its id, the one id starting with it, or the one session so named.
+/// The session `arg` names: its id, else the one session so named or whose id starts with it
+/// (a name and a prefix naming different sessions is ambiguous).
 fn pick_session<'a>(snap: &'a Snapshot, arg: &str) -> anyhow::Result<&'a FleetSession> {
     let arg = arg.trim();
     anyhow::ensure!(!arg.is_empty(), "give a session id or name");
     if let Some(s) = snap.sessions.iter().find(|s| s.info.session_id == arg) {
         return Ok(s);
     }
+    // Sessions so named, then those whose id starts with it: one of either, or the choice.
     let mut found: Vec<&FleetSession> = snap
         .sessions
         .iter()
-        .filter(|s| s.info.session_id.starts_with(arg))
+        .filter(|s| s.info.name == arg)
         .collect();
-    if found.is_empty() {
-        found = snap
-            .sessions
-            .iter()
-            .filter(|s| s.info.name == arg)
-            .collect();
+    for s in snap
+        .sessions
+        .iter()
+        .filter(|s| s.info.session_id.starts_with(arg))
+    {
+        if !found.iter().any(|f| f.info.session_id == s.info.session_id) {
+            found.push(s);
+        }
     }
     match found.as_slice() {
         [one] => Ok(one),
@@ -516,12 +521,18 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
     );
     let mut last = String::new();
     let mut last_ok = Instant::now();
+    let mut took_over_at: Option<Instant> = None;
     loop {
         tokio::time::sleep(MOVE_POLL).await;
         let rec = match client.get_move(&accepted.move_id).await {
             Ok(r) => {
                 last_ok = Instant::now();
                 r
+            }
+            // The server answered no (the move is gone, this view may not): no use asking again.
+            Err(e) if refused(&e).is_some_and(|r| definite(r.status)) => {
+                println!("can't follow the move of {name}: {}", refusal(&e));
+                return Ok(1);
             }
             Err(e) if last_ok.elapsed() < MOVE_UNREACHABLE_FOR => {
                 tracing::debug!(error = %format!("{e:#}"), "fleet move: no answer yet");
@@ -539,17 +550,52 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
             println!("{line}");
             last = line;
         }
-        match rec.state {
-            MoveStep::Done => {
-                println!("{name} moved to {}", rec.to);
-                return Ok(0);
-            }
-            MoveStep::Aborted | MoveStep::Failed => {
-                println!("the move of {name} {}", step_words(rec.state));
-                return Ok(1);
-            }
-            _ => {}
+        let took_over = if rec.committed() && rec.target_done {
+            took_over_at.get_or_insert_with(Instant::now).elapsed()
+        } else {
+            took_over_at = None;
+            Duration::ZERO
+        };
+        if let Some((text, code)) = follow_end(&name, &rec, took_over) {
+            println!("{text}");
+            return Ok(code);
         }
+    }
+}
+
+/// How long `pooltime fleet move` waits for the source's cleanup once the target runs the
+/// session (a source that is away or keeps the session's folder could take hours).
+const CLEANUP_WAIT: Duration = Duration::from_secs(30);
+
+/// A refusal that asking again won't change: any 4xx but a rate limit.
+fn definite(status: reqwest::StatusCode) -> bool {
+    status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+/// Whether following the move ends at `rec`, with what to say and the exit code; `took_over` is
+/// how long the target has been running the session (zero before).
+fn follow_end(name: &str, rec: &MoveRecord, took_over: Duration) -> Option<(String, i32)> {
+    use crate::fleet::proto::MoveStep;
+    match rec.state {
+        MoveStep::Done => Some((format!("{name} moved to {}", rec.to), 0)),
+        MoveStep::Aborted | MoveStep::Failed => {
+            Some((format!("the move of {name} {}", step_words(rec.state)), 1))
+        }
+        _ if rec.committed() && rec.target_done && took_over >= CLEANUP_WAIT => {
+            let cleanup = rec
+                .error
+                .as_deref()
+                .or(rec.detail.as_deref())
+                .unwrap_or("pending");
+            Some((
+                format!(
+                    "{name} moved to {}; the source's cleanup: {cleanup}",
+                    rec.to
+                ),
+                0,
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -626,6 +672,17 @@ mod tests {
         assert!(many.contains("abc123  fix the bug on laptop"), "{many}");
         assert!(id("docs").unwrap_err().to_string().contains("ffe789"));
         assert!(id("nope").is_err());
+        // A name that is also the start of another session's id: both are listed.
+        let mut snap2 = snap.clone();
+        snap2.sessions[1].info.name = "ffe".into();
+        let both = pick_session(&snap2, "ffe").unwrap_err().to_string();
+        assert!(both.contains("abd456") && both.contains("ffe789"), "{both}");
+        // The name and the prefix name the same session: no doubt.
+        snap2.sessions[0].info.name = "abc".into();
+        assert_eq!(
+            pick_session(&snap2, "abc").unwrap().info.session_id,
+            "abc123"
+        );
         assert!(id(" ").is_err());
     }
 
@@ -653,6 +710,60 @@ mod tests {
         rec.detail = None;
         rec.error = Some("the pack is too big".into());
         assert_eq!(move_line(&rec), "aborted · the pack is too big");
+    }
+
+    #[test]
+    fn following_a_move_ends_once_the_target_runs_it_a_while() {
+        use crate::fleet::proto::MoveStep;
+        let mut rec = MoveRecord::new(
+            "m0123456789abcdef".into(),
+            "s1".into(),
+            "laptop".into(),
+            "mini-1".into(),
+            false,
+            "fix the bug".into(),
+            None,
+            None,
+            None,
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+        let end = |rec: &MoveRecord, secs| follow_end("fix", rec, Duration::from_secs(secs));
+        rec.state = MoveStep::Packing;
+        assert_eq!(end(&rec, 600), None);
+        // Committed, the target still starting it: keep following.
+        rec.committed_at = Some(std::time::SystemTime::UNIX_EPOCH);
+        rec.state = MoveStep::Resuming;
+        assert_eq!(end(&rec, 600), None);
+        // The target runs it; the source cleans up (or is away): a while, then done.
+        rec.target_done = true;
+        rec.state = MoveStep::Running;
+        assert_eq!(end(&rec, 5), None);
+        assert_eq!(
+            end(&rec, 30),
+            Some((
+                "fix moved to mini-1; the source's cleanup: pending".into(),
+                0
+            ))
+        );
+        rec.state = MoveStep::CleaningUp;
+        rec.error = Some("the session's worktree changed after the move; remove it by hand".into());
+        let (text, code) = end(&rec, 31).unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            text.ends_with(
+                "cleanup: the session's worktree changed after the move; remove it by hand"
+            ),
+            "{text}"
+        );
+        rec.state = MoveStep::Done;
+        rec.error = None;
+        assert_eq!(end(&rec, 0), Some(("fix moved to mini-1".into(), 0)));
+        rec.state = MoveStep::Aborted;
+        assert_eq!(end(&rec, 0).unwrap().1, 1);
+        assert!(definite(reqwest::StatusCode::NOT_FOUND));
+        assert!(definite(reqwest::StatusCode::FORBIDDEN));
+        assert!(!definite(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(!definite(reqwest::StatusCode::BAD_GATEWAY));
     }
 
     #[test]
