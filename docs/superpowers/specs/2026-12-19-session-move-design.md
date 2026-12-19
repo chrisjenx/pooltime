@@ -374,3 +374,52 @@ The spike (step 8: resume of a copied transcript, id relinking, where schedules,
 MCP tasks live and how to re-arm them). The exact command split and the server's move-state storage. The
 wind-down message wording and timeout. Extending the skipped-folder list. Keys in the TUI. The
 default for `location`.
+
+## Spike results (2026-12-19, Claude Code 2.1.353) — these override the steps above where they differ
+
+Run in two sandbox config dirs and two folders with different paths (two "machines"). **GO.**
+
+- **Resume keeps both ids.** Copy `projects/<slug>/<sid>.jsonl` into the target profile under the
+  slug of the new folder (slug = absolute path with every non-alphanumeric character replaced by
+  `-`), then `claude --bg --resume <sid> --name=<name> [--model=…] -- "<note>"` in the new folder.
+  It prints `backgrounded · <job>`, with the **same session id and job id** (the job id is always the
+  first 8 hex of the session id), remembers the conversation, keeps writing the same transcript, and
+  `claude agents`, `respawn`, `stop` and `rm` all work. Rows carrying the old machine's `cwd` caused
+  no trouble. **So no id relinking is needed**; the server only has to move the session's holder
+  from source to target at commit (today the first machine to report an id keeps it).
+- **Name** is not carried by the transcript: pass `--name` on resume.
+- **No job record for that id may exist on the target** when resuming. With one, passing flags
+  starts a *copy* (new ids), and waking it without flags reuses its old saved folder. Unpack runs
+  `claude rm <job>` first when the target has a stale record for the id (from an earlier move away
+  from it); the transcript survives `rm`. Resuming a still-running session also starts a copy, so
+  the source must be stopped first (it is: step 4).
+- **What to carry** from the profile: `projects/<slug>/<sid>.jsonl`, `projects/<slug>/<sid>/`
+  (`subagents/`, `tool-results/`), `tasks/<sid>/`, `file-history/<sid>/`, `session-env/<sid>/`.
+  The transcript's slug is the **worktree** path when the session entered one (background sessions
+  in a git repo do), so find `<sid>.jsonl` across all slugs. `jobs/<job>/` is rebuilt by the resume:
+  don't carry it. Never carry `sessions/`, `daemon/`, `shell-snapshots/`, `backups/`, `jobs/pins.json`.
+- **Worktrees.** A background session in a git repo works in `<repo>/.claude/worktrees/<name>` on
+  branch `worktree-<name>` (Claude Code blocks Write/Edit outside one). That is "a worktree Claude
+  created" for step 9. The target creates its new worktree under `<repo>/.claude/worktrees/` too.
+  `claude rm` refuses while that worktree has unpushed commits; the source cleanup passes the
+  `--discard-unpushed` value it prints only after the moved ref holds those commits.
+- **Session-only crons come back by themselves.** Claude Code re-arms them from the transcript's
+  `CronCreate` rows on resume (and on `respawn`, and on stop + wake). Missed slots are not caught
+  up. So step 8 does **not** write them anywhere: carrying the transcript carries them. Way A/B above
+  applies only to verification: after Go, `jobs/<job>/state.json` must show `inFlight.kinds`
+  containing `session_cron` (and `selfWake: true`) when the source had live session crons, else
+  "schedule not restored". After `claude stop`, `inFlight` still says `session_cron` (stale): don't
+  trust it on a stopped job.
+- **Durable crons** live in the project folder's `.claude/scheduled_tasks.json`
+  (`{"tasks":[{"id","cron","prompt","createdAt","recurring","maxAgeMs","createdBySessionId",
+  "createdByPid","createdByProcStart","createdInProject","createdUnderSignIn"}]}`) and are armed by
+  any session started there. The mover carries the entries with `createdBySessionId == <sid>`,
+  **keeping their ids** (same id: one fire per slot; a different id doubles), and writes them into
+  the new worktree's file with `createdInProject` set to the new folder. The file is the only
+  source, so on the source the moved entries are removed at cleanup.
+- **Prepare / commit, simplified.** Because the resume itself is what starts the session (and its
+  crons fire at once), **Prepare** is unpack + verify only, with no process started. **Commit**
+  records ownership on the server; **Go** runs the resume. Before Go nothing on the target can act,
+  so an abort before commit is always safe; after commit, a failed Go is retried on the target (the
+  owner can still pick "resume on the source" by hand, which is safe while the target reports it
+  never started the job).
