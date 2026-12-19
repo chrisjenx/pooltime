@@ -41,7 +41,7 @@ pub(super) fn uploads(state: &FleetState) -> Result<&Uploads, ApiError> {
     state.uploads.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
-            "this fleet server takes no uploads (update pooltime on it)",
+            "this fleet server takes no uploads (its uploads folder can't be set up; see its log)",
         )
     })
 }

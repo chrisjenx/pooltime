@@ -1,10 +1,13 @@
 //! Moving a pack through the server: the source uploads it in resumable chunks
-//! ([`upload_pack`]), the target downloads it, picking up after a cut connection with a range
-//! ([`download_pack`], sharing [`fetch_content`] with the uploads views send to sessions).
+//! ([`upload_pack`], over the generic [`upload_file`] that a cross-machine fetch uses too), the
+//! target downloads it, picking up after a cut connection with a range ([`download_pack`],
+//! sharing [`fetch_content`] with the uploads views send to sessions).
 
 use std::collections::BTreeSet;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -196,12 +199,17 @@ pub(crate) async fn fetch_content(
 
 /// `path`'s size and SHA-256 (lowercase hex).
 fn size_and_hash(path: &Path) -> Result<(u64, String)> {
-    let mut f = std::fs::File::open(path).context("opening the pack")?;
+    let f = std::fs::File::open(path).context("opening the pack")?;
+    read_and_hash(f)
+}
+
+/// The size and SHA-256 (lowercase hex) of what `f` reads from where it is to its end.
+fn read_and_hash(mut f: impl Read) -> Result<(u64, String)> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut size = 0u64;
     loop {
-        let n = f.read(&mut buf).context("reading the pack")?;
+        let n = f.read(&mut buf).context("reading the file")?;
         if n == 0 {
             break;
         }
@@ -232,29 +240,64 @@ async fn json<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result
     Ok(serde_json::from_slice(&resp.bytes().await?)?)
 }
 
-/// Upload the pack at `path` for move `move_id`: start it (`POST /fleet/v1/moves/{id}/pack`),
-/// send the chunks the server lacks (trying again until nothing worked for [`GIVE_UP`]), check
-/// with the upload's status that it has them all (sending again any missing), then have the
-/// server check it whole. `progress` hears of each chunk sent.
+/// Upload the pack at `path` for move `move_id`: [`upload_file`] through
+/// `POST /fleet/v1/moves/{id}/pack` and its `.../pack/{upload_id}/finish`.
 pub async fn upload_pack(
     link: &Link,
     move_id: &str,
     path: &Path,
     progress: Progress<'_>,
 ) -> Result<PackRef> {
+    let file = std::fs::File::open(path).context("opening the pack")?;
+    let start = format!("/fleet/v1/moves/{move_id}/pack");
+    let finish = |id: &str| format!("/fleet/v1/moves/{move_id}/pack/{id}/finish");
+    upload_file(
+        link,
+        &start,
+        finish,
+        "pack.tar.zst",
+        "application/zstd",
+        file,
+        progress,
+    )
+    .await
+}
+
+/// Upload the open `file` (all of it, read through this handle only) as `name`: start it with
+/// `POST start_path`, send the chunks the server lacks (trying again until nothing worked for
+/// [`GIVE_UP`]), check with the upload's status that it has them all (sending again any
+/// missing), then have the server check it whole with `POST finish_path(upload_id)`. `progress`
+/// hears of each chunk sent.
+pub async fn upload_file(
+    link: &Link,
+    start_path: &str,
+    finish_path: impl Fn(&str) -> String,
+    name: &str,
+    mime: &str,
+    file: std::fs::File,
+    progress: Progress<'_>,
+) -> Result<PackRef> {
     let mut retry = Retry::new();
-    let p = path.to_path_buf();
-    let (size, sha256) = tokio::task::spawn_blocking(move || size_and_hash(&p)).await??;
+    let file = Arc::new(file);
+    let f = file.clone();
+    let (size, sha256) = tokio::task::spawn_blocking(move || {
+        let want = f.metadata().context("reading the file")?.len();
+        let (size, sha256) = read_and_hash(std::io::BufReader::new(&*f))?;
+        if size != want {
+            bail!("the file changed while it was read");
+        }
+        Ok((size, sha256))
+    })
+    .await??;
     let req = UploadRequest {
-        name: "pack.tar.zst".into(),
+        name: name.to_owned(),
         size,
         sha256: sha256.clone(),
-        mime: "application/zstd".into(),
+        mime: mime.to_owned(),
     };
-    let start = format!("/fleet/v1/moves/{move_id}/pack");
-    let st: UploadStatus = with_tries(&mut retry, "starting the pack's upload", || async {
+    let st: UploadStatus = with_tries(&mut retry, "starting the upload", || async {
         json(
-            link.send(reqwest::Method::POST, &start, Some(&req), CALL_TIMEOUT)
+            link.send(reqwest::Method::POST, start_path, Some(&req), CALL_TIMEOUT)
                 .await?,
         )
         .await
@@ -276,18 +319,16 @@ pub async fn upload_pack(
     loop {
         let missing: Vec<u32> = (0..chunks).filter(|i| !have.contains(i)).collect();
         for i in missing {
-            let (p, at) = (path.to_path_buf(), u64::from(i) * chunk);
+            let (f, at) = (file.clone(), u64::from(i) * chunk);
             let len = chunk.min(size - at.min(size));
             let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-                let mut f = std::fs::File::open(&p).context("opening the pack")?;
-                f.seek(SeekFrom::Start(at))?;
                 let mut buf = vec![0u8; usize::try_from(len)?];
-                f.read_exact(&mut buf).context("reading the pack")?;
+                f.read_exact_at(&mut buf, at).context("reading the file")?;
                 Ok(buf)
             })
             .await??;
             let put = format!("/fleet/v1/uploads/{id}/chunks/{i}");
-            with_tries(&mut retry, "sending a chunk of the pack", || {
+            with_tries(&mut retry, "sending a chunk of the upload", || {
                 let body = bytes.clone();
                 let put = put.as_str();
                 async move {
@@ -310,31 +351,30 @@ pub async fn upload_pack(
             let done = (have.len() as u64 * chunk).min(size);
             progress(done, size);
         }
-        let st: UploadStatus =
-            with_tries(&mut retry, "reading the pack upload's status", || async {
-                json(
-                    link.send(
-                        reqwest::Method::GET,
-                        &status_path,
-                        None::<&()>,
-                        CALL_TIMEOUT,
-                    )
-                    .await?,
+        let st: UploadStatus = with_tries(&mut retry, "reading the upload's status", || async {
+            json(
+                link.send(
+                    reqwest::Method::GET,
+                    &status_path,
+                    None::<&()>,
+                    CALL_TIMEOUT,
                 )
-                .await
-            })
-            .await?;
+                .await?,
+            )
+            .await
+        })
+        .await?;
         have = st.received.iter().copied().collect();
         if (0..chunks).all(|i| have.contains(&i)) {
             break;
         }
         rounds += 1;
         if rounds >= ROUNDS {
-            bail!("the server kept missing chunks of the pack");
+            bail!("the server kept missing chunks of the upload");
         }
     }
-    let finish = format!("/fleet/v1/moves/{move_id}/pack/{id}/finish");
-    let st: UploadStatus = with_tries(&mut retry, "finishing the pack's upload", || async {
+    let finish = finish_path(&id);
+    let st: UploadStatus = with_tries(&mut retry, "finishing the upload", || async {
         json(
             link.send(reqwest::Method::POST, &finish, None::<&()>, CALL_TIMEOUT)
                 .await?,
@@ -344,7 +384,7 @@ pub async fn upload_pack(
     .await?;
     if st.state != UploadState::Complete {
         bail!(
-            "the server did not take the pack whole{}",
+            "the server did not take the upload whole{}",
             st.error.map(|e| format!(": {e}")).unwrap_or_default()
         );
     }
