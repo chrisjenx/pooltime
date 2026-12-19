@@ -102,8 +102,9 @@ code; with no argument it shows the current one, `--clear` goes back to the adve
 add `-k --pinnedpubkey sha256//…`, the server key's hash; the `|| echo` makes a failed fetch fail
 with a reason instead of running nothing). The link is the secret, so it is printed with a leading
 space that keeps it out of shell history where the shell ignores such lines. The options `--role`, `--capacity`,
-`--repo NAME=GIT_URL`, `--profile DIR`, `--gui` and `--ssh` go into the script (without `--ssh`
-views attach with the machine's own `user@hostname`, and `add-machine` warns). On a machine that
+`--repo NAME=GIT_URL`, `--profile DIR`, `--gui` and `--ssh` go into the script (`--ssh` is only for
+[opening sessions](#opening-a-session) on machines running an older pooltime; without it the script
+sets the machine's own `user@hostname`, and `add-machine` warns). On a machine that
 isn't `--role light` the script also turns [config sync through the fleet server](#through-the-fleet-server)
 on as a joining machine and has the server's [secrets](#secrets-for-mcp-servers) put into the
 profile it set up; `--no-share` and `--no-secrets` leave either off, and `add-machine` says which
@@ -172,7 +173,7 @@ file instead, and `--code-file -` from stdin, so it stays out of the process lis
 |---|---|
 | `--repo NAME=PATH` | a repo sessions can start in (repeatable; replaces the list). Only these repos are cleaned up automatically |
 | `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos are cleaned up automatically |
-| `--ssh [USER@]HOST` | how a view on another machine reaches this one to open a session. Without it, other machines can list this machine's sessions but not open them |
+| `--ssh [USER@]HOST` | how a view on another machine reaches this one over ssh. Only needed when this machine runs a pooltime older than the attach relay (see [Opening a session](#opening-a-session)) and for `pooltime fleet onboard`; a current agent opens sessions through the fleet server with no ssh |
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
 | `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
@@ -375,6 +376,9 @@ any_claude_version = false        # true: try on Claude Code versions outside th
 [uploads]                         # see "Uploads from the phone app"
 enabled = true                    # false: take no uploads (the app offers no File for this machine)
 
+[attach]                          # see "Opening a session"
+enabled = true                    # false: not offered here; views then use ssh if the machine has a target
+
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
 max_gb = 20
@@ -560,13 +564,26 @@ lookups for 1 to 10 minutes, depending on the reason.
 
 ### Opening a session
 
-Opening runs `claude attach` in the session's own folder: locally on this machine, or over
-`ssh -t <ssh target>` for another machine, using that machine's own Claude Code command and config
-dir. "This machine" is the one named in the view's own `agent.toml`; a view without one opens
-every session over ssh. You get the real Claude Code screen. `←` on an empty prompt returns to the list; `Ctrl+]`
-leaves from anywhere. Neither stops the session. The server is never in this path: the terminal
-talks to the machine directly over SSH, so a server restart never freezes a session you are typing
-in.
+Opening runs `claude attach` in the session's own folder: locally on this machine, or on another
+machine through the fleet server, using that machine's own Claude Code command and config dir.
+"This machine" is the one named in the view's own `agent.toml`; a view without one opens every
+session through the server. You get the real Claude Code screen. `←` on an empty prompt returns to
+the list; `Ctrl+]` leaves from anywhere. Neither stops the session.
+
+For a machine whose agent reports the `attach` capability, the view needs only its own token: no ssh
+keys, `authorized_keys` or `~/.ssh/config`. The agent runs `claude attach <job>` in a PTY and the
+server relays the terminal between the two (one small frame per keystroke, no batching). The view
+names only the session; the agent picks the command, profile and folder from its own state, and
+nothing the view sends reaches a shell. `[attach] enabled = false` in the machine's `agent.toml`
+turns it off there (the machine stops reporting `attach` and the view then uses ssh if it has a
+target, else cannot open sessions on it). A machine on an older pooltime is opened over
+`ssh -t <ssh target>` as before, so `--ssh` is only needed for those machines and for
+`pooltime fleet onboard`.
+
+If the link drops (a laptop asleep, a network change, a server or agent restart), the view
+reconnects by itself and the session's screen is redrawn; keys typed meanwhile are dropped, not
+replayed. It gives up after a minute, saying why. A lost link ends only the attach client, never the
+session. The ssh details below apply to machines opened over ssh.
 
 Opening and leaving are meant to feel like `claude agents`:
 
@@ -2532,9 +2549,13 @@ machine's report as before.
 - **Bind address.** The server binds 127.0.0.1 unless you pass `--bind`. Prefer a private network
   or overlay (Tailscale, WireGuard) over the open internet. [Remote access](remote-access.md)
   covers Tailscale and reverse proxies step by step.
-- **Opening sessions** uses your own SSH (keys, Tailscale SSH or OpenSSH). The server never sees
-  that traffic. The view runs the SSH target and Claude Code command a machine reports, with your
-  keys: only join machines you trust. A target that isn't a plain `[user@]host` is refused, and so
+- **Opening sessions** goes through the fleet server for machines reporting `attach`: it carries the
+  terminal bytes between the view and the agent without logging them (only open and close, view,
+  machine and byte counts). A joined view can then drive `claude attach` on any such machine (`!`
+  commands and permission prompts included) as the agent's user, as ssh gave; `[attach] enabled =
+  false` turns it off per machine. For older agents the view uses your own SSH (keys, Tailscale SSH
+  or OpenSSH), which the server never sees, and runs the SSH target and Claude Code command a
+  machine reports, with your keys: only join machines you trust. A target that isn't a plain `[user@]host` is refused, and so
   is a Claude Code command that isn't plain words (letters, digits and `_./=@:+%,-`, the first not
   starting with `-`); each word is quoted for the remote shell. Only the view's own `agent.toml`
   makes a machine local: a machine reporting the view's host name is still opened over ssh.
@@ -2685,4 +2706,5 @@ come back when it restarts).
 - **Workspace trust.** A new session can't start in a folder Claude Code doesn't trust on that
   machine yet; open Claude Code there once and accept.
 - **Sessions don't move** between machines.
-- **Opening a remote session needs SSH** from the view's machine to the agent's `--ssh` target.
+- **Opening a session on a machine on an older pooltime needs SSH** from the view's machine to the
+  agent's `--ssh` target. A current agent needs none.
