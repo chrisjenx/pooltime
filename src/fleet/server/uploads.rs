@@ -1,6 +1,7 @@
 //! Files held by the fleet server until the machine they are for fetches them: a view's upload
 //! for a session's machine ([`UploadKind::Session`]), or the pack a machine uploads when it moves
-//! a session to another machine ([`UploadKind::MovePack`]). A file comes in chunks
+//! a session to another machine ([`UploadKind::MovePack`]), or the file a machine uploads for
+//! another machine that fetches it ([`UploadKind::Action`]). A file comes in chunks
 //! ([`UPLOAD_CHUNK_BYTES`], so a proxy that cuts long requests or limits bodies lets each through,
 //! and a dropped connection costs one chunk); the server checks the whole file's SHA-256, has the
 //! machine fetch it, and deletes it.
@@ -10,7 +11,8 @@
 //! is in) and `index.json` (everything else, written on create, completion, fetch and delete; not
 //! per chunk). All three are 0600, and survive a restart: an incomplete upload keeps the chunks it
 //! has. One untouched for [`UploadSettings::ttl`] is deleted; a complete move pack is deleted
-//! [`UploadSettings::pack_ttl`] after it was completed.
+//! [`UploadSettings::pack_ttl`] after it was completed, a complete action file
+//! [`UploadSettings::action_ttl`] after.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -23,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::fleet::proto::{
-    UploadRequest, UploadState, UploadStatus, MAX_UPLOAD_BYTES, MOVE_PACK_MAX, UPLOAD_CHUNK_BYTES,
+    UploadRequest, UploadState, UploadStatus, ACTION_FILE_MAX, MAX_UPLOAD_BYTES, MOVE_PACK_MAX,
+    UPLOAD_CHUNK_BYTES,
 };
 
 /// Where uploads are kept and how much of them.
@@ -44,6 +47,10 @@ pub struct UploadSettings {
     pub pack_max_file: u64,
     /// A complete move pack is deleted this long after it was completed.
     pub pack_ttl: Duration,
+    /// The largest file a machine uploads for another machine to fetch.
+    pub action_max_file: u64,
+    /// A complete action file is deleted this long after it was completed.
+    pub action_ttl: Duration,
 }
 
 impl UploadSettings {
@@ -59,6 +66,8 @@ impl UploadSettings {
             fetch_wait: Duration::from_secs(15 * 60),
             pack_max_file: MOVE_PACK_MAX,
             pack_ttl: Duration::from_secs(2 * 3600),
+            action_max_file: ACTION_FILE_MAX,
+            action_ttl: Duration::from_secs(3600),
         }
     }
 }
@@ -72,6 +81,15 @@ pub enum UploadKind {
     Session,
     /// A machine's pack of a session it moves, for the target machine.
     MovePack,
+    /// A machine's file for another machine that fetches it (`fleet_fetch`).
+    Action,
+}
+
+impl UploadKind {
+    /// Uploaded by a machine, and served to the one machine it is for once it is complete.
+    fn for_machine(self) -> bool {
+        matches!(self, UploadKind::MovePack | UploadKind::Action)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -121,6 +139,8 @@ struct Upload {
     session_id: String,
     /// The move a pack belongs to.
     move_id: Option<String>,
+    /// The action an action file belongs to.
+    action_id: Option<String>,
     /// The machine that fetches it.
     machine: String,
     name: String,
@@ -134,7 +154,7 @@ struct Upload {
     /// The view has been told of `error` (a finish after that fetches again).
     told: bool,
     touched: Instant,
-    /// When a move pack was checked complete.
+    /// When a move pack or action file was checked complete.
     completed: Option<Instant>,
 }
 
@@ -145,11 +165,21 @@ impl Upload {
     }
 
     fn expired(&self, cfg: &UploadSettings, now: Instant) -> bool {
-        match (self.kind, self.completed) {
-            (UploadKind::MovePack, Some(done)) => {
-                now.saturating_duration_since(done) >= cfg.pack_ttl
+        match self.completed {
+            Some(done) if self.kind.for_machine() => {
+                now.saturating_duration_since(done) >= cfg.kept_for(self.kind)
             }
             _ => now.saturating_duration_since(self.touched) >= cfg.ttl,
+        }
+    }
+}
+
+impl UploadSettings {
+    /// How long a complete upload of `kind` that a machine fetches is kept.
+    fn kept_for(&self, kind: UploadKind) -> Duration {
+        match kind {
+            UploadKind::Action => self.action_ttl,
+            _ => self.pack_ttl,
         }
     }
 }
@@ -171,6 +201,8 @@ struct Saved {
     session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     move_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action_id: Option<String>,
     machine: String,
     name: String,
     size: u64,
@@ -310,7 +342,7 @@ impl Uploads {
             (UploadState::Unknown, _) => return None,
             // The fetch was under way when the server stopped; its answer is lost.
             (UploadState::Fetching, UploadKind::Session) => UploadState::Receiving,
-            (UploadState::Fetching, UploadKind::MovePack) => UploadState::Complete,
+            (UploadState::Fetching, kind) if kind.for_machine() => UploadState::Complete,
             (state, _) => state,
         };
         let data = std::fs::metadata(cfg.dir.join(format!("{id}.part"))).ok();
@@ -324,8 +356,8 @@ impl Uploads {
             .map_or(0, |d| d.as_millis() as u64);
         let touched = age(s.touched_at.max(written));
         let completed = s.completed_at.map(age);
-        let expired = match (s.kind, completed) {
-            (UploadKind::MovePack, Some(done)) => done >= cfg.pack_ttl,
+        let expired = match completed {
+            Some(done) if s.kind.for_machine() => done >= cfg.kept_for(s.kind),
             _ => touched >= cfg.ttl,
         };
         if expired {
@@ -347,6 +379,7 @@ impl Uploads {
             owner: s.owner,
             session_id: s.session_id,
             move_id: s.move_id,
+            action_id: s.action_id,
             machine: s.machine,
             name: s.name,
             size: s.size,
@@ -389,6 +422,7 @@ impl Uploads {
                         owner: u.owner.clone(),
                         session_id: u.session_id.clone(),
                         move_id: u.move_id.clone(),
+                        action_id: u.action_id.clone(),
                         machine: u.machine.clone(),
                         name: u.name.clone(),
                         size: u.size,
@@ -500,7 +534,9 @@ impl Uploads {
         if u.owner != owner {
             return Err(UploadError::Forbidden(match u.kind {
                 UploadKind::Session => "this upload belongs to another view".into(),
-                UploadKind::MovePack => "this upload belongs to another machine".into(),
+                UploadKind::MovePack | UploadKind::Action => {
+                    "this upload belongs to another machine".into()
+                }
             }));
         }
         f(u)
@@ -519,6 +555,7 @@ impl Uploads {
             UploadKind::Session,
             owner,
             session_id,
+            None,
             None,
             machine,
             req,
@@ -542,6 +579,30 @@ impl Uploads {
             owner,
             "",
             Some(move_id),
+            None,
+            fetcher,
+            req,
+            now,
+        )?;
+        self.status(owner, &id, now)
+    }
+
+    /// Start the upload of action `action_id`'s file by the machine that has it (`owner`,
+    /// `"machine:<name>"`), for `fetcher`, the machine that asked for it.
+    pub fn create_action(
+        &self,
+        owner: &str,
+        action_id: &str,
+        fetcher: &str,
+        req: &UploadRequest,
+        now: Instant,
+    ) -> Result<UploadStatus, UploadError> {
+        let id = self.start(
+            UploadKind::Action,
+            owner,
+            "",
+            None,
+            Some(action_id),
             fetcher,
             req,
             now,
@@ -556,6 +617,7 @@ impl Uploads {
         owner: &str,
         session_id: &str,
         move_id: Option<&str>,
+        action_id: Option<&str>,
         machine: &str,
         req: &UploadRequest,
         now: Instant,
@@ -573,6 +635,7 @@ impl Uploads {
         let max_file = match kind {
             UploadKind::Session => self.cfg.max_file,
             UploadKind::MovePack => self.cfg.pack_max_file,
+            UploadKind::Action => self.cfg.action_max_file,
         };
         if req.size > max_file {
             return Err(UploadError::TooBig(format!(
@@ -612,6 +675,7 @@ impl Uploads {
                 owner: owner.to_owned(),
                 session_id: session_id.to_owned(),
                 move_id: move_id.map(str::to_owned),
+                action_id: action_id.map(str::to_owned),
                 machine: machine.to_owned(),
                 name: req.name.clone(),
                 size: req.size,
@@ -642,6 +706,22 @@ impl Uploads {
                 .then(|| u.move_id.clone())
                 .flatten();
             Ok((move_id, self.status_of(id, u)))
+        })
+    }
+
+    /// The action `owner`'s upload `id` is the file of (none for another kind of upload), and
+    /// its status.
+    pub fn action_info(
+        &self,
+        owner: &str,
+        id: &str,
+        now: Instant,
+    ) -> Result<(Option<String>, UploadStatus), UploadError> {
+        self.with_owned(owner, id, now, |u| {
+            let action_id = (u.kind == UploadKind::Action)
+                .then(|| u.action_id.clone())
+                .flatten();
+            Ok((action_id, self.status_of(id, u)))
         })
     }
 
@@ -741,7 +821,7 @@ impl Uploads {
         let mut completed = false;
         let complete = self.with_owned(owner, id, now, |u| {
             u.touched = now;
-            if u.kind == UploadKind::MovePack && u.state == UploadState::Receiving {
+            if u.kind.for_machine() && u.state == UploadState::Receiving {
                 u.state = UploadState::Complete;
                 u.completed = Some(now);
                 completed = true;
@@ -770,9 +850,7 @@ impl Uploads {
         if matches!(u.state, UploadState::Fetching | UploadState::Done) {
             return false;
         }
-        if u.kind == UploadKind::MovePack
-            && (u.machine != machine || u.state != UploadState::Complete)
-        {
+        if u.kind.for_machine() && (u.machine != machine || u.state != UploadState::Complete) {
             return false;
         }
         u.state = UploadState::Fetching;
@@ -854,7 +932,7 @@ impl Uploads {
             }
             let ready = match u.kind {
                 UploadKind::Session => u.state == UploadState::Fetching,
-                UploadKind::MovePack => {
+                UploadKind::MovePack | UploadKind::Action => {
                     u.completed.is_some()
                         && matches!(u.state, UploadState::Complete | UploadState::Fetching)
                 }
@@ -1496,6 +1574,139 @@ mod tests {
         assert!(!u.exists(&id));
         assert_eq!(u.status(SOURCE, &id, min(120)), Err(UploadError::NotFound));
         assert_eq!(u.held(), 0);
+    }
+
+    const FETCHER: &str = "machine:laptop";
+
+    #[test]
+    fn an_action_upload_is_only_for_its_destination() {
+        let d = tempfile::tempdir().unwrap();
+        let u = Uploads::new(small(d.path())).unwrap();
+        let now = Instant::now();
+        let data = [4u8; 20];
+        let id = u
+            .create_action(FETCHER, "ac1", "mini-1", &req(&data), now)
+            .unwrap()
+            .upload_id;
+        for (i, c) in data.chunks(CHUNK as usize).enumerate() {
+            u.put_chunk(FETCHER, &id, i as u32, c, now).unwrap();
+        }
+        assert!(matches!(
+            u.content("mini-1", &id, 0, now),
+            Err(UploadError::Conflict(_))
+        ));
+        u.check(FETCHER, &id, now).unwrap();
+        assert!(matches!(
+            u.content("mini-2", &id, 0, now),
+            Err(UploadError::Forbidden(_))
+        ));
+        let (f, size) = u.content("mini-1", &id, 0, now).unwrap();
+        assert_eq!((size, read_all(f)), (20, data.to_vec()));
+        // Only the machine that uploads it asks about it, and sees the action it is for.
+        assert_eq!(
+            u.action_info(FETCHER, &id, now).unwrap().0.as_deref(),
+            Some("ac1")
+        );
+        assert!(matches!(
+            u.action_info("machine:mini-1", &id, now),
+            Err(UploadError::Forbidden(_))
+        ));
+        // It is no move pack.
+        assert_eq!(u.pack_info(FETCHER, &id, now).unwrap().0, None);
+        assert!(u.fetching(&id, "mini-1", now));
+        assert!(!u.fetching(&id, "mini-1", now));
+    }
+
+    #[test]
+    fn an_action_upload_over_25_mib_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = UploadSettings::under(d.path().join("uploads"));
+        assert_eq!(cfg.action_max_file, 25 << 20);
+        assert_eq!(cfg.action_ttl, Duration::from_secs(3600));
+        let u = Uploads::new(cfg).unwrap();
+        let mut big = req(&[0; 10]);
+        big.size = ACTION_FILE_MAX + 1;
+        assert!(matches!(
+            u.create_action(FETCHER, "ac1", "mini-1", &big, Instant::now()),
+            Err(UploadError::TooBig(_))
+        ));
+        big.size = ACTION_FILE_MAX;
+        assert!(u
+            .create_action(FETCHER, "ac1", "mini-1", &big, Instant::now())
+            .is_ok());
+    }
+
+    #[test]
+    fn a_complete_action_upload_goes_after_an_hour() {
+        let d = tempfile::tempdir().unwrap();
+        let u = Uploads::new(small(d.path())).unwrap();
+        let t0 = Instant::now();
+        let data = [2u8; 20];
+        let id = u
+            .create_action(FETCHER, "ac1", "mini-1", &req(&data), t0)
+            .unwrap()
+            .upload_id;
+        let done = t0 + Duration::from_secs(600);
+        for (i, c) in data.chunks(CHUNK as usize).enumerate() {
+            u.put_chunk(FETCHER, &id, i as u32, c, done).unwrap();
+        }
+        u.check(FETCHER, &id, done).unwrap();
+        let min = |m: u64| done + Duration::from_secs(m * 60);
+        // Fetching it does not keep it longer.
+        assert!(u.content("mini-1", &id, 0, min(50)).is_ok());
+        u.sweep(min(59));
+        assert!(u.exists(&id));
+        u.sweep(min(60));
+        assert!(!u.exists(&id));
+        assert_eq!(u.status(FETCHER, &id, min(60)), Err(UploadError::NotFound));
+    }
+
+    #[test]
+    fn a_fetched_action_upload_is_deleted() {
+        let d = tempfile::tempdir().unwrap();
+        let u = Uploads::new(small(d.path())).unwrap();
+        let now = Instant::now();
+        let data = [3u8; 20];
+        let id = u
+            .create_action(FETCHER, "ac1", "mini-1", &req(&data), now)
+            .unwrap()
+            .upload_id;
+        for (i, c) in data.chunks(CHUNK as usize).enumerate() {
+            u.put_chunk(FETCHER, &id, i as u32, c, now).unwrap();
+        }
+        u.check(FETCHER, &id, now).unwrap();
+        assert!(u.fetching(&id, "mini-1", now));
+        u.fetched(&id, Ok("/home/me/report.pdf".into()), now);
+        assert!(!u.exists(&id));
+        assert_eq!(u.held(), 0);
+    }
+
+    #[test]
+    fn a_complete_action_upload_survives_a_restart_and_still_goes_after_an_hour() {
+        let d = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let data = [9u8; 20];
+        let id = {
+            let u = Uploads::new(small(d.path())).unwrap();
+            let id = u
+                .create_action(FETCHER, "ac1", "mini-1", &req(&data), now)
+                .unwrap()
+                .upload_id;
+            for (i, c) in data.chunks(CHUNK as usize).enumerate() {
+                u.put_chunk(FETCHER, &id, i as u32, c, now).unwrap();
+            }
+            u.check(FETCHER, &id, now).unwrap();
+            id
+        };
+        let u = Uploads::new(small(d.path())).unwrap();
+        let now = Instant::now();
+        assert_eq!(
+            u.action_info(FETCHER, &id, now).unwrap().0.as_deref(),
+            Some("ac1")
+        );
+        assert!(u.content("mini-1", &id, 0, now).is_ok());
+        u.sweep(now + Duration::from_secs(3600));
+        assert!(!u.exists(&id));
     }
 
     #[test]

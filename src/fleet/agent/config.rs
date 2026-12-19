@@ -110,6 +110,9 @@ pub struct AgentConfig {
     /// `[peers]`: sessions on other machines listed as local peers (macOS only).
     #[serde(default, skip_serializing_if = "PeersConfig::is_default")]
     pub peers: PeersConfig,
+    /// `[actions]`: what other machines' sessions may do here (`fleet_fetch`).
+    #[serde(default, skip_serializing_if = "ActionsConfig::is_default")]
+    pub actions: ActionsConfig,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
@@ -239,6 +242,31 @@ impl PeersConfig {
     /// Whether profile `id` is peered (by the `profiles` filter only).
     pub fn wants_profile(&self, id: &str) -> bool {
         self.profiles.is_empty() || self.profiles.iter().any(|p| p == id)
+    }
+}
+
+/// `[actions]`: what sessions on other machines may do here (`docs/fleet.md`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionsConfig {
+    /// Serve `fleet_fetch`: other machines' sessions copying a file from here.
+    pub fetch: bool,
+    /// Folders (`~` allowed) whose files are served besides the repos and repo roots.
+    pub fetch_roots: Vec<String>,
+}
+
+impl Default for ActionsConfig {
+    fn default() -> Self {
+        ActionsConfig {
+            fetch: true,
+            fetch_roots: Vec::new(),
+        }
+    }
+}
+
+impl ActionsConfig {
+    pub fn is_default(&self) -> bool {
+        *self == ActionsConfig::default()
     }
 }
 
@@ -373,6 +401,7 @@ impl AgentConfig {
             mcp_broker: Default::default(),
             credentials: Default::default(),
             peers: PeersConfig::default(),
+            actions: ActionsConfig::default(),
             report_every: default_report_every(),
         }
     }
@@ -734,6 +763,30 @@ mod tests {
         assert!(p.wants_profile("claude-personal") && !p.wants_profile("claude-work"));
         loaded.save(dir.path()).unwrap();
         assert_eq!(AgentConfig::load(dir.path()).unwrap().peers, loaded.peers);
+    }
+
+    #[test]
+    fn actions_config_defaults_and_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        assert!(c.actions.fetch && c.actions.fetch_roots.is_empty());
+        c.save(dir.path()).unwrap();
+        let path = AgentConfig::path(dir.path());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("actions"), "{text}");
+        std::fs::write(
+            &path,
+            format!("{text}\n[actions]\nfetch_roots = [\"~/Documents\"]\n"),
+        )
+        .unwrap();
+        let loaded = AgentConfig::load(dir.path()).unwrap();
+        assert!(loaded.actions.fetch);
+        assert_eq!(loaded.actions.fetch_roots, vec!["~/Documents".to_owned()]);
+        std::fs::write(&path, format!("{text}\n[actions]\nfetch = false\n")).unwrap();
+        let off = AgentConfig::load(dir.path()).unwrap();
+        assert!(!off.actions.fetch && off.actions.fetch_roots.is_empty());
+        off.save(dir.path()).unwrap();
+        assert_eq!(AgentConfig::load(dir.path()).unwrap().actions, off.actions);
     }
 
     #[test]

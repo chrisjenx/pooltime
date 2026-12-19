@@ -1,7 +1,9 @@
 //! `POST /fleet/v1/fleet-mcp/{profile}`: the fleet server's own MCP for Claude Code sessions,
 //! with `fleet_start` (start a session on a machine, or one the server picks),
-//! `fleet_machines` (which machines serve the profile), and `fleet_stop` / `fleet_remove` (end a
-//! session in the profile, such as one it started, or itself, once its work is done). Claude Code has no native tool that
+//! `fleet_machines` (which machines serve the profile), `fleet_stop` / `fleet_remove` (end a
+//! session in the profile, such as one it started, or itself, once its work is done), and
+//! `fleet_fetch` / `fleet_action_status` (copy a file from another machine into the session's
+//! folder, [`crate::fleet::server::actions`]). Claude Code has no native tool that
 //! starts a session; the agent writes this server's entry (`pooltime-fleet`) into the default
 //! profile, authenticated by the machine token through the same `headersHelper` as the broker.
 //!
@@ -84,6 +86,10 @@ async fn handle(
                 Some("fleet_remove") => {
                     fleet_end(&state, &caller, &profile, &args, End::Remove).await
                 }
+                Some("fleet_fetch") => fleet_fetch(&state, &caller, &profile, &args).await,
+                Some("fleet_action_status") => {
+                    fleet_action_status(&state, &caller, &profile, &args)
+                }
                 Some(other) => {
                     return Ok(rpc_error(
                         id,
@@ -120,7 +126,9 @@ fn initialize(params: &Value) -> Value {
             session in a project on one of them (or one the fleet server picks). A started \
             session shows in ListAgents and takes SendMessage like any other. fleet_stop and \
             fleet_remove end a session in this profile (one you started, or your own) once its \
-            work is done.",
+            work is done. fleet_fetch copies a file from another fleet machine into a folder of \
+            yours (its .pooltime-fetched/ folder); one that takes longer answers an id for \
+            fleet_action_status.",
     })
 }
 
@@ -156,6 +164,32 @@ fn tools() -> Value {
             "name": "fleet_remove",
             "description": "Remove a Claude Code session in this profile from its fleet machine for good, stopping it first if it runs: for one you started that has finished and whose work is merged, or your own. Claude Code refuses while its worktree holds commits on no remote. Name it by the session id fleet_start answered, its 8-character job id, or its exact name.",
             "inputSchema": session_schema(),
+        },
+        {
+            "name": "fleet_fetch",
+            "description": "Copy a file from another fleet machine to this one. The file must be in a folder that machine shares (its repos, or folders its owner listed); anything else is refused, saying why. It lands in `to`/.pooltime-fetched/ (never replacing a file there) and the answer gives its path. Files up to 25 MiB. If it is not done after a while, the answer is `in progress` with an id: call fleet_action_status with it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "The machine that has the file (see fleet_machines)" },
+                    "path": { "type": "string", "description": "The file's absolute path on that machine" },
+                    "to": { "type": "string", "description": "An absolute folder path on this machine to put the file in: this session's working directory, or a folder inside its repo or worktree" },
+                },
+                "required": ["machine", "path", "to"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "fleet_action_status",
+            "description": "The state of a fleet_fetch that answered `in progress (<id>)`: done with its path, failed saying why, or still in progress. Actions are kept for an hour.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "The id fleet_fetch answered" },
+                },
+                "required": ["id"],
+                "additionalProperties": false,
+            },
         },
     ]})
 }
@@ -472,6 +506,251 @@ async fn fleet_end(
     }
 }
 
+/// `fleet_fetch`: copy `path` from machine `machine` into `to` on the caller. The target uploads
+/// it, then the caller's agent fetches it; waits [`Settings::action_wait`] for that before
+/// answering the action's id instead.
+///
+/// [`Settings::action_wait`]: crate::fleet::server::Settings::action_wait
+async fn fleet_fetch(state: &Shared, caller: &str, profile: &str, args: &Value) -> Value {
+    if !caller_serves(state, caller, profile) {
+        return not_served(profile);
+    }
+    let (Some(target), Some(path), Some(to)) =
+        (arg(args, "machine"), arg(args, "path"), arg(args, "to"))
+    else {
+        return tool_error(
+            "fleet_fetch needs `machine` (see fleet_machines), `path` (the file there) and `to` (a folder of this session's)",
+        );
+    };
+    if target == caller {
+        return tool_error(format!(
+            "that file is on this machine already: read {path} directly"
+        ));
+    }
+    {
+        let now = Instant::now();
+        let reg = state.registry();
+        let Some(r) = reg.report_of(target) else {
+            return tool_error(format!(
+                "no fleet machine is named {target} (fleet_machines lists them)"
+            ));
+        };
+        if !reg.is_online(target, now) {
+            return tool_error(format!("machine {target} is offline"));
+        }
+        if !peers::serves(r, profile) {
+            return tool_error(format!(
+                "machine {target} doesn't serve the Claude Code profile {profile:?}"
+            ));
+        }
+        if !reg.has_capability(target, capability::ACTIONS_FETCH) {
+            return tool_error(format!(
+                "machine {target} doesn't share files (its [actions] fetch is off, or its pooltime is older)"
+            ));
+        }
+        if !reg.has_capability(caller, capability::ACTIONS_RECEIVE) {
+            return tool_error(
+                "this machine's agent can't receive fetched files (update pooltime here)",
+            );
+        }
+    }
+    if state.uploads.is_none() {
+        return tool_error(
+            "this fleet server takes no uploads (its uploads folder can't be set up; see its log), so it can't fetch files",
+        );
+    }
+    let actions = &state.actions;
+    let id = match actions.start(profile, caller, target, path, to, Instant::now()) {
+        Ok(id) => id,
+        Err(e) => return tool_error(e),
+    };
+    let Some(mut over) = actions.watch(&id) else {
+        return tool_error("the fetch was lost; try again");
+    };
+    tracing::info!(action = %id, from = %target, to = %caller, %path, "fleet fetch: started");
+    tokio::spawn(drive_fetch(state.clone(), id.clone()));
+    let _ = tokio::time::timeout(state.settings.action_wait, over.wait_for(|o| *o)).await;
+    match actions.get(&id, caller) {
+        Some(row) => action_answer(&row),
+        None => tool_error(format!("no action {id} (they are kept for an hour)")),
+    }
+}
+
+/// Why a machine gave no answer, for an action's failure.
+fn call_failure(e: &crate::fleet::server::CallError) -> String {
+    use crate::fleet::server::registry::EnqueueError;
+    use crate::fleet::server::CallError;
+    match e {
+        CallError::Enqueue(EnqueueError::Offline(_)) => "offline".into(),
+        CallError::Enqueue(EnqueueError::Unsupported(_)) => {
+            "its agent can't do this (update pooltime there)".into()
+        }
+        CallError::Timeout => "did not answer in time".into(),
+    }
+}
+
+/// A machine's refusal, as it said it.
+fn refusal(r: &crate::fleet::proto::CommandResult) -> String {
+    r.error
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .unwrap_or("it refused, giving no reason")
+        .to_owned()
+}
+
+/// Carry out fetch `id`: the target uploads the file, then the requester fetches it. The row
+/// ends done or failed (`machine X: reason`); a failed action's upload is deleted.
+async fn drive_fetch(state: Shared, id: String) {
+    let Some(row) = state.actions.row(&id) else {
+        return;
+    };
+    let mut driver = Driver {
+        state,
+        row,
+        outcome: None,
+    };
+    driver.outcome = Some(run_fetch(&driver.state, &driver.row).await);
+}
+
+/// Ends its fetch when dropped: with the outcome [`run_fetch`] gave, or failed when the driver
+/// stopped without one (it panicked, or the runtime shut down).
+struct Driver {
+    state: Shared,
+    row: crate::fleet::server::actions::ActionRow,
+    outcome: Option<crate::fleet::server::actions::ActionState>,
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        use crate::fleet::server::actions::ActionState;
+        let outcome = self.outcome.take().unwrap_or_else(|| ActionState::Failed {
+            error: "the server's fetch driver stopped".into(),
+        });
+        let (id, from, to, path) = (
+            &self.row.id,
+            &self.row.target,
+            &self.row.requester,
+            &self.row.path,
+        );
+        match &outcome {
+            ActionState::Failed { error } => {
+                tracing::info!(action = %id, %from, %to, %path, %error, "fleet fetch: failed");
+            }
+            _ => tracing::info!(action = %id, %from, %to, %path, "fleet fetch: done"),
+        }
+        let failed = matches!(outcome, ActionState::Failed { .. });
+        // The upload the route recorded by the time the row ended; a later one is deleted by
+        // the route itself.
+        let ended = self.state.actions.finish(id, outcome);
+        if let (true, Some(up), Some(u)) =
+            (failed, &self.state.uploads, ended.and_then(|r| r.upload_id))
+        {
+            let _ = up.delete(&format!("machine:{from}"), &u, Instant::now());
+        }
+    }
+}
+
+/// [`drive_fetch`]'s two calls; how the action ends.
+async fn run_fetch(
+    state: &Shared,
+    row: &crate::fleet::server::actions::ActionRow,
+) -> crate::fleet::server::actions::ActionState {
+    use crate::fleet::server::actions::ActionState;
+    let wait = state.settings.command_wait;
+    let fail = |machine: &str, why: String| ActionState::Failed {
+        error: format!("machine {machine}: {why}"),
+    };
+    let fetch = Command::ActionFetch {
+        action_id: row.id.clone(),
+        path: row.path.clone(),
+    };
+    // Hashing and uploading up to 25 MiB takes longer than a command's usual wait.
+    let fetch_wait = state.settings.action_fetch_wait;
+    let file = match state.call(&row.target, fetch, fetch_wait).await {
+        Ok(r) if r.ok => match r.action_file {
+            Some(f) => f,
+            None => return fail(&row.target, "its agent sent no file".into()),
+        },
+        Ok(r) => return fail(&row.target, refusal(&r)),
+        Err(e) => return fail(&row.target, call_failure(&e)),
+    };
+    // Only the upload the target made for this action through its route: never another one
+    // the requester could fetch (a view's, a move's pack, another action's file).
+    let recorded = state.actions.row(&row.id).and_then(|r| r.upload_id);
+    let owner = format!("machine:{}", row.target);
+    let stored = state
+        .uploads
+        .as_ref()
+        .and_then(|up| up.action_info(&owner, &file.upload_id, Instant::now()).ok());
+    let stored = match stored {
+        Some((Some(action), st))
+            if action == row.id && recorded.as_deref() == Some(file.upload_id.as_str()) =>
+        {
+            st
+        }
+        _ => return fail(&row.target, "its agent sent another upload".into()),
+    };
+    let receive = Command::ActionReceive {
+        action_id: row.id.clone(),
+        upload_id: stored.upload_id.clone(),
+        name: stored.name,
+        size: stored.size,
+        sha256: stored.sha256,
+        to: row.to.clone(),
+    };
+    match state.call(&row.requester, receive, wait).await {
+        Ok(r) if r.ok => match r.path.filter(|p| !p.trim().is_empty()) {
+            Some(path) => {
+                if let Some(up) = &state.uploads {
+                    up.fetched(&stored.upload_id, Ok(path.clone()), Instant::now());
+                }
+                ActionState::Done { path }
+            }
+            None => fail(&row.requester, "its agent sent no path".into()),
+        },
+        Ok(r) => fail(&row.requester, refusal(&r)),
+        Err(e) => fail(&row.requester, call_failure(&e)),
+    }
+}
+
+/// What `fleet_fetch` and `fleet_action_status` answer for `row`.
+fn action_answer(row: &crate::fleet::server::actions::ActionRow) -> Value {
+    use crate::fleet::server::actions::ActionState;
+    match &row.state {
+        ActionState::Done { path } => text(
+            format!("Fetched {} from {} to {path}.", row.path, row.target),
+            false,
+        ),
+        ActionState::Failed { error } => tool_error(error.clone()),
+        ActionState::Running => text(
+            format!(
+                "in progress ({}): call fleet_action_status with this id",
+                row.id
+            ),
+            false,
+        ),
+    }
+}
+
+/// `fleet_action_status`: action `id`'s state, for the machine (and profile) that asked for it.
+fn fleet_action_status(state: &FleetState, caller: &str, profile: &str, args: &Value) -> Value {
+    if !caller_serves(state, caller, profile) {
+        return not_served(profile);
+    }
+    let Some(id) = arg(args, "id") else {
+        return tool_error("fleet_action_status needs `id`: the id fleet_fetch answered");
+    };
+    match state
+        .actions
+        .get(id, caller)
+        .filter(|r| r.profile == profile)
+    {
+        Some(row) => action_answer(&row),
+        None => tool_error(format!("no action {id} (they are kept for an hour)")),
+    }
+}
+
 /// A `fleet_start`'s running slot ([`peers::Starts::admit`]): given back when dropped, unless
 /// [`Slot::started`] handed it to the session it started.
 struct Slot<'a> {
@@ -558,6 +837,7 @@ mod tests {
     use crate::fleet::proto::{
         Command, CommandResult, MachineReport, ProfileInfo, Repo, SessionInfo,
     };
+    use crate::fleet::server::actions::ActionState;
     use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
     use crate::fleet::server::Settings;
 
@@ -850,7 +1130,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_list_has_fleet_start_and_fleet_machines() {
+    async fn tools_list_has_fleet_fetch_and_status() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path());
         let laptop = three(&state);
@@ -869,7 +1149,9 @@ mod tests {
                 "fleet_start",
                 "fleet_machines",
                 "fleet_stop",
-                "fleet_remove"
+                "fleet_remove",
+                "fleet_fetch",
+                "fleet_action_status"
             ]
         );
         assert_eq!(tools[2]["inputSchema"]["required"], json!(["session"]));
@@ -1157,6 +1439,478 @@ mod tests {
             0,
             "a dropped request gives its slot back"
         );
+    }
+
+    // fleet_fetch and fleet_action_status.
+
+    /// A fleet whose machines go offline after `stale`, with uploads under `dir`.
+    fn fleet_for_fetch(dir: &std::path::Path, stale: Duration) -> Arc<FleetState> {
+        let auth = FleetAuth::open(&dir.join("fleet.db")).unwrap();
+        FleetState::new(
+            auth,
+            Settings {
+                stale_after: stale,
+                uploads: Some(crate::fleet::server::uploads::UploadSettings::under(
+                    dir.join("uploads"),
+                )),
+                ..Settings::default()
+            },
+        )
+    }
+
+    /// `three` with mini-1 sharing files and the laptop receiving them; the laptop's token.
+    fn fetchers(state: &Arc<FleetState>) -> String {
+        let laptop = three(state);
+        let now = Instant::now();
+        let mut reg = state.registry();
+        let receive = [STARTS, &[capability::ACTIONS_RECEIVE]].concat();
+        reg.report("laptop", machine(&receive, false), now);
+        let share = [STARTS, &[capability::ACTIONS_FETCH]].concat();
+        reg.report("mini-1", machine(&share, true), now);
+        laptop
+    }
+
+    fn fetched_file() -> CommandResult {
+        CommandResult {
+            ok: true,
+            action_file: Some(crate::fleet::proto::ActionFile {
+                upload_id: "0123456789abcdef0123456789abcdef".into(),
+                name: "out.log".into(),
+                size: 5,
+                sha256: "ab".repeat(32),
+            }),
+            ..CommandResult::default()
+        }
+    }
+
+    type Seen = Arc<std::sync::Mutex<Vec<(&'static str, Command)>>>;
+
+    /// mini-1 starts the upload of action `action_id`'s file (`out.log`, 5 bytes) as its route
+    /// would; the upload's id.
+    fn upload_for(state: &FleetState, action_id: &str) -> String {
+        let req = crate::fleet::proto::UploadRequest {
+            name: "out.log".into(),
+            size: 5,
+            sha256: "ab".repeat(32),
+            mime: String::new(),
+        };
+        let up = state.uploads.as_ref().unwrap();
+        let st = up
+            .create_action("machine:mini-1", action_id, "laptop", &req, Instant::now())
+            .unwrap();
+        assert!(state.actions.set_upload(action_id, &st.upload_id));
+        st.upload_id
+    }
+
+    /// Answer mini-1's `ActionFetch` with `fetch` and the laptop's `ActionReceive` with the path
+    /// it lands at; every command seen, in order, with its machine.
+    fn answer_fetch(
+        state: &Arc<FleetState>,
+        fetch: CommandResult,
+    ) -> (tokio::task::JoinHandle<()>, Seen) {
+        answer_fetch_with(state, fetch, None)
+    }
+
+    /// [`answer_fetch`], mini-1 uploading the file first, and naming `other` as its upload
+    /// when given.
+    fn answer_fetch_with(
+        state: &Arc<FleetState>,
+        fetch: CommandResult,
+        other: Option<String>,
+    ) -> (tokio::task::JoinHandle<()>, Seen) {
+        let seen: Seen = Arc::default();
+        let (state, seen2) = (state.clone(), seen.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                for m in ["mini-1", "laptop"] {
+                    let cmds = state.registry().take_commands(m);
+                    for q in cmds {
+                        seen2.lock().unwrap().push((m, q.command.clone()));
+                        let r = match &q.command {
+                            Command::ActionFetch { action_id, .. } => {
+                                let mut r = fetch.clone();
+                                if let Some(f) = r.action_file.as_mut() {
+                                    let own = upload_for(&state, action_id);
+                                    f.upload_id = other.clone().unwrap_or(own);
+                                }
+                                r
+                            }
+                            Command::ActionReceive { to, name, .. } => CommandResult {
+                                ok: true,
+                                path: Some(format!("{to}/.pooltime-fetched/{name}")),
+                                ..CommandResult::default()
+                            },
+                            _ => CommandResult::default(),
+                        };
+                        state.registry().complete(m, &q.id, r, Instant::now());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        (task, seen)
+    }
+
+    fn fetch_args() -> Value {
+        json!({"machine": "mini-1", "path": "/Users/me/git/app/out.log", "to": "/Users/me/git/web"})
+    }
+
+    #[tokio::test]
+    async fn fleet_fetch_runs_target_then_requester_and_answers_the_path() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(3600));
+        let laptop = fetchers(&state);
+        let (task, seen) = answer_fetch(&state, fetched_file());
+        let r = call_tool(&state, &laptop, "fleet_fetch", fetch_args()).await;
+        task.abort();
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(
+            result_text(&r),
+            "Fetched /Users/me/git/app/out.log from mini-1 to /Users/me/git/web/.pooltime-fetched/out.log."
+        );
+        let seen = seen.lock().unwrap();
+        let [("mini-1", Command::ActionFetch { action_id, path }), (
+            "laptop",
+            Command::ActionReceive {
+                action_id: received_for,
+                upload_id,
+                name,
+                size,
+                sha256,
+                to,
+            },
+        )] = seen.as_slice()
+        else {
+            panic!("{seen:?}");
+        };
+        assert_eq!(path, "/Users/me/git/app/out.log");
+        assert_eq!(received_for, action_id);
+        assert_eq!(
+            Some(upload_id),
+            state.actions.row(action_id).unwrap().upload_id.as_ref()
+        );
+        assert_eq!((name.as_str(), *size), ("out.log", 5));
+        assert_eq!(*sha256, "ab".repeat(32));
+        assert_eq!(to, "/Users/me/git/web");
+        let row = state.actions.get(action_id, "laptop").unwrap();
+        assert_eq!(
+            row.state,
+            ActionState::Done {
+                path: "/Users/me/git/web/.pooltime-fetched/out.log".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn fleet_fetch_refusals() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(60));
+        let laptop = fetchers(&state);
+        let share = [STARTS, &[capability::ACTIONS_FETCH]].concat();
+        let now = Instant::now();
+        {
+            let mut reg = state.registry();
+            // Last heard from long ago: offline.
+            let then = now.checked_sub(Duration::from_secs(120)).unwrap();
+            reg.report("mini-2", machine(&share, true), then);
+            // Online, but shares nothing.
+            reg.report("mini-3", machine(STARTS, true), now);
+            // Shares, in another profile only.
+            let mut work = machine(&share, true);
+            work.profiles[0].id = "work".into();
+            reg.report("mini-5", work, now);
+            // Serves the profile but can't receive.
+            reg.report("mini-4", machine(&share, true), now);
+        }
+        let mini4 = token(&state, Role::Machine, "mini-4");
+        let refused = |r: Value, want: &str| {
+            assert_eq!(r["isError"], true, "{r}");
+            assert!(result_text(&r).contains(want), "{want}: {r}");
+        };
+        let with = |m: &str| {
+            let mut a = fetch_args();
+            a["machine"] = json!(m);
+            a
+        };
+        refused(
+            call_tool(&state, &laptop, "fleet_fetch", with("mini-9")).await,
+            "no fleet machine is named mini-9",
+        );
+        refused(
+            call_tool(&state, &laptop, "fleet_fetch", with("mini-2")).await,
+            "machine mini-2 is offline",
+        );
+        refused(
+            call_tool(&state, &laptop, "fleet_fetch", with("mini-3")).await,
+            "machine mini-3 doesn't share files",
+        );
+        refused(
+            call_tool(&state, &laptop, "fleet_fetch", with("mini-5")).await,
+            "machine mini-5 doesn't serve the Claude Code profile \"personal\"",
+        );
+        refused(
+            call_tool(&state, &laptop, "fleet_fetch", with("laptop")).await,
+            "that file is on this machine already",
+        );
+        refused(
+            call_tool(&state, &mini4, "fleet_fetch", fetch_args()).await,
+            "this machine's agent can't receive fetched files",
+        );
+        refused(
+            call_tool(&state, &laptop, "fleet_fetch", json!({"machine": "mini-1"})).await,
+            "fleet_fetch needs",
+        );
+        for m in ["mini-1", "mini-2", "mini-3", "mini-4", "mini-5", "laptop"] {
+            assert!(state.registry().take_commands(m).is_empty(), "{m}");
+        }
+        // The target's own refusal is passed through, naming the machine; nothing is received.
+        let (task, seen) = answer_fetch(
+            &state,
+            CommandResult::err(
+                "not shared: /Users/me/git/app/out.log is outside the shared folders",
+            ),
+        );
+        let r = call_tool(&state, &laptop, "fleet_fetch", fetch_args()).await;
+        task.abort();
+        refused(r, "machine mini-1: not shared: /Users/me/git/app/out.log");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_fetch_answers_in_progress_then_status_has_it() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(3600));
+        let laptop = fetchers(&state);
+        // Nobody answers yet: the tool gives up waiting after 45 s.
+        let r = call_tool(&state, &laptop, "fleet_fetch", fetch_args()).await;
+        assert_eq!(r["isError"], false, "{r}");
+        let t = result_text(&r);
+        let id = t
+            .strip_prefix("in progress (")
+            .and_then(|t| t.split_once(')'))
+            .map(|(id, _)| id.to_owned())
+            .unwrap_or_else(|| panic!("{t}"));
+        assert_eq!(
+            t,
+            format!("in progress ({id}): call fleet_action_status with this id")
+        );
+        let status = |s: Arc<FleetState>, tok: String, id: String| async move {
+            call_tool(&s, &tok, "fleet_action_status", json!({ "id": id })).await
+        };
+        let r = status(state.clone(), laptop.clone(), id.clone()).await;
+        assert_eq!(result_text(&r), t);
+        // Both machines answer, the target later than a command's usual 60 s wait: hashing and
+        // uploading the file may take that long.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let (task, _) = answer_fetch(&state, fetched_file());
+        let mut done = None;
+        for _ in 0..1000 {
+            let r = status(state.clone(), laptop.clone(), id.clone()).await;
+            if !result_text(&r).starts_with("in progress") {
+                done = Some(r);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        task.abort();
+        let r = done.expect("the fetch finished");
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(
+            result_text(&r),
+            "Fetched /Users/me/git/app/out.log from mini-1 to /Users/me/git/web/.pooltime-fetched/out.log."
+        );
+    }
+
+    #[tokio::test]
+    async fn an_action_whose_requester_went_offline_fails_and_frees_its_upload() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_millis(500));
+        let laptop = fetchers(&state);
+        let mini = token(&state, Role::Machine, "mini-1");
+        let made: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+        // mini-1 uploads the file through the action's route, then answers once the laptop is
+        // offline.
+        let (s2, made2) = (state.clone(), made.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let cmds = s2.registry().take_commands("mini-1");
+                for q in cmds {
+                    let Command::ActionFetch { action_id, .. } = &q.command else {
+                        continue;
+                    };
+                    let body = json!({"name": "out.log", "size": 5, "sha256": "ab".repeat(32)});
+                    let req = Request::builder()
+                        .method("POST")
+                        .uri(format!("/fleet/v1/actions/{action_id}/upload"))
+                        .header("authorization", format!("Bearer {mini}"))
+                        .header("content-type", "application/json")
+                        .header(
+                            crate::fleet::proto::VERSION_HEADER,
+                            crate::fleet::proto::PROTOCOL_VERSION.to_string(),
+                        )
+                        .body(Body::from(body.to_string()))
+                        .unwrap();
+                    let resp = crate::fleet::server::router(s2.clone())
+                        .oneshot(req)
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let st: crate::fleet::proto::UploadStatus =
+                        serde_json::from_slice(&bytes).unwrap();
+                    *made2.lock().unwrap() = Some(st.upload_id.clone());
+                    while s2.registry().is_online("laptop", Instant::now()) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    let mut r = fetched_file();
+                    r.action_file.as_mut().unwrap().upload_id = st.upload_id;
+                    s2.registry().complete("mini-1", &q.id, r, Instant::now());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        let r = call_tool(&state, &laptop, "fleet_fetch", fetch_args()).await;
+        task.abort();
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(result_text(&r), "machine laptop: offline");
+        let upload = made.lock().unwrap().clone().expect("mini-1 uploaded");
+        let up = state.uploads.as_ref().unwrap();
+        assert!(
+            up.status("machine:mini-1", &upload, Instant::now())
+                .is_err(),
+            "the upload is deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn action_status_is_only_for_the_requesting_machine() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(3600));
+        let laptop = fetchers(&state);
+        let (task, seen) = answer_fetch(&state, fetched_file());
+        let r = call_tool(&state, &laptop, "fleet_fetch", fetch_args()).await;
+        task.abort();
+        assert_eq!(r["isError"], false, "{r}");
+        let Some((_, Command::ActionFetch { action_id, .. })) =
+            seen.lock().unwrap().first().cloned()
+        else {
+            panic!("no fetch");
+        };
+        let r = call_tool(
+            &state,
+            &laptop,
+            "fleet_action_status",
+            json!({ "id": action_id }),
+        )
+        .await;
+        assert!(result_text(&r).starts_with("Fetched "), "{r}");
+        let mini = token(&state, Role::Machine, "mini-1");
+        let r = call_tool(
+            &state,
+            &mini,
+            "fleet_action_status",
+            json!({ "id": action_id }),
+        )
+        .await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(
+            result_text(&r),
+            format!("no action {action_id} (they are kept for an hour)")
+        );
+        let r = call_tool(
+            &state,
+            &laptop,
+            "fleet_action_status",
+            json!({ "id": "a00" }),
+        )
+        .await;
+        assert_eq!(result_text(&r), "no action a00 (they are kept for an hour)");
+    }
+
+    #[tokio::test]
+    async fn a_target_naming_another_upload_fails_and_nothing_is_received() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(3600));
+        let laptop = fetchers(&state);
+        // Another action's file on mini-1, which the laptop could fetch.
+        let other_action = state
+            .actions
+            .start(
+                "personal",
+                "laptop",
+                "mini-1",
+                "/x",
+                "/Users/me/git/web",
+                Instant::now(),
+            )
+            .unwrap();
+        let other = upload_for(&state, &other_action);
+        let (task, seen) = answer_fetch_with(&state, fetched_file(), Some(other.clone()));
+        let r = call_tool(&state, &laptop, "fleet_fetch", fetch_args()).await;
+        task.abort();
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(
+            result_text(&r),
+            "machine mini-1: its agent sent another upload"
+        );
+        let seen = seen.lock().unwrap();
+        let [("mini-1", Command::ActionFetch { action_id, .. })] = seen.as_slice() else {
+            panic!("only the fetch: {seen:?}");
+        };
+        let up = state.uploads.as_ref().unwrap();
+        let now = Instant::now();
+        assert!(up.status("machine:mini-1", &other, now).is_ok(), "kept");
+        let own = state.actions.row(action_id).unwrap().upload_id.unwrap();
+        assert!(up.status("machine:mini-1", &own, now).is_err(), "deleted");
+    }
+
+    #[tokio::test]
+    async fn a_fifth_running_fetch_from_one_machine_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(3600));
+        let laptop = fetchers(&state);
+        for _ in 0..crate::fleet::server::actions::MAX_RUNNING {
+            state
+                .actions
+                .start("personal", "laptop", "mini-1", "/x", "/y", Instant::now())
+                .unwrap();
+        }
+        let r = call_tool(&state, &laptop, "fleet_fetch", fetch_args()).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(
+            result_text(&r),
+            "too many fetches running from this machine (4); wait for one to finish"
+        );
+        assert!(state.registry().take_commands("mini-1").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_driver_that_stops_fails_its_action_and_frees_its_upload() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(3600));
+        let id = state
+            .actions
+            .start("personal", "laptop", "mini-1", "/x", "/y", Instant::now())
+            .unwrap();
+        let upload = upload_for(&state, &id);
+        let row = state.actions.row(&id).unwrap();
+        drop(Driver {
+            state: state.clone(),
+            row,
+            outcome: None,
+        });
+        assert_eq!(
+            state.actions.row(&id).unwrap().state,
+            ActionState::Failed {
+                error: "the server's fetch driver stopped".into()
+            }
+        );
+        let up = state.uploads.as_ref().unwrap();
+        assert!(up
+            .status("machine:mini-1", &upload, Instant::now())
+            .is_err());
     }
 
     #[test]
