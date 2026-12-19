@@ -58,9 +58,16 @@ pub(super) async fn upload(
         &body,
         r#"{"name": "report.pdf", "size": 1234, "sha256": "<hex>"}"#,
     )?;
-    let st =
-        uploads(&state)?.create_action(&owner, &row.id, &row.requester, &req, Instant::now())?;
-    state.actions.set_upload(&row.id, &st.upload_id);
+    let up = uploads(&state)?;
+    let st = up.create_action(&owner, &row.id, &row.requester, &req, Instant::now())?;
+    if !state.actions.set_upload(&row.id, &st.upload_id) {
+        // The action ended (or got its upload) since the check above.
+        let _ = up.delete(&owner, &st.upload_id, Instant::now());
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the action is over, or its file is already uploaded",
+        ));
+    }
     Ok(Json(st))
 }
 
@@ -159,14 +166,17 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path());
         let (mini, laptop) = (token(&state, "mini-1"), token(&state, "laptop"));
-        let id = state.actions.start(
-            "personal",
-            "laptop",
-            "mini-1",
-            "/Users/me/a.txt",
-            "/Users/me/git/app",
-            Instant::now(),
-        );
+        let id = state
+            .actions
+            .start(
+                "personal",
+                "laptop",
+                "mini-1",
+                "/Users/me/a.txt",
+                "/Users/me/git/app",
+                Instant::now(),
+            )
+            .unwrap();
         let body = json!({"name": "a.txt", "size": 5, "sha256": "ab".repeat(32)}).to_string();
         let start = format!("/fleet/v1/actions/{id}/upload");
         let finish =

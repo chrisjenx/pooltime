@@ -10,6 +10,8 @@ use tokio::sync::watch;
 
 /// How long a row is kept after it was started.
 pub const KEEP: Duration = Duration::from_secs(3600);
+/// At most this many fetches run at once for one requesting machine.
+pub const MAX_RUNNING: usize = 4;
 
 /// What an action does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +69,7 @@ impl Actions {
     }
 
     /// Record a running fetch by `requester` (in `profile`) of `path` on `target` into `to`; its
-    /// id.
+    /// id, or why not ([`MAX_RUNNING`] of the requester's are running).
     pub fn start(
         &self,
         profile: &str,
@@ -76,7 +78,7 @@ impl Actions {
         path: &str,
         to: &str,
         now: Instant,
-    ) -> String {
+    ) -> Result<String, String> {
         self.sweep(now);
         let id = format!("a{}", crate::util::random_hex(8));
         let row = ActionRow {
@@ -91,9 +93,19 @@ impl Actions {
             created: now,
             upload_id: None,
         };
+        let mut rows = self.lock();
+        let running = rows
+            .values()
+            .filter(|e| e.row.requester == requester && e.row.state == ActionState::Running)
+            .count();
+        if running >= MAX_RUNNING {
+            return Err(format!(
+                "too many fetches running from this machine ({MAX_RUNNING}); wait for one to finish"
+            ));
+        }
         let over = watch::channel(false).0;
-        self.lock().insert(id.clone(), Entry { row, over });
-        id
+        rows.insert(id.clone(), Entry { row, over });
+        Ok(id)
     }
 
     /// Row `id`, for the machine that asked for it only.
@@ -111,22 +123,30 @@ impl Actions {
         self.lock().get(id).map(|e| e.over.subscribe())
     }
 
-    /// The target started the upload `upload_id` of action `id`'s file.
-    pub fn set_upload(&self, id: &str, upload_id: &str) {
-        if let Some(e) = self.lock().get_mut(id) {
-            e.row.upload_id = Some(upload_id.to_owned());
+    /// The target started the upload `upload_id` of action `id`'s file: recorded while the
+    /// action runs and has none yet; false otherwise (the caller deletes the upload).
+    pub fn set_upload(&self, id: &str, upload_id: &str) -> bool {
+        let mut rows = self.lock();
+        match rows.get_mut(id) {
+            Some(e) if e.row.state == ActionState::Running && e.row.upload_id.is_none() => {
+                e.row.upload_id = Some(upload_id.to_owned());
+                true
+            }
+            _ => false,
         }
     }
 
-    /// End action `id` with `state` (a running row only), waking its waiters.
-    pub fn finish(&self, id: &str, state: ActionState) {
+    /// End action `id` with `state` (a running row only), waking its waiters: the row as it
+    /// ended, or `None` when it was not running.
+    pub fn finish(&self, id: &str, state: ActionState) -> Option<ActionRow> {
         let mut rows = self.lock();
-        let Some(e) = rows.get_mut(id) else { return };
+        let e = rows.get_mut(id)?;
         if e.row.state != ActionState::Running {
-            return;
+            return None;
         }
         e.row.state = state;
         e.over.send_replace(true);
+        Some(e.row.clone())
     }
 
     /// Forget the rows started over [`KEEP`] ago.
@@ -144,27 +164,31 @@ mod tests {
     async fn rows_are_for_their_requester_finish_once_and_go_after_an_hour() {
         let a = Actions::default();
         let now = Instant::now();
-        let id = a.start(
-            "personal",
-            "laptop",
-            "mini-1",
-            "/Users/me/a.txt",
-            "/Users/me",
-            now,
-        );
+        let id = a
+            .start(
+                "personal",
+                "laptop",
+                "mini-1",
+                "/Users/me/a.txt",
+                "/Users/me",
+                now,
+            )
+            .unwrap();
         assert!(id.starts_with('a') && id.len() == 17, "{id}");
         assert_eq!(a.get(&id, "laptop").unwrap().state, ActionState::Running);
         assert!(a.get(&id, "mini-1").is_none());
         let mut rx = a.watch(&id).unwrap();
-        a.set_upload(&id, "u1");
-        a.finish(&id, ActionState::Done { path: "/p".into() });
+        assert!(a.set_upload(&id, "u1"));
+        assert!(!a.set_upload(&id, "u2"), "one upload per action");
+        let ended = a
+            .finish(&id, ActionState::Done { path: "/p".into() })
+            .unwrap();
+        assert_eq!(ended.upload_id.as_deref(), Some("u1"));
         rx.wait_for(|over| *over).await.unwrap();
-        a.finish(
-            &id,
-            ActionState::Failed {
-                error: "late".into(),
-            },
-        );
+        let late = ActionState::Failed {
+            error: "late".into(),
+        };
+        assert!(a.finish(&id, late).is_none());
         let row = a.get(&id, "laptop").unwrap();
         assert_eq!(row.state, ActionState::Done { path: "/p".into() });
         assert_eq!(row.upload_id.as_deref(), Some("u1"));
@@ -172,5 +196,45 @@ mod tests {
         assert!(a.row(&id).is_some());
         a.sweep(now + KEEP);
         assert!(a.row(&id).is_none());
+    }
+
+    #[test]
+    fn an_ended_action_takes_no_upload() {
+        let a = Actions::default();
+        let id = a
+            .start("personal", "laptop", "mini-1", "/a", "/b", Instant::now())
+            .unwrap();
+        let failed = ActionState::Failed {
+            error: "machine laptop: offline".into(),
+        };
+        assert_eq!(a.finish(&id, failed).unwrap().upload_id, None);
+        assert!(!a.set_upload(&id, "u1"));
+        assert_eq!(a.row(&id).unwrap().upload_id, None);
+    }
+
+    #[test]
+    fn at_most_four_fetches_run_per_requester() {
+        let a = Actions::default();
+        let now = Instant::now();
+        let ids: Vec<String> = (0..MAX_RUNNING)
+            .map(|_| {
+                a.start("personal", "laptop", "mini-1", "/a", "/b", now)
+                    .unwrap()
+            })
+            .collect();
+        let e = a
+            .start("personal", "laptop", "mini-1", "/a", "/b", now)
+            .unwrap_err();
+        assert_eq!(
+            e,
+            "too many fetches running from this machine (4); wait for one to finish"
+        );
+        assert!(a
+            .start("personal", "mini-2", "mini-1", "/a", "/b", now)
+            .is_ok());
+        a.finish(&ids[0], ActionState::Done { path: "/p".into() });
+        assert!(a
+            .start("personal", "laptop", "mini-1", "/a", "/b", now)
+            .is_ok());
     }
 }
