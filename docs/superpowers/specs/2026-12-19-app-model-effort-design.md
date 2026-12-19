@@ -109,7 +109,8 @@ session's lock (`src/fleet/claude/lock.rs`, as replies and rewinds take it):
 
 `"default"` removes the flag (`--model` then comes from the profile's `model` setting again,
 `--effort` from its settings or the model's default). A move of a session with a pending change
-carries the session's flags as they are (the pending change is dropped, with a log line).
+carries the session's flags as they are; the pending change stays on the old machine and lapses
+after a day.
 
 Cost: a respawn (MCP servers reconnect, monitors stop, seconds for a long session). Accepted: the
 change is explicit, and the sheet says so.
@@ -308,6 +309,19 @@ keeps; `"default"` removes the flag), at `POST /fleet/v1/sessions/{id}/model` wi
 5. **App UI**: button, sheet, Details section, list pill, two pickers. Roborazzi screenshots of
    the button (idle, pending, failed) and the sheet, light and dark.
 6. **Docs**: docs/mobile.md and docs/fleet.md; `scripts/check-docs.sh`.
+
+## Built differently from the above (2026-12-19)
+
+- The button shows the restart flag's model when its family differs from the last answer's, so a
+  change shows at once instead of after the next answer; a new choice is labelled by its alias
+  (`Now on Sonnet · low`), since the app can't know the alias's version before an answer.
+- The sheet has a **Use the profile's default effort** text button (shown when an effort is set),
+  which sends effort `default`; the sketch had no control for it.
+- `Couldn't switch to …` names model and effort.
+- Effort falls back to radio rows under 328 dp of content width (a 360 dp screen minus padding) or
+  above font scale 1.3.
+- New session refuses a start whose `@machine` lacks `session_model` while a model or effort is
+  picked, rather than dropping the pick.
 
 ## Open questions (resolved)
 
