@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -57,6 +58,13 @@ pub const REMOVAL_GRACE: Duration = Duration::from_secs(15);
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Per-child command and event queues.
 const CHILD_QUEUE: usize = 64;
+/// How long a stopped child has to go before it gets SIGTERM.
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Spawns run at most this many at a time.
+const SPAWN_CONCURRENCY: usize = 8;
+/// A key whose spawn failed waits this long before the next try, doubling up to the max.
+const SPAWN_BACKOFF: Duration = Duration::from_secs(30);
+const SPAWN_BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// The manager-wide event queue `next_event` reads.
 const EVENT_QUEUE: usize = 256;
 
@@ -225,24 +233,95 @@ struct Child {
     missing_since: Option<Instant>,
 }
 
-impl Child {
-    /// Ask it to stop; dropping `tx` closes its stdin too. It removes its own files.
-    fn stop(self) {
-        let _ = self.tx.try_send(ToChild::Stop {});
-    }
+/// Ask `child` to stop: `stop`, then its stdin closes (`tx` dropped); it removes its own files.
+/// Its pid stays recorded until its events close; one still running after [`STOP_TIMEOUT`]
+/// gets SIGTERM.
+fn stop_child(shared: &Arc<Shared>, reg: &mut Registry, child: Child) {
+    let _ = child.tx.try_send(ToChild::Stop {});
+    let id = (child.sessions_dir, child.pid);
+    reg.stopping.insert(id.clone());
+    let shared = Arc::downgrade(shared);
+    tokio::spawn(async move {
+        tokio::time::sleep(STOP_TIMEOUT).await;
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        let mut reg = shared.registry.lock().await;
+        if !reg.stopping.contains(&id) {
+            return;
+        }
+        let pid = id.1;
+        let command = if signallable(pid) {
+            command_of(pid)
+        } else {
+            None
+        };
+        if command.as_deref().is_some_and(is_peer_command) {
+            tracing::warn!("peer manager: stand-in {pid} ignored stop; sending SIGTERM");
+            sigterm(pid);
+        } else {
+            // Not running (or not ours any more): nothing will report it gone.
+            reg.stopping.remove(&id);
+            shared.sync_pids(&reg, false);
+        }
+    });
+}
+
+/// When a key whose spawn failed may be tried again.
+struct Backoff {
+    retry_at: Instant,
+    delay: Duration,
 }
 
 #[derive(Default)]
 struct Registry {
     children: HashMap<StandInKey, Child>,
+    /// Stopped children not gone yet: (sessions dir, pid).
+    stopping: HashSet<(PathBuf, u32)>,
+    failures: HashMap<StandInKey, Backoff>,
     /// The last snapshot, re-applied by `tick`.
     last: Option<Vec<RemotePeer>>,
 }
 
 impl Registry {
     fn pids(&self) -> HashSet<u32> {
-        self.children.values().map(|c| c.pid).collect()
+        self.children
+            .values()
+            .map(|c| c.pid)
+            .chain(self.stopping.iter().map(|s| s.1))
+            .collect()
     }
+
+    fn count(&self, profile: &str) -> usize {
+        self.children.keys().filter(|k| k.0 == profile).count()
+    }
+
+    fn failed(&mut self, key: &StandInKey, now: Instant) {
+        let delay = self
+            .failures
+            .get(key)
+            .map_or(SPAWN_BACKOFF, |b| (b.delay * 2).min(SPAWN_BACKOFF_MAX));
+        self.failures.insert(
+            key.clone(),
+            Backoff {
+                retry_at: now + delay,
+                delay,
+            },
+        );
+    }
+
+    fn backing_off(&self, key: &StandInKey, now: Instant) -> bool {
+        self.failures.get(key).is_some_and(|b| now < b.retry_at)
+    }
+}
+
+/// A spawn planned under the registry lock and run outside it.
+struct SpawnWork {
+    key: StandInKey,
+    profile: PeerProfile,
+    sock_dir: PathBuf,
+    peer: RemotePeer,
+    template: EntryTemplate,
 }
 
 struct Shared {
@@ -276,8 +355,9 @@ impl Shared {
                 key.1
             );
             reg.children.remove(key);
-            self.sync_pids(&reg, false);
         }
+        reg.stopping.remove(&(sessions_dir.to_path_buf(), pid));
+        self.sync_pids(&reg, false);
         if !reg
             .children
             .values()
@@ -340,8 +420,15 @@ fn signallable(pid: u32) -> bool {
     pid > 1 && pid <= i32::MAX as u32 && pid != std::process::id()
 }
 
+/// `ps -o command=` of a stand-in: `…/pooltime agent peer …` (the binary's path may hold
+/// spaces).
 fn is_peer_command(command: &str) -> bool {
-    command.contains("agent peer")
+    command.match_indices(" agent peer").any(|(i, _)| {
+        let rest = &command[i + " agent peer".len()..];
+        let exe = &command[..i];
+        let base = exe.rsplit('/').next().unwrap_or(exe);
+        base == "pooltime" && (rest.is_empty() || rest.starts_with(' '))
+    })
 }
 
 fn sigterm(pid: u32) {
@@ -475,27 +562,75 @@ impl PeerManager {
     /// Apply a `Peers` snapshot at `now`: spawn missing (cap 64/profile, newest `started_at`
     /// first, skipping ids that are live local sessions), Update changed name/status, stop ones
     /// missing for ≥ 15 s. A stand-in whose session id turns up as a live local session stops at
-    /// once. Spawn failures are logged; [`PeerManager::tick`] retries them.
+    /// once. Always returns Ok: spawn failures are logged and the key backs off (30 s doubling
+    /// to 5 min); [`PeerManager::tick`] retries it. Spawns run outside the registry lock.
     pub async fn apply(&self, rev: &str, peers: &[RemotePeer], now: Instant) -> anyhow::Result<()> {
-        let mut reg = self.shared.registry.lock().await;
-        reg.last = Some(peers.to_vec());
-        self.reconcile(&mut reg, peers, now).await;
+        self.shared.registry.lock().await.last = Some(peers.to_vec());
+        self.reconcile(peers, now).await;
         *self.shared.rev.lock().unwrap_or_else(|e| e.into_inner()) = Some(rev.to_string());
         Ok(())
     }
 
     /// Re-apply the last snapshot at `now`: runs out removal graces, respawns children that
-    /// died or failed to start, and stops stand-ins of sessions that are now local. Call it every
-    /// few seconds. No-op before the first `apply`.
+    /// died or failed to start (after their backoff), and stops stand-ins of sessions that are
+    /// now local. Call it every few seconds. No-op before the first `apply`.
     pub async fn tick(&self, now: Instant) {
-        let mut reg = self.shared.registry.lock().await;
-        let Some(peers) = reg.last.clone() else {
+        let Some(peers) = self.shared.registry.lock().await.last.clone() else {
             return;
         };
-        self.reconcile(&mut reg, &peers, now).await;
+        self.reconcile(&peers, now).await;
     }
 
-    async fn reconcile(&self, reg: &mut Registry, peers: &[RemotePeer], now: Instant) {
+    /// Plan under the lock, spawn outside it (a few at a time), then insert what is still wanted.
+    async fn reconcile(&self, peers: &[RemotePeer], now: Instant) {
+        let work = {
+            let mut reg = self.shared.registry.lock().await;
+            self.plan(&mut reg, peers, now)
+        };
+        if work.is_empty() {
+            return;
+        }
+        let results: Vec<(SpawnWork, anyhow::Result<Child>)> = futures_util::stream::iter(work)
+            .map(|w| async move {
+                let r = self.spawn_child(&w).await;
+                (w, r)
+            })
+            .buffer_unordered(SPAWN_CONCURRENCY)
+            .collect()
+            .await;
+        let mut reg = self.shared.registry.lock().await;
+        for (w, r) in results {
+            match r {
+                Ok(child) => {
+                    reg.failures.remove(&w.key);
+                    let wanted = reg
+                        .last
+                        .as_ref()
+                        .is_some_and(|last| last.iter().any(|p| key_of(p) == w.key));
+                    if wanted
+                        && !reg.children.contains_key(&w.key)
+                        && reg.count(&w.profile.id) < MAX_PER_PROFILE
+                    {
+                        reg.children.insert(w.key, child);
+                    } else {
+                        stop_child(&self.shared, &mut reg, child);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "peer manager: could not start a stand-in for a session on {}: {e:#}",
+                        w.key.1
+                    );
+                    reg.failed(&w.key, now);
+                }
+            }
+        }
+        self.shared.sync_pids(&reg, false);
+    }
+
+    /// Stops and updates now; returns the spawns to run.
+    fn plan(&self, reg: &mut Registry, peers: &[RemotePeer], now: Instant) -> Vec<SpawnWork> {
+        let mut work = Vec::new();
         let standin_pids = reg.pids();
         for profile in &self.profiles {
             let live = read_live(&profile.sessions_dir, &standin_pids, &local_proc_start);
@@ -559,19 +694,20 @@ impl PeerManager {
                 };
                 if stop {
                     if let Some(child) = reg.children.remove(&key) {
-                        child.stop();
+                        stop_child(&self.shared, reg, child);
                     }
                 }
             }
 
-            let mut count = reg.children.keys().filter(|k| k.0 == profile.id).count();
+            let mut count = reg.count(&profile.id);
             let mut sock_dir: Option<PathBuf> = None;
+            let template = template_from(&live);
             for p in &wanted {
                 if count >= MAX_PER_PROFILE {
                     break;
                 }
                 let key = key_of(p);
-                if reg.children.contains_key(&key) {
+                if reg.children.contains_key(&key) || reg.backing_off(&key, now) {
                     continue;
                 }
                 let dir = match &sock_dir {
@@ -587,19 +723,14 @@ impl PeerManager {
                         }
                     },
                 };
-                match self
-                    .spawn_child(profile, &dir, &key, p, template_from(&live))
-                    .await
-                {
-                    Ok(child) => {
-                        reg.children.insert(key, child);
-                        count += 1;
-                    }
-                    Err(e) => tracing::warn!(
-                        "peer manager: could not start a stand-in for a session on {}: {e:#}",
-                        p.machine
-                    ),
-                }
+                work.push(SpawnWork {
+                    key,
+                    profile: profile.clone(),
+                    sock_dir: dir,
+                    peer: (*p).clone(),
+                    template: template.clone(),
+                });
+                count += 1;
             }
         }
         // Children of profiles no longer served (none today: profiles are fixed at start).
@@ -612,24 +743,19 @@ impl PeerManager {
             .collect();
         for key in stray {
             if let Some(child) = reg.children.remove(&key) {
-                child.stop();
+                stop_child(&self.shared, reg, child);
             }
         }
         self.shared.sync_pids(reg, false);
+        work
     }
 
-    async fn spawn_child(
-        &self,
-        profile: &PeerProfile,
-        sock_dir: &Path,
-        key: &StandInKey,
-        p: &RemotePeer,
-        template: EntryTemplate,
-    ) -> anyhow::Result<Child> {
+    async fn spawn_child(&self, w: &SpawnWork) -> anyhow::Result<Child> {
+        let (profile, key, p) = (&w.profile, &w.key, &w.peer);
         let init = ToChild::Init {
             machine: p.machine.clone(),
             remote: p.entry.clone(),
-            template,
+            template: w.template.clone(),
         };
         let ChildHandle {
             pid,
@@ -638,7 +764,7 @@ impl PeerManager {
             mut events,
         } = self
             .spawner
-            .spawn(&profile.sessions_dir, sock_dir, init)
+            .spawn(&profile.sessions_dir, &w.sock_dir, init)
             .await?;
         let forward = self.events_tx.clone();
         let shared = Arc::downgrade(&self.shared);
@@ -1100,9 +1226,11 @@ mod tests {
         // The grace also runs out on a tick, without a new snapshot.
         m.tick(t0 + Duration::from_secs(16)).await;
         assert!(m.standins().await.is_empty());
-        assert!(m.standin_pids().is_empty());
-        assert!(state_pids(&tmp).is_empty());
-        eventually("the child to clean up", || entries(&dir).is_empty()).await;
+        // Its pid stays recorded until the child is really gone.
+        eventually("the child to clean up", || {
+            entries(&dir).is_empty() && m.standin_pids().is_empty() && state_pids(&tmp).is_empty()
+        })
+        .await;
 
         // Coming back within the grace keeps the same child.
         m.apply("r3", &[peer("default", "mini-1", "bbbb2222", 1)], t0)
@@ -1374,5 +1502,88 @@ mod tests {
         assert!(!s1.exists() && !s2.exists() && !s3.exists());
         assert!(state_pids(&tmp).is_empty());
         drop((other, reused));
+    }
+
+    /// Fails every spawn; the first one hangs until released.
+    struct Flaky {
+        calls: AtomicU32,
+        entered: Notify,
+        release: Notify,
+        hang_first: bool,
+    }
+
+    #[async_trait]
+    impl Spawner for Flaky {
+        async fn spawn(&self, _: &Path, _: &Path, _: ToChild) -> anyhow::Result<ChildHandle> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 && self.hang_first {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            anyhow::bail!("broken binary")
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_spawner_backs_off_and_does_not_block_the_registry() {
+        let tmp = Tmp::new();
+        let flaky = Arc::new(Flaky {
+            calls: AtomicU32::new(0),
+            entered: Notify::new(),
+            release: Notify::new(),
+            hang_first: true,
+        });
+        let m = Arc::new(
+            PeerManager::new(
+                vec![PeerProfile {
+                    id: "default".into(),
+                    sessions_dir: tmp.sub("default/sessions"),
+                }],
+                flaky.clone(),
+                tmp.0.join("fleet/peers.json"),
+            )
+            .with_fallback_sock_dir(tmp.sub("socks")),
+        );
+        let t0 = Instant::now();
+        let peers = vec![peer("default", "mini-1", "aaaa1111", 1)];
+        let applying = {
+            let (m, peers) = (m.clone(), peers.clone());
+            tokio::spawn(async move { m.apply("r1", &peers, t0).await })
+        };
+        flaky.entered.notified().await;
+        // The spawn hangs; the registry stays available.
+        let keys = tokio::time::timeout(Duration::from_secs(1), m.standins())
+            .await
+            .expect("standins() blocked behind a spawn");
+        assert!(keys.is_empty());
+        flaky.release.notify_one();
+        applying.await.unwrap().unwrap();
+        assert_eq!(flaky.calls.load(Ordering::SeqCst), 1);
+
+        // Backoff: 30 s, then 60 s.
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        m.tick(at(10)).await;
+        m.apply("r2", &peers, at(29)).await.unwrap();
+        assert_eq!(flaky.calls.load(Ordering::SeqCst), 1);
+        m.tick(at(31)).await;
+        assert_eq!(flaky.calls.load(Ordering::SeqCst), 2);
+        m.tick(at(31 + 59)).await;
+        assert_eq!(flaky.calls.load(Ordering::SeqCst), 2);
+        m.tick(at(31 + 61)).await;
+        assert_eq!(flaky.calls.load(Ordering::SeqCst), 3);
+        assert!(m.standins().await.is_empty());
+    }
+
+    #[test]
+    fn peer_command_is_pooltime_agent_peer() {
+        assert!(is_peer_command(
+            "/usr/local/bin/pooltime agent peer --sessions-dir /x --sock-dir /y"
+        ));
+        assert!(is_peer_command("/Users/me/My Apps/pooltime agent peer"));
+        assert!(is_peer_command("pooltime agent peer 30"));
+        assert!(!is_peer_command("/usr/bin/other agent peer"));
+        assert!(!is_peer_command("/bin/sleep 30 agent peer"));
+        assert!(!is_peer_command("pooltime agent run"));
+        assert!(!is_peer_command("notpooltime agent peer"));
     }
 }
