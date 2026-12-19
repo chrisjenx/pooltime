@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.30.0](https://github.com/chrisjenx/pooltime/compare/v1.29.0...v1.30.0) (2026-12-19)
+
+
+### Features
+
+* **fleet:** sessions clean up after themselves (worktrees on merge, a folder per no-project session) ([#192](https://github.com/chrisjenx/pooltime/issues/192)) ([955a5cb](https://github.com/chrisjenx/pooltime/commit/955a5cb3e4403023385ded35294fd818bba3b474))
+
+
+### Bug Fixes
+
+* **fleet:** the fleet server restarts itself after its host self-updates ([#197](https://github.com/chrisjenx/pooltime/issues/197)) ([07fb3f7](https://github.com/chrisjenx/pooltime/commit/07fb3f779ad0ac94f27b17f91fc91278d9da5657))
+
 ## [1.29.0](https://github.com/chrisjenx/pooltime/compare/v1.28.0...v1.29.0) (2026-12-19)
 
 
