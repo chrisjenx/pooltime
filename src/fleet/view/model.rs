@@ -890,7 +890,25 @@ pub struct NewSession {
     pub repo: Option<String>,
     /// A folder inside the repo (`@repo/sub/folder`).
     pub subdir: Option<String>,
+    /// `@home` (or `@~`): no project, a new folder of the session's own.
+    pub folder: bool,
     pub prompt: String,
+}
+
+/// What [`pick_repo`] answers for a session with no project (`@home`): the server's own word for
+/// it, which no repo name can be.
+pub use crate::fleet::server::placement::FOLDER;
+
+/// `home` (any case) or `~`: the `@word`s for a session with no project.
+fn home_word(w: &str) -> bool {
+    w.eq_ignore_ascii_case("home") || w == "~"
+}
+
+/// The machine can start a session with no project.
+pub fn makes_folders(m: &MachineInfo) -> bool {
+    m.capabilities
+        .iter()
+        .any(|c| c == crate::fleet::proto::capability::HOME_FOLDER)
 }
 
 /// What `@words` can name: machines, and repos by folder name or GitHub project (`repo` or
@@ -960,11 +978,13 @@ impl Targets {
 }
 
 impl NewSession {
-    /// Pull `@machine` (or `@remote` / `@local`) and `@repo` tokens out of `text`; other
-    /// `@words` stay in the prompt. A machine named `remote` or `local` is meant by that word
-    /// only while no machine is tagged with the location.
+    /// Pull `@machine` (or `@remote` / `@local`), `@repo` and `@home` (`@~`) tokens out of
+    /// `text`; other `@words` stay in the prompt. A machine named `remote` or `local` is meant
+    /// by that word only while no machine is tagged with the location; a machine or repo named
+    /// `home` wins over `@home`.
     pub fn parse(text: &str, t: &Targets) -> NewSession {
         let (mut machine, mut location, mut repo, mut subdir) = (None, None, None, None);
+        let mut folder = false;
         let mut words = Vec::new();
         for tok in text.split_whitespace() {
             if let Some(w) = tok.strip_prefix('@') {
@@ -986,13 +1006,17 @@ impl NewSession {
                         continue;
                     }
                 }
+                if !folder && home_word(w) {
+                    folder = true;
+                    continue;
+                }
             }
             words.push(tok);
         }
         // With a machine named, an `@owner/repo` no machine has is a repo to clone there: of
         // an owner some machine has a project of (else it may be a file), or any written
         // `@github.com/owner/repo`.
-        if (machine.is_some() || location.is_some()) && repo.is_none() {
+        if (machine.is_some() || location.is_some()) && repo.is_none() && !folder {
             let project = |w: &str| {
                 let p = w.strip_prefix('@')?.trim_end_matches('/');
                 let (p, explicit) = match p.strip_prefix("github.com/") {
@@ -1017,6 +1041,7 @@ impl NewSession {
             location,
             repo,
             subdir,
+            folder,
             prompt: words.join(" "),
         }
     }
@@ -1073,8 +1098,12 @@ fn is_image_number(w: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Whether `m` has `repo` (one of its repo names, or a GitHub project it has a clone of).
+/// Whether `m` has `repo` (one of its repo names, or a GitHub project it has a clone of); for
+/// [`FOLDER`], whether it makes folders for sessions with no project.
 pub fn machine_has_repo(m: &MachineInfo, repo: &str) -> bool {
+    if repo == FOLDER {
+        return makes_folders(m);
+    }
     m.repos
         .iter()
         .any(|r| r.name == repo || r.project.as_deref() == Some(repo))
@@ -1099,9 +1128,10 @@ pub fn clone_source(snap: &Snapshot, repo: &str) -> Option<String> {
         .filter(|p| valid_github_project(p))
 }
 
-/// The repo (and folder in it) a request goes to: the one named; else `here`, the project the
-/// view was started in, when a machine has it (the machine asked for clones it when it has
-/// none); else the only one there is.
+/// The repo (and folder in it) a request goes to: the one named; [`FOLDER`] for `@home`; else
+/// `here`, the project the view was started in, when a machine has it (the machine asked for
+/// clones it when it has none); else the only one there is. A machine named with no repo and
+/// several to choose from gets a new folder (when it makes them) rather than a refusal.
 pub fn pick_repo(
     req: &NewSession,
     snap: &Snapshot,
@@ -1109,6 +1139,9 @@ pub fn pick_repo(
 ) -> Result<(String, Option<String>), String> {
     if let Some(r) = &req.repo {
         return Ok((r.clone(), req.subdir.clone()));
+    }
+    if req.folder {
+        return Ok((FOLDER.to_owned(), None));
     }
     if let Some((project, sub)) = here {
         // A target that can clone takes a project any online machine has a copy of.
@@ -1129,9 +1162,15 @@ pub fn pick_repo(
         .collect();
     names.sort();
     names.dedup();
+    let named_makes_folders = req.machine.is_some() && eligible(req, snap).any(makes_folders);
     match names.as_slice() {
         [one] => Ok((one.clone(), None)),
+        _ if named_makes_folders => Ok((FOLDER.to_owned(), None)),
         [] => Err("no machine reports a repo to start a session in".into()),
+        many if eligible(req, snap).any(makes_folders) => Err(format!(
+            "add @repo (or @home for a new folder): {}",
+            many.join(", ")
+        )),
         many => Err(format!("add @repo: {}", many.join(", "))),
     }
 }
@@ -1183,6 +1222,22 @@ pub fn mention_suggestions(snap: &Snapshot, prefix: &str) -> Vec<Suggestion> {
         }
     }
     let mut all: Vec<Suggestion> = locations.collect();
+    // No project: offered while some online machine makes folders and nothing is named `home`.
+    let folders = snap
+        .machines
+        .iter()
+        .filter(|m| m.online && makes_folders(m))
+        .count();
+    let home_taken = snap.machines.iter().any(|m| {
+        m.name.eq_ignore_ascii_case("home")
+            || m.repos.iter().any(|r| r.name.eq_ignore_ascii_case("home"))
+    });
+    if folders > 0 && !home_taken {
+        all.push(Suggestion {
+            text: "@home".into(),
+            detail: "no project · a new folder, deleted 7 days after the session finishes".into(),
+        });
+    }
     all.extend(repos.into_iter().map(|(name, machines, path)| Suggestion {
         text: format!("@{name}"),
         detail: if machines.len() == 1 {
@@ -2165,6 +2220,7 @@ mod tests {
             location: None,
             repo: repo.map(Into::into),
             subdir: None,
+            folder: false,
             prompt: "p".into(),
         };
         let picked = |r: &str| Ok((r.to_owned(), None));
@@ -2175,6 +2231,76 @@ mod tests {
             Err("add @repo: app, web".into())
         );
         assert!(pick_repo(&req(None, None), &snap(vec![]), None).is_err());
+    }
+
+    #[test]
+    fn at_home_starts_a_session_with_no_project() {
+        let machine = |name: &str, repos: &[&str], folders: bool| MachineInfo {
+            name: name.into(),
+            online: true,
+            repos: repos
+                .iter()
+                .map(|r| crate::fleet::proto::Repo {
+                    name: r.to_string(),
+                    path: String::new(),
+                    project: None,
+                })
+                .collect(),
+            capabilities: if folders {
+                vec![crate::fleet::proto::capability::HOME_FOLDER.into()]
+            } else {
+                vec![]
+            },
+            ..MachineInfo::default()
+        };
+        let mut s = snap(vec![]);
+        s.machines = vec![
+            machine("mini", &["app", "web"], true),
+            machine("old", &["app", "web"], false),
+        ];
+        let t = Targets::of(&s);
+        for text in [
+            "@home sketch an idea",
+            "sketch an idea @~",
+            "@HOME sketch an idea",
+        ] {
+            let r = NewSession::parse(text, &t);
+            assert!(r.folder, "{text}");
+            assert_eq!(r.prompt, "sketch an idea");
+            assert_eq!(pick_repo(&r, &s, None), Ok((FOLDER.to_owned(), None)));
+        }
+        // A named machine with several repos and none named: a new folder, not a refusal.
+        let r = NewSession::parse("@mini sketch", &t);
+        assert_eq!(pick_repo(&r, &s, None), Ok((FOLDER.to_owned(), None)));
+        // Unless it can't make one.
+        let r = NewSession::parse("@old sketch", &t);
+        assert_eq!(pick_repo(&r, &s, None), Err("add @repo: app, web".into()));
+        // No machine named: the refusal stays, offering @home.
+        let r = NewSession::parse("sketch", &t);
+        assert_eq!(
+            pick_repo(&r, &s, None),
+            Err("add @repo (or @home for a new folder): app, web".into())
+        );
+        // A repo named `home`, or a machine, wins over the word.
+        s.machines.push(machine("x", &["home"], true));
+        let r = NewSession::parse("@home go", &Targets::of(&s));
+        assert!(!r.folder);
+        assert_eq!(r.repo.as_deref(), Some("home"));
+        s.machines.pop();
+        s.machines.push(machine("home", &[], true));
+        let r = NewSession::parse("@home go", &Targets::of(&s));
+        assert!(!r.folder);
+        assert_eq!(r.machine.as_deref(), Some("home"));
+        // Offered as a completion while no machine or repo is named `home`.
+        assert!(!mention_suggestions(&s, "ho")
+            .iter()
+            .any(|x| x.text == "@home" && x.detail.starts_with("no project")));
+        s.machines.pop();
+        assert!(mention_suggestions(&s, "ho")
+            .iter()
+            .any(|x| x.text == "@home" && x.detail.starts_with("no project")));
+        assert!(machine_has_repo(&s.machines[0], FOLDER));
+        assert!(!machine_has_repo(&s.machines[1], FOLDER));
     }
 
     #[test]

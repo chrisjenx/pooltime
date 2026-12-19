@@ -148,6 +148,12 @@ fn dispatch_body(new: &NewSession<'_>, model: Option<&str>) -> Value {
     if let Some(p) = new.profile {
         body["profile"] = json!(p);
     }
+    // `@home`: no project, a new folder of the session's own.
+    if new.repo == crate::fleet::server::placement::FOLDER {
+        body["repo"] = json!("");
+        body["folder"] = json!(true);
+        body["subdir"] = Value::Null;
+    }
     body
 }
 
@@ -1010,6 +1016,28 @@ fn percent_decoded(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_home_start_sends_folder_and_no_repo() {
+        let new = |repo| NewSession {
+            repo,
+            subdir: Some("sub"),
+            name: "n",
+            prompt: "p",
+            machine: Some("mini"),
+            attach: false,
+            images: &[],
+            client_ref: None,
+            profile: None,
+        };
+        let b = dispatch_body(&new("@home"), None);
+        assert_eq!(b["folder"], true);
+        assert_eq!(b["repo"], "");
+        assert!(b["subdir"].is_null());
+        let b = dispatch_body(&new("app"), None);
+        assert!(b.get("folder").is_none());
+        assert_eq!(b["repo"], "app");
+    }
     use super::*;
 
     #[test]

@@ -2398,6 +2398,12 @@ impl App {
         if super::model::machine_has_repo(m, repo) {
             return None;
         }
+        if repo == super::model::FOLDER {
+            return Some(format!(
+                "{} can't start a session without a project (its pooltime is older)",
+                m.name
+            ));
+        }
         let short = repo.rsplit_once('/').map_or(repo, |(_, r)| r);
         if super::model::can_clone(m) {
             return match super::model::clone_source(&self.snap, repo) {
@@ -4409,6 +4415,41 @@ mod tests {
         let st = a.status_now(now).unwrap();
         assert!(st.error && st.text.contains("app, web"), "{}", st.text);
         assert_eq!(a.input.text, "do it");
+    }
+
+    #[test]
+    fn a_named_machine_with_no_repo_starts_in_a_new_folder() {
+        let (mut a, now) = (app(), Instant::now());
+        let names: Vec<String> = a.snap.machines.iter().map(|m| m.name.clone()).collect();
+        let m = names[1].clone();
+        a.snap.machines[1].repos.push(Repo {
+            name: "web".into(),
+            path: String::new(),
+            project: None,
+        });
+        // Too old to make folders: Enter keeps the prompt and says why.
+        type_text(&mut a, &format!("@{m} @home sketch"), now);
+        assert_eq!(a.handle_key(key(KeyCode::Enter), now), Action::None);
+        let st = a.status_now(now).unwrap();
+        assert!(st.text.contains("without a project"), "{}", st.text);
+        a.input.clear();
+        a.snap.machines[1]
+            .capabilities
+            .push(crate::fleet::proto::capability::HOME_FOLDER.into());
+        type_text(&mut a, &format!("@{m} sketch an idea"), now);
+        match a.handle_key(key(KeyCode::Enter), now) {
+            Action::Dispatch {
+                repo,
+                machine,
+                prompt,
+                ..
+            } => {
+                assert_eq!(repo, super::super::model::FOLDER);
+                assert_eq!(machine.as_deref(), Some(m.as_str()));
+                assert_eq!(prompt, "sketch an idea");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

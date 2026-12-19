@@ -53,7 +53,8 @@ pub enum ViewCmd {
     /// Start a session in REPO with PROMPT and print its id (for scripts and smoke tests). The
     /// server places it unless `--machine` says where; `--profile` starts it in that profile.
     Start {
-        /// A repo name a machine reports, or a GitHub project (`owner/repo`).
+        /// A repo name a machine reports, a GitHub project (`owner/repo`), or `@home` for a
+        /// session with no project (in a new folder of its own).
         repo: String,
         /// The task.
         prompt: String,
@@ -463,6 +464,7 @@ fn default_name(prompt: &str) -> String {
         location: None,
         repo: None,
         subdir: None,
+        folder: false,
         prompt: prompt.to_owned(),
     }
     .name()
