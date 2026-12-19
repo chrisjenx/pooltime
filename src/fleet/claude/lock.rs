@@ -30,9 +30,68 @@ fn moving() -> std::sync::MutexGuard<'static, HashMap<String, (String, bool)>> {
     MOVING.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Sessions newly marked as moving, as `(session id, machine)`: open attaches of them close.
+static MARKED: LazyLock<tokio::sync::broadcast::Sender<(String, String)>> =
+    LazyLock::new(|| tokio::sync::broadcast::channel(64).0);
+
 /// Mark `session_id` as being moved to machine `to` (not stopped yet: replies still go through).
+/// Newly marked, it is said to [`MovingWatch`]es.
 pub fn set_moving(session_id: &str, to: &str) {
-    moving().insert(session_id.to_owned(), (to.to_owned(), false));
+    let fresh = {
+        let mut m = moving();
+        match m.get(session_id) {
+            // Marked again (each save of the move's record): a stop it said stays said.
+            Some((old, _)) if old == to => false,
+            _ => {
+                m.insert(session_id.to_owned(), (to.to_owned(), false));
+                true
+            }
+        }
+    };
+    if fresh {
+        let _ = MARKED.send((session_id.to_owned(), to.to_owned()));
+    }
+}
+
+/// Watches sessions (by any of their ids) for being marked as moving: made before an attach
+/// relays, so a mark set after its check is not missed.
+pub struct MovingWatch {
+    ids: Vec<String>,
+    rx: tokio::sync::broadcast::Receiver<(String, String)>,
+}
+
+impl MovingWatch {
+    pub fn new(ids: &[&str]) -> MovingWatch {
+        MovingWatch {
+            rx: MARKED.subscribe(),
+            ids: ids.iter().map(|i| (*i).to_owned()).collect(),
+        }
+    }
+
+    fn marked(&self) -> Option<String> {
+        self.ids.iter().find_map(|id| moving_to(id))
+    }
+
+    /// The machine the session is moving to, once it is marked (at once when it is already).
+    pub async fn wait(&mut self) -> String {
+        if let Some(to) = self.marked() {
+            return to;
+        }
+        loop {
+            match self.rx.recv().await {
+                Ok((sid, to)) if self.ids.contains(&sid) => return to,
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if let Some(to) = self.marked() {
+                        return to;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    std::future::pending::<()>().await
+                }
+            }
+        }
+    }
 }
 
 /// The move of a marked `session_id` stopped it (or is about to): from now on replies are
@@ -140,6 +199,30 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("being rewound"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_watch_hears_its_session_marked() {
+        let mut w = MovingWatch::new(&["lock-test-watch", "lockwat1"]);
+        let waiting = tokio::spawn(async move { w.wait().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        set_moving("lock-test-other-watch", "mini-2");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !waiting.is_finished(),
+            "another session's mark is not this one's"
+        );
+        set_moving("lockwat1", "mini-1");
+        let to = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(to, "mini-1");
+        // Already marked: at once.
+        let mut w = MovingWatch::new(&["lockwat1"]);
+        assert_eq!(w.wait().await, "mini-1");
+        clear_moving("lockwat1");
+        clear_moving("lock-test-other-watch");
     }
 
     #[tokio::test]

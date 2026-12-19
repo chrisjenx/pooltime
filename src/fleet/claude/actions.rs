@@ -358,6 +358,8 @@ impl ClaudeCli {
         // Not once a move stopped it: waking it would leave two copies.
         super::lock::refuse_reply_if_stopped(&[session_id, &key])?;
         let _turn = super::lock::wait_for(&key, super::lock::WAIT.min(left())).await?;
+        // Again with the lock: a move may have stopped it while this reply waited its turn.
+        super::lock::refuse_reply_if_stopped(&[session_id, &key])?;
         timing.lock = Some(step.elapsed());
         // The job from its files (no `claude` to start, nothing asked of the service), else from
         // the listing.

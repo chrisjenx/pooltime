@@ -189,6 +189,8 @@ struct Spawned {
     output: mpsc::Receiver<Vec<u8>>,
     /// Keys for the PTY, in order; dropping it ends the writer.
     input: mpsc::Sender<Bytes>,
+    /// Hears of a move marking the session: the attach then closes.
+    moving: crate::fleet::claude::lock::MovingWatch,
 }
 
 /// Refuse a session being moved away (by any of the ids given): an attach could start it again
@@ -212,6 +214,12 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
     refuse_moving(&[&start.session, &session])?;
     let (info, p) = profiles.session(&session).await?;
     // A view may name it by its job; the move marks it by its session id.
+    let moving = crate::fleet::claude::lock::MovingWatch::new(&[
+        &start.session,
+        &session,
+        &info.session_id,
+        &info.job_id,
+    ]);
     refuse_moving(&[&info.session_id, &info.job_id])?;
     let mut cmd = attach_command(
         &p.cli,
@@ -272,12 +280,14 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
         exited,
         output,
         input,
+        moving,
     })
 }
 
 /// Move bytes between the child and the view until one of them ends: the child's end sends
 /// what it still wrote, then `exit`; the link's end (closed, silent for [`SILENT`], or taking
-/// nothing for as long) hangs the child up.
+/// nothing for as long) hangs the child up. So does a move marking the session (its `claude
+/// attach` could wake it here, or type into it while it winds down), telling the view why.
 async fn relay<T, R, E>(mut s: Spawned, tx: &mut T, rx: &mut R)
 where
     T: futures_util::Sink<Message> + Unpin,
@@ -317,6 +327,14 @@ where
                 }
             },
             _ = tokio::time::sleep_until(heard + SILENT) => break None,
+            to = s.moving.wait() => {
+                let msg = Control::Error {
+                    message: format!("the session is moving to {to}"),
+                };
+                let _ = tokio::time::timeout(SILENT, tx.send(Message::Text(msg.to_text().into())))
+                    .await;
+                break None;
+            }
         }
     };
     let Some(status) = status else {
@@ -511,6 +529,56 @@ mod tests {
         let e = spawn(&set, &start(sid)).await.err().unwrap();
         assert_eq!(e.to_string(), "the session is moving");
         crate::fleet::claude::lock::clear_moving("a77ac400");
+    }
+
+    #[tokio::test]
+    async fn an_open_attach_closes_when_its_session_starts_moving() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let fp = FakeProfiles::new(&[".claude-a"]);
+        // The fake `claude attach` stays up until it is hung up.
+        std::fs::write(fp.dir(0).join("attach-wait"), "").unwrap();
+        let cwd = fp.root().to_string_lossy().into_owned();
+        let sid = "a77ac401-0000-0000-0000-000000000001";
+        fp.sessions(0, &[("a77ac401", sid, &cwd)]);
+        let set = fp.set();
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let agent = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut view = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let served = tokio::spawn(async move { serve(agent, &set).await });
+        let start = Control::Start {
+            session: sid.into(),
+            cols: 80,
+            rows: 24,
+            term: "xterm".into(),
+            colorterm: None,
+        };
+        view.send(Message::Text(start.to_text().into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!served.is_finished(), "the attach is open");
+        crate::fleet::claude::lock::set_moving(sid, "mini-1");
+        let message = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match view.next().await {
+                    Some(Ok(Message::Text(t))) => {
+                        if let Some(Control::Error { message }) = Control::parse(&t) {
+                            break message;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    other => panic!("the stream ended without a reason: {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(message, "the session is moving to mini-1");
+        tokio::time::timeout(Duration::from_secs(10), served)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::fleet::claude::lock::clear_moving(sid);
     }
 
     #[tokio::test]
