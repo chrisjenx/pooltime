@@ -40,6 +40,8 @@ const PROJECT_FILE: &str = "claude-project.json";
 const TRUST_FILE: &str = "trust.json";
 /// The status line the pooltime wrapper runs inside: the profile snapshot's prior one.
 const PRIOR: &str = "config/statusline-prior.json";
+/// The agent's default session colours by folder (`[colors]` of `agent.toml`).
+const COLORS: &str = "config/project-colors.json";
 /// How long a repo's identity (its origin URL) is trusted before git is asked again.
 const KEY_TTL: Duration = Duration::from_secs(600);
 /// Deletions one pass spreads without `pooltime agent share --confirm-deletes`: more than this
@@ -167,6 +169,8 @@ enum Place {
     Trust { key: String },
     /// This machine's known marketplaces (derived, never written).
     OwnMarkets,
+    /// `[colors]` of the agent's `agent.toml`: default session colours by folder.
+    Colors,
     /// Another machine's file, kept in the fleet dir.
     Cache(PathBuf),
 }
@@ -175,7 +179,7 @@ impl Place {
     fn json(&self) -> bool {
         matches!(
             self,
-            Place::Settings { .. } | Place::Mcp | Place::ProjectMcp { .. }
+            Place::Settings { .. } | Place::Mcp | Place::ProjectMcp { .. } | Place::Colors
         )
     }
 
@@ -396,6 +400,9 @@ impl Engine {
                 if path == PRIOR {
                     return Some(Place::Prior);
                 }
+                if path == COLORS {
+                    return Some(Place::Colors);
+                }
                 if cfg.files.iter().any(|f| f == rest) {
                     return Some(Place::File(self.ctx.config_dir.join(rest)));
                 }
@@ -500,6 +507,8 @@ impl Engine {
         add(&mut out, &mut problems, &mut unread, settings, r);
         let r = self.read_place(&Place::Prior);
         add(&mut out, &mut problems, &mut unread, PRIOR.to_owned(), r);
+        let r = self.read_place(&Place::Colors);
+        add(&mut out, &mut problems, &mut unread, COLORS.to_owned(), r);
         // Scripts a status line or hook runs, and those agreed on before that are still here.
         for d in ["scripts", "bin"] {
             let at = self.ctx.config_dir.join(d);
@@ -1037,6 +1046,7 @@ impl Engine {
             }
             Place::OwnMarkets => self.ctx.config_dir.join("plugins/known_marketplaces.json"),
             Place::Prior => self.prior_file(),
+            Place::Colors => super::config::AgentConfig::path(&self.ctx.state_dir),
         }
     }
 
@@ -1160,6 +1170,20 @@ impl Engine {
                 profile, bundle, ..
             } => self.settings_to_shared(std::str::from_utf8(&raw)?, *profile, bundle)?,
             Place::OwnMarkets => markets_to_shared(&raw)?,
+            Place::Colors => {
+                let text = std::str::from_utf8(&raw).context("agent.toml is not UTF-8")?;
+                let cfg: toml::Table = toml::from_str(text).context("agent.toml")?;
+                let colors: BTreeMap<String, String> = cfg
+                    .get("colors")
+                    .and_then(toml::Value::as_table)
+                    .map(|t| {
+                        t.iter()
+                            .filter_map(|(d, c)| Some((d.clone(), c.as_str()?.to_owned())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                super::colors::to_shared(&colors, &self.home)
+            }
             Place::Prior => {
                 let Some(prior) = self.prior_in(&raw, file)? else {
                     return Ok(None);
@@ -1410,12 +1434,16 @@ impl Engine {
                 }
                 // MCP servers at first contact (a seed's too): every server either side has, so
                 // nothing this machine has is dropped; the union goes back to the server.
-                None if matches!(place, Place::Mcp | Place::ProjectMcp { .. }) && !rf.deleted => {
+                // Default colours too: every folder either side has, the server's colour where
+                // both name one.
+                None if matches!(place, Place::Mcp | Place::ProjectMcp { .. } | Place::Colors)
+                    && !rf.deleted =>
+                {
                     let theirs = rules::decode(&rf.body).unwrap_or_default();
-                    let union = if place == Place::Mcp {
-                        rules::union_servers(&theirs, &loc.body, false, None)
-                    } else {
-                        project::union_project(&theirs, &loc.body)
+                    let union = match place {
+                        Place::Mcp => rules::union_servers(&theirs, &loc.body, false, None),
+                        Place::Colors => self.union_colors(&theirs, &loc.body),
+                        _ => project::union_project(&theirs, &loc.body),
                     };
                     match union {
                         Some(u) if u != theirs => {
@@ -1861,6 +1889,14 @@ impl Engine {
         );
     }
 
+    /// The union of two shared colour sets (`theirs` wins where both name a folder), shared
+    /// form; `None` when either can't be read.
+    fn union_colors(&self, theirs: &[u8], mine: &[u8]) -> Option<Vec<u8>> {
+        let mut all = super::colors::from_shared(mine, &self.home).ok()?;
+        all.extend(super::colors::from_shared(theirs, &self.home).ok()?);
+        Some(super::colors::to_shared(&all, &self.home))
+    }
+
     /// Keep this machine's copy before the server's replaces it on first contact: the file's
     /// shared form, or for MCP servers this machine's own `mcpServers` as they are (0600, in the
     /// private fleet dir).
@@ -2024,6 +2060,27 @@ impl Engine {
                 Ok(outcome != WriteOutcome::GaveUp && !skipped)
             }
             Place::ProjectMcp { key } => self.apply_project(key, body, loc),
+            Place::Colors => {
+                let Some(b) = body else {
+                    // Never deleted by a sync: a machine keeps its own.
+                    return Ok(true);
+                };
+                let colors = super::colors::from_shared(&b, &self.home)?;
+                let file = self.file_of(place);
+                guarded_write(&file, &expect, |cur| {
+                    // No agent.toml: not an agent's folder; nothing to write into.
+                    let Some(cur) = cur else { return Ok(None) };
+                    let text = std::str::from_utf8(cur).context("agent.toml is not UTF-8")?;
+                    let mut cfg: super::config::AgentConfig =
+                        toml::from_str(text).context("agent.toml")?;
+                    if cfg.colors == colors {
+                        return Ok(None);
+                    }
+                    cfg.colors = colors.clone();
+                    let out = toml::to_string_pretty(&cfg).context("serialize agent.toml")?;
+                    Ok(Some(out.into_bytes()))
+                })
+            }
             Place::Trust { key } => {
                 let trusted = body
                     .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
