@@ -54,6 +54,8 @@ pub fn build(
         location: cfg.location,
         capacity: Some(capacity),
         update: None,
+        peers: Vec::new(),
+        peers_rev: None,
     }
 }
 
@@ -115,6 +117,38 @@ pub fn add_profiles(
     report.profiles = infos;
 }
 
+/// What the peer manager adds to a report when at least one profile passed the version gate.
+#[derive(Clone, Debug, Default)]
+pub struct Peers {
+    /// [`super::peers::PeerManager::export`].
+    pub entries: Vec<crate::fleet::proto::PeerEntry>,
+    /// [`super::peers::PeerManager::applied_rev`].
+    pub rev: Option<String>,
+}
+
+/// The peers part of a report: the exported sessions, the applied snapshot's rev and the peer
+/// capabilities; nothing when `peers` is None (off here, or no profile passes the gate).
+pub fn add_peers(
+    report: &mut MachineReport,
+    cfg: &super::config::PeersConfig,
+    peers: Option<Peers>,
+) {
+    let Some(p) = peers else {
+        report.peers = Vec::new();
+        report.peers_rev = None;
+        return;
+    };
+    report.capabilities.push(capability::PEERS.into());
+    if cfg.inbound {
+        report.capabilities.push(capability::PEERS_INBOUND.into());
+    }
+    if cfg.accept_starts {
+        report.capabilities.push(capability::PEERS_STARTS.into());
+    }
+    report.peers = p.entries;
+    report.peers_rev = p.rev;
+}
+
 /// Whether `a` and `b` differ only in the parts of a report that do not on their own make it
 /// due: the load, and resources except the cleanup log and which worktrees exist.
 fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
@@ -139,6 +173,8 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         location,
         capacity,
         update,
+        peers,
+        peers_rev,
     } = a;
     *protocol == b.protocol
         && *machine == b.machine
@@ -157,6 +193,8 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *location == b.location
         && *capacity == b.capacity
         && *update == b.update
+        && *peers == b.peers
+        && *peers_rev == b.peers_rev
         && same_worktrees_and_cleanups(resources, &b.resources)
 }
 
@@ -394,6 +432,65 @@ mod tests {
             ..Default::default()
         });
         assert!(due(Some(&sent), &added, soon));
+    }
+
+    #[test]
+    fn report_carries_peers_and_rev_and_capabilities() {
+        use crate::fleet::proto::PeerEntry;
+        let caps = |r: &MachineReport| -> Vec<String> {
+            r.capabilities
+                .iter()
+                .filter(|c| c.starts_with("peers"))
+                .cloned()
+                .collect()
+        };
+        let base = || {
+            build(
+                &cfg(),
+                &id(),
+                None,
+                Load::default(),
+                vec![],
+                Resources::default(),
+            )
+        };
+        let entry = PeerEntry {
+            profile: "default".into(),
+            session_id: "s-1".into(),
+            ..Default::default()
+        };
+        let mut c = cfg();
+        // Gate on.
+        let mut r = base();
+        add_peers(
+            &mut r,
+            &c.peers,
+            Some(Peers {
+                entries: vec![entry.clone()],
+                rev: Some("r1".into()),
+            }),
+        );
+        assert_eq!(caps(&r), ["peers", "peers_inbound", "peers_starts"]);
+        assert_eq!(r.peers, std::slice::from_ref(&entry));
+        assert_eq!(r.peers_rev.as_deref(), Some("r1"));
+        // Inbound and starts turned off: only `peers`.
+        c.peers.inbound = false;
+        c.peers.accept_starts = false;
+        let mut r = base();
+        add_peers(
+            &mut r,
+            &c.peers,
+            Some(Peers {
+                entries: vec![entry],
+                rev: None,
+            }),
+        );
+        assert_eq!(caps(&r), ["peers"]);
+        assert_eq!(r.peers_rev, None);
+        // Gate off (or peers off): nothing at all.
+        let mut r = base();
+        add_peers(&mut r, &cfg().peers, None);
+        assert!(caps(&r).is_empty() && r.peers.is_empty() && r.peers_rev.is_none());
     }
 
     #[test]

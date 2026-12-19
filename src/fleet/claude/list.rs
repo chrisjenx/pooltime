@@ -279,6 +279,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         profile_label: None,
         attach_cmd: None,
         ports: Vec::new(),
+        turn_origin: None,
         pid: obj
             .get("pid")
             .and_then(Value::as_u64)

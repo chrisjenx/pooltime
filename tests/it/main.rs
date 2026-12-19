@@ -24,6 +24,7 @@ mod compression;
 mod count_tokens;
 mod docs;
 mod fleet_agent;
+mod fleet_peer;
 mod fleet_push;
 mod fleet_rig;
 mod fleet_server;

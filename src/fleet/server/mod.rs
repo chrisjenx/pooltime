@@ -4,6 +4,7 @@
 pub mod assistant;
 pub mod auth;
 pub mod mcp;
+pub mod peers;
 pub mod placement;
 pub mod push;
 pub mod registry;
@@ -233,6 +234,10 @@ pub struct FleetState {
     update_policy: Mutex<update::PolicyFile>,
     /// Each machine's versions and last update, as reported.
     versions: Mutex<update::VersionBook>,
+    /// Peer messages each machine sent lately ([`peers::RateLimit`]).
+    peer_sends: Mutex<peers::RateLimit>,
+    /// `fleet_start`'s rate limits and running sessions ([`peers::Starts`]).
+    fleet_starts: Mutex<peers::Starts>,
     /// `pooltime fleet update`: the host's update and the nudge.
     pub remote_update: remote_update::RemoteUpdate,
 }
@@ -369,6 +374,8 @@ impl FleetState {
             sampled: Default::default(),
             sync,
             mcp,
+            peer_sends: Mutex::default(),
+            fleet_starts: Mutex::default(),
         })
     }
 
@@ -512,6 +519,20 @@ impl FleetState {
         });
     }
 
+    /// Re-push peer snapshots when a machine goes offline (reports push them otherwise). Needs a
+    /// tokio runtime.
+    pub fn start_peer_sweeps(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let every = (self.settings.stale_after / 3).clamp(Duration::from_secs(1), PEER_SWEEP);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(state) = weak.upgrade() else { return };
+                state.registry().sweep_peers(Instant::now());
+            }
+        });
+    }
+
     /// Count a machine join code `admin` makes at `now`: `Err(wait)` when it is over
     /// [`JOIN_CODE_LIMIT`] in the last [`JOIN_CODE_WINDOW`] (then nothing is counted).
     pub(crate) fn take_join_code(&self, admin: &str, now: Instant) -> Result<(), Duration> {
@@ -582,8 +603,8 @@ impl FleetState {
         wakes: bool,
     ) -> Result<CommandResult, CallError> {
         // Reads (transcript pages, the 20 s transcript lease renewals, file lists) and the
-        // assistant's judge and compare runs change nothing a view shows, so they do not wake
-        // every `/events` stream.
+        // assistant's judge and compare runs, and peer traffic change nothing a view shows, so
+        // they do not wake every `/events` stream.
         let reads = matches!(
             command,
             Command::Transcript { .. }
@@ -593,6 +614,8 @@ impl FleetState {
                 | Command::Rewind { dry_run: true, .. }
                 | Command::Judge { .. }
                 | Command::Compare { .. }
+                | Command::Peers { .. }
+                | Command::PeerDeliver { .. }
         );
         let (id, rx) = self
             .registry()
@@ -715,6 +738,9 @@ pub struct Pool {
 const PORT_FILE: &str = "port";
 /// How often a running server looks for machines revoked by `pooltime server revoke`.
 const REVOKED_SWEEP: Duration = Duration::from_secs(15);
+
+/// The longest gap between two checks for a peers-capable machine gone offline.
+const PEER_SWEEP: Duration = Duration::from_secs(5);
 
 /// The fleet server's port when none was ever recorded.
 pub const DEFAULT_PORT: u16 = 3470;
@@ -876,6 +902,7 @@ impl Hosted {
         }
         state.start_upload_sweeps();
         state.start_revoked_sweeps();
+        state.start_peer_sweeps();
         serve(listener, self.tls, router(state)).await
     }
 
@@ -1059,6 +1086,39 @@ mod tests {
             changed.has_changed().unwrap(),
             "a peek wakes views as before"
         );
+    }
+
+    #[tokio::test]
+    async fn peer_commands_wake_no_view() {
+        use crate::fleet::proto::capability;
+        let d = tempfile::tempdir().unwrap();
+        let state = state_in(d.path());
+        machine(&state, &[capability::PEERS]);
+        let changed = state.changed.subscribe();
+        let peers = Command::Peers {
+            rev: "r1".into(),
+            peers: Vec::new(),
+        };
+        let deliver = Command::PeerDeliver {
+            profile: "default".into(),
+            to_session: "s1".into(),
+            from_machine: "laptop".into(),
+            from_session: "s2".into(),
+            from_name: "api".into(),
+            hop: 1,
+            line: "hi".into(),
+        };
+        for cmd in [peers, deliver] {
+            let (r, _) = tokio::join!(
+                state.call("m1", cmd, Duration::from_secs(5)),
+                answer_next(&state)
+            );
+            assert!(r.unwrap().ok);
+            assert!(
+                !changed.has_changed().unwrap(),
+                "peer traffic wakes no view"
+            );
+        }
     }
 
     #[tokio::test]

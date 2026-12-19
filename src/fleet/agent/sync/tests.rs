@@ -2547,3 +2547,77 @@ fn a_machine_with_no_colours_takes_the_fleets() {
         Some("green")
     );
 }
+
+#[test]
+fn key_is_machine_local_for_config_sync() {
+    use crate::fleet::agent::peer_settings::{local_keys, LOCAL_KEY};
+    let f = fx();
+    write(
+        &settings(&f, 0),
+        r#"{"theme":"dark","crossSessionInbound":"accept"}"#,
+    );
+    write(
+        &settings(&f, 1),
+        r#"{"theme":"light","crossSessionInbound":"hold"}"#,
+    );
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    for e in [&mut a, &mut b] {
+        e.set_extra_keys(local_keys(true));
+    }
+    pass(&f, &mut a);
+    assert!(
+        !server_text(&f).contains(LOCAL_KEY),
+        "the key reached the server"
+    );
+    pass(&f, &mut b);
+    let m = json(&settings(&f, 1));
+    assert_eq!(m["theme"], "dark");
+    assert_eq!(m[LOCAL_KEY], "hold");
+    // A change of the key on the mini does not go back to the laptop either.
+    write(
+        &settings(&f, 1),
+        r#"{"theme":"dark","crossSessionInbound":"accept"}"#,
+    );
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    assert_eq!(json(&settings(&f, 0))[LOCAL_KEY], "accept");
+    assert!(!server_text(&f).contains(LOCAL_KEY));
+}
+
+#[test]
+fn fleet_entry_is_machine_local_for_config_sync() {
+    use crate::fleet::agent::mcp;
+    let e = mcp::fleet_entry(
+        "https://fleet.example.com",
+        "claude-personal",
+        "'/bin/pooltime' agent mcp header --fleet-dir '/f'",
+    );
+    assert!(local_entry(mcp::FLEET_MCP_NAME, &e));
+    assert!(!held_for_credential(mcp::FLEET_MCP_NAME, &e));
+    let f = fx();
+    let cj = |i: usize| f.homes[i].join(".claude-personal/.claude.json");
+    write(&cj(0), r#"{"mcpServers": {}}"#);
+    write(&cj(1), r#"{"mcpServers": {}}"#);
+    let (mut lap, mut mini) = (engine(&f, 0, true), engine(&f, 1, false));
+    pass(&f, &mut lap);
+    pass(&f, &mut mini);
+    let state = f.homes[1].join(".pooltime/fleet");
+    let settings = f.homes[1].join(".claude-personal/settings.json");
+    let place = mcp::Place {
+        claude_json: &cj(1),
+        settings: &settings,
+        state_dir: &state,
+        profile: "claude-personal",
+    };
+    mcp::apply_fleet(&place, Some(e.clone())).unwrap();
+    pass(&f, &mut mini);
+    pass(&f, &mut lap);
+    pass(&f, &mut mini);
+    assert!(
+        json(&cj(0))["mcpServers"]
+            .get(mcp::FLEET_MCP_NAME)
+            .is_none(),
+        "the fleet entry never travels"
+    );
+    assert_eq!(json(&cj(1))["mcpServers"][mcp::FLEET_MCP_NAME], e);
+}

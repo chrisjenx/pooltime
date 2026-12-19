@@ -84,6 +84,7 @@ pub(super) fn open_routes() -> Router<Shared> {
             any(pool_mcp).layer(axum::extract::DefaultBodyLimit::max(PROXY_LIMIT)),
         )
         .route(CALLBACK_PATH, get(callback))
+        .merge(super::fleet_mcp::routes())
 }
 
 fn broker(state: &FleetState) -> Result<&Broker, ApiError> {
@@ -428,7 +429,11 @@ async fn proxy_repo(
 }
 
 /// A machine token, or why not.
-fn machine(state: &FleetState, headers: &HeaderMap, what: &str) -> Result<Principal, ApiError> {
+pub(super) fn machine(
+    state: &FleetState,
+    headers: &HeaderMap,
+    what: &str,
+) -> Result<Principal, ApiError> {
     let p = authenticate(state, headers)?;
     if p.role != Role::Machine {
         return Err(ApiError::new(

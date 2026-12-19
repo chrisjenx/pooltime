@@ -2761,13 +2761,15 @@ fn loopback_entry(v: &Value) -> bool {
 }
 
 /// Whether the entry `name` stays on this machine whole: the pooltime entry, a loopback server,
-/// a fleet MCP broker entry (the laptop signs in itself and must not get it), anything but an
+/// a fleet MCP broker entry (the laptop signs in itself and must not get it), the fleet's own
+/// MCP entry (`pooltime-fleet`, the agent's per machine), anything but an
 /// object, or one with a credential written out in its `command`, `args` or `url`.
 fn local_entry(name: &str, v: &Value) -> bool {
     name == crate::claude_code::mcp::MCP_SERVER_NAME
         || !v.is_object()
         || loopback_entry(v)
         || super::mcp::is_broker_entry(v)
+        || super::mcp::is_fleet_entry(v)
         || inline_secret(v)
 }
 
@@ -3264,6 +3266,7 @@ pub fn held_for_credential(name: &str, v: &Value) -> bool {
         && v.is_object()
         && !loopback_entry(v)
         && !super::mcp::is_broker_entry(v)
+        && !super::mcp::is_fleet_entry(v)
         && inline_secret(v)
 }
 

@@ -27,7 +27,9 @@ use crate::fleet::proto::{
 use crate::server::auth::{bearer_of, FleetClient};
 
 mod assistant;
+mod fleet_mcp;
 mod mcp;
+mod peers;
 mod sync;
 mod transcript;
 mod uploads;
@@ -39,6 +41,10 @@ pub struct ApiError(StatusCode, String);
 impl ApiError {
     pub(super) fn new(status: StatusCode, message: impl Into<String>) -> ApiError {
         ApiError(status, message.into())
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.1
     }
 }
 
@@ -151,6 +157,7 @@ pub fn router(state: Shared) -> Router {
         .merge(assistant::routes())
         .merge(sync::routes())
         .merge(mcp::routes())
+        .merge(peers::routes())
         .layer(middleware::from_fn(version_gate))
         // Claude Code's MCP client and a browser: no protocol header.
         .merge(mcp::open_routes())
@@ -748,12 +755,12 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Result<Respo
 }
 
 #[derive(Serialize)]
-struct CommandOutcome {
-    machine: String,
-    result: CommandResult,
+pub(crate) struct CommandOutcome {
+    pub(crate) machine: String,
+    pub(crate) result: CommandResult,
     /// A dispatch's placement: why the server picked `machine`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    placement: Option<crate::fleet::proto::Placement>,
+    pub(crate) placement: Option<crate::fleet::proto::Placement>,
 }
 
 /// Queue `command` for `machine` and wait for the agent's answer.
@@ -786,26 +793,37 @@ async fn run_command_for(
     }
 }
 
-#[derive(Deserialize)]
-struct DispatchRequest {
-    repo: String,
-    name: String,
-    prompt: String,
-    machine: Option<String>,
+/// A new session: `POST /fleet/v1/dispatch`'s body, and what `fleet_start` asks for.
+#[derive(Default, Deserialize)]
+pub(crate) struct StartRequest {
+    pub(crate) repo: String,
+    pub(crate) name: String,
+    pub(crate) prompt: String,
+    pub(crate) machine: Option<String>,
     #[serde(default)]
-    attach: bool,
+    pub(crate) attach: bool,
     #[serde(default)]
-    subdir: Option<String>,
+    pub(crate) subdir: Option<String>,
     #[serde(default)]
-    images: Vec<PastedImage>,
+    pub(crate) images: Vec<PastedImage>,
     #[serde(default)]
-    model: Option<String>,
+    pub(crate) model: Option<String>,
     /// The view's id for this start, echoed in the new session's row (`SessionInfo::client_ref`).
     #[serde(default)]
-    client_ref: Option<String>,
+    pub(crate) client_ref: Option<String>,
     /// The Claude Code profile to start in; absent means the machine's default.
     #[serde(default)]
-    profile: Option<String>,
+    pub(crate) profile: Option<String>,
+}
+
+/// Who asks for a new session, which decides where it may go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StartOrigin {
+    /// A view (`POST /fleet/v1/dispatch`): any machine that can take it.
+    View,
+    /// A session through `fleet_start`: only machines that accept such starts
+    /// ([`capability::PEERS_STARTS`]) and serve the request's profile.
+    Fleet,
 }
 
 /// How long a start that clones the repo first may take ([`crate::fleet::agent::clone`]).
@@ -814,9 +832,21 @@ pub const CLONE_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 async fn dispatch(
     State(state): State<Shared>,
     headers: HeaderMap,
-    Json(req): Json<DispatchRequest>,
+    Json(req): Json<StartRequest>,
 ) -> Result<Json<CommandOutcome>, ApiError> {
     authorize(&state, &headers, Role::View)?;
+    start_session(&state, req, StartOrigin::View)
+        .await
+        .map(Json)
+}
+
+/// Start a session: place it (as `origin` allows), queue the dispatch and wait for the agent's
+/// answer.
+pub(crate) async fn start_session(
+    state: &FleetState,
+    req: StartRequest,
+    origin: StartOrigin,
+) -> Result<CommandOutcome, ApiError> {
     use crate::fleet::claude::actions::valid_model;
     let bad = |m: String| ApiError::new(StatusCode::BAD_REQUEST, m);
     not_blank(&req.prompt, "a prompt")?;
@@ -843,15 +873,24 @@ async fn dispatch(
     } else {
         capability::IMAGES
     };
+    let wanted_profile = req.profile.clone().unwrap_or_default();
+    let allowed = |r: &crate::fleet::proto::MachineReport| match origin {
+        StartOrigin::View => true,
+        StartOrigin::Fleet => {
+            r.capabilities.iter().any(|c| c == capability::PEERS_STARTS)
+                && super::peers::serves(r, &wanted_profile)
+        }
+    };
     // Place and queue under one lock, so the next dispatch counts this one.
     let (placed, id, rx, cloning) = {
         let mut reg = state.registry();
         let now = Instant::now();
-        let placed = reg.place(
+        let placed = reg.place_among(
             &req.repo,
             super::placement::parse_target(req.machine.as_deref()),
             needs,
             now,
+            &allowed,
         )?;
         let clone = reg.clone_for(&placed.machine, &req.repo);
         let cloning = clone.is_some();
@@ -899,11 +938,11 @@ async fn dispatch(
                     .note_placement(&id, placed.clone(), Instant::now());
                 state.bump();
             }
-            Ok(Json(CommandOutcome {
+            Ok(CommandOutcome {
                 machine,
                 result,
                 placement: Some(placed),
-            }))
+            })
         }
         Err(CallError::Enqueue(e)) => Err(e.into()),
         Err(CallError::Timeout) => Err(ApiError::new(
