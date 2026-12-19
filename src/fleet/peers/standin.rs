@@ -15,7 +15,7 @@ use tokio::io::{
 };
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use super::entry::{
     proc_start, remove_files, write_entry, write_files, EntryTemplate, LiveEntry, StandIn,
@@ -68,6 +68,7 @@ const MAX_LINE: usize = 1 << 20;
 /// Concurrent connections on the socket.
 const MAX_CONNECTIONS: usize = 16;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const DELIVER_TIMEOUT: Duration = Duration::from_secs(5);
 const FALLBACK_SOCK_DIR: &str = "/tmp/cc-socks";
 
@@ -147,11 +148,15 @@ async fn send_line<W: AsyncWrite + Unpin>(out: &mut W, msg: &FromChild) -> std::
 }
 
 /// The loop; generic over I/O so tests drive it in-process.
-pub async fn run<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+///
+/// Output goes through its own task, so an agent that stops reading stdout can't keep this loop
+/// from seeing SIGTERM, `stop` or EOF. (A stdin or stdout read/write already blocked in a
+/// runtime thread can't be cancelled: the process entry point exits explicitly after `run`.)
+pub async fn run<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin + Send + 'static>(
     sessions_dir: &Path,
     sock_dir: &Path,
     mut input: R,
-    mut output: W,
+    output: W,
 ) -> anyhow::Result<()> {
     // The first non-blank line is `init`. EOF before it: nothing was published.
     let mut line = Vec::new();
@@ -174,6 +179,8 @@ pub async fn run<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         }
     };
 
+    // Before anything is published, so a SIGTERM from here on is always a clean stop.
+    let mut term = signal(SignalKind::terminate()).context("watch for SIGTERM")?;
     let pid = std::process::id();
     let proc_start = proc_start(pid)?;
     let socket = sock_dir.join(format!("{pid}.sock"));
@@ -202,16 +209,20 @@ pub async fn run<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         &stand,
         &stand.entry_json(now, name_since, status_since),
     )?;
-    if send_line(&mut output, &FromChild::Ready { pid, socket })
-        .await
-        .is_err()
-    {
-        return Ok(());
-    }
-
     let (tx, mut rx) = mpsc::channel::<FromChild>(64);
+    let mut writer = tokio::spawn(async move {
+        let mut output = output;
+        while let Some(msg) = rx.recv().await {
+            if send_line(&mut output, &msg).await.is_err() {
+                break;
+            }
+        }
+    });
+    let _ = tx.send(FromChild::Ready { pid, socket }).await;
+
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let mut term = signal(SignalKind::terminate()).context("watch for SIGTERM")?;
+    // A connection slot is held before accepting, so excess connections wait in the backlog.
+    let mut slot: Option<OwnedSemaphorePermit> = None;
     line.clear();
     loop {
         tokio::select! {
@@ -263,28 +274,33 @@ pub async fn run<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                     Err(e) => eprintln!("peer: ignoring an unreadable command: {e}"),
                 }
             }
-            accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
-                let Ok(slot) = slots.clone().try_acquire_owned() else {
-                    eprintln!("peer: too many connections; dropped one");
-                    continue;
+            got = slots.clone().acquire_owned(), if slot.is_none() => {
+                slot = got.ok();
+            }
+            accepted = listener.accept(), if slot.is_some() => {
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(e) => {
+                        eprintln!("peer: accept failed: {e}");
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                        continue;
+                    }
                 };
+                let held = slot.take();
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     if let Some(line) = read_inbound(stream).await {
                         let _ = tx.send(FromChild::Inbound { line }).await;
                     }
-                    drop(slot);
+                    drop(held);
                 });
             }
-            Some(msg) = rx.recv() => {
-                if send_line(&mut output, &msg).await.is_err() {
-                    break;
-                }
-            }
+            // The agent stopped reading or went away.
+            _ = &mut writer => break,
             _ = term.recv() => break,
         }
     }
+    writer.abort();
     Ok(())
 }
 
@@ -301,10 +317,12 @@ pub fn sock_dir(live: &[LiveEntry]) -> anyhow::Result<PathBuf> {
 /// (not a symlink) that is ours and not group/world writable.
 fn ensure_dir(dir: &Path) -> anyhow::Result<PathBuf> {
     if std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(dir)
-            .with_context(|| format!("create {}", dir.display()))?;
+        // Someone else may create it first (two stand-ins starting together): then check it.
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("create {}", dir.display())),
+        }
     }
     let meta =
         std::fs::symlink_metadata(dir).with_context(|| format!("inspect {}", dir.display()))?;
@@ -516,6 +534,14 @@ mod tests {
                 line: "{\"type\":\"user\",\"x\":1}".into()
             }
         );
+        // And nothing else came before the next real one.
+        let mut c = UnixStream::connect(&h.ready_socket).await.unwrap();
+        c.write_all(b"end\n").await.unwrap();
+        drop(c);
+        assert_eq!(
+            recv(&mut h.from_child).await,
+            FromChild::Inbound { line: "end".into() }
+        );
         h.stop().await;
     }
 
@@ -541,6 +567,14 @@ mod tests {
         };
         assert_eq!(line.len(), 1 << 20);
         assert!(line.bytes().all(|b| b == b'b'));
+        // The oversized line left nothing behind.
+        let mut c = UnixStream::connect(&h.ready_socket).await.unwrap();
+        c.write_all(b"end\n").await.unwrap();
+        drop(c);
+        assert_eq!(
+            recv(&mut h.from_child).await,
+            FromChild::Inbound { line: "end".into() }
+        );
         h.stop().await;
     }
 

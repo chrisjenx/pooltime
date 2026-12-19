@@ -957,14 +957,30 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
         sock_dir,
     } = cmd
     {
-        crate::fleet::peers::standin::run(
+        // Everything this process creates (the socket included) is private from the first
+        // instant, with no window before a chmod. Process-wide, so only here, never in `run`.
+        // SAFETY: umask only sets the file-creation mask.
+        unsafe {
+            libc::umask(0o177);
+        }
+        let code = match crate::fleet::peers::standin::run(
             &sessions_dir,
             &sock_dir,
             tokio::io::BufReader::new(tokio::io::stdin()),
             tokio::io::stdout(),
         )
-        .await?;
-        return Ok(0);
+        .await
+        {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("peer: {e:#}");
+                1
+            }
+        };
+        // `run` has already removed its files. Exit here rather than return: a stdin read still
+        // pending in a runtime thread can't be cancelled and would hang the runtime's shutdown
+        // (a SIGTERM with the agent still holding our stdin open).
+        std::process::exit(code);
     }
     let dir = paths.fleet_dir();
     match cmd {
