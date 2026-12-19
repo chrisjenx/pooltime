@@ -77,6 +77,8 @@ pub struct Agent {
     pub server: String,
     /// `None`: not installed as a service, or the service manager did not say.
     pub running: Option<bool>,
+    /// MCP servers whose sign-in this machine moved to the fleet server's broker.
+    pub adopted: Vec<String>,
 }
 
 pub async fn run(paths: &Paths) -> anyhow::Result<i32> {
@@ -243,9 +245,20 @@ fn agent(paths: &Paths) -> Option<Agent> {
         Ok(crate::fleet::service::Status::Installed { running, .. }) => running,
         _ => None,
     };
+    // The default profile's id, as the agent names it (no Claude Code run: this must stay fast).
+    let home = crate::config::home_dir().unwrap_or_default();
+    let adopted = crate::fleet::agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)
+        .map(|s| {
+            crate::fleet::agent::adopt::adopted(&dir, &s.default().id)
+                .iter()
+                .map(crate::fleet::agent::adopt::AdoptedName::label)
+                .collect()
+        })
+        .unwrap_or_default();
     Some(Agent {
         server: cfg.server,
         running,
+        adopted,
     })
 }
 
@@ -373,7 +386,14 @@ pub fn render(f: &Facts, color: bool) -> String {
                 Some(false) => p.bad("agent stopped"),
                 None => p.warn("agent joined (service not installed or state unknown)"),
             };
-            format!("{state}, server {}", a.server)
+            let mut s = format!("{state}, server {}", a.server);
+            if !a.adopted.is_empty() {
+                s.push_str(&format!(
+                    "\n          MCP sign-ins moved to the broker: {}",
+                    a.adopted.join(", ")
+                ));
+            }
+            s
         }
     };
     out.push_str(&format!("{} {fleet}\n", label("fleet")));
@@ -427,6 +447,7 @@ mod tests {
         f.agent = Some(Agent {
             server: "https://fleet-host:3461".into(),
             running: Some(true),
+            adopted: vec!["chat".into()],
         });
         f.view = Some("https://fleet-host:3461".into());
         let out = render(&f, false);
@@ -446,6 +467,10 @@ mod tests {
         );
         assert!(
             out.contains("fleet     agent running, server https://fleet-host:3461"),
+            "{out}"
+        );
+        assert!(
+            out.contains("\n          MCP sign-ins moved to the broker: chat\n"),
             "{out}"
         );
         assert!(out.contains("view      configured"), "{out}");

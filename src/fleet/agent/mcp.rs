@@ -50,6 +50,10 @@ pub struct BrokerConfig {
     /// Names this machine keeps signing in to by itself.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skip: Vec<String>,
+    /// Move the MCP sign-ins Claude Code makes here into the broker every minute
+    /// (`pooltime agent mcp adopt --auto on`): the seed machine, where the owner signs in.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub adopt: bool,
 }
 
 impl BrokerConfig {

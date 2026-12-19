@@ -48,6 +48,8 @@ struct Fake {
     issuer: Mutex<Option<String>>,
     /// The refresh answer waits this long (to drop a caller mid-refresh).
     refresh_delay: Mutex<Duration>,
+    /// Run when a refresh is granted (to break the broker's store meanwhile).
+    on_refresh: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 type F = Arc<Fake>;
@@ -135,6 +137,9 @@ async fn token(State(f): State<F>, body: Bytes) -> Response {
                     .into_response();
             }
             f.refreshes.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = f.on_refresh.lock().unwrap().as_ref() {
+                hook();
+            }
         }
         other => panic!("grant {other}"),
     }
@@ -1307,4 +1312,529 @@ fn a_repo_argument_is_the_same_key_config_sync_makes() {
         crate::fleet::agent::sync::repo_key(d.path(), &[]).as_deref(),
         Some(REPO)
     );
+}
+
+// --- Adopting a machine's own sign-in ---------------------------------------------------------
+
+impl Fx {
+    /// A machine's Claude Code sign-in (client `cid-1`, the fake's current refresh token) handed
+    /// to the broker.
+    async fn adopt(&self, token: &str, f: &Fake, extra: Value) -> Response {
+        let base = f.base.lock().unwrap().clone();
+        let mut body = json!({
+            "url": format!("{base}/mcp"),
+            "client_id": "cid-1",
+            "refresh_token": f.refresh.lock().unwrap().clone(),
+            "scope": "read",
+            "issuer": format!("{base}/as"),
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        // The fake upstream is on loopback, which only admins may name outside tests.
+        self.state
+            .mcp
+            .as_ref()
+            .unwrap()
+            .loopback_for_machines
+            .store(true, Ordering::SeqCst);
+        self.call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-personal/linear/adopt",
+            Some(token),
+            true,
+            &[],
+            Some(body),
+        )
+        .await
+    }
+
+    fn allow(&self, machine: &str) {
+        self.state
+            .mcp
+            .as_ref()
+            .unwrap()
+            .store
+            .allow_adopter(machine, Some("claude-personal"), true)
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_adopted_sign_in_is_refreshed_once_then_brokered_and_a_retry_is_known() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    let r = fx.adopt(&fx.machine, &f, json!({})).await;
+    assert_eq!(r.status(), 200);
+    let body = text(r).await;
+    assert!(!String::from_utf8_lossy(&body).contains("SECRET"));
+    let a: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(a["outcome"], "adopted");
+    assert_eq!(
+        f.refreshes.load(Ordering::SeqCst),
+        1,
+        "proved by one refresh"
+    );
+    let b = fx.state.mcp.as_ref().unwrap();
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(g.refresh_token.as_deref(), Some("RT-SECRET-1"));
+    assert_eq!(g.client.client_id, "cid-1");
+    assert_eq!(g.client.scope.as_deref(), Some("read"));
+    assert_eq!(g.status, Status::Ok);
+    // Machines reach it like any brokered server.
+    assert_eq!(fx.proxy_post(1).await.status(), 200);
+    let l = b.store.list(None, true).unwrap();
+    assert_eq!(l[0].adopted_from.as_deref(), Some("mini-1"));
+    // The machine never heard back (offline) and sends its, now rotated-out, copy again.
+    *f.refresh.lock().unwrap() = "RT-SECRET-1".into();
+    let r = fx
+        .adopt(&fx.machine, &f, json!({"refresh_token": "RT-LAPTOP"}))
+        .await;
+    assert_eq!(r.status(), 200);
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(a["outcome"], "adopted-before", "its own, used up");
+    assert_eq!(
+        f.refreshes.load(Ordering::SeqCst),
+        1,
+        "nothing refreshed again"
+    );
+    let g2 = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(g2.refresh_token, g.refresh_token, "the broker's copy kept");
+}
+
+#[tokio::test]
+async fn only_an_admin_or_an_allowed_machine_adopts_a_new_name() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    let r = fx.adopt(&fx.machine, &f, json!({})).await;
+    assert_eq!(r.status(), 403);
+    assert!(String::from_utf8_lossy(&text(r).await).contains("allow-adopt"));
+    assert_eq!(fx.adopt(&fx.view, &f, json!({})).await.status(), 403);
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 0, "nothing was tried");
+    assert!(fx
+        .state
+        .mcp
+        .as_ref()
+        .unwrap()
+        .store
+        .grant("claude-personal", "linear")
+        .unwrap()
+        .is_none());
+    assert_eq!(fx.adopt(&fx.admin, &f, json!({})).await.status(), 200);
+    // Taken away again: refused.
+    fx.state
+        .mcp
+        .as_ref()
+        .unwrap()
+        .store
+        .allow_adopter("mini-1", Some("claude-personal"), true)
+        .unwrap();
+    assert!(fx
+        .state
+        .mcp
+        .as_ref()
+        .unwrap()
+        .store
+        .may_adopt("mini-1", "claude-personal")
+        .unwrap());
+    fx.state
+        .mcp
+        .as_ref()
+        .unwrap()
+        .store
+        .allow_adopter("mini-1", Some("claude-personal"), false)
+        .unwrap();
+    assert!(!fx
+        .state
+        .mcp
+        .as_ref()
+        .unwrap()
+        .store
+        .may_adopt("mini-1", "claude-personal")
+        .unwrap());
+}
+
+#[tokio::test]
+async fn a_refused_or_mismatched_adoption_stores_nothing() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-CURRENT".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    // A rotated-out refresh token (Claude Code refreshed meanwhile).
+    let r = fx
+        .adopt(&fx.machine, &f, json!({"refresh_token": "RT-OLD"}))
+        .await;
+    assert_eq!(r.status(), 422);
+    let msg = String::from_utf8_lossy(&text(r).await).into_owned();
+    assert!(
+        msg.contains("invalid_grant") && !msg.contains("RT-"),
+        "{msg}"
+    );
+    // Another authorization server than the one the client was registered with.
+    let r = fx
+        .adopt(
+            &fx.machine,
+            &f,
+            json!({"issuer": "https://other.example.com/as"}),
+        )
+        .await;
+    assert_eq!(r.status(), 400);
+    // No refresh token at all.
+    let r = fx
+        .adopt(&fx.machine, &f, json!({"refresh_token": ""}))
+        .await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 0);
+    assert!(fx
+        .state
+        .mcp
+        .as_ref()
+        .unwrap()
+        .store
+        .list(None, true)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_working_brokered_name_is_kept_and_another_url_is_never_taken() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    fx.allow("mini-1");
+    let b = fx.state.mcp.as_ref().unwrap();
+    let before = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    // A second seed's own sign-in of the same server: the broker's working one stays.
+    let r = fx
+        .adopt(&fx.machine, &f, json!({"refresh_token": "RT-OTHER-SEED"}))
+        .await;
+    assert_eq!(r.status(), 200);
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(a["outcome"], "already");
+    assert_eq!(
+        b.store.grant("claude-personal", "linear").unwrap().unwrap(),
+        before
+    );
+    // The same name at another URL: an admin's call, even for an allowed machine.
+    let base = f.base.lock().unwrap().clone();
+    let r = fx
+        .adopt(
+            &fx.machine,
+            &f,
+            json!({"url": format!("{base}/mcp?tenant=2")}),
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+    // A name that needs a new sign-in at the same URL: any machine may hand its own over.
+    fx.state
+        .mcp
+        .as_ref()
+        .unwrap()
+        .store
+        .allow_adopter("mini-1", Some("claude-personal"), false)
+        .unwrap();
+    let mut g = before.clone();
+    g.status = Status::NeedsLogin;
+    b.store.save(&g).unwrap();
+    let n = f.refreshes.load(Ordering::SeqCst);
+    let r = fx.adopt(&fx.machine, &f, json!({})).await;
+    assert_eq!(r.status(), 200);
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(a["outcome"], "adopted");
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), n + 1);
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(g.status, Status::Ok);
+}
+
+#[tokio::test]
+async fn a_repo_bound_adoption_keeps_its_repo() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    let r = fx.adopt(&fx.machine, &f, json!({"repo": REPO})).await;
+    assert_eq!(r.status(), 200);
+    let b = fx.state.mcp.as_ref().unwrap();
+    assert!(b
+        .store
+        .grant("claude-personal", "linear")
+        .unwrap()
+        .is_none());
+    assert!(b
+        .store
+        .grant_at("claude-personal", "linear", REPO)
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        fx.adopt(&fx.machine, &f, json!({"repo": "bad key"}))
+            .await
+            .status(),
+        400
+    );
+}
+
+#[tokio::test]
+async fn a_machine_never_makes_the_broker_reach_loopback_or_a_private_address() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    let b = fx.state.mcp.as_ref().unwrap();
+    for url in [
+        format!("{}/mcp", f.base.lock().unwrap()),
+        "https://10.0.0.5/mcp".to_owned(),
+        "https://[fd00::1]/mcp".to_owned(),
+    ] {
+        b.loopback_for_machines.store(false, Ordering::SeqCst);
+        let r = fx
+            .call(
+                "POST",
+                "/fleet/v1/mcp-broker/claude-personal/linear/adopt",
+                Some(&fx.machine),
+                true,
+                &[],
+                Some(
+                    json!({"url": url, "client_id": "cid-1", "refresh_token": "RT-LAPTOP",
+                            "issuer": format!("{}/as", f.base.lock().unwrap())}),
+                ),
+            )
+            .await;
+        assert_eq!(r.status(), 403, "{url}");
+        assert!(String::from_utf8_lossy(&text(r).await).contains("admin only"));
+    }
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 0);
+    // An admin may (a server on the fleet server's own machine).
+    b.loopback_for_machines.store(false, Ordering::SeqCst);
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-personal/linear/adopt",
+            Some(&fx.admin),
+            true,
+            &[],
+            Some(json!({"url": format!("{}/mcp", f.base.lock().unwrap()), "client_id": "cid-1",
+                        "refresh_token": "RT-LAPTOP", "issuer": format!("{}/as", f.base.lock().unwrap())})),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn a_sign_in_used_up_by_the_refresh_but_not_stored_is_reported_as_lost() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    // The row the broker wrote before refreshing disappears while the refresh runs.
+    let store = fx.state.mcp.as_ref().unwrap().store.clone();
+    *f.on_refresh.lock().unwrap() = Some(Box::new(move || {
+        store.remove("claude-personal", "linear").unwrap();
+    }));
+    let r = fx.adopt(&fx.machine, &f, json!({})).await;
+    assert_eq!(r.status(), 409);
+    let msg = String::from_utf8_lossy(&text(r).await).into_owned();
+    assert!(
+        msg.contains("sign it in again") && !msg.contains("RT-"),
+        "{msg}"
+    );
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+    assert!(fx
+        .state
+        .mcp
+        .as_ref()
+        .unwrap()
+        .store
+        .grant("claude-personal", "linear")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_refused_hand_over_puts_back_the_sign_in_it_would_have_replaced() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    let b = fx.state.mcp.as_ref().unwrap();
+    let mut g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    g.status = Status::NeedsLogin;
+    b.store.save(&g).unwrap();
+    let r = fx
+        .adopt(&fx.machine, &f, json!({"refresh_token": "RT-STALE"}))
+        .await;
+    assert_eq!(r.status(), 422);
+    assert_eq!(
+        b.store.grant("claude-personal", "linear").unwrap().unwrap(),
+        g
+    );
+}
+
+#[tokio::test]
+async fn only_a_refused_sign_in_is_replaced_by_any_machine_and_only_with_an_issuer() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    let b = fx.state.mcp.as_ref().unwrap();
+    let mut g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    g.status = Status::Error;
+    b.store.save(&g).unwrap();
+    // Failing for a reason that may pass: not a machine's to replace without the permission.
+    assert_eq!(fx.adopt(&fx.machine, &f, json!({})).await.status(), 403);
+    // No issuer recorded with the sign-in.
+    fx.allow("mini-1");
+    assert_eq!(
+        fx.adopt(&fx.machine, &f, json!({"issuer": ""}))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(fx.adopt(&fx.machine, &f, json!({})).await.status(), 200);
+}
+
+#[tokio::test]
+async fn the_permission_to_adopt_is_per_profile() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    let b = fx.state.mcp.as_ref().unwrap();
+    b.store
+        .allow_adopter("mini-1", Some("claude-other"), true)
+        .unwrap();
+    assert_eq!(fx.adopt(&fx.machine, &f, json!({})).await.status(), 403);
+    assert_eq!(
+        b.store.adopters().unwrap(),
+        vec![("mini-1".to_owned(), "claude-other".to_owned())]
+    );
+    // Revoking the machine takes every profile's away.
+    b.store.allow_adopter("mini-1", None, false).unwrap();
+    assert!(b.store.adopters().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_adopt_whose_machine_stops_waiting_after_the_refresh_still_stores_the_tokens() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    let b = fx.state.mcp.as_ref().unwrap().clone();
+    // The machine gives up (its request dropped) just as the authorization server has rotated
+    // the tokens, before the broker has their answer.
+    let rotated = Arc::new(tokio::sync::Notify::new());
+    let r2 = rotated.clone();
+    *f.on_refresh.lock().unwrap() = Some(Box::new(move || r2.notify_one()));
+    tokio::select! {
+        _ = fx.adopt(&fx.machine, &f, json!({})) => panic!("answered before the drop"),
+        _ = rotated.notified() => {}
+    }
+    for _ in 0..50 {
+        if b.store
+            .grant("claude-personal", "linear")
+            .unwrap()
+            .is_some_and(|g| g.status == Status::Ok)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(g.status, Status::Ok);
+    assert_eq!(
+        g.refresh_token.as_deref(),
+        Some("RT-SECRET-1"),
+        "the rotated refresh token was stored"
+    );
+    assert!(b.store.unfinished_adoptions().unwrap().is_empty());
+    // The machine asks again with its copy: known as this hand-over.
+    *f.refresh.lock().unwrap() = "RT-SECRET-1".into();
+    let r = fx
+        .adopt(&fx.machine, &f, json!({"refresh_token": "RT-LAPTOP"}))
+        .await;
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(a["outcome"], "adopted-before");
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_adoption_a_stopped_server_left_halfway_is_undone_at_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let grant = |name: &str, rt: &str, status: Status, error: Option<&str>| Grant {
+        profile: "claude-personal".into(),
+        name: name.into(),
+        repo: String::new(),
+        url: "https://mcp.example.com/mcp".into(),
+        client: Client {
+            client_id: "cid".into(),
+            client_secret: None,
+            auth_method: "none".into(),
+            token_endpoint: "https://auth.example.com/token".into(),
+            resource: "https://mcp.example.com/mcp".into(),
+            scope: Some("read".into()),
+        },
+        access_token: "AT".into(),
+        refresh_token: Some(rt.into()),
+        expires_ms: 1,
+        status,
+        error: error.map(str::to_owned),
+        updated_ms: 1,
+    };
+    let prev = grant("linear", "RT-PREV", Status::NeedsLogin, Some("refused"));
+    {
+        let b = Broker::open(dir.path()).unwrap();
+        b.store.save(&prev).unwrap();
+        // Two adoptions the server stopped during: one replacing a sign-in, one of a new name.
+        b.store
+            .begin_adopting(&grant(
+                "linear",
+                "RT-NEW",
+                Status::NeedsLogin,
+                Some(BEING_ADOPTED),
+            ))
+            .unwrap();
+        b.store
+            .begin_adopting(&grant(
+                "tracker",
+                "RT-NEW",
+                Status::NeedsLogin,
+                Some(BEING_ADOPTED),
+            ))
+            .unwrap();
+        // And one that saved its tokens but stopped before forgetting what it kept aside.
+        b.store
+            .begin_adopting(&grant(
+                "wiki",
+                "RT-NEW",
+                Status::NeedsLogin,
+                Some(BEING_ADOPTED),
+            ))
+            .unwrap();
+        b.store
+            .save(&grant("wiki", "RT-DONE", Status::Ok, None))
+            .unwrap();
+        assert_eq!(b.store.unfinished_adoptions().unwrap().len(), 3);
+    }
+    let b = Broker::open(dir.path()).unwrap();
+    assert_eq!(
+        b.store.grant("claude-personal", "linear").unwrap().unwrap(),
+        prev,
+        "the replaced sign-in is back"
+    );
+    assert!(b
+        .store
+        .grant("claude-personal", "tracker")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        b.store
+            .grant("claude-personal", "wiki")
+            .unwrap()
+            .unwrap()
+            .refresh_token
+            .as_deref(),
+        Some("RT-DONE"),
+        "a finished one is kept"
+    );
+    assert!(b.store.unfinished_adoptions().unwrap().is_empty());
 }

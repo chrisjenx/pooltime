@@ -9,8 +9,8 @@
 //!   tools [`pool_tool_allowed`] lets through (`tools/list` filtered, `tools/call` refused).
 //! - `GET /fleet/v1/mcp-callback`: where the browser comes back after a sign-in (no token, no
 //!   protocol header: a browser). Takes only a `state` it issued, once.
-//! - `/fleet/v1/mcp-broker…`: list, start a sign-in, sign out (protocol header, machine or admin
-//!   tokens).
+//! - `/fleet/v1/mcp-broker…`: list, start a sign-in, sign out, adopt a machine's own sign-in
+//!   (protocol header, machine or admin tokens).
 //!
 //! Bodies, tokens, codes and states are never logged.
 
@@ -26,7 +26,9 @@ use bytes::Bytes;
 use serde::Deserialize;
 
 use super::{authenticate, internal, json_body, ApiError, Shared};
-use crate::fleet::proto::{McpBrokerList, McpLoginAnswer, McpLoginRequest, POOL_MCP_PATH};
+use crate::fleet::proto::{
+    McpAdoptAnswer, McpAdoptRequest, McpBrokerList, McpLoginAnswer, McpLoginRequest, POOL_MCP_PATH,
+};
 use crate::fleet::server::auth::{Principal, Role};
 use crate::fleet::server::mcp::{self, Broker, Callback, TokenError, CALLBACK_PATH};
 use crate::fleet::server::FleetState;
@@ -63,6 +65,7 @@ pub(super) fn routes() -> Router<Shared> {
             axum::routing::delete(logout),
         )
         .route("/fleet/v1/mcp-broker/{profile}/{name}/login", post(login))
+        .route("/fleet/v1/mcp-broker/{profile}/{name}/adopt", post(adopt))
 }
 
 /// Routes reached without the protocol header: Claude Code's MCP client and a browser.
@@ -254,6 +257,65 @@ async fn logout(
     }
     tracing::info!(by = %p.name, profile = %profile, server = %name, repo = %repo, "mcp broker: signed out");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /fleet/v1/mcp-broker/{profile}/{name}/adopt`: take a sign-in Claude Code made on a
+/// machine (`pooltime agent mcp adopt`), refresh it once and broker it. Adding a name is the
+/// owner's call, as for `login`: an admin token, or a machine the owner allowed on the server
+/// (`pooltime server mcp allow-adopt MACHINE`). Any machine may hand over a sign-in for a name
+/// already brokered at the same URL (the same right `login` gives it). Pointing a name at
+/// another URL stays an admin's. The body holds tokens: never logged.
+async fn adopt(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((profile, name)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<McpAdoptAnswer>, ApiError> {
+    let p = machine_or_admin(&state, &headers)?;
+    let b = broker(&state)?;
+    let req: McpAdoptRequest = json_body(
+        &body,
+        r#"{"url": "https://…", "client_id": "…", "refresh_token": "…"}"#,
+    )?;
+    let admin = p.role == Role::Admin;
+    let may_add = admin || {
+        let (store, n, pr) = (b.store.clone(), p.name.clone(), profile.clone());
+        tokio::task::spawn_blocking(move || store.may_adopt(&n, &pr))
+            .await
+            .map_err(|e| internal(e.into()))?
+            .map_err(internal)?
+    };
+    let who = mcp::Adopter {
+        name: p.name.clone(),
+        may_add,
+        may_repoint: admin,
+        may_reach_private: admin || b.machines_reach_private(),
+    };
+    // Its own task: a machine that stops waiting must not stop it between the refresh (which
+    // used the machine's sign-in up) and the save of the new tokens.
+    let b = b.clone();
+    let done = tokio::spawn(async move { mcp::adopt(&b, &profile, &name, &req, &who).await }).await;
+    let done = done.map_err(|e| internal(anyhow::anyhow!("the adopt task failed: {e}")))?;
+    match done {
+        Ok(a) => Ok(Json(McpAdoptAnswer {
+            outcome: match a {
+                mcp::Adopted::Taken => "adopted",
+                mcp::Adopted::TakenBefore => "adopted-before",
+                mcp::Adopted::Already => "already",
+            }
+            .into(),
+        })),
+        Err(e) => {
+            let status = match &e {
+                mcp::AdoptError::Forbidden(_) => StatusCode::FORBIDDEN,
+                mcp::AdoptError::Invalid(_) => StatusCode::BAD_REQUEST,
+                mcp::AdoptError::Refused(_) => StatusCode::UNPROCESSABLE_ENTITY,
+                mcp::AdoptError::Failed(_) => StatusCode::BAD_GATEWAY,
+                mcp::AdoptError::Lost(_) => StatusCode::CONFLICT,
+            };
+            Err(ApiError::new(status, e.to_string()))
+        }
+    }
 }
 
 #[derive(Deserialize)]

@@ -1,0 +1,674 @@
+//! Claude Code's own MCP OAuth sign-ins (`claude mcp login`, `/mcp`), as Claude Code keeps them
+//! with its login: the `mcpOAuth` map of its credential store.
+//!
+//! - **Where.** On macOS a Keychain generic password whose service is `Claude Code-credentials`
+//!   for the default config dir, or `Claude Code-credentials-<h>` for a `CLAUDE_CONFIG_DIR`,
+//!   `<h>` being the first 8 hex digits of the SHA-256 of that path; elsewhere, and on macOS when
+//!   the Keychain can't be written (over SSH), `<config dir>/.credentials.json` (0600). Both hold
+//!   the same JSON object.
+//! - **What.** `{"claudeAiOauth": {…}, "mcpOAuth": {"<server name>|<16 hex>": {…}}}`. The hex is
+//!   the start of the SHA-256 of the server's `{"type","url","headers"}` config. An entry has
+//!   `serverName` (`plugin:<plugin>:<server>` for a plugin's), `serverUrl`, `clientId`,
+//!   `accessToken`, `refreshToken`, `expiresAt` (ms), `scope`, `issuer`, `redirectUri` and a
+//!   `discoveryState` (`authorizationServerUrl`, `resourceMetadataUrl`…); a client secret, when
+//!   there is one, as `clientSecret` (read from `mcpOAuthClientConfig` under the same key too).
+//!
+//! Everything here is a credential: nothing read is ever logged or printed, and [`McpCred`]'s
+//! `Debug` leaves the tokens out. Writes only ever take entries out, re-reading the store right
+//! before (Claude Code writes it too), and keep every other byte's meaning.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde_json::Value;
+
+const SERVICE: &str = "Claude Code-credentials";
+const FILE: &str = ".credentials.json";
+const KEY: &str = "mcpOAuth";
+const CLIENT_CONFIG_KEY: &str = "mcpOAuthClientConfig";
+
+/// One MCP server's sign-in.
+#[derive(Clone, PartialEq, Eq)]
+pub struct McpCred {
+    /// Its key in `mcpOAuth` (`<server name>|<hash>`).
+    pub key: String,
+    pub server_name: String,
+    pub server_url: String,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub refresh_token: Option<String>,
+    /// When the access token expires (ms since the epoch); 0: unknown.
+    pub expires_ms: u64,
+    pub scope: Option<String>,
+    /// The authorization server it signed in with.
+    pub issuer: Option<String>,
+}
+
+impl std::fmt::Debug for McpCred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpCred")
+            .field("server_name", &self.server_name)
+            .field("server_url", &self.server_url)
+            .field("has_refresh_token", &self.refresh_token.is_some())
+            .field("expires_ms", &self.expires_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where a store lives: a Keychain item or a file.
+pub trait Store: Send + Sync {
+    /// For messages (never a value).
+    fn describe(&self) -> String;
+    /// The store's text; `None` when there is none.
+    fn read(&self) -> Result<Option<String>>;
+    fn write(&self, body: &str) -> Result<()>;
+}
+
+/// `<config dir>/.credentials.json`.
+pub struct FileStore(pub PathBuf);
+
+impl Store for FileStore {
+    fn describe(&self) -> String {
+        self.0.display().to_string()
+    }
+
+    fn read(&self) -> Result<Option<String>> {
+        match std::fs::read_to_string(&self.0) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("read {}", self.0.display())),
+        }
+    }
+
+    fn write(&self, body: &str) -> Result<()> {
+        crate::fsutil::atomic_write(&self.0, body.as_bytes(), 0o600)
+            .with_context(|| format!("write {}", self.0.display()))
+    }
+}
+
+/// A macOS Keychain generic password: read through `/usr/bin/security` (which Claude Code's
+/// item already trusts), written through the Security framework (`security -i` cuts input lines
+/// at about 4 KiB, and an argument would show the value to every process). A write only ever
+/// updates the item where it is (whichever keychain holds it): never adds one. The first write
+/// may make macOS ask whether pooltime may use the item; `unattended` (the agent, where nobody
+/// sees the dialog) never lets it ask: the write fails at once instead.
+pub struct Keychain {
+    pub service: String,
+    pub unattended: bool,
+}
+
+const SECURITY: &str = "/usr/bin/security";
+
+impl Keychain {
+    /// The item's account (needed to update it in place), from its attributes.
+    fn account(&self) -> Result<String> {
+        let out = std::process::Command::new(SECURITY)
+            .args(["find-generic-password", "-s", &self.service])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .context("run security")?;
+        anyhow::ensure!(out.status.success(), "the Keychain item is gone");
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("\"acct\"<blob>=\"")
+                    .and_then(|r| r.strip_suffix('"'))
+                    .map(str::to_owned)
+            })
+            .context("the Keychain item's account couldn't be read")
+    }
+}
+
+impl Store for Keychain {
+    fn describe(&self) -> String {
+        format!("the Keychain item {:?}", self.service)
+    }
+
+    fn read(&self) -> Result<Option<String>> {
+        let out = std::process::Command::new(SECURITY)
+            .args(["find-generic-password", "-s", &self.service, "-w"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .context("run security")?;
+        if !out.status.success() {
+            // 44: no such item. Anything else: locked, or access refused.
+            if out.status.code() == Some(44) {
+                return Ok(None);
+            }
+            bail!(
+                "{} couldn't be read (the Keychain is locked, or access was refused)",
+                self.describe()
+            );
+        }
+        let text = String::from_utf8(out.stdout)
+            .context("not text")?
+            .trim_end_matches('\n')
+            .to_owned();
+        // `security -w` prints a value that isn't plain text as hex.
+        if !text.trim_start().starts_with('{') {
+            if let Some(s) = hex::decode(text.trim())
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+            {
+                return Ok(Some(s));
+            }
+        }
+        Ok(Some(text))
+    }
+
+    fn write(&self, body: &str) -> Result<()> {
+        let account = self.account()?;
+        set_keychain(&self.service, &account, body.as_bytes(), self.unattended)
+            .with_context(|| format!("{} couldn't be written", self.describe()))
+    }
+}
+
+/// `errSecItemNotFound`.
+#[cfg(target_os = "macos")]
+const ITEM_NOT_FOUND: i32 = -25300;
+/// `errSecInteractionNotAllowed`: macOS would have asked, and asking was turned off.
+#[cfg(target_os = "macos")]
+const INTERACTION_NOT_ALLOWED: i32 = -25308;
+
+/// Replace the value of the generic password `service`/`account` in whichever keychain holds it
+/// (`SecItemUpdate`, never `SecItemAdd`: a copy of Claude Code's credentials is never made in
+/// another keychain). `unattended`: with the Keychain's dialogs off for the call
+/// (`SecKeychainSetUserInteractionAllowed`, process-wide, back on after it).
+#[cfg(target_os = "macos")]
+fn set_keychain(service: &str, account: &str, value: &[u8], unattended: bool) -> Result<()> {
+    use core_foundation::data::CFData;
+    use security_framework::item::{
+        update_item, ItemClass, ItemSearchOptions, ItemUpdateOptions, ItemUpdateValue,
+    };
+    use security_framework::os::macos::keychain::SecKeychain;
+    let _quiet = if unattended {
+        Some(
+            SecKeychain::disable_user_interaction()
+                .map_err(|e| anyhow::anyhow!("Security framework error {}", e.code()))?,
+        )
+    } else {
+        None
+    };
+    let mut search = ItemSearchOptions::new();
+    search
+        .class(ItemClass::generic_password())
+        .service(service)
+        .account(account);
+    let mut update = ItemUpdateOptions::new();
+    update.set_value(ItemUpdateValue::Data(CFData::from_buffer(value)));
+    update_item(&search, &update).map_err(|e| match e.code() {
+        ITEM_NOT_FOUND => anyhow::anyhow!("the Keychain item is gone"),
+        INTERACTION_NOT_ALLOWED => anyhow::anyhow!(
+            "macOS wants to ask whether pooltime may change it, and the agent can't show that: \
+             run pooltime agent mcp adopt in a terminal once (and allow it)"
+        ),
+        c => anyhow::anyhow!("Security framework error {c}"),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_keychain(_service: &str, _account: &str, _value: &[u8], _unattended: bool) -> Result<()> {
+    bail!("there is no Keychain here")
+}
+
+/// The Keychain service names Claude Code may use for the config dir `dir`: with a suffix for a
+/// `CLAUDE_CONFIG_DIR` (as given, then as resolved), and none for the default `~/.claude`.
+pub fn keychain_services(dir: &Path, home: &Path) -> Vec<String> {
+    let suffix = |p: &Path| {
+        let h = crate::fleet::sync::sha256_hex(p.to_string_lossy().as_bytes());
+        format!("{SERVICE}-{}", &h[..8])
+    };
+    let mut out = Vec::new();
+    if dir == home.join(".claude") {
+        out.push(SERVICE.to_owned());
+    }
+    out.push(suffix(dir));
+    if let Ok(real) = std::fs::canonicalize(dir) {
+        let s = suffix(&real);
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// The stores Claude Code may keep `dir`'s sign-ins in, the one it reads first first. A
+/// Keychain write may ask the user (in a terminal: `pooltime agent mcp adopt`).
+pub fn stores(dir: &Path, home: &Path) -> Vec<Box<dyn Store>> {
+    stores_of(dir, home, false)
+}
+
+/// [`stores`] for the agent: a Keychain write that would ask fails at once instead (a dialog
+/// nobody sees would block it).
+pub fn unattended_stores(dir: &Path, home: &Path) -> Vec<Box<dyn Store>> {
+    stores_of(dir, home, true)
+}
+
+fn stores_of(dir: &Path, home: &Path, unattended: bool) -> Vec<Box<dyn Store>> {
+    let mut out: Vec<Box<dyn Store>> = Vec::new();
+    if cfg!(target_os = "macos") {
+        for service in keychain_services(dir, home) {
+            out.push(Box::new(Keychain {
+                service,
+                unattended,
+            }));
+        }
+    }
+    out.push(Box::new(FileStore(dir.join(FILE))));
+    out
+}
+
+fn text(v: &Value, k: &str) -> Option<String> {
+    v.get(k)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// The sign-ins in a store's text.
+pub fn parse(body: &str) -> Result<Vec<McpCred>> {
+    let v: Value = serde_json::from_str(body).context("the credential store isn't JSON")?;
+    let client_cfg = v.get(CLIENT_CONFIG_KEY);
+    let mut out = Vec::new();
+    for (key, e) in v.get(KEY).and_then(Value::as_object).into_iter().flatten() {
+        let server_name = text(e, "serverName")
+            .or_else(|| key.split_once('|').map(|(n, _)| n.to_owned()))
+            .unwrap_or_default();
+        let issuer = text(e, "issuer").or_else(|| {
+            e.get("discoveryState")
+                .and_then(|d| text(d, "authorizationServerUrl"))
+        });
+        out.push(McpCred {
+            key: key.clone(),
+            server_name,
+            server_url: text(e, "serverUrl").unwrap_or_default(),
+            client_id: text(e, "clientId"),
+            client_secret: text(e, "clientSecret").or_else(|| {
+                client_cfg
+                    .and_then(|c| c.get(key))
+                    .and_then(|c| text(c, "clientSecret"))
+            }),
+            refresh_token: text(e, "refreshToken"),
+            expires_ms: e.get("expiresAt").and_then(Value::as_u64).unwrap_or(0),
+            scope: text(e, "scope"),
+            issuer,
+        });
+    }
+    Ok(out)
+}
+
+/// Every sign-in in `stores`, each key once (the first store's wins, as Claude Code reads it),
+/// and what couldn't be read.
+pub fn read_all(stores: &[Box<dyn Store>]) -> (Vec<McpCred>, Vec<String>) {
+    let (mut out, mut errors) = (Vec::<McpCred>::new(), Vec::new());
+    for s in stores {
+        match s.read() {
+            Ok(Some(body)) => match parse(&body) {
+                Ok(creds) => {
+                    for c in creds {
+                        if !out.iter().any(|o| o.key == c.key) {
+                            out.push(c);
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {e:#}", s.describe())),
+            },
+            Ok(None) => {}
+            Err(e) => errors.push(format!("{e:#}")),
+        }
+    }
+    (out, errors)
+}
+
+/// `body` without the `mcpOAuth` (and `mcpOAuthClientConfig`) entries `keys`; `None` when it has
+/// none of them. Everything else is kept as it was (order included); the text stays compact or
+/// pretty as it was.
+pub fn without(body: &str, keys: &[String]) -> Result<Option<String>> {
+    let mut v: Value = serde_json::from_str(body).context("the credential store isn't JSON")?;
+    let Some(obj) = v.as_object_mut() else {
+        bail!("the credential store isn't a JSON object");
+    };
+    let mut changed = false;
+    for k in [KEY, CLIENT_CONFIG_KEY] {
+        if let Some(m) = obj.get_mut(k).and_then(Value::as_object_mut) {
+            for key in keys {
+                changed |= m.shift_remove(key).is_some();
+            }
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let pretty = body.trim_start().starts_with("{\n");
+    let out = if pretty {
+        serde_json::to_string_pretty(&v)?
+    } else {
+        serde_json::to_string(&v)?
+    };
+    Ok(Some(out))
+}
+
+/// How many times a store that changed under us is read again.
+const TRIES: usize = 3;
+
+/// Whether `body` is a JSON object holding none of the `mcpOAuth` entries `keys`.
+fn clean_of(body: &str, keys: &[String]) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .filter(Value::is_object)
+        .is_some_and(|v| {
+            let m = v.get(KEY).and_then(Value::as_object);
+            !keys.iter().any(|k| m.is_some_and(|m| m.contains_key(k)))
+        })
+}
+
+/// Take the sign-ins `keys` out of one store. Claude Code writes the same store (rotated tokens,
+/// its own login), so: edit only those entries of the freshest read, read again just before
+/// writing and start over if anything changed, then read back. A store the write left unreadable
+/// or cut short is put back as it was (kept in memory) and the change counts as failed. Whether
+/// there was anything to take out.
+pub fn remove_from(store: &dyn Store, keys: &[String]) -> Result<bool> {
+    for _ in 0..TRIES {
+        let Some(before) = store.read()? else {
+            return Ok(false);
+        };
+        let Some(next) = without(&before, keys)? else {
+            return Ok(false);
+        };
+        if store.read()?.as_deref() != Some(before.as_str()) {
+            continue;
+        }
+        let wrote = store.write(&next);
+        let after = store.read();
+        match &after {
+            // Ours, or someone's later write that kept the entries out.
+            Ok(Some(a)) if a == &next || clean_of(a, keys) => return wrote.map(|_| true),
+            // Unchanged (the write failed cleanly), or a valid store someone else wrote meanwhile
+            // with the entries still in: never undo that one.
+            Ok(Some(a)) if a == &before => {
+                wrote?;
+                continue;
+            }
+            Ok(Some(a)) if serde_json::from_str::<Value>(a).is_ok_and(|v| v.is_object()) => {
+                continue
+            }
+            _ => {}
+        }
+        // Cut short, unreadable or gone: put it back as it was.
+        let back = store.write(&before);
+        let check = store.read().ok().flatten();
+        if back.is_err() || check.as_deref() != Some(before.as_str()) {
+            bail!(
+                "{} was left damaged by a write and couldn't be put back: sign Claude Code in again",
+                store.describe()
+            );
+        }
+        match wrote {
+            Err(e) => return Err(e.context(format!("{}: put back as it was", store.describe()))),
+            Ok(()) => bail!(
+                "{} didn't keep the change (it read back different): put back as it was",
+                store.describe()
+            ),
+        }
+    }
+    bail!(
+        "{} kept changing while it was edited: try again",
+        store.describe()
+    )
+}
+
+/// Take the sign-ins `keys` out of every store holding one ([`remove_from`]). The stores
+/// written.
+pub fn remove(stores: &[Box<dyn Store>], keys: &[String]) -> Result<Vec<String>> {
+    let mut wrote = Vec::new();
+    for s in stores {
+        if remove_from(s.as_ref(), keys)? {
+            wrote.push(s.describe());
+        }
+    }
+    Ok(wrote)
+}
+
+/// Whether a sign-in's key (`<server name>|<hash>`) is for `name`.
+pub fn key_is_for(key: &str, name: &str) -> bool {
+    key.split_once('|').is_some_and(|(n, _)| n == name)
+}
+
+/// The names in `.claude.json`'s `claudeAiMcpEverConnected`: connectors of the claude.ai
+/// account (`claude.ai Gmail`), signed in on claude.ai, not kept here.
+pub fn claude_ai_connectors(claude_json: &Value) -> Vec<String> {
+    claude_json
+        .get("claudeAiMcpEverConnected")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample() -> String {
+        json!({
+            "claudeAiOauth": {"accessToken": "", "expiresAt": 1},
+            "mcpOAuth": {
+                "plugin:chat:chat|0123456789abcdef": {
+                    "serverName": "plugin:chat:chat",
+                    "serverUrl": "https://mcp.example.com/mcp",
+                    "clientId": "client-1",
+                    "accessToken": "AT-SECRET",
+                    "refreshToken": "RT-SECRET",
+                    "expiresAt": 1_900_000_000_000u64,
+                    "scope": "read",
+                    "discoveryState": {"authorizationServerUrl": "https://auth.example.com"},
+                },
+                "tracker|fedcba9876543210": {
+                    "serverName": "tracker",
+                    "serverUrl": "https://tracker.example.com/mcp",
+                    "clientId": "client-2",
+                    "accessToken": "AT2",
+                    "issuer": "https://tracker.example.com",
+                },
+            },
+            "mcpOAuthClientConfig": {
+                "tracker|fedcba9876543210": {"clientSecret": "CS-SECRET"}
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn sign_ins_are_read_with_their_client_and_issuer_and_never_debug_printed() {
+        let c = parse(&sample()).unwrap();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].server_name, "plugin:chat:chat");
+        assert_eq!(c[0].refresh_token.as_deref(), Some("RT-SECRET"));
+        assert_eq!(c[0].issuer.as_deref(), Some("https://auth.example.com"));
+        assert_eq!(c[0].expires_ms, 1_900_000_000_000);
+        assert_eq!(c[1].refresh_token, None);
+        assert_eq!(c[1].client_secret.as_deref(), Some("CS-SECRET"));
+        assert_eq!(c[1].issuer.as_deref(), Some("https://tracker.example.com"));
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains("SECRET") && !dbg.contains("client-"), "{dbg}");
+        assert!(key_is_for(&c[1].key, "tracker") && !key_is_for(&c[1].key, "track"));
+    }
+
+    #[test]
+    fn removing_takes_out_only_those_entries_and_keeps_the_rest() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join(FILE);
+        std::fs::write(&f, sample()).unwrap();
+        let stores: Vec<Box<dyn Store>> = vec![Box::new(FileStore(f.clone()))];
+        let wrote = remove(&stores, &["tracker|fedcba9876543210".into()]).unwrap();
+        assert_eq!(wrote.len(), 1);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert!(v["mcpOAuth"]["tracker|fedcba9876543210"].is_null());
+        assert!(v["mcpOAuthClientConfig"]["tracker|fedcba9876543210"].is_null());
+        assert_eq!(
+            v["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"]["refreshToken"],
+            "RT-SECRET"
+        );
+        assert_eq!(v["claudeAiOauth"]["expiresAt"], 1);
+        // Top-level key order kept.
+        let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["claudeAiOauth", "mcpOAuth", "mcpOAuthClientConfig"]);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Nothing left to take: not written again.
+        assert!(remove(&stores, &["tracker|fedcba9876543210".into()])
+            .unwrap()
+            .is_empty());
+        let (all, errors) = read_all(&stores);
+        assert_eq!(all.len(), 1);
+        assert!(errors.is_empty());
+    }
+
+    /// An in-memory store that can cut writes short (as `security -i` did past ~4 KiB) or have
+    /// another writer change it between two reads.
+    struct Mem {
+        body: std::sync::Mutex<Option<String>>,
+        /// The next write is cut at this length (once).
+        cut_at: std::sync::Mutex<Option<usize>>,
+        /// Written over the store at this read (1-based), once.
+        meddle: std::sync::Mutex<Option<(usize, String)>>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Mem {
+        fn new(body: &str) -> Mem {
+            Mem {
+                body: std::sync::Mutex::new(Some(body.to_owned())),
+                cut_at: Default::default(),
+                meddle: Default::default(),
+                reads: Default::default(),
+            }
+        }
+        fn get(&self) -> String {
+            self.body.lock().unwrap().clone().unwrap()
+        }
+    }
+
+    impl Store for Mem {
+        fn describe(&self) -> String {
+            "the test store".into()
+        }
+        fn read(&self) -> Result<Option<String>> {
+            let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let mut m = self.meddle.lock().unwrap();
+            if m.as_ref().is_some_and(|(at, _)| *at == n) {
+                *self.body.lock().unwrap() = m.take().map(|(_, b)| b);
+            }
+            Ok(self.body.lock().unwrap().clone())
+        }
+        fn write(&self, body: &str) -> Result<()> {
+            let b = match self.cut_at.lock().unwrap().take() {
+                Some(n) if body.len() > n => body[..n].to_owned(),
+                _ => body.to_owned(),
+            };
+            *self.body.lock().unwrap() = Some(b);
+            Ok(())
+        }
+    }
+
+    /// A store as big as a real one (Claude Code's login and a dozen sign-ins: over 4 KiB).
+    fn big() -> String {
+        let mut v: Value = serde_json::from_str(&sample()).unwrap();
+        for i in 0..20 {
+            v["mcpOAuth"][format!("server-{i}|0123456789abcdef")] = json!({
+                "serverName": format!("server-{i}"),
+                "serverUrl": "https://s.example.com/mcp",
+                "accessToken": "A".repeat(300),
+            });
+        }
+        let s = v.to_string();
+        assert!(s.len() > 4096);
+        s
+    }
+
+    #[test]
+    fn a_write_cut_short_is_put_back_and_fails() {
+        let body = big();
+        let m = Mem::new(&body);
+        *m.cut_at.lock().unwrap() = Some(4096);
+        let e = remove_from(&m, &["tracker|fedcba9876543210".into()]).unwrap_err();
+        assert!(format!("{e:#}").contains("put back"), "{e:#}");
+        assert_eq!(m.get(), body, "the store is as it was");
+        // The same body with nothing cut: taken out, the rest kept.
+        let m = Mem::new(&body);
+        assert!(remove_from(&m, &["tracker|fedcba9876543210".into()]).unwrap());
+        let v: Value = serde_json::from_str(&m.get()).unwrap();
+        assert!(v["mcpOAuth"]["tracker|fedcba9876543210"].is_null());
+        assert!(v["mcpOAuth"]["server-19|0123456789abcdef"].is_object());
+    }
+
+    #[test]
+    fn a_store_changed_meanwhile_is_read_again_and_its_change_kept() {
+        let body = big();
+        let m = Mem::new(&body);
+        // Claude Code rotates its login between our read and our check.
+        let mut changed: Value = serde_json::from_str(&body).unwrap();
+        changed["claudeAiOauth"]["accessToken"] = json!("rotated");
+        *m.meddle.lock().unwrap() = Some((2, changed.to_string()));
+        assert!(remove_from(&m, &["tracker|fedcba9876543210".into()]).unwrap());
+        let v: Value = serde_json::from_str(&m.get()).unwrap();
+        assert_eq!(
+            v["claudeAiOauth"]["accessToken"], "rotated",
+            "never rolled back"
+        );
+        assert!(v["mcpOAuth"]["tracker|fedcba9876543210"].is_null());
+    }
+
+    /// The real Keychain, on a throwaway item this test makes and deletes (never Claude Code's):
+    /// `cargo test -- --ignored keychain_takes_a_big_store`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "writes a throwaway item into the login Keychain"]
+    fn keychain_takes_a_big_store() {
+        use security_framework::passwords as kc;
+        let service = format!("pooltime-test-{}", std::process::id());
+        let body = big();
+        kc::set_generic_password(&service, "pooltime-test", b"{}").unwrap();
+        let k = Keychain {
+            service: service.clone(),
+            unattended: true,
+        };
+        k.write(&body).unwrap();
+        let got = kc::get_generic_password(&service, "pooltime-test").unwrap();
+        kc::delete_generic_password(&service, "pooltime-test").unwrap();
+        assert_eq!(String::from_utf8(got).unwrap(), body);
+        // Gone: a write never makes a new item.
+        assert!(set_keychain(&service, "pooltime-test", b"{}", true).is_err());
+        assert!(kc::get_generic_password(&service, "pooltime-test").is_err());
+    }
+
+    #[test]
+    fn the_keychain_service_follows_the_config_dir() {
+        let home = Path::new("/home/user");
+        assert_eq!(
+            keychain_services(&home.join(".claude"), home)[0],
+            "Claude Code-credentials"
+        );
+        let s = keychain_services(&home.join(".claude-personal"), home);
+        let h = crate::fleet::sync::sha256_hex(b"/home/user/.claude-personal");
+        assert_eq!(s, vec![format!("Claude Code-credentials-{}", &h[..8])]);
+    }
+
+    #[test]
+    fn connectors_of_the_claude_ai_account_are_named() {
+        let cj = json!({"claudeAiMcpEverConnected": ["claude.ai Mail", "claude.ai Drive"]});
+        assert_eq!(
+            claude_ai_connectors(&cj),
+            ["claude.ai Mail", "claude.ai Drive"]
+        );
+    }
+}
