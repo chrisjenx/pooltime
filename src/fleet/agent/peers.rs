@@ -684,6 +684,24 @@ impl PeerManager {
             .is_none_or(|a| a.contains(id))
     }
 
+    /// Whether the version gate has run at least once.
+    pub fn gate_ran(&self) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Whether profile `id` passed the version gate at its last run (false before it first
+    /// runs, unlike [`PeerManager::any_active`]): what writing into the profile waits for.
+    pub fn gate_passed(&self, id: &str) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|a| a.contains(id))
+    }
+
     /// The profiles that passed the gate last (all of them before it first runs).
     fn active_profiles(&self) -> Vec<&PeerProfile> {
         self.profiles
@@ -2008,7 +2026,9 @@ mod tests {
             ("default".to_string(), Some("2.1.352".to_string())),
             ("work".to_string(), Some("2.1.353".to_string())),
         ]);
+        assert!(!m.gate_ran() && !m.gate_passed("work"));
         let gate = m.refresh_gate(&versions);
+        assert!(m.gate_ran() && m.gate_passed("work") && !m.gate_passed("default"));
         assert!(gate.iter().any(|(id, r)| id == "default" && r.is_err()));
         assert!(gate.iter().any(|(id, r)| id == "work" && r.is_ok()));
         assert!(m.any_active());

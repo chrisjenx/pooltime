@@ -454,7 +454,7 @@ pub async fn run(
         _ = peers_task => {}
         _ = resource_loop(&cfg, &profiles, &tracker) => {}
         // Writes only ever go to the default profile.
-        _ = share_loop(&cfg, profiles.default(), Some(&link), &tracker) => {}
+        _ = share_loop(&cfg, profiles.default(), Some(&link), &tracker, peers.as_ref()) => {}
         _ = super::update::update_loop(
             cfg.auto_update,
             updates.clone(),
@@ -718,6 +718,7 @@ async fn share_loop(
     default: &super::profiles::ProfileCli,
     link: Option<&Link>,
     tracker: &Mutex<Tracker>,
+    peers: Option<&Arc<super::peers::PeerManager>>,
 ) {
     let cli = &default.cli;
     // The fleet dir, where the pinned certificate lives (or would, under system trust).
@@ -775,6 +776,7 @@ async fn share_loop(
     let mut tried: std::collections::HashMap<String, Instant> = Default::default();
     let mut plugin_notes: std::collections::BTreeMap<String, String> = Default::default();
     let mut next_peer_settings = Instant::now();
+    let mut peer_settings_on: Option<bool> = None;
     let mut peer_settings_said: Option<String> = None;
     let mut next_trust = Instant::now();
     let mut next_repo_lines = Instant::now();
@@ -930,15 +932,23 @@ async fn share_loop(
                 deliver_broker(link, cfg, &broker_cfg, &place, &mut broker_warned).await;
             }
         }
-        // `crossSessionInbound` while peers are on here: written into the default profile only,
-        // and this machine's own for config sync.
-        let peers_on = super::peer_settings::wanted(&fresh.peers, &profile, std::env::consts::OS);
-        if Instant::now() >= next_peer_settings {
+        // `crossSessionInbound` while peers are on here (`[peers] inbound`, and the profile
+        // passes the version gate): written into the default profile only, and this machine's
+        // own for config sync (until it is taken back).
+        let peers_on = super::peer_settings::wanted(&fresh.peers, &profile, std::env::consts::OS)
+            && peers.is_some_and(|m| m.gate_passed(&profile));
+        let peer_state = state_dir.join(format!("peer-settings-{profile}.json"));
+        // Until the gate has run once, what is there stays (a restart must not flap the key).
+        let gate_pending = peers.is_some_and(|m| !m.gate_ran());
+        if gate_pending {
+            next_peer_settings = Instant::now();
+        } else if peer_settings_on != Some(peers_on) {
+            peer_settings_on = Some(peers_on);
+            next_peer_settings = Instant::now();
+        }
+        if !gate_pending && Instant::now() >= next_peer_settings {
             next_peer_settings = Instant::now() + SECRETS_EVERY;
-            let (settings, state) = (
-                default.dir.join("settings.json"),
-                state_dir.join(format!("peer-settings-{profile}.json")),
-            );
+            let (settings, state) = (default.dir.join("settings.json"), peer_state.clone());
             match tokio::task::spawn_blocking(move || {
                 super::peer_settings::apply(&settings, &state, peers_on)
             })
@@ -963,7 +973,9 @@ async fn share_loop(
         }
         let mut extra = super::sync::secret_keys(&secret_names);
         extra.extend(super::mcp::local_keys(&state_dir, &profile));
-        extra.extend(super::peer_settings::local_keys(peers_on));
+        extra.extend(super::peer_settings::local_keys(
+            peers_on || super::peer_settings::wrote(&peer_state),
+        ));
         let status = if current.enabled() {
             lock_any(&sharer).set_extra_keys(extra);
             let repos: Vec<super::share::SharedRepo> = cfg
@@ -3702,7 +3714,7 @@ esac
                         tokio::time::sleep(Duration::from_millis(300)).await;
                     };
                     tokio::select! {
-                        _ = share_loop(&cfg, t.set.default(), None, &tracker) => {}
+                        _ = share_loop(&cfg, t.set.default(), None, &tracker, None) => {}
                         _ = wait => {}
                     }
                 }};

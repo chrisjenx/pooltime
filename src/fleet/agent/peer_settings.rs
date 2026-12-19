@@ -68,68 +68,103 @@ fn is_accept(v: &Value) -> bool {
 /// Set `"crossSessionInbound": "accept"` in the default profile's settings.json when `on`, with
 /// the prior value recorded in `state` (`<fleet dir>/peer-settings-<profile>.json`) before the
 /// write. When off: restore the recorded prior value (or remove the key) only if the current
-/// value is still `accept` and we wrote it. An owner-set different value is left alone.
+/// value is still `accept` and we wrote it. An owner-set different value is left alone, also
+/// against an edit that lands between our read and our write (the guards run inside the write).
 pub fn apply(settings: &Path, state: &Path, on: bool) -> Result<SettingsOutcome> {
-    // A file we can't read is an error, never taken for empty.
-    let current = crate::claude_code::read_top_key_checked(settings, LOCAL_KEY)?;
     let rec = load(state);
-    if on {
-        match current {
-            Some(v) if is_accept(&v) => Ok(SettingsOutcome::Unchanged),
-            Some(v) => {
-                // Whatever we wrote is gone: the owner's value stands, and is not ours to undo.
-                if rec.wrote {
-                    save(state, &Recorded::default())?;
-                }
-                Ok(SettingsOutcome::OwnerValueKept(text(&v)))
-            }
-            None => {
-                save(
-                    state,
-                    &Recorded {
-                        wrote: true,
-                        prior: None,
-                    },
-                )?;
-                write_key(settings, Some(Value::String(ACCEPT.into())))?;
-                Ok(SettingsOutcome::Written)
-            }
-        }
-    } else {
+    if !on {
         if !rec.wrote {
             return Ok(SettingsOutcome::Unchanged);
         }
-        let outcome = match current {
-            Some(v) if is_accept(&v) => {
-                write_key(settings, rec.prior.clone())?;
-                SettingsOutcome::Restored
-            }
-            Some(v) => SettingsOutcome::OwnerValueKept(text(&v)),
-            None => SettingsOutcome::Unchanged,
-        };
+        let mut seen = None;
+        let out = patch(settings, |top| restore_guarded(top, &rec, &mut seen))?;
         save(state, &Recorded::default())?;
-        Ok(outcome)
+        return Ok(match (out, seen) {
+            (WriteOutcome::Written, _) => SettingsOutcome::Restored,
+            (_, Some(v)) if is_accept(&v) => SettingsOutcome::Restored,
+            (_, Some(v)) => SettingsOutcome::OwnerValueKept(text(&v)),
+            (_, None) => SettingsOutcome::Unchanged,
+        });
+    }
+    // A file we can't read is an error, never taken for empty.
+    match crate::claude_code::read_top_key_checked(settings, LOCAL_KEY)? {
+        Some(v) if is_accept(&v) => return Ok(SettingsOutcome::Unchanged),
+        Some(v) => {
+            // Whatever we wrote is gone: the owner's value stands, and is not ours to undo.
+            if rec.wrote {
+                save(state, &Recorded::default())?;
+            }
+            return Ok(SettingsOutcome::OwnerValueKept(text(&v)));
+        }
+        None => {}
+    }
+    save(
+        state,
+        &Recorded {
+            wrote: true,
+            prior: None,
+        },
+    )?;
+    let mut seen = None;
+    let out = patch(settings, |top| accept_guarded(top, &mut seen))?;
+    if out == WriteOutcome::Written {
+        return Ok(SettingsOutcome::Written);
+    }
+    // The owner set the key between our read and the write: theirs, not ours to undo later.
+    save(state, &Recorded::default())?;
+    Ok(match seen {
+        Some(v) if is_accept(&v) => SettingsOutcome::Unchanged,
+        Some(v) => SettingsOutcome::OwnerValueKept(text(&v)),
+        None => SettingsOutcome::Unchanged,
+    })
+}
+
+/// Insert `accept` only if the key is absent in `top` as it is now; `seen` gets what was there.
+fn accept_guarded(top: &mut serde_json::Map<String, Value>, seen: &mut Option<Value>) -> bool {
+    *seen = top.get(LOCAL_KEY).cloned();
+    if seen.is_some() {
+        return false;
+    }
+    top.insert(LOCAL_KEY.to_owned(), Value::String(ACCEPT.into()));
+    true
+}
+
+/// Put the recorded prior back (or remove the key) only if `top` still says `accept`; `seen`
+/// gets what was there.
+fn restore_guarded(
+    top: &mut serde_json::Map<String, Value>,
+    rec: &Recorded,
+    seen: &mut Option<Value>,
+) -> bool {
+    *seen = top.get(LOCAL_KEY).cloned();
+    if !seen.as_ref().is_some_and(is_accept) {
+        return false;
+    }
+    match &rec.prior {
+        None => top.shift_remove(LOCAL_KEY).is_some(),
+        Some(p) if is_accept(p) => false,
+        Some(p) => {
+            top.insert(LOCAL_KEY.to_owned(), p.clone());
+            true
+        }
     }
 }
 
-/// Set the key to `value`, or remove it for `None`.
-fn write_key(settings: &Path, value: Option<Value>) -> Result<()> {
-    let out = crate::claude_code::patch_json(settings, |top| match &value {
-        Some(v) => {
-            if top.get(LOCAL_KEY) == Some(v) {
-                false
-            } else {
-                top.insert(LOCAL_KEY.to_owned(), v.clone());
-                true
-            }
-        }
-        None => top.shift_remove(LOCAL_KEY).is_some(),
-    })?;
+fn patch(
+    settings: &Path,
+    f: impl FnMut(&mut serde_json::Map<String, Value>) -> bool,
+) -> Result<WriteOutcome> {
+    let out = crate::claude_code::patch_json(settings, f)?;
     ensure!(
         out != WriteOutcome::GaveUp,
         "settings.json kept changing; {LOCAL_KEY} not updated"
     );
-    Ok(())
+    Ok(out)
+}
+
+/// Whether we wrote the key and not yet taken it back (it stays machine-local until then).
+pub fn wrote(state: &Path) -> bool {
+    load(state).wrote
 }
 
 /// The dotted settings keys config sync keeps on this machine because of this module.
@@ -141,9 +176,10 @@ pub fn local_keys(on: bool) -> Vec<String> {
     }
 }
 
-/// Whether the key is written here: `[peers]` on, the profile among the peered ones, macOS.
+/// Whether the key is wanted here by the settings: `[peers]` on with `inbound`, the profile
+/// among the peered ones, macOS. (The runner also needs the profile to pass the version gate.)
 pub fn wanted(peers: &super::config::PeersConfig, profile: &str, os: &str) -> bool {
-    peers.enabled && os == "macos" && peers.wants_profile(profile)
+    peers.enabled && peers.inbound && os == "macos" && peers.wants_profile(profile)
 }
 
 /// The `agent doctor` line for the key (read only): what the settings hold and what the agent
@@ -278,6 +314,79 @@ mod tests {
     }
 
     #[test]
+    fn on_after_we_wrote_and_the_owner_changed_it_keeps_the_owners_value() {
+        let f = fx(Some("{}"));
+        apply(&f.settings, &f.state, true).unwrap();
+        std::fs::write(&f.settings, r#"{"crossSessionInbound":"hold"}"#).unwrap();
+        assert_eq!(
+            apply(&f.settings, &f.state, true).unwrap(),
+            SettingsOutcome::OwnerValueKept("hold".into())
+        );
+        assert!(!wrote(&f.state));
+        assert_eq!(json(&f.settings)["crossSessionInbound"], "hold");
+        assert_eq!(
+            apply(&f.settings, &f.state, false).unwrap(),
+            SettingsOutcome::Unchanged
+        );
+        assert_eq!(json(&f.settings)["crossSessionInbound"], "hold");
+    }
+
+    #[test]
+    fn a_non_string_owner_value_is_kept_too() {
+        for (raw, shown) in [("true", "true"), ("null", "null"), ("3", "3")] {
+            let f = fx(Some(&format!(r#"{{"crossSessionInbound":{raw}}}"#)));
+            let before = std::fs::read(&f.settings).unwrap();
+            assert_eq!(
+                apply(&f.settings, &f.state, true).unwrap(),
+                SettingsOutcome::OwnerValueKept(shown.into())
+            );
+            assert_eq!(std::fs::read(&f.settings).unwrap(), before);
+            assert_eq!(
+                apply(&f.settings, &f.state, false).unwrap(),
+                SettingsOutcome::Unchanged
+            );
+            assert_eq!(std::fs::read(&f.settings).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn the_write_guards_run_on_what_is_in_the_file_when_written() {
+        use serde_json::{json, Map};
+        let obj = |v: Value| -> Map<String, Value> { v.as_object().unwrap().clone() };
+        let wrote_rec = Recorded {
+            wrote: true,
+            prior: None,
+        };
+        // Owner's value appeared after our read: the set declines, whatever it is.
+        for v in [json!("hold"), json!("accept"), json!(true), json!(null)] {
+            let mut top = obj(json!({ "crossSessionInbound": v.clone() }));
+            let mut seen = None;
+            assert!(!accept_guarded(&mut top, &mut seen));
+            assert_eq!(seen, Some(v.clone()));
+            assert_eq!(top["crossSessionInbound"], v);
+        }
+        let mut top = obj(json!({"a": 1}));
+        let mut seen = None;
+        assert!(accept_guarded(&mut top, &mut seen) && seen.is_none());
+        assert_eq!(top["crossSessionInbound"], "accept");
+        // The owner changed our accept: the restore declines and leaves it.
+        for v in [json!("hold"), json!(false), json!(null)] {
+            let mut top = obj(json!({ "crossSessionInbound": v.clone() }));
+            let mut seen = None;
+            assert!(!restore_guarded(&mut top, &wrote_rec, &mut seen));
+            assert_eq!(top["crossSessionInbound"], v);
+            assert_eq!(seen, Some(v));
+        }
+        let mut top = obj(json!({}));
+        let mut seen = None;
+        assert!(!restore_guarded(&mut top, &wrote_rec, &mut seen) && seen.is_none());
+        let mut top = obj(json!({"crossSessionInbound": "accept"}));
+        let mut seen = None;
+        assert!(restore_guarded(&mut top, &wrote_rec, &mut seen));
+        assert!(top.is_empty());
+    }
+
+    #[test]
     fn keeps_other_keys_and_order() {
         let f = fx(Some(r#"{"z":1,"theme":"dark","env":{"A":"1"},"a":[1,2]}"#));
         apply(&f.settings, &f.state, true).unwrap();
@@ -316,6 +425,9 @@ mod tests {
         p.profiles = vec!["claude-work".into()];
         assert!(!wanted(&p, "claude-personal", "macos"));
         p.profiles.clear();
+        p.inbound = false;
+        assert!(!wanted(&p, "claude-personal", "macos"));
+        p.inbound = true;
         p.enabled = false;
         assert!(!wanted(&p, "claude-personal", "macos"));
     }
