@@ -564,8 +564,8 @@ impl FleetState {
         wakes: bool,
     ) -> Result<CommandResult, CallError> {
         // Reads (transcript pages, the 20 s transcript lease renewals, file lists) and the
-        // assistant's judge and compare runs change nothing a view shows, so they do not wake
-        // every `/events` stream.
+        // assistant's judge and compare runs, and peer traffic change nothing a view shows, so
+        // they do not wake every `/events` stream.
         let reads = matches!(
             command,
             Command::Transcript { .. }
@@ -575,6 +575,8 @@ impl FleetState {
                 | Command::Rewind { dry_run: true, .. }
                 | Command::Judge { .. }
                 | Command::Compare { .. }
+                | Command::Peers { .. }
+                | Command::PeerDeliver { .. }
         );
         let (id, rx) = self
             .registry()
@@ -1002,6 +1004,39 @@ mod tests {
             changed.has_changed().unwrap(),
             "a peek wakes views as before"
         );
+    }
+
+    #[tokio::test]
+    async fn peer_commands_wake_no_view() {
+        use crate::fleet::proto::capability;
+        let d = tempfile::tempdir().unwrap();
+        let state = state_in(d.path());
+        machine(&state, &[capability::PEERS]);
+        let changed = state.changed.subscribe();
+        let peers = Command::Peers {
+            rev: "r1".into(),
+            peers: Vec::new(),
+        };
+        let deliver = Command::PeerDeliver {
+            profile: "default".into(),
+            to_session: "s1".into(),
+            from_machine: "laptop".into(),
+            from_session: "s2".into(),
+            from_name: "api".into(),
+            hop: 1,
+            line: "hi".into(),
+        };
+        for cmd in [peers, deliver] {
+            let (r, _) = tokio::join!(
+                state.call("m1", cmd, Duration::from_secs(5)),
+                answer_next(&state)
+            );
+            assert!(r.unwrap().ok);
+            assert!(
+                !changed.has_changed().unwrap(),
+                "peer traffic wakes no view"
+            );
+        }
     }
 
     #[tokio::test]
