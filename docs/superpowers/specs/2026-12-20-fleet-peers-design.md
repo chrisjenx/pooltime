@@ -74,6 +74,8 @@ has no native tool that starts a session.
     and Claude retries **by name**, reaching a restarted stand-in with a new pid.
 15. A stand-in advertising `peerFeatures: []` receives messages and its replies work; with the
     full feature set no other line types arrived during a session's life.
+16. A stand-in whose `cwd` doesn't exist locally (and `peerFeatures: []`) is listed and takes
+    `SendMessage` (checked 2026-12-20).
 
 The build re-checks 2, 3, 5 and 10 against the installed Claude Code in its first task
 (sandbox config dir, never a live profile) and adds a check that a stand-in whose `cwd` does not
@@ -132,8 +134,7 @@ in the same profile when one exists, else from the verified constants above. `pe
 wire behaviour we haven't seen.
 `sessionId` = the remote session id. `jobId` = the remote job id (or 8 hex from the session id).
 `name` = `"<remote name> (<machine>)"` (remote name empty → short session id).
-`status` = the remote entry's status, verbatim. `cwd` = the local checkout of the same project
-when the agent has one (`project` match), else the profile owner's home. `startedAt` = remote
+`status` = the remote entry's status, verbatim. `cwd` = the remote session's `cwd` verbatim (fact 16). `startedAt` = remote
 `startedAt`. `unwatched: true`. Plus the marker `"pooltimePeer": {"machine": "<m>", "v": 1}`.
 
 ### Agent: exporting live sessions
