@@ -1918,3 +1918,144 @@ async fn a_move_waits_for_a_reply_restart_in_flight() {
     );
     assert!(!w.src.calls().iter().any(|c| c.starts_with("stop")));
 }
+
+#[tokio::test]
+async fn leaving_a_main_checkout_remembers_it_as_home() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    let up = w.uploaded().await;
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    assert_eq!(w.src.settle(&id).await.step, MoveStep::Done);
+    let h = home::get(&w.src.ctx.state_dir, &w.sid, up.profile.as_deref()).expect("a home record");
+    let code = up.code.unwrap();
+    assert_eq!(h.home.top, w.repo);
+    assert_eq!(h.home.branch.as_deref(), Some("main"));
+    assert_eq!(h.home.head, code.head);
+    assert_eq!(h.home.kept, code.wip.unwrap());
+    assert!(h.carried.contains(&PathBuf::from("notes/plan.md")));
+    assert!(h.picked_at.is_some());
+
+    // A session that left a worktree Claude Code made (removed with it) has no home.
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let up = w.uploaded().await;
+    source::finish(&w.src.ctx, &w.move_id()).unwrap();
+    assert_eq!(w.src.settle(&w.move_id()).await.step, MoveStep::Done);
+    assert_eq!(
+        home::get(&w.src.ctx.state_dir, &w.sid, up.profile.as_deref()),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_session_goes_home_to_the_checkout_it_left_and_an_abort_restores_it() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    // The mini's main checkout as the session left it there before: clean, at origin/main.
+    let head = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
+    let picked = std::time::SystemTime::now() + Duration::from_secs(5);
+    write(&w.tgt_repo.join("notes/plan.md"), "an older plan\n");
+    write(&w.tgt_repo.join("notes/written.md"), "the owner's edit\n");
+    std::fs::File::options()
+        .write(true)
+        .open(w.tgt_repo.join("notes/written.md"))
+        .unwrap()
+        .set_modified(picked + Duration::from_secs(60))
+        .unwrap();
+    home::put(
+        &w.tgt.ctx.state_dir,
+        &w.sid,
+        home::HomeRecord {
+            profile: None,
+            home: git::Home {
+                top: w.tgt_repo.clone(),
+                branch: Some("main".into()),
+                upstream: Some("origin/main".into()),
+                head: head.clone(),
+                kept: head.clone(),
+            },
+            carried: vec!["notes/plan.md".into(), "notes/written.md".into()],
+            picked_at: Some(picked),
+            left_at: std::time::SystemTime::now(),
+        },
+    )
+    .unwrap();
+    let rec = w.prepared().await;
+    assert!(rec.home.is_some(), "{:?}", rec.detail);
+    assert_eq!(rec.workdir.as_deref(), Some(w.tgt_repo.as_path()));
+    assert_eq!(rec.ref_name.as_deref(), Some("main"));
+    let read = |rel: &str| std::fs::read_to_string(w.tgt_repo.join(rel)).ok();
+    assert_eq!(
+        git(&w.tgt_repo, &["rev-parse", "HEAD"]),
+        git(&w.repo, &["rev-parse", "HEAD"]),
+        "main fast-forwarded to the session's commit"
+    );
+    assert_eq!(read("README.md").as_deref(), Some("hello, moved\n"));
+    assert_eq!(read("new.txt").as_deref(), Some("untracked\n"));
+    assert_eq!(
+        read("notes/plan.md").as_deref(),
+        Some("the plan\n"),
+        "unchanged since: replaced"
+    );
+    assert_eq!(
+        read("notes/written.md").as_deref(),
+        Some("the owner's edit\n"),
+        "changed since: kept"
+    );
+    assert!(
+        !w.tgt_repo.join(".claude/worktrees").exists(),
+        "no new worktree"
+    );
+
+    // An abort before the start puts the checkout back as it was left.
+    let id = w.move_id();
+    abort(&w.tgt.ctx, &id).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Aborted);
+    assert!(w.tgt_repo.join(".git").is_dir(), "the main checkout stays");
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(read("README.md").as_deref(), Some("hello\n"));
+    assert_eq!(read("new.txt"), None);
+    assert_eq!(git(&w.tgt_repo, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
+        ""
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_changed_home_gets_a_new_worktree() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    let head = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
+    home::put(
+        &w.tgt.ctx.state_dir,
+        &w.sid,
+        home::HomeRecord {
+            profile: None,
+            home: git::Home {
+                top: w.tgt_repo.clone(),
+                branch: Some("main".into()),
+                upstream: Some("origin/main".into()),
+                head: head.clone(),
+                kept: head,
+            },
+            carried: vec![],
+            picked_at: None,
+            left_at: std::time::SystemTime::now(),
+        },
+    )
+    .unwrap();
+    // The owner's own change since the session left.
+    write(&w.tgt_repo.join("README.md"), "the owner's\n");
+    let rec = w.prepared().await;
+    assert!(rec.home.is_none());
+    let wt = rec.workdir.unwrap();
+    assert!(
+        wt.starts_with(w.tgt_repo.join(".claude/worktrees")),
+        "{}",
+        wt.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(w.tgt_repo.join("README.md")).unwrap(),
+        "the owner's\n"
+    );
+    lock::clear_moving(&w.sid);
+}

@@ -17,7 +17,9 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::record::{HeldCron, Snapshot};
-use super::{conversation, crons, git, ignored, pack, transfer, AgentMove, MoveCtx, MoveProfile};
+use super::{
+    conversation, crons, git, home, ignored, pack, transfer, AgentMove, MoveCtx, MoveProfile,
+};
 use crate::fleet::claude::activity::{CronTracker, LiveCron};
 use crate::fleet::claude::lock;
 use crate::fleet::claude::rewind::{busy, checkout_top};
@@ -1108,6 +1110,8 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         },
         _ => None,
     };
+    // The checkout stays here (a main checkout, or a worktree Claude Code did not make).
+    let stays = worktree.is_none() && top.is_some();
     if let (Some(_), Some(top)) = (&worktree, &top) {
         // Another clone or worktree inside it would go too, unpushed work and all.
         let t = top.clone();
@@ -1153,10 +1157,38 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 .context("removing the session's job")?;
         }
     }
-    if let (Some(main), Some(top)) = (worktree, top.filter(|t| t.is_dir())) {
+    if let (Some(main), Some(top)) = (worktree, top.clone().filter(|t| t.is_dir())) {
         let t = top.to_string_lossy().into_owned();
         super::git_out(&main, &["worktree", "remove", "--force", &t])
             .context("removing the session's worktree")?;
+    }
+    if stays {
+        // The checkout stays as the session left it: a move back can return it there.
+        if let (Some(top), Some(code), Some(r)) = (&top, &rec.code, rec.ref_name.as_deref()) {
+            let kept = super::git_out(top, &["rev-parse", "--verify", r]).ok();
+            let carried: Carried = std::fs::read(ctx.file(&rec.id, CARRIED))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            if let Some(kept) = kept.map(|k| k.trim().to_owned()) {
+                let record = home::HomeRecord {
+                    profile: rec.profile.clone(),
+                    home: git::Home {
+                        top: top.clone(),
+                        branch: code.branch.clone(),
+                        upstream: code.upstream.clone(),
+                        head: code.head.clone(),
+                        kept,
+                    },
+                    carried: carried.files,
+                    picked_at: carried.at,
+                    left_at: SystemTime::now(),
+                };
+                if let Err(e) = home::put(&ctx.state_dir, &sid, record) {
+                    tracing::warn!(move_id = %rec.id, "{e:#}");
+                }
+            }
+        }
     }
     // Last: a try again after a failure above still finds the folder as packed.
     if let Some(cwd) = cwd.filter(|c| c.is_dir()) {

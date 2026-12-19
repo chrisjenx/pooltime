@@ -1144,9 +1144,17 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    checked out nowhere (a session moved there and back, say), it is fast-forwarded and used, so the
    branch keeps its name, upstream and PR; an abort moves it back. If it has commits of its own, or
    is checked out there, the worktree gets `<branch>-moved-<n>` instead. The target's main checkout
-   and its other worktrees are never touched. The transcript goes into the target profile, the
-   ignored files into the new worktree (a file its owner could run stays runnable), and the folder
-   is trusted for the profile.
+   and its other worktrees are never touched, with one exception: **back home**. A session moving
+   back to a machine it left from a main checkout (or a worktree Claude Code did not make) goes back
+   into that checkout when it is exactly as the session left it: same commit and branch, its files
+   equal to the work kept in `refs/pooltime/moved/…` when it left, nothing in progress there and no
+   other session running in it, and the session's branch is that one (or its `-moved-<n>` copy) at
+   that commit or ahead of it. The branch is fast-forwarded and the session's work put there as
+   uncommitted changes; an abort before the start puts the checkout back as it was. Anything else,
+   even one changed file, gets a new worktree as above. The transcript goes into the target
+   profile, the ignored files into the new worktree with their own modes, less group/other write
+   (back home, an ignored file the session took along that nobody changed since is replaced by its
+   newer copy; any other file already there stays), and the folder is trusted for the profile.
 6. **Prepare, commit, go.** The target reports `prepared`. Nothing runs there yet. The server then
    records the move as committed: **that is the only moment ownership changes**, so there is never a
    second copy running. Before it, an abort is always safe and the session carries on at the source.
@@ -1170,7 +1178,8 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    worktree changed after the move (new commits, say), the source keeps the job and its row says
    "remove it by hand"; so does a worktree with another checkout inside it (a nested clone or
    worktree, which nothing carries). A main checkout or another worktree is left exactly as it
-   was, uncommitted changes included, so the same changes may sit in two places.
+   was, uncommitted changes included, so the same changes may sit in two places. The source
+   remembers it as the session's home (for 30 days), so a move back can return there.
 
    Before a worktree goes, the ignored files the pack did not carry (over a size limit, left by a
    `-` line of `.pooltime/move`, symlinks, or changed after packing) are copied to
