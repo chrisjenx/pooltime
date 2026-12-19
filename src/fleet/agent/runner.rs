@@ -2023,6 +2023,47 @@ async fn command_loop(
 /// Concurrent transcript pages and file listings on this machine.
 static HEAVY_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
+/// Longest a heavy read keeps its place in [`HEAVY_READS`]: under the server's wait for an
+/// answer (60 s), so the view hears why rather than a timeout.
+const HEAVY_READ_WAIT: Duration = Duration::from_secs(50);
+
+/// Longest a file is waited for. macOS holds the `open` of a file in a folder it guards until
+/// someone answers its privacy prompt on that Mac, however long that takes (and a dead network
+/// mount may never answer): the view is told so instead of waiting on.
+const FILE_READ_WAIT: Duration = Duration::from_secs(20);
+
+/// Run `read` with a place among `reads`, for at most `wait`: one that takes longer is answered
+/// with an error and gives its place back, so the reads queued behind it (transcript pages) go on.
+async fn heavy_read(
+    reads: &tokio::sync::Semaphore,
+    wait: Duration,
+    machine: &str,
+    read: impl std::future::Future<Output = anyhow::Result<CommandResult>>,
+) -> anyhow::Result<CommandResult> {
+    let _permit = reads.acquire().await;
+    tokio::time::timeout(wait, read).await.unwrap_or_else(|_| {
+        Err(anyhow!(
+            "{machine} did not finish this read in {} s",
+            wait.as_secs()
+        ))
+    })
+}
+
+/// `read` on a blocking thread, for at most `wait`: `None` when it takes longer. A read stuck in
+/// the kernel can't be cancelled; its thread is left to finish by itself, holding nothing.
+async fn read_bounded<T: Send + 'static>(
+    wait: Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let task = tokio::task::spawn_blocking(read);
+    match tokio::time::timeout(wait, task).await {
+        Ok(Ok(v)) => Some(v),
+        Ok(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // Cancelled: only when the runtime shuts down.
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
 /// Concurrent judge and compare runs on this machine.
 static JUDGE_RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
@@ -2302,7 +2343,8 @@ async fn run_command(
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }) => run_move(profiles, move_ctx, command).await,
         // File reads (transcript pages scan up to 16 MiB, file lists walk a tree) are limited to
-        // a few at a time, however many views ask.
+        // a few at a time, however many views ask, and none keeps its place for long: one that
+        // hangs must not hold up every transcript on this machine.
         command @ (Command::Transcript { .. }
         | Command::ReadFile {
             session_id: Some(_),
@@ -2311,8 +2353,13 @@ async fn run_command(
         | Command::ListFiles { .. }
         | Command::RewindPoints { .. }
         | Command::Rewind { dry_run: true, .. }) => {
-            let _permit = HEAVY_READS.acquire().await;
-            handle(cfg, profiles, command).await
+            heavy_read(
+                &HEAVY_READS,
+                HEAVY_READ_WAIT,
+                &cfg.machine,
+                handle(cfg, profiles, command),
+            )
+            .await
         }
         // Model runs take minutes: their own few at a time, so they never hold up the reads.
         command @ (Command::Judge { .. } | Command::Compare { .. }) => {
@@ -3023,8 +3070,9 @@ async fn handle(
             let repos = super::files::repo_roots(cfg);
             let shared = super::files::share_hidden(cfg);
             let machine = cfg.machine.clone();
+            let asked = path.clone();
             let path = path.clone();
-            let found = tokio::task::spawn_blocking(move || {
+            let found = read_bounded(FILE_READ_WAIT, move || {
                 let home = crate::config::home_dir();
                 roots.extend(super::files::session_roots(
                     folders.iter().map(String::as_str),
@@ -3061,7 +3109,20 @@ async fn handle(
                     with_session.then_some(&lookup),
                 )
             })
-            .await?
+            .await
+            .ok_or_else(|| {
+                let home = crate::config::home_dir();
+                let at = super::files::expand_tilde(&asked, home.as_deref());
+                let folder = cfg!(target_os = "macos")
+                    .then(|| super::files::privacy_folder(&at, home.as_deref()))
+                    .flatten();
+                anyhow!(super::files::slow_read_error(
+                    &asked,
+                    &cfg.machine,
+                    folder,
+                    FILE_READ_WAIT
+                ))
+            })?
             .map_err(anyhow::Error::msg)?;
             use base64::Engine;
             Ok(CommandResult {
@@ -3481,6 +3542,40 @@ mod tests {
     use super::{parse_version, start_dir};
     use crate::fleet::retry::refusal;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn a_read_that_hangs_is_answered_and_its_thread_left_behind() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        // As an `open` macOS holds until someone answers its privacy prompt.
+        let got = read_bounded(Duration::from_millis(50), move || blocked.recv().is_ok()).await;
+        assert_eq!(got, None, "timed out");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        release.send(()).unwrap();
+        assert_eq!(
+            read_bounded(Duration::from_secs(5), || 7).await,
+            Some(7),
+            "a quick read is answered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stuck_heavy_read_gives_its_place_back() {
+        let reads = tokio::sync::Semaphore::new(1);
+        let stuck = heavy_read(&reads, Duration::from_millis(50), "laptop", async {
+            std::future::pending::<anyhow::Result<CommandResult>>().await
+        })
+        .await;
+        let e = stuck.unwrap_err().to_string();
+        assert!(e.contains("laptop"), "{e}");
+        assert_eq!(reads.available_permits(), 1, "the place is free again");
+        // So the next read (a transcript page) runs.
+        let next = heavy_read(&reads, Duration::from_secs(5), "laptop", async {
+            Ok(CommandResult::default())
+        })
+        .await;
+        assert!(next.is_ok());
+    }
 
     #[test]
     fn relative_repo_roots_are_no_session_place() {

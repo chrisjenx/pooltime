@@ -135,17 +135,24 @@ impl<R: Read> Read for Exact<R> {
 
 type Tar = tar::Builder<zstd::Encoder<'static, File>>;
 
-fn header(len: u64, mtime: u64, exec: bool) -> tar::Header {
+/// The mode a carried file keeps: its own, less group/other write and the special bits, and
+/// always readable and writable by its owner.
+pub(super) fn carried_mode(mode: u32) -> u32 {
+    (mode & 0o755) | 0o600
+}
+
+fn header(len: u64, mtime: u64, mode: u32) -> tar::Header {
     let mut h = tar::Header::new_gnu();
     h.set_entry_type(tar::EntryType::Regular);
     h.set_size(len);
-    h.set_mode(if exec { 0o700 } else { 0o600 });
+    h.set_mode(carried_mode(mode));
     h.set_mtime(mtime);
     h
 }
 
-/// Add the file at `from` as `name`; `Ok(None)` when it is gone.
-fn add_file(tar: &mut Tar, from: &Path, name: &Path) -> Result<Option<u64>> {
+/// Add the file at `from` as `name`; `Ok(None)` when it is gone. `keep_mode` carries the
+/// file's mode ([`carried_mode`]); otherwise it is packed 0600.
+fn add_file(tar: &mut Tar, from: &Path, name: &Path, keep_mode: bool) -> Result<Option<u64>> {
     let f = match File::open(from) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -160,12 +167,16 @@ fn add_file(tar: &mut Tar, from: &Path, name: &Path) -> Result<Option<u64>> {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
-    // Only the owner's execute bit is carried (a script stays runnable).
-    let exec = {
+    // An ignored file's mode is carried (less group/other write): a script stays runnable, a
+    // shared doc stays readable and a private file stays private. The conversation and the
+    // bundle are always 0600.
+    let mode = if keep_mode {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o100 != 0
+        meta.permissions().mode()
+    } else {
+        0o600
     };
-    let mut h = header(meta.len(), mtime, exec);
+    let mut h = header(meta.len(), mtime, mode);
     tar.append_data(
         &mut h,
         name,
@@ -232,12 +243,12 @@ fn write_capped(
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let mut h = header(json.len() as u64, now, false);
+        let mut h = header(json.len() as u64, now, 0o600);
         tar.append_data(&mut h, "manifest.json", json.as_slice())
             .context("packing the manifest")?;
 
         if let Some(b) = bundle {
-            let n = add_file(&mut tar, b, Path::new("code.bundle"))?
+            let n = add_file(&mut tar, b, Path::new("code.bundle"), false)?
                 .context("the code bundle is missing")?;
             *parts.entry("code bundle").or_default() += n;
         }
@@ -247,7 +258,12 @@ fn write_capped(
                 if !clean_rel(rel) {
                     bail!("an ignored file's path is not inside the checkout");
                 }
-                let n = add_file(&mut tar, &top.join(rel), &Path::new("ignored").join(rel))?;
+                let n = add_file(
+                    &mut tar,
+                    &top.join(rel),
+                    &Path::new("ignored").join(rel),
+                    true,
+                )?;
                 *parts.entry("ignored files").or_default() += n.unwrap_or(0);
             }
         }
@@ -255,7 +271,7 @@ fn write_capped(
             if !clean_rel(name) {
                 bail!("a conversation file's name is not relative");
             }
-            let n = add_file(&mut tar, from, &Path::new("conversation").join(name))?;
+            let n = add_file(&mut tar, from, &Path::new("conversation").join(name), false)?;
             *parts.entry(conversation_part(name)).or_default() += n.unwrap_or(0);
         }
 
@@ -350,9 +366,11 @@ fn read_capped(pack: &Path, into: &Path, max: u64) -> Result<Manifest> {
         if n > left {
             bail!("the pack unpacks to more than {}", mib(max));
         }
-        if entry.header().mode().is_ok_and(|m| m & 0o100 != 0) {
+        // An older pack says 0600 or 0700; a newer one the file's own mode.
+        let mode = carried_mode(entry.header().mode().unwrap_or(0o600));
+        if mode != 0o600 {
             use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(std::fs::Permissions::from_mode(0o700))
+            f.set_permissions(std::fs::Permissions::from_mode(mode))
                 .context("unpacking")?;
         }
         left -= n;
@@ -496,16 +514,23 @@ mod tests {
         let top = tmp.path().join("top");
         put(&top.join(".env"), b"KEY=placeholder\n");
         put(&top.join("docs/plans/p.md"), b"#!/bin/sh\n");
-        std::fs::set_permissions(
-            top.join("docs/plans/p.md"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        put(&top.join("docs/notes.md"), b"notes\n");
+        put(&top.join("docs/shared.md"), b"shared\n");
+        for (rel, m) in [
+            (".env", 0o600),
+            ("docs/plans/p.md", 0o755),
+            ("docs/notes.md", 0o644),
+            ("docs/shared.md", 0o666),
+        ] {
+            std::fs::set_permissions(top.join(rel), std::fs::Permissions::from_mode(m)).unwrap();
+        }
         let transcript = tmp.path().join("t.jsonl");
         put(&transcript, b"{}\n");
         let conv = vec![(transcript, PathBuf::from(format!("projects/{SID}.jsonl")))];
         let out = tmp.path().join("pack.tar.zst");
         let mut m = manifest();
+        m.ignored.push(PathBuf::from("docs/notes.md"));
+        m.ignored.push(PathBuf::from("docs/shared.md"));
         m.extra.pinned = true;
         m.extra.color = Some("green".into());
         m.extra.stashes = 2;
@@ -515,9 +540,11 @@ mod tests {
         let into = tmp.path().join("unpacked");
         let got = read(&out, &into).unwrap();
         assert_eq!(got, m, "the later fields round-trip");
-        // Owner-execute carried as 0700; everything else 0600.
-        assert_eq!(mode(&into.join("ignored/docs/plans/p.md")), 0o700);
+        // The file's own mode is carried, less group/other write.
+        assert_eq!(mode(&into.join("ignored/docs/plans/p.md")), 0o755);
         assert_eq!(mode(&into.join("ignored/.env")), 0o600);
+        assert_eq!(mode(&into.join("ignored/docs/notes.md")), 0o644);
+        assert_eq!(mode(&into.join("ignored/docs/shared.md")), 0o644);
         // An older manifest (without them) still reads.
         let mut v: serde_json::Value = serde_json::to_value(manifest()).unwrap();
         v.as_object_mut().unwrap().remove("pinned");
@@ -574,7 +601,7 @@ mod tests {
         let json = serde_json::to_vec(&m).unwrap();
         let enc = zstd::Encoder::new(File::create(&out).unwrap(), 3).unwrap();
         let mut b = tar::Builder::new(enc);
-        let mut h = header(json.len() as u64, 0, false);
+        let mut h = header(json.len() as u64, 0, 0o600);
         b.append_data(&mut h, "manifest.json", json.as_slice())
             .unwrap();
         b.into_inner().unwrap().finish().unwrap();

@@ -13,6 +13,7 @@
 pub mod conversation;
 pub mod crons;
 pub mod git;
+pub mod home;
 pub mod ignored;
 pub mod pack;
 pub mod record;

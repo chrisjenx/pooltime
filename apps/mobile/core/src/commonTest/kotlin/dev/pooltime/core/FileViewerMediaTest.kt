@@ -1,5 +1,8 @@
 package dev.pooltime.core
 
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.advanceTimeBy
 import dev.pooltime.core.media.MediaCache
 import dev.pooltime.core.media.MediaFiles
 import dev.pooltime.core.media.TooLarge
@@ -176,6 +179,30 @@ class FileViewerMediaTest {
         val store = CredentialStore(MemoryStore()).apply { save(creds) }
         val conn = ConnectionRepository(store) { s, _, t -> FleetApi(engine, s, t) }
         return FileViewerViewModel("build-box", path, conn, "", media, settings)
+    }
+
+    @Test
+    fun aFileThatNeverComesEndsInAnErrorWithRetry() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        var asked = 0
+        val engine = testEngine(testScheduler) { _ ->
+            asked++
+            kotlinx.coroutines.awaitCancellation()
+        }
+        val store = CredentialStore(MemoryStore()).apply { save(creds) }
+        val conn = ConnectionRepository(store) { s, _, t -> FleetApi(engine, s, t) }
+        val vm = FileViewerViewModel("laptop", "/Users/me/Documents/a.png", conn, "s1", loadTimeout = 90.seconds)
+        runCurrent()
+        assertEquals(FileUi.Loading, vm.ui.value)
+        advanceTimeBy(91.seconds)
+        runCurrent()
+        val failed = assertIs<FileUi.Failed>(vm.ui.value, "not Loading for ever")
+        assertTrue(failed.message.contains("laptop"), failed.message)
+        // Try again asks again.
+        vm.load()
+        runCurrent()
+        assertEquals(2, asked)
+        assertEquals(FileUi.Loading, vm.ui.value)
     }
 
     @Test
