@@ -146,9 +146,14 @@ mid-move resumes or fails cleanly, never forgets the move.
        PRs) are not carried; step 1 lists them as a warning.
    - **Ongoing work:** the session's live schedules and loops, read with the existing
      `CronTracker` (transcript `CronCreate` / `CronDelete` rows) plus `inFlight` `session_cron`:
-     cron expression, prompt, recurring or one-off. Also its in-flight MCP tasks (server, task
-     id). pooltime has no way to create a cron in a session from outside, so step 8 has the
-     session re-create them and pooltime **verifies** it.
+     cron expression, prompt, recurring or one-off, creation time (the 30-day expiry is kept).
+     Also the project's own durable schedules (`.claude/scheduled_tasks.json` in the session's
+     folder).
+   - **In-flight commands:** what was running when the wind-down began, read from the
+     transcript: background shell commands (exact command line), `Monitor` watches and MCP task
+     calls (server, tool, arguments). They are listed in the resume note so the session can
+     start again the ones it still needs (for example the same `gh run watch 123`). Only the
+     session can own its shells and tasks, so pooltime lists them rather than starting them.
    - **Local files:** git-ignored files in the checkout that are local config, not build
      output. Included: files whose name starts with `.env` or contains `.local` (`.env.local`,
      `settings.local.json`, `local.properties`, `.claude/settings.local.json`). Each must be at
@@ -185,8 +190,23 @@ mid-move resumes or fails cleanly, never forgets the move.
    - Trust the new folder for the profile, as clone-on-dispatch does.
 8. **Resume: prepare, then commit** (target, server). Two phases, so the server's record is the
    single point where the move happens:
+   - **Schedules, way A (owner's pick):** before the session starts, pooltime writes every
+     carried schedule (session-only ones included) as a **durable** entry into the new
+     worktree's `.claude/scheduled_tasks.json`, so Claude Code re-arms them itself when it
+     starts there. No model is involved. The worktree is new, so no other session picks them up.
+     **Way B (fallback)**, used automatically if the spike shows A can't work (private format,
+     `--bg` not reading the file, or "session-only" when Claude Code can't tell which
+     organisation it is signed in to): the resume note asks the session to re-create the exact
+     list with `CronCreate`. Either way, pooltime then **verifies** each schedule is armed (via
+     `CronList`-visible state: `session_cron` in `state.json` or new `CronCreate` rows). If one
+     is missing, it re-sends the list once, then flags the session **"schedule not restored"**.
+     Rejected: pooltime owning schedules itself (an MCP tool plus a hook redirecting
+     `CronCreate`). It would fight Claude Code's own tools, which babysit, ship and `/loop` call
+     directly.
    - **Prepare** (target): resume the session as a background job onto the transcript, same
-     name and model, **idle**: no first message, no schedules, nothing it can act on. Check the
+     name and model, **idle**: no first message, nothing it can act on. With way A, the
+     schedules only become live at commit: they are written in the commit step, before **Go**,
+     not at prepare. Check the
      transcript is complete (same last message as the pack). Report **prepared**.
    - **Commit** (server): record the move as committed, durably. Only then tell the target to
      go on. Before commit, an abort is always safe (the target stops its idle copy and removes
@@ -194,9 +214,9 @@ mid-move resumes or fails cleanly, never forgets the move.
      ownership changes.
    - **Go** (target): send the first message: *"[pooltime] This session moved from laptop to
      mini-a. Your folder is now `<path>` (was `<old path>`). Branch `<b>`; all changes are
-     unstaged. Re-create these schedules exactly, with CronCreate: <cron, prompt, recurring>.
-     Background shells and servers from before the move are not running. Your handover was:
-     <handover>. Start again what you still need, and rebuild anything that needs build
+     unstaged. Your schedules are running again: <list> (way B: "Re-create these schedules
+     exactly, with CronCreate: <cron, prompt, recurring>"). These were running before the move
+     and are not now: <in-flight commands>. Your handover was: <handover>. Start again what you still need, and rebuild anything that needs build
      output."* Then verify that each schedule is armed again (new `CronCreate` rows or
      `session_cron` in `state.json`). Re-send the list once if one is missing. If it is still
      missing, flag the session **"schedule not restored"** in the view and app. That is never
@@ -214,8 +234,10 @@ mid-move resumes or fails cleanly, never forgets the move.
      schedule (`CronCreate` / `/loop`) comes back on resume.
    - The spike also checks that resume accepts a transcript whose rows carry the old machine's
      `cwd` under a different `projects/<folder>`; whether crons survive `claude stop` →
-     `claude respawn` on the source (the abort path relies on it); and whether a resume brings
-     crons back by itself (then step 8 must not re-create them, or they double).
+     `claude respawn` on the source (the abort path relies on it; if not, the abort path writes
+     them durable too); whether a resume brings crons back by itself (then step 8 must not
+     re-create them, or they double); and for way A, the `scheduled_tasks.json` format, whether
+     a `--bg` resume reads it, and that the entries survive Claude Code's own restart there.
    - The spike also checks that relinking (keeping the same id, or rewriting ids when Claude
      Code insists on a new one) causes no trouble in Claude Code itself, for example with
      `claude agents`, `respawn`, rewind or peer messaging. If no form of resume takes a copied
@@ -312,7 +334,7 @@ step 8 that it has everything and is running. Until then, any doubt resolves to 
 3. **Move v1:** GitHub repos (cloned on the target when missing), wind-down and handover,
    schedules re-created and verified, prepare/commit, persisted upload index.
 4. **Later, if needed:** a full-history bundle for repos the target can't clone; continuing MCP
-   tasks rather than restarting them; bulk moves; keeping the exact branch name when the target
+   tasks rather than restarting them (v1 lists the exact calls to restart); bulk moves; keeping the exact branch name when the target
    has it checked out.
 
 ## Testing
