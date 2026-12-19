@@ -55,6 +55,9 @@ struct Seen {
     since: Instant,
     baseline: bool,
     busy: bool,
+    /// Whether the turn running (or last run) was started by another session: latched when the
+    /// session goes busy, so a peer message landing mid-turn does not change whose turn it is.
+    peer_turn: bool,
     state: SessionState,
     at: Instant,
 }
@@ -93,11 +96,17 @@ impl Detector {
                 Some(b) if b.waiting && waiting => (b.since, b.baseline),
                 _ => (now, waiting && !known_machine),
             };
+            let busy = busy(s);
+            let peer_turn = match before {
+                Some(b) if b.busy && busy => b.peer_turn,
+                _ => s.info.turn_origin.as_deref() == Some("peer"),
+            };
             let seen = Seen {
                 waiting,
                 since,
                 baseline,
-                busy: busy(s),
+                busy,
+                peer_turn,
                 state: s.info.state,
                 at: now,
             };
@@ -121,8 +130,9 @@ impl Detector {
                 && !seen.busy
                 && before.is_some_and(|b| b.busy)
                 && !wakes_again(s)
-                // Sessions chatting would buzz the phone each exchange.
-                && s.info.turn_origin.as_deref() != Some("peer")
+                // Sessions chatting would buzz the phone each exchange; only a turn a peer
+                // started stays quiet.
+                && !before.is_some_and(|b| b.peer_turn)
             {
                 Some(PushEvent::Finished)
             } else {
@@ -354,6 +364,33 @@ mod tests {
             events(&d.next(&snap(vec![done]), now)),
             [("b", PushEvent::Finished)]
         );
+    }
+
+    #[test]
+    fn a_turn_keeps_the_origin_it_started_with() {
+        let with = |id: &str, state, origin: &str| {
+            let mut s = sess(id, state);
+            s.info.turn_origin = Some(origin.into());
+            s
+        };
+        let mut d = Detector::default();
+        let now = Instant::now();
+        // The owner starts a long turn; a peer message lands mid-turn.
+        d.next(&snap(vec![with("a", SessionState::Done, "human")]), now);
+        d.next(&snap(vec![with("a", SessionState::Working, "human")]), now);
+        d.next(&snap(vec![with("a", SessionState::Working, "peer")]), now);
+        assert_eq!(
+            events(&d.next(&snap(vec![with("a", SessionState::Done, "peer")]), now)),
+            [("a", PushEvent::Finished)],
+            "the owner's turn still finishes out loud"
+        );
+        // A peer starts a turn; the owner types into it mid-turn.
+        d.next(&snap(vec![with("b", SessionState::Done, "human")]), now);
+        d.next(&snap(vec![with("b", SessionState::Working, "peer")]), now);
+        d.next(&snap(vec![with("b", SessionState::Working, "human")]), now);
+        assert!(d
+            .next(&snap(vec![with("b", SessionState::Done, "human")]), now)
+            .is_empty());
     }
 
     #[test]

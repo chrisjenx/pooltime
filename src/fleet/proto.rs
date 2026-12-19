@@ -508,8 +508,9 @@ pub struct SessionInfo {
     /// Loopback ports the session's processes listen on (agents with [`capability::TUNNEL`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<PortInfo>,
-    /// Who started the session's current turn: `peer` (a message from another machine's
-    /// session) or `human`. `None` from older agents, and when unknown.
+    /// Who sent the session's newest prompt: `peer` (a message from another machine's session)
+    /// or `human`. The push watcher latches it when a turn starts, so a message landing mid-turn
+    /// does not change who started it. `None` from older agents, and when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_origin: Option<String>,
     /// The session's Claude Code process, when running: the agent matches listeners against
