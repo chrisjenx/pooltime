@@ -46,13 +46,7 @@ pub fn served_file(cfg: &AgentConfig, path: &str, home: Option<&Path>) -> Result
             "not shared: {path} is a credentials or settings file"
         ));
     }
-    let mut roots = files::repo_roots(cfg);
-    roots.extend(
-        cfg.actions
-            .fetch_roots
-            .iter()
-            .map(|r| files::expand_tilde(r, home)),
-    );
+    let roots = served_roots(cfg, home);
     if !files::covered(&files::resolved(&roots), &real, home) {
         return Err(format!(
             "not shared: {path} is not in a repo, repo root or [actions] fetch_roots folder on this machine"
@@ -65,11 +59,26 @@ pub fn served_file(cfg: &AgentConfig, path: &str, home: Option<&Path>) -> Result
     if meta.len() > ACTION_FILE_MAX {
         return Err(format!(
             "too big: {path} is {} MiB; the limit is {} MiB",
-            meta.len() >> 20,
+            meta.len().div_ceil(1 << 20),
             ACTION_FILE_MAX >> 20
         ));
     }
     Ok(real)
+}
+
+/// The folders a fetch may read from: the repos and repo roots plus `[actions] fetch_roots`
+/// (`~` meaning `home`). A root that isn't absolute (`.`, `Documents`, or `~/x` with no home)
+/// would mean the agent's working folder: ignored.
+fn served_roots(cfg: &AgentConfig, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = files::repo_roots(cfg);
+    roots.extend(
+        cfg.actions
+            .fetch_roots
+            .iter()
+            .map(|r| files::expand_tilde(r, home)),
+    );
+    roots.retain(|r| r.is_absolute());
+    roots
 }
 
 /// Whether `p` is in a `.claude*` folder, or in a never-shared hidden folder directly in home
@@ -129,7 +138,20 @@ pub fn destination(
             "{to} is not in one of this session's folders; fetched files only go into those"
         ));
     }
-    Ok((real.join(FETCHED_DIR), name))
+    // The folder may already be there (a repo can even commit one): only a plain folder is
+    // written into, never a link to somewhere else.
+    let fetched = real.join(FETCHED_DIR);
+    match std::fs::symlink_metadata(&fetched) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "not allowed: {to}/{FETCHED_DIR} is not a plain folder; fetched files only go into a real folder"
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("can't check {to}/{FETCHED_DIR}: {e}")),
+    }
+    Ok((fetched, name))
 }
 
 /// `name` as a plain file name: its last path component, no control characters, no leading dots.
@@ -255,6 +277,39 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_fetch_root_is_ignored() {
+        let mut s = setup();
+        // The tests run in the crate's folder: a `.` or `src` root would serve it.
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        s.cfg.actions.fetch_roots = vec![".".into(), "src".into(), "~/Documents".into()];
+        for home in [Some(s.home.as_path()), None] {
+            let err = served_file(&s.cfg, manifest, home).unwrap_err();
+            assert!(err.starts_with("not shared:"), "{err}");
+        }
+        // With no home, `~/Documents` stays relative and serves nothing either.
+        let q = write(&s.home.join("Documents/spec.pdf"), "pdf");
+        assert!(served_file(&s.cfg, &q, None).is_err());
+        // A relative repo root is ignored the same way.
+        s.cfg.repo_roots = vec![".".into()];
+        assert!(served_file(&s.cfg, manifest, None).is_err());
+        // Which roots count, checked directly (the folder these tests run in may itself be
+        // refused for other reasons).
+        s.cfg.repo_roots = vec![
+            s.home.join("git").to_string_lossy().into_owned(),
+            "rel".into(),
+        ];
+        s.cfg.actions.fetch_roots = vec![".".into(), "Documents".into(), "~/Docs".into()];
+        let with_home = served_roots(&s.cfg, Some(&s.home));
+        assert!(with_home.iter().all(|r| r.is_absolute()), "{with_home:?}");
+        assert!(
+            with_home.contains(&s.home.join("git")) && with_home.contains(&s.home.join("Docs"))
+        );
+        let no_home = served_roots(&s.cfg, None);
+        assert!(no_home.iter().all(|r| r.is_absolute()), "{no_home:?}");
+        assert!(no_home.contains(&s.home.join("git")) && !no_home.contains(&s.home.join("Docs")));
+    }
+
+    #[test]
     fn a_file_over_25_mib_is_too_big() {
         let s = setup();
         let p = s.home.join("git/app/big.bin");
@@ -264,6 +319,7 @@ mod tests {
         f.set_len(ACTION_FILE_MAX + 1).unwrap();
         let err = fetch(&s, &p.to_string_lossy()).unwrap_err();
         assert!(err.starts_with("too big:"), "{err}");
+        assert!(err.contains("is 26 MiB; the limit is 25 MiB"), "{err}");
     }
 
     /// The `fetch = false` check is in `served_file` itself, so a handler can't skip it.
@@ -291,13 +347,26 @@ mod tests {
         let s = setup();
         let place = s.home.join("git/app");
         let to = folder(&s, "git/app/docs");
-        let (dir, name) = destination(&to, &[place.clone()], "a/b.txt", Some(&s.home)).unwrap();
+        let (dir, name) =
+            destination(&to, std::slice::from_ref(&place), "a/b.txt", Some(&s.home)).unwrap();
         assert_eq!(dir, place.join("docs").join(FETCHED_DIR));
         assert_eq!(name, "b.txt");
         // The place itself, and `~` for home.
-        let (dir, _) = destination(&place.to_string_lossy(), &[place.clone()], "x", None).unwrap();
+        let (dir, _) = destination(
+            &place.to_string_lossy(),
+            std::slice::from_ref(&place),
+            "x",
+            None,
+        )
+        .unwrap();
         assert_eq!(dir, place.join(FETCHED_DIR));
-        let (dir, _) = destination("~/git/app", &[place.clone()], "x", Some(&s.home)).unwrap();
+        let (dir, _) = destination(
+            "~/git/app",
+            std::slice::from_ref(&place),
+            "x",
+            Some(&s.home),
+        )
+        .unwrap();
         assert_eq!(dir, place.join(FETCHED_DIR));
     }
 
@@ -342,6 +411,54 @@ mod tests {
                 .unwrap_err()
                 .contains("name")
         );
+    }
+
+    #[test]
+    fn a_fetched_folder_that_is_a_link_or_file_is_refused() {
+        let s = setup();
+        let place = s.home.join("git/app");
+        let places = [place.clone()];
+        let to = place.to_string_lossy().into_owned();
+        // A real folder already there is fine.
+        let fetched = place.join(FETCHED_DIR);
+        std::fs::create_dir(&fetched).unwrap();
+        assert!(destination(&to, &places, "f.txt", Some(&s.home)).is_ok());
+        // A link (a repo can commit one) to the hooks, or a dangling one, is not.
+        std::fs::remove_dir(&fetched).unwrap();
+        folder(&s, "git/app/.git/hooks");
+        for target in [place.join(".git/hooks"), place.join("nowhere")] {
+            std::os::unix::fs::symlink(&target, &fetched).unwrap();
+            let err = destination(&to, &places, "f.txt", Some(&s.home)).unwrap_err();
+            assert!(
+                err.starts_with("not allowed:") && err.contains("plain folder"),
+                "{err}"
+            );
+            std::fs::remove_file(&fetched).unwrap();
+        }
+        // A file in its place is refused too.
+        std::fs::write(&fetched, "x").unwrap();
+        let err = destination(&to, &places, "f.txt", Some(&s.home)).unwrap_err();
+        assert!(err.starts_with("not allowed:"), "{err}");
+    }
+
+    #[test]
+    fn upper_case_variants_are_refused_too() {
+        let mut s = setup();
+        let place = s.home.join("git/app");
+        let places = [place.clone()];
+        for rel in ["git/app/.Claude/commands", "git/app/.GIT/hooks"] {
+            let to = folder(&s, rel);
+            let err = destination(&to, &places, "f.txt", Some(&s.home)).unwrap_err();
+            assert!(err.contains("never go there"), "{rel}: {err}");
+        }
+        for name in [".ENV", ".Claude/settings.json", ".SSH/id_x"] {
+            let p = write(&place.join(name), "secret");
+            let err = fetch(&s, &p).unwrap_err();
+            assert!(err.starts_with("not shared:"), "{name}: {err}");
+        }
+        s.cfg.actions.fetch_roots = vec!["~/.CONFIG/tool".into()];
+        let p = write(&s.home.join(".config/tool/a.toml"), "a");
+        assert!(fetch(&s, &p).unwrap_err().starts_with("not shared:"));
     }
 
     #[test]
