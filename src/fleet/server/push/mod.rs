@@ -853,19 +853,17 @@ pub async fn held(state: &FleetState, session_id: &str, name: &str) {
     );
 }
 
-/// A move ended: "Moved to <machine>" once the target runs the session, else "Move failed".
-/// Through the same sender as every push (its backoff, not its per-event limits: moves are
-/// rare and asked for). The body is the session's name (when `include_names`), never its text.
-pub async fn moved(state: &FleetState, rec: &super::moves::MoveRecord) {
+/// The longest error a "Move stuck" push carries, in characters.
+const STUCK_ERROR_MAX: usize = 160;
+
+/// The push for move `rec` as its record stands ([`moved`]).
+pub fn move_notice(rec: &super::moves::MoveRecord, include_names: bool) -> Notice {
     use crate::fleet::proto::MoveStep;
-    let Some(sender) = state.push.sender.as_ref() else {
-        return;
-    };
     let ok = matches!(
         rec.state,
         MoveStep::Running | MoveStep::CleaningUp | MoveStep::Done
     );
-    let name = if state.push.cfg.include_names && !rec.name.trim().is_empty() {
+    let name = if include_names && !rec.name.trim().is_empty() {
         let mut n: String = rec.name.chars().take(NAME_MAX).collect();
         if rec.name.chars().count() > NAME_MAX {
             n.pop();
@@ -875,23 +873,51 @@ pub async fn moved(state: &FleetState, rec: &super::moves::MoveRecord) {
     } else {
         "A session".to_owned()
     };
-    let notice = if ok {
-        Notice {
+    if ok {
+        return Notice {
             title: format!("Moved to {}", rec.to),
             body: name,
             event: "moved".into(),
             category: Category::Finished,
             session: Some(rec.session_id.clone()),
+        };
+    }
+    if let (true, false, Some(e)) = (rec.committed(), rec.target_done, rec.error.as_deref()) {
+        let mut e: String = e.chars().take(STUCK_ERROR_MAX).collect();
+        if rec
+            .error
+            .as_deref()
+            .is_some_and(|x| x.chars().count() > STUCK_ERROR_MAX)
+        {
+            e.pop();
+            e.push('…');
         }
-    } else {
-        Notice {
-            title: "Move failed".into(),
-            body: format!("{name} stays on {}", rec.from),
-            event: "move_failed".into(),
+        return Notice {
+            title: "Move stuck".into(),
+            body: format!("could not start on {}: {e}", rec.to),
+            event: "move_stuck".into(),
             category: Category::System,
             session: Some(rec.session_id.clone()),
-        }
+        };
+    }
+    Notice {
+        title: "Move failed".into(),
+        body: format!("{name} stays on {}", rec.from),
+        event: "move_failed".into(),
+        category: Category::System,
+        session: Some(rec.session_id.clone()),
+    }
+}
+
+/// A move ended: "Moved to <machine>" once the target runs the session, "Move stuck" while its
+/// start on the target keeps failing after the commit, else "Move failed".
+/// Through the same sender as every push (its backoff, not its per-event limits: moves are
+/// rare and asked for). The body is the session's name (when `include_names`), never its text.
+pub async fn moved(state: &FleetState, rec: &super::moves::MoveRecord) {
+    let Some(sender) = state.push.sender.as_ref() else {
+        return;
     };
+    let notice = move_notice(rec, state.push.cfg.include_names);
     let devices = match state.auth.push_tokens(None) {
         Ok(d) => d,
         Err(e) => {
