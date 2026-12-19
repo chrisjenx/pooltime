@@ -11,7 +11,7 @@ on every machine in one place.**
   and points your Claude Code profiles at the pool (and restores them when you disconnect).
 - **Fleet mode** (preview). Run Claude Code sessions on several Macs and Linux machines and see
   them all in one terminal, the way `claude agents` shows one machine: start, open, reply to, pin
-  and stop any of them from anywhere.
+  and stop any of them from anywhere, or move a running one to another machine with its work.
 - **Phone app** (preview, Android and iOS). Your fleet's sessions, live, with their transcripts,
   questions you answer with a tap, and chat through your pool.
 - **Plugins** (preview). Integrations as plugins in any language. Built in: **Claude Jobs**, which
