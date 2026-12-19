@@ -687,6 +687,9 @@ pub mod server_capability {
     pub const CONFIG_SYNC: &str = "config_sync";
     /// Brokers MCP servers' sign-ins (`/fleet/v1/mcp/{profile}/{name}`, `/fleet/v1/mcp-broker`).
     pub const MCP_BROKER: &str = "mcp_broker";
+    /// Relays attach streams (`/fleet/v1/attach`): a view opens a session on a machine
+    /// reporting `attach` through the server only when the server lists this too.
+    pub const ATTACH: &str = "attach";
 }
 
 /// One file of a profile's config bundle as the server holds it (`GET /fleet/v1/sync/{profile}`).

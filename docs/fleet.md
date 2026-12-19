@@ -576,7 +576,8 @@ server relays the terminal between the two (one small frame per keystroke, no ba
 names only the session; the agent picks the command, profile and folder from its own state, and
 nothing the view sends reaches a shell. `[attach] enabled = false` in the machine's `agent.toml`
 turns it off there (the machine stops reporting `attach` and the view then uses ssh if it has a
-target, else cannot open sessions on it). A machine on an older pooltime is opened over
+target, else cannot open sessions on it). A machine on an older pooltime, or any machine behind a
+fleet server older than the relay (it doesn't list `attach` in its capabilities), is opened over
 `ssh -t <ssh target>` as before, so `--ssh` is only needed for those machines and for
 `pooltime fleet onboard`.
 
@@ -2549,7 +2550,8 @@ machine's report as before.
 - **Bind address.** The server binds 127.0.0.1 unless you pass `--bind`. Prefer a private network
   or overlay (Tailscale, WireGuard) over the open internet. [Remote access](remote-access.md)
   covers Tailscale and reverse proxies step by step.
-- **Opening sessions** goes through the fleet server for machines reporting `attach`: it carries the
+- **Opening sessions** goes through the fleet server for machines reporting `attach` (when the
+  server relays it too): it carries the
   terminal bytes between the view and the agent without logging them (only open and close, view,
   machine and byte counts). A joined view can then drive `claude attach` on any such machine (`!`
   commands and permission prompts included) as the agent's user, as ssh gave; `[attach] enabled =
@@ -2558,7 +2560,8 @@ machine's report as before.
   machine reports, with your keys: only join machines you trust. A target that isn't a plain `[user@]host` is refused, and so
   is a Claude Code command that isn't plain words (letters, digits and `_./=@:+%,-`, the first not
   starting with `-`); each word is quoted for the remote shell. Only the view's own `agent.toml`
-  makes a machine local: a machine reporting the view's host name is still opened over ssh.
+  makes a machine local: a machine reporting the view's host name is still opened remotely, through
+  the server when it reports `attach` and the server relays it, else over ssh.
   PR links open only when they are plain `http(s)://` URLs.
 - **Assistant text on the server.** With the assistant on (`[fleet.assistant] enabled`), the server
   stores text derived from sessions at level `watch` and above: the question a session is stuck on,

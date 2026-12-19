@@ -1042,6 +1042,7 @@ fn warm_machines(app: &App) {
     let exe = std::env::current_exe().ok();
     let mux = relay::ssh_mux_opts();
     let plan = warm_plan(
+        &app.snap.server_capabilities,
         &app.snap.machines,
         app.local_machine(),
         exe.as_deref(),
@@ -1062,10 +1063,12 @@ struct WarmPlan {
 }
 
 /// [`warm_machines`]' plan for `machines`, this one (`here`) aside: an attach spare for each
-/// online machine reporting `attach` (with `exe`, the helper, known); else its ssh target
+/// online machine reporting `attach` behind a `server` that relays it (with `exe`, the
+/// helper, known); else its ssh target
 /// warmed, with an ssh spare when there are shared connections (`mux` not empty) and its
 /// Claude Code command is plain.
 fn warm_plan(
+    server: &[String],
     machines: &[MachineInfo],
     here: Option<&str>,
     exe: Option<&Path>,
@@ -1079,7 +1082,7 @@ fn warm_plan(
         if !m.online || here == Some(m.name.as_str()) {
             continue;
         }
-        if let Some(exe) = exe.filter(|_| has_attach(m)) {
+        if let Some(exe) = exe.filter(|_| has_attach(server, m)) {
             plan.wants.push(relay::attach_spare_want(exe, &m.name));
             continue;
         }
@@ -1097,16 +1100,20 @@ fn warm_plan(
     plan
 }
 
-/// Whether `m` opens sessions through the fleet server ([`relay::attach_argv`]).
-fn has_attach(m: &MachineInfo) -> bool {
-    m.capabilities
-        .iter()
-        .any(|c| c == crate::fleet::proto::capability::ATTACH)
+/// Whether `m` opens sessions through the fleet server ([`relay::attach_argv`]): it reports
+/// `attach` and the server (its `server` capabilities) relays attach streams. An older server
+/// has no relay, so its machines are opened over ssh.
+fn has_attach(server: &[String], m: &MachineInfo) -> bool {
+    use crate::fleet::proto::{capability, server_capability};
+    server.iter().any(|c| c == server_capability::ATTACH)
+        && m.capabilities.iter().any(|c| c == capability::ATTACH)
 }
 
 /// What opens `s` on `m`: `claude attach` here (`local`), else the helper `exe` through the
-/// fleet server when `m` reports `attach`, else ssh (older agents). Err says why it can't.
+/// fleet server when `m` reports `attach` and the `server` relays it, else ssh (older agents
+/// and servers). Err says why it can't.
 fn remote_launch(
+    server: &[String],
     m: &MachineInfo,
     s: &FleetSession,
     local: bool,
@@ -1121,7 +1128,7 @@ fn remote_launch(
     if local {
         return relay::local_argv(claude, &s.info.job_id).ok_or(NOT_PLAIN);
     }
-    if has_attach(m) {
+    if has_attach(server, m) {
         if !crate::fleet::attach::frame::plain_session_id(&s.info.session_id) {
             return Err("its session id is not plain");
         }
@@ -1161,12 +1168,13 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         return Ok(());
     };
     let claude = attach_claude(s, m);
+    let server = app.snap.server_capabilities.clone();
     let local = app.local_machine() == Some(m.name.as_str());
     // The helper is this binary; when it can't be found, this open goes over ssh instead.
     let exe = std::env::current_exe();
     let ssh_only;
     let m = match &exe {
-        Err(e) if !local && has_attach(m) => {
+        Err(e) if !local && has_attach(&server, m) => {
             relay::debug_log(&format!("no path to this binary ({e}); opening over ssh"));
             ssh_only = MachineInfo {
                 capabilities: Vec::new(),
@@ -1176,7 +1184,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         }
         _ => m,
     };
-    let attach = !local && has_attach(m);
+    let attach = !local && has_attach(&server, m);
     let links = app
         .links
         .as_ref()
@@ -1187,7 +1195,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         s.info.job_id, m.name
     ));
     let exe = exe.unwrap_or_default();
-    let argv = remote_launch(m, s, local, &exe);
+    let argv = remote_launch(&server, m, s, local, &exe);
     let online = m.online;
     let argv = match argv {
         Ok(argv) => argv,

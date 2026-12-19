@@ -192,6 +192,7 @@ impl Registry {
                 server_capability::PROFILES,
                 server_capability::TUNNEL,
                 server_capability::WEIGHTS,
+                server_capability::ATTACH,
             ]
             .map(String::from)
             .to_vec(),
@@ -878,11 +879,14 @@ mod tests {
         let t0 = Instant::now();
         let r = Registry::new(Duration::from_secs(15));
         let snap = r.snapshot(t0);
-        assert_eq!(snap.server_capabilities, ["profiles", "tunnel", "weights"]);
+        assert_eq!(
+            snap.server_capabilities,
+            ["profiles", "tunnel", "weights", "attach"]
+        );
         let v = serde_json::to_value(&snap).unwrap();
         assert_eq!(
             v["server_capabilities"],
-            serde_json::json!(["profiles", "tunnel", "weights"])
+            serde_json::json!(["profiles", "tunnel", "weights", "attach"])
         );
         // An older server's snapshot has none: views offer no profile choice through it.
         let old: Snapshot =

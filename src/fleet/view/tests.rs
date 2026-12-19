@@ -1094,6 +1094,8 @@ fn remote_launch_prefers_attach_then_ssh() {
     let mut s = sess("mini-1", "job-1", SessionState::Done, 60, "");
     s.info.session_id = "s-1".into();
     s.info.cwd = "/Users/me/app".into();
+    let server = [server_capability::ATTACH.to_string()];
+    let older_server: [String; 0] = [];
     // The machine reports `attach`: through the fleet server, ssh target or not.
     let attach: Vec<String> = [
         "/Users/me/bin/pooltime",
@@ -1104,14 +1106,20 @@ fn remote_launch_prefers_attach_then_ssh() {
     ]
     .map(String::from)
     .to_vec();
-    assert_eq!(super::remote_launch(&m, &s, false, exe), Ok(attach.clone()));
+    assert_eq!(
+        super::remote_launch(&server, &m, &s, false, exe),
+        Ok(attach.clone())
+    );
     let mut no_ssh = m.clone();
     no_ssh.ssh = None;
-    assert_eq!(super::remote_launch(&no_ssh, &s, false, exe), Ok(attach));
+    assert_eq!(
+        super::remote_launch(&server, &no_ssh, &s, false, exe),
+        Ok(attach)
+    );
     // A session id that is not plain never reaches the helper's command line.
     let mut odd = s.clone();
     odd.info.session_id = "s 1".into();
-    assert!(super::remote_launch(&m, &odd, false, exe).is_err());
+    assert!(super::remote_launch(&server, &m, &odd, false, exe).is_err());
     // An older agent: ssh, as before.
     m.capabilities.clear();
     let ssh = relay::ssh_argv(
@@ -1122,23 +1130,33 @@ fn remote_launch_prefers_attach_then_ssh() {
         "job-1",
     )
     .unwrap();
-    assert_eq!(super::remote_launch(&m, &s, false, exe), Ok(ssh));
+    assert_eq!(
+        super::remote_launch(&server, &m, &s, false, exe),
+        Ok(ssh.clone())
+    );
+    // A newer agent behind an older fleet server (no attach relay there): ssh, as before.
+    m.capabilities = vec![capability::ATTACH.into()];
+    assert_eq!(
+        super::remote_launch(&older_server, &m, &s, false, exe),
+        Ok(ssh)
+    );
+    m.capabilities.clear();
     // Neither: the status says what to do.
     m.ssh = None;
     assert_eq!(
-        super::remote_launch(&m, &s, false, exe),
+        super::remote_launch(&server, &m, &s, false, exe),
         Err("it reports no ssh target (pooltime agent set --ssh)")
     );
     // This machine's own session: run here, whatever it reports.
     m.capabilities = vec![capability::ATTACH.into()];
     assert_eq!(
-        super::remote_launch(&m, &s, true, exe),
+        super::remote_launch(&server, &m, &s, true, exe),
         Ok(relay::local_argv("claude", "job-1").unwrap())
     );
     // A job id that is not plain is refused before anything else.
     s.info.job_id = "-x".into();
     assert_eq!(
-        super::remote_launch(&m, &s, false, exe),
+        super::remote_launch(&server, &m, &s, false, exe),
         Err("its job id is not plain")
     );
 }
@@ -1157,16 +1175,22 @@ fn only_ssh_machines_are_warmed_and_closed_after_sleep() {
     let offline = machine("mini-4", "mini-4", false);
     let here = machine("laptop", "laptop", true);
     let machines = [attach, ssh, odd, offline, here];
-    let plan = super::warm_plan(&machines, Some("laptop"), Some(exe), &mux);
+    let server = [server_capability::ATTACH.to_string()];
+    let plan = super::warm_plan(&server, &machines, Some("laptop"), Some(exe), &mux);
     assert_eq!(plan.ssh, ["x@mini-2", "x@mini-3"]);
     let keys: Vec<&str> = plan.wants.iter().map(|w| w.key.as_str()).collect();
     assert_eq!(keys, ["attach\nmini-1", "x@mini-2\nclaude"]);
     // No shared connections: no ssh spares, the attach one still.
-    let plan = super::warm_plan(&machines, Some("laptop"), Some(exe), &[]);
+    let plan = super::warm_plan(&server, &machines, Some("laptop"), Some(exe), &[]);
     assert_eq!(plan.wants.len(), 1);
     // No path to the helper: the attach machine is warmed over ssh instead.
-    let plan = super::warm_plan(&machines, Some("laptop"), None, &mux);
+    let plan = super::warm_plan(&server, &machines, Some("laptop"), None, &mux);
     assert_eq!(plan.ssh, ["x@mini-1", "x@mini-2", "x@mini-3"]);
+    // An older fleet server (no attach relay): the attach machine is warmed over ssh too.
+    let plan = super::warm_plan(&[], &machines, Some("laptop"), Some(exe), &mux);
+    assert_eq!(plan.ssh, ["x@mini-1", "x@mini-2", "x@mini-3"]);
+    let keys: Vec<&str> = plan.wants.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(keys, ["x@mini-1\nclaude", "x@mini-2\nclaude"]);
 }
 
 #[test]
