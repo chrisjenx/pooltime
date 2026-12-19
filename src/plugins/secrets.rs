@@ -64,7 +64,7 @@ fn keychain(service: &str, account: &str) -> anyhow::Result<Secret> {
     if !cfg!(target_os = "macos") {
         bail!("Keychain secrets need macOS; use `{{ file = \"…\" }}` here");
     }
-    keychain_lookup(service, account)?
+    keychain_lookup(std::path::Path::new("security"), service, account)?
         .with_context(|| format!("no Keychain item for service {service:?}, account {account:?}"))
 }
 
@@ -72,16 +72,19 @@ fn keychain(service: &str, account: &str) -> anyhow::Result<Secret> {
 const SECURITY_NOT_FOUND: i32 = 44;
 
 /// The Keychain item `service`/`account`, `None` when there is none (macOS only: runs `security`,
-/// giving up after a while).
-pub(crate) fn keychain_lookup(service: &str, account: &str) -> anyhow::Result<Option<Secret>> {
+/// the program at `program`, giving up after a while).
+pub(crate) fn keychain_lookup(
+    program: &std::path::Path,
+    service: &str,
+    account: &str,
+) -> anyhow::Result<Option<Secret>> {
     let argv = keychain_argv(service, account);
-    let mut child = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(&argv[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("run `security`")?;
+        .stderr(std::process::Stdio::null());
+    let mut child = crate::util::spawn_retrying(&mut cmd).context("run `security`")?;
     // A locked Keychain can wait on a dialog nobody answers (a daemon has no screen).
     let status = crate::util::wait_with_deadline(
         &mut child,

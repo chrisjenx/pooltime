@@ -25,14 +25,15 @@ pub const INSTALL_HINT: &str =
 /// What to do when the login doesn't work.
 const SETUP_AGAIN: &str = "run pooltime secrets setup";
 
-/// The variables pooltime gives `bw`, never inherited from this process.
-const BW_VARS: [&str; 5] = [
-    "BW_CLIENTID",
-    "BW_CLIENTSECRET",
-    PASSWORD_ENV,
-    "BW_SESSION",
-    "BITWARDENCLI_APPDATA_DIR",
-];
+/// The variables of this process that `bw` must not inherit: every `BW_*` (some change what it
+/// prints: `BW_RESPONSE`, `BW_RAW`, `BW_QUIET`, …) and the ones pooltime sets itself.
+fn inherited_bw_vars(vars: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    vars.filter(|k| {
+        let k = k.to_string_lossy();
+        k.starts_with("BW_") || k == PASSWORD_ENV || k == "BITWARDENCLI_APPDATA_DIR"
+    })
+    .collect()
+}
 
 /// How long one `bw` step may take (a sync of a big vault on a slow link).
 const STEP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -135,7 +136,7 @@ impl BwSource {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for v in BW_VARS {
+        for v in inherited_bw_vars(std::env::vars_os().map(|(k, _)| k)) {
             cmd.env_remove(v);
         }
         cmd.env("BITWARDENCLI_APPDATA_DIR", &self.dir)
@@ -191,6 +192,8 @@ impl BwSource {
         .iter()
         .map(|s| s.expose())
         .collect();
+        // The API key's id is `user.<uuid>`: bw may say the uuid alone.
+        known.extend(self.creds.client_id.expose().strip_prefix("user."));
         known.extend(env.iter().map(|(_, v)| v.expose()));
         let detail = clean(&out.stderr, &known);
         let step = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
@@ -645,7 +648,7 @@ esac
         let s = Stub::new();
         s.put(
             "fail-login",
-            "client_id user.CLIENT-ID-FAKE / CLIENT-SECRET-FAKE refused for <fleet@example.com>",
+            "client_id user.CLIENT-ID-FAKE (CLIENT-ID-FAKE) / CLIENT-SECRET-FAKE refused for <fleet@example.com>",
         );
         let e = format!("{:#}", s.source().collections().unwrap_err());
         assert!(e.contains("run pooltime secrets setup"), "{e}");
@@ -698,6 +701,32 @@ esac
         );
         let l = s.log();
         assert!(l.last().unwrap().ends_with("session=SESSION-FAKE"));
+    }
+
+    #[test]
+    fn no_inherited_bw_variable_reaches_bw() {
+        let vars = [
+            "PATH",
+            "HOME",
+            "BW_RESPONSE",
+            "BW_QUIET",
+            "BW_SESSION",
+            "POOLTIME_BW_PASSWORD",
+            "BITWARDENCLI_APPDATA_DIR",
+            "MY_BW_THING",
+        ]
+        .map(std::ffi::OsString::from);
+        assert_eq!(
+            inherited_bw_vars(vars.into_iter()),
+            [
+                "BW_RESPONSE",
+                "BW_QUIET",
+                "BW_SESSION",
+                "POOLTIME_BW_PASSWORD",
+                "BITWARDENCLI_APPDATA_DIR"
+            ]
+            .map(std::ffi::OsString::from)
+        );
     }
 
     #[test]
