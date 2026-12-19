@@ -226,6 +226,9 @@ pub struct MoveCtx {
     pub timing: Timing,
     /// The driver running for each move, by move id.
     active: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    /// Held while a pack is made (in a blocking task an abort can't stop): an abort cleans up
+    /// after it.
+    pub(crate) packing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl MoveCtx {
@@ -253,6 +256,7 @@ impl MoveCtx {
             nudge,
             timing: Timing::default(),
             active: Mutex::new(HashMap::new()),
+            packing: Arc::default(),
         }
     }
 
@@ -304,16 +308,25 @@ impl MoveCtx {
         active.insert(id.to_owned(), tokio::spawn(driver).abort_handle());
     }
 
-    /// Stop move `id`'s running driver, if any, and run `driver` instead.
+    /// Stop move `id`'s running driver, if any, and run `driver` instead once it has stopped.
     pub fn replace<F>(&self, id: &str, driver: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let mut active = self.active_lock();
-        if let Some(old) = active.remove(id) {
+        let old = active.remove(id);
+        if let Some(old) = &old {
             old.abort();
         }
-        active.insert(id.to_owned(), tokio::spawn(driver).abort_handle());
+        let run = async move {
+            if let Some(old) = old {
+                while !old.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            driver.await;
+        };
+        active.insert(id.to_owned(), tokio::spawn(run).abort_handle());
     }
 
     fn active_lock(&self) -> MutexGuard<'_, HashMap<String, tokio::task::AbortHandle>> {

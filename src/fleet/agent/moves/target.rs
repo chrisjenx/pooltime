@@ -506,24 +506,42 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             .filter(|w| w.is_dir())
             .context("the session's new folder is gone")?;
         let new_cwd = folder_in(&wt, &code.rel_cwd);
-        // A job record for the id (from an earlier move away from here) would make the resume
-        // start a copy: remove it first (its transcript stays).
-        if crate::fleet::claude::jobfiles::job_path(&prof.dir, &job).is_some_and(|p| p.is_dir()) {
-            prof.cli
+        let started_here = || started_in(&prof.dir, &job, &new_cwd);
+        match started_here() {
+            // A resume that ran before (the agent restarted after it, or it failed after
+            // starting the job): it is running here; never removed, never started twice.
+            Some(true) => {}
+            // A job record for the id from elsewhere (an earlier move away from here) would
+            // make the resume start a copy: remove it first (its transcript stays).
+            Some(false) => prof
+                .cli
                 .remove(&job)
                 .await
-                .context("removing an old job record of the session")?;
+                .context("removing an old job record of the session")?,
+            None => {}
         }
-        let note = resume_note(ctx, &manifest, rec, &new_cwd);
-        prof.cli
-            .resume_bg(
-                &new_cwd,
-                &sid,
-                &manifest.name,
-                manifest.model.as_deref(),
-                &note,
-            )
-            .await?;
+        if started_here() != Some(true) {
+            // Kept before the resume: from now on its outcome is unknown until the job is read.
+            rec.resume_attempted = true;
+            ctx.save(rec)?;
+            let note = resume_note(ctx, &manifest, rec, &new_cwd);
+            let resumed = prof
+                .cli
+                .resume_bg(
+                    &new_cwd,
+                    &sid,
+                    &manifest.name,
+                    manifest.model.as_deref(),
+                    &note,
+                )
+                .await;
+            if let Err(e) = resumed {
+                if started_here() != Some(true) {
+                    return Err(e);
+                }
+                tracing::warn!(move_id = %rec.id, "the resume said {e:#}, but the session started");
+            }
+        }
         // Kept before it is reported: from now on the move can't be undone here.
         rec.started_job = true;
         ctx.save(rec)?;
@@ -533,6 +551,18 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     ctx.save(rec)?;
     let _ = std::fs::remove_file(ctx.file(&rec.id, "manifest.json"));
     Ok(())
+}
+
+/// Whether the profile at `cfg` has a job record `job`: `Some(true)` when it runs in
+/// `folder` (the moved session, started here), `Some(false)` when it is another folder's.
+fn started_in(cfg: &Path, job: &str, folder: &Path) -> Option<bool> {
+    let path = crate::fleet::claude::jobfiles::job_path(cfg, job)?;
+    if !path.is_dir() {
+        return None;
+    }
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let cwd = crate::fleet::claude::state::read(cfg, job).and_then(|s| s.cwd);
+    Some(cwd.is_some_and(|c| canon(Path::new(&c)) == canon(folder)))
 }
 
 /// When the session had live session-only crons: wait for them to be armed again
@@ -681,9 +711,13 @@ fn resume_note(ctx: &MoveCtx, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> 
 /// the session now); the refusal is reported.
 pub fn abort(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
     let mut rec = ctx.moves.get(id).context("this machine has no such move")?;
-    if rec.started_job {
+    // Started, or maybe starting: the session may run here, so it is not undone.
+    let starting = rec.step == MoveStep::Resuming
+        || rec.resume_attempted
+        || (ctx.driving(id) && !unpacking(rec.step) && rec.step != MoveStep::Aborting);
+    if rec.started_job || starting {
         let why = format!(
-            "the session already started on {}; the move can't be undone there",
+            "the session already started (or is starting) on {}; the move can't be undone there",
             ctx.machine
         );
         rec.error = Some(why.clone());

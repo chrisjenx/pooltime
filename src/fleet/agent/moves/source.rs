@@ -160,7 +160,9 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                     ctx.file(&rec.id, "pack"),
                     ctx.file(&rec.id, "bundle"),
                 );
+                let held = ctx.packing.clone().lock_owned().await;
                 let packed = tokio::task::spawn_blocking(move || {
+                    let _held = held;
                     make_pack(&cfg, &r, &machine, &out, &bundle)
                 })
                 .await??;
@@ -506,12 +508,23 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
         }
         Err(e) => Err(e),
     };
+    // Only done unmarks the session: until then its stopped job is still here, and a reply
+    // must not start it again. The server sends the finish again (and so does a restart).
     match res {
-        Ok(()) => rec.step = MoveStep::Done,
+        Ok(Cleaned::Done) => {
+            rec.step = MoveStep::Done;
+            rec.detail = None;
+        }
+        Ok(Cleaned::Kept(why)) => {
+            tracing::warn!(move_id = %id, "a moved session's source is kept: {why}");
+            rec.detail = Some(why.clone());
+            rec.error = Some(why);
+        }
         Err(e) => {
-            tracing::warn!(move_id = %id, error = %format!("{e:#}"), "a moved session's cleanup failed");
-            rec.step = MoveStep::Failed;
-            rec.error = Some(format!("cleaning up failed: {e:#}"));
+            tracing::warn!(move_id = %id, error = %format!("{e:#}"), "a moved session's cleanup failed; it is tried again");
+            let why = format!("cleaning up failed (tried again): {e:#}");
+            rec.detail = Some(why.clone());
+            rec.error = Some(why);
         }
     }
     let _ = std::fs::remove_file(ctx.file(id, "pack"));
@@ -520,18 +533,26 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
     }
 }
 
-/// Keep the moved work in `refs/pooltime/moved/…`, remove the job (its unpushed commits are in
-/// that ref now), the moved durable crons, and the worktree when Claude Code made it and
-/// nothing in it changed since the move.
-async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Result<()> {
+/// How a cleanup ended.
+enum Cleaned {
+    Done,
+    /// The job and its folder stay (why): removing them would lose work.
+    Kept(String),
+}
+
+/// Keep the moved work in `refs/pooltime/moved/…`, then remove the moved durable crons and the
+/// job with its worktree (`claude rm` removes the worktree Claude Code made for it, unpushed
+/// commits included), but only when the moved ref holds everything in that worktree.
+async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Result<Cleaned> {
     let sid = rec.session_id.clone();
     let cwd = rec.workdir.clone().filter(|c| c.is_dir());
     let top = cwd.as_deref().and_then(|c| checkout_top(c).ok().flatten());
-    let kept = rec
-        .ref_name
-        .as_deref()
-        .is_some_and(|r| r.starts_with("refs/pooltime/moved/"));
-    if !kept {
+    let kept_ref = |r: &AgentMove| {
+        r.ref_name
+            .as_deref()
+            .is_some_and(|n| n.starts_with("refs/pooltime/moved/"))
+    };
+    if !kept_ref(rec) {
         if let (Some(top), Some(code)) = (&top, &rec.code) {
             let mut code = code.clone();
             code.top = top.clone();
@@ -543,14 +564,27 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             ctx.save(rec)?;
         }
     }
-    // Looked at before anything here changes it (the crons' file is in it).
-    let removable = match (&top, &rec.code) {
-        (Some(top), Some(code)) => removable_worktree(top, code),
-        _ => Err("it is not in a git checkout".to_owned()),
-    };
-    if let Some(cwd) = &cwd {
-        crons::remove_from(cwd, &rec.cron_ids).context("removing the moved schedules")?;
+    if !kept_ref(rec) {
+        return Ok(Cleaned::Kept(
+            "the moved work could not be kept in a ref here (its folder is gone); remove the \
+             session by hand"
+                .into(),
+        ));
     }
+    // Looked at before anything here changes it. `None`: the
+    // folder is gone (nothing in it to lose) or is not one Claude Code made (rm leaves it).
+    let worktree = match (&top, &rec.code) {
+        (Some(top), Some(code)) => match removable_worktree(top, code) {
+            Removable::Yes(main) => Some(main),
+            Removable::NotClaudes => None,
+            Removable::Changed(why) => {
+                return Ok(Cleaned::Kept(format!(
+                    "the session's worktree changed after the move ({why}); remove it by hand"
+                )))
+            }
+        },
+        _ => None,
+    };
     if let Some(job) = rec.job_id.clone() {
         let here =
             crate::fleet::claude::jobfiles::job_path(&prof.dir, &job).is_some_and(|p| p.is_dir());
@@ -561,58 +595,72 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 .context("removing the session's job")?;
         }
     }
-    rec.detail = None;
-    if let Some(top) = top.filter(|t| t.is_dir()) {
-        match removable {
-            Ok(main) => {
-                let t = top.to_string_lossy().into_owned();
-                super::git_out(&main, &["worktree", "remove", "--force", &t])
-                    .context("removing the session's worktree")?;
-            }
-            Err(why) => rec.detail = Some(format!("kept the session's folder: {why}")),
-        }
+    if let (Some(main), Some(top)) = (worktree, top.filter(|t| t.is_dir())) {
+        let t = top.to_string_lossy().into_owned();
+        super::git_out(&main, &["worktree", "remove", "--force", &t])
+            .context("removing the session's worktree")?;
     }
-    Ok(())
+    // Last: a try again after a failure above still finds the folder as packed.
+    if let Some(cwd) = cwd.filter(|c| c.is_dir()) {
+        crons::remove_from(&cwd, &rec.cron_ids).context("removing the moved schedules")?;
+    }
+    Ok(Cleaned::Done)
 }
 
-/// The main checkout of the worktree `top`, when `top` is a worktree Claude Code made (under
-/// `<main>/.claude/worktrees/`) holding nothing the moved ref doesn't (its HEAD and work tree
-/// are as packed); else why it stays.
-fn removable_worktree(top: &Path, code: &git::CodeState) -> std::result::Result<PathBuf, String> {
-    let common = super::git_out(
+/// Whether the session's folder may go with its job.
+enum Removable {
+    /// A worktree Claude Code made, holding nothing the moved ref doesn't; its main checkout.
+    Yes(PathBuf),
+    /// Not a worktree Claude Code made (the owner's checkout, say): it stays as it is.
+    NotClaudes,
+    /// A worktree Claude Code made that changed since the move (why).
+    Changed(String),
+}
+
+/// Whether the folder `top` may go with the session's job: a worktree Claude Code made (under
+/// `<main>/.claude/worktrees/`) whose HEAD and work tree are as packed.
+fn removable_worktree(top: &Path, code: &git::CodeState) -> Removable {
+    let Ok(common) = super::git_out(
         top,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .map_err(|e| format!("git could not read it ({e:#})"))?;
+    ) else {
+        return Removable::Changed("git could not read it".into());
+    };
     let common = PathBuf::from(common);
-    let main = match common.file_name() {
+    let Some(main) = (match common.file_name() {
         Some(n) if n == ".git" => common.parent().map(Path::to_path_buf),
         _ => None,
-    }
-    .ok_or("it is not in a worktree Claude Code made")?;
+    }) else {
+        return Removable::NotClaudes;
+    };
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let root = canon(&main.join(".claude").join("worktrees"));
     let t = canon(top);
     if !t.starts_with(&root) || t == root {
-        return Err("it is not a worktree Claude Code made".into());
+        return Removable::NotClaudes;
     }
-    let head = super::git_out(top, &["rev-parse", "HEAD"]).map_err(|e| format!("{e:#}"))?;
-    if head != code.head {
-        return Err("its HEAD moved since the move".into());
+    let same = || -> Result<std::result::Result<(), String>> {
+        let head = super::git_out(top, &["rev-parse", "HEAD"])?;
+        if head != code.head {
+            return Ok(Err("its HEAD moved".into()));
+        }
+        let want = super::git_out(
+            top,
+            &[
+                "rev-parse",
+                &format!("{}^{{tree}}", code.wip.as_deref().unwrap_or(&code.head)),
+            ],
+        )?;
+        if work_tree(top)? != want {
+            return Ok(Err("its files changed".into()));
+        }
+        Ok(Ok(()))
+    };
+    match same() {
+        Ok(Ok(())) => Removable::Yes(main),
+        Ok(Err(why)) => Removable::Changed(why),
+        Err(e) => Removable::Changed(format!("git could not read it: {e:#}")),
     }
-    let want = super::git_out(
-        top,
-        &[
-            "rev-parse",
-            &format!("{}^{{tree}}", code.wip.as_deref().unwrap_or(&code.head)),
-        ],
-    )
-    .map_err(|e| format!("{e:#}"))?;
-    let now = work_tree(top).map_err(|e| format!("git could not read it ({e:#})"))?;
-    if now != want {
-        return Err("it changed since the move".into());
-    }
-    Ok(main)
 }
 
 /// The tree of `top`'s work tree now (tracked and untracked, not-ignored files), built in a
@@ -670,7 +718,11 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
     if let Err(e) = ctx.save(&mut rec) {
         tracing::warn!(move_id = %id, "{e:#}");
     }
-    drop_leftovers(ctx, &rec);
+    {
+        // A pack being made when the abort came finishes first, then goes.
+        let _packed = ctx.packing.lock().await;
+        drop_leftovers(ctx, &rec);
+    }
     if let (true, false, Some(job), Ok(p)) = (
         rec.was_running,
         rec.respawned,

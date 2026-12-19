@@ -35,6 +35,7 @@ case "$1" in
     fi
     echo "restarted $2" ;;
   rm)
+    [ -f "$FAKE_DIR/fail-rm" ] && { echo "Error: the background service is busy" >&2; exit 1; }
     case "$*" in
       *--discard-unpushed*) ;;
       *) if [ -f "$FAKE_DIR/refuse-rm" ]; then
@@ -50,10 +51,11 @@ case "$1" in
     job="${FAKE_JOB:-$(echo "$3" | cut -c1-8)}"
     mkdir -p "$FAKE_CFG/jobs/$job"
     if [ -n "$FAKE_CRON" ]; then
-      printf '{"sessionId":"%s","inFlight":{"tasks":1,"kinds":["session_cron"]}}' "$3" > "$FAKE_CFG/jobs/$job/state.json"
+      printf '{"sessionId":"%s","cwd":"%s","inFlight":{"tasks":1,"kinds":["session_cron"]}}' "$3" "$PWD" > "$FAKE_CFG/jobs/$job/state.json"
     else
-      printf '{"sessionId":"%s"}' "$3" > "$FAKE_CFG/jobs/$job/state.json"
+      printf '{"sessionId":"%s","cwd":"%s"}' "$3" "$PWD" > "$FAKE_CFG/jobs/$job/state.json"
     fi
+    [ -n "$FAKE_BG_FAIL" ] && { echo "Error: timed out waiting for the session" >&2; exit 1; }
     echo "backgrounded · $job · placed-by-server" ;;
 esac
 "#;
@@ -904,7 +906,10 @@ async fn target_abort_after_start_refused() {
     target::go(&w.tgt.ctx, &id).unwrap();
     w.tgt.settle(&id).await;
     let err = abort(&w.tgt.ctx, &id).unwrap_err().to_string();
-    assert!(err.contains("already started on mini-1"), "{err}");
+    assert!(
+        err.contains("already started (or is starting) on mini-1"),
+        "{err}"
+    );
     let after = w.tgt.settle(&id).await;
     assert_eq!(after.step, MoveStep::Running);
     assert!(after.error.unwrap().contains("already started"));
@@ -967,11 +972,8 @@ async fn finish_keeps_owner_checkout_and_removes_claude_worktree() {
                 "hello, moved\n"
             );
             assert!(w.folder.join("new.txt").is_file());
-            let detail = rec.detail.unwrap();
-            assert!(
-                detail.contains("not a worktree Claude Code made"),
-                "{detail}"
-            );
+            // Not a worktree Claude Code made: the job goes, the owner's checkout stays.
+            assert_eq!(rec.detail, None);
             // The moved durable cron left the source's file; the other's stays.
             let tasks =
                 std::fs::read_to_string(w.folder.join(".claude/scheduled_tasks.json")).unwrap();
@@ -1001,4 +1003,137 @@ async fn finish_passes_discard_unpushed_after_ref_saved() {
     assert!(first < second, "{calls:?}");
     let at_rm = std::fs::read_to_string(w.src.fake.join("refs-at-rm")).unwrap();
     assert_eq!(at_rm.trim(), rec.ref_name.unwrap());
+}
+
+/// A context over `m`'s machine whose `claude` has `env` set too.
+fn with_env(m: &Machine, env: &[(&str, &str)]) -> Arc<MoveCtx> {
+    let mut cli = m.ctx.profiles[0].cli.clone();
+    for (k, v) in env {
+        cli.env.insert((*k).into(), (*v).into());
+    }
+    Arc::new(MoveCtx {
+        profiles: vec![MoveProfile {
+            id: "default".into(),
+            dir: m.cfg.clone(),
+            cli,
+        }],
+        ..clone_ctx(&m.ctx)
+    })
+}
+
+async fn settle_ctx(ctx: &MoveCtx, id: &str) -> AgentMove {
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while ctx.driving(id) {
+        assert!(std::time::Instant::now() < until, "the driver never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    ctx.moves.get(id).unwrap()
+}
+
+#[tokio::test]
+async fn failed_cleanup_keeps_the_marker_and_finishes_when_sent_again() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.uploaded().await;
+    let id = w.move_id();
+    std::fs::write(w.src.fake.join("fail-rm"), "").unwrap();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::CleaningUp);
+    assert!(rec.error.unwrap().contains("tried again"));
+    // Still marked: no reply, stop or removal starts the stopped job again.
+    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
+    assert!(lock::refuse_reply_if_stopped(&[&w.sid]).is_err());
+    assert!(w.src.ctx.profiles[0]
+        .cli
+        .stop_session(&w.sid)
+        .await
+        .is_err());
+    // An abort can't take it back after the commit.
+    assert!(abort(&w.src.ctx, &id).is_err());
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("respawn")));
+    // The server sends the finish again.
+    std::fs::remove_file(w.src.fake.join("fail-rm")).unwrap();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+    assert!(!w.folder.exists());
+    assert_eq!(lock::moving_to(&w.sid), None);
+}
+
+#[tokio::test]
+async fn a_worktree_changed_after_the_move_keeps_its_job() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.uploaded().await;
+    let id = w.move_id();
+    write(&w.folder.join("later.txt"), "after the move\n");
+    git(&w.folder, &["add", "later.txt"]);
+    git(&w.folder, &["commit", "-qm", "after the move"]);
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::CleaningUp);
+    let detail = rec.detail.unwrap();
+    assert!(
+        detail.contains("worktree changed after the move") && detail.contains("by hand"),
+        "{detail}"
+    );
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
+    assert!(w.src.cfg.join("jobs").join(&w.job).is_dir());
+    assert!(w.folder.join("later.txt").is_file());
+    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
+    // The moved work is kept all the same.
+    assert!(rec.ref_name.unwrap().starts_with("refs/pooltime/moved/"));
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn go_after_a_restart_mid_resume_never_starts_twice() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let rec = w.prepared().await;
+    let id = w.move_id();
+    let wt = rec.workdir.clone().unwrap();
+    // The resume ran, then the agent stopped before it kept `started_job`.
+    let mut r = rec.clone();
+    r.step = MoveStep::Resuming;
+    r.resume_attempted = true;
+    w.tgt.ctx.moves.put(&r).unwrap();
+    write(
+        &w.tgt.cfg.join("jobs").join(&w.job).join("state.json"),
+        &json!({"sessionId": w.sid, "cwd": wt}).to_string(),
+    );
+    // Not undone meanwhile: it may be running.
+    let err = abort(&w.tgt.ctx, &id).unwrap_err().to_string();
+    assert!(err.contains("or is starting"), "{err}");
+    assert!(wt.is_dir());
+    // The agent's start carries on: the job is the session, running.
+    resume(&w.tgt.ctx);
+    let done = w.tgt.settle(&id).await;
+    assert_eq!(done.step, MoveStep::Running, "{:?}", done.error);
+    assert!(done.started_job);
+    let calls = w.tgt.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("rm") || c.starts_with("--bg")),
+        "{calls:?}"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn go_counts_a_started_job_when_the_resume_errs() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.prepared().await;
+    let id = w.move_id();
+    let ctx = with_env(&w.tgt, &[("FAKE_BG_FAIL", "1")]);
+    target::go(&ctx, &id).unwrap();
+    let rec = settle_ctx(&ctx, &id).await;
+    assert_eq!(rec.step, MoveStep::Running, "{:?}", rec.error);
+    assert!(rec.started_job && rec.resume_attempted);
+    // Sent again: no removal of the running job, no second start.
+    target::go(&w.tgt.ctx, &id).unwrap();
+    w.tgt.settle(&id).await;
+    let calls = w.tgt.calls();
+    assert!(!calls.iter().any(|c| c.starts_with("rm")), "{calls:?}");
+    assert_eq!(calls.iter().filter(|c| c.starts_with("--bg")).count(), 1);
+    lock::clear_moving(&w.sid);
 }

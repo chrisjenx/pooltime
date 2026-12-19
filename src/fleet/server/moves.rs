@@ -476,7 +476,8 @@ fn from_target(r: &mut MoveRecord, p: MoveProgress, now: SystemTime, out: &mut V
                 r.target_done = true;
                 r.target_started = true;
                 r.error = None;
-                r.detail = None;
+                // "schedule not restored" and the like reach the row.
+                r.detail = p.detail;
                 r.state = if r.source_done {
                     MoveStep::Done
                 } else {
@@ -890,6 +891,18 @@ impl FleetState {
             let Some(rec) = self.moves().get(&p.move_id).cloned() else {
                 continue;
             };
+            // An agent told to abort a move it never heard of (its start was lost) keeps it as
+            // aborted without knowing the session or its side: that is its side's done.
+            if p.side == MoveSide::Unknown && p.step == MoveStep::Aborted {
+                p.side = if rec.from == machine {
+                    MoveSide::Source
+                } else if rec.to == machine {
+                    MoveSide::Target
+                } else {
+                    continue;
+                };
+                p.session_id = rec.session_id.clone();
+            }
             if rec.session_id != p.session_id {
                 continue;
             }
@@ -1201,6 +1214,18 @@ mod tests {
         // Stuck: no progress for over 5 minutes past the deadline.
         let (r, _) = advance(&r, MoveEvent::Tick, t0() + 24 * MIN);
         assert_eq!(r.state, MoveStep::Aborting);
+    }
+
+    #[test]
+    fn a_running_target_keeps_its_detail() {
+        let r = committed();
+        let mut running = progress(MoveSide::Target, MoveStep::Running);
+        running.started_job = true;
+        running.detail = Some("schedule not restored".into());
+        let (r, _) = advance(&r, MoveEvent::TargetReport(running), t0() + 3 * MIN);
+        assert_eq!(r.state, MoveStep::Running);
+        assert_eq!(r.detail.as_deref(), Some("schedule not restored"));
+        assert_eq!(r.moving().step, MoveStep::Running);
     }
 
     #[test]

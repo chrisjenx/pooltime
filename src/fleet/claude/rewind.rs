@@ -1083,6 +1083,13 @@ impl ClaudeCli {
         Ok(())
     }
 
+    /// `claude respawn <job>` for a session stopped by pooltime (a move's source after a
+    /// failure or an abort), as a rewind restarts one: whether it came back (or is still coming
+    /// back after a short wait).
+    pub(crate) async fn respawn_job(&self, job: &str) -> bool {
+        self.restart_after_rewind(job, None).await
+    }
+
     /// `claude respawn` the job, waiting a little for it (a long session takes a while to come
     /// back; it carries on in the background). Whether it is coming back.
     ///
@@ -1091,19 +1098,13 @@ impl ClaudeCli {
     /// time, and a prompt queued while a respawn starts can be lost (seen with 2.1.346: the
     /// respawn rewrites the job's state over it). Once the service has the worker, a reply goes
     /// to it and waits while it loads, like any reply to a starting session, so it is let go.
-    /// `claude respawn <job>` for a session stopped by pooltime (a move's source after a
-    /// failure or an abort), as a rewind restarts one: whether it came back (or is still coming
-    /// back after a short wait).
-    pub(crate) async fn respawn_job(&self, job: &str) -> bool {
-        self.restart_after_rewind(job, None).await
-    }
-
     async fn restart_after_rewind(
         &self,
         job: &str,
         lock: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> bool {
         let (cli, job) = (self.clone(), job.to_owned());
+        let rewound = lock.is_some();
         let restart = tokio::spawn(async move {
             let mut lock = lock;
             // Asked until it says yes; given up at its first "can't say" (no socket, one that
@@ -1129,7 +1130,13 @@ impl ClaudeCli {
             };
             drop(lock);
             if let Err(e) = &res {
-                tracing::warn!(job = %job, error = %format!("{e:#}"), "a rewound session did not restart; it starts with the next reply");
+                // Without a lock it is a moved session's source starting again.
+                let what = if rewound {
+                    "a rewound session did not restart; it starts with the next reply"
+                } else {
+                    "a session stopped for a move did not restart; it starts with the next reply"
+                };
+                tracing::warn!(job = %job, error = %format!("{e:#}"), "{what}");
             }
             res.is_ok()
         });

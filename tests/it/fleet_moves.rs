@@ -258,6 +258,35 @@ async fn an_abort_before_the_commit_tells_both_sides() {
 }
 
 #[tokio::test]
+async fn an_abort_the_source_never_heard_of_ends_by_move_id() {
+    let (f, laptop, mini, view) = fleet(true).await;
+    let id = ask_move(&f, &view, "mini-1").await.1["move_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The start never reached the laptop.
+    commands(&f, &laptop).await;
+    post(&f, &view, &format!("/fleet/v1/moves/{id}/abort"), None).await;
+    commands(&f, &mini).await;
+    // Its agent kept the abort without knowing the session or its side.
+    let mut r = mover("laptop", true);
+    r.moves = vec![MoveProgress {
+        move_id: id.clone(),
+        session_id: String::new(),
+        side: MoveSide::Unknown,
+        step: MoveStep::Aborted,
+        detail: None,
+        error: None,
+        pack: None,
+        skipped: Vec::new(),
+        started_job: false,
+    }];
+    assert_eq!(f.report(&laptop, &r).await.status(), 200);
+    let (_, rec) = get(&f, &view, &format!("/fleet/v1/moves/{id}")).await;
+    assert_eq!(rec["state"], "aborted", "{rec}");
+}
+
+#[tokio::test]
 async fn a_full_move_commits_when_the_target_is_prepared() {
     let (f, laptop, mini, view) = fleet(true).await;
     let id = ask_move(&f, &view, "mini-1").await.1["move_id"]

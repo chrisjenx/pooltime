@@ -64,6 +64,9 @@ pub struct AgentMove {
     /// Target: the conversation files written, relative to the profile's folder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub installed: Vec<PathBuf>,
+    /// Target: a resume of the session was started (it may run here even without `started_job`).
+    #[serde(default)]
+    pub resume_attempted: bool,
     /// Target: the worktree's branch (`ref_name`) was made by the move.
     #[serde(default)]
     pub created_branch: bool,
@@ -95,6 +98,7 @@ impl AgentMove {
             cron_ids: Vec::new(),
             respawned: false,
             installed: Vec::new(),
+            resume_attempted: false,
             created_branch: false,
             updated_at: SystemTime::now(),
         }
