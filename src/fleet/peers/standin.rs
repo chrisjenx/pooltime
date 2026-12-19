@@ -70,7 +70,8 @@ const MAX_CONNECTIONS: usize = 16;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const DELIVER_TIMEOUT: Duration = Duration::from_secs(5);
-const FALLBACK_SOCK_DIR: &str = "/tmp/cc-socks";
+/// Claude Code's own socket dir, used when a profile has no live session to copy it from.
+pub const FALLBACK_SOCK_DIR: &str = "/tmp/cc-socks";
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -307,9 +308,14 @@ pub async fn run<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin + Send + 'static
 /// The real local entries' socket dir, else /tmp/cc-socks (create 0700; refuse if not owned by
 /// us or mode & 0o022 != 0).
 pub fn sock_dir(live: &[LiveEntry]) -> anyhow::Result<PathBuf> {
+    sock_dir_or(live, Path::new(FALLBACK_SOCK_DIR))
+}
+
+/// [`sock_dir`] with another fallback (tests, which must never touch /tmp/cc-socks).
+pub fn sock_dir_or(live: &[LiveEntry], fallback: &Path) -> anyhow::Result<PathBuf> {
     match live.iter().find_map(|l| l.socket.parent()) {
         Some(dir) => ensure_dir(dir),
-        None => ensure_dir(Path::new(FALLBACK_SOCK_DIR)),
+        None => ensure_dir(fallback),
     }
 }
 

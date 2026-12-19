@@ -1,0 +1,1378 @@
+//! The peer manager: keeps one stand-in child (`pooltime agent peer`) per remote session the
+//! server's `Peers` snapshot lists, in the profile it belongs to. See the design spec's
+//! "Agent: peer manager".
+
+use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use anyhow::{bail, Context};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, Mutex};
+use tokio::time::Instant;
+
+use crate::fleet::peers::entry::{
+    marked_entries, proc_start, read_live, remove_files, template_from, EntryTemplate,
+};
+use crate::fleet::peers::standin::{sock_dir_or, FromChild, ToChild, FALLBACK_SOCK_DIR};
+use crate::fleet::proto::{PeerEntry, RemotePeer};
+
+/// `(profile, machine, session_id)` of a remote session that has a stand-in here.
+pub type StandInKey = (String, String, String);
+
+/// Spawns stand-in children; the real one runs `<current_exe> agent peer …` with piped stdio,
+/// process_group(0); tests use a fake that runs `standin::run` on in-memory pipes.
+#[async_trait]
+pub trait Spawner: Send + Sync {
+    /// Start a child, send it `init` and wait for its `ready`.
+    async fn spawn(
+        &self,
+        sessions_dir: &Path,
+        sock_dir: &Path,
+        init: ToChild,
+    ) -> anyhow::Result<ChildHandle>;
+}
+
+/// A started child: its pid and socket (from `ready`), commands in, events out. Dropping `tx`
+/// closes the child's stdin, which stops it; `events` closes when the child is gone.
+pub struct ChildHandle {
+    pub pid: u32,
+    pub socket: PathBuf,
+    pub tx: mpsc::Sender<ToChild>,
+    pub events: mpsc::Receiver<FromChild>,
+}
+
+/// Stand-ins per profile, at most.
+pub const MAX_PER_PROFILE: usize = 64;
+/// How long a stand-in outlives its session's absence from the snapshot: a restarting remote
+/// session briefly loses its entry but keeps its session id, and so keeps its stand-in.
+pub const REMOVAL_GRACE: Duration = Duration::from_secs(15);
+/// How long a new child has to say `ready`.
+const READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Per-child command and event queues.
+const CHILD_QUEUE: usize = 64;
+/// The manager-wide event queue `next_event` reads.
+const EVENT_QUEUE: usize = 256;
+
+async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, m: &ToChild) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(m).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    w.write_all(&bytes).await?;
+    w.flush().await
+}
+
+/// The child's stdout, one `FromChild` per line, into `tx` until EOF.
+async fn read_events<R: AsyncBufRead + Unpin>(mut r: R, tx: mpsc::Sender<FromChild>) {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match r.read_until(b'\n', &mut line).await {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!("peer manager: reading a stand-in's output failed: {e}");
+                break;
+            }
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match serde_json::from_slice::<FromChild>(&line) {
+            Ok(m) => {
+                if tx.send(m).await.is_err() {
+                    break;
+                }
+            }
+            Err(e) => tracing::warn!("peer manager: unreadable stand-in output: {e}"),
+        }
+    }
+}
+
+/// Send `init`, wait for `ready`, then pump commands to `stdin` and events from `stdout`.
+/// Shared by the real spawner and the tests' in-process one.
+pub(crate) async fn attach<W, R>(stdin: W, stdout: R, init: &ToChild) -> anyhow::Result<ChildHandle>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+    R: AsyncBufRead + Unpin + Send + 'static,
+{
+    let mut stdin = stdin;
+    write_msg(&mut stdin, init)
+        .await
+        .context("send init to the stand-in")?;
+    let (ev_tx, mut events) = mpsc::channel(CHILD_QUEUE);
+    tokio::spawn(read_events(stdout, ev_tx));
+    let (pid, socket) = match tokio::time::timeout(READY_TIMEOUT, events.recv()).await {
+        Ok(Some(FromChild::Ready { pid, socket })) => (pid, socket),
+        Ok(Some(_)) => bail!("the stand-in spoke before it was ready"),
+        Ok(None) => bail!("the stand-in exited before it was ready"),
+        Err(_) => bail!(
+            "the stand-in was not ready within {} s",
+            READY_TIMEOUT.as_secs()
+        ),
+    };
+    let (tx, mut rx) = mpsc::channel::<ToChild>(CHILD_QUEUE);
+    tokio::spawn(async move {
+        while let Some(m) = rx.recv().await {
+            if let Err(e) = write_msg(&mut stdin, &m).await {
+                tracing::debug!("peer manager: writing to stand-in {pid} failed: {e}");
+                break;
+            }
+        }
+        // Dropping stdin closes it, which stops the child.
+    });
+    Ok(ChildHandle {
+        pid,
+        socket,
+        tx,
+        events,
+    })
+}
+
+/// The real spawner: `<current_exe> agent peer --sessions-dir D --sock-dir S`.
+pub struct ProcessSpawner {
+    exe: PathBuf,
+}
+
+impl ProcessSpawner {
+    pub fn new() -> anyhow::Result<Self> {
+        Ok(ProcessSpawner {
+            exe: std::env::current_exe().context("find the pooltime binary")?,
+        })
+    }
+}
+
+#[async_trait]
+impl Spawner for ProcessSpawner {
+    async fn spawn(
+        &self,
+        sessions_dir: &Path,
+        sock_dir: &Path,
+        init: ToChild,
+    ) -> anyhow::Result<ChildHandle> {
+        let mut child = tokio::process::Command::new(&self.exe)
+            .arg("agent")
+            .arg("peer")
+            .arg("--sessions-dir")
+            .arg(sessions_dir)
+            .arg("--sock-dir")
+            .arg(sock_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // Its own process group, so signals for the agent's group don't reach it. Not
+            // kill_on_drop: it stops when its stdin closes (the agent exiting included) and
+            // cleans up after itself.
+            .process_group(0)
+            .spawn()
+            .context("start a stand-in")?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            let _ = child.start_kill();
+            bail!("the stand-in's pipes are missing");
+        };
+        let os_pid = child.id().unwrap_or(0);
+        // Drained so the child never blocks on a full stderr pipe.
+        tokio::spawn(async move {
+            let mut r = BufReader::new(stderr);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match r.read_until(b'\n', &mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let text = String::from_utf8_lossy(&line);
+                        let text = text.trim_end();
+                        if !text.is_empty() {
+                            tracing::warn!("stand-in {os_pid}: {text}");
+                        }
+                    }
+                }
+            }
+        });
+        let attached = attach(stdin, BufReader::new(stdout), &init).await;
+        if attached.is_err() {
+            let _ = child.start_kill();
+        }
+        // Reap it whenever it exits.
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        attached
+    }
+}
+
+/// One served profile with peers on.
+#[derive(Clone, Debug)]
+pub struct PeerProfile {
+    pub id: String,
+    pub sessions_dir: PathBuf,
+}
+
+struct Child {
+    pid: u32,
+    socket: PathBuf,
+    sessions_dir: PathBuf,
+    tx: mpsc::Sender<ToChild>,
+    remote: RemotePeer,
+    /// When the snapshot first lacked this session (reset when it's back).
+    missing_since: Option<Instant>,
+}
+
+impl Child {
+    /// Ask it to stop; dropping `tx` closes its stdin too. It removes its own files.
+    fn stop(self) {
+        let _ = self.tx.try_send(ToChild::Stop {});
+    }
+}
+
+#[derive(Default)]
+struct Registry {
+    children: HashMap<StandInKey, Child>,
+    /// The last snapshot, re-applied by `tick`.
+    last: Option<Vec<RemotePeer>>,
+}
+
+impl Registry {
+    fn pids(&self) -> HashSet<u32> {
+        self.children.values().map(|c| c.pid).collect()
+    }
+}
+
+struct Shared {
+    state_file: PathBuf,
+    registry: Mutex<Registry>,
+    /// Mirror of the registry's pids, for the synchronous readers.
+    pids: StdMutex<HashSet<u32>>,
+    rev: StdMutex<Option<String>>,
+}
+
+impl Shared {
+    /// Bring the pid mirror and the state file in step with the registry.
+    fn sync_pids(&self, reg: &Registry, force_write: bool) {
+        let now = reg.pids();
+        let mut mirror = self.pids.lock().unwrap_or_else(|e| e.into_inner());
+        if force_write || *mirror != now {
+            if let Err(e) = write_state(&self.state_file, &now) {
+                tracing::warn!("peer manager: could not write the peers state file: {e:#}");
+            }
+        }
+        *mirror = now;
+    }
+
+    /// A child's events closed: it is gone. Drop it from the registry if it is still the one
+    /// there, and remove whatever files and socket it left that no live child uses.
+    async fn child_gone(&self, key: &StandInKey, pid: u32, sessions_dir: &Path, socket: &Path) {
+        let mut reg = self.registry.lock().await;
+        if reg.children.get(key).is_some_and(|c| c.pid == pid) {
+            tracing::warn!(
+                "peer manager: stand-in {pid} for a session on {} exited; it will be respawned",
+                key.1
+            );
+            reg.children.remove(key);
+            self.sync_pids(&reg, false);
+        }
+        if !reg
+            .children
+            .values()
+            .any(|c| c.pid == pid && c.sessions_dir == sessions_dir)
+        {
+            remove_files(sessions_dir, pid);
+        }
+        if !reg.children.values().any(|c| c.socket == socket) {
+            remove_socket(socket);
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct StateFile {
+    #[serde(default)]
+    pids: Vec<u32>,
+}
+
+fn write_state(path: &Path, pids: &HashSet<u32>) -> anyhow::Result<()> {
+    let mut pids: Vec<u32> = pids.iter().copied().collect();
+    pids.sort_unstable();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).context("create the fleet dir")?;
+    }
+    let bytes = serde_json::to_vec(&StateFile { pids })?;
+    crate::fsutil::atomic_write_relaxed(path, &bytes, 0o600).context("write peers.json")?;
+    Ok(())
+}
+
+fn read_state(path: &Path) -> HashSet<u32> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<StateFile>(&b).ok())
+        .map(|s| s.pids.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Remove `path` if it is a socket. Best effort.
+fn remove_socket(path: &Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// `ps -o command= -p PID`; None when it isn't running.
+fn command_of(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .env_clear()
+        .env("PATH", "/bin:/usr/bin")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// A pid worth signalling: a real process id, not us.
+fn signallable(pid: u32) -> bool {
+    pid > 1 && pid <= i32::MAX as u32 && pid != std::process::id()
+}
+
+fn is_peer_command(command: &str) -> bool {
+    command.contains("agent peer")
+}
+
+fn sigterm(pid: u32) {
+    // SAFETY: plain kill(2) on a single positive pid (checked by `signallable`).
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+}
+
+fn key_of(p: &RemotePeer) -> StandInKey {
+    (
+        p.entry.profile.clone(),
+        p.machine.clone(),
+        p.entry.session_id.clone(),
+    )
+}
+
+fn local_proc_start(pid: u32) -> Option<String> {
+    proc_start(pid).ok()
+}
+
+/// Keeps the stand-in children in step with the server's `Peers` snapshots. All state is behind
+/// internal locks: share it as `Arc<PeerManager>`.
+///
+/// Child events (everything after `ready`) come out of [`PeerManager::next_event`], which the
+/// agent must keep reading: a full queue stalls the children's output.
+pub struct PeerManager {
+    profiles: Vec<PeerProfile>,
+    spawner: Arc<dyn Spawner>,
+    grace: Duration,
+    fallback_sock_dir: PathBuf,
+    shared: Arc<Shared>,
+    events_tx: mpsc::Sender<(StandInKey, FromChild)>,
+    events_rx: Mutex<mpsc::Receiver<(StandInKey, FromChild)>>,
+}
+
+impl PeerManager {
+    /// `state_file` is `<fleet dir>/peers.json`.
+    pub fn new(profiles: Vec<PeerProfile>, spawner: Arc<dyn Spawner>, state_file: PathBuf) -> Self {
+        let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
+        PeerManager {
+            profiles,
+            spawner,
+            grace: REMOVAL_GRACE,
+            fallback_sock_dir: PathBuf::from(FALLBACK_SOCK_DIR),
+            shared: Arc::new(Shared {
+                state_file,
+                registry: Mutex::new(Registry::default()),
+                pids: StdMutex::new(HashSet::new()),
+                rev: StdMutex::new(None),
+            }),
+            events_tx,
+            events_rx: Mutex::new(events_rx),
+        }
+    }
+
+    /// Where stand-in sockets go in a profile with no live real session (default
+    /// `/tmp/cc-socks`, as Claude Code's own).
+    pub fn with_fallback_sock_dir(mut self, dir: PathBuf) -> Self {
+        self.fallback_sock_dir = dir;
+        self
+    }
+
+    /// Before anything spawns: SIGTERM leftover `pooltime agent peer` processes (pids from the
+    /// state file or marked entries, checked with `ps -o command=`), then remove their entries,
+    /// keys and sockets. An unmarked entry whose recorded pid is now some other live process is
+    /// left alone (pid reuse). Returns how many entries were removed.
+    pub async fn cleanup_on_start(&self) -> anyhow::Result<usize> {
+        let reg = self.shared.registry.lock().await;
+        let live_children = reg.pids();
+        let recorded = read_state(&self.shared.state_file);
+        let mut handled: HashSet<u32> = HashSet::new();
+        let mut removed = 0;
+        for profile in &self.profiles {
+            let dir = &profile.sessions_dir;
+            let mut targets: Vec<(u32, PathBuf, bool)> = marked_entries(dir)
+                .into_iter()
+                .map(|(pid, path)| (pid, path, true))
+                .collect();
+            for &pid in &recorded {
+                let path = dir.join(format!("{pid}.json"));
+                if path.exists() && !targets.iter().any(|t| t.0 == pid) {
+                    targets.push((pid, path, false));
+                }
+            }
+            for (pid, path, marked) in targets {
+                if live_children.contains(&pid) {
+                    continue;
+                }
+                let command = if signallable(pid) {
+                    command_of(pid)
+                } else {
+                    None
+                };
+                let ours = command.as_deref().is_some_and(is_peer_command);
+                if !marked && command.is_some() && !ours {
+                    continue;
+                }
+                if ours {
+                    sigterm(pid);
+                }
+                handled.insert(pid);
+                let socket = std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .and_then(|v| {
+                        v.get("messagingSocketPath")
+                            .and_then(Value::as_str)
+                            .map(PathBuf::from)
+                    });
+                remove_files(dir, pid);
+                if let Some(socket) = socket {
+                    remove_socket(&socket);
+                }
+                removed += 1;
+            }
+        }
+        // Recorded children whose entry is already gone.
+        for pid in recorded {
+            if handled.contains(&pid) || live_children.contains(&pid) || !signallable(pid) {
+                continue;
+            }
+            if command_of(pid).as_deref().is_some_and(is_peer_command) {
+                sigterm(pid);
+            }
+        }
+        self.shared.sync_pids(&reg, true);
+        Ok(removed)
+    }
+
+    /// Apply a `Peers` snapshot at `now`: spawn missing (cap 64/profile, newest `started_at`
+    /// first, skipping ids that are live local sessions), Update changed name/status, stop ones
+    /// missing for ≥ 15 s. A stand-in whose session id turns up as a live local session stops at
+    /// once. Spawn failures are logged; [`PeerManager::tick`] retries them.
+    pub async fn apply(&self, rev: &str, peers: &[RemotePeer], now: Instant) -> anyhow::Result<()> {
+        let mut reg = self.shared.registry.lock().await;
+        reg.last = Some(peers.to_vec());
+        self.reconcile(&mut reg, peers, now).await;
+        *self.shared.rev.lock().unwrap_or_else(|e| e.into_inner()) = Some(rev.to_string());
+        Ok(())
+    }
+
+    /// Re-apply the last snapshot at `now`: runs out removal graces, respawns children that
+    /// died or failed to start, and stops stand-ins of sessions that are now local. Call it every
+    /// few seconds. No-op before the first `apply`.
+    pub async fn tick(&self, now: Instant) {
+        let mut reg = self.shared.registry.lock().await;
+        let Some(peers) = reg.last.clone() else {
+            return;
+        };
+        self.reconcile(&mut reg, &peers, now).await;
+    }
+
+    async fn reconcile(&self, reg: &mut Registry, peers: &[RemotePeer], now: Instant) {
+        let standin_pids = reg.pids();
+        for profile in &self.profiles {
+            let live = read_live(&profile.sessions_dir, &standin_pids, &local_proc_start);
+            let local: HashSet<&str> = live.iter().map(|l| l.session_id.as_str()).collect();
+
+            let mut wanted: Vec<&RemotePeer> = peers
+                .iter()
+                .filter(|p| {
+                    p.entry.profile == profile.id
+                        && !p.entry.session_id.is_empty()
+                        && !local.contains(p.entry.session_id.as_str())
+                })
+                .collect();
+            wanted.sort_by(|a, b| {
+                b.entry
+                    .started_at
+                    .cmp(&a.entry.started_at)
+                    .then_with(|| a.entry.session_id.cmp(&b.entry.session_id))
+                    .then_with(|| a.machine.cmp(&b.machine))
+            });
+            let mut seen = HashSet::new();
+            wanted.retain(|p| seen.insert(key_of(p)));
+            wanted.truncate(MAX_PER_PROFILE);
+            let by_key: HashMap<StandInKey, &RemotePeer> =
+                wanted.iter().map(|p| (key_of(p), *p)).collect();
+
+            let existing: Vec<StandInKey> = reg
+                .children
+                .keys()
+                .filter(|k| k.0 == profile.id)
+                .cloned()
+                .collect();
+            for key in existing {
+                let stop = {
+                    let Some(child) = reg.children.get_mut(&key) else {
+                        continue;
+                    };
+                    if local.contains(key.2.as_str()) {
+                        true
+                    } else if let Some(p) = by_key.get(&key) {
+                        child.missing_since = None;
+                        let (was, now) = (&child.remote.entry, &p.entry);
+                        if was.name != now.name || was.status != now.status {
+                            let update = ToChild::Update {
+                                name: now.name.clone(),
+                                status: now.status.clone(),
+                            };
+                            match child.tx.try_send(update) {
+                                Ok(()) => child.remote = (*p).clone(),
+                                Err(e) => tracing::warn!(
+                                    "peer manager: could not update stand-in {}: {e}",
+                                    child.pid
+                                ),
+                            }
+                        }
+                        false
+                    } else {
+                        let since = *child.missing_since.get_or_insert(now);
+                        now.saturating_duration_since(since) >= self.grace
+                    }
+                };
+                if stop {
+                    if let Some(child) = reg.children.remove(&key) {
+                        child.stop();
+                    }
+                }
+            }
+
+            let mut count = reg.children.keys().filter(|k| k.0 == profile.id).count();
+            let mut sock_dir: Option<PathBuf> = None;
+            for p in &wanted {
+                if count >= MAX_PER_PROFILE {
+                    break;
+                }
+                let key = key_of(p);
+                if reg.children.contains_key(&key) {
+                    continue;
+                }
+                let dir = match &sock_dir {
+                    Some(d) => d.clone(),
+                    None => match sock_dir_or(&live, &self.fallback_sock_dir) {
+                        Ok(d) => sock_dir.insert(d).clone(),
+                        Err(e) => {
+                            tracing::warn!(
+                                "peer manager: no socket dir for profile {}: {e:#}",
+                                profile.id
+                            );
+                            break;
+                        }
+                    },
+                };
+                match self
+                    .spawn_child(profile, &dir, &key, p, template_from(&live))
+                    .await
+                {
+                    Ok(child) => {
+                        reg.children.insert(key, child);
+                        count += 1;
+                    }
+                    Err(e) => tracing::warn!(
+                        "peer manager: could not start a stand-in for a session on {}: {e:#}",
+                        p.machine
+                    ),
+                }
+            }
+        }
+        // Children of profiles no longer served (none today: profiles are fixed at start).
+        let served: HashSet<&str> = self.profiles.iter().map(|p| p.id.as_str()).collect();
+        let stray: Vec<StandInKey> = reg
+            .children
+            .keys()
+            .filter(|k| !served.contains(k.0.as_str()))
+            .cloned()
+            .collect();
+        for key in stray {
+            if let Some(child) = reg.children.remove(&key) {
+                child.stop();
+            }
+        }
+        self.shared.sync_pids(reg, false);
+    }
+
+    async fn spawn_child(
+        &self,
+        profile: &PeerProfile,
+        sock_dir: &Path,
+        key: &StandInKey,
+        p: &RemotePeer,
+        template: EntryTemplate,
+    ) -> anyhow::Result<Child> {
+        let init = ToChild::Init {
+            machine: p.machine.clone(),
+            remote: p.entry.clone(),
+            template,
+        };
+        let ChildHandle {
+            pid,
+            socket,
+            tx,
+            mut events,
+        } = self
+            .spawner
+            .spawn(&profile.sessions_dir, sock_dir, init)
+            .await?;
+        let forward = self.events_tx.clone();
+        let shared = Arc::downgrade(&self.shared);
+        let (k, dir, sock) = (key.clone(), profile.sessions_dir.clone(), socket.clone());
+        tokio::spawn(async move {
+            while let Some(ev) = events.recv().await {
+                if forward.send((k.clone(), ev)).await.is_err() {
+                    return;
+                }
+            }
+            if let Some(shared) = shared.upgrade() {
+                shared.child_gone(&k, pid, &dir, &sock).await;
+            }
+        });
+        Ok(Child {
+            pid,
+            socket,
+            sessions_dir: profile.sessions_dir.clone(),
+            tx,
+            remote: p.clone(),
+            missing_since: None,
+        })
+    }
+
+    /// The `rev` of the last applied snapshot; None until the first (so the first report after
+    /// a start asks for one).
+    pub fn applied_rev(&self) -> Option<String> {
+        self.shared
+            .rev
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Pids of the running stand-ins.
+    pub fn standin_pids(&self) -> HashSet<u32> {
+        self.shared
+            .pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Keys of the running stand-ins, sorted.
+    pub async fn standins(&self) -> Vec<StandInKey> {
+        let reg = self.shared.registry.lock().await;
+        let mut keys: Vec<StandInKey> = reg.children.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    /// The next event from any child (everything after `ready`), with its stand-in's key.
+    /// One reader at a time; children that exit are cleaned up without the reader's help.
+    pub async fn next_event(&self) -> Option<(StandInKey, FromChild)> {
+        self.events_rx.lock().await.recv().await
+    }
+
+    /// Live real entries per profile, minus stand-ins (for the report).
+    pub fn export(&self) -> Vec<PeerEntry> {
+        let skip = self.standin_pids();
+        self.profiles
+            .iter()
+            .flat_map(|p| {
+                read_live(&p.sessions_dir, &skip, &local_proc_start)
+                    .into_iter()
+                    .map(|l| PeerEntry {
+                        profile: p.id.clone(),
+                        session_id: l.session_id,
+                        job_id: l.job_id,
+                        name: l.name,
+                        status: l.status,
+                        kind: l.kind,
+                        cwd: l.cwd,
+                        started_at: l.started_at,
+                    })
+            })
+            .collect()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::fleet::peers::entry::{self, EntryTemplate, StandIn};
+    use crate::fleet::peers::standin;
+    use serde_json::{json, Value};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tokio::io::{duplex, AsyncWriteExt, BufReader};
+    use tokio::sync::Notify;
+
+    /// `/tmp/ptp-<8 hex>` (the 104-byte socket path limit rules out the usual temp dirs).
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new() -> Tmp {
+            let p = PathBuf::from(format!("/tmp/ptp-{}", crate::util::random_hex(4)));
+            std::fs::create_dir(&p).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Tmp(p)
+        }
+        fn sub(&self, name: &str) -> PathBuf {
+            let p = self.0.join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            p
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        /// `standin::run` in this process (its pid is ours: one per sessions dir at most).
+        InProcess,
+        /// A task that writes the entry files itself under a made-up pid.
+        Emulated,
+    }
+
+    struct Fake {
+        mode: Mode,
+        socks: PathBuf,
+        n: AtomicU32,
+        /// Pids the emulated children use before made-up ones.
+        pids: StdMutex<Vec<u32>>,
+        /// Emulated children write entries without the marker.
+        unmarked: bool,
+        kills: StdMutex<Vec<Arc<Notify>>>,
+        sock_dirs: StdMutex<Vec<PathBuf>>,
+    }
+
+    impl Fake {
+        fn new(mode: Mode, socks: PathBuf) -> Arc<Fake> {
+            Arc::new(Fake {
+                mode,
+                socks,
+                n: AtomicU32::new(0),
+                pids: StdMutex::new(Vec::new()),
+                unmarked: false,
+                kills: StdMutex::new(Vec::new()),
+                sock_dirs: StdMutex::new(Vec::new()),
+            })
+        }
+        fn spawned(&self) -> u32 {
+            self.n.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl Spawner for Fake {
+        async fn spawn(
+            &self,
+            sessions_dir: &Path,
+            sock_dir: &Path,
+            init: ToChild,
+        ) -> anyhow::Result<ChildHandle> {
+            let n = self.n.fetch_add(1, Ordering::SeqCst);
+            self.sock_dirs.lock().unwrap().push(sock_dir.to_path_buf());
+            match self.mode {
+                Mode::InProcess => {
+                    let own = self.socks.join(format!("c{n}"));
+                    std::fs::create_dir_all(&own).unwrap();
+                    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o700)).unwrap();
+                    let (to_child, child_in) = duplex(4 << 20);
+                    let (child_out, from_child) = duplex(4 << 20);
+                    let s = sessions_dir.to_path_buf();
+                    tokio::spawn(async move {
+                        if let Err(e) =
+                            standin::run(&s, &own, BufReader::new(child_in), child_out).await
+                        {
+                            eprintln!("fake child: {e:#}");
+                        }
+                    });
+                    attach(to_child, BufReader::new(from_child), &init).await
+                }
+                Mode::Emulated => {
+                    let pid = self.pids.lock().unwrap().pop().unwrap_or(3_000_000 + n);
+                    let ToChild::Init {
+                        machine,
+                        remote,
+                        template,
+                    } = init
+                    else {
+                        anyhow::bail!("expected init");
+                    };
+                    let proc_start = entry::proc_start(pid).unwrap_or_else(|_| "x".into());
+                    let mut stand = StandIn {
+                        pid,
+                        proc_start,
+                        socket: sock_dir.join(format!("{pid}.sock")),
+                        machine,
+                        remote,
+                        template,
+                    };
+                    let unmarked = self.unmarked;
+                    let entry_of = move |s: &StandIn| {
+                        let mut v = s.entry_json(1, 1, 1);
+                        if unmarked {
+                            v.as_object_mut().unwrap().remove("pooltimePeer");
+                        }
+                        v
+                    };
+                    let dir = sessions_dir.to_path_buf();
+                    entry::write_files(&dir, &stand, &entry_of(&stand))?;
+                    let (tx, mut rx) = mpsc::channel::<ToChild>(64);
+                    let (ev_tx, events) = mpsc::channel::<FromChild>(64);
+                    let kill = Arc::new(Notify::new());
+                    self.kills.lock().unwrap().push(kill.clone());
+                    let socket = stand.socket.clone();
+                    tokio::spawn(async move {
+                        let _ev_tx = ev_tx;
+                        loop {
+                            tokio::select! {
+                                m = rx.recv() => match m {
+                                    Some(ToChild::Update { name, status }) => {
+                                        stand.remote.name = name;
+                                        stand.remote.status = status;
+                                        entry::write_entry(&dir, pid, &entry_of(&stand)).unwrap();
+                                    }
+                                    Some(ToChild::Stop {}) | None => break,
+                                    Some(_) => {}
+                                },
+                                _ = kill.notified() => break,
+                            }
+                        }
+                        entry::remove_files(&dir, pid);
+                    });
+                    Ok(ChildHandle {
+                        pid,
+                        socket,
+                        tx,
+                        events,
+                    })
+                }
+            }
+        }
+    }
+
+    fn peer(profile: &str, machine: &str, sid: &str, started: u64) -> RemotePeer {
+        RemotePeer {
+            machine: machine.into(),
+            entry: PeerEntry {
+                profile: profile.into(),
+                session_id: sid.into(),
+                job_id: String::new(),
+                name: format!("task {sid}"),
+                status: "idle".into(),
+                kind: "interactive".into(),
+                cwd: "/Users/me/proj".into(),
+                started_at: Some(started),
+            },
+        }
+    }
+
+    fn manager(tmp: &Tmp, profiles: &[&str], spawner: Arc<Fake>) -> PeerManager {
+        let profiles = profiles
+            .iter()
+            .map(|id| PeerProfile {
+                id: id.to_string(),
+                sessions_dir: tmp.sub(&format!("{id}/sessions")),
+            })
+            .collect();
+        PeerManager::new(profiles, spawner, tmp.0.join("fleet/peers.json"))
+            .with_fallback_sock_dir(tmp.sub("socks"))
+    }
+
+    fn read_json(p: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    /// Every `<pid>.json` in `dir`, parsed.
+    fn entries(dir: &Path) -> Vec<Value> {
+        let mut out: Vec<Value> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                n.ends_with(".json")
+                    && n.trim_end_matches(".json")
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+            })
+            .map(|e| read_json(&e.path()))
+            .collect();
+        out.sort_by_key(|v| v["sessionId"].as_str().unwrap_or("").to_string());
+        out
+    }
+
+    async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn state_pids(tmp: &Tmp) -> Vec<u64> {
+        let v = read_json(&tmp.0.join("fleet/peers.json"));
+        let mut p: Vec<u64> = v["pids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_u64().unwrap())
+            .collect();
+        p.sort();
+        p
+    }
+
+    /// A real (unmarked) live entry for `pid`, its socket under `<tmp>/cc-socks`.
+    fn put_real_entry(dir: &Path, tmp: &Tmp, pid: u32, sid: &str) {
+        let socks = tmp.sub("cc-socks");
+        let v = json!({
+            "pid": pid, "sessionId": sid, "cwd": "/Users/me/p", "startedAt": 5,
+            "procStart": entry::proc_start(pid).unwrap(), "version": "2.1.400",
+            "peerProtocol": 1, "kind": "interactive", "entrypoint": "cli", "pidDomain": "darwin",
+            "messagingSocketPath": socks.join(format!("{pid}.sock")).to_string_lossy(),
+            "name": "local", "jobId": "j", "status": "busy",
+        });
+        std::fs::write(dir.join(format!("{pid}.json")), v.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn applied_rev_is_none_until_first_apply() {
+        let tmp = Tmp::new();
+        let m = manager(&tmp, &["default"], Fake::new(Mode::Emulated, tmp.sub("s")));
+        assert_eq!(m.applied_rev(), None);
+        m.apply("r1", &[], Instant::now()).await.unwrap();
+        assert_eq!(m.applied_rev().as_deref(), Some("r1"));
+        m.apply("r2", &[], Instant::now()).await.unwrap();
+        assert_eq!(m.applied_rev().as_deref(), Some("r2"));
+    }
+
+    #[tokio::test]
+    async fn apply_spawns_one_child_per_remote_peer_in_its_profile() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::InProcess, tmp.sub("s"));
+        let m = manager(&tmp, &["default", "work"], fake.clone());
+        let peers = [
+            peer("default", "mini-1", "aaaa1111-0000", 10),
+            peer("work", "mini-2", "bbbb2222-0000", 20),
+            peer("other", "mini-1", "cccc3333-0000", 30),
+        ];
+        m.apply("r1", &peers, Instant::now()).await.unwrap();
+        assert_eq!(fake.spawned(), 2);
+
+        let d = entries(&tmp.0.join("default/sessions"));
+        let w = entries(&tmp.0.join("work/sessions"));
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(d[0]["sessionId"], "aaaa1111-0000");
+        assert_eq!(d[0]["name"], "task aaaa1111-0000 (mini-1)");
+        assert_eq!(d[0]["pooltimePeer"]["machine"], "mini-1");
+        assert_eq!(w[0]["sessionId"], "bbbb2222-0000");
+        assert_eq!(w[0]["pooltimePeer"]["machine"], "mini-2");
+
+        let mut keys = m.standins().await;
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                ("default".into(), "mini-1".into(), "aaaa1111-0000".into()),
+                ("work".into(), "mini-2".into(), "bbbb2222-0000".into()),
+            ]
+        );
+        // No live local entries: the fallback socket dir.
+        assert!(fake
+            .sock_dirs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|d| d == &tmp.0.join("socks")));
+        assert_eq!(m.standin_pids(), HashSet::from([std::process::id()]));
+        assert_eq!(state_pids(&tmp), vec![u64::from(std::process::id())]);
+
+        // A second identical snapshot spawns nothing more.
+        m.apply("r1", &peers, Instant::now()).await.unwrap();
+        assert_eq!(fake.spawned(), 2);
+    }
+
+    #[tokio::test]
+    async fn inbound_lines_come_out_of_next_event_with_their_key() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::InProcess, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake);
+        m.apply(
+            "r1",
+            &[peer("default", "mini-1", "aaaa1111", 1)],
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        let e = &entries(&tmp.0.join("default/sessions"))[0];
+        let sock = PathBuf::from(e["messagingSocketPath"].as_str().unwrap());
+        let mut c = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        c.write_all(b"{\"hello\":1}\n").await.unwrap();
+        drop(c);
+        let got = tokio::time::timeout(Duration::from_secs(10), m.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            got,
+            (
+                ("default".into(), "mini-1".into(), "aaaa1111".into()),
+                FromChild::Inbound {
+                    line: "{\"hello\":1}".into()
+                }
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_updates_name_and_status_in_place() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::InProcess, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let mut p = peer("default", "mini-1", "aaaa1111", 1);
+        m.apply("r1", std::slice::from_ref(&p), Instant::now())
+            .await
+            .unwrap();
+        let dir = tmp.0.join("default/sessions");
+        assert_eq!(entries(&dir)[0]["status"], "idle");
+        p.entry.name = "renamed".into();
+        p.entry.status = "busy".into();
+        m.apply("r2", std::slice::from_ref(&p), Instant::now())
+            .await
+            .unwrap();
+        eventually("the update", || {
+            let e = &entries(&dir)[0];
+            e["name"] == "renamed (mini-1)" && e["status"] == "busy"
+        })
+        .await;
+        assert_eq!(fake.spawned(), 1);
+        assert_eq!(entries(&dir).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn removed_peer_survives_the_grace_then_stops() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let t0 = Instant::now();
+        m.apply("r1", &[peer("default", "mini-1", "aaaa1111", 1)], t0)
+            .await
+            .unwrap();
+        let dir = tmp.0.join("default/sessions");
+        assert_eq!(entries(&dir).len(), 1);
+        m.apply("r2", &[], t0).await.unwrap();
+        m.apply("r2", &[], t0 + Duration::from_secs(14))
+            .await
+            .unwrap();
+        assert_eq!(m.standins().await.len(), 1);
+        assert_eq!(entries(&dir).len(), 1);
+        // The grace also runs out on a tick, without a new snapshot.
+        m.tick(t0 + Duration::from_secs(16)).await;
+        assert!(m.standins().await.is_empty());
+        assert!(m.standin_pids().is_empty());
+        assert!(state_pids(&tmp).is_empty());
+        eventually("the child to clean up", || entries(&dir).is_empty()).await;
+
+        // Coming back within the grace keeps the same child.
+        m.apply("r3", &[peer("default", "mini-1", "bbbb2222", 1)], t0)
+            .await
+            .unwrap();
+        m.apply("r4", &[], t0 + Duration::from_secs(1))
+            .await
+            .unwrap();
+        m.apply(
+            "r5",
+            &[peer("default", "mini-1", "bbbb2222", 1)],
+            t0 + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        m.apply("r6", &[], t0 + Duration::from_secs(20))
+            .await
+            .unwrap();
+        m.apply("r6", &[], t0 + Duration::from_secs(34))
+            .await
+            .unwrap();
+        assert_eq!(m.standins().await.len(), 1);
+        assert_eq!(fake.spawned(), 2);
+    }
+
+    #[tokio::test]
+    async fn cap_keeps_the_64_newest() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default", "work"], fake.clone());
+        let mut peers: Vec<RemotePeer> = (1..=70u64)
+            .map(|i| peer("default", "mini-1", &format!("s{i:03}"), i * 1000))
+            .collect();
+        peers.push(peer("work", "mini-1", "w001", 1));
+        m.apply("r1", &peers, Instant::now()).await.unwrap();
+        let keys = m.standins().await;
+        let default: HashSet<String> = keys
+            .iter()
+            .filter(|k| k.0 == "default")
+            .map(|k| k.2.clone())
+            .collect();
+        let want: HashSet<String> = (7..=70).map(|i| format!("s{i:03}")).collect();
+        assert_eq!(default, want);
+        // The cap is per profile.
+        assert!(keys.iter().any(|k| k.0 == "work"));
+        assert_eq!(entries(&tmp.0.join("default/sessions")).len(), 64);
+        assert_eq!(m.standin_pids().len(), 65);
+    }
+
+    #[tokio::test]
+    async fn never_publishes_a_live_local_session_id() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        put_real_entry(&dir, &tmp, std::process::id(), "local-1");
+        m.apply(
+            "r1",
+            &[
+                peer("default", "mini-1", "local-1", 2),
+                peer("default", "mini-1", "remote-1", 1),
+            ],
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        let ids: Vec<String> = m.standins().await.into_iter().map(|k| k.2).collect();
+        assert_eq!(ids, vec!["remote-1".to_string()]);
+        // Stand-in sockets go beside the real sessions' sockets.
+        assert_eq!(fake.sock_dirs.lock().unwrap()[0], tmp.0.join("cc-socks"));
+
+        // A session that moves here: its stand-in goes at once, no grace.
+        let sleeper = Guard(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        put_real_entry(&dir, &tmp, sleeper.0.id(), "remote-1");
+        m.apply(
+            "r2",
+            &[peer("default", "mini-1", "remote-1", 1)],
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert!(m.standins().await.is_empty());
+        drop(sleeper);
+    }
+
+    /// Kills the child when dropped.
+    struct Guard(std::process::Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[tokio::test]
+    async fn export_skips_own_standins() {
+        let tmp = Tmp::new();
+        let sleeper = Guard(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let mut fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        {
+            let f = Arc::get_mut(&mut fake).unwrap();
+            f.unmarked = true;
+            f.pids.lock().unwrap().push(sleeper.0.id());
+        }
+        let m = manager(&tmp, &["default"], fake);
+        let dir = tmp.0.join("default/sessions");
+        put_real_entry(&dir, &tmp, std::process::id(), "local-1");
+        m.apply(
+            "r1",
+            &[peer("default", "mini-1", "remote-1", 1)],
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        // The stand-in's entry looks real (live pid, its own procStart, a cc-socks socket and,
+        // here, no marker): only the registry keeps it out.
+        assert_eq!(entries(&dir).len(), 2);
+        let out = m.export();
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].profile, "default");
+        assert_eq!(out[0].session_id, "local-1");
+        assert_eq!(out[0].name, "local");
+        assert_eq!(out[0].status, "busy");
+    }
+
+    #[tokio::test]
+    async fn child_that_dies_is_removed_and_respawned_on_next_apply() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let peers = [peer("default", "mini-1", "aaaa1111", 1)];
+        m.apply("r1", &peers, Instant::now()).await.unwrap();
+        let dir = tmp.0.join("default/sessions");
+        fake.kills.lock().unwrap()[0].notify_one();
+        eventually("the dead child to leave the registry", || {
+            m.standin_pids().is_empty()
+        })
+        .await;
+        assert!(m.standins().await.is_empty());
+        assert!(entries(&dir).is_empty());
+        m.apply("r1", &peers, Instant::now()).await.unwrap();
+        assert_eq!(fake.spawned(), 2);
+        assert_eq!(m.standins().await.len(), 1);
+    }
+
+    fn command_of(pid: u32) -> String {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn cleanup_removes_marked_entries_and_sockets() {
+        let tmp = Tmp::new();
+        let m = manager(&tmp, &["default"], Fake::new(Mode::Emulated, tmp.sub("s")));
+        let dir = tmp.0.join("default/sessions");
+        let socks = tmp.sub("cc-socks");
+        let marked = |pid: u32, sock: &Path| {
+            let s = StandIn {
+                pid,
+                proc_start: "x".into(),
+                socket: sock.to_path_buf(),
+                machine: "mini-1".into(),
+                remote: peer("default", "mini-1", &format!("s{pid}"), 1).entry,
+                template: EntryTemplate::default(),
+            };
+            entry::write_files(&dir, &s, &s.entry_json(1, 1, 1)).unwrap();
+        };
+        let bind = |p: &Path| std::os::unix::net::UnixListener::bind(p).unwrap();
+
+        // 1. A leftover stand-in process of ours: killed.
+        let mut ours = Guard(
+            std::process::Command::new("/bin/bash")
+                .args(["-c", "exec -a 'pooltime agent peer' /bin/sleep 30"])
+                .spawn()
+                .unwrap(),
+        );
+        let p1 = ours.0.id();
+        let start = std::time::Instant::now();
+        while !command_of(p1).contains("agent peer") {
+            assert!(start.elapsed() < Duration::from_secs(5), "exec -a");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let s1 = socks.join("1.sock");
+        let _l1 = bind(&s1);
+        marked(p1, &s1);
+        // 2. A marked entry whose pid is someone else's process now: not signalled, files go.
+        let other = Guard(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let p2 = other.0.id();
+        let s2 = socks.join("2.sock");
+        let _l2 = bind(&s2);
+        marked(p2, &s2);
+        // 3. A dead pid recorded in peers.json, entry without the marker.
+        let p3 = 2_000_000_001u32;
+        let s3 = socks.join("3.sock");
+        let _l3 = bind(&s3);
+        std::fs::write(
+            dir.join(format!("{p3}.json")),
+            json!({"pid": p3, "messagingSocketPath": s3.to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join(format!("{p3}.abc.key")), "{}").unwrap();
+        // 4. A real session of the owner: untouched (its pid is not recorded, no marker).
+        put_real_entry(&dir, &tmp, std::process::id(), "local-1");
+        // 5. A recorded pid that is alive but not a stand-in (pid reuse): left alone.
+        let reused = Guard(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let p5 = reused.0.id();
+        std::fs::write(
+            dir.join(format!("{p5}.json")),
+            json!({"pid": p5, "sessionId": "real"}).to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.0.join("fleet")).unwrap();
+        std::fs::write(
+            tmp.0.join("fleet/peers.json"),
+            json!({"pids": [p3, p5]}).to_string(),
+        )
+        .unwrap();
+
+        let n = m.cleanup_on_start().await.unwrap();
+        assert_eq!(n, 3);
+
+        // The stand-in process got SIGTERM.
+        let status = {
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(s) = ours.0.try_wait().unwrap() {
+                    break s;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "not terminated");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        // The other process lives on.
+        assert!(command_of(p2).contains("sleep"));
+
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let mut want = vec![format!("{}.json", std::process::id()), format!("{p5}.json")];
+        want.sort();
+        assert_eq!(left, want);
+        assert!(!s1.exists() && !s2.exists() && !s3.exists());
+        assert!(state_pids(&tmp).is_empty());
+        drop((other, reused));
+    }
+}
