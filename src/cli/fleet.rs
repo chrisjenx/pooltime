@@ -36,7 +36,8 @@ pub enum FleetCmd {
 
 #[derive(Debug, Args)]
 pub struct MoveArgs {
-    /// The session: its id, the start of its id, or its name.
+    /// The session: its id, the start of its id, or its name. With `--abort`, also the move's
+    /// id (`m` and 16 hex digits), for a move whose session row is gone (its source offline).
     pub session: String,
     /// Where to: a machine's name, `@remote` or `@local` (the least loaded machine there).
     #[arg(required_unless_present = "abort", conflicts_with = "abort")]
@@ -480,6 +481,19 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
             .any(|c| c == server_capability::MOVE),
         "the fleet server can't move sessions: update pooltime there"
     );
+    if args.abort && crate::fleet::proto::valid_move_id(&args.session) {
+        let id = &args.session;
+        return Ok(match client.abort_move(id).await {
+            Ok(rec) => {
+                println!("aborting move {id} to {}: {}", rec.to, move_line(&rec));
+                0
+            }
+            Err(e) => {
+                println!("can't abort move {id}: {}", refusal(&e));
+                1
+            }
+        });
+    }
     let s = pick_session(&snap, &args.session)?;
     let (sid, name) = (s.info.session_id.clone(), s.info.name.clone());
     if args.abort {
