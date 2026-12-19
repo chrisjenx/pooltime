@@ -420,7 +420,11 @@ fn drop_incoming(repo: &Path, name: &str) {
 /// worktree, a branch it made (one not in `before`, the repo's branches before it) and the
 /// bundle's refs.
 fn undo_half_made(repo: &Path, wt: &Path, before: &[String]) {
-    let branch = git_out(wt, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+    // Only the worktree's own: without its `.git` git would read the checkout above it.
+    let branch = std::fs::symlink_metadata(wt.join(".git"))
+        .is_ok()
+        .then(|| git_out(wt, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok())
+        .flatten();
     remove_worktree(repo, wt);
     if let Some(b) = branch.filter(|b| !before.is_empty() && !before.contains(b)) {
         let _ = git_out(repo, &["update-ref", "-d", &format!("refs/heads/{b}")]);
@@ -560,7 +564,7 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             .filter(|w| w.is_dir())
             .context("the session's new folder is gone")?;
         let new_cwd = folder_in(&wt, &code.rel_cwd);
-        let started_here = |attempted| started_in(&prof.dir, &job, &new_cwd, attempted);
+        let started_here = |attempted| started_in(&prof.dir, &job, &new_cwd, &wt, attempted);
         match started_here(rec.resume_attempted) {
             // A resume that ran before (the agent restarted after it, or it failed after
             // starting the job): it is running here; never removed, never started twice.
@@ -593,6 +597,7 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                     &sid,
                     &manifest.name,
                     manifest.model.as_deref(),
+                    manifest.effort.as_deref(),
                     &note,
                 )
                 .await;
@@ -617,15 +622,20 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
 /// Whether the profile at `cfg` has a job record `job`: `Some(true)` when it runs in
 /// `folder` (the moved session, started here), `Some(false)` when it is another folder's.
 /// After a resume was tried here (`attempted`), a record that doesn't say its folder yet (no
-/// `state.json`, or no `cwd` in it) is the resume's: never taken for a stale one.
-fn started_in(cfg: &Path, job: &str, folder: &Path, attempted: bool) -> Option<bool> {
+/// `state.json`, or no `cwd` in it) is the resume's: never taken for a stale one. Nor is one
+/// whose folder is elsewhere in the session's new worktree `wt` (the owner may have started it
+/// by hand there): only a record from outside it is stale.
+fn started_in(cfg: &Path, job: &str, folder: &Path, wt: &Path, attempted: bool) -> Option<bool> {
     let path = crate::fleet::claude::jobfiles::job_path(cfg, job)?;
     if !path.is_dir() {
         return None;
     }
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     match crate::fleet::claude::state::read(cfg, job).and_then(|s| s.cwd) {
-        Some(c) => Some(canon(Path::new(&c)) == canon(folder)),
+        Some(c) => {
+            let c = canon(Path::new(&c));
+            Some(c == canon(folder) || c.starts_with(canon(wt)))
+        }
         None => Some(attempted),
     }
 }

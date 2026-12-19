@@ -116,6 +116,7 @@ impl ClaudeCli {
         session_id: &str,
         name: &str,
         model: Option<&str>,
+        effort: Option<&str>,
         prompt: &str,
     ) -> Result<Dispatched> {
         if !valid_job_id(session_id) || session_id.len() < 8 {
@@ -134,6 +135,16 @@ impl ClaudeCli {
                 bail!("invalid model name {:?}", &m["--model=".len()..]);
             }
             args.push(m);
+        }
+        let effort = effort
+            .filter(|e| !e.is_empty())
+            .map(|e| format!("--effort={e}"));
+        if let Some(e) = &effort {
+            let v = &e["--effort=".len()..];
+            if v.len() > 20 || !v.chars().all(|c| c.is_ascii_alphanumeric()) {
+                bail!("invalid effort {v:?}");
+            }
+            args.push(e);
         }
         args.extend(["--", prompt]);
         let out = self.run(&args, Some(dir)).await?;

@@ -141,9 +141,19 @@ impl Moves {
         held.get(id).is_some_and(|h| came_back(&held, &h.rec))
     }
 
-    /// Whether any move held here is unfinished.
+    /// Whether any move held here still needs the server's commands: an unfinished one, or a
+    /// target whose start failed after the commit and can still be tried again (its manifest is
+    /// kept until the session runs).
     pub fn any_unfinished(&self) -> bool {
-        self.lock().values().any(|h| !h.rec.finished())
+        self.lock().values().any(|h| {
+            !h.rec.finished()
+                || (h.rec.side == MoveSide::Target
+                    && h.rec.step == MoveStep::Failed
+                    && self
+                        .dir
+                        .join(format!("{}.manifest.json", h.rec.id))
+                        .is_file())
+        })
     }
 
     /// The machine `session_id` is being moved to from here, while it is.
@@ -476,6 +486,28 @@ mod tests {
         assert_eq!(moves.moving(sid), None);
         assert!(updates.busy(true).is_none());
         assert_eq!(moves.progress()[0].step, MoveStep::Done);
+    }
+
+    #[test]
+    fn move_capability_stays_for_a_target_that_failed_after_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let moves = Moves::load(dir.path(), Arc::new(Shared::default()));
+        let mut m = AgentMove::new(
+            "m-failed-go",
+            "moves-test-failed-go",
+            MoveSide::Target,
+            "laptop",
+        );
+        m.step = MoveStep::Failed;
+        moves.put(&m).unwrap();
+        // Failed before it was ready (no manifest): nothing more comes for it.
+        assert!(!moves.any_unfinished());
+        // Failed to start after the commit: Go comes again, so `move` must stay advertised.
+        std::fs::write(dir.path().join("moves/m-failed-go.manifest.json"), "{}").unwrap();
+        assert!(moves.any_unfinished());
+        let mut r = crate::fleet::proto::MachineReport::default();
+        crate::fleet::agent::report::add_moves(&mut r, moves.progress(), moves.any_unfinished());
+        assert!(r.capabilities.iter().any(|c| c == "move"));
     }
 
     #[test]

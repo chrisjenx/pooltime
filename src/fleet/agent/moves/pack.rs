@@ -33,6 +33,9 @@ pub struct Manifest {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The session's `--effort`, as it was started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub from_machine: String,
     /// The session's folder on the source.
     pub old_cwd: PathBuf,
@@ -348,6 +351,7 @@ mod tests {
             session_id: SID.into(),
             name: "fix-login".into(),
             model: Some("opus".into()),
+            effort: Some("medium".into()),
             from_machine: "laptop".into(),
             old_cwd: "/Users/me/git/demo/.claude/worktrees/w".into(),
             code: Some(CodeState {

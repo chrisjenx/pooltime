@@ -745,6 +745,11 @@ async fn go_removes_stale_job_record_first() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
     // Another branch with unpushed commits: it stays, and both sides say so.
     git(&w.folder, &["branch", "stacked"]);
+    // Started with an effort: the resume keeps it.
+    let state = w.src.cfg.join("jobs").join(&w.job).join("state.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    v["respawnFlags"] = json!(["--model", "opus[1m]", "--effort", "high"]);
+    std::fs::write(&state, v.to_string()).unwrap();
     let rec = w.prepared().await;
     let id = w.move_id();
     let src = w.src.rec(&id);
@@ -768,7 +773,9 @@ async fn go_removes_stale_job_record_first() {
     let wt = rec.workdir.unwrap();
     let line = &calls[resume];
     assert!(
-        line.contains("--name=feat work") && line.contains("--model=opus"),
+        line.contains("--name=feat work")
+            && line.contains("--model=opus")
+            && line.contains("--effort=high"),
         "{line}"
     );
     assert!(
@@ -1333,5 +1340,27 @@ async fn go_after_a_resume_counts_a_job_without_its_folder_yet() {
             .any(|c| c.starts_with("rm") || c.starts_with("--bg")),
         "{calls:?}"
     );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn nested_checkout_keeps_the_worktree() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // An ignored clone inside the session's worktree, with work of its own.
+    let inner = w.folder.join("notes/lib");
+    std::fs::create_dir_all(&inner).unwrap();
+    git(&inner, &["init", "-q"]);
+    write(&inner.join("wip.txt"), "not pushed anywhere\n");
+    w.uploaded().await;
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::CleaningUp);
+    assert_eq!(
+        rec.detail.as_deref(),
+        Some("the session's worktree holds another checkout (1); remove it by hand")
+    );
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
+    assert!(inner.join("wip.txt").is_file());
     lock::clear_moving(&w.sid);
 }

@@ -376,6 +376,50 @@ fn unpushed_warning(branches: &[String]) -> Option<String> {
     ))
 }
 
+/// The `--model` and `--effort` the session's job was started with.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LaunchFlags {
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+/// [`LaunchFlags`] of job `job` in the profile at `cfg`: its `state.json`'s `respawnFlags`.
+fn launch_flags(cfg: &Path, job: &str) -> LaunchFlags {
+    crate::fleet::claude::jobfiles::job_path(cfg, job)
+        .and_then(|p| std::fs::read(p.join("state.json")).ok())
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .map(|v| flags_of(&v))
+        .unwrap_or_default()
+}
+
+/// [`LaunchFlags`] from a `state.json`'s `respawnFlags` (`["--model", "opus", …]` or
+/// `--model=opus`).
+fn flags_of(state: &serde_json::Value) -> LaunchFlags {
+    let args: Vec<&str> = state
+        .get("respawnFlags")
+        .and_then(|f| f.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str())
+        .collect();
+    let value = |flag: &str| -> Option<String> {
+        let eq = format!("{flag}=");
+        let mut found = None;
+        for (i, a) in args.iter().enumerate() {
+            if *a == flag {
+                found = args.get(i + 1).map(|v| (*v).to_owned());
+            } else if let Some(v) = a.strip_prefix(&eq) {
+                found = Some(v.to_owned());
+            }
+        }
+        found.filter(|v| !v.is_empty() && !v.starts_with('-'))
+    };
+    LaunchFlags {
+        model: value("--model"),
+        effort: value("--effort"),
+    }
+}
+
 /// What [`make_pack`] made.
 struct Packed {
     code: git::CodeState,
@@ -437,13 +481,22 @@ fn make_pack(
         .and_then(|j| crate::fleet::claude::state::read(cfg, j))
         .and_then(|s| s.name)
         .unwrap_or_else(|| "moved session".into());
+    let flags = rec
+        .job_id
+        .as_deref()
+        .map(|j| launch_flags(cfg, j))
+        .unwrap_or_default();
     git::bundle(&code, bundle)?;
     let manifest = pack::Manifest {
         version: pack::VERSION,
         move_id: rec.id.clone(),
         session_id: sid.to_owned(),
         name,
-        model: conversation::last_model(&transcript),
+        // As it was started (`opus[1m]` keeps its context size); else its last answer's.
+        model: flags
+            .model
+            .or_else(|| conversation::last_model(&transcript)),
+        effort: flags.effort,
         from_machine: machine.to_owned(),
         old_cwd: cwd.clone(),
         code: Some(code.clone()),
@@ -680,6 +733,14 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         _ => None,
     };
     if let (Some(_), Some(top)) = (&worktree, &top) {
+        // Another clone or worktree inside it would go too, unpushed work and all.
+        let t = top.clone();
+        let nested = tokio::task::spawn_blocking(move || ignored::nested_checkouts(&t)).await?;
+        if nested > 0 {
+            return Ok(Cleaned::Kept(format!(
+                "the session's worktree holds another checkout ({nested}); remove it by hand"
+            )));
+        }
         // The worktree goes with the job: what the pack did not carry is kept first.
         let (t, list, to) = (
             top.clone(),
@@ -753,7 +814,9 @@ fn keep_left(top: &Path, list: &Path, to: &Path) -> Result<usize> {
             continue;
         }
         let dest = to.join(&f.path);
-        crate::fleet::tls::create_private_dir(dest.parent().unwrap_or(to))?;
+        // Never the folder's name in the error: it may be an ignored one.
+        crate::fsutil::create_private_dir(dest.parent().unwrap_or(to))
+            .map_err(|e| anyhow::anyhow!("making a folder in {}: {e}", to.display()))?;
         match &f.link {
             Some(target) => {
                 let _ = std::fs::remove_file(&dest);
@@ -936,6 +999,52 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_flags_are_read_from_respawn_flags() {
+        let v = serde_json::json!({"respawnFlags": [
+            "--model", "opus[1m]", "--effort", "medium", "--name", "fix the bug"
+        ]});
+        assert_eq!(
+            flags_of(&v),
+            LaunchFlags {
+                model: Some("opus[1m]".into()),
+                effort: Some("medium".into())
+            }
+        );
+        let v = serde_json::json!({"respawnFlags": ["--model=sonnet", "--name", "x"]});
+        assert_eq!(
+            flags_of(&v),
+            LaunchFlags {
+                model: Some("sonnet".into()),
+                effort: None
+            }
+        );
+        // None, or a flag without its value.
+        assert_eq!(flags_of(&serde_json::json!({})), LaunchFlags::default());
+        let v = serde_json::json!({"respawnFlags": ["--model", "--effort", "high"]});
+        assert_eq!(
+            flags_of(&v),
+            LaunchFlags {
+                model: None,
+                effort: Some("high".into())
+            }
+        );
+        // Read from the job's state.json.
+        let cfg = tempfile::tempdir().unwrap();
+        let job = cfg.path().join("jobs/abcd1234");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(
+            job.join("state.json"),
+            r#"{"respawnFlags":["--model","opus"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            launch_flags(cfg.path(), "abcd1234").model.as_deref(),
+            Some("opus")
+        );
+        assert_eq!(launch_flags(cfg.path(), "ffff0000"), LaunchFlags::default());
+    }
 
     #[test]
     fn other_unpushed_branches_make_a_warning() {

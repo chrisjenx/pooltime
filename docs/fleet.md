@@ -1101,7 +1101,8 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    records the move as committed: **that is the only moment ownership changes**, so there is never a
    second copy running. Before it, an abort is always safe and the session carries on at the source.
    After it, the source only cleans up. The target then resumes the session
-   (`claude --bg --resume`, same session and job id, on the model of its last answer) with a first
+   (`claude --bg --resume`, same session and job id, with the `--model` and `--effort` it was
+   started with, else the model of its last answer) with a first
    message saying it moved, where its folder is now, that all changes are unstaged, what was
    running before the move, and its handover. The server's row follows the session to the target.
    A failed start is tried again (every 2 minutes) on the target, never on the source.
@@ -1113,8 +1114,9 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    pooltime never deletes (`git for-each-ref refs/pooltime/moved` lists them). A worktree that
    Claude Code made for the session is removed only while everything in it is in that ref. If the
    worktree changed after the move (new commits, say), the source keeps the job and its row says
-   "remove it by hand". A main checkout or another worktree is left exactly as it was, uncommitted
-   changes included, so the same changes may sit in two places.
+   "remove it by hand"; so does a worktree with another checkout inside it (a nested clone or
+   worktree, which nothing carries). A main checkout or another worktree is left exactly as it
+   was, uncommitted changes included, so the same changes may sit in two places.
 
    Before a worktree goes, the ignored files the pack did not carry (over a size limit, left by a
    `-` line of `.pooltime/move`, symlinks, or changed after packing) are copied to
@@ -1215,8 +1217,10 @@ source is told when it returns.
   server sends the start again every 2 minutes. There is no supported way to run it on the source
   again: the target owns it from the commit, and a second copy would follow. Fix what the error
   names on the target (often its Claude Code or its profile), or start it there by hand:
-  `claude --bg --resume <session id>` in the new worktree (`<repo>/.claude/worktrees/moved-<job>`).
-  The next try sees it running and doesn't start it twice.
+  `claude --bg --resume <session id>` in the session's own folder on the target. That is the new
+  worktree (`<repo>/.claude/worktrees/moved-<job>`, or `moved-<job>-2` and so on when that name
+  was taken) plus the folder the session had inside its checkout; the resume's first message names
+  it. The next try sees it running and doesn't start it twice.
 
 **Limits.**
 

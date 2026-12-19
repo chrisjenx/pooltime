@@ -317,6 +317,33 @@ pub fn not_build(top: &Path) -> Vec<Found> {
     .collect()
 }
 
+/// How many other checkouts (a folder with a `.git` file or folder: a nested clone or
+/// worktree) are inside the checkout `top`, below its top, outside build folders. Removing `top`
+/// would remove them, and nothing of them is carried or kept.
+pub fn nested_checkouts(top: &Path) -> usize {
+    let mut n = 0;
+    let mut stack = vec![top.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            // Only real folders (a symlink's target is not in the checkout).
+            if name == ".git" || is_skip_dir(&name) || !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let path = e.path();
+            if is_checkout(&path) {
+                n += 1;
+            } else {
+                stack.push(path);
+            }
+        }
+    }
+    n
+}
+
 /// Which ignored files of the checkout `top` to carry; `written` are the files the session
 /// wrote, relative to `top` (see [`super::conversation::written_paths`]).
 pub fn select(top: &Path, written: &[PathBuf]) -> Selection {
@@ -611,6 +638,20 @@ links/
         assert_eq!(last.path, "…and 4 more");
         assert_eq!(last.why, "not listed");
         assert_eq!(last.bytes, (0..4).map(|i| (5 << 20) + 1 + i).sum::<u64>());
+    }
+
+    #[test]
+    fn nested_checkouts_are_counted() {
+        let (_t, top) = repo("clones/\n.claude/\n");
+        assert_eq!(nested_checkouts(&top), 0);
+        let inner = top.join("clones/lib");
+        std::fs::create_dir_all(&inner).unwrap();
+        git(&inner, &["init", "-q"]);
+        // A worktree's `.git` is a file.
+        put(&top, ".claude/worktrees/x/.git", 10);
+        // Not in build folders.
+        put(&top, "node_modules/dep/.git", 10);
+        assert_eq!(nested_checkouts(&top), 2);
     }
 
     #[test]
