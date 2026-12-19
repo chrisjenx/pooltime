@@ -803,6 +803,55 @@ pub struct McpBrokered {
     /// Listed only to a client that asks with `?repos=1`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// The machine whose own Claude Code sign-in this is (`pooltime agent mcp adopt`), while
+    /// the broker still holds that sign-in. `None`: signed in on the fleet server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adopted_from: Option<String>,
+}
+
+/// `POST /fleet/v1/mcp-broker/{profile}/{name}/adopt`: hand a sign-in Claude Code made on a
+/// machine to the broker (a transfer: the machine stops using its copy once this succeeds).
+/// Every token and the client secret are credentials: never logged (see `Debug`).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpAdoptRequest {
+    /// The MCP server's URL, as the machine's Claude Code connects to it.
+    pub url: String,
+    /// Bind it to this repo (config sync's key), for a server a repo's local scope or
+    /// `.mcp.json` defines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// The client Claude Code registered (or was given) with the authorization server.
+    pub client_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    pub refresh_token: String,
+    /// The scope Claude Code was granted (asked for again on refresh).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// The authorization server Claude Code signed in with: the broker's own discovery must
+    /// find the same one, or the client id means nothing there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+}
+
+impl std::fmt::Debug for McpAdoptRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpAdoptRequest")
+            .field("url", &self.url)
+            .field("repo", &self.repo)
+            .field("issuer", &self.issuer)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The answer to an adopt: `adopted` (the broker took the sign-in and refreshed it once), or
+/// `already` (the broker already holds a working sign-in for the name at that URL, this one
+/// included after a transfer whose answer was lost). Either way the machine stops using its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpAdoptAnswer {
+    pub outcome: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

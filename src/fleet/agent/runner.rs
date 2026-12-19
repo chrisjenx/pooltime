@@ -504,6 +504,8 @@ async fn share_loop(
     let mut next_broker = Instant::now();
     let mut broker_cfg = (cfg.mcp_broker.clone(), cfg.role);
     let mut broker_warned = false;
+    let mut adopt_said: Vec<String> = Vec::new();
+    let mut adopted_seen = super::adopt::adopted(&state_dir, &profile);
     let claude_json = crate::claude_code::Profile::from_dir(&default.dir, &home).claude_json;
     let mut reported: Option<(usize, usize, bool)> = None;
     let mut tried: std::collections::HashMap<String, Instant> = Default::default();
@@ -528,6 +530,12 @@ async fn share_loop(
                 current = c.share;
                 next_sync = Instant::now();
             }
+        }
+        // A sign-in handed over by `pooltime agent mcp adopt`: the broker's entry at once.
+        let now_adopted = super::adopt::adopted(&state_dir, &profile);
+        if now_adopted != adopted_seen {
+            adopted_seen = now_adopted;
+            next_broker = Instant::now();
         }
         // With config sync on, the repos configured for the agent (`--repo`, setup) are trusted
         // in its default profile, those added later too. Other repos only follow the owner's
@@ -598,6 +606,9 @@ async fn share_loop(
                     config_dir: &default.dir,
                     sync_on: current.server,
                 };
+                if fresh.mcp_broker.adopt {
+                    adopt_pass(&fresh, &place, &mut adopt_said).await;
+                }
                 deliver_broker(link, cfg, &broker_cfg, &place, &mut broker_warned).await;
             }
         }
@@ -840,6 +851,35 @@ struct BrokerPlace<'a> {
     sync_on: bool,
 }
 
+/// Move the MCP sign-ins Claude Code made here into the broker (`[mcp_broker] adopt`), so a
+/// server the owner signs in to on this machine reaches every machine. What it did is logged
+/// (names and reasons only), each distinct line once.
+async fn adopt_pass(cfg: &AgentConfig, place: &BrokerPlace<'_>, said: &mut Vec<String>) {
+    if super::sync::find_pooltime(place.home).is_none() {
+        return;
+    }
+    let r = super::adopt::run(&super::adopt::Pass {
+        cfg,
+        state_dir: place.state_dir,
+        profile: place.profile,
+        config_dir: place.config_dir,
+        claude_json: place.claude_json,
+        home: place.home,
+        only: &[],
+        dry_run: false,
+        stores: crate::claude_code::mcp_oauth::stores,
+        client: None,
+    })
+    .await;
+    let lines = super::adopt::describe(&r);
+    for l in &lines {
+        if !said.contains(l) {
+            tracing::info!("mcp adopt: {l}");
+        }
+    }
+    *said = lines;
+}
+
 /// Point the fleet server's brokered MCP servers at its proxy in the default profile (or, when
 /// this machine doesn't use the broker, take them out again): every repo's in the user scope,
 /// repo-bound ones in the local scope of that repo's checkouts here, and the pool's MCP when
@@ -854,8 +894,12 @@ async fn deliver_broker(
 ) {
     use crate::fleet::proto::McpBrokerList;
     let pool_name = crate::claude_code::mcp::MCP_SERVER_NAME;
+    // Names this machine handed to the broker (`agent mcp adopt`) are used here whatever `use`
+    // says: their sign-in left this machine.
+    let adopted = super::adopt::adopted(place.state_dir, place.profile);
+    let enabled = broker.enabled(*role);
     let (servers, pool, pool_off): (Vec<crate::fleet::proto::McpBrokered>, bool, Option<String>) =
-        if !broker.enabled(*role) {
+        if !enabled && adopted.is_empty() {
             (Vec::new(), false, None)
         } else if cfg.trust.is_pinned() {
             // Claude Code checks the server's certificate against the system's authorities: a
@@ -883,11 +927,18 @@ async fn deliver_broker(
                         l.servers
                             .into_iter()
                             .filter(|s| {
-                                s.profile == place.profile && !broker.skip.contains(&s.name)
+                                s.profile == place.profile
+                                    && super::adopt::used_here(
+                                        broker,
+                                        *role,
+                                        &adopted,
+                                        &s.name,
+                                        s.repo.as_deref(),
+                                    )
                             })
                             .collect(),
-                        l.pool_mcp && !broker.skip.iter().any(|n| n == pool_name),
-                        l.pool_mcp_off,
+                        enabled && l.pool_mcp && !broker.skip.iter().any(|n| n == pool_name),
+                        l.pool_mcp_off.filter(|_| enabled),
                     ),
                     Err(_) => return,
                 },
@@ -936,7 +987,17 @@ async fn deliver_broker(
         place.config_dir.to_path_buf(),
         place.sync_on,
     );
-    let folders = (!bound.is_empty()).then(|| cfg.sync_folders());
+    let folders = (!bound.is_empty()).then(|| {
+        // A repo-bound name handed over from here: its checkout too, wherever it is.
+        let (mut folders, roots) = cfg.sync_folders();
+        for p in adopted.iter().filter_map(|a| a.path.as_ref()) {
+            let p = PathBuf::from(p);
+            if !folders.contains(&p) {
+                folders.push(p);
+            }
+        }
+        (folders, roots)
+    });
     let r = tokio::task::spawn_blocking(move || {
         // This machine's checkouts of each repo a sign-in is bound to, by config sync's key,
         // each where Claude Code keys its local scope (a git checkout's main worktree root).

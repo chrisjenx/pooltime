@@ -192,6 +192,20 @@ impl McpStore {
                  expires_ms INTEGER NOT NULL,
                  repo TEXT NOT NULL DEFAULT '',
                  replaces_url TEXT
+             );
+             CREATE TABLE IF NOT EXISTS mcp_adopted (
+                 profile TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 repo TEXT NOT NULL,
+                 token_hash TEXT NOT NULL,
+                 client_id TEXT NOT NULL,
+                 machine TEXT NOT NULL,
+                 at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (profile, name, repo)
+             );
+             CREATE TABLE IF NOT EXISTS mcp_adopters (
+                 machine TEXT PRIMARY KEY,
+                 since_ms INTEGER NOT NULL
              );",
         )?;
         migrate(&conn)?;
@@ -382,9 +396,13 @@ impl McpStore {
     pub fn list(&self, profile: Option<&str>, repos: bool) -> anyhow::Result<Vec<McpBrokered>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT profile, name, url, status, expires_ms, updated_ms, error, repo FROM mcp_grants
-             WHERE (?1 IS NULL OR profile = ?1) AND (?2 OR repo = '')
-             ORDER BY profile, name, repo",
+            "SELECT g.profile, g.name, g.url, g.status, g.expires_ms, g.updated_ms, g.error, g.repo,
+                    a.machine
+             FROM mcp_grants g LEFT JOIN mcp_adopted a
+               ON a.profile = g.profile AND a.name = g.name AND a.repo = g.repo
+                  AND a.client_id = g.client_id
+             WHERE (?1 IS NULL OR g.profile = ?1) AND (?2 OR g.repo = '')
+             ORDER BY g.profile, g.name, g.repo",
         )?;
         let rows = stmt
             .query_map(params![profile, repos], |r| {
@@ -398,6 +416,7 @@ impl McpStore {
                     updated_ms: r.get::<_, i64>(5)? as u64,
                     error: r.get(6)?,
                     repo: (!repo.is_empty()).then_some(repo),
+                    adopted_from: r.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -416,10 +435,97 @@ impl McpStore {
             "DELETE FROM mcp_logins WHERE profile = ?1 AND name = ?2 AND repo = ?3",
             params![profile, name, repo],
         )?;
+        conn.execute(
+            "DELETE FROM mcp_adopted WHERE profile = ?1 AND name = ?2 AND repo = ?3",
+            params![profile, name, repo],
+        )?;
         Ok(conn.execute(
             "DELETE FROM mcp_grants WHERE profile = ?1 AND name = ?2 AND repo = ?3",
             params![profile, name, repo],
         )? > 0)
+    }
+
+    /// Let `machine` hand new names' sign-ins to the broker (`pooltime server mcp allow-adopt`),
+    /// or (`on` false) no longer.
+    pub fn allow_adopter(&self, machine: &str, on: bool) -> anyhow::Result<()> {
+        let conn = self.conn();
+        if on {
+            conn.execute(
+                "INSERT OR IGNORE INTO mcp_adopters (machine, since_ms) VALUES (?1, ?2)",
+                params![machine, crate::util::now_ms() as i64],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM mcp_adopters WHERE machine = ?1",
+                params![machine],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether `machine` may hand the broker a name it doesn't broker yet.
+    pub fn may_adopt(&self, machine: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT 1 FROM mcp_adopters WHERE machine = ?1",
+                params![machine],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// The machines that may.
+    pub fn adopters(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT machine FROM mcp_adopters ORDER BY machine")?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Note that the grant `k` names came from `machine`'s refresh token (only its hash is kept),
+    /// so the same hand-over sent again (its answer lost) is known as done.
+    fn record_adopted(
+        &self,
+        k: &Key,
+        token_hash: &str,
+        client_id: &str,
+        machine: &str,
+    ) -> anyhow::Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO mcp_adopted (profile, name, repo, token_hash, client_id,
+                 machine, at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                k.0,
+                k.1,
+                k.2,
+                token_hash,
+                client_id,
+                machine,
+                crate::util::now_ms() as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The hash of the refresh token the grant `k` names was adopted from, while the grant is
+    /// still that adoption's (same client).
+    fn adopted_hash(&self, k: &Key) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT a.token_hash FROM mcp_adopted a JOIN mcp_grants g
+                   ON a.profile = g.profile AND a.name = g.name AND a.repo = g.repo
+                      AND a.client_id = g.client_id
+                 WHERE a.profile = ?1 AND a.name = ?2 AND a.repo = ?3",
+                params![k.0, k.1, k.2],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     fn mark(&self, k: &Key, status: Status, error: &str) -> anyhow::Result<()> {
@@ -1064,6 +1170,8 @@ pub struct Discovered {
     pub registration_endpoint: Option<String>,
     pub resource: String,
     pub scope: Option<String>,
+    /// The authorization server found.
+    pub issuer: String,
 }
 
 /// Start a sign-in to `req.url` as `profile`/`name`: discover, register (unless a client id is
@@ -1255,6 +1363,230 @@ pub async fn finish_login(
         Ok(Err(e)) => Callback::Failed(format!("{e:#}")),
         Err(e) => Callback::Failed(e.to_string()),
     }
+}
+
+/// What an adopt did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Adopted {
+    /// The broker took the sign-in and refreshed it once.
+    Taken,
+    /// It already holds a working sign-in for the name at that URL (this very one, from a
+    /// hand-over whose answer was lost, or another machine's): nothing changed.
+    Already,
+}
+
+/// Why an adopt was turned down; nothing was stored.
+#[derive(Debug)]
+pub enum AdoptError {
+    /// Not this caller's to do (a new name from a machine not allowed to add one, another URL).
+    Forbidden(String),
+    /// Something wrong with the request or the server's metadata.
+    Invalid(String),
+    /// The authorization server refused the refresh token (an OAuth error code only).
+    Refused(String),
+    /// Anything that may pass (the network, a 5xx, the store).
+    Failed(String),
+}
+
+impl std::fmt::Display for AdoptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AdoptError::Forbidden(s) | AdoptError::Invalid(s) | AdoptError::Failed(s) => {
+                f.write_str(s)
+            }
+            AdoptError::Refused(code) => write!(
+                f,
+                "the authorization server refused the sign-in ({code}); it stays on the machine"
+            ),
+        }
+    }
+}
+
+/// Who is adopting, and what they may do: admins may add a name or point one at another URL;
+/// a machine the owner allowed (`pooltime server mcp allow-adopt`) may add a name; any machine
+/// may hand over a sign-in for a name already brokered at the same URL that doesn't work.
+pub struct Adopter<'a> {
+    pub name: &'a str,
+    pub may_add: bool,
+    pub may_repoint: bool,
+}
+
+/// Take a sign-in Claude Code made on a machine (`req`) as `profile`/`name`: discover the
+/// server's token endpoint (the authorization server must be the one the client belongs to),
+/// refresh once to prove it, and store it as `pooltime server mcp login` would. Refresh tokens
+/// rotate, so after this the machine's copy is dead: the machine stops using it only once this
+/// answered, and a hand-over sent again is answered [`Adopted::Already`] from the token's hash.
+/// Under the name's lock, so a refresh or a sign-in can't interleave.
+pub async fn adopt(
+    b: &Broker,
+    profile: &str,
+    name: &str,
+    req: &crate::fleet::proto::McpAdoptRequest,
+    who: &Adopter<'_>,
+) -> Result<Adopted, AdoptError> {
+    let invalid = |s: String| AdoptError::Invalid(s);
+    if !valid_name(name) {
+        return Err(invalid(
+            "a server name is letters, digits, '-', '_' and '.' (at most 64)".into(),
+        ));
+    }
+    if !crate::fleet::sync::valid_profile(profile) {
+        return Err(invalid(format!("{profile}: not a profile id")));
+    }
+    let repo = req.repo.clone().unwrap_or_default();
+    if !repo.is_empty() && !valid_repo_key(&repo) {
+        return Err(invalid(
+            "not a repo key (git__host__owner__repo)".to_owned(),
+        ));
+    }
+    if req.refresh_token.is_empty() || req.client_id.is_empty() {
+        return Err(invalid(
+            "a sign-in is adopted with its client id and refresh token".into(),
+        ));
+    }
+    check_url(&req.url).map_err(|e| invalid(format!("{e:#}")))?;
+    let k = key(profile, name, &repo);
+    let failed = |e: anyhow::Error| AdoptError::Failed(format!("{e:#}"));
+    let _held = b.hold_at(&k).await.map_err(failed)?;
+    let hash = crate::fleet::sync::sha256_hex(req.refresh_token.as_bytes());
+    let (s, kk) = (b.store.clone(), k.clone());
+    let (existing, adopted) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        Ok((s.grant_at(&kk.0, &kk.1, &kk.2)?, s.adopted_hash(&kk)?))
+    })
+    .await
+    .map_err(|e| AdoptError::Failed(e.to_string()))?
+    .map_err(failed)?;
+    let at = if repo.is_empty() {
+        String::new()
+    } else {
+        format!(" (repo {repo})")
+    };
+    match &existing {
+        Some(g) if !same_url(&g.url, &req.url) => {
+            if !who.may_repoint {
+                return Err(AdoptError::Forbidden(format!(
+                    "{name}{at} is brokered at another URL: only an admin (or pooltime server mcp \
+                     login on the server) may change it"
+                )));
+            }
+        }
+        Some(g) => {
+            // This very hand-over again, or a sign-in the broker holds that works: keep it.
+            if adopted.as_deref() == Some(hash.as_str()) || g.status == Status::Ok {
+                return Ok(Adopted::Already);
+            }
+        }
+        None if !who.may_add => {
+            return Err(AdoptError::Forbidden(format!(
+                "{name}{at} isn't brokered yet, and this machine may not add names: allow it on \
+                 the fleet server (pooltime server mcp allow-adopt {}) or add it there \
+                 (pooltime server mcp login {name} --url URL)",
+                who.name
+            )));
+        }
+        None => {}
+    }
+    let net = b.net_for(&req.url);
+    let found = discover(net, &req.url, req.scope.clone())
+        .await
+        .map_err(|e| invalid(format!("{e:#}")))?;
+    if let Some(i) = req.issuer.as_deref().filter(|i| !i.is_empty()) {
+        if !same_issuer(i, &found.issuer) {
+            return Err(invalid(format!(
+                "{name}: the broker finds another authorization server than the one this sign-in \
+                 was made with; sign it in on the fleet server instead (pooltime server mcp login)"
+            )));
+        }
+    }
+    let mut client = Client {
+        client_id: req.client_id.clone(),
+        client_secret: req.client_secret.clone().filter(|s| !s.is_empty()),
+        auth_method: "none".into(),
+        token_endpoint: found.token_endpoint.clone(),
+        resource: found.resource.clone(),
+        scope: req.scope.clone().filter(|s| !s.is_empty()).or(found.scope),
+    };
+    if client.client_secret.is_some() {
+        client.auth_method = "client_secret_post".into();
+    }
+    let form = |c: &Client| {
+        let mut f = vec![
+            ("grant_type", "refresh_token".to_owned()),
+            ("refresh_token", req.refresh_token.clone()),
+            ("resource", c.resource.clone()),
+        ];
+        if let Some(s) = &c.scope {
+            f.push(("scope", s.clone()));
+        }
+        f
+    };
+    let mut answer = token_request(net, &client, form(&client)).await;
+    // A confidential client registered for HTTP Basic: the refused attempt used no token.
+    if client.client_secret.is_some()
+        && matches!(&answer, Err(OAuthError::Refused(c)) if c == "invalid_client")
+    {
+        client.auth_method = "client_secret_basic".into();
+        answer = token_request(net, &client, form(&client)).await;
+    }
+    let t = match answer {
+        Ok(t) => t,
+        Err(OAuthError::Refused(code)) => {
+            tracing::warn!(profile = %profile, server = %name, error = %code, "mcp broker: an adopted sign-in was refused");
+            return Err(AdoptError::Refused(code));
+        }
+        Err(OAuthError::Other(why)) => {
+            tracing::warn!(profile = %profile, server = %name, error = %why, "mcp broker: an adopted sign-in could not be refreshed");
+            return Err(AdoptError::Failed(format!(
+                "refreshing it failed ({why}); it stays on the machine"
+            )));
+        }
+    };
+    let now = crate::util::now_ms();
+    let g = Grant {
+        profile: profile.to_owned(),
+        name: name.to_owned(),
+        repo,
+        url: req.url.clone(),
+        client,
+        access_token: t.access_token,
+        // A server that doesn't rotate keeps the one handed over valid.
+        refresh_token: t.refresh_token.or_else(|| Some(req.refresh_token.clone())),
+        expires_ms: t.expires_in.map_or(0, |s| now + s * 1000),
+        status: Status::Ok,
+        error: None,
+        updated_ms: now,
+    };
+    b.set_backoff(&k, false);
+    // The refreshed tokens are now the only valid ones: their save is retried.
+    let mut last = None;
+    for attempt in 1..=SAVE_TRIES {
+        let (s, g, kk, h, by) = (
+            b.store.clone(),
+            g.clone(),
+            k.clone(),
+            hash.clone(),
+            who.name.to_owned(),
+        );
+        let r = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            s.save(&g)?;
+            s.record_adopted(&kk, &h, &g.client.client_id, &by)
+        })
+        .await;
+        match r {
+            Ok(Ok(())) => {
+                tracing::info!(by = %who.name, profile = %profile, server = %name, repo = %k.2, "mcp broker: adopted a machine's sign-in");
+                return Ok(Adopted::Taken);
+            }
+            Ok(Err(e)) => last = Some(format!("{e:#}")),
+            Err(e) => last = Some(e.to_string()),
+        }
+        tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
+    }
+    tracing::error!(profile = %profile, server = %name, "mcp broker: an adopted sign-in was refreshed but could not be stored; sign it in again");
+    Err(AdoptError::Failed(format!(
+        "the refreshed sign-in could not be stored ({}); sign it in again",
+        last.unwrap_or_default()
+    )))
 }
 
 /// An error string from a remote, cut short and kept to printable ASCII (it is shown in a page).
@@ -1513,6 +1845,7 @@ pub async fn discover(net: &Net, url: &str, scope: Option<String>) -> anyhow::Re
         registration_endpoint,
         resource,
         scope,
+        issuer: as_url.to_string(),
     })
 }
 

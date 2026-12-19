@@ -60,6 +60,24 @@ pub fn doctor_checks(
     if cfg.mcp_broker.enabled(cfg.role) {
         out.push(pool_check(fleet_dir, profile));
     }
+    let adopted = super::adopt::adopted(fleet_dir, profile);
+    if !adopted.is_empty() {
+        let names = adopted
+            .iter()
+            .map(super::adopt::AdoptedName::label)
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push(line(
+            Mark::Ok,
+            format!("MCP sign-ins moved from here to the broker (used here through it): {names}"),
+        ));
+    }
+    if cfg.mcp_broker.adopt {
+        out.push(line(
+            Mark::Ok,
+            "new MCP sign-ins made here move to the broker every minute (pooltime agent mcp adopt --auto off)",
+        ));
+    }
     if share.server || share.enabled() {
         out.extend(held_checks(claude_json));
     }
@@ -249,6 +267,32 @@ mod tests {
             d.path(),
         ));
         assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn moved_sign_ins_and_the_auto_mode_are_named() {
+        let d = tempfile::tempdir().unwrap();
+        let cj = d.path().join(".claude.json");
+        std::fs::write(
+            d.path().join("mcp-adopted-claude-personal.json"),
+            r#"{"adopted": [{"name": "chat", "url": "https://chat.example.com/mcp", "source": "plugin chat", "at_ms": 1},
+                            {"name": "errors", "repo": "git__example.com__acme__app", "url": "https://errors.example.com/mcp", "source": "project", "at_ms": 1}]}"#,
+        )
+        .unwrap();
+        let mut c = cfg(MachineRole::Light);
+        c.mcp_broker.adopt = true;
+        let got = texts(&doctor_checks(&c, "claude-personal", &cj, d.path()));
+        assert!(
+            got.iter().any(|l| l.contains(
+                "moved from here to the broker (used here through it): chat, errors (repo git__example.com__acme__app)"
+            )),
+            "{got:?}"
+        );
+        assert!(got.iter().any(|l| l.contains("--auto off")), "{got:?}");
+        assert_eq!(
+            crate::fleet::agent::adopt::lines(d.path(), "claude-personal").len(),
+            2
+        );
     }
 
     #[test]

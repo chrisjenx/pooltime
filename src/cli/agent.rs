@@ -526,6 +526,27 @@ pub enum AgentMcpCmd {
         #[arg(long, value_delimiter = ',')]
         skip: Option<Vec<String>>,
     },
+    /// Move MCP sign-ins Claude Code made on this machine (its plugins', user-scope and repo
+    /// servers') into the fleet server's broker, so every machine uses them with no sign-in of
+    /// its own. A transfer, not a copy (refresh tokens rotate): the broker refreshes each once
+    /// to prove it, then this machine drops its copy and uses the broker for that name. On a
+    /// failure nothing changes here. Adding a name the broker lacks needs
+    /// `pooltime server mcp allow-adopt MACHINE` on the fleet server first.
+    Adopt {
+        /// The servers to move (as Claude Code names them, a plugin's by its server name);
+        /// with none, --all.
+        names: Vec<String>,
+        /// Every signed-in server that can move.
+        #[arg(long, conflicts_with = "names")]
+        all: bool,
+        /// Only show what would move, and what stays and why.
+        #[arg(long)]
+        dry_run: bool,
+        /// Also move new sign-ins every minute (`on`), or stop (`off`). For the machine you
+        /// sign in on (the seed).
+        #[arg(long, value_parser = ["on", "off"])]
+        auto: Option<String>,
+    },
     /// Claude Code's headersHelper for brokered servers: prints this machine's fleet token as
     /// an Authorization header, only for its own fleet server's proxy URL and never to a
     /// terminal.
@@ -738,7 +759,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             let l: McpBrokerList = serde_json::from_slice(&body)?;
             super::server::print_brokered(&l.servers);
             let here = if !cfg.mcp_broker.enabled(cfg.role) {
-                "this machine doesn't use them (pooltime agent mcp use on)".to_owned()
+                "this machine doesn't use them (pooltime agent mcp use on), except names it moved there itself".to_owned()
             } else if cfg.trust.is_pinned() {
                 "this machine can't use them: the fleet server is pinned, not at a public https URL"
                     .to_owned()
@@ -802,6 +823,12 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                     "  {name} (in {path}): not used there, its entry was changed (pooltime agent mcp use takes it back)"
                 );
             }
+            for line in agent::adopt::lines(dir, &profile.id) {
+                println!("{line}");
+            }
+            if cfg.mcp_broker.adopt {
+                println!("new MCP sign-ins made here move to the broker (pooltime agent mcp adopt --auto off to stop)");
+            }
             for line in agent::mcp_status::pool_lines(
                 dir,
                 &profile.id,
@@ -821,6 +848,65 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 }
             }
             Ok(0)
+        }
+        AgentMcpCmd::Adopt {
+            names,
+            all: _,
+            dry_run,
+            auto,
+        } => {
+            if let Some(a) = &auto {
+                cfg.mcp_broker.adopt = a == "on";
+                cfg.save(dir)?;
+                println!(
+                    "{}",
+                    if cfg.mcp_broker.adopt {
+                        "new MCP sign-ins made here move to the broker every minute (the agent does it)"
+                    } else {
+                        "MCP sign-ins made here stay here (names moved before keep using the broker)"
+                    }
+                );
+                // Turning it on also moves what is there now; off moves nothing.
+                if !cfg.mcp_broker.adopt && names.is_empty() && !dry_run {
+                    return Ok(0);
+                }
+            }
+            let home = crate::config::home_dir().unwrap_or_default();
+            anyhow::ensure!(
+                dry_run || agent::sync::find_pooltime(&home).is_some(),
+                "no pooltime binary found for Claude Code's headersHelper: install pooltime on the PATH first"
+            );
+            let set = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
+            let profile = set.default();
+            let cj = crate::claude_code::Profile::from_dir(&profile.dir, &home).claude_json;
+            let r = agent::adopt::run(&agent::adopt::Pass {
+                cfg: &cfg,
+                state_dir: dir,
+                profile: &profile.id,
+                config_dir: &profile.dir,
+                claude_json: &cj,
+                home: &home,
+                only: &names,
+                dry_run,
+                stores: crate::claude_code::mcp_oauth::stores,
+                client: None,
+            })
+            .await;
+            let lines = agent::adopt::describe(&r);
+            if lines.is_empty() {
+                println!("no MCP sign-ins of Claude Code here ({})", profile.id);
+            }
+            for l in lines {
+                println!("{l}");
+            }
+            if r.moved.iter().any(|(_, o)| o != "would be moved") {
+                println!("the agent writes the broker's entries within seconds (pooltime agent mcp list)");
+            }
+            Ok(if r.blocked.is_some() || !r.failed.is_empty() {
+                1
+            } else {
+                0
+            })
         }
         AgentMcpCmd::Use { mode, skip } => {
             if let Some(m) = mode {

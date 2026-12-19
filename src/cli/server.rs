@@ -196,6 +196,16 @@ pub enum McpCmd {
     },
     /// Print the redirect URL to register with a server that needs a client id.
     CallbackUrl,
+    /// Let MACHINE hand the broker MCP sign-ins its own Claude Code made, for names the broker
+    /// doesn't have yet (`pooltime agent mcp adopt` there): a transfer, after which that
+    /// machine uses the broker too. Any machine may already hand over a sign-in for a name
+    /// brokered at the same URL; pointing a name at another URL stays `login`'s.
+    AllowAdopt {
+        machine: String,
+        /// Take the permission away again.
+        #[arg(long)]
+        off: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -491,6 +501,14 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             }
             let roles: Vec<&str> = revoked.iter().map(|r| r.as_str()).collect();
             println!("revoked {name} ({})", roles.join(", "));
+            // A machine joined again under this name starts without the MCP adopt permission.
+            if role.is_none_or(|r| r == Role::Machine)
+                && dir.join(crate::fleet::server::mcp::DB_FILE).exists()
+            {
+                if let Ok(store) = crate::fleet::server::mcp::McpStore::open(&dir) {
+                    let _ = store.allow_adopter(&name, false);
+                }
+            }
             Ok(0)
         }
         ServerCmd::Service(ServiceCmd::Install(args)) => {
@@ -703,6 +721,28 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
         }
         McpCmd::List => {
             print_brokered(&store.list(None, true)?);
+            let adopters = store.adopters()?;
+            if !adopters.is_empty() {
+                println!("may adopt their own sign-ins: {}", adopters.join(", "));
+            }
+            Ok(0)
+        }
+        McpCmd::AllowAdopt { machine, off } => {
+            anyhow::ensure!(
+                off || open_auth(dir)?
+                    .active_names(Role::Machine)?
+                    .contains(&machine),
+                "no machine named {machine} holds an active token (pooltime server tokens)"
+            );
+            store.allow_adopter(&machine, !off)?;
+            if off {
+                println!("{machine} may no longer hand new MCP sign-ins to the broker");
+            } else {
+                println!(
+                    "{machine} may hand its own MCP sign-ins to the broker \
+                     (pooltime agent mcp adopt there); revoking it takes this away"
+                );
+            }
             Ok(0)
         }
         McpCmd::Logout {
@@ -791,11 +831,14 @@ pub(crate) fn print_brokered(rows: &[crate::fleet::proto::McpBrokered]) {
             .filter(|_| r.status != "ok")
             .map(|e| format!(" ({e})"))
             .unwrap_or_default();
-        let repo = r
+        let mut repo = r
             .repo
             .as_deref()
             .map(|k| format!("  repo {k}"))
             .unwrap_or_default();
+        if let Some(m) = &r.adopted_from {
+            repo.push_str(&format!("  adopted from {m}"));
+        }
         println!(
             "{:<20} {:<16} {:<12}{why}  {expires}, refreshed {}  {}{repo}",
             r.name,
