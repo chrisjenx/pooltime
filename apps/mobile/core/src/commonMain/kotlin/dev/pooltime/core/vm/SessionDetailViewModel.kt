@@ -162,6 +162,8 @@ data class TranscriptUi(
     val rows: List<Row> = emptyList(),
     val subagents: Map<String, List<Item>> = emptyMap(),
     val loaded: Boolean = false,
+    /** Why the conversation isn't shown yet (it failed, or took too long): shown with Retry. */
+    val loadError: String? = null,
     val canLoadOlder: Boolean = false,
     val loadingOlder: Boolean = false,
     /** The last older page failed (shown with Retry; no more pages are asked for until then). */
@@ -304,6 +306,7 @@ class SessionDetailViewModel(
                 working = working,
                 live = session?.let(::pulses) == true,
                 loaded = t.loaded,
+                loadError = t.loadError,
                 canLoadOlder = t.before != null,
                 loadingOlder = t.loadingOlder,
                 olderError = t.olderError,
@@ -336,6 +339,11 @@ class SessionDetailViewModel(
     fun startTranscript() {
         visible = true
         if (offlineNow) transcriptRepo.showCache() else transcriptRepo.start()
+    }
+
+    /** Retry the conversation now (it failed or is taking long); nothing while offline. */
+    fun retryTranscript() {
+        if (visible && !offlineNow) transcriptRepo.retry()
     }
 
     fun stopTranscript() {

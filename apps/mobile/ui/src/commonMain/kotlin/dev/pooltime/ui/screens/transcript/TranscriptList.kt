@@ -80,9 +80,15 @@ fun TranscriptList(
     onLoadSubagent: (String) -> Unit,
     modifier: Modifier = Modifier,
     onRetryOlder: () -> Unit = onLoadOlder,
+    onRetry: () -> Unit = {},
 ) {
     if (!ui.loaded) {
-        Box(modifier) { CenteredMessage("Loading the conversation…", null, loading = true) }
+        // Never a spinner for ever: a first page that failed or is late says why, with Retry.
+        val error = ui.loadError
+        Box(modifier) {
+            if (error != null) CenteredMessage("Couldn't load the conversation", error, "Retry", onRetry)
+            else CenteredMessage("Loading the conversation…", null, loading = true)
+        }
         return
     }
     if (ui.items.isEmpty()) {

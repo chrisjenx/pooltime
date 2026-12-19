@@ -387,6 +387,52 @@ pub(crate) fn expand_tilde(path: &str, home: Option<&Path>) -> PathBuf {
     }
 }
 
+/// The home folder's folders macOS guards (Files and Folders privacy): the first time a program
+/// opens a file in one, macOS asks the user on that Mac, and the open waits for the answer, with
+/// no time limit.
+const PRIVACY_FOLDERS: [&str; 3] = ["Desktop", "Documents", "Downloads"];
+
+/// The place macOS asks about before `path` (absolute) can be opened, as its privacy settings
+/// name it: one of the home folder's [`PRIVACY_FOLDERS`], or the volumes under `/Volumes`.
+pub fn privacy_folder(path: &Path, home: Option<&Path>) -> Option<&'static str> {
+    if path.starts_with("/Volumes") {
+        return Some("network or removable volumes");
+    }
+    let rel = path.strip_prefix(home?).ok()?;
+    let first = rel.components().next()?.as_os_str().to_str()?;
+    PRIVACY_FOLDERS.into_iter().find(|f| *f == first)
+}
+
+/// Why a read of `path` on `machine` did not finish within `waited`: in a folder macOS guards
+/// (`folder`, see [`privacy_folder`]) that is almost surely its privacy prompt, waiting on that
+/// Mac for an answer.
+pub fn slow_read_error(
+    path: &str,
+    machine: &str,
+    folder: Option<&str>,
+    waited: std::time::Duration,
+) -> String {
+    match folder {
+        Some(f) => {
+            let place = if f.contains("volumes") {
+                f.to_owned()
+            } else {
+                format!("the {f} folder")
+            };
+            format!(
+                "{path} is in {place}, and macOS on {machine} is asking whether pooltime may \
+                 open files there: answer that prompt on {machine} (or allow pooltime in System \
+                 Settings › Privacy & Security › Files and Folders), then try again"
+            )
+        }
+        None => format!(
+            "{machine} did not finish reading {path} in {} s: try again in a moment (a long \
+             session's first look takes a while), or its disk or folder may not be answering",
+            waited.as_secs()
+        ),
+    }
+}
+
 /// What one session's transcript names (see `claude::refs`).
 pub trait Referenced {
     /// Whether it names the file at `p` (absolute, `.` and `..` folded, symlinks as written).
@@ -1358,6 +1404,38 @@ fn walk(dir: &Path, max_scanned: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privacy_folders_are_the_ones_macos_asks_about() {
+        let home = Path::new("/Users/me");
+        let at = |p: &str| privacy_folder(Path::new(p), Some(home));
+        assert_eq!(at("/Users/me/Documents/mockups/a.png"), Some("Documents"));
+        assert_eq!(at("/Users/me/Desktop/shot.png"), Some("Desktop"));
+        assert_eq!(at("/Users/me/Downloads/x.zip"), Some("Downloads"));
+        assert_eq!(
+            at("/Volumes/nas/share/a.txt"),
+            Some("network or removable volumes")
+        );
+        assert_eq!(at("/Users/me/git/repo/a.rs"), None);
+        assert_eq!(at("/Users/me/DocumentsOld/a.txt"), None, "a prefix only");
+        assert_eq!(at("/Users/other/Documents/a.txt"), None, "another user's");
+        assert_eq!(
+            privacy_folder(Path::new("/Users/me/Documents/a"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_read_that_hangs_says_why_and_what_to_do() {
+        let wait = std::time::Duration::from_secs(20);
+        let e = slow_read_error("~/Documents/a.png", "laptop", Some("Documents"), wait);
+        assert!(e.contains("Documents folder"), "{e}");
+        assert!(e.contains("laptop"), "{e}");
+        assert!(e.contains("Privacy & Security"), "{e}");
+        let e = slow_read_error("/srv/a.txt", "mini", None, wait);
+        assert!(e.contains("20 s"), "{e}");
+        assert!(e.contains("mini"), "{e}");
+    }
 
     #[test]
     fn lists_matching_files_under_a_root_only() {
