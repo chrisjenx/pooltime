@@ -214,6 +214,7 @@ async fn list(setup: &LocalSetup) -> anyhow::Result<Snap> {
                 super::convert(&FleetSession {
                     machine: setup.machine.clone(),
                     info,
+                    offline_since: None,
                     placement: None,
                 })
             })

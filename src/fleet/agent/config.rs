@@ -101,6 +101,12 @@ pub struct AgentConfig {
     /// `[mcp_broker]`: whether the fleet server's brokered MCP servers are used here.
     #[serde(default, skip_serializing_if = "super::mcp::BrokerConfig::is_default")]
     pub mcp_broker: super::mcp::BrokerConfig,
+    /// `[credentials]`: command-line sign-ins (gh, …) this machine publishes to the fleet.
+    #[serde(
+        default,
+        skip_serializing_if = "super::credentials::CredentialsConfig::is_default"
+    )]
+    pub credentials: super::credentials::CredentialsConfig,
     /// `[peers]`: sessions on other machines listed as local peers (macOS only).
     #[serde(default, skip_serializing_if = "PeersConfig::is_default")]
     pub peers: PeersConfig,
@@ -365,6 +371,7 @@ impl AgentConfig {
             attach: AttachConfig::default(),
             colors: BTreeMap::new(),
             mcp_broker: Default::default(),
+            credentials: Default::default(),
             peers: PeersConfig::default(),
             report_every: default_report_every(),
         }

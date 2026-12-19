@@ -39,6 +39,25 @@ type Shared = Arc<FleetState>;
 
 pub struct ApiError(StatusCode, String);
 
+/// Why no machine takes a command for `session_id` now: its machine is offline (the session is
+/// listed offline), or no machine has it.
+pub(crate) fn no_holder(
+    reg: &super::registry::Registry,
+    session_id: &str,
+    now: Instant,
+) -> ApiError {
+    match reg.offline_holder(session_id, now) {
+        Some(m) => ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!(
+                "machine {m} is offline (or still reconnecting): the session can be reached \
+                 again once it is back"
+            ),
+        ),
+        None => ApiError::new(StatusCode::NOT_FOUND, "no online machine has that session"),
+    }
+}
+
 impl ApiError {
     pub(super) fn new(status: StatusCode, message: impl Into<String>) -> ApiError {
         ApiError(status, message.into())
@@ -1103,12 +1122,12 @@ async fn session_action(
             ))
         }
     };
-    let machine = state
-        .registry()
-        .holder(&session_id, Instant::now())
-        .ok_or_else(|| {
-            ApiError::new(StatusCode::NOT_FOUND, "no online machine has that session")
-        })?;
+    let machine = {
+        let reg = state.registry();
+        let now = Instant::now();
+        reg.holder(&session_id, now)
+            .ok_or_else(|| no_holder(&reg, &session_id, now))?
+    };
     // Stopping, restoring, cutting and restarting a long session takes a while: wait for the
     // whole of the agent's budget for it, so the view gets the answer (and its prompt) rather
     // than a timeout.

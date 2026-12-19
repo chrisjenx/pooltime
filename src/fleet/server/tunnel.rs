@@ -42,9 +42,10 @@ pub const DEAD_AFTER: Duration = Duration::from_secs(60);
 /// The largest websocket frame or message either half may send; the splice holds at most one
 /// per direction.
 pub const FRAME_LIMIT: usize = 1 << 20;
-/// Concurrent attach streams (granted or open) one view may have: a spare per machine, and the
-/// sessions it watches. Counted apart from port tunnels, so spares never starve a browser.
-pub const ATTACH_PER_VIEW: usize = 16;
+/// Concurrent attach streams (granted or open) one view token may have: every view window on
+/// its computer shares it, each with a spare per machine and the sessions it watches. Counted
+/// apart from port tunnels, so spares never starve a browser.
+pub const ATTACH_PER_VIEW: usize = 64;
 /// Concurrent attach streams (granted or open) to one machine.
 pub const ATTACH_PER_MACHINE: usize = 32;
 /// Attach halves are pinged this often: a terminal should notice a dead link quickly.
@@ -666,25 +667,43 @@ mod tests {
             t.grant("phone", "laptop", PORT, t0).unwrap();
         }
         assert_eq!(t.grant("phone", "laptop", PORT, t0), Err(Limit::View));
-        // Port tunnels at their limit don't starve attach.
-        for _ in 0..ATTACH_PER_VIEW {
-            t.grant("phone", "laptop", Kind::Attach, t0).unwrap();
+        // Port tunnels at their limit don't starve attach (spread over machines, each under
+        // its own limit).
+        for i in 0..ATTACH_PER_VIEW {
+            let machine = format!("mini-{}", i % 4);
+            t.grant("phone", &machine, Kind::Attach, t0).unwrap();
         }
         assert_eq!(
-            t.grant("phone", "laptop", Kind::Attach, t0),
+            t.grant("phone", "mini-9", Kind::Attach, t0),
             Err(Limit::View)
         );
-        // Attach streams count per machine among attach streams only: 16 are the phone's, so 16
-        // more from other views fill laptop.
-        for _ in 0..ATTACH_PER_VIEW {
-            t.grant("tablet", "laptop", Kind::Attach, t0).unwrap();
+        // Attach streams count per machine among attach streams only: whichever views hold
+        // them, laptop takes no more than its own limit.
+        let mut t = Tunnels::default();
+        for i in 0..ATTACH_PER_MACHINE {
+            let view = if i % 2 == 0 { "phone" } else { "tablet" };
+            t.grant(view, "laptop", Kind::Attach, t0).unwrap();
         }
         assert_eq!(
             t.grant("other", "laptop", Kind::Attach, t0),
             Err(Limit::Machine)
         );
         assert!(t.grant("other", "mini", Kind::Attach, t0).is_ok());
-        assert_eq!(ATTACH_PER_MACHINE, 2 * ATTACH_PER_VIEW);
+    }
+
+    /// One view token serves every view window on its computer, each keeping a spare per
+    /// machine besides the sessions it has open: four windows over three machines fit.
+    #[test]
+    fn several_view_windows_on_one_token_fit() {
+        let t0 = Instant::now();
+        let mut t = Tunnels::default();
+        for _window in 0..4 {
+            for m in ["mini-1", "mini-2", "mini-3"] {
+                // Its spare there, and a session open there.
+                t.grant("laptop", m, Kind::Attach, t0).unwrap();
+                t.grant("laptop", m, Kind::Attach, t0).unwrap();
+            }
+        }
     }
 
     #[test]

@@ -47,6 +47,7 @@ fn glyph_style(info: &crate::fleet::proto::SessionInfo) -> Style {
         Group::NeedsInput => AMBER,
         Group::Idle => DARK_GREY,
         Group::Scheduled => GREEN,
+        Group::Offline => DARK_GREY,
         _ => match info.state {
             SessionState::Blocked => AMBER,
             SessionState::Failed => RED,
@@ -190,6 +191,8 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     };
     let (text, text_style) = if st.armed {
         (ARMED.to_owned(), Style::new().fg(ROSE))
+    } else if let Some(note) = super::model::offline_note(s, &app.snap, now_ms) {
+        (note, Style::new().fg(AMBER))
     } else if let Some(m) = &s.info.moving {
         let (text, tone) = super::model::move_note(m);
         let style = match tone {

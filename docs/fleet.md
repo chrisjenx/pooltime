@@ -564,6 +564,26 @@ are unknown the view shows a dim `…`. When the lookup fails it adds why: `gh n
 `gh not installed`, `rate limited`, `not found` or `PR lookup failed`. A failed round pauses the
 lookups for 1 to 10 minutes, depending on the reason.
 
+### Sessions of a machine that is offline
+
+When a machine goes offline (it restarts, sleeps or loses the network), its sessions stay in the
+list, under **Offline** at the bottom, as it last reported them: `mini-1 offline for 12m ·
+reconnects when it is back`. They don't count toward the header's totals. Opening one waits:
+the status line says so until the session opens by itself once its machine lists it again.
+`Esc`, opening or starting another session, or 10 minutes without the machine stop the wait. Replies, stop, remove, pin, rename and moves are refused with the machine's name
+rather than sent. The phone app lists them the same way and marks the session's own screen.
+
+When the machine is back, the sessions it lists again are live under their own ids. Those it
+does not list yet show `mini-1 is back: reconnecting…` for up to 2 minutes while its agent
+restores them, then go. The server keeps a machine's last known sessions for 7 days and saves
+them in `sessions.json` beside `fleet.db`, so a machine still offline after the fleet server
+restarts is listed with them too. Only what those rows need is saved (sessions, profiles,
+capabilities, when it was last heard from), when a machine's sessions change or it goes offline or
+comes back, and at least every 10 minutes. After a restart such a machine stays offline, with its
+saved sessions, until its agent sends a full report (within about 10 seconds of reconnecting),
+and nothing is sent to it before then. In the snapshot they are `offline_sessions`, each with
+`offline_since` (Unix ms), apart from `sessions`, so older views and apps simply don't show them.
+
 ### Opening a session
 
 Opening runs `claude attach` in the session's own folder: locally on this machine, or on another
@@ -583,11 +603,15 @@ fleet server older than the relay (it doesn't list `attach` in its capabilities)
 `ssh -t <ssh target>` as before, so `--ssh` is only needed for those machines and for
 `pooltime fleet onboard`.
 
-If the link drops (a laptop asleep, a network change, a server or agent restart), the view
-reconnects by itself and the session's screen is redrawn; keys typed meanwhile are dropped, not
-replayed. It gives up after a minute, saying why; a machine that refuses the session (at its limit
-of attach streams, say) ends it at once with its reason. A lost link ends only the attach client,
-never the session. The ssh details below apply to machines opened over ssh.
+If the link drops (a laptop asleep, a network change, a server or agent restart, or the machine
+failing to reach the server for a moment), the view reconnects by itself and the session's screen
+is redrawn; keys typed meanwhile are dropped, not replayed. It gives up after a minute, saying why;
+a machine that refuses the session (at its limit of attach streams, say) ends it at once with its
+reason. A lost link ends only the attach client, never the session: an agent updating itself
+closes its `claude attach` processes before it restarts, and the view opens the session again
+on the new agent. At most 64 attach streams are open per view token (shared by every view window
+on that computer, each keeping a waiting connection per machine) and 32 per machine. The ssh
+details below apply to machines opened over ssh.
 
 Opening and leaving are meant to feel like `claude agents`:
 
@@ -2155,6 +2179,7 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
 | Scripts the status line or a hook runs | the same files in the config dir: a file at its top with a script extension (`statusline-command.sh`, `notify.sh`, `.py`, `.js`…) or under `scripts/` or `bin/`, named by the `statusLine` command, its inner one or a hook command; the executable bit kept |
 | [Default colours by folder](#default-colours-by-folder) | `[colors]` in the agent's `agent.toml`, home paths fitted to each machine |
 | Plugins | enabled plugins this machine lacks are installed, for the user or for a repo; a marketplace it doesn't know is added first |
+| Whether Claude Code's diff panel is closed | `plugins/store/cc-plugin-diff_builtin-*.json`, the built-in diff mod's own store: Claude Code opens the panel by itself once Claude edits a file in a terminal 144 columns wide or more, until you close it, so a panel you closed on one machine stays closed in sessions on the others (and one you open again with `/diff` opens there too). Other mods' stores stay on each machine |
 
 - **Project memory** is matched by repo: the repo's `origin` URL (`git@github.com:me/app.git` and
   `https://github.com/me/app` are the same repo), or for a folder with no origin its path inside
@@ -2340,6 +2365,7 @@ On the fleet server:
 
 ```sh
 gh auth token | pooltime server secret set GITHUB_PERSONAL_ACCESS_TOKEN   # value from stdin, never an argument
+# (gh needs no copy by hand: the laptop publishes it, see Command-line sign-ins from the laptop)
 pooltime server secret set MY_TOKEN       # on a terminal: a hidden prompt
 pooltime server secret set DB_PASSWORD --machines mini-1,mini-2   # only those machines get it
 pooltime server secret list               # names, when each was set and for which machines
@@ -2366,6 +2392,71 @@ pooltime server secret rm MY_TOKEN
   wrote out of its settings when the server refuses its token.
 - Values live in the server's `sync.db` (mode 0600) and never appear in a log, report or CLI
   output.
+
+### Command-line sign-ins from the laptop
+
+Tools you are signed in to on the laptop (`gh`, and any other command-line tool you name) work
+in every session on every machine, with no sign-in there: the laptop's agent reads each tool's
+current credential and publishes it as secrets (above), which every machine that takes secrets
+puts in its Claude Code settings' `env`.
+
+```sh
+# On the fleet server, once: this machine may publish its sign-ins.
+pooltime server secret allow-adopt laptop
+# On the laptop:
+pooltime agent credentials list               # the tools, whether each is signed in here (never a value)
+pooltime agent credentials adopt --dry-run    # what would be published
+pooltime agent credentials adopt              # publish now (or name some: adopt gh)
+pooltime agent credentials adopt --auto on    # and every new sign-in, each minute (the agent does it)
+pooltime agent credentials adopt --auto off   # stop (what was published stays: secret rm NAME)
+```
+
+- **Built in:** `gh`. The agent runs `gh auth token` and publishes it as `GH_TOKEN` (read by `gh`,
+  and by git through `gh auth setup-git`) and `GITHUB_PERSONAL_ACCESS_TOKEN` (read by the github
+  MCP plugin). A machine's sessions then use your GitHub account; one with a `gh` login of its own
+  still prefers `GH_TOKEN` there.
+- **Any other tool** is a few lines of `~/.pooltime/fleet/agent.toml` on the laptop: a command that
+  prints the credential (one word on stdout, exit 0 when signed in) and the variables it goes
+  into. `unset` names more variables to take out of the command's environment (others the tool
+  would print instead of its own sign-in; `gh`'s are `GITHUB_TOKEN` and the enterprise ones). A
+  `[[credentials.tools]]` named like a built-in one replaces it, and `skip` leaves tools out:
+
+  ```toml
+  [credentials]
+  adopt = true
+  skip = []
+
+  [[credentials.tools]]
+  name = "mytool"
+  command = ["mytool", "auth", "print-token"]   # a full path, or found on PATH, in ~/.local/bin, /opt/homebrew/bin, /usr/local/bin
+  env = ["MYTOOL_TOKEN"]
+  unset = []                                    # optional
+  ```
+
+  Wrap a tool that prints more than the credential in `sh -c '…'`. The names follow the secret
+  rules above (no `PATH`, `ANTHROPIC_*` and the like), at most 16 per tool.
+- **A copy, not a move.** It suits credentials that stay valid while copied: an API key, a GitHub
+  OAuth token. A sign-in whose refresh token rotates would sign the copies out; MCP sign-ins move
+  to the broker instead ([below](#moving-this-machines-sign-ins-to-the-broker)).
+- **When it is sent.** Each pass runs every tool's command with the tool's own variables taken out
+  of its environment (so it reports its own sign-in). A tool that isn't installed, isn't signed
+  in, or prints anything but one word is skipped, and nothing on the server changes. A sign-in is
+  sent when it differs from the last one published from here, and again every 6 hours; the agent
+  keeps a digest of what it sent (never the value; keyed with a random key of this machine's) in
+  `~/.pooltime/fleet/credentials-adopted.json`. Signing in again on the laptop (a new token)
+  reaches every machine within about two minutes.
+- **Who may.** Only a machine the owner named with `pooltime server secret allow-adopt MACHINE`
+  (`--off` takes it back; `pooltime server revoke MACHINE` does too), so a stolen machine token
+  alone can't put values in every machine's settings. `pooltime server secret list` shows
+  `adopted from laptop (gh)`.
+- **The admin's choice wins.** A name set with `pooltime server secret set` (a fine-grained
+  `GITHUB_PERSONAL_ACCESS_TOKEN`, say) is never replaced by a published value: `adopt` says it was
+  left as set. To let the laptop's sign-in take it over, `pooltime server secret rm` it first and
+  run `pooltime agent credentials adopt`.
+- **Removing it.** Signing out on the laptop doesn't remove the published copy (a tool that can't
+  be read is skipped, never taken as signed out): `pooltime server secret rm GH_TOKEN` does, and
+  the laptop doesn't publish that same value again. A new sign-in there (a different token) is
+  published as usual.
 
 ### MCP servers that sign in (OAuth)
 

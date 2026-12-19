@@ -79,7 +79,15 @@ pub async fn open(
     profiles: Arc<ProfileSet>,
     place: OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
-    let ws = dialer.dial(&format!("/fleet/v1/attach/{id}/agent")).await?;
+    // Failing to reach the server is no refusal: answered as the server says when nothing
+    // came, the view tries again (it takes any other answer for the machine's "no" and ends).
+    let ws = match dialer.dial(&format!("/fleet/v1/attach/{id}/agent")).await {
+        Ok(ws) => ws,
+        Err(e) => {
+            tracing::warn!(%machine, "attach stream not joined: {e:#}");
+            anyhow::bail!(crate::fleet::server::tunnel::NO_ANSWER);
+        }
+    };
     let machine = machine.to_owned();
     tracing::info!(%machine, "attach started");
     tokio::spawn(async move {
@@ -244,6 +252,7 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
     .context("starting claude attach")?;
     let pid = child.id() as libc::pid_t;
     let done = Arc::new(AtomicBool::new(false));
+    CHILDREN.add(pid, done.clone());
     let (exit_tx, exited) = oneshot::channel();
     {
         let done = done.clone();
@@ -384,6 +393,54 @@ fn signal_group(pid: libc::pid_t, reaped: &AtomicBool, sig: libc::c_int) {
     }
 }
 
+/// The `claude attach` children not yet reaped (each with its reaped flag), so all of them can
+/// be hung up before the agent re-executes itself: their reapers are threads, which the exec
+/// ends, and the new program never waits for children it didn't start.
+#[derive(Default)]
+pub struct Children(std::sync::Mutex<Vec<(libc::pid_t, Arc<AtomicBool>)>>);
+
+static CHILDREN: Children = Children(std::sync::Mutex::new(Vec::new()));
+
+impl Children {
+    fn add(&self, pid: libc::pid_t, done: Arc<AtomicBool>) {
+        let mut live = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|(_, d)| !d.load(Ordering::SeqCst));
+        live.push((pid, done));
+    }
+
+    /// Hang up every child not yet reaped: SIGHUP, SIGKILL to those still there after
+    /// `grace`, then wait up to `grace` again for them to be reaped. How many there were.
+    pub fn hang_up_all(&self, grace: Duration) -> usize {
+        let live: Vec<_> = {
+            let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            g.drain(..)
+                .filter(|(_, d)| !d.load(Ordering::SeqCst))
+                .collect()
+        };
+        let reaped = |grace: Duration| {
+            let t0 = Instant::now();
+            while t0.elapsed() < grace && !live.iter().all(|(_, d)| d.load(Ordering::SeqCst)) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        for (pid, done) in &live {
+            signal_group(*pid, done, libc::SIGHUP);
+        }
+        reaped(grace);
+        for (pid, done) in &live {
+            signal_group(*pid, done, libc::SIGKILL);
+        }
+        reaped(grace);
+        live.len()
+    }
+}
+
+/// Hang up and reap every `claude attach` this agent runs (it is about to re-execute itself);
+/// how many there were. Their views reconnect to the new agent as after any lost link.
+pub fn hang_up_children() -> usize {
+    CHILDREN.hang_up_all(HANGUP_GRACE)
+}
+
 /// The child (leading its own session and process group). Dropped before it has been reaped
 /// (the task cancelled), it is hung up and then killed from a thread of its own.
 struct ChildGuard {
@@ -427,6 +484,71 @@ impl Drop for ChildGuard {
 mod tests {
     use super::*;
     use crate::fleet::agent::profiles::fake::FakeProfiles;
+
+    /// A child of its own process group, reaped by a thread of its own as the agent's are.
+    fn watched(children: &Children, script: &str) -> Arc<AtomicBool> {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        // SAFETY: setsid only, between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        children.add(child.id() as libc::pid_t, done.clone());
+        let d = done.clone();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            d.store(true, Ordering::SeqCst);
+        });
+        done
+    }
+
+    /// Before the agent re-executes itself every `claude attach` it runs is hung up (killed if
+    /// it ignores that) and reaped: after the exec nothing would reap it.
+    #[test]
+    fn every_child_is_hung_up_and_reaped_before_a_re_exec() {
+        let children = Children::default();
+        let quits = watched(&children, "exec sleep 30");
+        let stays = watched(&children, "trap '' HUP; sleep 30 & wait");
+        let t0 = Instant::now();
+        assert_eq!(children.hang_up_all(Duration::from_millis(300)), 2);
+        assert!(quits.load(Ordering::SeqCst) && stays.load(Ordering::SeqCst));
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        // Nothing left to hang up.
+        assert_eq!(children.hang_up_all(Duration::from_millis(300)), 0);
+    }
+
+    /// A dial-back that fails on the way (the server unreachable, say) is answered as "the
+    /// machine didn't answer": the view tries again, as it would after any lost link, instead
+    /// of taking it for the machine's refusal.
+    #[tokio::test]
+    async fn a_failed_dial_back_is_not_a_refusal() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dialer = Dialer::new(
+            &format!("https://127.0.0.1:{port}"),
+            crate::fleet::tls::Trust::System,
+            Path::new("/nonexistent/cert.pem"),
+            "token",
+        )
+        .unwrap();
+        let fp = FakeProfiles::new(&[".claude-a"]);
+        let place = Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .unwrap();
+        let err = open("mini-1", &dialer, "abcd", Arc::new(fp.set()), place)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), crate::fleet::server::tunnel::NO_ANSWER);
+    }
 
     #[test]
     fn attach_command_has_no_shell_and_its_profile_env() {

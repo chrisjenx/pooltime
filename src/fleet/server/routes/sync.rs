@@ -4,19 +4,27 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use serde::Deserialize;
 
 use super::{authorize, internal, json_body, ApiError, Shared};
-use crate::fleet::proto::{SecretsAnswer, SyncIndex, SyncOutcome, SyncPush, SyncPushAnswer};
+use crate::fleet::proto::{
+    SecretAdoptAnswer, SecretAdoptRequest, SecretsAnswer, SyncIndex, SyncOutcome, SyncPush,
+    SyncPushAnswer,
+};
 use crate::fleet::server::auth::Role;
 use crate::fleet::server::sync::SyncStore;
 use crate::fleet::server::FleetState;
 
 /// A push carries base64 bodies of at most 1 MiB each.
 const PUSH_LIMIT: usize = 64 << 20;
+/// An adopted sign-in: a few short values.
+const ADOPT_LIMIT: usize = 64 << 10;
+/// At most this many names per adopted sign-in, each value at most [`MAX_VALUE`] bytes.
+const MAX_NAMES: usize = 16;
+const MAX_VALUE: usize = 8 << 10;
 
 pub(super) fn routes() -> Router<Shared> {
     Router::new()
@@ -27,6 +35,10 @@ pub(super) fn routes() -> Router<Shared> {
                 .layer(axum::extract::DefaultBodyLimit::max(PUSH_LIMIT)),
         )
         .route("/fleet/v1/secrets", get(secrets))
+        .route(
+            "/fleet/v1/secrets/adopt",
+            post(adopt).layer(axum::extract::DefaultBodyLimit::max(ADOPT_LIMIT)),
+        )
 }
 
 fn store(state: &FleetState) -> Result<&SyncStore, ApiError> {
@@ -123,4 +135,79 @@ async fn secrets(
         .map_err(|e| internal(e.into()))?
         .map_err(internal)?;
     Ok(Json(SecretsAnswer { secrets }))
+}
+
+/// `POST /fleet/v1/secrets/adopt`: a sign-in a machine's agent read from one of its
+/// command-line tools (`pooltime agent credentials adopt`), stored as secrets every machine that
+/// takes secrets gets. Only a machine the owner allowed (`pooltime server secret allow-adopt`)
+/// may, so a stolen machine token alone can't put values in every machine's settings. The body
+/// holds credentials: never logged (names only).
+async fn adopt(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<SecretAdoptAnswer>, ApiError> {
+    let p = authorize(&state, &headers, Role::Machine)?;
+    let store = store(&state)?.clone();
+    let req: SecretAdoptRequest =
+        json_body(&body, r#"{"tool": "gh", "values": {"GH_TOKEN": "…"}}"#)?;
+    let bad = |m: String| ApiError::new(StatusCode::BAD_REQUEST, m);
+    if req.tool.is_empty()
+        || req.tool.len() > 40
+        || !req
+            .tool
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(bad("a tool name is 1 to 40 letters, digits, - or _".into()));
+    }
+    if req.values.is_empty() || req.values.len() > MAX_NAMES {
+        return Err(bad(format!(
+            "an adopted sign-in has 1 to {MAX_NAMES} names"
+        )));
+    }
+    for (name, value) in &req.values {
+        if !crate::fleet::sync::valid_secret_name(name) {
+            return Err(bad(format!(
+                "{name}: not a name a secret may have (an environment variable name, not one that changes what programs run)"
+            )));
+        }
+        if value.is_empty()
+            || value.len() > MAX_VALUE
+            || value.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(bad(format!(
+                "{name}: a value is one word of at most {MAX_VALUE} bytes"
+            )));
+        }
+    }
+    let (s2, machine) = (store.clone(), p.name.clone());
+    let allowed = tokio::task::spawn_blocking(move || s2.may_adopt_secrets(&machine))
+        .await
+        .map_err(|e| internal(e.into()))?
+        .map_err(internal)?;
+    if !allowed {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{} may not publish its sign-ins: on the fleet server, pooltime server secret allow-adopt {}",
+                p.name, p.name
+            ),
+        ));
+    }
+    let (machine, tool) = (p.name.clone(), req.tool.clone());
+    let done = tokio::task::spawn_blocking(move || {
+        store.adopt_secrets(&machine, &tool, &req.values, crate::util::now_ms())
+    })
+    .await
+    .map_err(|e| internal(e.into()))?
+    .map_err(|e| bad(e.to_string()))?;
+    if !done.changed.is_empty() {
+        tracing::info!(machine = %p.name, tool = %req.tool, names = ?done.changed, "secrets: sign-in adopted");
+    }
+    Ok(Json(SecretAdoptAnswer {
+        changed: done.changed,
+        unchanged: done.unchanged,
+        kept: done.kept,
+    }))
 }

@@ -731,6 +731,10 @@ pub struct FleetSession {
     /// otherwise and by older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<Placement>,
+    /// When its machine was last heard from (Unix ms): set only on the rows of
+    /// [`Snapshot::offline_sessions`], which nothing can be sent to until the machine is back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_since: Option<u64>,
 }
 
 /// One machine as a view sees it.
@@ -780,6 +784,13 @@ pub struct Snapshot {
     /// The assistant's summary, when it is on ([`AssistantBrief`]). Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant: Option<AssistantBrief>,
+    /// Sessions of machines that are offline, as each last reported them, and those a machine
+    /// back online has not listed again yet: each with [`FleetSession::offline_since`]. They are
+    /// shown, not acted on, and come back in `sessions` once their machine lists them. Not in
+    /// `sessions`, so older views (and every command) never take them for live ones. Empty from
+    /// older servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline_sessions: Vec<FleetSession>,
 }
 
 /// Capability names a server lists in [`Snapshot::server_capabilities`].
@@ -911,6 +922,38 @@ impl std::fmt::Debug for SecretsAnswer {
             .field("names", &self.secrets.keys().collect::<Vec<_>>())
             .finish()
     }
+}
+
+/// `POST /fleet/v1/secrets/adopt`: a sign-in a machine's agent read from a command-line tool
+/// (`gh auth token`, …), to hand to every machine as secrets. Credentials: never logged.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretAdoptRequest {
+    /// The tool it came from (`gh`), for `pooltime server secret list`.
+    pub tool: String,
+    /// Environment variable name to value.
+    pub values: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for SecretAdoptRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretAdoptRequest")
+            .field("tool", &self.tool)
+            .field("names", &self.values.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// What the server did with an adopted sign-in's names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretAdoptAnswer {
+    /// Stored: new, or a new value.
+    pub changed: Vec<String>,
+    /// Already held this value from this machine.
+    pub unchanged: Vec<String>,
+    /// Left as the owner chose (set, or removed, by an admin on the fleet server).
+    pub kept: Vec<String>,
 }
 
 /// One MCP server the fleet server signs in to (`GET /fleet/v1/mcp-broker`). Never a token.
@@ -2370,6 +2413,7 @@ mod tests {
         let fs = FleetSession {
             machine: "m".into(),
             info: sample_session(),
+            offline_since: None,
             placement: None,
         };
         let v = serde_json::to_value(&fs).unwrap();

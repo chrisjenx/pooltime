@@ -86,6 +86,9 @@ import dev.pooltime.ui.components.TabletopSplit
 import dev.pooltime.ui.components.imeVisible
 import dev.pooltime.ui.components.Gap
 import dev.pooltime.ui.components.LinkBanner
+import dev.pooltime.ui.components.OfflineBanner
+import dev.pooltime.core.sessions.offlineMessage
+import androidx.compose.ui.platform.testTag
 import dev.pooltime.ui.components.Pill
 import dev.pooltime.ui.components.SectionLabel
 import dev.pooltime.ui.components.StateGlyph
@@ -118,6 +121,9 @@ import dev.pooltime.ui.screens.transcript.RewindDoneBanner
 import dev.pooltime.ui.screens.transcript.RewindErrorDialog
 import dev.pooltime.ui.screens.transcript.RewindProgress
 import dev.pooltime.ui.screens.transcript.RewindSheetContent
+
+/** Test tag: the banner of a session whose machine is offline. */
+const val OFFLINE_BANNER = "offline-banner"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -155,6 +161,9 @@ fun SessionDetailScreen(
     }
     val uri = LocalUriHandler.current
     val s = ui.session
+    // Its machine is offline (or back, reconnecting): shown, nothing sent, live again by itself.
+    val offline = ui.offline
+    val offlineText = offline?.let { offlineMessage(it, nowMs()) }
     val focus = rememberComposerFocus()
     val scope = rememberCoroutineScope()
     // A file reference opens on the session's machine: absolute, `~/…` (the machine's home) or
@@ -250,14 +259,14 @@ fun SessionDetailScreen(
                 onLink = links,
                 onAnswer = { haptics.confirm(); vm.answer(it) },
                 startFolded = focus.focused,
-                onReplyInChat = { if (canReply && !ui.gone) focus.request() },
+                onReplyInChat = { if (canReply && !ui.gone && offline == null) focus.request() },
                 // Kept by the session, not the screen: opening another session and back keeps them.
                 savedPicks = vm::questionDraft,
                 onPicks = { vm.saveQuestion(it.callId, it.picks, it.page) },
                 noCard = {
                     BackgroundBar(transcript.background, transcript.live) { focus.leave(); background = true }
                     if (transcript.choices.isNotEmpty()) {
-                        ChoiceChips(transcript.choices, enabled = canReply && !ui.gone) { haptics.tap(); vm.useChoice(it) }
+                        ChoiceChips(transcript.choices, enabled = canReply && !ui.gone && offline == null) { haptics.tap(); vm.useChoice(it) }
                     }
                 },
             ) { showField, top ->
@@ -275,9 +284,11 @@ fun SessionDetailScreen(
                     onAttachment = { focus.leave(); openTag = it },
                     sendBlocked = ui.sendBlocked,
                     busy = ui.busy,
-                    enabled = canReply && !ui.gone,
+                    enabled = canReply && !ui.gone && offline == null,
                     hint = when {
                         ui.gone -> "This session is no longer in the fleet"
+                        offline != null && offline.reconnecting -> "Reconnecting to ${offline.machine}…"
+                        offline != null -> "${offline.machine} is offline"
                         !canReply -> "This machine's agent can't take replies (update pooltime there)"
                         transcript.question != null -> "Message (the question above is still open)"
                         s.state == SessionState.Blocked -> "Answer ${s.name}…"
@@ -314,9 +325,14 @@ fun SessionDetailScreen(
                                 // Compact while typing (D52): one line, a lower bar, no banner.
                                 if (s != null && !typing) {
                                     Text(
-                                        listOfNotNull(stateLabel(s), s.machine, profileLabelOf(s, emptyList()), tilde(startDir(s))).joinToString(" · "),
+                                        listOfNotNull(
+                                            offline?.let { if (it.reconnecting) "Reconnecting…" else "Offline" } ?: stateLabel(s),
+                                            s.machine,
+                                            profileLabelOf(s, emptyList()),
+                                            tilde(startDir(s)),
+                                        ).joinToString(" · "),
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = stateColor(s),
+                                        color = if (offline != null) MaterialTheme.colorScheme.onSurfaceVariant else stateColor(s),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -341,7 +357,7 @@ fun SessionDetailScreen(
                                     menu = false
                                     renaming = true
                                 })
-                                if (canRewind != RewindAvailability.Unknown) {
+                                if (canRewind != RewindAvailability.Unknown && offline == null) {
                                     val why = (canRewind as? RewindAvailability.Unavailable)?.reason
                                         ?: "A rewind is running.".takeIf { rewind.running != null }
                                     DropdownMenuItem(
@@ -382,7 +398,12 @@ fun SessionDetailScreen(
                     expandedHeight = barHeight(lines = if (typing || s == null) 1 else 2, compact = typing),
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
-                if (!typing) LinkBanner(if (transcript.unsupported) ui.link else transcript.link) {}
+                // Offline says so itself; the transcript is not followed meanwhile.
+                if (offlineText != null) {
+                    OfflineBanner(offlineText, Modifier.testTag(OFFLINE_BANNER))
+                } else if (!typing) {
+                    LinkBanner(if (transcript.unsupported) ui.link else transcript.link) {}
+                }
                 // The ports its processes listen on, opened in the in-app browser through the fleet.
                 if (!typing && s != null && ui.tunnels) {
                     PortsRow(s.ports, ui.anyPort, onOpen = { onOpenPort(s.machine, it) }, Modifier.padding(bottom = Spacing.xs))
@@ -404,6 +425,13 @@ fun SessionDetailScreen(
     ) { pad ->
         if (s == null) {
             CenteredMessage(if (ui.gone) "Session gone" else "Loading…", if (ui.gone) "It was removed or its machine went offline." else null, loading = !ui.gone)
+            return@Scaffold
+        }
+        if (offlineText != null && !transcript.loaded) {
+            // No copy of the conversation on this device: the banner says why, and it loads once live.
+            Column(Modifier.padding(pad).fillMaxSize()) {
+                CenteredMessage(if (offline != null && offline.reconnecting) "Reconnecting…" else "Offline", "The conversation loads once ${s.machine} is back.")
+            }
             return@Scaffold
         }
         if (transcript.unsupported) {

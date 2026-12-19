@@ -961,6 +961,16 @@ async fn a_silent_machine_goes_offline_and_its_sessions_drop() {
     let snap = f.snapshot(&v).await;
     assert!(snap.sessions.is_empty());
     assert!(!snap.machines[0].online);
+    // Its session stays listed, offline, and a command for it says why it can't go.
+    assert_eq!(snap.offline_sessions.len(), 1);
+    let gone = &snap.offline_sessions[0];
+    assert_eq!(gone.machine, "mini");
+    assert!(gone.offline_since.is_some());
+    let path = format!("/fleet/v1/sessions/{}/stop", gone.info.session_id);
+    let r = f.req("POST", &path, Some(&v), None).await;
+    assert_eq!(r.status(), 404);
+    let why = r.text().await.unwrap();
+    assert!(why.contains("machine mini is offline"), "{why}");
     let r = f
         .req(
             "POST",
@@ -971,7 +981,10 @@ async fn a_silent_machine_goes_offline_and_its_sessions_drop() {
         .await;
     assert_eq!(r.status(), 409);
     f.report(&m, &machine("mini", &["app"], 1)).await;
-    assert!(f.snapshot(&v).await.machines[0].online);
+    let snap = f.snapshot(&v).await;
+    assert!(snap.machines[0].online);
+    assert_eq!(snap.sessions.len(), 1, "live again");
+    assert!(snap.offline_sessions.is_empty());
 }
 
 #[tokio::test]

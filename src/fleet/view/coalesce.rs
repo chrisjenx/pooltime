@@ -178,6 +178,7 @@ mod tests {
                 order: Some(order),
                 ..Default::default()
             },
+            offline_since: None,
             placement: None,
         }
     }
