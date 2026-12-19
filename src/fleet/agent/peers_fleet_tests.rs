@@ -560,9 +560,14 @@ async fn three_machines_never_forward() {
     let err = b.mgr.deliver(&args).await.unwrap_err().to_string();
     assert!(err.contains("not running"), "{err}");
     tokio::time::resume();
-    args.hop = 2;
-    assert!(b.mgr.deliver(&args).await.is_err());
     sc.nothing_more().await;
+    // A hop-2 PeerDeliver for b's own live session is refused outright, never written.
+    args.to_session = sb.sid.clone();
+    args.hop = 2;
+    args.line = peer_line(Path::new("/tmp/cc-socks/1.sock"), "m8", "hop two", None);
+    let err = b.mgr.deliver(&args).await.unwrap_err().to_string();
+    assert!(err.contains("hop 2"), "{err}");
+    sb.nothing_more().await;
     assert_eq!(fleet.server.delivered().len(), 4);
 }
 
