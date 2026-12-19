@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.21.0](https://github.com/chrisjenx/pooltime/compare/v1.20.0...v1.21.0) (2026-12-19)
+
+
+### Features
+
+* manage a pool on another machine from this one, and show status when run with no command ([#143](https://github.com/chrisjenx/pooltime/issues/143)) ([f691feb](https://github.com/chrisjenx/pooltime/commit/f691febad139be0a8924b1fc3ac4617538731177))
+
 ## [1.20.0](https://github.com/chrisjenx/pooltime/compare/v1.19.0...v1.20.0) (2026-12-18)
 
 
