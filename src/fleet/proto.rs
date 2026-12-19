@@ -83,6 +83,9 @@ pub mod capability {
     /// Installs and launches an app another machine sent in its Android emulator
     /// ([`super::Command::ShowApp`]); listed unless the owner set `[actions] show_apps = false`.
     pub const ACTIONS_SHOW_APP: &str = "actions.show_app";
+    /// Changes a session's model and effort ([`super::Command::SetModel`]), reports
+    /// [`super::SessionInfo::model_info`] and takes a dispatch's `effort`.
+    pub const SESSION_MODEL: &str = "session_model";
 }
 
 /// A TCP port a session's processes listen on, reachable on the machine's loopback.
@@ -556,6 +559,10 @@ pub struct SessionInfo {
     /// (`worktree removed (PR #12 merged)`); `None` while nothing was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cleaned: Option<String>,
+    /// The model and effort the session answers with and restarts with (agents with
+    /// [`capability::SESSION_MODEL`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_info: Option<ModelInfo>,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
@@ -602,10 +609,67 @@ impl Default for SessionInfo {
             turn_origin: None,
             folder_bytes: None,
             cleaned: None,
+            model_info: None,
             pid: None,
             extra: serde_json::Map::new(),
         }
     }
+}
+
+/// A session's model and effort ([`SessionInfo::model_info`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelInfo {
+    /// The model of the session's last answer (`claude-opus-5-5`, or a pool route id).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The effort of the session's last answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The `--model` the session (re)starts with (Claude Code keeps a session's own pick there).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_flag: Option<String>,
+    /// The `--effort` the session (re)starts with; none means the profile's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort_flag: Option<String>,
+    /// What fixes the effort whatever is picked (`CLAUDE_CODE_EFFORT_LEVEL`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort_fixed_by: Option<String>,
+    /// A change waiting for the session's turn to end, or the last one that failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<PendingModel>,
+}
+
+/// A model or effort change the agent applies when the session's turn ends
+/// ([`ModelInfo::pending`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingModel {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Unix milliseconds it was asked for.
+    pub since: u64,
+    /// Why applying it failed; it is not tried again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// [`crate::fleet::proto::CommandResult::model_change`] values: how a [`Command::SetModel`] went.
+pub mod model_change {
+    /// The session was restarted on the new choice.
+    pub const APPLIED: &str = "applied";
+    /// The session is stopped; it starts on the new choice with the next message.
+    pub const NEXT_START: &str = "next_start";
+    /// The session is mid-turn; the agent restarts it on the new choice when the turn ends.
+    pub const AFTER_TURN: &str = "after_turn";
+}
+
+/// An effort level a session can be set to ([`Command::SetModel`], a dispatch's `effort`), or
+/// `default` (the profile's).
+pub fn valid_effort(e: &str) -> bool {
+    matches!(e, "low" | "medium" | "high" | "xhigh" | "max" | "default")
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -700,6 +764,9 @@ pub struct ProfileInfo {
     pub claude_version: Option<String>,
     /// Slash commands and skills a new session in this profile could start with.
     pub commands: Vec<CommandInfo>,
+    /// The profile's `model` setting, when it has one (`opus`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
 }
 
 /// Why the server put a new session on a machine: the rule that decided and the numbers it
@@ -851,6 +918,9 @@ pub mod server_capability {
     /// Starts sessions with no project (a dispatch's `folder`): an older server ignores the
     /// field and fails to place the session.
     pub const HOME_FOLDER: &str = "home_folder";
+    /// Changes a session's model and effort (`POST /fleet/v1/sessions/{id}/model`) and forwards
+    /// a dispatch's `effort`.
+    pub const SESSION_MODEL: &str = "session_model";
 }
 
 /// One file of a profile's config bundle as the server holds it (`GET /fleet/v1/sync/{profile}`).
@@ -1587,6 +1657,10 @@ pub enum Command {
         /// Only sent to agents listing [`capability::HOME_FOLDER`].
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         folder: bool,
+        /// `claude --bg --effort` ([`valid_effort`], not `default`). Only sent to agents listing
+        /// [`capability::SESSION_MODEL`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     Stop {
         session_id: String,
@@ -1613,6 +1687,16 @@ pub enum Command {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<PastedImage>,
+    },
+    /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
+    /// to the profile's): its restart flags, applied by restarting it (now, or when its turn
+    /// ends); a stopped session starts on them with its next message.
+    SetModel {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     /// Move a pinned session to position `to` of Claude Code's pin list.
     MovePin {
@@ -1829,6 +1913,11 @@ impl Command {
     /// Capability an agent must list to receive this command; `None` for `Unsupported`.
     pub fn capability(&self) -> Option<&'static str> {
         match self {
+            // First: agents that take it are newer than every other dispatch capability, and an
+            // older one would start the session on its default effort.
+            Command::Dispatch {
+                effort: Some(_), ..
+            } => Some(capability::SESSION_MODEL),
             // Before the others: an older agent would look for a repo named "".
             Command::Dispatch { folder: true, .. } => Some(capability::HOME_FOLDER),
             // Before the others: an agent without it would refuse a repo it has no copy of.
@@ -1851,6 +1940,7 @@ impl Command {
             Command::Rename { .. } => Some(capability::RENAME),
             Command::SetOrder { .. } => Some(capability::ORDER),
             Command::Reply { .. } => Some(capability::REPLY),
+            Command::SetModel { .. } => Some(capability::SESSION_MODEL),
             Command::MovePin { .. } => Some(capability::PIN),
             Command::ReadFile { .. } => Some(capability::FILES),
             Command::Peek { .. } => Some(capability::PEEK),
@@ -1959,6 +2049,9 @@ pub struct CommandResult {
     /// [`Command::ShowApp`]'s answer: what it installed and where.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_app: Option<ShowAppOutcome>,
+    /// [`Command::SetModel`]'s answer: a [`model_change`] value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_change: Option<String>,
 }
 
 /// What a show-app did on its target.
@@ -2541,6 +2634,7 @@ mod tests {
                 profile: None,
                 clone: None,
                 folder: false,
+                effort: None,
             },
             Command::Stop {
                 session_id: "s".into(),
@@ -2614,6 +2708,7 @@ mod tests {
             profile: None,
             clone: None,
             folder: false,
+            effort: None,
         };
         assert_eq!(dispatch.capability(), Some("images"));
     }
@@ -2753,6 +2848,7 @@ mod tests {
             profile: None,
             clone: None,
             folder: false,
+            effort: None,
         };
         assert_eq!(with_model.capability(), Some("model"));
     }
@@ -2843,6 +2939,7 @@ mod tests {
             profile: None,
             clone: None,
             folder: false,
+            effort: None,
         };
         let v = serde_json::to_value(&cmd).unwrap();
         assert_eq!(v["client_ref"], "v1-1");
@@ -2916,6 +3013,7 @@ mod tests {
             profile: Some("claude-work".into()),
             clone: clone.map(Into::into),
             folder: false,
+            effort: None,
         };
         assert_eq!(cmd(Some("acme/app")).capability(), Some(capability::CLONE));
         assert_eq!(cmd(None).capability(), Some(capability::PROFILES));
@@ -2939,6 +3037,7 @@ mod tests {
             profile: profile.map(Into::into),
             clone: None,
             folder: false,
+            effort: None,
         };
         assert_eq!(capability::PROFILES, "profiles");
         assert_eq!(
@@ -2975,6 +3074,7 @@ mod tests {
                     kind: "skill".into(),
                     ..Default::default()
                 }],
+                default_model: None,
             }],
             ..r
         };
@@ -3298,5 +3398,51 @@ mod tests {
         assert_eq!(v["session_id"], "sess-1");
         assert!(v.get("entry").is_none());
         assert_eq!(serde_json::from_value::<RemotePeer>(v).unwrap(), p);
+    }
+
+    #[test]
+    fn set_model_round_trips_and_needs_session_model() {
+        let cmd = Command::SetModel {
+            session_id: "s1".into(),
+            model: Some("sonnet".into()),
+            effort: None,
+        };
+        let v = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(
+            v,
+            json!({"kind": "set_model", "session_id": "s1", "model": "sonnet"})
+        );
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
+        assert_eq!(cmd.capability(), Some(capability::SESSION_MODEL));
+        let dispatch: Command = serde_json::from_value(json!({
+            "kind": "dispatch", "repo": "app", "name": "n", "prompt": "p",
+            "profile": "work", "effort": "high"
+        }))
+        .unwrap();
+        assert_eq!(dispatch.capability(), Some(capability::SESSION_MODEL));
+        assert!(valid_effort("xhigh") && valid_effort("default") && !valid_effort("ultracode"));
+    }
+
+    #[test]
+    fn model_info_leaves_out_what_is_unknown_and_older_rows_have_none() {
+        let info = ModelInfo {
+            model: Some("claude-opus-5-5".into()),
+            pending: Some(PendingModel {
+                effort: Some("low".into()),
+                since: 5,
+                ..PendingModel::default()
+            }),
+            ..ModelInfo::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&info).unwrap(),
+            json!({"model": "claude-opus-5-5", "pending": {"effort": "low", "since": 5}})
+        );
+        let row: SessionInfo = serde_json::from_value(json!({"session_id": "s"})).unwrap();
+        assert_eq!(row.model_info, None);
+        assert!(serde_json::to_value(&row)
+            .unwrap()
+            .get("model_info")
+            .is_none());
     }
 }

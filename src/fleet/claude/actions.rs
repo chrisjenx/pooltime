@@ -59,16 +59,19 @@ pub struct Dispatched {
 impl ClaudeCli {
     /// Start a background session in `repo_dir` and resolve its session id.
     pub async fn dispatch(&self, repo_dir: &Path, name: &str, prompt: &str) -> Result<Dispatched> {
-        self.dispatch_with_model(repo_dir, name, prompt, None).await
+        self.dispatch_with_model(repo_dir, name, prompt, None, None)
+            .await
     }
 
-    /// [`Self::dispatch`] on `model` (`opus`, `sonnet`, `haiku` or a model id) when given.
+    /// [`Self::dispatch`] on `model` (`opus`, `sonnet`, `haiku` or a model id) and at `effort`
+    /// (`low` … `max`) when given.
     pub async fn dispatch_with_model(
         &self,
         repo_dir: &Path,
         name: &str,
         prompt: &str,
         model: Option<&str>,
+        effort: Option<&str>,
     ) -> Result<Dispatched> {
         let name = format!("--name={}", dispatch_name(name));
         if prompt.trim().is_empty() {
@@ -83,6 +86,15 @@ impl ClaudeCli {
                 bail!("invalid model name {:?}", &m["--model=".len()..]);
             }
             args.push(m);
+        }
+        let effort = effort
+            .filter(|e| !e.is_empty() && *e != "default")
+            .map(|e| format!("--effort={e}"));
+        if let Some(e) = &effort {
+            if !crate::fleet::proto::valid_effort(&e["--effort=".len()..]) {
+                bail!("invalid effort {:?}", &e["--effort=".len()..]);
+            }
+            args.push(e);
         }
         args.extend(["--", prompt]);
         let out = self.run(&args, Some(repo_dir)).await?;

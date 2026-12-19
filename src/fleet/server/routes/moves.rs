@@ -121,12 +121,18 @@ pub(crate) fn start_move(
         let to = match placement::parse_target(Some(req.to.trim())) {
             Target::Location(loc) => {
                 let profile = session.profile.clone();
-                reg.place_among(&repo, Target::Location(loc), capability::MOVE, now, &|r| {
-                    r.machine != from
-                        && profile
-                            .as_deref()
-                            .is_none_or(|p| r.profiles.iter().any(|x| x.id == p))
-                })?
+                reg.place_among(
+                    &repo,
+                    Target::Location(loc),
+                    &[capability::MOVE],
+                    now,
+                    &|r| {
+                        r.machine != from
+                            && profile
+                                .as_deref()
+                                .is_none_or(|p| r.profiles.iter().any(|x| x.id == p))
+                    },
+                )?
                 .machine
             }
             Target::Machine(m) => m.to_owned(),

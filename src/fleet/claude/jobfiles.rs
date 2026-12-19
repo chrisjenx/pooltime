@@ -127,6 +127,30 @@ pub fn queue_prompt(config_dir: &Path, job_id: &str, text: &str) -> Result<()> {
     })
 }
 
+/// Set the session's restart flags (`respawnFlags`) for `--model` and `--effort`: `Some(v)` puts
+/// `--flag v` in place of every form of the flag already there, `Some("default")` removes it (the
+/// profile's setting applies again), `None` leaves it. Every other flag is kept in order.
+pub fn set_flags(
+    config_dir: &Path,
+    job_id: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<()> {
+    patch_state(config_dir, job_id, |obj| {
+        let mut flags: Vec<Value> = obj
+            .get("respawnFlags")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for (flag, value) in [("--model", model), ("--effort", effort)] {
+            if let Some(v) = value {
+                flags = super::model::with_flag(flags, flag, (v != "default").then_some(v));
+            }
+        }
+        obj.insert("respawnFlags".into(), Value::Array(flags));
+    })
+}
+
 /// Write `stateOrder`, the millisecond stamp Claude Code sorts a session by (highest first).
 pub fn set_order(config_dir: &Path, job_id: &str, order: u64) -> Result<()> {
     let file = job_dir(config_dir, job_id)?.join("stateOrder");

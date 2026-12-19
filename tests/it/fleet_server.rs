@@ -3272,3 +3272,180 @@ async fn an_admin_view_updates_the_fleet_and_agents_hear_the_nudge() {
         .join(server::remote_update::NUDGE_FILE)
         .exists());
 }
+
+#[tokio::test]
+async fn model_changes_route_to_the_holder_and_check_capability_and_values() {
+    let f = start(Settings::default()).await;
+    let a = f.join(Role::Machine, "a").await;
+    let b = f.join(Role::Machine, "b").await;
+    let v = f.join(Role::View, "laptop").await;
+    let mut report_b = machine("b", &["app"], 1);
+    report_b.capabilities.push("session_model".into());
+    f.report(&a, &machine("a", &["app"], 1)).await;
+    f.report(&b, &report_b).await;
+    let snap: Value = f
+        .req("GET", "/fleet/v1/sessions", Some(&v), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(snap["server_capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("session_model")));
+
+    // `a` predates model changes.
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/sessions/a-s0/model",
+            Some(&v),
+            Some(json!({"model": "sonnet"})),
+        )
+        .await;
+    assert_eq!(r.status(), 409);
+    for body in [
+        json!({}),
+        json!({"model": "", "effort": " "}),
+        json!({"model": "a b"}),
+        json!({"effort": "ultra"}),
+    ] {
+        let r = f
+            .req(
+                "POST",
+                "/fleet/v1/sessions/b-s0/model",
+                Some(&v),
+                Some(body.clone()),
+            )
+            .await;
+        assert_eq!(r.status(), 400, "{body}");
+    }
+
+    let sent = {
+        let (client, url, token) = (
+            f.client.clone(),
+            format!("{}/fleet/v1/sessions/b-s0/model", f.base),
+            v.clone(),
+        );
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(token)
+                .json(&json!({"model": "sonnet", "effort": "default"}))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        })
+    };
+    let cmds: Vec<QueuedCommand> = f
+        .req("GET", "/fleet/v1/commands?wait=10", Some(&b), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cmds[0].command,
+        FleetCommand::SetModel {
+            session_id: "b-s0".into(),
+            model: Some("sonnet".into()),
+            effort: Some("default".into()),
+        }
+    );
+    f.req(
+        "POST",
+        &format!("/fleet/v1/commands/{}/result", cmds[0].id),
+        Some(&b),
+        Some(json!(CommandResult {
+            ok: true,
+            model_change: Some("applied".into()),
+            ..Default::default()
+        })),
+    )
+    .await;
+    let out = sent.await.unwrap();
+    assert_eq!(out["machine"], "b");
+    assert_eq!(out["result"]["model_change"], "applied");
+}
+
+#[tokio::test]
+async fn a_start_with_an_effort_goes_only_to_an_agent_that_takes_it() {
+    let f = start(Settings::default()).await;
+    let old = f.join(Role::Machine, "old").await;
+    let new = f.join(Role::Machine, "new").await;
+    let v = f.join(Role::View, "laptop").await;
+    let mut report_new = machine("new", &["app"], 0);
+    report_new
+        .capabilities
+        .extend(["model".into(), "session_model".into()]);
+    f.report(&old, &machine("old", &["app"], 0)).await;
+    f.report(&new, &report_new).await;
+
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/dispatch",
+            Some(&v),
+            Some(json!({"repo": "app", "name": "n", "prompt": "p", "effort": "extreme"})),
+        )
+        .await;
+    assert_eq!(r.status(), 400);
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/dispatch",
+            Some(&v),
+            Some(json!({"repo": "app", "name": "n", "prompt": "p", "effort": "low", "machine": "old"})),
+        )
+        .await;
+    assert_eq!(r.status(), 409);
+
+    let sent = {
+        let (client, url, token) = (
+            f.client.clone(),
+            format!("{}/fleet/v1/dispatch", f.base),
+            v.clone(),
+        );
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(token)
+                .json(&json!({"repo": "app", "name": "n", "prompt": "p", "model": "opus", "effort": "xhigh"}))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        })
+    };
+    let cmds: Vec<QueuedCommand> = f
+        .req("GET", "/fleet/v1/commands?wait=10", Some(&new), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    match &cmds[0].command {
+        FleetCommand::Dispatch { model, effort, .. } => {
+            assert_eq!(model.as_deref(), Some("opus"));
+            assert_eq!(effort.as_deref(), Some("xhigh"));
+        }
+        other => panic!("{other:?}"),
+    }
+    f.req(
+        "POST",
+        &format!("/fleet/v1/commands/{}/result", cmds[0].id),
+        Some(&new),
+        Some(json!(CommandResult {
+            ok: true,
+            session_id: Some("new-s9".into()),
+            ..Default::default()
+        })),
+    )
+    .await;
+    assert_eq!(sent.await.unwrap()["machine"], "new");
+}

@@ -32,6 +32,11 @@ pub struct JobState {
     pub resume_session_id: Option<String>,
     /// `inFlight`: what the session started that is still pending.
     pub in_flight: Option<InFlight>,
+    /// `respawnFlags`: the flags a restart of the job runs with (`--model`, `--effort`, …;
+    /// Claude Code keeps the session's own model and effort picks there).
+    pub respawn_flags: Vec<String>,
+    /// `providerEnv.CLAUDE_CODE_EFFORT_LEVEL`: an effort the environment fixes.
+    pub effort_env: Option<String>,
 }
 
 /// `inFlight` of `state.json`: background work and wake-ups a session has pending.
@@ -106,6 +111,22 @@ pub fn parse(text: &str) -> Option<JobState> {
         session_id: s("sessionId"),
         resume_session_id: s("resumeSessionId"),
         in_flight: obj.get("inFlight").and_then(in_flight),
+        respawn_flags: obj
+            .get("respawnFlags")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        effort_env: obj
+            .get("providerEnv")
+            .and_then(|e| e.get("CLAUDE_CODE_EFFORT_LEVEL"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
     })
 }
 

@@ -304,6 +304,7 @@ impl Registry {
                 server_capability::WEIGHTS,
                 server_capability::ATTACH,
                 server_capability::HOME_FOLDER,
+                server_capability::SESSION_MODEL,
             ]
             .map(String::from)
             .to_vec(),
@@ -915,16 +916,16 @@ impl Registry {
         needs: &str,
         now: Instant,
     ) -> Result<Placement, PlacementError> {
-        self.place_among(repo, requested, needs, now, &|_| true)
+        self.place_among(repo, requested, &[needs], now, &|_| true)
     }
 
     /// [`Registry::place`] among the machines `allowed` passes only (a forced one too: one it
-    /// refuses is unknown here).
+    /// refuses is unknown here), needing every capability in `needs`.
     pub fn place_among(
         &mut self,
         repo: &str,
         requested: placement::Target<'_>,
-        needs: &str,
+        needs: &[&str],
         now: Instant,
         allowed: &dyn Fn(&MachineReport) -> bool,
     ) -> Result<Placement, PlacementError> {
@@ -934,7 +935,9 @@ impl Registry {
             .filter(|(_, e)| allowed(&e.report))
             .filter(|(_, e)| {
                 matches!(requested, placement::Target::Machine(_))
-                    || e.report.capabilities.iter().any(|c| c == needs)
+                    || needs
+                        .iter()
+                        .all(|n| e.report.capabilities.iter().any(|c| c == n))
             })
             .map(|(name, e)| Candidate {
                 name,
@@ -1516,12 +1519,26 @@ mod tests {
         let snap = r.snapshot(t0);
         assert_eq!(
             snap.server_capabilities,
-            ["profiles", "tunnel", "weights", "attach", "home_folder"]
+            [
+                "profiles",
+                "tunnel",
+                "weights",
+                "attach",
+                "home_folder",
+                "session_model"
+            ]
         );
         let v = serde_json::to_value(&snap).unwrap();
         assert_eq!(
             v["server_capabilities"],
-            serde_json::json!(["profiles", "tunnel", "weights", "attach", "home_folder"])
+            serde_json::json!([
+                "profiles",
+                "tunnel",
+                "weights",
+                "attach",
+                "home_folder",
+                "session_model"
+            ])
         );
         // An older server's snapshot has none: views offer no profile choice through it.
         let old: Snapshot =
@@ -1805,6 +1822,7 @@ mod tests {
             profile: None,
             clone: None,
             folder: false,
+            effort: None,
         }
     }
 
@@ -1961,6 +1979,7 @@ mod tests {
             profile: None,
             clone: None,
             folder: false,
+            effort: None,
         }
     }
 

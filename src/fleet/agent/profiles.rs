@@ -411,6 +411,9 @@ impl ProfileSet {
                     missing,
                     claude_version: versions.get(&p.id).cloned().flatten(),
                     commands: commands.get(&p.id).cloned().unwrap_or_default(),
+                    default_model: (!missing)
+                        .then(|| default_model(&p.dir.join("settings.json")))
+                        .flatten(),
                 }
             })
             .collect()
@@ -505,6 +508,17 @@ impl ProfileSet {
 /// Whether the settings file points Claude Code at one of `endpoints` (this machine's pool,
 /// the fleet's inference gateway): `env.ANTHROPIC_BASE_URL` alone is read, and nothing of the
 /// file is ever logged.
+/// The `model` setting in a profile's `settings.json`, when it has one.
+pub fn default_model(settings_json: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(settings_json).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned)
+}
+
 pub fn pooled(settings_json: &Path, endpoints: &[String]) -> bool {
     let Ok(text) = std::fs::read_to_string(settings_json) else {
         return false;

@@ -38,7 +38,8 @@
         "files",
         "images",
         "profiles",
-        "home_folder"
+        "home_folder",
+        "session_model"
       ],
       "resources": {
         "disk_free_bytes": 214748364800,
@@ -97,7 +98,8 @@
               "description": "Summarize yesterday",
               "repo": null
             }
-          ]
+          ],
+          "default_model": "opus"
         },
         {
           "id": "claude-work",
@@ -183,6 +185,12 @@
       "profile": "claude-personal",
       "profile_label": "Personal",
       "attach_cmd": "env CLAUDE_CONFIG_DIR=/Users/me/.claude-personal claude --resume",
+      "model_info": {
+        "model": "claude-sonnet-5-5",
+        "effort": "high",
+        "model_flag": "sonnet",
+        "effort_flag": "high"
+      },
       "placement": {
         "machine": "mini-1",
         "rule": "least_loaded",
@@ -223,7 +231,17 @@
       "worktree_branch": null,
       "degraded": false,
       "profile": "claude-work",
-      "profile_label": "Work"
+      "profile_label": "Work",
+      "model_info": {
+        "model": "claude-opus-5-5",
+        "effort": "medium",
+        "model_flag": "opus",
+        "pending": {
+          "model": "haiku",
+          "effort": "low",
+          "since": 1796073716760
+        }
+      }
     },
     {
       "machine": "mini-1",
@@ -273,7 +291,13 @@
       "color": null,
       "worktree_branch": null,
       "degraded": false,
-      "cleaned": "worktree removed (PR #42 merged)"
+      "cleaned": "worktree removed (PR #42 merged)",
+      "model_info": {
+        "model": "claude-opus-5-5",
+        "effort": "low",
+        "model_flag": "opus",
+        "effort_fixed_by": "CLAUDE_CODE_EFFORT_LEVEL"
+      }
     },
     {
       "machine": "mini-1",

@@ -13,6 +13,7 @@ pub mod jobfiles;
 pub mod list;
 pub mod load;
 pub mod lock;
+pub mod model;
 pub mod peek;
 pub mod pins;
 pub mod pr_status;
