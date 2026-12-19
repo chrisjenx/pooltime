@@ -21,7 +21,7 @@ pub const FETCHED_DIR: &str = ".pooltime-fetched";
 /// The `[actions] fetch = false` check lives here, so no caller can forget it. The path must be
 /// absolute, resolve (links followed) to a regular file of at most [`ACTION_FILE_MAX`] bytes
 /// under a repo, a repo root or a `fetch_roots` folder, and be neither a credentials file
-/// ([`files::sensitive`]) nor inside a `.claude*` folder or a never-shared hidden folder of home.
+/// ([`files::sensitive`]) nor inside a Claude Code folder ([`in_claude_folder`]) or a never-shared hidden folder of home.
 /// Errors start `not shared:`, `too big:` or `no such file:`.
 pub fn served_file(cfg: &AgentConfig, path: &str, home: Option<&Path>) -> Result<PathBuf, String> {
     if !cfg.actions.fetch {
@@ -81,17 +81,53 @@ fn served_roots(cfg: &AgentConfig, home: Option<&Path>) -> Vec<PathBuf> {
     roots
 }
 
-/// Whether `p` is in a `.claude*` folder, or in a never-shared hidden folder directly in home
-/// (`.ssh`, `.config`, `.pooltime`, …), whatever the roots say.
+/// Whether the resolved `p` is in a Claude Code folder (settings, commands, hooks, profiles).
+/// Case is ignored, as on macOS's file system.
+///
+/// - A `.claude*` folder directly in `home` (the `~/.claude*` profiles) always is. With no `home`
+///   that can't be told apart from a repo's, so only the next rule applies.
+/// - Anywhere else, only `.claude/worktrees/<name>/` is let through, where Claude Code keeps its
+///   git worktrees: those three components are skipped and the rest of the path is checked in
+///   turn, so a worktree's own `.claude/commands` still is.
+/// - Any other `.claude*` component is (`.claude/commands`, `.claude-x`, …).
+fn in_claude_folder(p: &Path, home: Option<&Path>) -> bool {
+    let top_is_claude = files::private_top(p, home)
+        .and_then(|t| {
+            t.file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        })
+        .is_some_and(|n| n.starts_with(".claude"));
+    if top_is_claude {
+        return true;
+    }
+    let names: Vec<String> = p
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let mut i = 0;
+    while i < names.len() {
+        if names[i] == ".claude"
+            && names.get(i + 1).is_some_and(|n| n == "worktrees")
+            && i + 2 < names.len()
+        {
+            i += 3;
+            continue;
+        }
+        if names[i].starts_with(".claude") {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether `p` is in a Claude Code folder ([`in_claude_folder`]), or in a never-shared hidden
+/// folder directly in home (`.ssh`, `.config`, `.pooltime`, …), whatever the roots say.
 fn hidden_private(p: &Path, home: Option<&Path>) -> bool {
-    let claude = p.components().any(|c| match c {
-        Component::Normal(n) => n
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .starts_with(".claude"),
-        _ => false,
-    });
-    claude
+    in_claude_folder(p, home)
         || files::private_top(p, home)
             .and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()))
             .is_some_and(|n| files::never_shared(&n))
@@ -100,7 +136,7 @@ fn hidden_private(p: &Path, home: Option<&Path>) -> bool {
 /// Where a file fetched onto this machine goes: `<to>/.pooltime-fetched` (not created here) and
 /// the file's name made plain ([`sanitize_name`]). `to` (`~` meaning `home`) must be an existing
 /// folder that, once resolved, lies inside one of `places` (the session places, resolved) and
-/// not inside `.git`, a `.claude*` folder or a [`files::sensitive`] path.
+/// not inside `.git`, a Claude Code folder ([`in_claude_folder`]; a worktree under `.claude/worktrees/` is fine) or a [`files::sensitive`] path.
 pub fn destination(
     to: &str,
     places: &[PathBuf],
@@ -121,14 +157,11 @@ pub fn destination(
     if !real.is_dir() {
         return Err(format!("{to} is not a folder"));
     }
-    let protected = real.components().any(|c| match c {
-        Component::Normal(n) => {
-            let n = n.to_string_lossy().to_ascii_lowercase();
-            n == ".git" || n.starts_with(".claude")
-        }
+    let in_git = real.components().any(|c| match c {
+        Component::Normal(n) => n.to_string_lossy().eq_ignore_ascii_case(".git"),
         _ => false,
     });
-    if protected || files::sensitive(&real) {
+    if in_git || in_claude_folder(&real, home) || files::sensitive(&real) {
         return Err(format!(
             "{to} is inside .git, a .claude folder or a credentials folder; fetched files never go there"
         ));
@@ -284,16 +317,16 @@ mod tests {
         s.cfg.actions.fetch_roots = vec![".".into(), "src".into(), "~/Documents".into()];
         for home in [Some(s.home.as_path()), None] {
             let err = served_file(&s.cfg, manifest, home).unwrap_err();
-            assert!(err.starts_with("not shared:"), "{err}");
+            assert!(err.contains("is not in a repo, repo root"), "{err}");
         }
         // With no home, `~/Documents` stays relative and serves nothing either.
         let q = write(&s.home.join("Documents/spec.pdf"), "pdf");
         assert!(served_file(&s.cfg, &q, None).is_err());
         // A relative repo root is ignored the same way.
         s.cfg.repo_roots = vec![".".into()];
-        assert!(served_file(&s.cfg, manifest, None).is_err());
-        // Which roots count, checked directly (the folder these tests run in may itself be
-        // refused for other reasons).
+        let err = served_file(&s.cfg, manifest, None).unwrap_err();
+        assert!(err.contains("is not in a repo, repo root"), "{err}");
+        // Which roots count, checked directly too.
         s.cfg.repo_roots = vec![
             s.home.join("git").to_string_lossy().into_owned(),
             "rel".into(),
@@ -439,6 +472,57 @@ mod tests {
         std::fs::write(&fetched, "x").unwrap();
         let err = destination(&to, &places, "f.txt", Some(&s.home)).unwrap_err();
         assert!(err.starts_with("not allowed:"), "{err}");
+    }
+
+    /// A worktree Claude Code made (`<repo>/.claude/worktrees/<name>/`) is an ordinary place.
+    #[test]
+    fn a_claude_worktree_is_allowed_but_claude_folders_in_it_are_not() {
+        let s = setup();
+        for wt in [".claude/worktrees/w", ".CLAUDE/Worktrees/w"] {
+            let root = s.home.join("git/app").join(wt);
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            let place = root.canonicalize().unwrap();
+            let places = [place.clone()];
+            // Receiving into the worktree and a folder in it.
+            for to in [root.clone(), root.join("sub")] {
+                let (dir, _) =
+                    destination(&to.to_string_lossy(), &places, "f.txt", Some(&s.home)).unwrap();
+                assert_eq!(dir, to.canonicalize().unwrap().join(FETCHED_DIR));
+            }
+            // Serving from it.
+            let p = write(&root.join("sub/notes.txt"), "hi");
+            assert!(fetch(&s, &p).is_ok(), "{wt}");
+            // But not its own `.claude` folders.
+            for rel in [".claude/commands", ".Claude/commands", ".claude-x"] {
+                let to = folder(&s, &format!("git/app/{wt}/{rel}"));
+                let err = destination(&to, &places, "f.txt", Some(&s.home)).unwrap_err();
+                assert!(err.contains("never go there"), "{to}: {err}");
+                let p = write(&root.join(rel).join("settings.json"), "{}");
+                let err = fetch(&s, &p).unwrap_err();
+                assert!(err.starts_with("not shared:"), "{p}: {err}");
+            }
+        }
+        // `.claude` of the repo itself, and `.claude/worktrees` without a worktree name.
+        let place = s.home.join("git/app");
+        let places = [place.clone()];
+        for rel in [
+            ".claude/commands",
+            ".Claude/worktrees",
+            ".claude/hooks/worktrees/w",
+        ] {
+            let to = folder(&s, &format!("git/app/{rel}"));
+            let err = destination(&to, &places, "f.txt", Some(&s.home)).unwrap_err();
+            assert!(err.contains("never go there"), "{to}: {err}");
+        }
+        // A `~/.claude*` profile never counts, worktrees folder or not.
+        let to = folder(&s, ".claude-x/worktrees/w");
+        let err =
+            destination(&to, &[s.home.join(".claude-x")], "f.txt", Some(&s.home)).unwrap_err();
+        assert!(err.contains("never go there"), "{to}: {err}");
+        let mut s = s;
+        s.cfg.actions.fetch_roots = vec!["~/.claude-x".into()];
+        let p = write(&s.home.join(".claude-x/worktrees/w/a.txt"), "a");
+        assert!(fetch(&s, &p).unwrap_err().starts_with("not shared:"));
     }
 
     #[test]
