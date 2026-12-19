@@ -72,6 +72,9 @@ import dev.pooltime.core.sessions.startDir
 import dev.pooltime.core.sessions.stateLabel
 import dev.pooltime.core.sessions.summary
 import dev.pooltime.core.sessions.moveNote
+import dev.pooltime.core.sessions.OfflineMark
+import dev.pooltime.core.sessions.offlineNote
+import dev.pooltime.ui.components.OfflineGlyph
 import dev.pooltime.core.sessions.tilde
 import dev.pooltime.core.util.nowMs
 import dev.pooltime.core.vm.SessionsUi
@@ -246,8 +249,9 @@ fun SessionsScreen(
     }
 }
 
-/** Test tags: the profile chip in the title, a row's profile tag, a profile in the sheet, the counts row. */
+/** Test tags: the profile chip in the title, a row's profile tag, a profile in the sheet, the counts row, an offline row. */
 const val PROFILE_CHIP = "profile-chip"
+const val OFFLINE_ROW = "offline-row"
 const val SESSIONS_COUNTS = "sessions-counts"
 const val PROFILE_TAG = "profile-tag"
 fun profileOptionTag(id: String?) = "profile-option:${id ?: "all"}"
@@ -425,9 +429,15 @@ private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: 
                 items(sec.sessions, key = { "s:${sec.key}:${it.sessionId}" }) { s ->
                     // Reorders (when the list thaws) animate, so a row is seen moving rather than swapped.
                     Box(Modifier.animateItem()) {
-                        SwipeActions(s, onPin = vm::togglePin) {
-                            val tag = if (ui.tagRows) profileLabelOf(s, ui.profiles) else null
-                            SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm)
+                        val tag = if (ui.tagRows) profileLabelOf(s, ui.profiles) else null
+                        val offline = ui.offline[s.sessionId]
+                        // Nothing can be sent to an offline session: no swipe to pin, no menu.
+                        if (offline != null) {
+                            SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm, offline)
+                        } else {
+                            SwipeActions(s, onPin = vm::togglePin) {
+                                SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm)
+                            }
                         }
                     }
                 }
@@ -440,7 +450,16 @@ private val Icons.AutoMirroredKeyboardArrowRight get() = Icons.Default.KeyboardA
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected: Boolean, profileTag: String?, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel) {
+private fun SessionRow(
+    s: FleetSession,
+    now: Long,
+    folderMode: Boolean,
+    selected: Boolean,
+    profileTag: String?,
+    onOpen: (FleetSession) -> Unit,
+    vm: SessionsViewModel,
+    offline: OfflineMark? = null,
+) {
     var menu by remember { mutableStateOf(false) }
     val haptics = rememberHaptics()
     Column {
@@ -452,15 +471,19 @@ private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected
             Modifier.fillMaxWidth()
                 .background(if (selected) LocalStatusColors.current.selected else androidx.compose.ui.graphics.Color.Transparent)
                 .sessionColorBar(sessionColor(s))
-                .combinedClickable(onClick = { onOpen(s) }, onLongClick = {
-                    haptics.confirm()
-                    menu = true
+                .combinedClickable(onClick = { onOpen(s) }, onLongClick = if (offline != null) null else {
+                    {
+                        haptics.confirm()
+                        menu = true
+                    }
                 })
+                .then(if (offline != null) Modifier.testTag(OFFLINE_ROW) else Modifier)
                 .padding(start = SessionColorBarWidth + 10.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
         ) {
             // Centred on the name's first line at any font scale.
             val nameLine = with(LocalDensity.current) { MaterialTheme.typography.bodyLarge.lineHeight.toDp() }
-            StateGlyph(s, Modifier.padding(top = ((nameLine - 12.dp) / 2).coerceAtLeast(0.dp)))
+            val glyphPad = Modifier.padding(top = ((nameLine - 12.dp) / 2).coerceAtLeast(0.dp))
+            if (offline != null) OfflineGlyph(glyphPad) else StateGlyph(s, glyphPad)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
@@ -475,7 +498,16 @@ private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected
                 val blocked = s.state == dev.pooltime.core.proto.SessionState.Blocked
                 // A move (running, or lately ended) says where it is in place of the summary.
                 val move = s.moving?.let(::moveNote)
-                if (move != null) {
+                if (offline != null) {
+                    // Where its machine is, in place of what it was doing (not known while away).
+                    Text(
+                        offlineNote(offline, now),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else if (move != null) {
                     Text(
                         move.text,
                         style = MaterialTheme.typography.bodyMedium,
@@ -509,7 +541,7 @@ private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected
                         if (prs.size > 1) Pill("${prs.size} PRs", prColor(prs[0]))
                     }
                     Spacer(Modifier.width(8.dp))
-                    Text(age(now, rowAge(s)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                    if (offline == null) Text(age(now, rowAge(s)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 }
             }
         }

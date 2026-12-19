@@ -6,6 +6,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -124,6 +125,29 @@ fun StateGlyph(s: FleetSession, modifier: Modifier = Modifier, size: Int = 12) {
             drawCircle(color, radius = r * (0.85f + 0.15f * (1f - p)))
         },
     )
+}
+
+/** The dot of a session whose machine is offline: hollow and still, whatever it was doing. */
+@Composable
+fun OfflineGlyph(modifier: Modifier = Modifier, size: Int = 12) {
+    val color = LocalStatusColors.current.muted
+    Box(
+        modifier.size(size.dp).clip(CircleShape)
+            .border(1.5.dp, color, CircleShape)
+            .semantics { stateDescription = "offline" },
+    )
+}
+
+/** A session's machine is offline (or back and reconnecting): under the session's top bar. */
+@Composable
+fun OfflineBanner(text: String, modifier: Modifier = Modifier) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer, contentColor = MaterialTheme.colorScheme.onSurface, modifier = modifier.fillMaxWidth()) {
+        Row(Modifier.padding(horizontal = Spacing.edge, vertical = Spacing.s), verticalAlignment = Alignment.CenterVertically) {
+            OfflineGlyph()
+            Spacer(Modifier.size(Spacing.s))
+            Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3)
+        }
+    }
 }
 
 @Composable

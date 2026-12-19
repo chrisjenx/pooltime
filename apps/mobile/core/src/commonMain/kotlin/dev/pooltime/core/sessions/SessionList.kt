@@ -6,6 +6,8 @@ import dev.pooltime.core.proto.PrInfo
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.util.clockTime
+import dev.pooltime.core.util.localOffsetMs
 
 /**
  * What the session list shows: grouping, ordering, filters and ages. A port of
@@ -20,6 +22,8 @@ enum class Group(val title: String) {
     Idle("Idle"),
     /** Done for now, but a wake-up (cron, loop) brings it back: out of the way, below Completed. */
     Scheduled("Scheduled"),
+    /** On a machine that went offline ([Snapshot.offlineSessions]): last, in either view. */
+    Offline("Offline"),
 }
 
 /** How the list is grouped: by state, or by the folder (project) a session was started in. */
@@ -98,6 +102,8 @@ fun counts(snap: Snapshot): Counts {
             Group.Idle -> i++
             Group.Completed -> c++
             Group.Scheduled -> sc++
+            // Never from stateGroup: offline sessions are not in `sessions`, so not counted.
+            Group.Offline -> {}
         }
     }
     return Counts(b, w, c, i, sc)
@@ -182,7 +188,7 @@ data class Section(
 fun groupKey(g: Group): String = "group:${g.title}"
 
 private val stateOrder =
-    listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed, Group.Idle, Group.Scheduled)
+    listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed, Group.Idle, Group.Scheduled, Group.Offline)
 
 /** Order inside a group: pinned follow the pin list; the rest Claude Code's `stateOrder`, then newest. */
 private val listOrder: Comparator<FleetSession> = Comparator { a, b ->
@@ -252,7 +258,50 @@ fun sections(
             sorted.map { if ((seen[it.title] ?: 0) > 1) it.copy(title = "${it.title} · ${it.sessions[0].machine}") else it }
         }
     }
+    // Sessions of offline machines: their own group, last, the most lately seen first.
+    val offline = snap.offlineSessions
+        .filter { filter.matches(it) && it.sessionId !in hidden && snap.sessions.none { s -> s.sessionId == it.sessionId } }
+        .sortedWith(compareByDescending<FleetSession> { it.offlineSince ?: Long.MIN_VALUE }.thenBy { it.name }.thenBy { it.sessionId })
+    if (offline.isNotEmpty()) out = out + Section(groupKey(Group.Offline), Group.Offline.title, offline, false, Group.Offline)
     return out
+}
+
+/** Where an offline session's machine is: still away (since when), or back and listing it again soon. */
+data class OfflineMark(
+    val machine: String,
+    /** Unix ms its machine was last heard from; null when the server did not say. */
+    val since: Long?,
+    /** The machine is online again; the session reappears in `sessions` shortly (or goes). */
+    val reconnecting: Boolean,
+)
+
+/** [s]'s mark when it is one of [snap]'s offline sessions (by id); null for a live session. */
+fun offlineMark(snap: Snapshot?, s: FleetSession): OfflineMark? = offlineMark(snap, s.sessionId)
+
+fun offlineMark(snap: Snapshot?, sessionId: String): OfflineMark? {
+    snap ?: return null
+    if (snap.sessions.any { it.sessionId == sessionId }) return null
+    val row = snap.offlineSessions.firstOrNull { it.sessionId == sessionId } ?: return null
+    val back = snap.machines.any { it.name == row.machine && it.online }
+    return OfflineMark(row.machine, row.offlineSince, back)
+}
+
+/** Each offline session's mark, by session id. */
+fun offlineMarks(snap: Snapshot?): Map<String, OfflineMark> =
+    snap?.offlineSessions.orEmpty().mapNotNull { s -> offlineMark(snap, s)?.let { s.sessionId to it } }.toMap()
+
+/** The row's words: `offline since 14:05`, or `reconnecting…` once its machine is back. */
+fun offlineNote(m: OfflineMark, nowMs: Long, offset: (Long) -> Long = ::localOffsetMs): String = when {
+    m.reconnecting -> "reconnecting…"
+    m.since != null -> "offline since ${clockTime(m.since, nowMs, offset)}"
+    else -> "offline"
+}
+
+/** The session screen's banner, and what an action on it says instead of sending. */
+fun offlineMessage(m: OfflineMark, nowMs: Long, offset: (Long) -> Long = ::localOffsetMs): String = when {
+    m.reconnecting -> "${m.machine} is back — reconnecting this session…"
+    m.since != null -> "${m.machine} is offline since ${clockTime(m.since, nowMs, offset)} — this session reconnects when it's back"
+    else -> "${m.machine} is offline — this session reconnects when it's back"
 }
 
 /** The state word shown before a summary. */

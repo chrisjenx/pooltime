@@ -16,6 +16,8 @@ import dev.pooltime.core.vm.suggestionText
 import dev.pooltime.core.vm.weightLine
 import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.groupOf
+import dev.pooltime.core.sessions.OfflineMark
+import dev.pooltime.core.sessions.offlineMark
 import dev.pooltime.core.sessions.prsOf
 import dev.pooltime.core.sessions.sections
 import dev.pooltime.core.sessions.summary
@@ -69,12 +71,26 @@ class ProtocolFixturesTest {
     fun snapshotGroupsLikeTheTerminalView() {
         val secs = sections(snap)
         assertEquals(
-            listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed, Group.Idle, Group.Scheduled),
+            listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed, Group.Idle, Group.Scheduled, Group.Offline),
             secs.map { it.group },
         )
-        assertEquals(snap.sessions.size, secs.sumOf { it.sessions.size })
+        assertEquals(snap.sessions.size + snap.offlineSessions.size, secs.sumOf { it.sessions.size })
         assertTrue(secs[0].sessions.all { groupOf(it) == Group.Pinned })
         assertTrue(snap.sessions.all { prsOf(it).size >= it.prs.size })
+    }
+
+    @Test
+    fun snapshotOfflineSessionsParse() {
+        val row = snap.offlineSessions.single()
+        assertEquals("mini-2", row.machine)
+        assertEquals("watch the release channel", row.name)
+        assertEquals(1796071976760, row.offlineSince)
+        assertTrue(snap.sessions.none { it.sessionId == row.sessionId })
+        assertTrue(snap.sessions.all { it.offlineSince == null })
+        // mini-2 is offline in the fixture: offline, not reconnecting.
+        assertEquals(OfflineMark("mini-2", 1796071976760, reconnecting = false), offlineMark(snap, row))
+        // An older server sends none.
+        assertEquals(emptyList(), FleetJson.decodeFromString(Snapshot.serializer(), """{"machines":[],"sessions":[]}""").offlineSessions)
     }
 
     @Test

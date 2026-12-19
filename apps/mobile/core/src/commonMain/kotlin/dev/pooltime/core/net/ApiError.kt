@@ -54,6 +54,13 @@ sealed class ApiError(message: String, cause: Throwable? = null) : Exception(mes
         ApiError("This fleet server runs without a pool, so chat and pool status are unavailable. Run the server inside `pooltime serve` with [fleet] enabled.")
 }
 
+/**
+ * The server's 404 for a session whose machine is offline or still reconnecting ("machine X is
+ * offline (or still reconnecting): …"): the session comes back with its machine, so this is not
+ * an old agent or a removed session.
+ */
+fun Throwable.machineOffline(): Boolean = this is ApiError.Server && status == 404 && message?.contains(" is offline") == true
+
 /** Maps a platform network exception to [ApiError]; null when it is not a network failure. */
 expect fun platformNetworkError(e: Throwable): ApiError?
 

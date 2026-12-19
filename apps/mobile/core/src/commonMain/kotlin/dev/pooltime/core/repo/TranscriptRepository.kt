@@ -2,6 +2,7 @@ package dev.pooltime.core.repo
 
 import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.net.machineOffline
 import dev.pooltime.core.net.TranscriptEvent
 import dev.pooltime.core.proto.TranscriptEntry
 import dev.pooltime.core.util.nowMs
@@ -117,6 +118,12 @@ class TranscriptRepository(
         }
     }
 
+    /** Show the device's copy (if nothing is shown yet) without following: the session's machine is offline. */
+    fun showCache() {
+        if (_state.value.loaded) return
+        scope.launch { showCached() }
+    }
+
     fun stop() {
         job?.cancel()
         job = null
@@ -199,6 +206,12 @@ class TranscriptRepository(
                 error = e
             } catch (e: Exception) {
                 error = FleetApi.mapNetworkError(e)
+            }
+            // The session's machine is offline: it comes back with it, so keep trying (slowly).
+            if (error != null && error.machineOffline()) {
+                _state.update { it.copy(link = Link.Reconnecting(error)) }
+                delay(backoffMax)
+                continue
             }
             if (error is ApiError.Server && error.status in UNSUPPORTED) {
                 _state.update { it.copy(unsupported = true, link = Link.Idle) }
