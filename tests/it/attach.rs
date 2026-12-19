@@ -236,6 +236,15 @@ mod e2e {
 esac
 "#;
 
+    /// A fake whose `attach` echoes every byte straight back, raw (no line editing, no echo of
+    /// its own), as a TUI redraws on a keystroke.
+    const FAKE_ECHO: &str = r#"case "$1" in
+  --version) echo "2.1.99 (Claude Code)" ;;
+  agents) cat "$FAKE_DIR/agents.json" ;;
+  attach) stty raw -echo; exec cat ;;
+esac
+"#;
+
     const SESSION: &str = "aaaa1111-0000-0000-0000-000000000001";
 
     struct Rig {
@@ -251,6 +260,10 @@ esac
     /// A scratch server and an agent with one session (job `aaaa1111`, in the fake's folder),
     /// `[attach] enabled` as given, once the session is reported.
     async fn rig(enabled: bool) -> Rig {
+        rig_running(FAKE_CLAUDE, enabled).await
+    }
+
+    async fn rig_running(script: &str, enabled: bool) -> Rig {
         let f = start(Settings::default()).await;
         let certs = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
@@ -260,8 +273,7 @@ esac
             "state": "working", "pid": std::process::id()
         }]);
         let agent =
-            crate::fleet_rig::agent(&f, FAKE_CLAUDE, sessions, |c| c.attach.enabled = enabled)
-                .await;
+            crate::fleet_rig::agent(&f, script, sessions, |c| c.attach.enabled = enabled).await;
         let view = f.join(Role::View, "phone").await;
         let cert = pinned_cert(&f, &certs).await;
         crate::support::eventually("the session is reported", || async {
@@ -371,6 +383,53 @@ esac
             r.f.auth.tunnel_count() == 0
         })
         .await;
+    }
+
+    /// A keystroke's round trip through the server (view, server, agent, PTY and back) on
+    /// loopback: tiny frames, one at a time, so Nagle's algorithm on either hop would show as
+    /// tens of milliseconds each (delayed ACKs), not a few hundred microseconds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keystroke_echo_is_fast() {
+        let r = rig_running(FAKE_ECHO, true).await;
+        let mut ws = open(&r, SESSION).await;
+        // The PTY starts cooked: wait until `stty raw -echo` has run, so no byte is echoed twice
+        // or held for a newline.
+        crate::support::until(
+            "the echo is raw",
+            Duration::from_secs(10),
+            Duration::from_millis(100),
+            async || {
+                keys(&mut ws, b"\x01").await;
+                match tokio::time::timeout(Duration::from_millis(200), ws.next()).await {
+                    Ok(Some(Ok(Message::Binary(b)))) if b.as_ref() == b"\x01" => Some(()),
+                    _ => None,
+                }
+            },
+        )
+        .await;
+        // Settle: anything still in flight from the probing above.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while tokio::time::timeout(Duration::from_millis(50), ws.next())
+            .await
+            .is_ok()
+        {}
+
+        let mut took = Vec::with_capacity(200);
+        for i in 0..200u8 {
+            let byte = b'a' + i % 26;
+            let t = std::time::Instant::now();
+            keys(&mut ws, &[byte]).await;
+            match next_data(&mut ws).await {
+                Message::Binary(b) => assert_eq!(b.as_ref(), [byte], "keystroke {i}"),
+                other => panic!("{other:?}"),
+            }
+            took.push(t.elapsed());
+        }
+        took.sort();
+        let (median, p95) = (took[took.len() / 2], took[took.len() * 95 / 100]);
+        eprintln!("keystroke echo over loopback: median {median:?}, p95 {p95:?}");
+        assert!(median < Duration::from_millis(10), "median {median:?}");
+        assert!(p95 < Duration::from_millis(25), "p95 {p95:?}");
     }
 
     #[tokio::test]
