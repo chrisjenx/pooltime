@@ -85,6 +85,7 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/machines/join-code", post(machine_join_code))
         .route("/fleet/v1/report", post(report))
         .route("/fleet/v1/whoami", get(whoami))
+        .route("/fleet/v1/update", get(update_status).post(update_now))
         .route("/fleet/v1/commands", get(poll_commands))
         .route(
             "/fleet/v1/commands/{id}/result",
@@ -459,6 +460,60 @@ async fn cancel_setup(State(state): State<Shared>, Path(secret): Path<String>) -
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+/// An admin view's token (the daemon's own plugin tokens never update the fleet).
+fn admin_view(state: &FleetState, headers: &HeaderMap) -> Result<super::auth::Principal, ApiError> {
+    let p = authorize(state, headers, Role::Admin)?;
+    if p.is_internal() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "this needs a joined admin view",
+        ));
+    }
+    Ok(p)
+}
+
+/// `GET /fleet/v1/update` (admin view): the server's version, where its host goes, its last
+/// self-update and the nudge being sent ([`ServerUpdate`]), for `pooltime fleet update`.
+async fn update_status(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<crate::fleet::proto::ServerUpdate>, ApiError> {
+    admin_view(&state, &headers)?;
+    let agents = state.fleet_update().version;
+    let policy = state.update_policy();
+    Ok(Json(
+        state
+            .remote_update
+            .status(&policy, agents, crate::util::now_ms())
+            .await,
+    ))
+}
+
+/// `POST /fleet/v1/update` (admin view): update the server's host to the newest release (or
+/// the pin) in the background, and hurry every agent onto the fleet's version.
+async fn update_now(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<crate::fleet::proto::UpdateRequest>,
+) -> Result<Json<crate::fleet::proto::ServerUpdate>, ApiError> {
+    let p = admin_view(&state, &headers)?;
+    let agents = state.fleet_update().version;
+    let policy = state.update_policy();
+    let st = state
+        .remote_update
+        .request(&policy, agents, req.check, crate::util::now_ms())
+        .await;
+    if !req.check {
+        tracing::info!(
+            admin = %p.name,
+            action = st.action.as_deref().unwrap_or(""),
+            target = st.target.as_deref().unwrap_or(""),
+            "fleet audit: fleet update asked"
+        );
+    }
+    Ok(Json(st))
 }
 
 /// `GET /fleet/v1/whoami` (any token): who the token is, the Claude Code profile ids the other

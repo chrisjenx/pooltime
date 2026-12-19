@@ -48,6 +48,11 @@ const DEFER_RECHECK: Duration = Duration::from_secs(5 * 60);
 /// The longest an update waits for turns to finish. Past it the agent updates anyway: restarting
 /// it never stops a session.
 const MAX_DEFER: Duration = Duration::from_secs(6 * 60 * 60);
+/// After a report answer carrying a nudge (`pooltime fleet update`), how long the agent is
+/// hurried: it doesn't wait for session turns and retries every [`HURRY_RETRY`]. The server
+/// keeps sending the nudge for 30 minutes, so a restarted agent is hurried again at once.
+const HURRY_FOR: Duration = Duration::from_secs(10 * 60);
+const HURRY_RETRY: Duration = Duration::from_secs(60);
 /// `claude update` runs at most this often, when this machine's Claude Code is behind the
 /// fleet's newest.
 const CLAUDE_UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -85,6 +90,8 @@ pub struct Shared {
     status: Mutex<Option<MachineUpdate>>,
     /// This machine's Claude Code (the default profile's), as last read.
     cc_version: Mutex<Option<String>>,
+    /// The last nudge heard, and when an answer last carried one.
+    nudge: Mutex<Option<(u64, Instant)>>,
 }
 
 impl Shared {
@@ -95,7 +102,12 @@ impl Shared {
             u.as_ref()
                 .map(|u| u.as_ref().map(|u| (u.policy, u.version.clone())))
         };
-        let moved = target(&h) != target(&Some(update.clone()));
+        let mut moved = target(&h) != target(&Some(update.clone()));
+        if let Some(n) = update.as_ref().and_then(|u| u.nudge_ms) {
+            let mut last = self.nudge.lock().unwrap_or_else(|e| e.into_inner());
+            moved |= last.is_none_or(|(seen, _)| seen != n);
+            *last = Some((n, Instant::now()));
+        }
         *h = Some(update);
         drop(h);
         if moved {
@@ -132,9 +144,22 @@ impl Shared {
         CommandGuard(self.commands.clone())
     }
 
-    /// Why an update should wait now, if it should.
-    fn busy(&self) -> Option<String> {
-        let turns = self.turns.load(Ordering::Relaxed);
+    /// Whether an admin asked for updates now (`pooltime fleet update`) lately.
+    fn hurried(&self) -> bool {
+        self.nudge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|(_, at)| at.elapsed() < HURRY_FOR)
+    }
+
+    /// Why an update should wait now, if it should; `hurried`: session turns don't count, only
+    /// commands that change sessions.
+    fn busy(&self, hurried: bool) -> Option<String> {
+        let turns = if hurried {
+            0
+        } else {
+            self.turns.load(Ordering::Relaxed)
+        };
         let commands = self.commands.load(Ordering::SeqCst);
         let mut why = Vec::new();
         if turns > 0 {
@@ -301,6 +326,8 @@ pub async fn check(
         status.state = UpdateState::Off;
         return Some(status);
     }
+    // Decided once: a long install doesn't make the restart wait for turns again.
+    let hurried = shared.hurried();
     // No answer from the server yet: nothing to go by.
     let heard = shared.fleet()?;
     let say = |mut s: MachineUpdate, state, target: Option<&Version>, detail: Option<String>| {
@@ -341,7 +368,7 @@ pub async fn check(
         }
         Plan::Install(t) => t,
     };
-    if let Some(why) = hold(shared, since) {
+    if let Some(why) = hold(shared, since, hurried) {
         return Some(say(
             status,
             UpdateState::Deferred,
@@ -442,7 +469,7 @@ pub async fn check(
     }
     // A turn may have started during the install: the restart waits for it (the next check finds
     // the binary installed already and only restarts).
-    if let Some(why) = hold(shared, since) {
+    if let Some(why) = hold(shared, since, hurried) {
         let s = say(
             status,
             UpdateState::Deferred,
@@ -466,8 +493,8 @@ pub async fn check(
 
 /// Why an update should wait now: turns or commands are running, and it hasn't waited
 /// [`MAX_DEFER`] yet (`since`: when it first had to wait). Past that it goes ahead.
-fn hold(shared: &Shared, since: &mut Option<Instant>) -> Option<String> {
-    let why = shared.busy()?;
+fn hold(shared: &Shared, since: &mut Option<Instant>, hurried: bool) -> Option<String> {
+    let why = shared.busy(hurried)?;
     let first = *since.get_or_insert_with(Instant::now);
     if first.elapsed() < MAX_DEFER {
         return Some(why);
@@ -570,6 +597,12 @@ pub async fn update_loop(
         )
         .await;
         let wait = match status.as_ref().map(|s| s.state) {
+            // Asked to update now: what didn't work yet is tried again soon.
+            Some(UpdateState::Deferred | UpdateState::Behind | UpdateState::Failed)
+                if shared.hurried() =>
+            {
+                HURRY_RETRY
+            }
             Some(UpdateState::Deferred) => DEFER_RECHECK,
             // No answer yet: look again soon.
             None => FIRST_CHECK,
@@ -620,7 +653,7 @@ async fn nudge_claude(
         }
         return;
     }
-    if shared.busy().is_some() {
+    if shared.busy(false).is_some() {
         return;
     }
     *tried = Some(Instant::now());
@@ -1258,6 +1291,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_nudge_hurries_past_turns_but_not_commands() {
+        let sys = Fake {
+            installed: Some(v("1.20.0")),
+            ..Default::default()
+        };
+        let shared = told("1.20.0");
+        let busy = [SessionInfo {
+            state: SessionState::Working,
+            status: Some(SessionStatus::Busy),
+            ..Default::default()
+        }];
+        shared.listed(&busy);
+        assert!(!shared.hurried());
+        // An answer carrying a nudge: hurried, and the loop is woken.
+        let nudged = |n| FleetUpdate {
+            policy: TargetPolicy::Server,
+            version: Some("1.20.0".into()),
+            server_version: "1.20.0".into(),
+            nudge_ms: Some(n),
+            ..Default::default()
+        };
+        shared.heard(Some(nudged(7)));
+        assert!(shared.hurried());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), shared.changed.notified())
+                .await
+                .is_ok(),
+            "a new nudge wakes the update loop"
+        );
+        // The same nudge again doesn't wake it.
+        shared.heard(Some(nudged(7)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), shared.changed.notified())
+                .await
+                .is_err()
+        );
+        // A command still holds it.
+        let c = ctx(script(), "1.19.0");
+        let guard = shared.command();
+        let s = check(&sys, &c, &shared, None, &mut None, 1).await.unwrap();
+        assert_eq!(s.state, UpdateState::Deferred);
+        assert!(s.detail.unwrap().starts_with("1 command running"));
+        drop(guard);
+        // A turn doesn't: it installs and restarts.
+        check(&sys, &c, &shared, None, &mut None, 2).await;
+        assert!(sys.calls().contains(&"restart /x/pooltime".to_owned()));
+        // Without a recent nudge the turn holds it again.
+        *shared.nudge.lock().unwrap() = Instant::now().checked_sub(HURRY_FOR).map(|at| (7, at));
+        assert!(!shared.hurried());
+        let sys = Fake {
+            installed: Some(v("1.20.0")),
+            ..Default::default()
+        };
+        let s = check(&sys, &c, &shared, None, &mut None, 3).await.unwrap();
+        assert_eq!(s.state, UpdateState::Deferred);
+    }
+
+    #[tokio::test]
     async fn a_second_updater_waits_for_the_first() {
         let sys = Fake {
             installed: Some(v("1.20.0")),
@@ -1502,6 +1593,7 @@ mod tests {
             version: Some("1.20.0".into()),
             server_version: "1.20.0".into(),
             claude_code_newest: Some("2.1.1".into()),
+            nudge_ms: None,
         }));
         assert!(!woke(&s));
         s.heard(Some(FleetUpdate {

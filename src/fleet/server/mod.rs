@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod placement;
 pub mod push;
 pub mod registry;
+pub mod remote_update;
 pub mod routes;
 pub mod sync;
 pub mod transcripts;
@@ -79,6 +80,9 @@ pub struct Settings {
     /// The fleet dir holding the update policy and the machines' versions ([`update`]).
     /// `None`: the default policy, versions kept in memory only.
     pub update_dir: Option<PathBuf>,
+    /// How this server updates its own host for `pooltime fleet update`. `None`: it can't
+    /// (`POST /fleet/v1/update` answers `blocked`).
+    pub update_starter: Option<remote_update::StarterRef>,
 }
 
 /// The default server URL and trust a join code made by the server itself carries, the same
@@ -189,6 +193,7 @@ impl Default for Settings {
             sync_dir: None,
             mcp_dir: None,
             update_dir: None,
+            update_starter: None,
         }
     }
 }
@@ -228,6 +233,8 @@ pub struct FleetState {
     update_policy: Mutex<update::PolicyFile>,
     /// Each machine's versions and last update, as reported.
     versions: Mutex<update::VersionBook>,
+    /// `pooltime fleet update`: the host's update and the nudge.
+    pub remote_update: remote_update::RemoteUpdate,
 }
 
 /// How many machine join codes one admin may make per [`JOIN_CODE_WINDOW`] through the API.
@@ -336,7 +343,13 @@ impl FleetState {
         }
         let update_policy = update::PolicyFile::new(settings.update_dir.clone());
         let versions = update::VersionBook::open(settings.update_dir.as_deref());
+        let remote_update = remote_update::RemoteUpdate::new(
+            settings.update_dir.clone(),
+            settings.update_starter.as_ref().map(|s| s.0.clone()),
+            crate::version::Version::parse(env!("CARGO_PKG_VERSION")).expect("own version"),
+        );
         Arc::new(FleetState {
+            remote_update,
             update_policy: Mutex::new(update_policy),
             versions: Mutex::new(versions),
             auth,
@@ -632,7 +645,17 @@ impl FleetState {
             .unwrap_or_else(|e| e.into_inner())
             .current();
         let machines = self.registry().machine_infos(Instant::now());
-        update::fleet_update(&policy, env!("CARGO_PKG_VERSION"), &machines)
+        let mut u = update::fleet_update(&policy, env!("CARGO_PKG_VERSION"), &machines);
+        u.nudge_ms = self.remote_update.nudge_ms(crate::util::now_ms());
+        u
+    }
+
+    /// The update policy now.
+    pub fn update_policy(&self) -> update::Policy {
+        self.update_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current()
     }
 
     /// Keep `machine`'s versions from its report ([`update::VersionBook`]).
@@ -786,6 +809,12 @@ impl Hosted {
                 sync_dir: Some(fleet_dir.to_path_buf()),
                 mcp_dir: Some(fleet_dir.to_path_buf()),
                 update_dir: Some(fleet_dir.to_path_buf()),
+                update_starter: fleet_dir
+                    .parent()
+                    .and_then(|home| {
+                        remote_update::RealStarter::capture(&crate::config::Paths::under(home))
+                    })
+                    .map(remote_update::StarterRef),
                 join: Some(JoinTarget::under(
                     fleet_dir,
                     &cfg.advertise,

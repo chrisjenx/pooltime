@@ -1,0 +1,289 @@
+//! `pooltime fleet update`: ask the fleet server to update its host and hurry every agent, then
+//! follow the machines until they are on the fleet's version
+//! (`docs/superpowers/specs/2026-12-19-fleet-update-command-design.md`). What each machine's
+//! line says, and when it is all done, is [`Watch`], a pure function of what the server says.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use crate::fleet::proto::{MachineInfo, ServerUpdate, UpdateState};
+use crate::version::Version;
+
+/// A machine missing from the server's list this long (it restarted and the machine hasn't
+/// reported since) counts as offline.
+pub const MISSING_FOR: Duration = Duration::from_secs(2 * 60);
+/// How long the whole update may take before the stragglers are listed.
+pub const GIVE_UP: Duration = Duration::from_secs(20 * 60);
+/// The server unreachable this long in a row (it should be back within seconds of a restart).
+pub const UNREACHABLE_FOR: Duration = Duration::from_secs(2 * 60);
+pub const POLL_EVERY: Duration = Duration::from_secs(3);
+
+/// Where one watched machine stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Machine {
+    /// Still on its way; why.
+    Waiting(String),
+    /// On the target (or past it).
+    Done(String),
+    /// Not waited for, and not a failure (offline, auto-update off).
+    Skipped(String),
+    /// It tried and couldn't, or can't.
+    Failed(String),
+}
+
+impl Machine {
+    pub fn finished(&self) -> bool {
+        !matches!(self, Machine::Waiting(_))
+    }
+
+    pub fn line(&self) -> &str {
+        match self {
+            Machine::Waiting(s) | Machine::Done(s) | Machine::Skipped(s) | Machine::Failed(s) => s,
+        }
+    }
+}
+
+/// Where the server stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Server {
+    Waiting(String),
+    Done(String),
+    Failed(String),
+}
+
+/// What is being followed: the machines listed before the update began, and when it began.
+pub struct Watch {
+    pub machines: Vec<String>,
+    /// The nudge the server recorded (unix ms): attempts after it are this update's.
+    pub since_ms: u64,
+    /// The server was asked to update itself (`updating`/`restarting`).
+    pub server_moves: bool,
+    missing: BTreeMap<String, Instant>,
+}
+
+impl Watch {
+    pub fn new(machines: Vec<String>, since_ms: u64, server_moves: bool) -> Watch {
+        Watch {
+            machines,
+            since_ms,
+            server_moves,
+            missing: BTreeMap::new(),
+        }
+    }
+
+    /// The server's state from its status.
+    pub fn server(&self, st: &ServerUpdate) -> Server {
+        let target = st.target.as_deref().unwrap_or("?");
+        if !self.server_moves {
+            return Server::Done(format!("server {} (not updating itself)", st.running));
+        }
+        if let Some(a) = st
+            .attempt
+            .as_ref()
+            .filter(|a| a.at_ms >= self.since_ms && !a.ok)
+        {
+            return Server::Failed(format!("server: self-update failed: {}", a.result));
+        }
+        let at = |v: &str| Version::parse(v);
+        match (at(&st.running), st.target.as_deref().and_then(at)) {
+            (Some(r), Some(t)) if r >= t => Server::Done(format!("server {} ✓", st.running)),
+            _ => Server::Waiting(format!("server {} → {target}: updating…", st.running)),
+        }
+    }
+
+    /// The version machines go to: the pin; under `latest` the newest release; under `server`
+    /// the server's new version when it is moving (agents are told its old one until it
+    /// restarts), else its own.
+    pub fn agents_target(&self, st: &ServerUpdate) -> Option<Version> {
+        use crate::fleet::proto::TargetPolicy;
+        let v = match st.policy {
+            TargetPolicy::Pinned => st.agents_target.as_deref(),
+            TargetPolicy::Server if !self.server_moves => st.agents_target.as_deref(),
+            _ => st.target.as_deref(),
+        };
+        v.and_then(Version::parse)
+    }
+
+    /// Each watched machine's state, from the server's list at `now`.
+    pub fn machines(
+        &mut self,
+        target: Option<&Version>,
+        list: &[MachineInfo],
+        now: Instant,
+    ) -> Vec<(String, Machine)> {
+        let mut out = Vec::new();
+        for name in self.machines.clone() {
+            let m = list.iter().find(|m| m.name == name);
+            let state = match m {
+                None => {
+                    let since = *self.missing.entry(name.clone()).or_insert(now);
+                    if now.duration_since(since) >= MISSING_FOR {
+                        Machine::Skipped(format!("{name}: offline (updates when it reports)"))
+                    } else {
+                        Machine::Waiting(format!("{name}: not reported since the server restarted"))
+                    }
+                }
+                Some(m) => {
+                    self.missing.remove(&name);
+                    self.machine(m, target)
+                }
+            };
+            out.push((name, state));
+        }
+        out
+    }
+
+    fn machine(&self, m: &MachineInfo, target: Option<&Version>) -> Machine {
+        let name = &m.name;
+        let version = m.pooltime_version.as_deref().and_then(Version::parse);
+        if !m.online {
+            return Machine::Skipped(format!("{name}: offline (updates when it reports)"));
+        }
+        let (Some(target), Some(version)) = (target, version.as_ref()) else {
+            return Machine::Skipped(format!("{name}: doesn't report its version (an old agent)"));
+        };
+        if version >= target {
+            return Machine::Done(format!("{name}: {version} ✓"));
+        }
+        let Some(u) = m.update.as_ref() else {
+            return Machine::Skipped(format!(
+                "{name}: {version}, too old to update itself: update it on the machine"
+            ));
+        };
+        if !u.auto_update || u.state == UpdateState::Off {
+            return Machine::Skipped(format!("{name}: {version}, auto-update off"));
+        }
+        let detail = u.detail.as_deref().unwrap_or("");
+        let recent = u.attempt_ms.is_some_and(|t| t >= self.since_ms);
+        match u.state {
+            UpdateState::Blocked => {
+                Machine::Failed(format!("{name}: {version}, can't update: {detail}"))
+            }
+            UpdateState::Failed if recent => {
+                Machine::Failed(format!("{name}: {version}, update failed: {detail}"))
+            }
+            UpdateState::Deferred => {
+                Machine::Waiting(format!("{name}: {version} → {target}: waiting ({detail})"))
+            }
+            UpdateState::Behind if !detail.is_empty() => {
+                Machine::Waiting(format!("{name}: {version} → {target}: {detail}"))
+            }
+            _ => Machine::Waiting(format!("{name}: {version} → {target}: updating…")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::proto::{MachineUpdate, SelfUpdateAttempt};
+
+    fn v(s: &str) -> Version {
+        Version::parse(s).unwrap()
+    }
+
+    fn m(name: &str, version: &str, state: UpdateState) -> MachineInfo {
+        MachineInfo {
+            name: name.into(),
+            online: true,
+            pooltime_version: Some(version.into()),
+            update: Some(MachineUpdate {
+                auto_update: true,
+                state,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_empty_list_after_the_restart_is_not_done() {
+        let mut w = Watch::new(vec!["a".into(), "b".into()], 100, true);
+        let t0 = Instant::now();
+        let got = w.machines(Some(&v("1.24.0")), &[], t0);
+        assert!(got.iter().all(|(_, s)| !s.finished()), "{got:?}");
+        // One comes back updated, the other never does: offline after a while.
+        let list = [m("a", "1.24.0", UpdateState::Updated)];
+        let got = w.machines(Some(&v("1.24.0")), &list, t0 + MISSING_FOR);
+        assert!(matches!(got[0].1, Machine::Done(_)));
+        assert!(matches!(&got[1].1, Machine::Skipped(s) if s.contains("offline")));
+    }
+
+    #[test]
+    fn machine_states() {
+        let w = Watch::new(vec![], 100, true);
+        let t = v("1.24.0");
+        let st = |m: &MachineInfo| w.machine(m, Some(&t));
+        // Homebrew overshoot counts.
+        assert!(matches!(
+            st(&m("a", "1.24.1", UpdateState::Current)),
+            Machine::Done(_)
+        ));
+        assert!(matches!(
+            st(&m("a", "1.23.0", UpdateState::Behind)),
+            Machine::Waiting(_)
+        ));
+        let mut off = m("a", "1.23.0", UpdateState::Off);
+        assert!(matches!(st(&off), Machine::Skipped(_)));
+        off.update.as_mut().unwrap().state = UpdateState::Current;
+        off.update.as_mut().unwrap().auto_update = false;
+        assert!(matches!(st(&off), Machine::Skipped(_)));
+        assert!(matches!(
+            st(&m("a", "1.23.0", UpdateState::Blocked)),
+            Machine::Failed(_)
+        ));
+        // A failure from before this update is old news: still waiting for this one.
+        let mut failed = m("a", "1.23.0", UpdateState::Failed);
+        failed.update.as_mut().unwrap().attempt_ms = Some(50);
+        assert!(matches!(st(&failed), Machine::Waiting(_)));
+        failed.update.as_mut().unwrap().attempt_ms = Some(150);
+        assert!(matches!(st(&failed), Machine::Failed(_)));
+        let mut old = m("a", "1.10.0", UpdateState::Current);
+        old.update = None;
+        assert!(matches!(st(&old), Machine::Skipped(_)));
+        let mut gone = m("a", "1.23.0", UpdateState::Behind);
+        gone.online = false;
+        assert!(matches!(st(&gone), Machine::Skipped(_)));
+    }
+
+    #[test]
+    fn server_states() {
+        let w = Watch::new(vec![], 100, true);
+        let mut st = ServerUpdate {
+            running: "1.23.1".into(),
+            target: Some("1.24.0".into()),
+            ..Default::default()
+        };
+        assert!(matches!(w.server(&st), Server::Waiting(_)));
+        // An earlier failed attempt isn't this one's.
+        st.attempt = Some(SelfUpdateAttempt {
+            at_ms: 50,
+            ok: false,
+            ..Default::default()
+        });
+        assert!(matches!(w.server(&st), Server::Waiting(_)));
+        st.attempt.as_mut().unwrap().at_ms = 150;
+        assert!(matches!(w.server(&st), Server::Failed(_)));
+        st.attempt = None;
+        st.running = "1.24.0".into();
+        assert!(matches!(w.server(&st), Server::Done(_)));
+        // Agents follow the server: its new version while it moves, though they are still told
+        // its old one.
+        st.agents_target = Some("1.23.1".into());
+        st.target = Some("1.25.0".into());
+        assert_eq!(w.agents_target(&st), Some(v("1.25.0")));
+        let still = Watch::new(vec![], 100, false);
+        assert_eq!(still.agents_target(&st), Some(v("1.23.1")));
+        // A pin is what agents are told.
+        st.policy = crate::fleet::proto::TargetPolicy::Pinned;
+        st.agents_target = Some("1.24.0".into());
+        assert_eq!(w.agents_target(&st), Some(v("1.24.0")));
+        // `latest`: the newest release.
+        st.policy = crate::fleet::proto::TargetPolicy::Latest;
+        st.agents_target = None;
+        assert_eq!(still.agents_target(&st), Some(v("1.25.0")));
+        // Not moving: done at once.
+        let w = Watch::new(vec![], 100, false);
+        assert!(matches!(w.server(&st), Server::Done(_)));
+    }
+}
