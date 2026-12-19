@@ -121,6 +121,17 @@ older server would drop the choice, so the app never sends one there. With the m
 Automatic, a profile only one machine serves sends the session to that machine. A session's header
 shows its profile beside its machine ("laptop · Work").
 
+### Where a session goes
+
+In New session, `@machine`, `@repo` and `@repo/sub/folder` in the prompt pick where it runs;
+`@remote` and `@local` pick any machine at that location, and the server chooses the least loaded
+one (cloning the repo there when none has it). A machine counts as `remote` unless its agent was set
+with `pooltime agent set --location local` (do that on the laptop). The Machine picker lists
+"Any remote machine" and "Any local machine" while the online machines sit at both locations. A
+machine named `remote` or `local` is meant by the word only while no machine is tagged with that
+location. The words need a server that knows locations; an older one answers "no machine named
+@remote".
+
 ### Linked files
 
 A path in a session (markdown, a tool call, command output, a question) is a link: absolute,

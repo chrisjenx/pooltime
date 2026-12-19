@@ -637,7 +637,10 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
   at both. The hint line shows the machine it would most likely pick (`@remote → mini-1 (least
   loaded remote machine · busy 2/8 …)`), or `no remote machine online`. A machine named `remote`
   or `local` is meant by the word only while no machine is tagged with that location.
-  `pooltime view start --machine @remote` does the same.
+  `pooltime view start --machine @remote` does the same, and so does the phone app (`@remote` in the
+  prompt, or "Any remote machine" in its Machine picker; see [mobile.md](mobile.md#where-a-session-goes)).
+  Sessions are `remote` until the agent says otherwise, so on the laptop run
+  `pooltime agent set --location local`.
 - `/command` starts the session with a slash command or skill. Completions list the target repo's
   commands and skills first, then the target machine's own (for the profile new sessions start
   in), then Claude Code's built-in ones. The agent lists what Claude Code's own `/` menu would:
