@@ -139,6 +139,7 @@ fn snapshot() -> Snapshot {
             capability::FILES,
             capability::IMAGES,
             capability::PROFILES,
+            capability::HOME_FOLDER,
         ]
         .map(String::from)
         .to_vec(),
@@ -272,6 +273,7 @@ fn snapshot() -> Snapshot {
             ..PrInfo::default()
         },
     ];
+    done.info.cleaned = Some("worktree removed (PR #42 merged)".into());
 
     let mut failed = session("mini-1", 4, "flaky test hunt", app, SessionState::Failed);
     failed.info.finished_at = Some(T - 12 * MIN);
@@ -285,6 +287,8 @@ fn snapshot() -> Snapshot {
         SessionState::Stopped,
     );
     stopped.info.finished_at = Some(T - 30 * MIN);
+    // A session started with no project, in a folder of its own.
+    stopped.info.folder_bytes = Some(48 << 20);
 
     let mut pinned = session("mini-1", 6, "release notes", app, SessionState::Working);
     pinned.info.status = Some(SessionStatus::Busy);

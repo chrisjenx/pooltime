@@ -365,10 +365,22 @@ auto_update = true                # agent set --auto-update: keep pooltime on th
 
 [cleanup]
 enabled = true                    # automatic cleanup on or off
-worktree_idle_hours = 24          # how long a finished worktree sits untouched before removal
+mode = "on"                       # on | report (plan and log only, delete nothing) | off
+off = []                          # cleaners turned off here: worktrees, build-output, caches,
+                                  # session-folders
+report_only = []                  # cleaners that only plan and log here
+worktree_idle_hours = 24          # how long a merged worktree sits untouched before removal
+on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
+local_days = 30                   # ... one with commits only on its local branch (backup ref first)
+subagent_days = 2                 # ... a subagent's never-pushed worktree (backup ref first)
+merged_settle_minutes = 30        # a finished session whose PR merged loses its worktree after this
+gh = true                         # ask gh whether a PR merged at exactly the worktree's HEAD
 interval_minutes = 30             # how often the cleanup runs
 build_output = true               # delete target/ and build/ of merged, clean, idle worktrees
 builtin_caches = true             # trim Xcode, Gradle and cargo caches (see Safe worktree auto-clean)
+sessions_root = "~/pooltime-sessions"  # folders of sessions with no project (@home)
+folder_finished_days = 7          # a no-project folder goes to the trash this long after its session finished
+folder_trash_days = 2             # and is deleted from the trash this much later
 
 [rewind]                          # see "Rewinding a session"
 enabled = true                    # false: refuse rewinds on this machine
@@ -380,9 +392,11 @@ enabled = true                    # false: take no uploads (the app offers no Fi
 [attach]                          # see "Opening a session"
 enabled = true                    # false: not offered here; views then use ssh if the machine has a target
 
-[actions]                         # see "Fetching files from another machine"
+[actions]                         # see "Fetching files from another machine" and "Showing an app"
 fetch = true                      # false: other machines' sessions can't fetch files from here
 fetch_roots = []                  # folders (~ allowed) served besides the repos and repo roots
+show_apps = true                  # default true on macOS: install and launch apps sent here in the Android emulator
+android_avd = ""                  # the AVD to start when no emulator runs (default: the first listed)
 
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
@@ -482,7 +496,8 @@ all profiles, then each profile the fleet knows, then all again.
   [What a session is doing](#what-a-session-is-doing)).
 - **Folder**: sessions grouped by project across machines, oldest first, as `claude agents` groups
   by folder.
-- **Machines**: each machine's load, memory, free disk, Claude Code and pooltime versions, session
+- **Machines**: each machine's load, available memory (cached files count as free), "memory pressure"
+  in amber while the machine is short of memory, free disk, Claude Code and pooltime versions, session
   counts, worktrees (how many are safe to remove, how many hold unsaved work), recent cleanups and
   the state of its shared Claude files. `Esc` goes back to the list. You can still type a task here.
 
@@ -1075,7 +1090,9 @@ local|remote` (see [New sessions](#new-sessions)): the laptop is `local` once yo
 headless install is `remote`. In `pooltime view`, `Ctrl+G` on a session opens a picker with
 `@remote`, `@local` and each machine that can take it, with its load; `Enter` moves. While the
 session is moving, `Ctrl+G` offers **abort move** instead. The phone app has **Move to…** in a
-session's menu ([mobile.md](mobile.md#moving-a-session)). The action is hidden when the fleet
+session's menu ([mobile.md](mobile.md#moving-a-session)). From inside a session, type
+`/pooltime-fleet:move @remote` (or a machine, or `@local`), or just ask it to move; it uses the
+`fleet_move` tool ([below](#moving-a-session-from-inside-it-fleet_move-and-pooltime-fleetmove)). The action is hidden when the fleet
 server is too old to move sessions.
 
 **What the owner sees.** The session's row says `moving → mini-1 · packing`, and the step changes as
@@ -1144,9 +1161,17 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    checked out nowhere (a session moved there and back, say), it is fast-forwarded and used, so the
    branch keeps its name, upstream and PR; an abort moves it back. If it has commits of its own, or
    is checked out there, the worktree gets `<branch>-moved-<n>` instead. The target's main checkout
-   and its other worktrees are never touched. The transcript goes into the target profile, the
-   ignored files into the new worktree (a file its owner could run stays runnable), and the folder
-   is trusted for the profile.
+   and its other worktrees are never touched, with one exception: **back home**. A session moving
+   back to a machine it left from a main checkout (or a worktree Claude Code did not make) goes back
+   into that checkout when it is exactly as the session left it: same commit and branch, its files
+   equal to the work kept in `refs/pooltime/moved/…` when it left, nothing in progress there and no
+   other session running in it, and the session's branch is that one (or its `-moved-<n>` copy) at
+   that commit or ahead of it. The branch is fast-forwarded and the session's work put there as
+   uncommitted changes; an abort before the start puts the checkout back as it was. Anything else,
+   even one changed file, gets a new worktree as above. The transcript goes into the target
+   profile, the ignored files into the new worktree with their own modes, less group/other write
+   (back home, an ignored file the session took along that nobody changed since is replaced by its
+   newer copy; any other file already there stays), and the folder is trusted for the profile.
 6. **Prepare, commit, go.** The target reports `prepared`. Nothing runs there yet. The server then
    records the move as committed: **that is the only moment ownership changes**, so there is never a
    second copy running. Before it, an abort is always safe and the session carries on at the source.
@@ -1170,7 +1195,8 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    worktree changed after the move (new commits, say), the source keeps the job and its row says
    "remove it by hand"; so does a worktree with another checkout inside it (a nested clone or
    worktree, which nothing carries). A main checkout or another worktree is left exactly as it
-   was, uncommitted changes included, so the same changes may sit in two places.
+   was, uncommitted changes included, so the same changes may sit in two places. The source
+   remembers it as the session's home (for 30 days), so a move back can return there.
 
    Before a worktree goes, the ignored files the pack did not carry (over a size limit, left by a
    `-` line of `.pooltime/move`, symlinks, or changed after packing) are copied to
@@ -1822,7 +1848,16 @@ under the home directory (`~/…`).
   under one header.
 - When the prompt names no repo, a new session goes to the project of the folder you ran
   `pooltime view` from (and its subfolder), if an online machine has that project. Otherwise, if
-  only one repo is offered, it goes there; if several are, the view asks you to add `@repo`.
+  only one repo is offered, it goes there. If several are and the prompt names a machine (`@mini`),
+  it starts with no project, in a new folder on that machine (see below); with no machine named,
+  the view asks you to add `@repo` (or `@home`).
+- `@home` (or `@~`) starts a session with **no project**: the machine's agent makes a folder of the
+  session's own, `~/pooltime-sessions/<yyyy-mm-dd>-<name>-<8 hex>` (`[cleanup] sessions_root`),
+  trusts it in Claude Code, and starts the session there. The hint line says `a new folder (@home)`,
+  the session's row shows the folder's size, and the folder is cleaned up after the session is done
+  with it (see [Safe worktree auto-clean](#safe-worktree-auto-clean)); pin the session to keep it.
+  A machine or repo named `home` wins over the word. Machines whose pooltime is older can't, and
+  the view says so before `Enter`. `pooltime view start @home "…"` does the same from a script.
 - Machines offer the repos from `--repo` and `--repo-root`. A repo matches by its local name or its
   GitHub project.
 
@@ -1860,7 +1895,7 @@ yet (so a burst of starts spreads out), plus the new session.
 ```text
 score = busy weight / capacity
       + 1-minute load average / cores
-      + (1 - free memory fraction) * 2
+      + (1 - available memory fraction) * 2   (cached files count as available; Linux MemAvailable)
       + 0.25 if any swap is in use          (macOS keeps swap long after memory pressure ends)
       + the custom probe's number           (agent set --probe)
       + a disk penalty: 0 at 20% free disk or more, rising to 1 when the disk is full
@@ -1911,24 +1946,79 @@ writes `[fleet.weights]` in the server's `config.toml`, the one in its `POOLTIME
 
 ### Safe worktree auto-clean
 
-The agent removes linked git worktrees only when the work in them already exists on the remote. It
-looks only at worktrees of `--repo` repos (never `--repo-root` repos, never a repo's main checkout).
-A worktree is removed only when all of these hold:
+The agent removes linked git worktrees of its `--repo` repos (never `--repo-root` repos, never a
+repo's main checkout) by removal tiers. Each worktree falls under the first tier that fits:
 
-- it is not locked;
+| Tier | Test | Idle limit |
+|------|------|------------|
+| merged | HEAD is in the remote default branch, or a merged pull request's head commit is exactly HEAD (a squash merge leaves no ancestry; `gh pr list --head <branch> --state merged`, the SHA not the branch name, which may be reused) | `worktree_idle_hours` (24) |
+| upstream gone | its branch's upstream was deleted and nothing is unpushed | `worktree_idle_hours` |
+| on a remote | HEAD is on some remote branch, not merged (an open pull request) | `on_remote_days` (30) |
+| subagent | a folder named `agent-<17 hex>` (a Claude Code subagent's), never pushed | `subagent_days` (2) |
+| local branch | a branch with commits only here | `local_days` (30) |
+| detached | a detached HEAD with commits no branch or remote has | never |
+
+For every tier but merged and upstream gone the agent first writes a backup ref (a branch "on a
+remote" may only be on a stale remote-tracking ref, which the next `git fetch --prune` drops),
+`refs/pooltime/kept/<branch>` (or `<branch>-<short sha>` when that name is taken; never moved),
+in the repo, and reads it back; if it can't, the worktree stays. These refs are outside
+`refs/heads/`, so branch listings and `[gone]`-branch cleaners don't see or drop them:
+`git log refs/pooltime/kept/<branch>` shows the commits, `git branch <name> refs/pooltime/kept/<branch>`
+brings one back, `git update-ref -d` drops one.
+
+Whatever the tier, a worktree is removed only when all of these hold:
+
+- it is not locked, or its lock names process ids (`git worktree lock --reason "… (pid N)"`, as
+  Claude Code writes) that are all gone; such a stale lock is lifted only by the pass that then
+  removes the worktree;
 - it has no uncommitted changes and no untracked files, and no git-ignored files that hold the
   machine's own setup (`.env*`, `CLAUDE.local.md`, `.claude/settings.local.json`,
-  `local.properties`); other ignored files, such as build output, go with it;
-- it has no commits that no remote ref has;
-- it is merged: its HEAD is in the remote default branch, or its branch's upstream is gone and
-  nothing is unpushed;
-- no session and no process of this user has its working directory inside it;
-- it has been untouched for `worktree_idle_hours` (default 24).
+  `local.properties`) at any depth, and no git-ignored folder that holds a repo or worktree of its
+  own (a `.git`; the search doesn't follow symlinks, and a folder it can't read, or ignored
+  folders too big to search, over a million entries, keep the worktree); other ignored files,
+  such as build output, go with it. `git status` failing counts as changes, and so does git
+  failing to say whether the branch was ever pushed;
+- it has a `.git` of its own, and no other worktree inside it (a worktree made from inside another
+  goes first);
+- nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
+  no process of this user has its working directory inside it (the process list must show the
+  agent's own working directory, else it is not trusted) or names it on its command line, no
+  listed session (of any served profile) works in it, and no transcript under a served profile's
+  `projects/` written in the last 3 hours has it as its project folder or as a `"cwd"` field (a
+  session that started in the main checkout and moved into the worktree; a transcript that only
+  mentions the path in text doesn't count; a transcript that can't be read, or whose end is one
+  line too long to read, counts as naming every path; a long path matches Claude Code's shortened,
+  hashed folder name by its first 200 characters);
+- it has been untouched for its tier's limit.
 
-If the agent can't list sessions or processes, it keeps everything. Each worktree is checked again
-from fresh git state just before removal. Removal is `git worktree remove` (which refuses a dirty
-tree; its build output goes with it), then `git branch -d` for its branch unless that is the
-default branch.
+Each worktree is checked again from fresh git state, and the machine is sampled again, just before
+removal. Removal is `git worktree remove` (which refuses a dirty tree; its build output goes with
+it), then `git branch -d` for its branch unless that is the default branch (git refuses it for
+unmerged work, so that branch stays too).
+
+**When a session is done with it.** The agent also removes a session's worktree at once, without
+the idle wait, when its work is merged (the first two tiers): when the session's pull request has
+merged and the session has been finished (done, failed or stopped) and quiet for
+`merged_settle_minutes` (30); when the session is stopped; and when it is removed. The session's
+own row counts as using the worktree only while it is working, waiting for input or pinned, or its
+transcript was written within the settle time; every other rule above still applies. A pinned
+session keeps its worktree. The session stays listed, and its row says
+`worktree removed (PR #12 merged)`. Unmerged worktrees always wait for their tier's limit.
+
+**No-project folders** (`@home`): only direct children of `sessions_root` that carry a
+`.pooltime-session.json` marker the agent wrote are ever touched, never through a symlink (a
+`sessions_root` that is a symlink is left alone). A folder goes to `sessions_root/.trash/` when its
+session was removed through the fleet, or when the session finished `folder_finished_days` (7)
+ago, or, with no session listed for it (moved, or gone without a removal), when nothing in it
+changed for that long. It stays while its session is pinned or not finished, while anything uses it
+(the checks above), and while it holds a git repository with commits no remote has. After
+`folder_trash_days` (2) in the trash it is deleted.
+
+**Modes and the log.** `[cleanup] mode = "report"` runs every cleaner's plan and logs it without
+deleting anything; `off = [...]` and `report_only = [...]` do the same per cleaner (`worktrees`,
+`build-output`, `caches`, `session-folders`). Every removal and failure is written to
+`~/.pooltime/fleet/cleanup-log.json` (the last 2,000 entries and 30 days), with one summary per pass
+that counts what each cleaner kept, by reason.
 
 **Build output** (`[cleanup] build_output`, on by default): a worktree that isn't removed yet
 (still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`
@@ -1961,6 +2051,7 @@ now:
 ```sh
 pooltime agent cleanup --dry-run   # print what would go and why each worktree stays
 pooltime agent cleanup             # do it now
+pooltime agent cleanup --log       # what earlier passes removed (--json for the raw log)
 ```
 
 ## Updates
@@ -3028,13 +3119,14 @@ including ones that run without prompts. See the trust note below.
 The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
 `.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
 machine token through the same `headersHelper` as the other fleet entries. It has these four
-tools, plus `fleet_fetch` and `fleet_action_status` (below):
+tools, plus `fleet_fetch`, `fleet_show_app` and `fleet_action_status` (below):
 
 - `fleet_machines`: the online machines that serve the profile, with role, load and whether each
   accepts `fleet_start`.
-- `fleet_start`: starts a session. `project` and `prompt` are required; `name`, `machine` and
-  `model` are optional. `project` is `owner/repo[/subdir]`, as in the session's `git remote`, or a
-  repo name the fleet knows. Without `machine`, the server places it as for the view's new
+- `fleet_start`: starts a session. `prompt` is required, and `project` or `folder: true`; `name`,
+  `machine` and `model` are optional. `project` is `owner/repo[/subdir]`, as in the session's
+  `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
+  folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
   sessions, among the machines that accept starts; `machine` may also be `@remote` or `@local`,
   placed the same way among the machines at that location. The session starts in the same
   profile, shows in `ListAgents` as `<name> (<machine>)` (just `<name>` on the machine that
@@ -3047,6 +3139,20 @@ tools, plus `fleet_fetch` and `fleet_action_status` (below):
 Both take `session`: the session id `fleet_start` answered, its job id, or its exact name (when
 only one session has it). This lets a session clean up after the ones it started, for example
 removing a helper once its pull request is merged.
+
+### Moving a session from inside it: `fleet_move` and `/pooltime-fleet:move`
+
+- `fleet_move { to, session? }`: moves a session in the same profile to `to` (a machine,
+  `@remote` or `@local`), exactly as `pooltime fleet move` without `--force`
+  ([Moving a session](#moving-a-session)). Without `session` it moves the calling session: the
+  header helper sends Claude Code's `CLAUDE_CODE_SESSION_ID` as `X-Pooltime-Session` (to the
+  fleet's own tools only), and when it can't, the tool answers that the id is in that variable.
+  It answers at once; the session winds down when its turn ends.
+- The server also offers an MCP prompt, `move`, which Claude Code lists in the `/` menu as
+  `/pooltime-fleet:move`. `/pooltime-fleet:move @remote` (or a machine name, or `@local`) has the
+  session call `fleet_move` and end its turn; with no argument it lists the machines and asks.
+  It is a prompt, not an MCP skill: Claude Code turns MCP skills off behind a custom
+  `ANTHROPIC_BASE_URL` such as the pool.
 
 The entry is left out when the fleet server is pinned (Claude Code needs a publicly trusted URL
 for MCP, as for the broker). An entry of yours under the same name, or one you edited, stays
@@ -3099,8 +3205,9 @@ folder. Fetched files are yours:
 nothing sweeps `.pooltime-fetched/`, so delete them when you are done, or add the folder to
 `.gitignore`.
 
-**Limits.** One machine may have at most 4 fetches running at once; a fifth is refused with
-`too many fetches running from this machine (4); wait for one to finish`. A fetch needs both
+**Limits.** One machine may have at most 4 fetches or app installs running at once; a fifth is
+refused with
+`too many fetches or app installs running from this machine (4); wait for one to finish`. A fetch needs both
 agents to be new enough (the machine with the file lists `actions.fetch`, the asking one
 `actions.receive`); the tool says which one is not.
 
@@ -3114,6 +3221,55 @@ fetch_roots = ["~/Documents/shared"]   # served besides the repos and repo roots
 
 Restart the agent after changing them. A root that is not absolute (or `~/…` with no home known)
 is ignored.
+
+### Showing an app on another machine: `fleet_show_app`
+
+A session can install and launch an Android app it built in another fleet machine's Android
+emulator. For example, when you ask a session on a mini to "put the APK on the emulator on my
+laptop", the app opens on the laptop's screen.
+
+- `fleet_show_app { machine, artifact }`: `artifact` is the absolute path of an `.apk` on the
+  calling machine. The answer is `Installed <package> on <machine> in its Android emulator
+  <device> and launched it.`, adding `(it started the emulator first)` when none was running.
+  Otherwise it gives the reason it failed. As with `fleet_fetch`, an install that is not done
+  after 45 seconds answers `in progress (<id>)` for `fleet_action_status`.
+
+How it travels: the reverse of a fetch.
+1. The calling machine checks the app and uploads it to the fleet server.
+2. The target's agent downloads it and checks its sha256. It keeps it under its own name
+   (`<action id>.apk` in the agent's state folder, never the sender's name).
+3. The agent installs and launches it, then deletes the file whatever happened.
+4. The server deletes its copy once the app is installed, when the action fails, or an hour after
+   the upload at the latest.
+
+Android installs never ask for approval, because the emulator is a VM.
+
+**What can be sent.** Only an `.apk` (of at most 500 MiB) inside a session place on the calling
+machine: a repo or repo root, or the repo or worktree of a session running there. The same
+credentials and `.claude` exclusions as for a fetch apply, and links are resolved before the
+check. Anything else is refused with a message starting `not sent:`.
+
+**On the target**, the agent:
+
+1. Finds the Android SDK: `$ANDROID_HOME`, then `$ANDROID_SDK_ROOT`, then `~/Library/Android/sdk`
+   (where Android Studio puts it). The agent's own environment counts, so on a Mac the default
+   folder is usually the one found.
+2. Reads the app's package and launcher activity with the SDK's `aapt2` (build-tools), or its
+   package with `apkanalyzer` (cmdline-tools). A package name that is not a plain Java name is
+   refused before anything is installed.
+3. Uses the first running emulator `adb devices` lists. If none runs, it starts the AVD named in
+   `[actions] android_avd`, or the first one `emulator -list-avds` lists, with its window shown.
+   It then waits up to 3 minutes for it to boot. The emulator keeps running afterwards.
+4. Runs `adb install -r`, then launches the app's launcher activity, or uses
+   `monkey -p <package> -c android.intent.category.LAUNCHER 1` when the activity isn't known.
+
+Every SDK tool runs with a plain argument list (never a shell) and a time limit. One app is
+installed at a time on each machine; a second request answers at once that the machine is busy.
+
+**Limits and versions.** The target must list `actions.show_app` (it does unless
+`[actions] show_apps = false`, and only on macOS by default), and the calling machine must list
+`actions.send`. The tool says which one is missing. An emulator window opened earlier is not
+brought to the front.
 
 ### Deploying from any machine: `pooltime secrets`
 
@@ -3247,7 +3403,8 @@ memory only while passing it on. An image pasted into a prompt or reply goes the
 the view to the session's machine with that prompt; the agent saves it in a private folder in its
 temp dir. A file uploaded from the phone app goes the same way, through the server's disk: it waits
 there (at most an hour) until the machine fetches it into the session's `.pooltime-uploads/`
-folder, then the server deletes it.
+folder, then the server deletes it. A file fetched with `fleet_fetch`, or an app sent with
+`fleet_show_app`, goes the same way between two machines, at a session's request.
 
 Text you type in a view does travel: a new session's prompt and a peek reply go view → server →
 agent, because that is how they reach the session. The server keeps them in memory only until the

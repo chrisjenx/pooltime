@@ -170,12 +170,19 @@ pub enum AgentCmd {
     /// Check this machine's agent: its settings, the fleet server and its token, `claude`, each
     /// repo's trust, inference, and the profile against the fleet's. Exit 1 on any ✗.
     Doctor,
-    /// Remove merged, clean, pushed worktrees idle past `[cleanup] worktree_idle_hours` and trim
-    /// configured caches over their cap, once, now.
+    /// Run the cleanup once, now: worktrees by their removal tiers (merged ones after
+    /// `[cleanup] worktree_idle_hours`), build output, caches over their cap, and the folders of
+    /// sessions with no project.
     Cleanup {
         /// Only print what would be removed and why.
         #[arg(long)]
         dry_run: bool,
+        /// Print every decision as JSON instead.
+        #[arg(long)]
+        json: bool,
+        /// Print the cleanup log (what earlier passes removed) instead of running a pass.
+        #[arg(long)]
+        log: bool,
     },
     /// Point a Claude Code config dir at an Anthropic-compatible endpoint (writes its settings.json
     /// `env`).
@@ -842,8 +849,14 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
         let url = std::env::var("CLAUDE_CODE_MCP_SERVER_URL").ok();
         // Claude Code shows nothing when a helper fails (it falls back to OAuth): every refusal
         // is logged for `pooltime agent mcp list`.
-        let answer = AgentConfig::load(fdir)
-            .and_then(|cfg| agent::mcp::header_json(&cfg.server, &cfg.token, url.as_deref()));
+        let answer = AgentConfig::load(fdir).and_then(|cfg| {
+            agent::mcp::header_json_for(
+                &cfg.server,
+                &cfg.token,
+                url.as_deref(),
+                std::env::var("CLAUDE_CODE_SESSION_ID").ok().as_deref(),
+            )
+        });
         return match answer {
             Ok(h) => {
                 println!("{h}");
@@ -1503,9 +1516,21 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             Ok(if report.failed() { 1 } else { 0 })
         }
-        AgentCmd::Cleanup { dry_run } => {
+        AgentCmd::Cleanup { dry_run, json, log } => {
             init_logging();
             let cfg = AgentConfig::load(&dir)?;
+            let log_path = agent::cleanup::log::Log::path(&agent::runner::state_dir(&cfg));
+            if log {
+                let l = agent::cleanup::log::Log::load(&log_path);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&l)?);
+                } else {
+                    for line in agent::cleanup::log::describe(&l) {
+                        println!("{line}");
+                    }
+                }
+                return Ok(0);
+            }
             let home = crate::config::home_dir().unwrap_or_default();
             let profiles = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
             // Every profile's sessions keep their worktrees.
@@ -1515,14 +1540,36 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 .filter(|p| p.dir.is_dir())
                 .map(|p| p.cli.clone())
                 .collect();
+            let opts = agent::cleanup::Options {
+                prs: cfg.cleanup.gh.then(|| {
+                    std::sync::Arc::new(agent::cleanup::prs::Gh::new("gh"))
+                        as std::sync::Arc<dyn agent::cleanup::prs::PrLookup>
+                }),
+                sessions_root: cfg
+                    .cleanup
+                    .sessions_root_in(crate::config::home_dir().as_deref()),
+                log: Some(log_path),
+            };
             let pass = agent::cleanup::run_once(
                 cfg.repos.clone(),
                 cfg.cleanup.clone(),
                 &clis,
                 Default::default(),
                 dry_run,
+                opts,
             )
             .await;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "dry_run": dry_run,
+                        "decisions": pass.decisions,
+                        "errors": pass.errors,
+                    }))?
+                );
+                return Ok(if pass.errors.is_empty() { 0 } else { 1 });
+            }
             for line in agent::cleanup::describe(&pass, dry_run) {
                 println!("{line}");
             }

@@ -22,7 +22,7 @@ use crate::fleet::attach::host::MAX_ATTACHES;
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
     Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER, ACTION_FILE_MAX,
-    PROTOCOL_VERSION, VERSION_HEADER,
+    APP_FILE_MAX, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
@@ -591,6 +591,7 @@ async fn report_loop(
         // Nothing listed at all (every profile failed with nothing to fall back on): like a
         // failed listing before profiles, nothing is reported.
         let none = listed > 0 && listing.failed.len() == listed && listing.sessions.is_empty();
+        let complete = listing.failed.is_empty();
         match (!none).then_some(listing.sessions) {
             Some(mut sessions) => {
                 updates.listed(&sessions);
@@ -599,7 +600,11 @@ async fn report_loop(
                     ports.fill(&mut sessions, &home).await;
                 }
                 let (resources, commands) = {
-                    let t = lock(tracker);
+                    let mut t = lock(tracker);
+                    let settle =
+                        Duration::from_secs(cfg.cleanup.merged_settle_minutes.saturating_mul(60));
+                    t.observe(&sessions, complete, SystemTime::now(), settle);
+                    t.decorate(&mut sessions);
                     let r = t.resources(&sessions, &cfg.cleanup, SystemTime::now());
                     (r, t.profile_commands().clone())
                 };
@@ -1740,7 +1745,53 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
     let mut next_clean = start + FIRST_CLEANUP_AFTER;
     let clean_every = Duration::from_secs(cfg.cleanup.interval_minutes.max(1) * 60);
     let mut last_clean: Option<Instant> = None;
+    let home = crate::config::home_dir();
+    let sessions_root = cfg.cleanup.sessions_root_in(home.as_deref());
+    lock(tracker).set_sessions_root(sessions_root.clone());
+    let gh = cfg
+        .cleanup
+        .gh
+        .then(|| Arc::new(cleanup::prs::Gh::new("gh")));
+    let opts = cleanup::Options {
+        prs: gh.clone().map(|g| g as Arc<dyn cleanup::prs::PrLookup>),
+        sessions_root: sessions_root.clone(),
+        log: Some(cleanup::log::Log::path(&state_dir(cfg))),
+    };
+    // Every profile's sessions keep their worktrees.
+    let clis = || -> Vec<ClaudeCli> {
+        profiles
+            .all()
+            .iter()
+            .filter(|p| p.dir.is_dir())
+            .map(|p| p.cli.clone())
+            .collect()
+    };
     loop {
+        // Session events (a merged PR settled, a stop, a removal): their worktrees now.
+        let evs = lock(tracker).take_events();
+        if !evs.is_empty() && cfg.cleanup.enabled {
+            let pass = cleanup::run_events(
+                cfg.repos.clone(),
+                cfg.cleanup.clone(),
+                &clis(),
+                evs,
+                opts.clone(),
+            )
+            .await;
+            for e in &pass.errors {
+                tracing::warn!("cleanup: {e}");
+            }
+            let mut t = lock(tracker);
+            for (id, note) in pass.notes {
+                t.note(&id, note);
+            }
+            if !pass.removed.is_empty() {
+                for c in pass.removed {
+                    t.record(c);
+                }
+                next_scan = Instant::now();
+            }
+        }
         // Short of disk: clean now rather than at the next interval.
         let low = crate::config::home_dir()
             .and_then(|h| super::resources::disk_usage(&h))
@@ -1804,6 +1855,26 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
                     lock(tracker).set_sizes(sizes);
                 }
             }
+            // No-project folders: their sizes for the sessions' rows.
+            if let Some(root) = sessions_root.clone() {
+                let known = lock(tracker).folder_sizes();
+                let measured = tokio::task::spawn_blocking(move || {
+                    cleanup::folders::list(&root)
+                        .into_iter()
+                        .map(|(dir, _)| {
+                            let n = match known.get(&dir) {
+                                Some(n) if !full => *n,
+                                _ => super::resources::dir_size(&dir),
+                            };
+                            (dir, n)
+                        })
+                        .collect::<HashMap<_, _>>()
+                })
+                .await;
+                if let Ok(sizes) = measured {
+                    lock(tracker).set_folder_sizes(sizes);
+                }
+            }
             if full {
                 next_size = Instant::now() + SIZE_EVERY;
             }
@@ -1811,16 +1882,18 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
         }
         if cfg.cleanup.enabled && Instant::now() >= next_clean {
             let sizes = lock(tracker).sizes();
-            // Every profile's sessions keep their worktrees.
-            let clis: Vec<ClaudeCli> = profiles
-                .all()
-                .iter()
-                .filter(|p| p.dir.is_dir())
-                .map(|p| p.cli.clone())
-                .collect();
-            let pass =
-                cleanup::run_once(cfg.repos.clone(), cfg.cleanup.clone(), &clis, sizes, false)
-                    .await;
+            if let Some(g) = &gh {
+                g.new_pass();
+            }
+            let pass = cleanup::run_once(
+                cfg.repos.clone(),
+                cfg.cleanup.clone(),
+                &clis(),
+                sizes,
+                false,
+                opts.clone(),
+            )
+            .await;
             for e in &pass.errors {
                 tracing::warn!("cleanup: {e}");
             }
@@ -1949,6 +2022,47 @@ async fn command_loop(
 
 /// Concurrent transcript pages and file listings on this machine.
 static HEAVY_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// Longest a heavy read keeps its place in [`HEAVY_READS`]: under the server's wait for an
+/// answer (60 s), so the view hears why rather than a timeout.
+const HEAVY_READ_WAIT: Duration = Duration::from_secs(50);
+
+/// Longest a file is waited for. macOS holds the `open` of a file in a folder it guards until
+/// someone answers its privacy prompt on that Mac, however long that takes (and a dead network
+/// mount may never answer): the view is told so instead of waiting on.
+const FILE_READ_WAIT: Duration = Duration::from_secs(20);
+
+/// Run `read` with a place among `reads`, for at most `wait`: one that takes longer is answered
+/// with an error and gives its place back, so the reads queued behind it (transcript pages) go on.
+async fn heavy_read(
+    reads: &tokio::sync::Semaphore,
+    wait: Duration,
+    machine: &str,
+    read: impl std::future::Future<Output = anyhow::Result<CommandResult>>,
+) -> anyhow::Result<CommandResult> {
+    let _permit = reads.acquire().await;
+    tokio::time::timeout(wait, read).await.unwrap_or_else(|_| {
+        Err(anyhow!(
+            "{machine} did not finish this read in {} s",
+            wait.as_secs()
+        ))
+    })
+}
+
+/// `read` on a blocking thread, for at most `wait`: `None` when it takes longer. A read stuck in
+/// the kernel can't be cancelled; its thread is left to finish by itself, holding nothing.
+async fn read_bounded<T: Send + 'static>(
+    wait: Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let task = tokio::task::spawn_blocking(read);
+    match tokio::time::timeout(wait, task).await {
+        Ok(Ok(v)) => Some(v),
+        Ok(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // Cancelled: only when the runtime shuts down.
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
 
 /// Concurrent judge and compare runs on this machine.
 static JUDGE_RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -2223,13 +2337,39 @@ async fn run_command(
             let home = crate::config::home_dir();
             action_receive(link, &places, home.as_deref(), &r).await
         }
+        Command::ActionSend { action_id, path } => {
+            let places = session_places(cfg, profiles).await;
+            let home = crate::config::home_dir();
+            action_send(link, action_id, path, &places, home.as_deref()).await
+        }
+        Command::ShowApp {
+            action_id,
+            upload_id,
+            size,
+            sha256,
+        } => {
+            let sdk = super::android::sdk_dir(
+                std::env::var_os("ANDROID_HOME").as_deref(),
+                std::env::var_os("ANDROID_SDK_ROOT").as_deref(),
+                crate::config::home_dir().as_deref(),
+            );
+            let show = ShowRequest {
+                action_id: action_id.clone(),
+                upload_id: upload_id.clone(),
+                size: *size,
+                sha256: sha256.clone(),
+            };
+            let timing = super::android::Timing::default();
+            show_app(cfg, link, sdk, &show, &timing).await
+        }
         command @ (Command::MoveStart { .. }
         | Command::MoveUnpack { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }) => run_move(profiles, move_ctx, command).await,
         // File reads (transcript pages scan up to 16 MiB, file lists walk a tree) are limited to
-        // a few at a time, however many views ask.
+        // a few at a time, however many views ask, and none keeps its place for long: one that
+        // hangs must not hold up every transcript on this machine.
         command @ (Command::Transcript { .. }
         | Command::ReadFile {
             session_id: Some(_),
@@ -2238,8 +2378,13 @@ async fn run_command(
         | Command::ListFiles { .. }
         | Command::RewindPoints { .. }
         | Command::Rewind { dry_run: true, .. }) => {
-            let _permit = HEAVY_READS.acquire().await;
-            handle(cfg, profiles, command).await
+            heavy_read(
+                &HEAVY_READS,
+                HEAVY_READ_WAIT,
+                &cfg.machine,
+                handle(cfg, profiles, command),
+            )
+            .await
         }
         // Model runs take minutes: their own few at a time, so they never hold up the reads.
         command @ (Command::Judge { .. } | Command::Compare { .. }) => {
@@ -2412,45 +2557,21 @@ async fn action_fetch(
     path: &str,
     home: Option<&Path>,
 ) -> anyhow::Result<CommandResult> {
-    use std::os::unix::fs::OpenOptionsExt;
     if !super::moves::record::valid_id(action_id) {
         bail!("not an action id");
     }
     let (cfg, path, home) = (cfg.clone(), path.to_owned(), home.map(Path::to_path_buf));
     let served = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, String), String> {
         let real = super::actions::served_file(&cfg, &path, home.as_deref())?;
-        // Never through a link swapped in since, and never blocking on a FIFO swapped in.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&real)
-            .map_err(|e| {
-                if e.raw_os_error() == Some(libc::ELOOP) {
-                    format!("not shared: {path} is a link")
-                } else {
-                    format!("no such file: {path}")
-                }
-            })?;
-        // What was opened is checked again: the policy's look was a moment ago.
-        let meta = file
-            .metadata()
-            .map_err(|_| format!("no such file: {path}"))?;
-        if !meta.is_file() {
-            return Err(format!("not shared: {path} is not a regular file"));
-        }
-        if meta.len() > ACTION_FILE_MAX {
-            return Err(format!(
+        let too_big = |len: u64| {
+            format!(
                 "too big: {path} is {} MiB; the limit is {} MiB",
-                meta.len().div_ceil(1 << 20),
+                len.div_ceil(1 << 20),
                 ACTION_FILE_MAX >> 20
-            ));
-        }
-        let name = [path.as_str(), &real.to_string_lossy()]
-            .into_iter()
-            .map(super::actions::sanitize_name)
-            .find(|n| !n.is_empty())
-            .unwrap_or_else(|| "file".into());
-        Ok((file, name))
+            )
+        };
+        let file = open_checked(&real, &path, "not shared", ACTION_FILE_MAX, too_big)?;
+        Ok((file, upload_name(&path, &real, "file")))
     })
     .await?;
     let (file, name) = match served {
@@ -2479,6 +2600,208 @@ async fn action_fetch(
         }),
         ..Default::default()
     })
+}
+
+/// The file at `real` (what the policy resolved `path` to), opened for an upload: never through
+/// a link swapped in since (`<refused>: … is a link`), never blocking on a FIFO swapped in, and
+/// checked again once open (the policy's look was a moment ago) to be a regular file of at most
+/// `max` bytes (`too_big` saying why not).
+fn open_checked(
+    real: &Path,
+    path: &str,
+    refused: &str,
+    max: u64,
+    too_big: impl FnOnce(u64) -> String,
+) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(real)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                format!("{refused}: {path} is a link")
+            } else {
+                format!("no such file: {path}")
+            }
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|_| format!("no such file: {path}"))?;
+    if !meta.is_file() {
+        return Err(format!("{refused}: {path} is not a regular file"));
+    }
+    if meta.len() > max {
+        return Err(too_big(meta.len()));
+    }
+    Ok(file)
+}
+
+/// The plain name an uploaded file goes by: `path`'s, else `real`'s, else `fallback`.
+fn upload_name(path: &str, real: &Path, fallback: &str) -> String {
+    [path, &real.to_string_lossy()]
+        .into_iter()
+        .map(super::actions::sanitize_name)
+        .find(|n| !n.is_empty())
+        .unwrap_or_else(|| fallback.into())
+}
+
+/// Send the app at `path` for show-app `action_id` (a session here showing it in another
+/// machine's emulator): check it with [`super::actions::sent_app`] against `places`, open what
+/// that resolved without following a link, upload it to `/fleet/v1/actions/{action_id}/upload`,
+/// and answer the upload. A refusal (`not sent:`, `too big:`, `no such file:`) is the answer's
+/// error, and nothing is uploaded.
+async fn action_send(
+    link: &Link,
+    action_id: &str,
+    path: &str,
+    places: &[PathBuf],
+    home: Option<&Path>,
+) -> anyhow::Result<CommandResult> {
+    if !super::moves::record::valid_id(action_id) {
+        bail!("not an action id");
+    }
+    let (path, places, home) = (
+        path.to_owned(),
+        places.to_vec(),
+        home.map(Path::to_path_buf),
+    );
+    let sent = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, String), String> {
+        let real = super::actions::sent_app(&path, &places, home.as_deref())?;
+        let too_big = |len: u64| super::actions::too_big_app(&path, len);
+        let file = open_checked(&real, &path, "not sent", APP_FILE_MAX, too_big)?;
+        Ok((file, upload_name(&path, &real, "app.apk")))
+    })
+    .await?;
+    let (file, name) = match sent {
+        Ok(v) => v,
+        Err(refused) => return Ok(CommandResult::err(refused)),
+    };
+    let start = format!("/fleet/v1/actions/{action_id}/upload");
+    let finish = |id: &str| format!("/fleet/v1/actions/{action_id}/upload/{id}/finish");
+    let up = super::moves::transfer::upload_file(
+        link,
+        &start,
+        finish,
+        &name,
+        "application/vnd.android.package-archive",
+        file,
+        &mut |_, _| {},
+    )
+    .await?;
+    Ok(CommandResult {
+        ok: true,
+        action_file: Some(crate::fleet::proto::ActionFile {
+            upload_id: up.upload_id,
+            name,
+            size: up.size,
+            sha256: up.sha256,
+        }),
+        ..Default::default()
+    })
+}
+
+/// An app another machine sent to be shown here ([`Command::ShowApp`]).
+#[derive(Clone)]
+struct ShowRequest {
+    action_id: String,
+    upload_id: String,
+    size: u64,
+    sha256: String,
+}
+
+/// The folder in the agent's state folder an app being shown is fetched into.
+const SHOW_APP_DIR: &str = "show-app";
+
+/// Fetch app `r` into the agent's state folder (named `<action id>.apk`, never by the sender),
+/// install it into an Android emulator from SDK folder `sdk` (starting one when none runs) and
+/// launch it ([`super::android::show`]); answer what it did. One at a time; the app's file is
+/// deleted whatever happens. A refusal is the answer's error.
+async fn show_app(
+    cfg: &AgentConfig,
+    link: &Link,
+    sdk: Option<PathBuf>,
+    r: &ShowRequest,
+    timing: &super::android::Timing,
+) -> anyhow::Result<CommandResult> {
+    if !cfg.actions.show_apps {
+        return Ok(CommandResult::err(
+            "not allowed: this machine doesn't show apps ([actions] show_apps = false)",
+        ));
+    }
+    if !super::moves::record::valid_id(&r.action_id)
+        || !super::moves::record::valid_id(&r.upload_id)
+    {
+        bail!("not an action or upload id");
+    }
+    if r.size > APP_FILE_MAX {
+        return Ok(CommandResult::err(format!(
+            "too big: the app is over {} MiB",
+            APP_FILE_MAX >> 20
+        )));
+    }
+    let Some(turn) = super::android::Showing::take() else {
+        return Ok(CommandResult::err(
+            "busy: this machine is installing another app; try again in a minute",
+        ));
+    };
+    let Some(dir) = sdk else {
+        return Ok(CommandResult::err(
+            "no Android SDK on this machine (looked at $ANDROID_HOME, $ANDROID_SDK_ROOT and ~/Library/Android/sdk); install Android Studio there",
+        ));
+    };
+    let sdk = match super::android::Sdk::find(&dir) {
+        Ok(s) => s,
+        Err(e) => return Ok(CommandResult::err(e)),
+    };
+    let folder = state_dir(cfg);
+    let (f, size) = (folder.clone(), r.size);
+    let mut incoming = tokio::task::spawn_blocking(move || {
+        // Whatever an earlier show left (a crash): one runs at a time, so none is in use.
+        clear_plain_files(&f.join(SHOW_APP_DIR));
+        super::uploads::Incoming::begin_in(&f, SHOW_APP_DIR, size, SystemTime::now())
+    })
+    .await??;
+    super::moves::transfer::fetch_content(
+        link,
+        &r.upload_id,
+        r.size,
+        &mut incoming,
+        &mut |_, _| {},
+    )
+    .await?;
+    let (name, sha) = (format!("{}.apk", r.action_id), r.sha256.clone());
+    let rel = tokio::task::spawn_blocking(move || incoming.finish(&name, &sha)).await??;
+    let apk = folder.join(rel);
+    let (avd, t) = (cfg.actions.android_avd.clone(), *timing);
+    let shown = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        let shown = super::android::show(&sdk, &apk, avd.trim(), &t);
+        let _ = std::fs::remove_file(&apk);
+        shown
+    })
+    .await?;
+    Ok(match shown {
+        Ok(outcome) => CommandResult {
+            ok: true,
+            show_app: Some(outcome),
+            ..Default::default()
+        },
+        Err(e) => CommandResult::err(e),
+    })
+}
+
+/// Delete the plain files directly in `dir` (never following a link, `dir` included; folders
+/// are left).
+fn clear_plain_files(dir: &Path) {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_file() || t.is_symlink()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// A file another machine uploaded for a fetch from here ([`Command::ActionReceive`]).
@@ -2786,6 +3109,7 @@ async fn handle(
             model,
             profile,
             clone,
+            folder,
             ..
         } => {
             let p = match profile.as_deref() {
@@ -2804,55 +3128,81 @@ async fn handle(
                     p.dir.display()
                 );
             }
-            let mut repos = cfg.all_repos();
             let state = state_dir(cfg);
-            if !repos.contains_key(repo) {
-                if let Some(project) = clone {
-                    let dir = super::clone::clone(&cfg.clone_root(), project).await?;
-                    super::clone::remember(&state, &dir)?;
-                    repos.insert(repo.clone(), dir.to_string_lossy().into_owned());
-                }
-            }
-            let dir = repos
-                .get(repo)
-                .ok_or_else(|| anyhow!("unknown repo {repo} on {}", cfg.machine))?;
-            if !Path::new(dir).is_dir() {
-                bail!("repo {repo} is not at {dir} on {}", cfg.machine);
-            }
-            // A repo the agent cloned because a session was asked for in it: Claude Code
-            // refuses an untrusted folder, and nobody is at this machine to accept the prompt.
-            // Trusted in the profile the session starts in, on the agent's own account (never
-            // synced as the owner's).
-            if super::clone::is_ours(&state, Path::new(dir)) {
-                let home = crate::config::home_dir().unwrap_or_default();
-                let file = super::trust::claude_json(&p.dir, &home);
-                let root = super::sync::main_root(Path::new(dir), None);
-                super::trust::grant(&file, &state, &p.id, &[root])?;
-            }
-            let dir = start_dir(Path::new(dir), subdir.as_deref()).ok_or_else(|| {
-                anyhow!(
-                    "no folder {repo}/{} on {}",
-                    subdir.as_deref().unwrap_or(""),
-                    cfg.machine
-                )
-            })?;
-            let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
-            // A repo new here (just cloned, say) gets the pool line beside its own status line
-            // before its first session starts.
-            if let Some(home) = crate::config::home_dir() {
-                let (prof, repo_dir) = (
-                    crate::claude_code::Profile::from_dir(&p.dir, &home),
-                    PathBuf::from(repos.get(repo).expect("checked above")),
-                );
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::claude_code::repo_statusline::refresh_dir(&prof, &home, &repo_dir)
+            let (dir, prompt) = if *folder {
+                // No project: a new folder of the session's own, trusted in its profile (as a
+                // clone is), cleaned up after the session is done with it.
+                let home = crate::config::home_dir().context("no home folder")?;
+                let root = cfg
+                    .cleanup
+                    .sessions_root_in(Some(&home))
+                    .context("[cleanup] sessions_root must be absolute or under ~/")?;
+                let (n, pid) = (name.clone(), p.id.clone());
+                let dir = tokio::task::spawn_blocking(move || {
+                    super::cleanup::folders::create(&root, &n, &pid, SystemTime::now())
                 })
-                .await;
-            }
+                .await
+                .context("folder creation panicked")??;
+                let file = super::trust::claude_json(&p.dir, &home);
+                super::trust::grant(&file, &state, &p.id, std::slice::from_ref(&dir))?;
+                let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
+                (dir, prompt)
+            } else {
+                let mut repos = cfg.all_repos();
+                if !repos.contains_key(repo) {
+                    if let Some(project) = clone {
+                        let dir = super::clone::clone(&cfg.clone_root(), project).await?;
+                        super::clone::remember(&state, &dir)?;
+                        repos.insert(repo.clone(), dir.to_string_lossy().into_owned());
+                    }
+                }
+                let dir = repos
+                    .get(repo)
+                    .ok_or_else(|| anyhow!("unknown repo {repo} on {}", cfg.machine))?;
+                if !Path::new(dir).is_dir() {
+                    bail!("repo {repo} is not at {dir} on {}", cfg.machine);
+                }
+                // A repo the agent cloned because a session was asked for in it: Claude Code
+                // refuses an untrusted folder, and nobody is at this machine to accept the prompt.
+                // Trusted in the profile the session starts in, on the agent's own account (never
+                // synced as the owner's).
+                if super::clone::is_ours(&state, Path::new(dir)) {
+                    let home = crate::config::home_dir().unwrap_or_default();
+                    let file = super::trust::claude_json(&p.dir, &home);
+                    let root = super::sync::main_root(Path::new(dir), None);
+                    super::trust::grant(&file, &state, &p.id, &[root])?;
+                }
+                let dir = start_dir(Path::new(dir), subdir.as_deref()).ok_or_else(|| {
+                    anyhow!(
+                        "no folder {repo}/{} on {}",
+                        subdir.as_deref().unwrap_or(""),
+                        cfg.machine
+                    )
+                })?;
+                let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
+                // A repo new here (just cloned, say) gets the pool line beside its own status line
+                // before its first session starts.
+                if let Some(home) = crate::config::home_dir() {
+                    let (prof, repo_dir) = (
+                        crate::claude_code::Profile::from_dir(&p.dir, &home),
+                        PathBuf::from(repos.get(repo).expect("checked above")),
+                    );
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::claude_code::repo_statusline::refresh_dir(&prof, &home, &repo_dir)
+                    })
+                    .await;
+                }
+                (dir, prompt)
+            };
             let d = p
                 .cli
                 .dispatch_with_model(&dir, name, &prompt, model.as_deref())
                 .await?;
+            if *folder {
+                if let Err(e) = super::cleanup::folders::set_session(&dir, &d.session_id) {
+                    tracing::warn!(folder = %dir.display(), "session folder marker: {e:#}");
+                }
+            }
             // Commands for it route here before a listing shows it.
             profiles.record(&d.session_id, &p.id);
             let session = d.session.map(|mut s| {
@@ -2875,6 +3225,13 @@ async fn handle(
         }
         Command::Remove { session_id } => {
             cli.remove_session(session_id).await?;
+            // Its no-project folder (if it had one) goes with the next pass.
+            if let Some(root) = cfg
+                .cleanup
+                .sessions_root_in(crate::config::home_dir().as_deref())
+            {
+                super::cleanup::folders::mark_removed(&root, session_id, crate::util::now_ms());
+            }
             Ok(done(session_id))
         }
         Command::Pin { session_id, pinned } => {
@@ -2916,8 +3273,9 @@ async fn handle(
             let repos = super::files::repo_roots(cfg);
             let shared = super::files::share_hidden(cfg);
             let machine = cfg.machine.clone();
+            let asked = path.clone();
             let path = path.clone();
-            let found = tokio::task::spawn_blocking(move || {
+            let found = read_bounded(FILE_READ_WAIT, move || {
                 let home = crate::config::home_dir();
                 roots.extend(super::files::session_roots(
                     folders.iter().map(String::as_str),
@@ -2954,7 +3312,20 @@ async fn handle(
                     with_session.then_some(&lookup),
                 )
             })
-            .await?
+            .await
+            .ok_or_else(|| {
+                let home = crate::config::home_dir();
+                let at = super::files::expand_tilde(&asked, home.as_deref());
+                let folder = cfg!(target_os = "macos")
+                    .then(|| super::files::privacy_folder(&at, home.as_deref()))
+                    .flatten();
+                anyhow!(super::files::slow_read_error(
+                    &asked,
+                    &cfg.machine,
+                    folder,
+                    FILE_READ_WAIT
+                ))
+            })?
             .map_err(anyhow::Error::msg)?;
             use base64::Engine;
             Ok(CommandResult {
@@ -3122,7 +3493,10 @@ async fn handle(
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
         Command::OpenAttach { .. } => bail!("attach streams are not opened here"),
         Command::FetchUpload { .. } => bail!("uploads are fetched in run_command"),
-        Command::ActionFetch { .. } | Command::ActionReceive { .. } => {
+        Command::ActionFetch { .. }
+        | Command::ActionReceive { .. }
+        | Command::ActionSend { .. }
+        | Command::ShowApp { .. } => {
             bail!("file actions are run in run_command")
         }
         Command::Peers { .. } | Command::PeerDeliver { .. } => {
@@ -3182,6 +3556,8 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::OpenAttach { .. }
         | Command::ActionFetch { .. }
         | Command::ActionReceive { .. }
+        | Command::ActionSend { .. }
+        | Command::ShowApp { .. }
         | Command::Unsupported => None,
     }
 }
@@ -3220,6 +3596,8 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::OpenAttach { .. }
         | Command::ActionFetch { .. }
         | Command::ActionReceive { .. }
+        | Command::ActionSend { .. }
+        | Command::ShowApp { .. }
         | Command::Unsupported => None,
     }
 }
@@ -3242,6 +3620,8 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::FetchUpload { .. }
             | Command::ActionFetch { .. }
             | Command::ActionReceive { .. }
+            | Command::ActionSend { .. }
+            | Command::ShowApp { .. }
             | Command::Peers { .. }
             | Command::PeerDeliver { .. }
             | Command::Unsupported
@@ -3272,6 +3652,8 @@ fn kind_of(command: &Command) -> &'static str {
         Command::FetchUpload { .. } => "fetch_upload",
         Command::ActionFetch { .. } => "action_fetch",
         Command::ActionReceive { .. } => "action_receive",
+        Command::ActionSend { .. } => "action_send",
+        Command::ShowApp { .. } => "show_app",
         Command::MoveStart { .. } => "move_start",
         Command::MoveUnpack { .. } => "move_unpack",
         Command::MoveGo { .. } => "move_go",
@@ -3303,9 +3685,10 @@ fn target_of(command: &Command) -> &str {
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
         Command::FetchUpload { upload_id, .. } => upload_id,
-        Command::ActionFetch { action_id, .. } | Command::ActionReceive { action_id, .. } => {
-            action_id
-        }
+        Command::ActionFetch { action_id, .. }
+        | Command::ActionReceive { action_id, .. }
+        | Command::ActionSend { action_id, .. }
+        | Command::ShowApp { action_id, .. } => action_id,
         Command::MoveStart { session_id, .. } | Command::MoveUnpack { session_id, .. } => {
             session_id
         }
@@ -3374,6 +3757,40 @@ mod tests {
     use super::{parse_version, start_dir};
     use crate::fleet::retry::refusal;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn a_read_that_hangs_is_answered_and_its_thread_left_behind() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        // As an `open` macOS holds until someone answers its privacy prompt.
+        let got = read_bounded(Duration::from_millis(50), move || blocked.recv().is_ok()).await;
+        assert_eq!(got, None, "timed out");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        release.send(()).unwrap();
+        assert_eq!(
+            read_bounded(Duration::from_secs(5), || 7).await,
+            Some(7),
+            "a quick read is answered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stuck_heavy_read_gives_its_place_back() {
+        let reads = tokio::sync::Semaphore::new(1);
+        let stuck = heavy_read(&reads, Duration::from_millis(50), "laptop", async {
+            std::future::pending::<anyhow::Result<CommandResult>>().await
+        })
+        .await;
+        let e = stuck.unwrap_err().to_string();
+        assert!(e.contains("laptop"), "{e}");
+        assert_eq!(reads.available_permits(), 1, "the place is free again");
+        // So the next read (a transcript page) runs.
+        let next = heavy_read(&reads, Duration::from_secs(5), "laptop", async {
+            Ok(CommandResult::default())
+        })
+        .await;
+        assert!(next.is_ok());
+    }
 
     #[test]
     fn relative_repo_roots_are_no_session_place() {
@@ -3817,6 +4234,148 @@ esac
                 .unwrap();
             assert!(!r.ok);
         }
+
+        #[tokio::test]
+        async fn an_action_send_uploads_an_apk_in_a_session_place_only() {
+            let fake = Shared::default();
+            let link = serve(fake.clone()).await;
+            let h = home();
+            let app = h.home.join("git/app");
+            let places = vec![app.clone()];
+            let notes = app.join("notes.txt");
+            std::fs::write(&notes, "x").unwrap();
+            let outside = h.home.join("Downloads/a.apk");
+            std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+            std::fs::write(&outside, "x").unwrap();
+            for p in [&notes, &outside] {
+                let r = action_send(&link, "a1", &p.to_string_lossy(), &places, Some(&h.home))
+                    .await
+                    .unwrap();
+                let e = r.error.unwrap_or_default();
+                assert!(e.starts_with("not sent:"), "{e}");
+            }
+            assert!(fake.lock().unwrap().hits.is_empty());
+            let data = b"PK fake apk bytes";
+            let apk = app.join("build/app-debug.apk");
+            std::fs::create_dir_all(apk.parent().unwrap()).unwrap();
+            std::fs::write(&apk, data).unwrap();
+            let r = action_send(&link, "a1", &apk.to_string_lossy(), &places, Some(&h.home))
+                .await
+                .unwrap();
+            assert!(r.ok, "{:?}", r.error);
+            let got = r.action_file.unwrap();
+            assert_eq!(got.name, "app-debug.apk");
+            assert_eq!(got.sha256, sha(data));
+            let f = fake.lock().unwrap();
+            assert_eq!(f.content, data);
+            assert_eq!(f.hits.last().map(String::as_str), Some("finish a1 u1"));
+        }
+
+        /// `h`'s config with its state folder in its home.
+        fn with_state(h: &mut Home) -> PathBuf {
+            let state = h.home.join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            h.cfg.cert = state.join("agent.pem");
+            state
+        }
+
+        fn quick() -> crate::fleet::agent::android::Timing {
+            crate::fleet::agent::android::Timing {
+                boot: Duration::from_secs(10),
+                poll: Duration::from_millis(50),
+                call: Duration::from_secs(10),
+                install: Duration::from_secs(10),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_show_app_fetches_installs_launches_and_deletes_the_app() {
+            let _turn = crate::fleet::agent::android::fake::SHOW_TESTS.lock().await;
+            let fake = Shared::default();
+            let data = b"PK fake apk".to_vec();
+            fake.lock().unwrap().content = data.clone();
+            let link = serve(fake.clone()).await;
+            let mut h = home();
+            h.cfg.actions.show_apps = true;
+            let state = with_state(&mut h);
+            // Left by an earlier show that crashed.
+            std::fs::create_dir_all(state.join(SHOW_APP_DIR)).unwrap();
+            std::fs::write(state.join(SHOW_APP_DIR).join("old.apk"), "x").unwrap();
+            let sdk = crate::fleet::agent::android::fake::FakeSdk::new();
+            sdk.set("running", "");
+            let req = ShowRequest {
+                action_id: "a1234567890abcdef".into(),
+                upload_id: "u1".into(),
+                size: data.len() as u64,
+                sha256: sha(&data),
+            };
+            let r = show_app(&h.cfg, &link, Some(sdk.root()), &req, &quick())
+                .await
+                .unwrap();
+            assert!(r.ok, "{:?}", r.error);
+            let out = r.show_app.unwrap();
+            assert_eq!(out.package, "com.example.app");
+            assert!(!out.started_emulator);
+            // Installed under the action's name, never the sender's; then deleted.
+            let apk = state.join(SHOW_APP_DIR).join("a1234567890abcdef.apk");
+            let installed = format!("adb -s emulator-5554 install -r {}", apk.display());
+            assert!(sdk.log().contains(&installed), "{:?}", sdk.log());
+            let left: Vec<_> = std::fs::read_dir(state.join(SHOW_APP_DIR))
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+            // A wrong hash: nothing is installed.
+            let bad = ShowRequest {
+                sha256: "00".repeat(32),
+                ..req
+            };
+            let before = sdk.log().len();
+            assert!(show_app(&h.cfg, &link, Some(sdk.root()), &bad, &quick())
+                .await
+                .is_err());
+            assert_eq!(sdk.log().len(), before);
+        }
+
+        #[tokio::test]
+        async fn a_show_app_is_refused_when_off_busy_or_without_an_sdk() {
+            let _turn = crate::fleet::agent::android::fake::SHOW_TESTS.lock().await;
+            let fake = Shared::default();
+            let link = serve(fake.clone()).await;
+            let mut h = home();
+            with_state(&mut h);
+            let req = ShowRequest {
+                action_id: "a1234567890abcdef".into(),
+                upload_id: "u1".into(),
+                size: 3,
+                sha256: "ab".repeat(32),
+            };
+            let sdk = crate::fleet::agent::android::fake::FakeSdk::new();
+            let t = quick();
+            let refused = |r: CommandResult, want: &str| {
+                let e = r.error.unwrap_or_default();
+                assert!(!r.ok && e.contains(want), "{want}: {e}");
+            };
+            h.cfg.actions.show_apps = false;
+            let r = show_app(&h.cfg, &link, Some(sdk.root()), &req, &t);
+            refused(r.await.unwrap(), "show_apps = false");
+            h.cfg.actions.show_apps = true;
+            let r = show_app(&h.cfg, &link, None, &req, &t);
+            refused(r.await.unwrap(), "no Android SDK on this machine");
+            let big = ShowRequest {
+                size: APP_FILE_MAX + 1,
+                ..req.clone()
+            };
+            let r = show_app(&h.cfg, &link, Some(sdk.root()), &big, &t);
+            refused(r.await.unwrap(), "too big:");
+            let held = crate::fleet::agent::android::Showing::take().unwrap();
+            let r = show_app(&h.cfg, &link, Some(sdk.root()), &req, &t);
+            refused(r.await.unwrap(), "busy:");
+            drop(held);
+            // Nothing was fetched.
+            assert!(fake.lock().unwrap().hits.is_empty());
+        }
     }
 
     mod profiles {
@@ -3938,6 +4497,7 @@ esac
                 client_ref: None,
                 profile: profile.map(Into::into),
                 clone: None,
+                folder: false,
             }
         }
 

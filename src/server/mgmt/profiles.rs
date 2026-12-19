@@ -224,7 +224,7 @@ pub fn profiles_json(profiles: &[Profile], outcomes: &[(String, WriteOutcome)]) 
 /// The binary the status line wrapper names: this daemon's own, by its stable path
 /// ([`crate::service::stable_bin`]: Homebrew's `<prefix>/bin/pooltime`, not the versioned keg).
 pub(super) fn statusline_bin() -> Option<PathBuf> {
-    let bin = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let bin = crate::fsutil::current_bin().ok()?;
     Some(crate::service::stable_bin(&bin))
 }
 

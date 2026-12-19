@@ -2,8 +2,9 @@
 //! with `fleet_start` (start a session on a machine, or one the server picks),
 //! `fleet_machines` (which machines serve the profile), `fleet_stop` / `fleet_remove` (end a
 //! session in the profile, such as one it started, or itself, once its work is done), and
-//! `fleet_fetch` / `fleet_action_status` (copy a file from another machine into the session's
-//! folder, [`crate::fleet::server::actions`]). Claude Code has no native tool that
+//! `fleet_fetch` / `fleet_show_app` / `fleet_action_status` (copy a file from another machine
+//! into the session's folder; install and launch an app in another machine's Android emulator;
+//! [`crate::fleet::server::actions`]). Claude Code has no native tool that
 //! starts a session; the agent writes this server's entry (`pooltime-fleet`) into the default
 //! profile, authenticated by the machine token through the same `headersHelper` as the broker.
 //!
@@ -73,10 +74,23 @@ async fn handle(
         return Ok(rpc_error(id, INVALID_REQUEST, "method must be a string"));
     };
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    // The calling session, when its machine's header helper could tell (Claude Code's
+    // `CLAUDE_CODE_SESSION_ID`): what `fleet_move` moves when not told otherwise.
+    let own = headers
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| valid_session_header(v))
+        .map(str::to_owned);
     let result = match method {
         "initialize" => initialize(&params),
         "ping" => json!({}),
         "tools/list" => tools(),
+        "prompts/list" => prompts(),
+        "prompts/get" => match prompt(&params) {
+            Ok(v) => v,
+            Err(e) => return Ok(rpc_error(id, INVALID_PARAMS, &e)),
+        },
         "tools/call" => {
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             match params.get("name").and_then(Value::as_str) {
@@ -87,6 +101,8 @@ async fn handle(
                     fleet_end(&state, &caller, &profile, &args, End::Remove).await
                 }
                 Some("fleet_fetch") => fleet_fetch(&state, &caller, &profile, &args).await,
+                Some("fleet_move") => fleet_move(&state, &caller, &profile, &args, own.as_deref()),
+                Some("fleet_show_app") => fleet_show_app(&state, &caller, &profile, &args).await,
                 Some("fleet_action_status") => {
                     fleet_action_status(&state, &caller, &profile, &args)
                 }
@@ -119,7 +135,10 @@ fn initialize(params: &Value) -> Value {
         .unwrap_or(versions[0]);
     json!({
         "protocolVersion": version,
-        "capabilities": { "tools": { "listChanged": false } },
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "prompts": { "listChanged": false },
+        },
         "serverInfo": { "name": "pooltime-fleet", "version": env!("CARGO_PKG_VERSION") },
         "instructions": "The pooltime fleet: fleet_machines lists the machines serving this \
             Claude Code profile (role, load, whether they take starts); fleet_start starts a new \
@@ -127,8 +146,11 @@ fn initialize(params: &Value) -> Value {
             session shows in ListAgents and takes SendMessage like any other. fleet_stop and \
             fleet_remove end a session in this profile (one you started, or your own) once its \
             work is done. fleet_fetch copies a file from another fleet machine into a folder of \
-            yours (its .pooltime-fetched/ folder); one that takes longer answers an id for \
-            fleet_action_status.",
+            yours (its .pooltime-fetched/ folder); fleet_show_app installs and launches an \
+            Android app (.apk) in another machine's emulator when the user asked to see or try \
+            it there. One that takes longer answers an id for fleet_action_status. fleet_move \
+            moves a session (by default this one) to another machine with its conversation, \
+            uncommitted work and schedules; the move happens when the turn ends.",
     })
 }
 
@@ -136,7 +158,7 @@ fn tools() -> Value {
     json!({ "tools": [
         {
             "name": "fleet_start",
-            "description": "Start a new Claude Code session on a fleet machine (in this same profile), running `prompt` in `project`. Leave `machine` out to let the fleet server place it. Answers the machine, the session id and the name it shows under in ListAgents.",
+            "description": "Start a new Claude Code session on a fleet machine (in this same profile), running `prompt` in `project`, or with `folder: true` in a new folder of its own (no project; the folder is cleaned up a while after the session finishes). Leave `machine` out to let the fleet server place it. Answers the machine, the session id and the name it shows under in ListAgents.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -145,8 +167,9 @@ fn tools() -> Value {
                     "name": { "type": "string", "description": "A short name for the session (default: from the prompt)" },
                     "machine": { "type": "string", "description": "The machine to start it on (see fleet_machines), or @remote / @local for any machine at that location; default: the server picks" },
                     "model": { "type": "string", "description": "A model alias or id (default: the machine's)" },
+                    "folder": { "type": "boolean", "description": "Start with no project, in a new folder of the session's own (leave `project` out)" },
                 },
-                "required": ["project", "prompt"],
+                "required": ["prompt"],
                 "additionalProperties": false,
             },
         },
@@ -180,18 +203,144 @@ fn tools() -> Value {
             },
         },
         {
-            "name": "fleet_action_status",
-            "description": "The state of a fleet_fetch that answered `in progress (<id>)`: done with its path, failed saying why, or still in progress. Actions are kept for an hour.",
+            "name": "fleet_move",
+            "description": "Move a Claude Code session in this profile (by default this session) to another fleet machine: its conversation, its uncommitted work, its ignored notes and its schedules go with it, and it carries on there as the same session, told it moved. It starts when the current turn ends, so after calling it finish your reply briefly and stop. Answers the move's id and the machine, or why it can't move there.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "The id fleet_fetch answered" },
+                    "to": { "type": "string", "description": "The machine to move to (see fleet_machines), or @remote / @local for any machine at that location" },
+                    "session": { "type": "string", "description": "The session to move: its id, job id or exact name. Leave out for this session; if the answer asks for it, it is in $CLAUDE_CODE_SESSION_ID" },
+                },
+                "required": ["to"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "fleet_show_app",
+            "description": "Install and launch an Android app (.apk) in another fleet machine's Android emulator, starting the emulator there when none runs, so the user can see or try it on that machine. Use it when the user asked to see the app on that machine. The .apk must be in this session's repo or worktree (build it first). Apps up to 500 MiB. Answers the package and the emulator it runs in. If it is not done after a while, the answer is `in progress` with an id: call fleet_action_status with it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "The machine whose emulator shows the app (see fleet_machines)" },
+                    "artifact": { "type": "string", "description": "The .apk's absolute path on this machine, in this session's repo or worktree" },
+                },
+                "required": ["machine", "artifact"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "fleet_action_status",
+            "description": "The state of a fleet_fetch or fleet_show_app that answered `in progress (<id>)`: done saying what it did, failed saying why, or still in progress. Actions are kept for an hour.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "The id fleet_fetch or fleet_show_app answered" },
                 },
                 "required": ["id"],
                 "additionalProperties": false,
             },
         },
     ]})
+}
+
+/// The header the agent's header helper sends with the calling session's id.
+const SESSION_HEADER: &str = "x-pooltime-session";
+
+/// A session id: letters, digits, `-` and `_` (a UUID, as Claude Code makes them), never
+/// anything else.
+fn valid_session_header(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 64
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn prompts() -> Value {
+    json!({ "prompts": [{
+        "name": "move",
+        "title": "Move this session",
+        "description": "Move this session to another fleet machine, with its conversation, uncommitted work and schedules",
+        "arguments": [{
+            "name": "to",
+            "description": "A machine name, @remote or @local",
+            "required": false,
+        }],
+    }]})
+}
+
+fn prompt(params: &Value) -> Result<Value, String> {
+    if params.get("name").and_then(Value::as_str) != Some("move") {
+        return Err("no such prompt; the only one is `move`".into());
+    }
+    let to = params
+        .pointer("/arguments/to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let text = match to {
+        Some(to) => format!(
+            "Move this session to `{to}`: call the pooltime-fleet tool fleet_move with \
+             to = \"{to}\". If it asks for `session`, run `echo $CLAUDE_CODE_SESSION_ID` with \
+             Bash and call it again with that. If it answers that the move started, say in one \
+             line where you are with your work, then end your turn: the move happens when it \
+             ends. If it can't move, say why."
+        ),
+        None => "Move this session to another fleet machine: call the pooltime-fleet tool \
+             fleet_machines, show me the machines that could take it (with their load) and \
+             ask me which one, or @remote / @local; then move it with fleet_move."
+            .to_owned(),
+    };
+    Ok(json!({
+        "description": "Move this session to another fleet machine",
+        "messages": [{ "role": "user", "content": { "type": "text", "text": text } }],
+    }))
+}
+
+/// `fleet_move`: move `session` (else the calling session, `own`) to `to`, as
+/// `pooltime fleet move` does (never forced).
+fn fleet_move(
+    state: &Shared,
+    caller: &str,
+    profile: &str,
+    args: &Value,
+    own: Option<&str>,
+) -> Value {
+    if !caller_serves(state, caller, profile) {
+        return not_served(profile);
+    }
+    let Some(to) = arg(args, "to") else {
+        return tool_error(
+            "fleet_move needs `to`: a machine (see fleet_machines), @remote or @local",
+        );
+    };
+    let Some(name) = arg(args, "session").or(own) else {
+        return tool_error(
+            "fleet_move needs `session` here: this session's id is in $CLAUDE_CODE_SESSION_ID \
+             (run `echo $CLAUDE_CODE_SESSION_ID`)",
+        );
+    };
+    let row = match find_session(state, profile, name) {
+        Ok(r) => r,
+        Err(e) => return tool_error(e),
+    };
+    let shown = if row.info.name.is_empty() {
+        row.info.session_id.clone()
+    } else {
+        format!("\"{}\"", row.info.name)
+    };
+    match super::moves::start_move(state, &row.info.session_id, to, false) {
+        Ok((id, to)) => text(
+            format!(
+                "Moving {shown} from {} to {to} (move {id}). It winds down when this turn ends: \
+                 finish your reply briefly and stop. It carries on on {to} with this \
+                 conversation, its uncommitted work and its schedules, and is told it moved. \
+                 The owner can follow or abort it with `pooltime fleet move --abort {id}`.",
+                row.machine
+            ),
+            false,
+        ),
+        Err(e) => tool_error(format!("can't move {shown}: {}", e.1)),
+    }
 }
 
 fn session_schema() -> Value {
@@ -261,18 +410,28 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
     if !caller_serves(state, caller, profile) {
         return not_served(profile);
     }
-    let (Some(project), Some(prompt)) = (
-        arg(args, "project"),
-        args.get("prompt").and_then(Value::as_str),
-    ) else {
-        return tool_error("fleet_start needs `project` (owner/repo[/subdir]) and `prompt`");
+    let folder = args.get("folder").and_then(Value::as_bool).unwrap_or(false);
+    let project = arg(args, "project");
+    let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
+        return tool_error("fleet_start needs `prompt`");
     };
     if prompt.trim().is_empty() {
         return tool_error("fleet_start needs a `prompt`");
     }
-    let (repo, subdir) = match split_project(project) {
-        Ok(p) => p,
-        Err(e) => return tool_error(e),
+    let (repo, subdir) = match (project, folder) {
+        (Some(_), true) => {
+            return tool_error("fleet_start takes `project` or `folder: true`, not both");
+        }
+        (None, true) => (String::new(), None),
+        (Some(project), false) => match split_project(project) {
+            Ok(p) => p,
+            Err(e) => return tool_error(e),
+        },
+        (None, false) => {
+            return tool_error(
+                "fleet_start needs `project` (owner/repo[/subdir]), or `folder: true` for a session with no project",
+            );
+        }
     };
     let machine = arg(args, "machine").map(str::to_owned);
     let now = Instant::now();
@@ -326,6 +485,7 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         subdir,
         model: arg(args, "model").map(str::to_owned),
         profile: Some(profile.to_owned()),
+        folder,
         ..StartRequest::default()
     };
     // Dropped here (an error, or the request itself dropped mid-wait), the slot goes back.
@@ -527,50 +687,136 @@ async fn fleet_fetch(state: &Shared, caller: &str, profile: &str, args: &Value) 
             "that file is on this machine already: read {path} directly"
         ));
     }
+    let ready = action_machines(
+        state,
+        profile,
+        target,
+        (
+            capability::ACTIONS_FETCH,
+            "doesn't share files (its [actions] fetch is off, or its pooltime is older)",
+        ),
+        (
+            caller,
+            capability::ACTIONS_RECEIVE,
+            "this machine's agent can't receive fetched files (update pooltime here)",
+        ),
+        "fetch files",
+    );
+    if let Err(refused) = ready {
+        return refused;
+    }
+    let id = match state
+        .actions
+        .start(profile, caller, target, path, to, Instant::now())
     {
-        let now = Instant::now();
-        let reg = state.registry();
-        let Some(r) = reg.report_of(target) else {
-            return tool_error(format!(
-                "no fleet machine is named {target} (fleet_machines lists them)"
-            ));
-        };
-        if !reg.is_online(target, now) {
-            return tool_error(format!("machine {target} is offline"));
-        }
-        if !peers::serves(r, profile) {
-            return tool_error(format!(
-                "machine {target} doesn't serve the Claude Code profile {profile:?}"
-            ));
-        }
-        if !reg.has_capability(target, capability::ACTIONS_FETCH) {
-            return tool_error(format!(
-                "machine {target} doesn't share files (its [actions] fetch is off, or its pooltime is older)"
-            ));
-        }
-        if !reg.has_capability(caller, capability::ACTIONS_RECEIVE) {
-            return tool_error(
-                "this machine's agent can't receive fetched files (update pooltime here)",
-            );
-        }
-    }
-    if state.uploads.is_none() {
-        return tool_error(
-            "this fleet server takes no uploads (its uploads folder can't be set up; see its log), so it can't fetch files",
-        );
-    }
-    let actions = &state.actions;
-    let id = match actions.start(profile, caller, target, path, to, Instant::now()) {
         Ok(id) => id,
         Err(e) => return tool_error(e),
     };
-    let Some(mut over) = actions.watch(&id) else {
-        return tool_error("the fetch was lost; try again");
-    };
     tracing::info!(action = %id, from = %target, to = %caller, %path, "fleet fetch: started");
-    tokio::spawn(drive_fetch(state.clone(), id.clone()));
+    run_and_wait(state, caller, &id).await
+}
+
+/// `fleet_show_app`: install and launch the `.apk` at `artifact` on the caller in machine
+/// `machine`'s Android emulator. The caller's agent uploads it, then the target fetches,
+/// installs and launches it; waits [`Settings::action_wait`] for that before answering the
+/// action's id instead. Android installs never ask: an emulator is a VM.
+///
+/// [`Settings::action_wait`]: crate::fleet::server::Settings::action_wait
+async fn fleet_show_app(state: &Shared, caller: &str, profile: &str, args: &Value) -> Value {
+    if !caller_serves(state, caller, profile) {
+        return not_served(profile);
+    }
+    let (Some(target), Some(artifact)) = (arg(args, "machine"), arg(args, "artifact")) else {
+        return tool_error(
+            "fleet_show_app needs `machine` (see fleet_machines) and `artifact` (the .apk's absolute path on this machine)",
+        );
+    };
+    if target == caller {
+        return tool_error(format!(
+            "machine {target} is this machine: install {artifact} with adb here directly"
+        ));
+    }
+    let ready = action_machines(
+        state,
+        profile,
+        target,
+        (
+            capability::ACTIONS_SHOW_APP,
+            "doesn't install apps (its [actions] show_apps is off, or its pooltime is older)",
+        ),
+        (
+            caller,
+            capability::ACTIONS_SEND,
+            "this machine's agent can't send apps (update pooltime here)",
+        ),
+        "send apps",
+    );
+    if let Err(refused) = ready {
+        return refused;
+    }
+    let id = match state
+        .actions
+        .start_show_app(profile, caller, target, artifact, Instant::now())
+    {
+        Ok(id) => id,
+        Err(e) => return tool_error(e),
+    };
+    tracing::info!(action = %id, from = %caller, to = %target, path = %artifact, "fleet show-app: started");
+    run_and_wait(state, caller, &id).await
+}
+
+/// Whether an action from this machine can go to `target`: it is known, online, serves
+/// `profile` and has `target_cap` (else `target_why`, after "machine X"), the caller has
+/// `caller_cap` (else `caller_why`), and the server keeps uploads (else it can't `what`).
+fn action_machines(
+    state: &FleetState,
+    profile: &str,
+    target: &str,
+    (target_cap, target_why): (&str, &str),
+    (caller, caller_cap, caller_why): (&str, &str, &str),
+    what: &str,
+) -> Result<(), Value> {
+    let now = Instant::now();
+    let reg = state.registry();
+    let Some(r) = reg.report_of(target) else {
+        return Err(tool_error(format!(
+            "no fleet machine is named {target} (fleet_machines lists them)"
+        )));
+    };
+    if !reg.is_online(target, now) {
+        return Err(tool_error(format!("machine {target} is offline")));
+    }
+    if !peers::serves(r, profile) {
+        return Err(tool_error(format!(
+            "machine {target} doesn't serve the Claude Code profile {profile:?}"
+        )));
+    }
+    if !reg.has_capability(target, target_cap) {
+        return Err(tool_error(format!("machine {target} {target_why}")));
+    }
+    if !reg.has_capability(caller, caller_cap) {
+        return Err(tool_error(caller_why));
+    }
+    if state.uploads.is_none() {
+        return Err(tool_error(format!(
+            "this fleet server takes no uploads (its uploads folder can't be set up; see its log), so it can't {what}"
+        )));
+    }
+    Ok(())
+}
+
+/// Drive the started action `id` in the background, and answer its state once it is over or
+/// after [`Settings::action_wait`] (`in progress (<id>)`).
+///
+/// [`Settings::action_wait`]: crate::fleet::server::Settings::action_wait
+async fn run_and_wait(state: &Shared, caller: &str, id: &str) -> Value {
+    let actions = &state.actions;
+    let Some(mut over) = actions.watch(id) else {
+        return tool_error("the action was lost; try again");
+    };
+    tokio::spawn(drive_action(state.clone(), id.to_owned()));
     let _ = tokio::time::timeout(state.settings.action_wait, over.wait_for(|o| *o)).await;
-    match actions.get(&id, caller) {
+    match actions.get(id, caller) {
         Some(row) => action_answer(&row),
         None => tool_error(format!("no action {id} (they are kept for an hour)")),
     }
@@ -599,9 +845,10 @@ fn refusal(r: &crate::fleet::proto::CommandResult) -> String {
         .to_owned()
 }
 
-/// Carry out fetch `id`: the target uploads the file, then the requester fetches it. The row
+/// Carry out action `id`: a fetch ([`run_fetch`]) or a show-app ([`run_show_app`]). The row
 /// ends done or failed (`machine X: reason`); a failed action's upload is deleted.
-async fn drive_fetch(state: Shared, id: String) {
+async fn drive_action(state: Shared, id: String) {
+    use crate::fleet::server::actions::ActionKind;
     let Some(row) = state.actions.row(&id) else {
         return;
     };
@@ -610,10 +857,13 @@ async fn drive_fetch(state: Shared, id: String) {
         row,
         outcome: None,
     };
-    driver.outcome = Some(run_fetch(&driver.state, &driver.row).await);
+    driver.outcome = Some(match driver.row.kind {
+        ActionKind::Fetch => run_fetch(&driver.state, &driver.row).await,
+        ActionKind::ShowApp => run_show_app(&driver.state, &driver.row).await,
+    });
 }
 
-/// Ends its fetch when dropped: with the outcome [`run_fetch`] gave, or failed when the driver
+/// Ends its action when dropped: with the outcome the run gave, or failed when the driver
 /// stopped without one (it panicked, or the runtime shut down).
 struct Driver {
     state: Shared,
@@ -623,21 +873,25 @@ struct Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        use crate::fleet::server::actions::ActionState;
+        use crate::fleet::server::actions::{ActionKind, ActionState};
         let outcome = self.outcome.take().unwrap_or_else(|| ActionState::Failed {
-            error: "the server's fetch driver stopped".into(),
+            error: "the server's action driver stopped".into(),
         });
         let (id, from, to, path) = (
             &self.row.id,
-            &self.row.target,
-            &self.row.requester,
+            self.row.uploader(),
+            self.row.downloader(),
             &self.row.path,
         );
+        let kind = match self.row.kind {
+            ActionKind::Fetch => "fleet fetch",
+            ActionKind::ShowApp => "fleet show-app",
+        };
         match &outcome {
             ActionState::Failed { error } => {
-                tracing::info!(action = %id, %from, %to, %path, %error, "fleet fetch: failed");
+                tracing::info!(action = %id, %from, %to, %path, %error, "{kind}: failed");
             }
-            _ => tracing::info!(action = %id, %from, %to, %path, "fleet fetch: done"),
+            _ => tracing::info!(action = %id, %from, %to, %path, "{kind}: done"),
         }
         let failed = matches!(outcome, ActionState::Failed { .. });
         // The upload the route recorded by the time the row ended; a later one is deleted by
@@ -651,7 +905,7 @@ impl Drop for Driver {
     }
 }
 
-/// [`drive_fetch`]'s two calls; how the action ends.
+/// A fetch's two calls; how the action ends.
 async fn run_fetch(
     state: &Shared,
     row: &crate::fleet::server::actions::ActionRow,
@@ -675,21 +929,8 @@ async fn run_fetch(
         Ok(r) => return fail(&row.target, refusal(&r)),
         Err(e) => return fail(&row.target, call_failure(&e)),
     };
-    // Only the upload the target made for this action through its route: never another one
-    // the requester could fetch (a view's, a move's pack, another action's file).
-    let recorded = state.actions.row(&row.id).and_then(|r| r.upload_id);
-    let owner = format!("machine:{}", row.target);
-    let stored = state
-        .uploads
-        .as_ref()
-        .and_then(|up| up.action_info(&owner, &file.upload_id, Instant::now()).ok());
-    let stored = match stored {
-        Some((Some(action), st))
-            if action == row.id && recorded.as_deref() == Some(file.upload_id.as_str()) =>
-        {
-            st
-        }
-        _ => return fail(&row.target, "its agent sent another upload".into()),
+    let Some(stored) = action_upload(state, row, &file.upload_id) else {
+        return fail(&row.target, "its agent sent another upload".into());
     };
     let receive = Command::ActionReceive {
         action_id: row.id.clone(),
@@ -714,10 +955,103 @@ async fn run_fetch(
     }
 }
 
-/// What `fleet_fetch` and `fleet_action_status` answer for `row`.
-fn action_answer(row: &crate::fleet::server::actions::ActionRow) -> Value {
+/// The upload `upload_id` an uploader said it made for action `row`, when it is the one it
+/// made for this action through its route ([`ActionRow::uploader`]'s): never another one the
+/// other machine could then fetch (a view's, a move's pack, another action's file).
+///
+/// [`ActionRow::uploader`]: crate::fleet::server::actions::ActionRow::uploader
+fn action_upload(
+    state: &FleetState,
+    row: &crate::fleet::server::actions::ActionRow,
+    upload_id: &str,
+) -> Option<crate::fleet::proto::UploadStatus> {
+    let recorded = state.actions.row(&row.id).and_then(|r| r.upload_id);
+    let owner = format!("machine:{}", row.uploader());
+    let stored = state
+        .uploads
+        .as_ref()
+        .and_then(|up| up.action_info(&owner, upload_id, Instant::now()).ok());
+    match stored {
+        Some((Some(action), st)) if action == row.id && recorded.as_deref() == Some(upload_id) => {
+            Some(st)
+        }
+        _ => None,
+    }
+}
+
+/// A show-app's two calls: the requester uploads the app, then the target fetches, installs and
+/// launches it; how the action ends.
+async fn run_show_app(
+    state: &Shared,
+    row: &crate::fleet::server::actions::ActionRow,
+) -> crate::fleet::server::actions::ActionState {
     use crate::fleet::server::actions::ActionState;
+    // Hashing and uploading up to 500 MiB, then fetching it, maybe booting an emulator and
+    // installing: far longer than a command's usual wait.
+    let wait = state.settings.show_app_wait;
+    let fail = |machine: &str, why: String| ActionState::Failed {
+        error: format!("machine {machine}: {why}"),
+    };
+    let send = Command::ActionSend {
+        action_id: row.id.clone(),
+        path: row.path.clone(),
+    };
+    let file = match state.call(&row.requester, send, wait).await {
+        Ok(r) if r.ok => match r.action_file {
+            Some(f) => f,
+            None => return fail(&row.requester, "its agent sent no app".into()),
+        },
+        Ok(r) => return fail(&row.requester, refusal(&r)),
+        Err(e) => return fail(&row.requester, call_failure(&e)),
+    };
+    let Some(stored) = action_upload(state, row, &file.upload_id) else {
+        return fail(&row.requester, "its agent sent another upload".into());
+    };
+    let show = Command::ShowApp {
+        action_id: row.id.clone(),
+        upload_id: stored.upload_id.clone(),
+        size: stored.size,
+        sha256: stored.sha256,
+    };
+    match state.call(&row.target, show, wait).await {
+        Ok(r) if r.ok => match r.show_app.filter(|o| !o.package.trim().is_empty()) {
+            Some(o) => {
+                if let Some(up) = &state.uploads {
+                    up.fetched(&stored.upload_id, Ok(String::new()), Instant::now());
+                }
+                let started = if o.started_emulator {
+                    " (it started the emulator first)"
+                } else {
+                    ""
+                };
+                // What the target said, plain and short, before a session reads it.
+                let plain = |t: &str| {
+                    t.chars()
+                        .filter(|c| !c.is_control())
+                        .take(120)
+                        .collect::<String>()
+                };
+                ActionState::Done {
+                    path: format!(
+                        "Installed {} on {} in its Android emulator {} and launched it{started}.",
+                        plain(&o.package),
+                        row.target,
+                        plain(&o.device)
+                    ),
+                }
+            }
+            None => fail(&row.target, "its agent didn't say what it installed".into()),
+        },
+        Ok(r) => fail(&row.target, refusal(&r)),
+        Err(e) => fail(&row.target, call_failure(&e)),
+    }
+}
+
+/// What `fleet_fetch`, `fleet_show_app` and `fleet_action_status` answer for `row`.
+fn action_answer(row: &crate::fleet::server::actions::ActionRow) -> Value {
+    use crate::fleet::server::actions::{ActionKind, ActionState};
     match &row.state {
+        ActionState::Done { path } if row.kind == ActionKind::ShowApp => text(path.clone(), false),
         ActionState::Done { path } => text(
             format!("Fetched {} from {} to {path}.", row.path, row.target),
             false,
@@ -739,7 +1073,9 @@ fn fleet_action_status(state: &FleetState, caller: &str, profile: &str, args: &V
         return not_served(profile);
     }
     let Some(id) = arg(args, "id") else {
-        return tool_error("fleet_action_status needs `id`: the id fleet_fetch answered");
+        return tool_error(
+            "fleet_action_status needs `id`: the id fleet_fetch or fleet_show_app answered",
+        );
     };
     match state
         .actions
@@ -1151,15 +1487,14 @@ mod tests {
                 "fleet_stop",
                 "fleet_remove",
                 "fleet_fetch",
+                "fleet_move",
+                "fleet_show_app",
                 "fleet_action_status"
             ]
         );
         assert_eq!(tools[2]["inputSchema"]["required"], json!(["session"]));
-        assert_eq!(
-            tools[0]["inputSchema"]["required"],
-            json!(["project", "prompt"])
-        );
-        for k in ["project", "prompt", "name", "machine", "model"] {
+        assert_eq!(tools[0]["inputSchema"]["required"], json!(["prompt"]));
+        for k in ["project", "prompt", "name", "machine", "model", "folder"] {
             assert!(
                 tools[0]["inputSchema"]["properties"].get(k).is_some(),
                 "{k}"
@@ -1246,6 +1581,66 @@ mod tests {
         assert_eq!(profile.as_deref(), Some("personal"));
         assert_eq!(*model, None);
         assert_eq!(state.fleet_starts.lock().unwrap().running(), 1);
+    }
+
+    #[tokio::test]
+    async fn fleet_start_with_folder_goes_to_a_machine_that_makes_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = three(&state);
+        // mini-1 takes starts but is too old for folders: nothing to place on.
+        let r = call(
+            &state,
+            "personal",
+            &laptop,
+            json!({"prompt": "sketch an idea", "folder": true}),
+        )
+        .await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(
+            result_text(&r).contains("without a project"),
+            "{}",
+            result_text(&r)
+        );
+        // Both at once is refused, as is neither.
+        let r = call(
+            &state,
+            "personal",
+            &laptop,
+            json!({"project": "acme/app", "prompt": "go", "folder": true}),
+        )
+        .await;
+        assert_eq!(r["isError"], true, "{r}");
+        let r = call(&state, "personal", &laptop, json!({"prompt": "go"})).await;
+        assert_eq!(r["isError"], true, "{r}");
+        // mini-1 makes folders now (and has no repo: none is needed).
+        let caps = [STARTS, &[capability::HOME_FOLDER]].concat();
+        state
+            .registry()
+            .report("mini-1", machine(&caps, false), Instant::now());
+        let (task, seen) = answer(&state, "mini-1");
+        let r = call(
+            &state,
+            "personal",
+            &laptop,
+            json!({"prompt": "sketch an idea", "folder": true}),
+        )
+        .await;
+        task.abort();
+        assert_eq!(r["isError"], false, "{r}");
+        let seen = seen.lock().unwrap();
+        let [Command::Dispatch {
+            repo,
+            folder,
+            clone,
+            ..
+        }] = seen.as_slice()
+        else {
+            panic!("{seen:?}");
+        };
+        assert!(*folder);
+        assert_eq!(repo, "");
+        assert_eq!(*clone, None);
     }
 
     #[tokio::test]
@@ -1676,6 +2071,208 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
+    // fleet_show_app.
+
+    /// `three` with mini-1 showing apps and the laptop sending them; the laptop's token.
+    fn app_showers(state: &Arc<FleetState>) -> String {
+        let laptop = three(state);
+        let now = Instant::now();
+        let mut reg = state.registry();
+        let send = [STARTS, &[capability::ACTIONS_SEND]].concat();
+        reg.report("laptop", machine(&send, false), now);
+        let show = [STARTS, &[capability::ACTIONS_SHOW_APP]].concat();
+        reg.report("mini-1", machine(&show, true), now);
+        laptop
+    }
+
+    fn show_args() -> Value {
+        json!({"machine": "mini-1", "artifact": "/Users/me/git/app/build/app-debug.apk"})
+    }
+
+    /// Answer the laptop's `ActionSend` (uploading the app as its route would, or naming
+    /// `other`) and mini-1's `ShowApp` with `shown`; every command seen, in order.
+    fn answer_show(
+        state: &Arc<FleetState>,
+        shown: CommandResult,
+        other: Option<String>,
+    ) -> (tokio::task::JoinHandle<()>, Seen) {
+        let seen: Seen = Arc::default();
+        let (state, seen2) = (state.clone(), seen.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                for m in ["mini-1", "laptop"] {
+                    let cmds = state.registry().take_commands(m);
+                    for q in cmds {
+                        seen2.lock().unwrap().push((m, q.command.clone()));
+                        let r = match &q.command {
+                            Command::ActionSend { action_id, .. } => {
+                                let req = crate::fleet::proto::UploadRequest {
+                                    name: "app-debug.apk".into(),
+                                    size: 7,
+                                    sha256: "cd".repeat(32),
+                                    mime: String::new(),
+                                };
+                                let up = state.uploads.as_ref().unwrap();
+                                let st = up
+                                    .create_app(
+                                        "machine:laptop",
+                                        action_id,
+                                        "mini-1",
+                                        &req,
+                                        Instant::now(),
+                                    )
+                                    .unwrap();
+                                assert!(state.actions.set_upload(action_id, &st.upload_id));
+                                CommandResult {
+                                    ok: true,
+                                    action_file: Some(crate::fleet::proto::ActionFile {
+                                        upload_id: other.clone().unwrap_or(st.upload_id),
+                                        name: "app-debug.apk".into(),
+                                        size: 7,
+                                        sha256: "cd".repeat(32),
+                                    }),
+                                    ..CommandResult::default()
+                                }
+                            }
+                            Command::ShowApp { .. } => shown.clone(),
+                            _ => CommandResult::default(),
+                        };
+                        state.registry().complete(m, &q.id, r, Instant::now());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        (task, seen)
+    }
+
+    fn shown_app(started: bool) -> CommandResult {
+        CommandResult {
+            ok: true,
+            show_app: Some(crate::fleet::proto::ShowAppOutcome {
+                package: "com.example.app".into(),
+                device: "emulator-5554".into(),
+                started_emulator: started,
+            }),
+            ..CommandResult::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn fleet_show_app_sends_from_the_requester_then_shows_on_the_target() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(3600));
+        let laptop = app_showers(&state);
+        let (task, seen) = answer_show(&state, shown_app(true), None);
+        let r = call_tool(&state, &laptop, "fleet_show_app", show_args()).await;
+        task.abort();
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(
+            result_text(&r),
+            "Installed com.example.app on mini-1 in its Android emulator emulator-5554 and launched it (it started the emulator first)."
+        );
+        let seen = seen.lock().unwrap();
+        let [("laptop", Command::ActionSend { action_id, path }), (
+            "mini-1",
+            Command::ShowApp {
+                action_id: shown_for,
+                upload_id,
+                size,
+                sha256,
+            },
+        )] = seen.as_slice()
+        else {
+            panic!("{seen:?}");
+        };
+        assert_eq!(path, "/Users/me/git/app/build/app-debug.apk");
+        assert_eq!(shown_for, action_id);
+        assert_eq!((*size, sha256.as_str()), (7, "cd".repeat(32).as_str()));
+        // Shown: the server's copy of the app is done with (its data deleted).
+        let up = state.uploads.as_ref().unwrap();
+        let st = up
+            .status("machine:laptop", upload_id, Instant::now())
+            .unwrap();
+        assert_eq!(st.state, crate::fleet::proto::UploadState::Done);
+    }
+
+    #[tokio::test]
+    async fn fleet_show_app_refusals() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(60));
+        let laptop = app_showers(&state);
+        let show = [STARTS, &[capability::ACTIONS_SHOW_APP]].concat();
+        {
+            let mut reg = state.registry();
+            // Online, but an older agent (or show_apps off).
+            reg.report("mini-3", machine(STARTS, true), Instant::now());
+            // Shows apps, but can't send one.
+            reg.report("mini-4", machine(&show, true), Instant::now());
+        }
+        let mini4 = token(&state, Role::Machine, "mini-4");
+        let refused = |r: Value, want: &str| {
+            assert_eq!(r["isError"], true, "{r}");
+            assert!(result_text(&r).contains(want), "{want}: {r}");
+        };
+        let with = |m: &str| {
+            let mut a = show_args();
+            a["machine"] = json!(m);
+            a
+        };
+        refused(
+            call_tool(&state, &laptop, "fleet_show_app", with("mini-3")).await,
+            "machine mini-3 doesn't install apps",
+        );
+        refused(
+            call_tool(&state, &laptop, "fleet_show_app", with("laptop")).await,
+            "machine laptop is this machine",
+        );
+        refused(
+            call_tool(&state, &mini4, "fleet_show_app", show_args()).await,
+            "this machine's agent can't send apps",
+        );
+        refused(
+            call_tool(
+                &state,
+                &laptop,
+                "fleet_show_app",
+                json!({"machine": "mini-1"}),
+            )
+            .await,
+            "fleet_show_app needs",
+        );
+        for m in ["mini-1", "mini-3", "mini-4", "laptop"] {
+            assert!(state.registry().take_commands(m).is_empty(), "{m}");
+        }
+        // The target's refusal is passed through, and the app it was sent is deleted.
+        let (task, seen) = answer_show(
+            &state,
+            CommandResult::err("no Android emulator (AVD) is set up on this machine"),
+            None,
+        );
+        let r = call_tool(&state, &laptop, "fleet_show_app", show_args()).await;
+        task.abort();
+        refused(r, "machine mini-1: no Android emulator (AVD) is set up");
+        let action = match &seen.lock().unwrap()[0] {
+            (_, Command::ActionSend { action_id, .. }) => action_id.clone(),
+            other => panic!("{other:?}"),
+        };
+        let upload = state.actions.row(&action).unwrap().upload_id.unwrap();
+        let up = state.uploads.as_ref().unwrap();
+        assert!(up
+            .status("machine:laptop", &upload, Instant::now())
+            .is_err());
+        // An upload the requester didn't make for this action is never shown.
+        let (task, seen) = answer_show(&state, shown_app(false), Some("f".repeat(32)));
+        let r = call_tool(&state, &laptop, "fleet_show_app", show_args()).await;
+        task.abort();
+        refused(r, "machine laptop: its agent sent another upload");
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, c)| !matches!(c, Command::ShowApp { .. })));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_slow_fetch_answers_in_progress_then_status_has_it() {
         let d = tempfile::tempdir().unwrap();
@@ -1881,7 +2478,7 @@ mod tests {
         assert_eq!(r["isError"], true, "{r}");
         assert_eq!(
             result_text(&r),
-            "too many fetches running from this machine (4); wait for one to finish"
+            "too many fetches or app installs running from this machine (4); wait for one to finish"
         );
         assert!(state.registry().take_commands("mini-1").is_empty());
     }
@@ -1904,7 +2501,7 @@ mod tests {
         assert_eq!(
             state.actions.row(&id).unwrap().state,
             ActionState::Failed {
-                error: "the server's fetch driver stopped".into()
+                error: "the server's action driver stopped".into()
             }
         );
         let up = state.uploads.as_ref().unwrap();
@@ -1928,5 +2525,173 @@ mod tests {
         assert!(split_project("acme//app").is_err());
         assert!(split_project("acme/app/..").is_err());
         assert!(split_project("-x/app").is_err());
+    }
+
+    async fn rpc_as(
+        state: &Arc<FleetState>,
+        token: &str,
+        session: Option<&str>,
+        msg: Value,
+    ) -> Value {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/fleet/v1/fleet-mcp/personal")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json");
+        if let Some(s) = session {
+            req = req.header("x-pooltime-session", s);
+        }
+        let resp = crate::fleet::server::router(state.clone())
+            .oneshot(req.body(Body::from(msg.to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn move_call(
+        state: &Arc<FleetState>,
+        token: &str,
+        session: Option<&str>,
+        args: Value,
+    ) -> Value {
+        rpc_as(
+            state,
+            token,
+            session,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "fleet_move", "arguments": args}}),
+        )
+        .await["result"]
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn the_move_prompt_is_listed_and_asks_for_fleet_move() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = three(&state);
+        let init = rpc_as(
+            &state,
+            &laptop,
+            None,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        )
+        .await;
+        assert!(init["result"]["capabilities"]["prompts"].is_object());
+        let tools = rpc_as(
+            &state,
+            &laptop,
+            None,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        )
+        .await;
+        assert!(tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "fleet_move"));
+        let list = rpc_as(
+            &state,
+            &laptop,
+            None,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "prompts/list"}),
+        )
+        .await;
+        assert_eq!(list["result"]["prompts"][0]["name"], "move");
+        let got = rpc_as(
+            &state,
+            &laptop,
+            None,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "prompts/get",
+                   "params": {"name": "move", "arguments": {"to": "@remote"}}}),
+        )
+        .await;
+        let text = got["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            text.contains("fleet_move") && text.contains("\"@remote\""),
+            "{text}"
+        );
+        let bare = rpc_as(
+            &state,
+            &laptop,
+            None,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "prompts/get", "params": {"name": "move"}}),
+        )
+        .await;
+        let text = bare["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("fleet_machines"), "{text}");
+        let other = rpc_as(
+            &state,
+            &laptop,
+            None,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "prompts/get", "params": {"name": "nope"}}),
+        )
+        .await;
+        assert_eq!(other["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn fleet_move_moves_the_calling_session_or_says_how_to_name_it() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        // No session named and none in the header: it says where this session's id is.
+        let r = move_call(&state, &laptop, None, json!({"to": "mini-2"})).await;
+        assert_eq!(r["isError"], true);
+        assert!(result_text(&r).contains("CLAUDE_CODE_SESSION_ID"), "{r}");
+        // The header names the session: it is found, and the server says why it can't move
+        // (no folder in a repo here).
+        let r = move_call(&state, &laptop, Some("s-1111"), json!({"to": "mini-2"})).await;
+        assert_eq!(r["isError"], true);
+        assert!(result_text(&r).contains("\"watch slack\""), "{r}");
+        assert!(result_text(&r).contains("in no repo"), "{r}");
+        // A bad header is ignored.
+        let r = move_call(&state, &laptop, Some("s 1111;"), json!({"to": "mini-2"})).await;
+        assert!(result_text(&r).contains("CLAUDE_CODE_SESSION_ID"), "{r}");
+
+        // Both minis can move sessions, on a tested Claude Code, and the session is in the repo.
+        let (a, b, c) = crate::fleet::claude::rewind::TESTED_FROM;
+        let version = format!("{a}.{b}.{c}");
+        let caps = [
+            STARTS,
+            &[capability::STOP, capability::REMOVE, capability::MOVE],
+        ]
+        .concat();
+        let mut m1 = machine(&caps, true);
+        let mut s = row("s-1111", "11111111", "watch slack", Some("personal"));
+        s.cwd = "/Users/me/git/app".into();
+        m1.sessions = vec![s];
+        m1.cc_version = Some(version.clone());
+        let mut m2 = machine(&caps, true);
+        m2.cc_version = Some(version);
+        {
+            let mut reg = state.registry();
+            reg.report("mini-1", m1, Instant::now());
+            reg.report("mini-2", m2, Instant::now());
+        }
+        let r = move_call(&state, &laptop, Some("s-1111"), json!({"to": "mini-2"})).await;
+        assert_eq!(r["isError"], false, "{r}");
+        let t = result_text(&r);
+        assert!(
+            t.starts_with("Moving \"watch slack\" from mini-1 to mini-2 (move m"),
+            "{t}"
+        );
+        // Named explicitly it works the same (here: already moving).
+        let r = move_call(
+            &state,
+            &laptop,
+            None,
+            json!({"to": "mini-2", "session": "watch slack"}),
+        )
+        .await;
+        assert_eq!(r["isError"], true, "{r}");
     }
 }

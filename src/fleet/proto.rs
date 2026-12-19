@@ -74,6 +74,15 @@ pub mod capability {
     pub const ACTIONS_FETCH: &str = "actions.fetch";
     /// Takes a file another machine fetched for it ([`super::Command::ActionReceive`]).
     pub const ACTIONS_RECEIVE: &str = "actions.receive";
+    /// Starts a session with no project in a folder of its own ([`super::Command::Dispatch`]'s
+    /// `folder`), cleaned up after the session is done with it.
+    pub const HOME_FOLDER: &str = "home_folder";
+    /// Uploads an app from its session places for another machine to show
+    /// ([`super::Command::ActionSend`]).
+    pub const ACTIONS_SEND: &str = "actions.send";
+    /// Installs and launches an app another machine sent in its Android emulator
+    /// ([`super::Command::ShowApp`]); listed unless the owner set `[actions] show_apps = false`.
+    pub const ACTIONS_SHOW_APP: &str = "actions.show_app";
 }
 
 /// A TCP port a session's processes listen on, reachable on the machine's loopback.
@@ -121,6 +130,9 @@ pub const MOVE_PACK_MAX: u64 = 200 << 20;
 
 /// The largest file a session may copy from another machine (`fleet_fetch`).
 pub const ACTION_FILE_MAX: u64 = 25 << 20;
+
+/// The largest app a session may send to another machine's emulator (`fleet_show_app`).
+pub const APP_FILE_MAX: u64 = 500 << 20;
 
 /// The size of each chunk of an upload but the last (a reverse proxy's body limit must allow it).
 pub const UPLOAD_CHUNK_BYTES: u64 = 4 << 20;
@@ -202,7 +214,8 @@ pub struct Repo {
 pub struct Load {
     pub cores: u32,
     pub load1: Option<f64>,
-    /// Free memory as a 0-1 fraction.
+    /// Available memory as a 0-1 fraction: not used by apps, wired or compressed (cached files
+    /// count as available, as in Linux's `MemAvailable`).
     pub mem_free: Option<f64>,
     pub swap_used_mb: Option<f64>,
     /// Output of the operator's custom probe command.
@@ -535,6 +548,14 @@ pub struct SessionInfo {
     /// does not change who started it. `None` from older agents, and when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_origin: Option<String>,
+    /// Size of the session's own no-project folder ([`Command::Dispatch`]'s `folder`), when it
+    /// runs in one and it has been measured. `None` for sessions in a repo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_bytes: Option<u64>,
+    /// What the agent's cleanup did to the session's folder after it finished
+    /// (`worktree removed (PR #12 merged)`); `None` while nothing was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleaned: Option<String>,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
@@ -579,6 +600,8 @@ impl Default for SessionInfo {
             moving: None,
             moved_from: None,
             turn_origin: None,
+            folder_bytes: None,
+            cleaned: None,
             pid: None,
             extra: serde_json::Map::new(),
         }
@@ -825,6 +848,9 @@ pub mod server_capability {
     pub const ATTACH: &str = "attach";
     /// Moves sessions between machines (`POST /fleet/v1/sessions/{id}/move`, `/fleet/v1/moves`).
     pub const MOVE: &str = "move";
+    /// Starts sessions with no project (a dispatch's `folder`): an older server ignores the
+    /// field and fails to place the session.
+    pub const HOME_FOLDER: &str = "home_folder";
 }
 
 /// One file of a profile's config bundle as the server holds it (`GET /fleet/v1/sync/{profile}`).
@@ -1557,6 +1583,10 @@ pub enum Command {
         /// ([`valid_github_project`]). Only sent to agents listing [`capability::CLONE`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clone: Option<String>,
+        /// Start with no project, in a new folder of the session's own (`repo` is ignored).
+        /// Only sent to agents listing [`capability::HOME_FOLDER`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        folder: bool,
     },
     Stop {
         session_id: String,
@@ -1718,6 +1748,20 @@ pub enum Command {
         sha256: String,
         to: String,
     },
+    /// Requester of a show-app: upload the app at `path` (an `.apk` in one of the machine's
+    /// session places) to `/fleet/v1/actions/{action_id}/upload`; answer its `action_file`.
+    ActionSend {
+        action_id: String,
+        path: String,
+    },
+    /// Target of a show-app: fetch the upload `upload_id` (checking `size` and `sha256`), install
+    /// it in an Android emulator (starting one when none runs) and launch it; answer `show_app`.
+    ShowApp {
+        action_id: String,
+        upload_id: String,
+        size: u64,
+        sha256: String,
+    },
     /// Source: start moving the session to machine `to`: wind it down, stop it, pack it and
     /// upload the pack. `force` moves it even when it is busy or the target's Claude Code is
     /// older.
@@ -1785,6 +1829,8 @@ impl Command {
     /// Capability an agent must list to receive this command; `None` for `Unsupported`.
     pub fn capability(&self) -> Option<&'static str> {
         match self {
+            // Before the others: an older agent would look for a repo named "".
+            Command::Dispatch { folder: true, .. } => Some(capability::HOME_FOLDER),
             // Before the others: an agent without it would refuse a repo it has no copy of.
             // Agents that clone are newer than every other dispatch capability.
             Command::Dispatch { clone: Some(_), .. } => Some(capability::CLONE),
@@ -1819,6 +1865,8 @@ impl Command {
             Command::FetchUpload { .. } => Some(capability::UPLOADS),
             Command::ActionFetch { .. } => Some(capability::ACTIONS_FETCH),
             Command::ActionReceive { .. } => Some(capability::ACTIONS_RECEIVE),
+            Command::ActionSend { .. } => Some(capability::ACTIONS_SEND),
+            Command::ShowApp { .. } => Some(capability::ACTIONS_SHOW_APP),
             Command::MoveStart { .. }
             | Command::MoveUnpack { .. }
             | Command::MoveGo { .. }
@@ -1908,6 +1956,21 @@ pub struct CommandResult {
     /// [`Command::ActionFetch`]'s answer: the file it uploaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_file: Option<ActionFile>,
+    /// [`Command::ShowApp`]'s answer: what it installed and where.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_app: Option<ShowAppOutcome>,
+}
+
+/// What a show-app did on its target.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShowAppOutcome {
+    /// The app's package name.
+    pub package: String,
+    /// The emulator's adb serial (`emulator-5554`).
+    pub device: String,
+    /// Whether no emulator was running, so it started one.
+    pub started_emulator: bool,
 }
 
 /// The file a source machine uploaded for a cross-machine fetch.
@@ -2477,6 +2540,7 @@ mod tests {
                 client_ref: Some("v1-7".into()),
                 profile: None,
                 clone: None,
+                folder: false,
             },
             Command::Stop {
                 session_id: "s".into(),
@@ -2549,6 +2613,7 @@ mod tests {
             client_ref: None,
             profile: None,
             clone: None,
+            folder: false,
         };
         assert_eq!(dispatch.capability(), Some("images"));
     }
@@ -2687,6 +2752,7 @@ mod tests {
             client_ref: None,
             profile: None,
             clone: None,
+            folder: false,
         };
         assert_eq!(with_model.capability(), Some("model"));
     }
@@ -2776,6 +2842,7 @@ mod tests {
             client_ref: Some("v1-1".into()),
             profile: None,
             clone: None,
+            folder: false,
         };
         let v = serde_json::to_value(&cmd).unwrap();
         assert_eq!(v["client_ref"], "v1-1");
@@ -2848,6 +2915,7 @@ mod tests {
             client_ref: None,
             profile: Some("claude-work".into()),
             clone: clone.map(Into::into),
+            folder: false,
         };
         assert_eq!(cmd(Some("acme/app")).capability(), Some(capability::CLONE));
         assert_eq!(cmd(None).capability(), Some(capability::PROFILES));
@@ -2870,6 +2938,7 @@ mod tests {
             client_ref: None,
             profile: profile.map(Into::into),
             clone: None,
+            folder: false,
         };
         assert_eq!(capability::PROFILES, "profiles");
         assert_eq!(
@@ -3070,6 +3139,47 @@ mod tests {
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["action_file"]["upload_id"], "u1");
+        assert_eq!(serde_json::from_value::<CommandResult>(v).unwrap(), r);
+    }
+
+    #[test]
+    fn show_app_commands_round_trip_and_need_their_capabilities() {
+        let send = Command::ActionSend {
+            action_id: "a1".into(),
+            path: "/Users/me/git/app/app-debug.apk".into(),
+        };
+        let v = serde_json::to_value(&send).unwrap();
+        assert_eq!(v["kind"], "action_send");
+        assert_eq!(send.capability(), Some(capability::ACTIONS_SEND));
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), send);
+        let show = Command::ShowApp {
+            action_id: "a1".into(),
+            upload_id: "u1".into(),
+            size: 42,
+            sha256: "ab".repeat(32),
+        };
+        let v = serde_json::to_value(&show).unwrap();
+        assert_eq!(v["kind"], "show_app");
+        assert_eq!(show.capability(), Some(capability::ACTIONS_SHOW_APP));
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), show);
+        assert_eq!(capability::ACTIONS_SEND, "actions.send");
+        assert_eq!(capability::ACTIONS_SHOW_APP, "actions.show_app");
+        assert_eq!(APP_FILE_MAX, 500 << 20);
+        assert!(serde_json::to_value(CommandResult::default())
+            .unwrap()
+            .get("show_app")
+            .is_none());
+        let r = CommandResult {
+            ok: true,
+            show_app: Some(ShowAppOutcome {
+                package: "com.example.app".into(),
+                device: "emulator-5554".into(),
+                started_emulator: true,
+            }),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["show_app"]["package"], "com.example.app");
         assert_eq!(serde_json::from_value::<CommandResult>(v).unwrap(), r);
     }
 

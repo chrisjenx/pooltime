@@ -138,6 +138,43 @@ pub struct CleanupConfig {
     /// Trim the usual build caches when they exist: Xcode DerivedData (40 GB), Gradle's build
     /// cache and transforms (20 GB each), cargo's registry cache (10 GB).
     pub builtin_caches: bool,
+    /// `on` (the default), `report` (every cleaner plans and logs, nothing is deleted) or `off`.
+    pub mode: CleanupMode,
+    /// Cleaner ids turned off on this machine (`worktrees`, `build-output`, `caches`,
+    /// `session-folders`).
+    pub off: Vec<String>,
+    /// Cleaner ids that only plan and log here.
+    pub report_only: Vec<String>,
+    /// A worktree whose HEAD is on a remote branch but not merged goes after this many idle days.
+    pub on_remote_days: u64,
+    /// A worktree with commits only on its local branch goes after this many idle days (a
+    /// backup ref under `refs/pooltime/kept/` keeps the commits).
+    pub local_days: u64,
+    /// A subagent's worktree (`agent-<17 hex>`), never pushed, goes after this many idle days
+    /// (with a backup ref).
+    pub subagent_days: u64,
+    /// A finished session whose pull request merged loses its worktree after this many quiet
+    /// minutes (unless pinned).
+    pub merged_settle_minutes: u64,
+    /// Ask `gh` whether a branch's pull request was merged with exactly the worktree's HEAD
+    /// (squash merges leave no ancestry); without it only git ancestry counts.
+    pub gh: bool,
+    /// Where sessions with no project get their folders.
+    pub sessions_root: PathBuf,
+    /// A no-project folder goes to the trash this many days after its session finished.
+    pub folder_finished_days: u64,
+    /// And is deleted from the trash this many days later.
+    pub folder_trash_days: u64,
+}
+
+/// `[cleanup] mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupMode {
+    #[default]
+    On,
+    Report,
+    Off,
 }
 
 impl Default for CleanupConfig {
@@ -149,7 +186,64 @@ impl Default for CleanupConfig {
             caches: Vec::new(),
             build_output: true,
             builtin_caches: true,
+            mode: CleanupMode::On,
+            off: Vec::new(),
+            report_only: Vec::new(),
+            on_remote_days: 30,
+            local_days: 30,
+            subagent_days: 2,
+            merged_settle_minutes: 30,
+            gh: true,
+            sessions_root: PathBuf::from("~/pooltime-sessions"),
+            folder_finished_days: 7,
+            folder_trash_days: 2,
         }
+    }
+}
+
+impl CleanupConfig {
+    /// How cleaner `id` runs here: `off` and `report_only` name single cleaners, `mode` all.
+    pub fn mode_of(&self, id: &str) -> CleanupMode {
+        if self.mode == CleanupMode::Off || self.off.iter().any(|o| o == id) {
+            CleanupMode::Off
+        } else if self.mode == CleanupMode::Report || self.report_only.iter().any(|o| o == id) {
+            CleanupMode::Report
+        } else {
+            CleanupMode::On
+        }
+    }
+
+    /// The worktree idle limits per removal tier.
+    pub fn limits(&self) -> super::worktrees::Limits {
+        let days = |d: u64| std::time::Duration::from_secs(d.saturating_mul(86_400));
+        super::worktrees::Limits {
+            merged: std::time::Duration::from_secs(self.worktree_idle_hours.saturating_mul(3600)),
+            on_remote: days(self.on_remote_days),
+            local: days(self.local_days),
+            subagent: days(self.subagent_days),
+        }
+    }
+
+    /// [`CleanupConfig::sessions_root`] with `~/` expanded against `home`. `None` (no folder
+    /// sessions, nothing cleaned there) unless the result is an absolute folder below the home
+    /// folder or elsewhere: never a relative path, `/`, the home folder itself or one of its
+    /// parents, and never `..` anywhere (a cleaner deletes inside this folder).
+    pub fn sessions_root_in(&self, home: Option<&std::path::Path>) -> Option<PathBuf> {
+        let home = home.filter(|h| h.is_absolute() && h.parent().is_some());
+        let root = match (self.sessions_root.strip_prefix("~"), home) {
+            (Ok(rest), Some(h)) if !rest.as_os_str().is_empty() => h.join(rest),
+            (Ok(_), _) => return None,
+            (Err(_), _) => self.sessions_root.clone(),
+        };
+        let plain = root.is_absolute()
+            && root.parent().is_some()
+            && root
+                .components()
+                .all(|c| !matches!(c, std::path::Component::ParentDir));
+        if !plain || home.is_some_and(|h| h.starts_with(&root)) {
+            return None;
+        }
+        Some(root)
     }
 }
 
@@ -253,6 +347,11 @@ pub struct ActionsConfig {
     pub fetch: bool,
     /// Folders (`~` allowed) whose files are served besides the repos and repo roots.
     pub fetch_roots: Vec<String>,
+    /// Serve `fleet_show_app`: other machines' sessions installing and launching an Android app
+    /// in this machine's emulator (default on on macOS).
+    pub show_apps: bool,
+    /// The AVD to start when no emulator runs (default: the first `emulator -list-avds` lists).
+    pub android_avd: String,
 }
 
 impl Default for ActionsConfig {
@@ -260,6 +359,8 @@ impl Default for ActionsConfig {
         ActionsConfig {
             fetch: true,
             fetch_roots: Vec::new(),
+            show_apps: cfg!(target_os = "macos"),
+            android_avd: String::new(),
         }
     }
 }
@@ -639,6 +740,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_sessions_root_must_be_a_plain_folder_away_from_home() {
+        let root = |s: &str, home: Option<&str>| {
+            let c = CleanupConfig {
+                sessions_root: s.into(),
+                ..CleanupConfig::default()
+            };
+            c.sessions_root_in(home.map(Path::new))
+        };
+        let home = Some("/home/u");
+        assert_eq!(
+            root("~/pooltime-sessions", home),
+            Some(PathBuf::from("/home/u/pooltime-sessions"))
+        );
+        assert_eq!(root("/srv/s", home), Some(PathBuf::from("/srv/s")));
+        for bad in [
+            "~",
+            "~/",
+            "/home/u",
+            "/home",
+            "/",
+            "s",
+            "./s",
+            "/home/u/../x",
+        ] {
+            assert_eq!(root(bad, home), None, "{bad}");
+        }
+        // No home, or one that isn't a real absolute folder: no `~` root.
+        assert_eq!(root("~/pooltime-sessions", None), None);
+        assert_eq!(
+            root("~/pooltime-sessions", Some("")),
+            None,
+            "unwrap_or_default"
+        );
+        assert_eq!(root("~/pooltime-sessions", Some("/")), None);
+    }
+
+    #[test]
     fn round_trips_with_every_field() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = AgentConfig::new(
@@ -782,9 +920,19 @@ mod tests {
         let loaded = AgentConfig::load(dir.path()).unwrap();
         assert!(loaded.actions.fetch);
         assert_eq!(loaded.actions.fetch_roots, vec!["~/Documents".to_owned()]);
-        std::fs::write(&path, format!("{text}\n[actions]\nfetch = false\n")).unwrap();
+        assert_eq!(loaded.actions.show_apps, cfg!(target_os = "macos"));
+        assert_eq!(loaded.actions.android_avd, "");
+        std::fs::write(
+            &path,
+            format!(
+                "{text}\n[actions]\nfetch = false\nshow_apps = false\nandroid_avd = \"Pixel_8\"\n"
+            ),
+        )
+        .unwrap();
         let off = AgentConfig::load(dir.path()).unwrap();
         assert!(!off.actions.fetch && off.actions.fetch_roots.is_empty());
+        assert!(!off.actions.show_apps);
+        assert_eq!(off.actions.android_avd, "Pixel_8");
         off.save(dir.path()).unwrap();
         assert_eq!(AgentConfig::load(dir.path()).unwrap().actions, off.actions);
     }

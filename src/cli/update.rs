@@ -481,9 +481,7 @@ fn service_line(sup: Option<&SupervisorState>, supervised: Option<bool>) -> Stri
 /// `pooltime update`.
 /// This binary (canonical path) and how it was installed.
 pub fn this_install() -> anyhow::Result<(PathBuf, Method)> {
-    let exe = std::env::current_exe()
-        .and_then(|p| p.canonicalize())
-        .context("locating the pooltime binary")?;
+    let exe = crate::fsutil::current_bin().context("locating the pooltime binary")?;
     let cargo_bin = std::env::var_os("CARGO_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

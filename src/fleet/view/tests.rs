@@ -4000,3 +4000,36 @@ fn nothing_is_sent_to_a_session_whose_machine_is_offline() {
     assert!(why.starts_with("mini-04 is offline"), "{why}");
     assert!(super::refuse_offline(super::app::Action::Reply(s, "hi".into(), vec![])).is_err());
 }
+
+#[test]
+fn the_hint_line_shows_a_new_folder_before_enter() {
+    let mut a = app();
+    let mut snap = fleet();
+    snap.server_capabilities = vec![crate::fleet::proto::server_capability::HOME_FOLDER.into()];
+    let m = snap
+        .machines
+        .iter_mut()
+        .find(|m| m.name == "mini-1")
+        .unwrap();
+    m.capabilities
+        .push(crate::fleet::proto::capability::HOME_FOLDER.into());
+    // Two repos and none named: a new folder.
+    m.repos.push(Repo {
+        name: "web".into(),
+        path: "/r/web".into(),
+        project: None,
+    });
+    a.set_snapshot(snap);
+    for c in "@mini-1 sketch an idea".chars() {
+        a.handle_key(
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            Instant::now(),
+        );
+    }
+    let shown = screen(&a, 120, 30);
+    let hint = shown.lines().last().unwrap();
+    assert!(
+        hint.ends_with("on mini-1 (@mention) in a new folder (@home) · ctrl+o"),
+        "{hint}"
+    );
+}

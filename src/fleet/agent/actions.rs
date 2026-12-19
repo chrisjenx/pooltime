@@ -1,17 +1,19 @@
-//! What other machines' sessions may do here: the policy for `fleet_fetch`, as pure functions
-//! (the command handlers in the agent call them before touching a file).
+//! What other machines' sessions may do here, and what this machine's sessions may send: the
+//! policy for `fleet_fetch` and `fleet_show_app`, as pure functions (the command handlers in the
+//! agent call them before touching a file).
 //!
 //! Serving a file ([`served_file`]) is limited to this machine's repos and repo roots plus
 //! `[actions] fetch_roots`, and never reaches credentials. Receiving one ([`destination`]) only
 //! ever writes into `.pooltime-fetched/` of a folder in a session's own places, so a compromised
-//! machine can't plant hooks or settings into a repo.
+//! machine can't plant hooks or settings into a repo. Sending an app to another machine
+//! ([`sent_app`]) is limited to an `.apk` in a session's own places.
 
 use std::path::{Component, Path, PathBuf};
 
 use super::config::AgentConfig;
 use super::files;
 use super::uploads::plain_name;
-use crate::fleet::proto::ACTION_FILE_MAX;
+use crate::fleet::proto::{ACTION_FILE_MAX, APP_FILE_MAX};
 
 /// The folder a fetched file lands in, inside the folder the session named.
 pub const FETCHED_DIR: &str = ".pooltime-fetched";
@@ -208,6 +210,79 @@ pub fn destination(
         Err(e) => return Err(format!("can't check {to}/{FETCHED_DIR}: {e}")),
     }
     Ok((fetched, name))
+}
+
+/// The app at `path` on this machine (`~` meaning `home`) that a session may send to another
+/// machine's emulator (`fleet_show_app`), resolved.
+///
+/// The path must be absolute and resolve (links followed) to a regular `.apk` file of at most
+/// [`APP_FILE_MAX`] bytes inside one of `places` (the session places, resolved), and be neither a
+/// credentials file ([`files::sensitive`]) nor inside a Claude Code folder ([`in_claude_folder`])
+/// or a never-shared hidden folder of home. Errors start `not sent:`, `too big:` or
+/// `no such file:`.
+pub fn sent_app(path: &str, places: &[PathBuf], home: Option<&Path>) -> Result<PathBuf, String> {
+    if home.is_none() {
+        return Err("not sent: this machine's home folder is unknown".into());
+    }
+    let given = files::expand_tilde(path, home);
+    if !given.is_absolute() {
+        return Err(format!("not sent: {path} is not an absolute path"));
+    }
+    if !is_apk(&given) {
+        return Err(format!(
+            "not sent: {path} is not an .apk (only Android apps can be shown on another machine)"
+        ));
+    }
+    if files::sensitive(&given) || hidden_private(&given, home) {
+        return Err(format!(
+            "not sent: {path} is in a credentials or settings folder"
+        ));
+    }
+    let not_in_places = || {
+        format!("not sent: {path} is not in this session's repo or worktree; build or copy it there first")
+    };
+    let Ok(real) = given.canonicalize() else {
+        // As for a fetch: only a path plainly in a place is said to be missing.
+        let plain = given
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+        return Err(if plain && files::covered(places, &given, home) {
+            format!("no such file: {path}")
+        } else {
+            not_in_places()
+        });
+    };
+    if !is_apk(&real) || files::sensitive(&real) || hidden_private(&real, home) {
+        return Err(format!(
+            "not sent: {path} is not an .apk outside credentials and settings folders"
+        ));
+    }
+    if !files::covered(places, &real, home) {
+        return Err(not_in_places());
+    }
+    let meta = std::fs::metadata(&real).map_err(|_| format!("no such file: {path}"))?;
+    if !meta.is_file() {
+        return Err(format!("not sent: {path} is not a regular file"));
+    }
+    if meta.len() > APP_FILE_MAX {
+        return Err(too_big_app(path, meta.len()));
+    }
+    Ok(real)
+}
+
+/// The refusal of an app of `len` bytes, over [`APP_FILE_MAX`].
+pub fn too_big_app(path: &str, len: u64) -> String {
+    format!(
+        "too big: {path} is {} MiB; the limit is {} MiB",
+        len.div_ceil(1 << 20),
+        APP_FILE_MAX >> 20
+    )
+}
+
+/// Whether `p`'s name ends in `.apk` (any case).
+fn is_apk(p: &Path) -> bool {
+    p.extension()
+        .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("apk"))
 }
 
 /// `name` as a plain file name: its last path component, no control characters, no leading dots.
@@ -629,5 +704,87 @@ mod tests {
         ] {
             assert_eq!(sanitize_name(raw), want, "{raw:?}");
         }
+    }
+
+    // sent_app.
+
+    fn send(s: &Setup, path: &str) -> Result<PathBuf, String> {
+        let places = files::resolved(&[s.home.join("git/app")]);
+        sent_app(path, &places, Some(&s.home))
+    }
+
+    #[test]
+    fn an_apk_in_a_session_place_is_sent() {
+        let s = setup();
+        let p = write(&s.home.join("git/app/build/app-debug.apk"), "apk");
+        assert_eq!(
+            send(&s, &p).unwrap(),
+            s.home.join("git/app/build/app-debug.apk")
+        );
+        let upper = write(&s.home.join("git/app/build/App.APK"), "apk");
+        assert!(send(&s, &upper).is_ok());
+        assert!(send(&s, "~/git/app/build/app-debug.apk").is_ok());
+    }
+
+    #[test]
+    fn only_an_apk_in_a_session_place_is_sent() {
+        let s = setup();
+        let refused = |p: &str, start: &str| {
+            let e = send(&s, p).unwrap_err();
+            assert!(e.starts_with(start), "{p}: {e}");
+        };
+        let txt = write(&s.home.join("git/app/notes.txt"), "x");
+        refused(&txt, "not sent:");
+        refused("git/app/a.apk", "not sent:");
+        let outside = write(&s.home.join("Downloads/a.apk"), "x");
+        refused(&outside, "not sent:");
+        // A link in the place out of it, or to a file that isn't an .apk.
+        let link = s.home.join("git/app/out.apk");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        refused(&link.to_string_lossy(), "not sent:");
+        let key = write(&s.home.join("git/app/id_rsa"), "k");
+        let disguised = s.home.join("git/app/key.apk");
+        std::os::unix::fs::symlink(&key, &disguised).unwrap();
+        refused(&disguised.to_string_lossy(), "not sent:");
+        // Claude Code and credentials folders, wherever they are.
+        let claude = write(&s.home.join("git/app/.claude/x.apk"), "x");
+        refused(&claude, "not sent:");
+        let ssh = write(&s.home.join("git/app/.ssh/x.apk"), "x");
+        refused(&ssh, "not sent:");
+        // A folder named like an app.
+        std::fs::create_dir_all(s.home.join("git/app/dir.apk")).unwrap();
+        refused(
+            &s.home.join("git/app/dir.apk").to_string_lossy(),
+            "not sent:",
+        );
+        // Missing: said so only plainly inside the place.
+        refused(
+            &s.home.join("git/app/gone.apk").to_string_lossy(),
+            "no such file:",
+        );
+        refused(
+            &s.home
+                .join("git/app/../../other/gone.apk")
+                .to_string_lossy(),
+            "not sent:",
+        );
+        // No home: nothing is sent.
+        let places = files::resolved(&[s.home.join("git/app")]);
+        let p = write(&s.home.join("git/app/ok.apk"), "x");
+        assert!(sent_app(&p, &places, None)
+            .unwrap_err()
+            .starts_with("not sent:"));
+    }
+
+    #[test]
+    fn an_app_over_500_mib_is_too_big() {
+        let s = setup();
+        let p = s.home.join("git/app/big.apk");
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len(APP_FILE_MAX + 1).unwrap();
+        let e = send(&s, &p.to_string_lossy()).unwrap_err();
+        assert!(e.starts_with("too big:") && e.contains("501 MiB"), "{e}");
+        f.set_len(APP_FILE_MAX).unwrap();
+        assert!(send(&s, &p.to_string_lossy()).is_ok());
     }
 }

@@ -100,9 +100,30 @@ pub enum PlacementError {
     },
 }
 
+/// What [`Request::repo`] is for a session with no project ([`crate::fleet::proto::Command::Dispatch`]'s
+/// `folder`): any machine whose agent makes such folders "has" it. No repo name starts with `@`.
+pub const FOLDER: &str = "@home";
+
 impl std::fmt::Display for PlacementError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            PlacementError::NoRepo {
+                machine: Some(m),
+                repo,
+            } if repo == FOLDER => write!(
+                f,
+                "machine {m} cannot start a session without a project (its agent is too old)"
+            ),
+            PlacementError::NoRepo {
+                machine: None,
+                repo,
+            }
+            | PlacementError::NoCandidate { repo }
+            | PlacementError::NoLocationRepo { repo, .. }
+                if repo == FOLDER =>
+            {
+                write!(f, "no online machine can start a session without a project")
+            }
             PlacementError::UnknownMachine(m) => write!(f, "no machine named {m}"),
             PlacementError::Offline(m) => write!(f, "machine {m} is offline"),
             PlacementError::NoRepo {
@@ -332,6 +353,9 @@ pub fn low_disk_bytes(free: u64, total: Option<u64>) -> bool {
 
 /// `repo` is a repo's name on that machine or its GitHub project (`owner/repo`).
 fn has_repo(r: &MachineReport, repo: &str) -> bool {
+    if repo == FOLDER {
+        return r.capabilities.iter().any(|c| c == capability::HOME_FOLDER);
+    }
     repo_name(r, repo).is_some()
 }
 

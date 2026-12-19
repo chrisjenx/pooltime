@@ -1,5 +1,5 @@
-//! Cross-machine actions a session asks for through the fleet MCP (`fleet_fetch`): one row per
-//! action, kept in memory for [`KEEP`] (a server restart forgets them). Each row has a `watch`
+//! Cross-machine actions a session asks for through the fleet MCP (`fleet_fetch`,
+//! `fleet_show_app`): one row per action, kept in memory for [`KEEP`] (a server restart forgets them). Each row has a `watch`
 //! that flips once the action is over, so the tool waits on it without polling.
 
 use std::collections::HashMap;
@@ -10,7 +10,7 @@ use tokio::sync::watch;
 
 /// How long a row is kept after it was started.
 pub const KEEP: Duration = Duration::from_secs(3600);
-/// At most this many fetches run at once for one requesting machine.
+/// At most this many actions run at once for one requesting machine.
 pub const MAX_RUNNING: usize = 4;
 
 /// What an action does.
@@ -18,12 +18,15 @@ pub const MAX_RUNNING: usize = 4;
 pub enum ActionKind {
     /// Copy a file from the target machine to the requester.
     Fetch,
+    /// Install and launch an app the requester sends in the target's Android emulator.
+    ShowApp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActionState {
     Running,
-    /// Done: where the file landed on the requester.
+    /// Done: where the file landed on the requester (a fetch), or what the target did (a
+    /// show-app).
     Done {
         path: String,
     },
@@ -41,16 +44,35 @@ pub struct ActionRow {
     pub profile: String,
     /// The machine whose session asked (and that receives the file).
     pub requester: String,
-    /// The machine that has the file.
+    /// The machine that has the file (a fetch), or shows the app (a show-app).
     pub target: String,
-    /// The file on the target.
+    /// The file on the target (a fetch), or the app on the requester (a show-app).
     pub path: String,
-    /// The folder on the requester it goes into.
+    /// The folder on the requester the file goes into (a fetch; empty for a show-app).
     pub to: String,
     pub state: ActionState,
     pub created: Instant,
-    /// The target's upload of the file, once it started one.
+    /// The [`ActionRow::uploader`]'s upload of the file, once it started one.
     pub upload_id: Option<String>,
+}
+
+impl ActionRow {
+    /// The machine that uploads the action's file: the target of a fetch, the requester of a
+    /// show-app.
+    pub fn uploader(&self) -> &str {
+        match self.kind {
+            ActionKind::Fetch => &self.target,
+            ActionKind::ShowApp => &self.requester,
+        }
+    }
+
+    /// The machine the file is for: the other one.
+    pub fn downloader(&self) -> &str {
+        match self.kind {
+            ActionKind::Fetch => &self.requester,
+            ActionKind::ShowApp => &self.target,
+        }
+    }
 }
 
 struct Entry {
@@ -79,11 +101,47 @@ impl Actions {
         to: &str,
         now: Instant,
     ) -> Result<String, String> {
+        self.insert(ActionKind::Fetch, profile, requester, target, path, to, now)
+    }
+
+    /// Record a running show-app by `requester` (in `profile`) of the app at `path` there on
+    /// `target`; its id, or why not ([`MAX_RUNNING`] of the requester's are running, or the
+    /// target shows another app already: one at a time).
+    pub fn start_show_app(
+        &self,
+        profile: &str,
+        requester: &str,
+        target: &str,
+        path: &str,
+        now: Instant,
+    ) -> Result<String, String> {
+        self.insert(
+            ActionKind::ShowApp,
+            profile,
+            requester,
+            target,
+            path,
+            "",
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert(
+        &self,
+        kind: ActionKind,
+        profile: &str,
+        requester: &str,
+        target: &str,
+        path: &str,
+        to: &str,
+        now: Instant,
+    ) -> Result<String, String> {
         self.sweep(now);
         let id = format!("a{}", crate::util::random_hex(8));
         let row = ActionRow {
             id: id.clone(),
-            kind: ActionKind::Fetch,
+            kind,
             profile: profile.to_owned(),
             requester: requester.to_owned(),
             target: target.to_owned(),
@@ -100,7 +158,17 @@ impl Actions {
             .count();
         if running >= MAX_RUNNING {
             return Err(format!(
-                "too many fetches running from this machine ({MAX_RUNNING}); wait for one to finish"
+                "too many fetches or app installs running from this machine ({MAX_RUNNING}); wait for one to finish"
+            ));
+        }
+        let showing = |e: &&Entry| {
+            e.row.kind == ActionKind::ShowApp
+                && e.row.target == target
+                && e.row.state == ActionState::Running
+        };
+        if kind == ActionKind::ShowApp && rows.values().any(|e| showing(&e)) {
+            return Err(format!(
+                "machine {target} is installing another app right now; try again in a minute"
             ));
         }
         let over = watch::channel(false).0;
@@ -227,7 +295,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             e,
-            "too many fetches running from this machine (4); wait for one to finish"
+            "too many fetches or app installs running from this machine (4); wait for one to finish"
         );
         assert!(a
             .start("personal", "mini-2", "mini-1", "/a", "/b", now)
@@ -235,6 +303,36 @@ mod tests {
         a.finish(&ids[0], ActionState::Done { path: "/p".into() });
         assert!(a
             .start("personal", "laptop", "mini-1", "/a", "/b", now)
+            .is_ok());
+    }
+
+    #[test]
+    fn one_show_app_runs_per_target_and_it_is_uploaded_by_the_requester() {
+        let a = Actions::default();
+        let now = Instant::now();
+        let id = a
+            .start_show_app("personal", "laptop", "mini-1", "/a.apk", now)
+            .unwrap();
+        let row = a.row(&id).unwrap();
+        assert_eq!(row.kind, ActionKind::ShowApp);
+        assert_eq!((row.uploader(), row.downloader()), ("laptop", "mini-1"));
+        assert_eq!(
+            a.start_show_app("personal", "mini-2", "mini-1", "/b.apk", now)
+                .unwrap_err(),
+            "machine mini-1 is installing another app right now; try again in a minute"
+        );
+        // Another target, or a fetch from the same one, is fine.
+        assert!(a
+            .start_show_app("personal", "mini-2", "mini-3", "/b.apk", now)
+            .is_ok());
+        let f = a
+            .start("personal", "mini-2", "mini-1", "/a", "/b", now)
+            .unwrap();
+        let f = a.row(&f).unwrap();
+        assert_eq!((f.uploader(), f.downloader()), ("mini-1", "mini-2"));
+        a.finish(&id, ActionState::Done { path: "ok".into() });
+        assert!(a
+            .start_show_app("personal", "mini-2", "mini-1", "/b.apk", now)
             .is_ok());
     }
 }

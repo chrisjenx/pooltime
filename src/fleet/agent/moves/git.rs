@@ -485,27 +485,9 @@ fn ancestor(repo: &Path, a: &str, b: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// Put the moved code in a new worktree `<worktree_root>/<name>` of the target's `repo` (which
-/// already holds the bundle's prerequisites): verify and fetch the bundle (its refs kept under
-/// `refs/pooltime/incoming/<name>/`), add the worktree at HEAD on the session's branch
-/// (fast-forwarded when it is behind and checked out nowhere; `<branch>-moved-<n>` when it is
-/// checked out elsewhere or has other commits), and put the
-/// WIP tree in it as unstaged changes. Nothing else in `repo` changes; a failure after the
-/// worktree is made removes it again.
-pub fn apply(
-    repo: &Path,
-    bundle: &Path,
-    state: &CodeState,
-    worktree_root: &Path,
-    name: &str,
-) -> Result<PathBuf> {
-    if !valid_id(name) {
-        bail!("not a worktree name");
-    }
-    let wt = worktree_root.join(name);
-    if std::fs::symlink_metadata(&wt).is_ok() {
-        bail!("the folder for the new worktree exists already");
-    }
+/// Verify the bundle at `bundle` against `repo` and fetch it, its refs kept under
+/// `refs/pooltime/incoming/<name>/`; the session's HEAD and WIP commits must then be there.
+fn fetch_bundle(repo: &Path, bundle: &Path, state: &CodeState, name: &str) -> Result<()> {
     let bundle = std::path::absolute(bundle).context("the bundle's path")?;
     let bundle = bundle.to_str().context("a bundle path that isn't UTF-8")?;
     let verify = crate::fleet::git::command()
@@ -532,6 +514,31 @@ pub fn apply(
         run(repo, &["cat-file", "-e", &format!("{c}^{{commit}}")])
             .context("the bundle lacks the session's commits")?;
     }
+    Ok(())
+}
+
+/// Put the moved code in a new worktree `<worktree_root>/<name>` of the target's `repo` (which
+/// already holds the bundle's prerequisites): verify and fetch the bundle (its refs kept under
+/// `refs/pooltime/incoming/<name>/`), add the worktree at HEAD on the session's branch
+/// (fast-forwarded when it is behind and checked out nowhere; `<branch>-moved-<n>` when it is
+/// checked out elsewhere or has other commits), and put the
+/// WIP tree in it as unstaged changes. Nothing else in `repo` changes; a failure after the
+/// worktree is made removes it again.
+pub fn apply(
+    repo: &Path,
+    bundle: &Path,
+    state: &CodeState,
+    worktree_root: &Path,
+    name: &str,
+) -> Result<PathBuf> {
+    if !valid_id(name) {
+        bail!("not a worktree name");
+    }
+    let wt = worktree_root.join(name);
+    if std::fs::symlink_metadata(&wt).is_ok() {
+        bail!("the folder for the new worktree exists already");
+    }
+    fetch_bundle(repo, bundle, state, name)?;
 
     let wt_str = wt.to_str().context("a worktree path that isn't UTF-8")?;
     // Whether the worktree's branch is made here (so a failure deletes it again).
@@ -609,6 +616,355 @@ pub fn apply(
     }
     Ok(wt)
 }
+
+/// A checkout a session moved away from, as it was left (the source's cleanup keeps this when
+/// the checkout stays: a main checkout, or a worktree Claude Code did not make), so that a move
+/// back can return the session there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Home {
+    pub top: PathBuf,
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub head: String,
+    /// The checkout's work tree as left, in a commit (at `refs/pooltime/home/<session>`), else
+    /// `head` when it was clean.
+    pub kept: String,
+    /// The tree its index held as left (staged changes included); `None`: HEAD's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_tree: Option<String>,
+}
+
+/// The tree of the checkout `top`'s work tree now (tracked and untracked, not-ignored files),
+/// built in a commit at a temporary ref under `refs/pooltime/home-check/<tag>/`, dropped again.
+fn tree_now(top: &Path, tag: &str) -> Result<String> {
+    let name = format!("refs/pooltime/home-check/{tag}/{}", utc_stamp());
+    match snapshot_ref(top, top, &name, "pooltime: home check", &[])? {
+        Some((r, c)) => {
+            let t = tree_of(top, &c);
+            let _ = run(top, &["update-ref", "-d", &r, &c]);
+            t
+        }
+        None => tree_of(top, "HEAD"),
+    }
+}
+
+/// One return home or its undo at a time: an abort waits for an apply still running.
+static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn home_lock() -> std::sync::MutexGuard<'static, ()> {
+    HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The tree the index of `top` holds, written from a copy (the index itself untouched).
+fn index_tree(top: &Path) -> Result<String> {
+    let tmp = tempfile::tempdir().context("a temporary index")?;
+    let copy = tmp.path().join("index");
+    if let Some(real) = out(
+        top,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    ) {
+        let _ = std::fs::copy(real, &copy);
+    }
+    let o = crate::fleet::git::command()
+        .arg("-C")
+        .arg(top)
+        .arg("write-tree")
+        .env("GIT_INDEX_FILE", &copy)
+        .env("LC_ALL", "C")
+        .output()
+        .context("running git write-tree")?;
+    if !o.status.success() {
+        bail!("the index can't be read: {}", git_message(&o.stderr));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_owned())
+}
+
+/// Keep the checkout `top` as a session leaves it, for a move back: its work tree in a commit
+/// at `refs/pooltime/home/<session>` (replacing an older one; HEAD itself when clean) and its
+/// index's tree. Its files and index are not touched.
+pub fn home_snapshot(top: &Path, session_id: &str) -> Result<(String, String)> {
+    if !valid_job_id(session_id) {
+        bail!("not a session id");
+    }
+    let name = format!("refs/pooltime/home/{session_id}");
+    if let Some(old) = out(top, &["rev-parse", "--verify", "--quiet", &name]) {
+        run(top, &["update-ref", "-d", &name, &old])?;
+    }
+    let msg = format!("pooltime: the checkout session {session_id} left");
+    let kept = match snapshot_ref(top, top, &name, &msg, &[])? {
+        Some((_, c)) => c,
+        None => run(top, &["rev-parse", "--verify", "HEAD^{commit}"])?,
+    };
+    Ok((kept, index_tree(top)?))
+}
+
+/// The paths the tree of `to` has and that of `from` lacks (or has as another kind).
+fn added_paths(top: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    let list = run(
+        top,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--diff-filter=AT",
+            from,
+            to,
+        ],
+    )?;
+    Ok(list
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Whether anything is on disk at `rel` (or at a folder above it that isn't a folder) in `top`.
+fn in_the_way(top: &Path, rel: &str) -> bool {
+    let path = Path::new(rel);
+    if std::fs::symlink_metadata(top.join(path)).is_ok() {
+        return true;
+    }
+    path.ancestors()
+        .skip(1)
+        .filter(|a| !a.as_os_str().is_empty())
+        .any(|a| std::fs::symlink_metadata(top.join(a)).is_ok_and(|m| !m.is_dir()))
+}
+
+/// Put the checkout `top` back to the kept tree after an apply that failed part way: its files
+/// as kept (they were exactly that a moment ago), the ones the session added gone, every
+/// change unstaged.
+fn back_to_kept(top: &Path, kept: &str, added: &[String]) {
+    let _ = run(top, &["read-tree", kept]);
+    let _ = run(top, &["checkout-index", "-a", "-f", "-u"]);
+    for p in added {
+        let at = top.join(p);
+        if std::fs::symlink_metadata(&at).is_ok_and(|m| !m.is_dir()) {
+            let _ = std::fs::remove_file(&at);
+        }
+    }
+    let _ = run(top, &["reset", "-q"]);
+}
+
+/// What a return home changed in the checkout, to undo it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeApplied {
+    /// The commit whose tree the work tree had (the kept one) and the one it has now.
+    pub from: String,
+    pub to: String,
+    /// The branch (or the detached HEAD) went from `old_head` to `new_head`.
+    pub old_head: String,
+    pub new_head: String,
+}
+
+fn tree_of(dir: &Path, commit: &str) -> Result<String> {
+    run(
+        dir,
+        &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+    )
+}
+
+fn common_dir(dir: &Path) -> Option<PathBuf> {
+    out(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .and_then(|p| Path::new(&p).canonicalize().ok())
+}
+
+/// Why the session can't return to its `home` checkout with the incoming `state` (`None`: it
+/// can). It can when the checkout is still a checkout of `repo` on the same HEAD and branch, its
+/// work tree (tracked and untracked, not-ignored files) is exactly what was kept when it left,
+/// nothing is in progress there, and the incoming code is on that branch (or one with its
+/// upstream, a `-moved-<n>` copy) at its HEAD or ahead of it. Nothing in the checkout changes.
+pub fn home_misfit(
+    repo: &Path,
+    home: &Home,
+    state: &CodeState,
+    session_id: &str,
+) -> Result<Option<String>> {
+    let top = &home.top;
+    if !top.join(".git").exists() {
+        return Ok(Some("its old folder is gone".into()));
+    }
+    if common_dir(top).is_none() || common_dir(top) != common_dir(repo) {
+        return Ok(Some("its old folder is another repo now".into()));
+    }
+    if let Some(why) = refuse_reason(top) {
+        return Ok(Some(why));
+    }
+    if out(top, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).as_deref()
+        != Some(home.head.as_str())
+    {
+        return Ok(Some("its old checkout has moved to another commit".into()));
+    }
+    let branch = out(top, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    if branch != home.branch {
+        return Ok(Some("its old checkout is on another branch".into()));
+    }
+    let same_line = state.branch == home.branch
+        || (home.branch.is_some() && state.upstream.is_some() && state.upstream == home.upstream);
+    if !same_line {
+        return Ok(Some("the session is on another branch now".into()));
+    }
+    // Before the bundle is fetched its new commits are not here yet: [`apply_home`] checks
+    // again after fetching.
+    let known = out(repo, &["cat-file", "-t", &state.head]).as_deref() == Some("commit");
+    if known && state.head != home.head && !ancestor(repo, &home.head, &state.head) {
+        return Ok(Some("the session's branch went another way".into()));
+    }
+    if tree_now(top, session_id)? != tree_of(top, &home.kept)? {
+        return Ok(Some("its old checkout has changed since it left".into()));
+    }
+    let staged = match &home.index_tree {
+        Some(t) => t.clone(),
+        None => tree_of(top, "HEAD")?,
+    };
+    if index_tree(top)? != staged {
+        return Ok(Some(
+            "what is staged in its old checkout changed since it left".into(),
+        ));
+    }
+    Ok(None)
+}
+
+/// Return the session to its `home` checkout (checked by [`home_misfit`]): fetch the bundle
+/// (refs under `refs/pooltime/incoming/<name>/`), take the work tree from the kept tree to the
+/// incoming one, move the branch (or detached HEAD) to the incoming HEAD, and leave every
+/// change unstaged. The work tree step refuses before writing anything when a file is in the
+/// way; any failure puts the checkout back as it was. `Ok(None)`: the incoming branch did not
+/// come from the checkout's HEAD after all, a file it adds is there already, or `go_on` (asked
+/// once no undo can run) said stop; nothing in the checkout changed.
+pub fn apply_home(
+    repo: &Path,
+    bundle: &Path,
+    state: &CodeState,
+    home: &Home,
+    name: &str,
+    go_on: &dyn Fn() -> bool,
+) -> Result<Option<HomeApplied>> {
+    if !valid_id(name) {
+        bail!("not a move name");
+    }
+    fetch_bundle(repo, bundle, state, name)?;
+    if state.head != home.head && !ancestor(repo, &home.head, &state.head) {
+        return Ok(None);
+    }
+    let top = &home.top;
+    let applied = planned_home(state, home);
+    let to = applied.to.clone();
+    let _one = home_lock();
+    // An abort that came meanwhile wins: nothing here changes.
+    if !go_on() {
+        return Ok(None);
+    }
+    // A file the session adds that is there already (ignored here, say) is someone's: git's
+    // two-tree read would overwrite it without asking. Then the session gets a new worktree.
+    let added = added_paths(top, &home.kept, &to)?;
+    if added.iter().any(|p| in_the_way(top, p)) {
+        return Ok(None);
+    }
+    // The index first holds the kept tree, which is the work tree now: the two-tree read then
+    // takes the work tree to the incoming tree (deletions included).
+    run(top, &["read-tree", &home.kept])?;
+    // A tree read keeps no stat data: refreshed, unchanged files count as up to date.
+    let _ = run(top, &["update-index", "-q", "--refresh"]);
+    if let Err(e) = run(top, &["read-tree", "-m", "-u", &home.kept, &to]) {
+        back_to_kept(top, &home.kept, &added);
+        return Err(e.context("putting the session's code back in its old checkout"));
+    }
+    // Still on the branch it was checked on (nobody switched it meanwhile).
+    let branch = out(top, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let moved = if branch == home.branch {
+        move_head(top, home.branch.as_deref(), &state.head, &home.head)
+    } else {
+        Err(anyhow::anyhow!(
+            "its old checkout switched branches meanwhile"
+        ))
+    };
+    if let Err(e) = moved {
+        back_to_kept(top, &home.kept, &added);
+        return Err(e);
+    }
+    run(top, &["reset", "-q"])?;
+    Ok(Some(applied))
+}
+
+/// What [`apply_home`] will change, kept before it runs so a cut-off apply can be undone.
+pub fn planned_home(state: &CodeState, home: &Home) -> HomeApplied {
+    HomeApplied {
+        from: home.kept.clone(),
+        to: state.wip.clone().unwrap_or_else(|| state.head.clone()),
+        old_head: home.head.clone(),
+        new_head: state.head.clone(),
+    }
+}
+
+/// Move `branch` (else the detached HEAD) of the checkout `top` from `old` to `new`.
+fn move_head(top: &Path, branch: Option<&str>, new: &str, old: &str) -> Result<()> {
+    if new == old {
+        return Ok(());
+    }
+    match branch {
+        Some(b) => run(top, &["update-ref", &format!("refs/heads/{b}"), new, old]),
+        None => run(top, &["update-ref", "--no-deref", "HEAD", new, old]),
+    }
+    .map(|_| ())
+}
+
+/// Undo [`apply_home`] in the checkout `top` (best effort), also one cut off part way: HEAD
+/// back, the work tree back to the kept tree, every change unstaged. Only while the work tree is
+/// still the incoming one (the session never started there): otherwise it is left alone, and
+/// the reason returned.
+pub fn undo_home(top: &Path, branch: Option<&str>, a: &HomeApplied) -> Option<String> {
+    let _one = home_lock();
+    let at = out(top, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+    if at.as_deref() != Some(a.new_head.as_str()) && at.as_deref() != Some(a.old_head.as_str()) {
+        return Some("the checkout moved on since; left as it is".into());
+    }
+    // Cut off before its files changed: nothing to put back.
+    if at.as_deref() == Some(a.old_head.as_str())
+        && tree_now(top, "undo")
+            .ok()
+            .is_some_and(|t| tree_of(top, &a.from).ok() == Some(t))
+    {
+        return None;
+    }
+    if run(top, &["read-tree", &a.to]).is_err() {
+        let _ = run(top, &["reset", "-q"]);
+        return Some("the checkout's index could not be read; left as it is".into());
+    }
+    let _ = run(top, &["update-index", "-q", "--refresh"]);
+    // Before the session starts only the move writes there: its schedules file. That goes back
+    // to the incoming copy; a change anywhere else is someone's, and stays.
+    let dirty = out(top, &["diff", "--name-only", "-z"]).unwrap_or_default();
+    let dirty: Vec<&str> = dirty.split('\0').filter(|p| !p.is_empty()).collect();
+    if dirty.iter().any(|p| *p != SCHEDULES) {
+        let _ = run(top, &["reset", "-q"]);
+        return Some("the checkout's files changed since; left as they are".into());
+    }
+    if !dirty.is_empty() {
+        let mut args = vec!["checkout-index", "-f", "-u", "--"];
+        args.extend(dirty.iter().copied());
+        let _ = run(top, &args);
+    }
+    if run(top, &["read-tree", "-m", "-u", &a.to, &a.from]).is_err() {
+        let _ = run(top, &["reset", "-q"]);
+        return Some("the checkout's files changed since; left as they are".into());
+    }
+    let res = if at.as_deref() == Some(a.new_head.as_str()) {
+        move_head(top, branch, &a.old_head, &a.new_head)
+    } else {
+        Ok(())
+    };
+    let _ = run(top, &["reset", "-q"]);
+    res.err().map(|e| format!("{e:#}"))
+}
+
+/// Where Claude Code keeps a folder's durable schedules, relative to it.
+const SCHEDULES: &str = ".claude/scheduled_tasks.json";
 
 /// Keep the source's moved work in `refs/pooltime/moved/<session>/<UTC time>` (the WIP commit,
 /// else HEAD), dropping the move's `refs/pooltime/moving/` ref. Returns the kept ref; a second
@@ -1183,6 +1539,177 @@ mod tests {
             "{err}"
         );
         assert!(!lone.join(".claude/worktrees/x").exists());
+    }
+
+    /// The session leaves `w.src` (its main checkout, on `main`, with a changed file and an
+    /// untracked one) for a target where `main` is checked out, so it works on `main-moved-1`
+    /// there: one commit and new uncommitted work. Returns (home, state coming back, bundle).
+    fn left_and_coming_back(w: &World) -> (Home, CodeState, PathBuf) {
+        write(&w.src, "a.txt", "left\n");
+        write(&w.src, "notes/new.txt", "untracked\n");
+        let st1 = capture(&w.src, &w.src, "mv-1", SID).unwrap();
+        let b1 = w.root.join("one.bundle");
+        bundle(&st1, &b1).unwrap();
+        keep_source(&w.src, &st1, SID).unwrap();
+        let (kept, index_tree) = home_snapshot(&w.src, SID).unwrap();
+        let home = Home {
+            top: w.src.clone(),
+            branch: st1.branch.clone(),
+            upstream: st1.upstream.clone(),
+            head: st1.head.clone(),
+            kept,
+            index_tree: Some(index_tree),
+        };
+        let target = w.target("dst");
+        let wt = apply(&target, &b1, &st1, &target.join(".claude/worktrees"), "m1").unwrap();
+        assert_eq!(
+            git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+            "main-moved-1"
+        );
+        // Work on the target: a commit, then uncommitted changes.
+        write(&wt, "c.txt", "committed there\n");
+        git(&wt, &["add", "c.txt"]);
+        git(&wt, &["commit", "-qm", "there"]);
+        write(&wt, "a.txt", "changed there\n");
+        std::fs::remove_file(wt.join("notes/new.txt")).unwrap();
+        write(&wt, "d.txt", "new there\n");
+        let st2 = capture(&wt, &wt, "mv-2", SID).unwrap();
+        let b2 = w.root.join("two.bundle");
+        bundle(&st2, &b2).unwrap();
+        (home, st2, b2)
+    }
+
+    #[test]
+    fn a_session_returns_to_its_unchanged_home_checkout() {
+        let w = World::new();
+        let (home, st2, b2) = left_and_coming_back(&w);
+        assert_eq!(home_misfit(&w.src, &home, &st2, SID).unwrap(), None);
+        // The check leaves no ref behind.
+        assert_eq!(
+            git(&w.src, &["for-each-ref", "refs/pooltime/home-check/"]),
+            ""
+        );
+        let a = apply_home(&w.src, &b2, &st2, &home, "back-1", &|| true)
+            .unwrap()
+            .unwrap();
+        let read = |rel: &str| std::fs::read_to_string(w.src.join(rel)).ok();
+        assert_eq!(git(&w.src, &["symbolic-ref", "--short", "HEAD"]), "main");
+        assert_eq!(
+            git(&w.src, &["rev-parse", "HEAD"]),
+            st2.head,
+            "main fast-forwarded"
+        );
+        assert_eq!(read("c.txt").as_deref(), Some("committed there\n"));
+        assert_eq!(read("a.txt").as_deref(), Some("changed there\n"));
+        assert_eq!(read("d.txt").as_deref(), Some("new there\n"));
+        assert_eq!(read("notes/new.txt"), None, "deleted there, deleted here");
+        assert_eq!(
+            git(&w.src, &["diff", "--cached", "--name-only"]),
+            "",
+            "all unstaged"
+        );
+        // Undone (an abort before the session starts): as it was left.
+        assert_eq!(undo_home(&w.src, Some("main"), &a), None);
+        assert_eq!(git(&w.src, &["rev-parse", "HEAD"]), home.head);
+        assert_eq!(read("a.txt").as_deref(), Some("left\n"));
+        assert_eq!(read("notes/new.txt").as_deref(), Some("untracked\n"));
+        assert_eq!(read("d.txt"), None);
+        assert_eq!(read("c.txt"), None);
+        assert_eq!(git(&w.src, &["diff", "--cached", "--name-only"]), "");
+    }
+
+    #[test]
+    fn a_changed_home_checkout_is_not_returned_to() {
+        let w = World::new();
+        let (home, st2, _b2) = left_and_coming_back(&w);
+        // The owner edits a file after the session left.
+        write(&w.src, "a.txt", "the owner's edit\n");
+        assert!(home_misfit(&w.src, &home, &st2, SID).unwrap().is_some());
+        write(&w.src, "a.txt", "left\n");
+        assert_eq!(home_misfit(&w.src, &home, &st2, SID).unwrap(), None);
+        // ... or adds an untracked file.
+        write(&w.src, "owner.txt", "mine\n");
+        assert!(home_misfit(&w.src, &home, &st2, SID).unwrap().is_some());
+        std::fs::remove_file(w.src.join("owner.txt")).unwrap();
+        // ... or commits.
+        git(&w.src, &["commit", "-qam", "owner"]);
+        assert!(home_misfit(&w.src, &home, &st2, SID).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_file_the_session_adds_that_is_ignored_at_home_is_never_overwritten() {
+        let w = World::new();
+        let (home, st2, b2) = left_and_coming_back(&w);
+        // `d.txt` is new in the session's work; at home the owner has one, ignored there.
+        write(&w.src, ".git/info/exclude", "d.txt\n");
+        write(&w.src, "d.txt", "the owner's own\n");
+        assert_eq!(
+            home_misfit(&w.src, &home, &st2, SID).unwrap(),
+            None,
+            "ignored: unseen"
+        );
+        let got = apply_home(&w.src, &b2, &st2, &home, "back-2", &|| true).unwrap();
+        assert_eq!(got, None);
+        assert_eq!(
+            std::fs::read_to_string(w.src.join("d.txt")).unwrap(),
+            "the owner's own\n"
+        );
+        assert_eq!(
+            git(&w.src, &["rev-parse", "HEAD"]),
+            home.head,
+            "nothing changed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(w.src.join("a.txt")).unwrap(),
+            "left\n"
+        );
+    }
+
+    #[test]
+    fn a_staged_change_at_home_or_an_abort_keeps_the_session_away() {
+        let w = World::new();
+        let (home, st2, b2) = left_and_coming_back(&w);
+        // The owner stages a version of a.txt, then puts the file back as it was left.
+        write(&w.src, "a.txt", "staged by the owner\n");
+        git(&w.src, &["add", "a.txt"]);
+        write(&w.src, "a.txt", "left\n");
+        assert!(home_misfit(&w.src, &home, &st2, SID).unwrap().is_some());
+        git(&w.src, &["reset", "-q", "a.txt"]);
+        assert_eq!(home_misfit(&w.src, &home, &st2, SID).unwrap(), None);
+        // An abort that came first: nothing changes.
+        assert_eq!(
+            apply_home(&w.src, &b2, &st2, &home, "back-3", &|| false).unwrap(),
+            None
+        );
+        assert_eq!(git(&w.src, &["rev-parse", "HEAD"]), home.head);
+        assert_eq!(
+            std::fs::read_to_string(w.src.join("a.txt")).unwrap(),
+            "left\n"
+        );
+        // Undoing an apply that never ran changes nothing either.
+        let planned = planned_home(&st2, &home);
+        assert_eq!(undo_home(&w.src, Some("main"), &planned), None);
+        assert_eq!(
+            std::fs::read_to_string(w.src.join("a.txt")).unwrap(),
+            "left\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(w.src.join("notes/new.txt")).unwrap(),
+            "untracked\n"
+        );
+    }
+
+    #[test]
+    fn a_session_on_another_line_does_not_return_home() {
+        let w = World::new();
+        let (home, mut st2, _b2) = left_and_coming_back(&w);
+        st2.branch = Some("other".into());
+        st2.upstream = Some("origin/other".into());
+        assert!(home_misfit(&w.src, &home, &st2, SID).unwrap().is_some());
+        let mut gone = home.clone();
+        gone.top = w.root.join("nowhere");
+        let st3 = capture(&w.src, &w.src, "mv-9", SID).unwrap();
+        assert!(home_misfit(&w.src, &gone, &st3, SID).unwrap().is_some());
     }
 
     #[test]

@@ -1233,6 +1233,17 @@ impl PeerManager {
         stopped.len()
     }
 
+    /// End a [`PeerManager::release_session`] hold early: the session moved away from here, so
+    /// a stand-in for it on its new machine is wanted at once.
+    pub async fn unhold(&self, session_id: &str) {
+        self.shared
+            .registry
+            .lock()
+            .await
+            .held_off
+            .remove(session_id);
+    }
+
     /// Pids of the running stand-ins.
     pub fn standin_pids(&self) -> HashSet<u32> {
         self.shared
@@ -2390,6 +2401,27 @@ mod tests {
                 .await,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn an_unheld_session_gets_its_standin_back_at_once() {
+        // A session moved here holds its stand-in off; when it moves away again before the
+        // hold ends, the machine must stand in for it on its new machine straight away.
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let t0 = Instant::now();
+        let snapshot = [peer("default", "laptop", "aaaa1111", 1)];
+        m.apply("r1", &snapshot, t0).await.unwrap();
+        m.release_session("aaaa1111", Duration::from_secs(600), Duration::from_secs(5))
+            .await;
+        assert_eq!(m.standins().await.len(), 0);
+        m.unhold("aaaa1111").await;
+        m.apply("r2", &snapshot, t0 + Duration::from_secs(1))
+            .await
+            .unwrap();
+        m.tick(t0 + Duration::from_secs(2)).await;
+        assert_eq!(m.standins().await.len(), 1);
     }
 
     #[tokio::test]

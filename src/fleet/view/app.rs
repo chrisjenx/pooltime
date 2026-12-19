@@ -2390,6 +2390,9 @@ impl App {
     /// Why `machine` (named with `@machine`) can't take a session in `repo`: it is listed and
     /// has no clone of it. Said before Enter, and Enter keeps the prompt.
     fn lacks_repo(&self, machine: Option<&str>, repo: &str) -> Option<String> {
+        if repo == super::model::FOLDER && !self.server_folders() {
+            return Some("the fleet server is too old for no-project sessions: update it".into());
+        }
         let m = self
             .snap
             .machines
@@ -2397,6 +2400,12 @@ impl App {
             .find(|m| Some(m.name.as_str()) == machine)?;
         if super::model::machine_has_repo(m, repo) {
             return None;
+        }
+        if repo == super::model::FOLDER {
+            return Some(format!(
+                "{} can't start a session without a project (its pooltime is older)",
+                m.name
+            ));
         }
         let short = repo.rsplit_once('/').map_or(repo, |(_, r)| r);
         if super::model::can_clone(m) {
@@ -2562,6 +2571,15 @@ impl App {
                 ..Default::default()
             })
             .collect()
+    }
+
+    /// The fleet server starts sessions with no project: an older one would ignore the request's
+    /// `folder` and fail to place it.
+    pub fn server_folders(&self) -> bool {
+        self.snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::HOME_FOLDER)
     }
 
     /// The fleet server moves sessions: an older one doesn't, and ctrl+g is hidden.
@@ -4409,6 +4427,51 @@ mod tests {
         let st = a.status_now(now).unwrap();
         assert!(st.error && st.text.contains("app, web"), "{}", st.text);
         assert_eq!(a.input.text, "do it");
+    }
+
+    #[test]
+    fn a_named_machine_with_no_repo_starts_in_a_new_folder() {
+        let (mut a, now) = (app(), Instant::now());
+        let names: Vec<String> = a.snap.machines.iter().map(|m| m.name.clone()).collect();
+        let m = names[1].clone();
+        a.snap.machines[1].repos.push(Repo {
+            name: "web".into(),
+            path: String::new(),
+            project: None,
+        });
+        // A server too old for folders: said before anything else.
+        type_text(&mut a, &format!("@{m} @home sketch"), now);
+        assert_eq!(a.handle_key(key(KeyCode::Enter), now), Action::None);
+        let st = a.status_now(now).unwrap();
+        assert_eq!(
+            st.text,
+            "the fleet server is too old for no-project sessions: update it"
+        );
+        a.snap
+            .server_capabilities
+            .push(crate::fleet::proto::server_capability::HOME_FOLDER.into());
+        // A machine too old to make folders: Enter keeps the prompt and says why.
+        assert_eq!(a.handle_key(key(KeyCode::Enter), now), Action::None);
+        let st = a.status_now(now).unwrap();
+        assert!(st.text.contains("without a project"), "{}", st.text);
+        a.input.clear();
+        a.snap.machines[1]
+            .capabilities
+            .push(crate::fleet::proto::capability::HOME_FOLDER.into());
+        type_text(&mut a, &format!("@{m} sketch an idea"), now);
+        match a.handle_key(key(KeyCode::Enter), now) {
+            Action::Dispatch {
+                repo,
+                machine,
+                prompt,
+                ..
+            } => {
+                assert_eq!(repo, super::super::model::FOLDER);
+                assert_eq!(machine.as_deref(), Some(m.as_str()));
+                assert_eq!(prompt, "sketch an idea");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

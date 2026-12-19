@@ -276,6 +276,25 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     ensure_mode(dir, 0o700)
 }
 
+/// This process's binary, canonical. On Linux, once the binary has been replaced on disk (a
+/// self-update, `brew upgrade`), the kernel names it `<path> (deleted)`: that suffix is dropped so
+/// the path names the new binary at the same place.
+pub fn current_bin() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    match exe.canonicalize() {
+        Ok(p) => Ok(p),
+        Err(e) => match strip_deleted(&exe) {
+            Some(p) => p.canonicalize(),
+            None => Err(e),
+        },
+    }
+}
+
+/// `exe` without the ` (deleted)` Linux appends to a replaced binary's path.
+fn strip_deleted(exe: &Path) -> Option<PathBuf> {
+    exe.to_str()?.strip_suffix(" (deleted)").map(PathBuf::from)
+}
+
 /// This process's real user id.
 pub fn uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
@@ -304,6 +323,20 @@ pub fn ensure_private_dir(dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_replaced_binary_is_named_by_its_path_without_the_deleted_suffix() {
+        assert_eq!(
+            super::strip_deleted(std::path::Path::new(
+                "/home/u/.local/bin/pooltime (deleted)"
+            )),
+            Some(std::path::PathBuf::from("/home/u/.local/bin/pooltime"))
+        );
+        assert_eq!(
+            super::strip_deleted(std::path::Path::new("/home/u/.local/bin/pooltime")),
+            None
+        );
+    }
+
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
