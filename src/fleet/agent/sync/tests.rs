@@ -442,6 +442,50 @@ fn skills_sync_file_by_file_with_the_exec_bit_and_plugin_marketplaces_are_publis
 }
 
 #[test]
+fn closing_claude_codes_diff_panel_on_one_machine_keeps_it_closed_on_the_others() {
+    // Claude Code opens its diff panel by itself (in a terminal 144 columns wide or more) until
+    // the person closes it; it keeps that choice in the diff mod's own store file.
+    let f = fx();
+    let c0 = f.homes[0].join(".claude-personal");
+    let c1 = f.homes[1].join(".claude-personal");
+    let diff = "plugins/store/cc-plugin-diff_builtin-3903e77c01b1.json";
+    let other = "plugins/store/cc-plugin-agents-md_builtin-b049b47b3618.json";
+    write(&c0.join(diff), "{\n  \"open\": false\n}");
+    write(&c0.join(other), r#"{"usage-rows-queued":"laptop only"}"#);
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert_eq!(json(&c1.join(diff)), serde_json::json!({"open": false}));
+    // Other mods' stores hold this machine's own state.
+    assert!(!c1.join(other).exists());
+    assert!(!server_text(&f).contains("laptop only"));
+
+    // Opened again with `/diff` on the mini: the laptop follows.
+    write(&c1.join(diff), "{\n  \"open\": true\n}");
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    assert_eq!(json(&c0.join(diff)), serde_json::json!({"open": true}));
+}
+
+#[test]
+fn only_the_diff_mods_own_store_counts_as_its_store() {
+    assert!(diff_store(
+        "plugins/store/cc-plugin-diff_builtin-3903e77c01b1.json"
+    ));
+    for rel in [
+        "plugins/store/cc-plugin-diff_builtin-.json",
+        "plugins/store/cc-plugin-diff_builtin-abc.json.tmp",
+        "plugins/store/cc-plugin-diff_builtin-a/b.json",
+        "plugins/store/cc-plugin-diff_builtin-...json",
+        "plugins/store/cc-plugin-agents-md_builtin-b049b47b3618.json",
+        "plugins/cc-plugin-diff_builtin-3903e77c01b1.json",
+        "plugins/storex/cc-plugin-diff_builtin-3903e77c01b1.json",
+    ] {
+        assert!(!diff_store(rel), "{rel}");
+    }
+}
+
+#[test]
 fn secrets_are_written_as_env_and_removed_when_the_server_drops_them() {
     let f = fx();
     let s = settings(&f, 1);
