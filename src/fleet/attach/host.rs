@@ -190,12 +190,15 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
         plain_term(&start.term),
     );
     let size = pty::winsize(start.cols, start.rows);
-    let (master, child) = tokio::task::spawn_blocking(move || {
+    // Every descriptor is made before the child is spawned: nothing after it can fail and
+    // leave it running unguarded.
+    let (master, reader, writer, child) = tokio::task::spawn_blocking(move || {
         let (master, slave) = pty::open_pty(Some(size))?;
+        let (reader, writer) = (master.try_clone()?, master.try_clone()?);
         let child = pty::spawn_in_pty(&mut cmd, slave)?;
         // `cmd` holds the slave as stdio: release it so the master sees the child's end.
         drop(cmd);
-        std::io::Result::Ok((master, child))
+        std::io::Result::Ok((master, reader, writer, child))
     })
     .await
     .context("starting claude attach")?
@@ -213,7 +216,6 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
         });
     }
     let (out_tx, output) = mpsc::channel::<Vec<u8>>(16);
-    let reader = master.try_clone().context("starting claude attach")?;
     std::thread::spawn(move || {
         let mut f = std::fs::File::from(reader);
         let mut buf = vec![0u8; CHUNK];
@@ -225,7 +227,6 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
         }
     });
     let (input, mut in_rx) = mpsc::channel::<Bytes>(64);
-    let writer = master.try_clone().context("starting claude attach")?;
     std::thread::spawn(move || {
         let mut f = std::fs::File::from(writer);
         while let Some(b) = in_rx.blocking_recv() {
@@ -304,7 +305,8 @@ where
         tokio::time::timeout(DRAIN, drain).await.is_err()
     };
     if stuck {
-        // Something it started still holds the PTY: end the rest of its group.
+        // Something it started still holds the PTY: end the rest of its group. (One that left
+        // the group with its own setsid is out of reach; its reader thread ends when it does.)
         // SAFETY: plain kill of the group the child led (it lives on in its other members).
         unsafe { libc::kill(-s.child.pid, libc::SIGKILL) };
     }
