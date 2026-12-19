@@ -380,6 +380,10 @@ enabled = true                    # false: take no uploads (the app offers no Fi
 [attach]                          # see "Opening a session"
 enabled = true                    # false: not offered here; views then use ssh if the machine has a target
 
+[actions]                         # see "Fetching files from another machine"
+fetch = true                      # false: other machines' sessions can't fetch files from here
+fetch_roots = []                  # folders (~ allowed) served besides the repos and repo roots
+
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
 max_gb = 20
@@ -3017,7 +3021,8 @@ including ones that run without prompts. See the trust note below.
 
 The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
 `.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
-machine token through the same `headersHelper` as the other fleet entries. It has four tools:
+machine token through the same `headersHelper` as the other fleet entries. It has these four
+tools, plus `fleet_fetch` and `fleet_action_status` (below):
 
 - `fleet_machines`: the online machines that serve the profile, with role, load and whether each
   accepts `fleet_start`.
@@ -3040,6 +3045,65 @@ removing a helper once its pull request is merged.
 The entry is left out when the fleet server is pinned (Claude Code needs a publicly trusted URL
 for MCP, as for the broker). An entry of yours under the same name, or one you edited, stays
 yours (as for the pool's entry).
+
+### Fetching files from another machine: `fleet_fetch`
+
+A session can copy a file from another fleet machine into its own folder, for example a log, a
+build artifact or a report that only exists on a mini. The `pooltime-fleet` MCP server has two
+tools for this:
+
+- `fleet_fetch { machine, path, to }`: copies the file at `path` (absolute) on `machine` into
+  `to`, a folder of the calling session. The answer is
+  `Fetched <path> from <machine> to <where it landed>.` or the reason it was refused. If the
+  copy is not done after 45 seconds, the answer is `in progress (<id>): call fleet_action_status
+  with this id`.
+- `fleet_action_status { id }`: the same answer for that id: fetched, failed with the reason, or
+  still in progress. Only the machine that asked sees its actions, and the server keeps them for an
+  hour (they are not kept across a restart of the fleet server).
+
+How it travels: the machine that has the file checks it and uploads it to the fleet server, and
+the asking machine's agent downloads it from there. The server keeps the file only until it is
+fetched; when the fetch fails, or at the latest an hour after the upload, it deletes it. It logs the action, the
+machines, the path and the outcome, never the content.
+
+**What is served.** On the machine that has the file, only:
+
+- its repos and its `repo_roots` folders, and
+- the folders in `[actions] fetch_roots` in its `agent.toml`.
+
+**What never is**, whatever the roots say: credentials and secrets (keys, certificates, `.env`
+files, cloud credential files, shell histories, a repo's `.git/config`, and the rest of the list
+the file browser keeps out), the private hidden folders of home (`~/.ssh`, `~/.aws`, `~/.config`,
+`~/.pooltime`, `~/.codex`, …), every `~/.claude*` profile, and any `.claude` folder inside a repo
+or worktree (a worktree under `.claude/worktrees/<name>/` is a repo like any other, but its own
+`.claude/` folders, with their settings, commands and hooks, are never served). A file over
+25 MiB is refused `too big:`. Anything outside the served folders is refused with a message that
+starts `not shared:` and names the reason. There are no approvals yet: a path that is not served
+can't be fetched.
+
+**Where files land.** In `<to>/.pooltime-fetched/<name>`, where `<name>` is the file's base name
+with any leading dot removed. An existing file is never replaced: a second `report.pdf` becomes
+`report (2).pdf`. `to` must be a folder inside one of the asking session's places (its repo or
+worktree, a repo root, or its job folder) and never inside `.git`, a `.claude` folder (a
+worktree's own `.claude/` folders included) or a credentials folder. Fetched files are yours:
+nothing sweeps `.pooltime-fetched/`, so delete them when you are done, or add the folder to
+`.gitignore`.
+
+**Limits.** One machine may have at most 4 fetches running at once; a fifth is refused with
+`too many fetches running from this machine (4); wait for one to finish`. A fetch needs both
+agents to be new enough (the machine with the file lists `actions.fetch`, the asking one
+`actions.receive`); the tool says which one is not.
+
+**Settings** (`agent.toml`, on the machine that has the file):
+
+```toml
+[actions]
+fetch = true                       # default; false: serve no fetches at all
+fetch_roots = ["~/Documents/shared"]   # served besides the repos and repo roots
+```
+
+Restart the agent after changing them. A root that is not absolute (or `~/…` with no home known)
+is ignored.
 
 ### Peers: trust and limits
 

@@ -556,7 +556,7 @@ async fn fleet_fetch(state: &Shared, caller: &str, profile: &str, args: &Value) 
     }
     if state.uploads.is_none() {
         return tool_error(
-            "this fleet server takes no uploads, so it can't fetch files (update pooltime on it)",
+            "this fleet server takes no uploads (its uploads folder can't be set up; see its log), so it can't fetch files",
         );
     }
     let actions = &state.actions;
