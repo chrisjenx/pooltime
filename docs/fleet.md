@@ -1819,7 +1819,7 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
 | A repo's local-scope MCP servers (`claude mcp add` in the repo) | `projects[<repo>].mcpServers` and `disabledMcpServers` in the profile's `.claude.json`, under the main checkout of the same repo on each machine wherever it is cloned; nothing else in that file is read or written |
 | Repo trust | `projects[<repo>].hasTrustDialogAccepted` of the same repo on each machine: a repo you trusted on one machine is trusted on the others |
 | Project memory | `projects/<project>/memory/` of the same repo on each machine, wherever it is cloned |
-| Each repo's `.claude/settings.local.json` and `CLAUDE.local.md` | the same files in the same repo; `permissions` in `settings.local.json` stays on each machine (approved commands often hold a typed-in token) unless `[share] repo_permissions = true` |
+| Each repo's `.claude/settings.local.json` and `CLAUDE.local.md` | the same files in the same repo; `permissions` in `settings.local.json` stays on each machine (approved commands often hold a typed-in token) unless `[share] repo_permissions = true`, and pooltime's own `statusLine` there (`pooltime statusline --project`) always does: each machine puts its own in |
 | The status line inside pooltime's | the command the pooltime status line runs before its own part, so every machine shows the same line |
 | Scripts the status line or a hook runs | the same files in the config dir: a file at its top with a script extension (`statusline-command.sh`, `notify.sh`, `.py`, `.js`…) or under `scripts/` or `bin/`, named by the `statusLine` command, its inner one or a hook command; the executable bit kept |
 | Plugins | enabled plugins this machine lacks are installed, for the user or for a repo; a marketplace it doesn't know is added first |
@@ -1881,7 +1881,11 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   pooltime snapshot, `~/.pooltime/run/profiles/<profile>.json`) syncs too, home paths swapped: a
   machine with a snapshot gets it there (nothing else in the snapshot changes), one without gets
   `~/.pooltime/fleet/statusline-prior-<profile>.json`, which the wrapper runs when the snapshot has
-  none. Scripts it, the `statusLine` or a hook names inside the config dir sync with it, through the
+  none. A repo whose tracked settings set a status line of its own gets the pool line added through
+  its `.claude/settings.local.json` on every machine (see
+  [Repos with their own status line](profiles.md#repos-with-their-own-status-line)): the agent
+  keeps it in step for the profile's and its own repos every minute, and before a session starts in
+  a repo (one just cloned too). Scripts it, the `statusLine` or a hook names inside the config dir sync with it, through the
   same credential check as every file (a script that seems to hold one stays put, and the machines
   screen says "hook points at a script that couldn't sync"). Once synced, a script keeps syncing
   while it exists; deleting it deletes it everywhere.

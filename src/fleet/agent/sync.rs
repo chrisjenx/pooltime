@@ -1237,6 +1237,25 @@ impl Engine {
             if let Some(sl) = v.get_mut("statusLine") {
                 portable_statusline(sl, &self.ctx.profile);
             }
+        } else if v
+            .get("statusLine")
+            .is_some_and(crate::claude_code::statusline::is_project_wrapper)
+        {
+            // A repo's pooltime status line names this machine's pooltime and is put there by
+            // each machine itself: it never leaves. The agreed copy's own line (never ours)
+            // stands in, so a line of the owner's elsewhere isn't taken for deleted.
+            remove_key(&mut v, "statusLine");
+            let agreed = self
+                .state
+                .files
+                .get(bundle)
+                .filter(|a| !a.deleted)
+                .and_then(|a| a.base.as_deref())
+                .and_then(|b| serde_json::from_str::<Value>(&b.replace(HOME_MARK, &self.home)).ok())
+                .and_then(|a| a.get("statusLine").cloned());
+            if let Some(sl) = agreed {
+                set_key(&mut v, "statusLine", sl);
+            }
         }
         let out = serde_json::to_string_pretty(&v)? + "\n";
         Ok(mark_home(&out, &self.home).into_bytes())
@@ -1263,6 +1282,20 @@ impl Engine {
         }
         rules::restore_secret_env(&mut v, cur.as_ref());
         if !profile {
+            // This machine's pooltime status line stays while the fleet's copy has none.
+            let is_ours = crate::claude_code::statusline::is_project_wrapper;
+            if v.get("statusLine").is_some_and(is_ours) {
+                remove_key(&mut v, "statusLine");
+            }
+            if v.get("statusLine").is_none() {
+                if let Some(own) = cur
+                    .as_ref()
+                    .and_then(|c| c.get("statusLine"))
+                    .filter(|s| is_ours(s))
+                {
+                    set_key(&mut v, "statusLine", own.clone());
+                }
+            }
             let mine = cur.as_ref().and_then(|c| c.get("permissions"));
             match (repo_permissions, v.get_mut("permissions"), mine) {
                 // The shared rules, and this machine's own that never left it; before its rules

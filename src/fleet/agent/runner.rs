@@ -509,6 +509,7 @@ async fn share_loop(
     let mut tried: std::collections::HashMap<String, Instant> = Default::default();
     let mut plugin_notes: std::collections::BTreeMap<String, String> = Default::default();
     let mut next_trust = Instant::now();
+    let mut next_repo_lines = Instant::now();
     // The settings as last read: repos added since the agent started count at once.
     let mut fresh = cfg.clone();
     loop {
@@ -554,6 +555,18 @@ async fn share_loop(
                 Ok(Err(e)) => tracing::warn!("trust: {e:#}"),
                 Err(_) => {}
             }
+        }
+        // Repos with a status line of their own get the pool line added to it (the profile's
+        // repos and the agent's), sync or not.
+        if Instant::now() >= next_repo_lines {
+            next_repo_lines = Instant::now() + SECRETS_EVERY;
+            let p = crate::claude_code::Profile::from_dir(&default.dir, &home);
+            let (h, repos) = (home.clone(), fresh.all_repos());
+            let repos: Vec<PathBuf> = repos.into_values().map(PathBuf::from).collect();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::claude_code::repo_statusline::refresh_logged(&p, &h, &repos)
+            })
+            .await;
         }
         // Secrets only into the profile chosen for them, and only if it is the default one.
         if let (Some(link), true) = (link, current.secrets_profile == profile) {
@@ -1934,6 +1947,18 @@ async fn handle(
                 )
             })?;
             let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
+            // A repo new here (just cloned, say) gets the pool line beside its own status line
+            // before its first session starts.
+            if let Some(home) = crate::config::home_dir() {
+                let (prof, repo_dir) = (
+                    crate::claude_code::Profile::from_dir(&p.dir, &home),
+                    PathBuf::from(repos.get(repo).expect("checked above")),
+                );
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::claude_code::repo_statusline::refresh_dir(&prof, &home, &repo_dir)
+                })
+                .await;
+            }
             let d = p
                 .cli
                 .dispatch_with_model(&dir, name, &prompt, model.as_deref())
