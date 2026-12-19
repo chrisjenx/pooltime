@@ -356,7 +356,7 @@ impl FleetState {
             crate::version::Version::parse(env!("CARGO_PKG_VERSION")).expect("own version"),
         );
         let moves = moves::MoveStore::open(settings.moves_dir.as_deref());
-        registry.set_moves(moves.overlay());
+        registry.set_moves(moves.overlay(std::time::SystemTime::now()));
         registry.advertise(crate::fleet::proto::server_capability::MOVE);
         Arc::new(FleetState {
             remote_update,

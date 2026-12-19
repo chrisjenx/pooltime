@@ -402,6 +402,10 @@ async fn a_full_move_commits_when_the_target_is_prepared() {
             move_id: id.clone()
         }]
     );
+    // The target runs it: a new move of the session may start before the laptop cleans up.
+    let (code, out) = ask_move(&f, &view, "laptop").await;
+    assert_eq!(code, 202, "{out}");
+    let back = out["move_id"].as_str().unwrap().to_owned();
     report_step(
         &f,
         &laptop,
@@ -421,6 +425,99 @@ async fn a_full_move_commits_when_the_target_is_prepared() {
         .find(|s| s.info.session_id == SID)
         .unwrap();
     assert_eq!(row.machine, "mini-1");
-    assert!(row.info.moving.is_none());
+    assert_eq!(row.info.moving.as_ref().unwrap().move_id, back);
     assert_eq!(row.info.moved_from.as_deref(), Some("laptop"));
+}
+
+#[tokio::test]
+async fn a_failed_move_shows_its_error_on_the_row() {
+    let (f, laptop, _, view) = fleet(true).await;
+    let id = ask_move(&f, &view, "mini-1").await.1["move_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut r = mover("laptop", true);
+    r.moves = vec![MoveProgress {
+        move_id: id.clone(),
+        session_id: SID.into(),
+        side: MoveSide::Source,
+        step: MoveStep::Failed,
+        detail: None,
+        error: Some("the pack is too big".into()),
+        pack: None,
+        skipped: Vec::new(),
+        started_job: false,
+    }];
+    f.report(&laptop, &r).await;
+    report_step(
+        &f,
+        &laptop,
+        "laptop",
+        &id,
+        MoveSide::Source,
+        MoveStep::Aborted,
+        None,
+    )
+    .await;
+    let (_, rec) = get(&f, &view, &format!("/fleet/v1/moves/{id}")).await;
+    assert_eq!(rec["state"], "aborted");
+    let snap = snapshot(&f, &view).await;
+    let row = snap
+        .sessions
+        .iter()
+        .find(|s| s.info.session_id == SID)
+        .unwrap();
+    let moving = row.info.moving.as_ref().unwrap();
+    assert_eq!(moving.step, MoveStep::Aborted);
+    assert_eq!(moving.error.as_deref(), Some("the pack is too big"));
+}
+
+#[tokio::test]
+async fn a_second_pack_is_refused_once_one_is_in() {
+    let (f, laptop, _, view) = fleet(true).await;
+    let id = ask_move(&f, &view, "mini-1").await.1["move_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pack = b"pack bytes".to_vec();
+    let sha = hex::encode(Sha256::digest(&pack));
+    let body = json!({"name": "pack.tar", "size": pack.len(), "sha256": sha});
+    let path = format!("/fleet/v1/moves/{id}/pack");
+    let (code, st) = post(&f, &laptop, &path, Some(body.clone())).await;
+    assert_eq!(code, 200, "{st}");
+    let upload = st["upload_id"].as_str().unwrap().to_owned();
+    let r = f
+        .client
+        .put(format!("{}/fleet/v1/uploads/{upload}/chunks/0", f.base))
+        .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&laptop)
+        .body(pack.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    assert_eq!(
+        post(&f, &laptop, &format!("{path}/{upload}/finish"), None)
+            .await
+            .0,
+        200
+    );
+    let pack_ref = PackRef {
+        upload_id: upload,
+        size: pack.len() as u64,
+        sha256: sha,
+    };
+    report_step(
+        &f,
+        &laptop,
+        "laptop",
+        &id,
+        MoveSide::Source,
+        MoveStep::Uploaded,
+        Some(pack_ref),
+    )
+    .await;
+    let (code, out) = post(&f, &laptop, &path, Some(body)).await;
+    assert_eq!(code, 409, "{out}");
+    assert_eq!(out["error"], "the move's pack is already uploaded");
 }

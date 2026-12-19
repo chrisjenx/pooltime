@@ -27,6 +27,12 @@ pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub const PROGRESS_FRESH: Duration = Duration::from_secs(5 * 60);
 /// A command a side has not acted on is sent again this often (each is idempotent per move).
 pub const RESEND_EVERY: Duration = Duration::from_secs(2 * 60);
+/// A move that ended with an error shows it on the session's row this long.
+pub const SHOW_FAILED: Duration = Duration::from_secs(30 * 60);
+/// An owner's abort of a move whose source has been unheard of this long ends it at once.
+pub const SOURCE_AWAY: Duration = Duration::from_secs(10 * 60);
+/// [`MoveRecord::detail`] of a move aborted while its source was away.
+pub const SOURCE_AWAY_DETAIL: &str = "the source is offline; it will be told when it returns";
 /// Ended moves are kept this long, then forgotten.
 pub const KEEP_ENDED: Duration = Duration::from_secs(7 * 24 * 3600);
 /// How often the driver ticks every active move (deadlines, resends).
@@ -108,6 +114,9 @@ pub enum MoveEvent {
     SourceReport(MoveProgress),
     TargetReport(MoveProgress),
     AbortRequested,
+    /// The owner aborts while the source has been away over [`SOURCE_AWAY`]: the move ends at
+    /// once, and the source is told when it next reports.
+    AbortSourceAway,
     Tick,
 }
 
@@ -184,6 +193,12 @@ impl MoveRecord {
 
     pub fn committed(&self) -> bool {
         self.committed_at.is_some()
+    }
+
+    /// Under way for the session: not ended, and not committed with the target running it (a
+    /// source that never cleans up then blocks nothing; it is told again when it reports).
+    pub fn in_progress(&self) -> bool {
+        !self.ended() && !(self.committed() && self.target_done)
     }
 
     /// The command that starts the move on the source.
@@ -286,6 +301,15 @@ pub fn advance(rec: &MoveRecord, ev: MoveEvent, now: SystemTime) -> (MoveRecord,
                 begin_abort(&mut r, None, (true, true), now, &mut out);
             }
         }
+        MoveEvent::AbortSourceAway => {
+            if abort_refusal(&r).is_none() {
+                if r.state != MoveStep::Aborting {
+                    begin_abort(&mut r, None, (true, true), now, &mut out);
+                }
+                r.state = MoveStep::Aborted;
+                r.detail = Some(SOURCE_AWAY_DETAIL.into());
+            }
+        }
         MoveEvent::Tick => tick(&mut r, now, &mut out),
     }
     if (r.state, &r.detail, &r.error) != (rec.state, &rec.detail, &rec.error) {
@@ -369,6 +393,13 @@ fn from_source(r: &mut MoveRecord, p: MoveProgress, now: SystemTime, out: &mut V
                         .unwrap_or_else(|| format!("cleaning up on {} failed", r.from)),
                 );
             }
+            // Back after the target took over: it still has to clean up.
+            _ if r.target_done && !r.source_done && due(r.source_sent_at, now) => {
+                let cmd = Command::MoveFinish {
+                    move_id: r.id.clone(),
+                };
+                send(r, MoveSide::Source, cmd, now, out);
+            }
             _ => {}
         }
         return;
@@ -379,6 +410,9 @@ fn from_source(r: &mut MoveRecord, p: MoveProgress, now: SystemTime, out: &mut V
                 r.source_done = true;
                 if r.state == MoveStep::Aborting {
                     r.state = MoveStep::Aborted;
+                }
+                if r.detail.as_deref() == Some(SOURCE_AWAY_DETAIL) {
+                    r.detail = None;
                 }
             }
             MoveStep::Failed if r.state == MoveStep::Aborting => {
@@ -429,7 +463,8 @@ fn from_source(r: &mut MoveRecord, p: MoveProgress, now: SystemTime, out: &mut V
 }
 
 fn from_target(r: &mut MoveRecord, p: MoveProgress, now: SystemTime, out: &mut Vec<MoveAction>) {
-    r.target_started = p.started_job;
+    // Once started, always started: Go is never sent to a job that ran.
+    r.target_started |= p.started_job;
     if r.committed() {
         match p.step {
             MoveStep::Resuming if r.state == MoveStep::Committed => {
@@ -648,20 +683,30 @@ impl MoveStore {
         self.moves.retain(|_, r| keep(r, now));
     }
 
-    /// What session rows show of the moves: who holds a moved session (the target of its last
-    /// committed move), the move under way, and where it came from.
-    pub fn overlay(&self) -> HashMap<String, MoveOverlay> {
+    /// What session rows show of the moves at `now`: who holds a moved session (the target of
+    /// its last committed move), where it came from, and its newest move while that is under
+    /// way, or for [`SHOW_FAILED`] after it ended with an error.
+    pub fn overlay(&self, now: SystemTime) -> HashMap<String, MoveOverlay> {
         let mut out: HashMap<String, MoveOverlay> = HashMap::new();
         let mut recs: Vec<&MoveRecord> = self.moves.values().collect();
         recs.sort_by_key(|r| (r.committed_at, r.created_at));
-        for r in recs {
+        for r in recs.iter().filter(|r| r.committed()) {
             let o = out.entry(r.session_id.clone()).or_default();
-            if r.committed() {
-                o.holder = Some(r.to.clone());
-                o.moved_from = Some(r.from.clone());
+            o.holder = Some(r.to.clone());
+            o.moved_from = Some(r.from.clone());
+        }
+        let mut newest: HashMap<&str, &MoveRecord> = HashMap::new();
+        for r in &recs {
+            let n = newest.entry(r.session_id.as_str()).or_insert(r);
+            if r.created_at > n.created_at {
+                *n = r;
             }
-            if !r.ended() {
-                o.moving = Some(r.moving());
+        }
+        for (sid, r) in newest {
+            let failed_lately =
+                r.ended() && r.error.is_some() && since(r.updated_at, now) < SHOW_FAILED;
+            if r.in_progress() || failed_lately {
+                out.entry(sid.to_owned()).or_default().moving = Some(r.moving());
             }
         }
         out
@@ -692,7 +737,7 @@ impl FleetState {
             if let Some(busy) = store
                 .by_session(&rec.session_id)
                 .into_iter()
-                .find(|r| !r.ended())
+                .find(|r| r.in_progress())
             {
                 return Err(format!("the session is already being moved to {}", busy.to));
             }
@@ -701,7 +746,7 @@ impl FleetState {
             store
                 .put(rec.clone())
                 .map_err(|e| format!("could not record the move: {e:#}"))?;
-            self.registry().set_moves(store.overlay());
+            self.registry().set_moves(store.overlay(SystemTime::now()));
             rec
         };
         self.bump();
@@ -715,7 +760,7 @@ impl FleetState {
             failed.updated_at = SystemTime::now();
             let mut store = self.moves();
             if store.put(failed).is_ok() {
-                self.registry().set_moves(store.overlay());
+                self.registry().set_moves(store.overlay(SystemTime::now()));
             }
             drop(store);
             self.bump();
@@ -743,7 +788,7 @@ impl FleetState {
                 if new.state != old.state {
                     tracing::info!(move_id = %id, step = %step_word(new.state), "fleet move");
                 }
-                self.registry().set_moves(store.overlay());
+                self.registry().set_moves(store.overlay(SystemTime::now()));
                 (new, actions, true)
             }
         };
@@ -890,6 +935,18 @@ impl FleetState {
                     .collect();
                 for id in ids {
                     state.move_event(&id, MoveEvent::Tick);
+                }
+                // A failed move's error leaves its row in time.
+                let store = state.moves();
+                let changed = {
+                    let mut reg = state.registry();
+                    let before = reg.version();
+                    reg.set_moves(store.overlay(SystemTime::now()));
+                    reg.version() != before
+                };
+                drop(store);
+                if changed {
+                    state.bump();
                 }
             }
         });
@@ -1223,6 +1280,94 @@ mod tests {
     }
 
     #[test]
+    fn target_started_is_sticky() {
+        let r = committed();
+        let mut started = progress(MoveSide::Target, MoveStep::Failed);
+        started.started_job = true;
+        let (r, _) = advance(&r, MoveEvent::TargetReport(started), t0() + 2 * MIN);
+        let (r, _) = advance(&r, tgt(MoveStep::Failed), t0() + 3 * MIN);
+        assert!(r.target_started);
+        let (_, a) = advance(&r, MoveEvent::Tick, t0() + 10 * MIN);
+        assert!(a.is_empty(), "{a:?}");
+    }
+
+    #[test]
+    fn an_abort_while_the_source_is_away_ends_it_and_tells_the_source_on_return() {
+        let (r, a) = advance(&uploaded(), MoveEvent::AbortSourceAway, t0() + MIN);
+        assert_eq!(r.state, MoveStep::Aborted);
+        assert!(r.ended());
+        assert_eq!(r.detail.as_deref(), Some(SOURCE_AWAY_DETAIL));
+        assert_eq!(sends(&a), vec![s("laptop", "abort"), s("mini-1", "abort")]);
+        assert!(a.contains(&MoveAction::DeletePack(pack().upload_id)));
+        // Ended: ticks don't chase it.
+        let (r, a) = advance(&r, MoveEvent::Tick, t0() + 30 * MIN);
+        assert!(a.is_empty());
+        // Back, still mid-move: told again.
+        let (r, a) = advance(&r, src(MoveStep::Uploaded), t0() + 60 * MIN);
+        assert_eq!(sends(&a), vec![s("laptop", "abort")]);
+        let (r, _) = advance(&r, src(MoveStep::Aborted), t0() + 61 * MIN);
+        assert_eq!(r.state, MoveStep::Aborted);
+        assert!(r.source_done);
+        assert_eq!(r.detail, None);
+        // Not after a commit.
+        let (c, a) = advance(&committed(), MoveEvent::AbortSourceAway, t0() + 2 * MIN);
+        assert_eq!(c.state, MoveStep::Committed);
+        assert!(a.is_empty());
+    }
+
+    #[test]
+    fn a_running_move_blocks_nothing_and_the_source_is_finished_on_return() {
+        let r = committed();
+        assert!(r.in_progress());
+        let (r, _) = advance(&r, tgt(MoveStep::Running), t0() + 2 * MIN);
+        assert_eq!(r.state, MoveStep::Running);
+        assert!(!r.ended());
+        assert!(!r.in_progress(), "a new move of the session may start");
+        // The source comes back hours later, still listing its side: finish goes at once.
+        let (r, a) = advance(&r, src(MoveStep::Committed), t0() + 300 * MIN);
+        assert_eq!(sends(&a), vec![s("laptop", "finish")]);
+        let (_, a) = advance(&r, src(MoveStep::Committed), t0() + 301 * MIN);
+        assert!(a.is_empty(), "paced");
+    }
+
+    #[test]
+    fn a_failed_move_shows_its_error_on_the_row_for_a_while() {
+        let mut store = MoveStore::open(None);
+        let now = SystemTime::now();
+        let mut r = rec();
+        r.created_at = now;
+        let mut p = progress(MoveSide::Source, MoveStep::Failed);
+        p.error = Some("the pack is too big".into());
+        let (r, _) = advance(&r, MoveEvent::SourceReport(p), now);
+        let (r, _) = advance(&r, src(MoveStep::Aborted), now);
+        assert_eq!(r.state, MoveStep::Aborted);
+        store.put(r.clone()).unwrap();
+        let o = store.overlay(now + MIN);
+        let moving = o["s1"].moving.as_ref().unwrap();
+        assert_eq!(moving.step, MoveStep::Aborted);
+        assert_eq!(moving.error.as_deref(), Some("the pack is too big"));
+        assert!(!store.overlay(now + 31 * MIN).contains_key("s1"));
+        // An owner's abort (no error) leaves the row at once.
+        let (quiet, _) = advance(&rec(), MoveEvent::AbortRequested, now);
+        let (mut quiet, _) = advance(&quiet, src(MoveStep::Aborted), now);
+        quiet.id = "m2222222222222222".into();
+        quiet.session_id = "s3".into();
+        store.put(quiet).unwrap();
+        assert!(!store.overlay(now).contains_key("s3"));
+        // A newer move of the session replaces it.
+        let mut next = rec();
+        next.id = "m3333333333333333".into();
+        next.created_at = now + MIN;
+        store.put(next).unwrap();
+        let o = store.overlay(now + 2 * MIN);
+        let moving = o["s1"].moving.as_ref().unwrap();
+        assert_eq!(
+            (moving.move_id.as_str(), moving.error.as_deref()),
+            ("m3333333333333333", None)
+        );
+    }
+
+    #[test]
     fn store_survives_reopen() {
         let d = tempfile::tempdir().unwrap();
         let mut store = MoveStore::open(Some(d.path()));
@@ -1255,7 +1400,7 @@ mod tests {
         assert_eq!(again.get(&c.id), Some(&c));
         assert_eq!(again.by_session("s1").len(), 1);
         assert_eq!(again.active().len(), 1);
-        let o = again.overlay();
+        let o = again.overlay(SystemTime::now());
         assert_eq!(o["s1"].holder.as_deref(), Some("mini-1"));
         assert_eq!(o["s1"].moved_from.as_deref(), Some("laptop"));
         assert_eq!(o["s1"].moving.as_ref().unwrap().step, MoveStep::Committed);

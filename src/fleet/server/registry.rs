@@ -223,6 +223,14 @@ impl Registry {
         }
     }
 
+    /// How long since `machine` was last heard from; `None` when it hasn't reported since this
+    /// server started.
+    pub fn unheard_for(&self, machine: &str, now: Instant) -> Option<Duration> {
+        self.machines
+            .get(machine)
+            .map(|e| now.saturating_duration_since(e.last_seen))
+    }
+
     /// Whether `machine` has reported and is not stale.
     pub fn is_online(&self, machine: &str, now: Instant) -> bool {
         self.machines

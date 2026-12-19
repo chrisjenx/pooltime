@@ -20,7 +20,7 @@ use crate::fleet::proto::{
     UploadStatus,
 };
 use crate::fleet::server::auth::Role;
-use crate::fleet::server::moves::{abort_refusal, new_move_id, MoveEvent, MoveRecord};
+use crate::fleet::server::moves::{abort_refusal, new_move_id, MoveEvent, MoveRecord, SOURCE_AWAY};
 use crate::fleet::server::placement::{self, Target};
 
 #[derive(Deserialize)]
@@ -214,6 +214,16 @@ pub(super) async fn get(
     Ok(Json(record(&state, &id)?))
 }
 
+/// The owner's abort when the source was last heard from `unheard` ago (`None`: not since the
+/// server started): one away over [`SOURCE_AWAY`] can't confirm, so the move ends at once.
+fn abort_event(unheard: Option<std::time::Duration>) -> MoveEvent {
+    if unheard.is_none_or(|d| d > SOURCE_AWAY) {
+        MoveEvent::AbortSourceAway
+    } else {
+        MoveEvent::AbortRequested
+    }
+}
+
 /// `POST /fleet/v1/moves/{id}/abort` (view): give the move up, the session staying on its
 /// source. `409` once the move is committed (`already moved`) or over.
 pub(super) async fn abort(
@@ -226,8 +236,9 @@ pub(super) async fn abort(
     if let Some(why) = abort_refusal(&rec) {
         return Err(conflict(why));
     }
+    let unheard = state.registry().unheard_for(&rec.from, Instant::now());
     let rec = state
-        .move_event(&id, MoveEvent::AbortRequested)
+        .move_event(&id, abort_event(unheard))
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such move"))?;
     if let Some(why) = rec.committed().then(|| abort_refusal(&rec)).flatten() {
         // Committed in between.
@@ -267,6 +278,9 @@ pub(super) async fn pack(
     body: Bytes,
 ) -> Result<Json<UploadStatus>, ApiError> {
     let (rec, owner) = source_move(&state, &headers, &id)?;
+    if rec.pack.is_some() {
+        return Err(conflict("the move's pack is already uploaded"));
+    }
     let req: UploadRequest = json_body(
         &body,
         r#"{"name": "pack.tar", "size": 1234, "sha256": "<hex>"}"#,
@@ -314,6 +328,15 @@ pub(super) async fn pack_finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_abort_ends_at_once_when_the_source_is_away() {
+        use std::time::Duration;
+        let min = Duration::from_secs(60);
+        assert_eq!(abort_event(Some(min)), MoveEvent::AbortRequested);
+        assert_eq!(abort_event(Some(11 * min)), MoveEvent::AbortSourceAway);
+        assert_eq!(abort_event(None), MoveEvent::AbortSourceAway);
+    }
 
     #[test]
     fn versions_in_range_and_not_older() {
